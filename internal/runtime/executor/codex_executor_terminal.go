@@ -638,6 +638,9 @@ func isCodexRetryAfterQuotaObject(quota ojson.Result) bool {
 	return strings.EqualFold(strings.TrimSpace(quota.Get("code").String()), "subscription_sharing_usage_limit_exceeded")
 }
 
+// Leave room for the roughly five-hour primary window without stalling on multi-day secondary resets.
+const codexUsageLimitMaxCooldown = 6 * time.Hour
+
 func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
 	if statusCode != http.StatusTooManyRequests || len(errorBody) == 0 {
 		return nil
@@ -651,7 +654,12 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		if !isCodexRetryAfterQuotaObject(quota) {
 			continue
 		}
+		capCooldown := strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached")
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {
+			if capCooldown && resetsAt > now.Add(codexUsageLimitMaxCooldown).Unix() {
+				retryAfter := codexUsageLimitMaxCooldown
+				return &retryAfter
+			}
 			resetAtTime := time.Unix(resetsAt, 0)
 			if resetAtTime.After(now) {
 				retryAfter := resetAtTime.Sub(now)
@@ -660,6 +668,9 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		}
 		if resetsInSeconds := quota.Get("resets_in_seconds").Int(); resetsInSeconds > 0 {
 			retryAfter := time.Duration(resetsInSeconds) * time.Second
+			if capCooldown {
+				retryAfter = min(retryAfter, codexUsageLimitMaxCooldown)
+			}
 			return &retryAfter
 		}
 	}
