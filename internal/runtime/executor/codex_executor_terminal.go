@@ -667,10 +667,11 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 			}
 		}
 		if resetsInSeconds := quota.Get("resets_in_seconds").Int(); resetsInSeconds > 0 {
-			retryAfter := time.Duration(resetsInSeconds) * time.Second
-			if capCooldown {
-				retryAfter = min(retryAfter, codexUsageLimitMaxCooldown)
+			if capCooldown && resetsInSeconds >= int64(codexUsageLimitMaxCooldown/time.Second) {
+				retryAfter := codexUsageLimitMaxCooldown
+				return &retryAfter
 			}
+			retryAfter := time.Duration(resetsInSeconds) * time.Second
 			return &retryAfter
 		}
 	}

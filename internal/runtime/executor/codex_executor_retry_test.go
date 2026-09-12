@@ -130,6 +130,7 @@ func TestParseCodexRetryAfterQuotaLayouts(t *testing.T) {
 			{name: "absolute reset above cap is capped", body: `{"type":"usage_limit_reached","resets_at":1700100000}`, want: 6 * time.Hour},
 			{name: "absolute reset overflow is capped", body: `{"type":"usage_limit_reached","resets_at":9223372036854775807}`, want: 6 * time.Hour},
 			{name: "subscription sharing reset above six hours is unchanged", body: `{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":25200}`, want: 7 * time.Hour},
+			{name: "relative reset overflow is capped", body: `{"type":"usage_limit_reached","resets_in_seconds":9223372036854775807}`, want: 6 * time.Hour},
 			{name: "type matching agrees with quota classification", body: `{"type":" USAGE_LIMIT_REACHED ","resets_in_seconds":30}`, want: 30 * time.Second},
 			{name: "missing reset", body: `{"type":"usage_limit_reached"}`},
 			{name: "expired reset", body: `{"type":"usage_limit_reached","resets_at":1699999940}`},
