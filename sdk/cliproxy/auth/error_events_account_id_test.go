@@ -282,7 +282,7 @@ func TestSchedulerSafeAttributesExcludesConfiguredAccountID(t *testing.T) {
 			Status:     StatusActive,
 			Attributes: attrs,
 		},
-	})
+	}, false)
 	if len(candidates) != 1 {
 		t.Fatalf("schedulerAuthCandidates() len = %d, want 1", len(candidates))
 	}
