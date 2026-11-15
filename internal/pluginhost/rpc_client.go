@@ -277,6 +277,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.ManagementAPI {
 		plugin.Capabilities.ManagementAPI = adapter
 	}
+	if resp.Capabilities.DataPlaneAPI {
+		plugin.Capabilities.DataPlaneAPI = adapter
+	}
 	if resp.Capabilities.QuotaProvider {
 		if errContext := ctx.Err(); errContext != nil {
 			return pluginapi.Plugin{}, true, errContext
@@ -963,6 +966,28 @@ func (a *rpcPluginAdapter) HandleManagement(ctx context.Context, req pluginapi.M
 	return callPlugin[pluginapi.ManagementResponse](ctx, a.client, pluginabi.MethodManagementHandle, rpcManagementRequest{
 		ManagementRequest: req,
 		HostCallbackID:    callbackID,
+	})
+}
+
+func (a *rpcPluginAdapter) RegisterDataPlane(ctx context.Context, req pluginapi.DataPlaneRegistrationRequest) (pluginapi.DataPlaneRegistrationResponse, error) {
+	resp, errCall := callPlugin[rpcDataPlaneRegistrationResponse](ctx, a.client, pluginabi.MethodDataPlaneRegister, req)
+	if errCall != nil {
+		return pluginapi.DataPlaneRegistrationResponse{}, errCall
+	}
+	routes := make([]pluginapi.DataPlaneRoute, 0, len(resp.Routes))
+	for _, route := range resp.Routes {
+		route.Handler = a
+		routes = append(routes, route)
+	}
+	return pluginapi.DataPlaneRegistrationResponse{Routes: routes}, nil
+}
+
+func (a *rpcPluginAdapter) HandleDataPlane(ctx context.Context, req pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	defer closeCallback()
+	return callPlugin[pluginapi.DataPlaneResponse](ctx, a.client, pluginabi.MethodDataPlaneHandle, rpcDataPlaneRequest{
+		DataPlaneRequest: req,
+		HostCallbackID:   callbackID,
 	})
 }
 
