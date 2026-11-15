@@ -1,16 +1,23 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
 
-const dataPlaneBasePath = "/v1"
+const (
+	dataPlaneBasePath           = "/v1"
+	maxDataPlaneBodyBytes int64 = 32 << 20
+)
 
 // RoutePattern describes one native host route that plugin data-plane routes must not shadow.
 type RoutePattern struct {
@@ -190,4 +197,146 @@ func (h *Host) HasDataPlaneRoute(method, path string) bool {
 
 func dataPlaneRouteKey(method, path string) string {
 	return strings.ToUpper(strings.TrimSpace(method)) + " " + strings.TrimSpace(path)
+}
+
+// dataPlaneHopByHopHeaders lists connection-specific headers that must never be
+// forwarded from a plugin response.
+var dataPlaneHopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+}
+
+// ServeDataPlaneHTTP dispatches a public plugin data-plane request to the
+// route's owning plugin and writes its raw response.
+func (h *Host) ServeDataPlaneHTTP(w http.ResponseWriter, r *http.Request) bool {
+	if h == nil || w == nil || r == nil || r.URL == nil {
+		return false
+	}
+	// Match the route again under the host lock and verify plugin identity
+	// before reading the request body or invoking plugin code.
+	record, okRoute := h.dataPlaneRouteForRequest(r.Method, r.URL.Path)
+	if !okRoute {
+		return false
+	}
+
+	var body []byte
+	if r.Body != nil {
+		limited := http.MaxBytesReader(w, r.Body, maxDataPlaneBodyBytes)
+		var errRead error
+		body, errRead = io.ReadAll(limited)
+		if errRead != nil {
+			_ = limited.Close()
+			statusCode := http.StatusBadRequest
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(errRead, &maxBytesErr) {
+				statusCode = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "failed to read plugin data-plane request body", statusCode)
+			return true
+		}
+		if errClose := limited.Close(); errClose != nil {
+			log.Warnf("pluginhost: failed to close plugin data-plane request body: %v", errClose)
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	resp, errHandle := h.callDataPlaneHandler(r.Context(), record, pluginapi.DataPlaneRequest{
+		Method:  r.Method,
+		Path:    r.URL.Path,
+		Headers: cloneHeader(r.Header),
+		Query:   cloneValues(r.URL.Query()),
+		Body:    bytes.Clone(body),
+	})
+	if errHandle != nil {
+		log.Warnf("pluginhost: data-plane handler %s failed: %v", record.pluginID, errHandle)
+		http.Error(w, "plugin data-plane handler failed", http.StatusBadGateway)
+		return true
+	}
+
+	writeDataPlaneResponseHeaders(w.Header(), resp.Headers)
+	statusCode := resp.StatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
+	w.WriteHeader(statusCode)
+	if _, errWrite := w.Write(resp.Body); errWrite != nil {
+		log.Warnf("pluginhost: failed to write plugin data-plane response: %v", errWrite)
+	}
+	return true
+}
+
+func (h *Host) dataPlaneRouteForRequest(method, path string) (dataPlaneRouteRecord, bool) {
+	key := dataPlaneRouteKey(method, path)
+	h.mu.Lock()
+	record, okRoute := h.dataPlaneRoutes[key]
+	h.mu.Unlock()
+	if !okRoute || record.route.Handler == nil || h.isPluginFused(record.pluginID) {
+		return dataPlaneRouteRecord{}, false
+	}
+	if !h.pluginIdentityCurrent(record.pluginID, record.path, record.version) {
+		return dataPlaneRouteRecord{}, false
+	}
+	return record, true
+}
+
+func (h *Host) callDataPlaneHandler(ctx context.Context, record dataPlaneRouteRecord, req pluginapi.DataPlaneRequest) (resp pluginapi.DataPlaneResponse, err error) {
+	if h == nil || record.route.Handler == nil {
+		return pluginapi.DataPlaneResponse{}, fmt.Errorf("data-plane route is unavailable")
+	}
+	if h.isPluginFused(record.pluginID) || !h.pluginIdentityCurrent(record.pluginID, record.path, record.version) {
+		return pluginapi.DataPlaneResponse{}, fmt.Errorf("data-plane route plugin %s is no longer active", record.pluginID)
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			h.fusePlugin(record.pluginID, "DataPlaneHandler.HandleDataPlane", recovered)
+			resp = pluginapi.DataPlaneResponse{}
+			err = fmt.Errorf("data-plane handler panic: %v", recovered)
+		}
+	}()
+	return record.route.Handler.HandleDataPlane(ctx, req)
+}
+
+// writeDataPlaneResponseHeaders copies only end-to-end response headers. The
+// upstream Content-Length is never forwarded: the final body length is set by
+// ServeDataPlaneHTTP after filtering.
+func writeDataPlaneResponseHeaders(dst, src http.Header) {
+	if dst == nil || len(src) == 0 {
+		return
+	}
+	connectionHeaders := make(map[string]struct{})
+	for key, values := range src {
+		if http.CanonicalHeaderKey(key) != "Connection" {
+			continue
+		}
+		for _, value := range values {
+			for _, token := range strings.Split(value, ",") {
+				token = http.CanonicalHeaderKey(strings.TrimSpace(token))
+				if token != "" {
+					connectionHeaders[token] = struct{}{}
+				}
+			}
+		}
+	}
+	for key, values := range src {
+		canonical := http.CanonicalHeaderKey(key)
+		if canonical == "Content-Length" {
+			continue
+		}
+		if _, hopByHop := dataPlaneHopByHopHeaders[canonical]; hopByHop {
+			continue
+		}
+		if _, connectionSpecific := connectionHeaders[canonical]; connectionSpecific {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(key, value)
+		}
+	}
 }
