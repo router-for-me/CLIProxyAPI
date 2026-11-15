@@ -1,11 +1,20 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -329,4 +338,377 @@ func TestDataPlaneRouteLifecycle(t *testing.T) {
 			t.Fatal("plugin was not fused after registrar panic")
 		}
 	})
+}
+
+func TestServeDataPlaneHTTP(t *testing.T) {
+	t.Run("raw json response and cloned request fields", func(t *testing.T) {
+		const (
+			pluginID = "kimi-tools"
+			method   = http.MethodPost
+			path     = "/v1/kimi/tools"
+		)
+		responseBody := []byte(`{"error":"<raw>&unescaped"}`)
+		requestBody := []byte(`{"prompt":"<hello>& goodbye"}`)
+
+		var (
+			calls            int
+			gotMethod        string
+			gotPath          string
+			gotMode          string
+			gotTags          []string
+			gotRequestBody   []byte
+			gotContentType   string
+			gotRequestHeader string
+		)
+		route := pluginapi.DataPlaneRoute{
+			Method: method,
+			Path:   path,
+			Handler: dataPlaneHandlerFunc(func(_ context.Context, req pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				calls++
+				gotMethod = req.Method
+				gotPath = req.Path
+				gotMode = req.Query.Get("mode")
+				gotTags = append([]string(nil), req.Query["tag"]...)
+				gotRequestBody = bytes.Clone(req.Body)
+				gotContentType = req.Headers.Get("Content-Type")
+				gotRequestHeader = req.Headers.Get("X-Request-Kept")
+				// Mutating the delivered request must not leak into the caller's
+				// request or into the restored body.
+				req.Headers.Set("X-Handler-Mutation", "1")
+				req.Query.Set("handler", "1")
+				if len(req.Body) > 0 {
+					req.Body[0] = 'X'
+				}
+				return pluginapi.DataPlaneResponse{
+					StatusCode: http.StatusTooManyRequests,
+					Headers: http.Header{
+						"Content-Type":        []string{"application/json"},
+						"X-Upstream-Safe":     []string{"kept"},
+						"X-Hop-By-Connection": []string{"dropped"},
+						"Connection":          []string{"keep-alive, X-Hop-By-Connection"},
+						"Transfer-Encoding":   []string{"chunked"},
+						"Content-Length":      []string{"999"},
+					},
+					Body: bytes.Clone(responseBody),
+				}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest(pluginID, 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+		req := httptest.NewRequest(method, path+"?mode=raw&tag=a&tag=b", bytes.NewReader(requestBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Request-Kept", "yes")
+		rec := httptest.NewRecorder()
+
+		if served := host.ServeDataPlaneHTTP(rec, req); !served {
+			t.Fatal("ServeDataPlaneHTTP() = false, want true")
+		}
+		if calls != 1 {
+			t.Fatalf("plugin calls = %d, want 1", calls)
+		}
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("response status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), responseBody) {
+			t.Fatalf("response body = %q, want raw %q", rec.Body.Bytes(), responseBody)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json" {
+			t.Fatalf("response Content-Type = %q, want application/json", got)
+		}
+		if got := rec.Header().Get("X-Upstream-Safe"); got != "kept" {
+			t.Fatalf("response X-Upstream-Safe = %q, want kept", got)
+		}
+		if got := rec.Header().Get("Connection"); got != "" {
+			t.Fatalf("response Connection = %q, want it filtered", got)
+		}
+		if got := rec.Header().Get("Transfer-Encoding"); got != "" {
+			t.Fatalf("response Transfer-Encoding = %q, want it filtered", got)
+		}
+		if got := rec.Header().Get("X-Hop-By-Connection"); got != "" {
+			t.Fatalf("response X-Hop-By-Connection = %q, want it filtered", got)
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(responseBody)) {
+			t.Fatalf("response Content-Length = %q, want %d", got, len(responseBody))
+		}
+
+		if gotMethod != method || gotPath != path {
+			t.Fatalf("plugin request = %s %s, want %s %s", gotMethod, gotPath, method, path)
+		}
+		if gotMode != "raw" {
+			t.Fatalf("plugin request mode = %q, want raw", gotMode)
+		}
+		if len(gotTags) != 2 || gotTags[0] != "a" || gotTags[1] != "b" {
+			t.Fatalf("plugin request tag = %#v, want [a b]", gotTags)
+		}
+		if !bytes.Equal(gotRequestBody, requestBody) {
+			t.Fatalf("plugin request body = %q, want raw %q", gotRequestBody, requestBody)
+		}
+		if gotContentType != "application/json" || gotRequestHeader != "yes" {
+			t.Fatalf("plugin request headers were not cloned: Content-Type=%q X-Request-Kept=%q", gotContentType, gotRequestHeader)
+		}
+
+		if req.Method != method || req.URL.Path != path {
+			t.Fatalf("caller request mutated to %s %s", req.Method, req.URL.Path)
+		}
+		if got := req.Header.Get("X-Handler-Mutation"); got != "" {
+			t.Fatalf("caller request header leaked handler mutation %q", got)
+		}
+		if got := req.URL.Query().Get("handler"); got != "" {
+			t.Fatalf("caller request query leaked handler mutation %q", got)
+		}
+		restored, errReadRestored := io.ReadAll(req.Body)
+		if errReadRestored != nil {
+			t.Fatalf("read restored request body: %v", errReadRestored)
+		}
+		if !bytes.Equal(restored, requestBody) {
+			t.Fatalf("restored request body = %q, want raw %q", restored, requestBody)
+		}
+	})
+
+	t.Run("binary response is byte identical", func(t *testing.T) {
+		const path = "/v1/kimi/binary"
+		binaryBody := []byte{0x00, 0xff, 0xfe, 0x3c, 0x26}
+		route := pluginapi.DataPlaneRoute{
+			Method: http.MethodPost,
+			Path:   path,
+			Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				return pluginapi.DataPlaneResponse{
+					StatusCode: http.StatusOK,
+					Headers: http.Header{
+						"Content-Type": []string{"application/octet-stream"},
+					},
+					Body: bytes.Clone(binaryBody),
+				}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest("kimi-tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+		rec := httptest.NewRecorder()
+		if served := host.ServeDataPlaneHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil)); !served {
+			t.Fatal("ServeDataPlaneHTTP() = false, want true")
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("response status = %d, want 200", rec.Code)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), binaryBody) {
+			t.Fatalf("binary response = %v, want byte-identical %v", rec.Body.Bytes(), binaryBody)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/octet-stream" {
+			t.Fatalf("response Content-Type = %q, want application/octet-stream", got)
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(binaryBody)) {
+			t.Fatalf("response Content-Length = %q, want %d", got, len(binaryBody))
+		}
+	})
+
+	t.Run("unmatched route is not served", func(t *testing.T) {
+		calls := 0
+		route := pluginapi.DataPlaneRoute{
+			Method: http.MethodPost,
+			Path:   "/v1/kimi/tools",
+			Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				calls++
+				return pluginapi.DataPlaneResponse{}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest("kimi-tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+		if served := host.ServeDataPlaneHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/kimi/other", nil)); served {
+			t.Fatal("ServeDataPlaneHTTP() = true for an unmatched route, want false")
+		}
+		if calls != 0 {
+			t.Fatalf("plugin calls = %d, want 0", calls)
+		}
+	})
+
+	t.Run("fused plugin is not served", func(t *testing.T) {
+		calls := 0
+		route := pluginapi.DataPlaneRoute{
+			Method: http.MethodPost,
+			Path:   "/v1/kimi/tools",
+			Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				calls++
+				return pluginapi.DataPlaneResponse{}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest("kimi-tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+		host.fusePlugin("kimi-tools", "DataPlaneHandler.HandleDataPlane", errors.New("boom"))
+
+		if served := host.ServeDataPlaneHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/kimi/tools", nil)); served {
+			t.Fatal("ServeDataPlaneHTTP() = true for a fused plugin, want false")
+		}
+		if calls != 0 {
+			t.Fatalf("plugin calls = %d, want 0", calls)
+		}
+	})
+
+	t.Run("zero status defaults to ok", func(t *testing.T) {
+		route := pluginapi.DataPlaneRoute{
+			Method: http.MethodGet,
+			Path:   "/v1/kimi/status",
+			Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				return pluginapi.DataPlaneResponse{Body: []byte("ok")}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest("kimi-tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+		rec := httptest.NewRecorder()
+		if served := host.ServeDataPlaneHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/kimi/status", nil)); !served {
+			t.Fatal("ServeDataPlaneHTTP() = false, want true")
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("response status = %d, want 200", rec.Code)
+		}
+		if got := rec.Body.String(); got != "ok" {
+			t.Fatalf("response body = %q, want ok", got)
+		}
+		if got := rec.Header().Get("Content-Length"); got != "2" {
+			t.Fatalf("response Content-Length = %q, want 2", got)
+		}
+	})
+
+	t.Run("oversized body returns 413 without invoking plugin", func(t *testing.T) {
+		calls := 0
+		route := pluginapi.DataPlaneRoute{
+			Method: http.MethodPost,
+			Path:   "/v1/kimi/tools",
+			Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				calls++
+				return pluginapi.DataPlaneResponse{StatusCode: http.StatusOK}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest("kimi-tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+		oversized := bytes.Repeat([]byte("a"), int(maxDataPlaneBodyBytes)+1)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/kimi/tools", bytes.NewReader(oversized))
+		if served := host.ServeDataPlaneHTTP(rec, req); !served {
+			t.Fatal("ServeDataPlaneHTTP() = false, want true")
+		}
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("response status = %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+		}
+		if calls != 0 {
+			t.Fatalf("plugin calls = %d for an oversized body, want 0", calls)
+		}
+	})
+}
+
+func TestDataPlaneCancellationCancelsActiveHTTPOperation(t *testing.T) {
+	const (
+		pluginID = "kimi-tools"
+		path     = "/v1/kimi/tools"
+	)
+	upstreamStarted := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(upstreamStarted)
+		<-r.Context().Done()
+		close(upstreamCanceled)
+	}))
+	defer upstream.Close()
+
+	host := New()
+	handleErr := make(chan error, 1)
+	client := &lifecycleTestClient{call: func(ctx context.Context, method string, request []byte) ([]byte, error) {
+		switch method {
+		case pluginabi.MethodDataPlaneRegister:
+			return marshalRPCResult(rpcDataPlaneRegistrationResponse{Routes: []pluginapi.DataPlaneRoute{
+				{Method: http.MethodPost, Path: path},
+			}})
+		case pluginabi.MethodDataPlaneHandle:
+			var decoded rpcDataPlaneRequest
+			if errUnmarshal := json.Unmarshal(request, &decoded); errUnmarshal != nil {
+				return nil, errUnmarshal
+			}
+			callbackCtx, _, _, okCallback := host.lookupCallbackContext(decoded.HostCallbackID)
+			if !okCallback {
+				return nil, fmt.Errorf("data_plane.handle callback context %q is not live", decoded.HostCallbackID)
+			}
+			rawRequest, errMarshal := json.Marshal(map[string]string{
+				"method": http.MethodGet,
+				"url":    upstream.URL,
+			})
+			if errMarshal != nil {
+				return nil, errMarshal
+			}
+			_, errDo := host.callFromPlugin(callbackCtx, pluginabi.MethodHostHTTPDo, rawRequest)
+			handleErr <- errDo
+			return nil, errDo
+		default:
+			return marshalRPCResult(rpcEmptyResponse{})
+		}
+	}}
+	adapter := &rpcPluginAdapter{id: pluginID, host: host, client: client}
+	setHostSnapshotForTest(host, true, capabilityRecord{
+		id:       pluginID,
+		priority: 5,
+		meta:     pluginapi.Metadata{Name: pluginID},
+		plugin:   pluginapi.Plugin{Capabilities: pluginapi.Capabilities{DataPlaneAPI: adapter}},
+	})
+	host.RegisterDataPlaneRoutes(context.Background(), nil)
+	if !host.HasDataPlaneRoute(http.MethodPost, path) {
+		t.Fatal("data-plane route was not registered")
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"prompt":"hi"}`)).WithContext(requestCtx)
+	rec := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		if !host.ServeDataPlaneHTTP(rec, req) {
+			t.Error("ServeDataPlaneHTTP() = false, want true")
+		}
+	}()
+
+	select {
+	case <-upstreamStarted:
+	case <-served:
+		t.Fatalf("ServeDataPlaneHTTP returned before the upstream operation started; status=%d", rec.Code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking upstream operation did not start")
+	}
+	cancelRequest()
+
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("downstream cancellation did not cancel the active upstream operation")
+	}
+	select {
+	case errDo := <-handleErr:
+		if !errors.Is(errDo, context.Canceled) {
+			t.Fatalf("host.http.do error = %v, want context.Canceled", errDo)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking plugin operation did not return after downstream cancellation")
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeDataPlaneHTTP did not return after downstream cancellation")
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("response status = %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+
+	host.callbackContexts.mu.RLock()
+	callbackCount := len(host.callbackContexts.contexts)
+	host.callbackContexts.mu.RUnlock()
+	if callbackCount != 0 {
+		t.Fatalf("open callback contexts after serving = %d, want 0", callbackCount)
+	}
+	host.httpOperations.mu.Lock()
+	operationCount := len(host.httpOperations.operations)
+	host.httpOperations.mu.Unlock()
+	if operationCount != 0 {
+		t.Fatalf("stale upstream operations after serving = %d, want 0", operationCount)
+	}
 }
