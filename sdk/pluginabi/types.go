@@ -190,6 +190,9 @@ const (
 	MethodManagementRegister = "management.register"
 	MethodManagementHandle   = "management.handle"
 
+	MethodDataPlaneRegister = "data_plane.register"
+	MethodDataPlaneHandle   = "data_plane.handle"
+
 	MethodQuotaIdentifier = "quota.identifier"
 	MethodQuotaDescribe   = "quota.describe"
 	MethodQuotaFetch      = "quota.fetch"

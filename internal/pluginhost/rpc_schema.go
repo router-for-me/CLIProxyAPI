@@ -63,6 +63,7 @@ type rpcCapabilities struct {
 	UsagePlugin                              bool                         `json:"usage_plugin"`
 	CommandLinePlugin                        bool                         `json:"command_line_plugin"`
 	ManagementAPI                            bool                         `json:"management_api"`
+	DataPlaneAPI                             bool                         `json:"data_plane_api"`
 	QuotaProvider                            bool                         `json:"quota_provider"`
 }
 
@@ -181,6 +182,15 @@ type rpcManagementRequest struct {
 type rpcManagementRegistrationResponse struct {
 	Routes    []pluginapi.ManagementRoute `json:"routes,omitempty"`
 	Resources []pluginapi.ResourceRoute   `json:"resources,omitempty"`
+}
+
+type rpcDataPlaneRequest struct {
+	pluginapi.DataPlaneRequest
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type rpcDataPlaneRegistrationResponse struct {
+	Routes []pluginapi.DataPlaneRoute `json:"routes,omitempty"`
 }
 
 type rpcQuotaFetchRequest struct {
@@ -348,8 +358,8 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		UsagePlugin:                              caps.UsagePlugin != nil,
 		CommandLinePlugin:                        caps.CommandLinePlugin != nil,
 		ManagementAPI:                            caps.ManagementAPI != nil,
-		QuotaProvider:                            caps.QuotaProvider != nil,
-	}
+		DataPlaneAPI:                             caps.DataPlaneAPI != nil,
+		QuotaProvider:                            caps.QuotaProvider != nil}
 }
 
 func marshalRPCResult(v any) ([]byte, error) {
