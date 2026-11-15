@@ -235,6 +235,7 @@ func (s *Server) refreshPluginManagementRoutes() {
 		return
 	}
 	s.pluginHost.RegisterManagementRoutes(context.Background(), s.registeredManagementRouteKeys())
+	s.pluginHost.RegisterDataPlaneRoutes(context.Background(), s.nativeRoutePatterns())
 }
 
 // RefreshPluginManagementRoutes rebuilds plugin-owned Management API routes.
@@ -260,6 +261,10 @@ func (s *Server) pluginManagementNoRoute(c *gin.Context) {
 		if c != nil {
 			c.AbortWithStatus(http.StatusNotFound)
 		}
+		return
+	}
+	if s.pluginHost != nil && serveDataPlaneNoRoute(c, s.pluginHost, AuthMiddleware(s.accessManager)) {
+		c.Abort()
 		return
 	}
 	path := c.Request.URL.Path
