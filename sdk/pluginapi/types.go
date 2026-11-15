@@ -180,6 +180,8 @@ type Capabilities struct {
 	CommandLinePlugin CommandLinePlugin
 	// ManagementAPI declares plugin-owned diagnostic Management API and resource routes.
 	ManagementAPI ManagementAPI
+	// DataPlaneAPI declares plugin-owned public data-plane routes.
+	DataPlaneAPI DataPlaneAPI
 	// QuotaProvider surfaces credential quota and billing information for management clients.
 	QuotaProvider QuotaProvider
 }
@@ -2020,6 +2022,48 @@ type ManagementResponse struct {
 	// On schema_version < 6, JSON response string values are HTML-escaped for legacy compatibility.
 	Body []byte
 }
+
+// DataPlaneAPI declares plugin-owned public data-plane routes.
+type DataPlaneAPI interface {
+	RegisterDataPlane(context.Context, DataPlaneRegistrationRequest) (DataPlaneRegistrationResponse, error)
+}
+
+// DataPlaneRegistrationRequest carries host context for public data-plane registration.
+type DataPlaneRegistrationRequest struct {
+	// Plugin is the metadata of the plugin being registered.
+	Plugin Metadata
+	// BasePath is the public data-plane prefix plugins may register under.
+	BasePath string
+}
+
+// DataPlaneRegistrationResponse lists plugin-owned public data-plane routes.
+type DataPlaneRegistrationResponse struct {
+	// Routes contains the exact data-plane routes to expose.
+	Routes []DataPlaneRoute
+}
+
+// DataPlaneRoute describes one plugin-owned public data-plane route.
+type DataPlaneRoute struct {
+	// Method is the HTTP method, for example GET or POST.
+	Method string
+	// Path is the exact path to expose.
+	Path string
+	// Handler processes matching data-plane requests.
+	Handler DataPlaneHandler
+}
+
+// DataPlaneHandler handles one plugin-owned public data-plane route.
+type DataPlaneHandler interface {
+	HandleDataPlane(context.Context, DataPlaneRequest) (DataPlaneResponse, error)
+}
+
+// DataPlaneRequest describes a public data-plane request.
+// It shares the Management API request transport contract.
+type DataPlaneRequest = ManagementRequest
+
+// DataPlaneResponse describes a public data-plane response.
+// It shares the Management API response transport contract.
+type DataPlaneResponse = ManagementResponse
 
 // UsageRecord describes request usage and billing metadata.
 type UsageRecord struct {
