@@ -126,6 +126,64 @@ func TestHostHTTPDoCallbackRestoresRegisteredRequestContext(t *testing.T) {
 	}
 }
 
+func TestHostHTTPDoIsCanceledWhenInboundRequestContextIsCanceled(t *testing.T) {
+	requestStarted := make(chan struct{})
+	requestCanceled := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(requestStarted)
+		select {
+		case <-r.Context().Done():
+			close(requestCanceled)
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	host := New()
+	inboundCtx, cancelInbound := context.WithCancel(context.Background())
+	callbackID, closeCallback := host.openCallbackContext(inboundCtx)
+	defer closeCallback()
+
+	rawRequest, errMarshal := json.Marshal(rpcHostHTTPRequest{
+		HostCallbackID: callbackID,
+		Method:         http.MethodGet,
+		URL:            server.URL,
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal request: %v", errMarshal)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, errCall := host.callFromPlugin(context.Background(), pluginabi.MethodHostHTTPDo, rawRequest)
+		done <- errCall
+	}()
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request did not start")
+	}
+
+	// Cancel only the inbound request context; the callback scope stays open
+	// until the plugin handler returns. An active host.http.do must follow the
+	// inbound request rather than outliving it.
+	cancelInbound()
+	select {
+	case <-requestCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inbound request cancellation did not cancel the host.http.do upstream request")
+	}
+	select {
+	case errCall := <-done:
+		if !errors.Is(errCall, context.Canceled) {
+			t.Fatalf("host.http.do error = %v, want context.Canceled", errCall)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("host.http.do did not return after inbound request cancellation")
+	}
+}
+
 func TestHostHTTPDoStreamCallbackReturnsBeforeUpstreamCompletes(t *testing.T) {
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
