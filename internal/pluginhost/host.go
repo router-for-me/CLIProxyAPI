@@ -139,6 +139,7 @@ type Host struct {
 	managementRoutes                   map[string]managementRouteRecord
 	reservedManagementRoutes           map[string]struct{}
 	resourceRoutes                     map[string]resourceRouteRecord
+	dataPlaneRoutes                    map[string]dataPlaneRouteRecord
 	managementRebuildSeq               uint64
 	streams                            *streamBridge
 	httpStreams                        *hostHTTPStreamBridge
@@ -201,6 +202,7 @@ func New() *Host {
 		managementRoutes:                   make(map[string]managementRouteRecord),
 		reservedManagementRoutes:           make(map[string]struct{}),
 		resourceRoutes:                     make(map[string]resourceRouteRecord),
+		dataPlaneRoutes:                    make(map[string]dataPlaneRouteRecord),
 		streams:                            newStreamBridge(),
 		httpStreams:                        newHostHTTPStreamBridge(),
 		httpOperations:                     newHostHTTPOperationBridge(),
@@ -325,6 +327,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		h.managementRebuildSeq++
 		h.managementRoutes = make(map[string]managementRouteRecord)
 		h.resourceRoutes = make(map[string]resourceRouteRecord)
+		h.dataPlaneRoutes = make(map[string]dataPlaneRouteRecord)
 		h.rebuildActivePluginMapsLocked(nil)
 		h.snapshot.Store(emptySnapshot())
 		h.mu.Unlock()
@@ -1037,6 +1040,7 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.managementRebuildSeq++
 	h.managementRoutes = make(map[string]managementRouteRecord)
 	h.resourceRoutes = make(map[string]resourceRouteRecord)
+	h.dataPlaneRoutes = make(map[string]dataPlaneRouteRecord)
 	h.pluginFileVersions = make(map[string]string)
 	h.activePluginVersions = make(map[string]string)
 	h.activePluginPaths = make(map[string]string)
@@ -1211,6 +1215,11 @@ func (h *Host) removePluginRuntimeStateLocked(id string) {
 	for key, record := range h.resourceRoutes {
 		if record.pluginID == id {
 			delete(h.resourceRoutes, key)
+		}
+	}
+	for key, record := range h.dataPlaneRoutes {
+		if record.pluginID == id {
+			delete(h.dataPlaneRoutes, key)
 		}
 	}
 	for name, record := range h.commandLineFlags {
