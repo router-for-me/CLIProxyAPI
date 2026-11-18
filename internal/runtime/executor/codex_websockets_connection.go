@@ -35,6 +35,16 @@ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *
 	dialer := newProxyAwareWebsocketDialer(ctx, e.cfg, auth)
 	dialer.HandshakeTimeout = codexResponsesWebsocketHandshakeTO
 	dialer.EnableCompression = true
+	dialTransport := dialer.NetDialContext
+	var activity *helps.WebsocketActivityConn
+	dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		raw, err := dialTransport(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		activity = helps.NewWebsocketActivityConn(raw)
+		return activity, nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -44,6 +54,7 @@ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *
 	}
 	closer := newWebsocketConnectionCloser(conn)
 	if conn != nil {
+		activity.Start(codexResponsesWebsocketIdleTimeout, 10*time.Second)
 		enabled := e.cfg == nil || e.cfg.Codex.WebsocketCompressionEnabled()
 		conn.EnableWriteCompression(enabled)
 		if enabled {
@@ -203,7 +214,9 @@ func readCodexWebsocketMessage(ctx context.Context, sess *codexWebsocketSession,
 		if conn == nil {
 			return 0, nil, fmt.Errorf("codex websockets executor: websocket conn is nil")
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+		if helps.WebsocketActivity(conn) == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+		}
 		msgType, payload, errRead := conn.ReadMessage()
 		return msgType, payload, errRead
 	}

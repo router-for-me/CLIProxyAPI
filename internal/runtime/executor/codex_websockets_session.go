@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -324,23 +325,28 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 	s.resetTerminalError(conn)
 	s.resetUpstreamDisconnectError(conn)
 	conn.SetPingHandler(func(appData string) error {
-		sessionID := ""
-		if s != nil {
-			sessionID = s.sessionID
-		}
-		sessionKind := sessionObjectKind(s)
-		log.Debugf("codex websockets: upstream ping received session=%s session_object=%s ping_bytes=%d", sessionID, sessionKind, len(appData))
-		log.Debugf("codex websockets: upstream pong write started session=%s session_object=%s", sessionID, sessionKind)
-		start := time.Now()
-		// Gorilla websocket allows concurrent WriteControl with WriteMessage.
-		// Avoid writeMu here so keepalive pongs are not starved by long payload writes.
-		errPong := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
-		if errPong != nil {
-			log.Warnf("codex websockets: upstream pong write failed session=%s session_object=%s duration=%v err=%v", sessionID, sessionKind, time.Since(start), errPong)
-		} else {
-			log.Debugf("codex websockets: upstream pong replied session=%s session_object=%s duration=%v", sessionID, sessionKind, time.Since(start))
-		}
-		return errPong
+		return helps.WriteWebsocketPong(conn, func() error {
+			sessionID := ""
+			if s != nil {
+				sessionID = s.sessionID
+			}
+			sessionKind := sessionObjectKind(s)
+			log.Debugf("codex websockets: upstream ping received session=%s session_object=%s ping_bytes=%d", sessionID, sessionKind, len(appData))
+			log.Debugf("codex websockets: upstream pong write started session=%s session_object=%s", sessionID, sessionKind)
+			start := time.Now()
+			// Gorilla websocket allows concurrent WriteControl with WriteMessage.
+			// Avoid writeMu here so keepalive pongs are not starved by long payload writes.
+			// A stalled data frame holds Gorilla's internal write lock. Do not turn
+			// that backpressure into a fatal heartbeat timeout; closing the connection
+			// still releases both writes. The transport enforces activity-based expiry.
+			errPong := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
+			if errPong != nil {
+				log.Warnf("codex websockets: upstream pong write failed session=%s session_object=%s duration=%v err=%v", sessionID, sessionKind, time.Since(start), errPong)
+			} else {
+				log.Debugf("codex websockets: upstream pong replied session=%s session_object=%s duration=%v", sessionID, sessionKind, time.Since(start))
+			}
+			return errPong
+		})
 	})
 	defaultCloseHandler := conn.CloseHandler()
 	conn.SetCloseHandler(func(code int, text string) error {
@@ -550,16 +556,20 @@ func configureRawCodexWebsocketConn(conn *websocket.Conn, authID string, wsURL s
 		return
 	}
 	conn.SetPingHandler(func(appData string) error {
-		log.Debugf("codex websockets: upstream ping received session= session_object=none ping_bytes=%d", len(appData))
-		log.Debugf("codex websockets: upstream pong write started session= session_object=none")
-		start := time.Now()
-		errPong := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
-		if errPong != nil {
-			log.Warnf("codex websockets: upstream pong write failed session= session_object=none duration=%v err=%v", time.Since(start), errPong)
-		} else {
-			log.Debugf("codex websockets: upstream pong replied session= session_object=none duration=%v", time.Since(start))
-		}
-		return errPong
+		return helps.WriteWebsocketPong(conn, func() error {
+			log.Debugf("codex websockets: upstream ping received session= session_object=none ping_bytes=%d", len(appData))
+			log.Debugf("codex websockets: upstream pong write started session= session_object=none")
+			start := time.Now()
+			// Match persistent sessions: wait through upload backpressure until the
+			// write can proceed or the connection is closed by its lifecycle owner.
+			errPong := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
+			if errPong != nil {
+				log.Warnf("codex websockets: upstream pong write failed session= session_object=none duration=%v err=%v", time.Since(start), errPong)
+			} else {
+				log.Debugf("codex websockets: upstream pong replied session= session_object=none duration=%v", time.Since(start))
+			}
+			return errPong
+		})
 	})
 }
 
@@ -791,7 +801,9 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 		return
 	}
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+		if helps.WebsocketActivity(conn) == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+		}
 		msgType, payload, errRead := conn.ReadMessage()
 		if errRead != nil {
 			sess.connMu.Lock()
