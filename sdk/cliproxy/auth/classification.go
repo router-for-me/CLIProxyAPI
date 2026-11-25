@@ -20,6 +20,8 @@ const (
 	AttributeCodexDisableImageGeneration = "codex_disable_image_generation"
 	AttributeConfigIndex                 = "config_index"
 	AttributePath                        = "path"
+	AttributeProviderKey                 = "provider_key"
+	AttributeProviderName                = "provider_name"
 	AttributeRuntimeOnly                 = "runtime_only"
 	AttributeSource                      = "source"
 	AttributeSourceBackend               = "source_backend"

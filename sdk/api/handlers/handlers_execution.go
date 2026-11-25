@@ -52,6 +52,11 @@ func (h *BaseAPIHandler) executeWithAuthManager(ctx context.Context, handlerType
 
 func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entryProtocol, exitProtocol, modelName string, rawJSON []byte, alt string, allowImageModel bool, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
 	originalRequestedModel := modelName
+	// Bind before the model router runs: an RPC router can call back into the
+	// model pipeline, and those nested calls must share this request's budget.
+	if h.AuthManager != nil {
+		ctx = h.AuthManager.WithProviderAttemptBudget(ctx)
+	}
 	// Speech-only models are reachable solely through the speech entry protocol.
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
 	var routeDecision modelRouteDecision
@@ -64,6 +69,12 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errMsg
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		// A plugin executor may call back into the model pipeline several times for
+		// one request; bind the provider budget here so nested calls share it, the
+		// same way the streaming path does.
+		if h.AuthManager != nil {
+			ctx = h.AuthManager.WithProviderAttemptBudget(ctx)
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	var providers []string
@@ -136,6 +147,11 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		}
 		grant.request, grant.options, grant.lifecycle = req, opts, lifecycle
 		execOptions.homeLocalExecutor = grant
+		if h.AuthManager != nil {
+			// A Home-local plugin can call back into the model pipeline more than
+			// once; bind the budget so nested calls share one allowance.
+			ctx = h.AuthManager.WithProviderAttemptBudget(ctx)
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
 	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
@@ -163,12 +179,22 @@ func (h *BaseAPIHandler) ExecuteCountWithAuthManager(ctx context.Context, handle
 }
 
 func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
+	if h.AuthManager != nil {
+		// Same reason as the non-stream entry: routers and plugins may call back
+		// into the pipeline before the executor branch is reached.
+		ctx = h.AuthManager.WithProviderAttemptBudget(ctx)
+	}
 	originalRequestedModel := modelName
 	var routeDecision modelRouteDecision
 	if !h.isHomeLocalExecutorModel(modelName) {
 		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, false, alt, execOptions)
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if h.AuthManager != nil {
+			// Count-token plugins may call back into the model pipeline more than
+			// once; bind the provider budget so nested calls share it.
+			ctx = h.AuthManager.WithProviderAttemptBudget(ctx)
+		}
 		return h.countWithPluginExecutor(ctx, handlerType, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions, ctx)
@@ -229,6 +255,9 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	if grant != nil {
 		grant.request, grant.options, grant.lifecycle = req, opts, lifecycle
 		execOptions.homeLocalExecutor = grant
+		if h.AuthManager != nil {
+			ctx = h.AuthManager.WithProviderAttemptBudget(ctx)
+		}
 		return h.countWithPluginExecutor(ctx, handlerType, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
