@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -32,22 +31,55 @@ func TestIssue6825StreamToolIndicesAcrossChunks(t *testing.T) {
 		`{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_time","args":{"tz":"America/Santiago"}}},{"functionCall":{"name":"get_time","args":{"tz":"Asia/Tokyo"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}}`,
 	}
 	var param any
-	var indices []int64
-	var arguments []string
+	var calls []issue6825ToolCall
 	for _, chunk := range chunks {
 		for _, out := range sdktranslator.TranslateStream(context.Background(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI, "gemini-3-flash", original, translated, []byte(chunk), &param) {
-			for _, call := range ojson.GetBytes(out, "choices.0.delta.tool_calls").Array() {
-				indices = append(indices, call.Get("index").Int())
-				arguments = append(arguments, call.Get("function.arguments").String())
-			}
+			calls = mergeIssue6825ToolCallDeltas(t, calls, ojson.GetBytes(out, "choices.0.delta.tool_calls"))
 		}
 	}
-	if want := []int64{0, 1, 2}; !reflect.DeepEqual(indices, want) {
-		t.Errorf("stream tool indices = %v, want %v; clients must not merge distinct calls", indices, want)
+	wantArguments := []string{`{"tz":"UTC"}`, `{"tz":"America/Santiago"}`, `{"tz":"Asia/Tokyo"}`}
+	if len(calls) != len(wantArguments) {
+		t.Fatalf("stream tool call count = %d, want %d; clients must not merge distinct calls", len(calls), len(wantArguments))
 	}
-	if want := []string{`{"tz":"UTC"}`, `{"tz":"America/Santiago"}`, `{"tz":"Asia/Tokyo"}`}; !reflect.DeepEqual(arguments, want) {
-		t.Errorf("tool arguments = %v, want %v", arguments, want)
+	for index, want := range wantArguments {
+		if got := calls[index].Function.Arguments; got != want {
+			t.Errorf("tool %d arguments = %q, want %q", index, got, want)
+		}
 	}
+}
+
+type issue6825ToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+func mergeIssue6825ToolCallDeltas(t *testing.T, calls []issue6825ToolCall, deltas ojson.Result) []issue6825ToolCall {
+	t.Helper()
+	for _, delta := range deltas.Array() {
+		indexValue := delta.Get("index")
+		index := indexValue.Int()
+		if indexValue.Type != ojson.Number || index < 0 || index > int64(len(calls)) {
+			t.Fatalf("invalid tool call index in delta: %s", delta.Raw)
+		}
+		id := delta.Get("id").String()
+		name := delta.Get("function.name").String()
+		if index == int64(len(calls)) {
+			if id == "" || name == "" {
+				t.Fatalf("missing ID or name in first delta for tool %d: %s", index, delta.Raw)
+			}
+			call := issue6825ToolCall{ID: id, Type: delta.Get("type").String()}
+			call.Function.Name = name
+			calls = append(calls, call)
+		} else if id != "" || name != "" {
+			t.Fatalf("duplicate start delta for tool %d: %s", index, delta.Raw)
+		}
+		calls[index].Function.Arguments += delta.Get("function.arguments").String()
+	}
+	return calls
 }
 
 // issue6825Conversation keeps translation, request preparation and replay real;
@@ -128,7 +160,7 @@ func (c *issue6825Conversation) callWithContext(ctx context.Context, payload []b
 		c.t.Fatalf("ExecuteStream: %v", errExecute)
 	}
 	message := []byte(`{"role":"assistant"}`)
-	var calls []map[string]any
+	var calls []issue6825ToolCall
 	var content, reasoning string
 	for chunk := range response.Chunks {
 		if chunk.Err != nil {
@@ -139,13 +171,7 @@ func (c *issue6825Conversation) callWithContext(ctx context.Context, payload []b
 			delta := ojson.GetBytes(line, "choices.0.delta")
 			content += delta.Get("content").String()
 			reasoning += delta.Get("reasoning_content").String()
-			for _, call := range delta.Get("tool_calls").Array() {
-				index := int(call.Get("index").Int())
-				if index != len(calls) {
-					c.t.Fatalf("unexpected new tool index %d, want %d", index, len(calls))
-				}
-				calls = append(calls, map[string]any{"id": call.Get("id").String(), "type": "function", "function": map[string]string{"name": call.Get("function.name").String(), "arguments": call.Get("function.arguments").String()}})
-			}
+			calls = mergeIssue6825ToolCallDeltas(c.t, calls, delta.Get("tool_calls"))
 		}
 	}
 	msgDoc := ojson.NewDoc(message)
