@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: router-for-me/CLIProxyAPI
+
 // Package handlers provides core API handler functionality for the CLI Proxy API server.
 // It includes common types, client management, load balancing, and error handling
 // shared across all API endpoint handlers (OpenAI, Claude, Gemini).
@@ -626,6 +629,15 @@ func (h *BaseAPIHandler) CurrentConfig() *config.SDKConfig {
 	cfg := h.Cfg
 	h.runtimeMu.RUnlock()
 	return cfg
+}
+
+// AuthConfigProvider exposes the auth manager as a config snapshot provider,
+// or nil when no manager is configured.
+func (h *BaseAPIHandler) AuthConfigProvider() util.AuthConfigProvider {
+	if h == nil || h.AuthManager == nil {
+		return nil
+	}
+	return h.AuthManager
 }
 
 // SetPluginHost configures the optional plugin interceptor host.

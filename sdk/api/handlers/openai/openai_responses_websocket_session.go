@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: router-for-me/CLIProxyAPI
+
 package openai
 
 import (
@@ -70,7 +73,7 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAvailableAuthsForModel(mod
 	if h == nil || h.AuthManager == nil {
 		return nil, ""
 	}
-	resolvedModelName := responsesWebsocketResolvedModelName(modelName)
+	resolvedModelName := h.responsesWebsocketResolvedModelName(modelName)
 	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
 	if len(providerSet) == 0 {
 		return nil, modelKey
@@ -139,11 +142,11 @@ func responsesWebsocketAuthSupportsIncrementalInput(auth *coreauth.Auth) bool {
 	return websocketUpstreamSupportsIncrementalInput(auth.Attributes, auth.Metadata)
 }
 
-func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool) bool {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool, provider util.AuthConfigProvider) bool {
 	if auth == nil {
 		return false
 	}
-	resolvedModelName := responsesWebsocketResolvedModelName(modelName)
+	resolvedModelName := responsesWebsocketResolvedModelNameWithProvider(modelName, provider)
 	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
 	now := time.Now()
 	if !homeRuntime {
@@ -159,16 +162,20 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(aut
 		responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 }
 
-func responsesWebsocketResolvedModelName(modelName string) string {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketResolvedModelName(modelName string) string {
+	return responsesWebsocketResolvedModelNameWithProvider(modelName, h.AuthConfigProvider())
+}
+
+func responsesWebsocketResolvedModelNameWithProvider(modelName string, provider util.AuthConfigProvider) string {
 	initialSuffix := thinking.ParseSuffix(modelName)
 	if initialSuffix.ModelName == "auto" {
-		resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+		resolvedBase := util.ResolveAutoModelWithConfig(initialSuffix.ModelName, provider)
 		if initialSuffix.HasSuffix {
 			return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
 		}
 		return resolvedBase
 	}
-	return util.ResolveAutoModel(modelName)
+	return util.ResolveAutoModelWithConfig(modelName, provider)
 }
 
 func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string]struct{}, string) {
