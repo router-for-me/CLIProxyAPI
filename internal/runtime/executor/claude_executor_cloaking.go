@@ -1337,7 +1337,7 @@ func checkSystemInstructionsWithSigningMode(payload []byte, strictMode bool, cch
 
 func checkSystemInstructionsWithSigningModeDoc(doc *ojson.Doc, strictMode bool, cchSigning bool, version, entrypoint, workload string, keepCallerSystemTopLevel ...bool) bool {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningModeAtDoc(doc, strictMode, cchSigning, version, entrypoint, workload, claudeCodeLocalDate(time.Now()), false, "", "", keepAtTopLevel, "")
+	return checkSystemInstructionsWithSigningModeAtDoc(doc, strictMode, cchSigning, version, entrypoint, workload, claudeCodeLocalDate(time.Now()), false, "", "", keepAtTopLevel, true, "")
 }
 
 // isClaudeFable51Model reports whether the model is specifically Fable 5.1 / Mythos 5.1,
@@ -1427,7 +1427,7 @@ func checkSystemInstructionsWithSigningModeAt(
 	turnOrigin ...string,
 ) []byte {
 	doc := ojson.NewDoc(payload)
-	if !checkSystemInstructionsWithSigningModeAtDoc(doc, strictMode, cchSigning, version, entrypoint, workload, currentDate, isSubagent, prevReq, promptID, keepCallerSystemTopLevel, turnOrigin...) {
+	if !checkSystemInstructionsWithSigningModeAtDoc(doc, strictMode, cchSigning, version, entrypoint, workload, currentDate, isSubagent, prevReq, promptID, keepCallerSystemTopLevel, true, turnOrigin...) {
 		return payload
 	}
 	return doc.Bytes()
@@ -1442,6 +1442,7 @@ func checkSystemInstructionsWithSigningModeAtDoc(
 	isSubagent bool,
 	prevReq, promptID string,
 	keepCallerSystemTopLevel bool,
+	keepClassifierShape bool,
 	turnOrigin ...string,
 ) bool {
 	return checkSystemInstructionsWithOptionsDoc(
@@ -1456,6 +1457,7 @@ func checkSystemInstructionsWithSigningModeAtDoc(
 		prevReq,
 		promptID,
 		keepCallerSystemTopLevel,
+		keepClassifierShape,
 		nil,
 		turnOrigin...,
 	)
@@ -1470,6 +1472,7 @@ func checkSystemInstructionsWithOptionsDoc(
 	isSubagent bool,
 	prevReq, promptID string,
 	keepCallerSystemTopLevel bool,
+	keepClassifierShape bool,
 	systemPromptPrefixBlocks []string,
 	turnOrigin ...string,
 ) bool {
@@ -1495,6 +1498,7 @@ func checkSystemInstructionsWithOptionsDoc(
 		false,
 		keepCallerSystemTopLevel,
 		false,
+		keepClassifierShape,
 		systemPromptPrefixBlocks,
 		explicitFlag,
 	)
@@ -1512,6 +1516,7 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 	includeTurnCounters bool,
 	keepCallerSystemTopLevel bool,
 	callerSystemAsReminder bool,
+	keepClassifierShape bool,
 	systemPromptPrefixBlocks []string,
 	explicitFlag bool,
 ) bool {
@@ -1523,6 +1528,10 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 
 	billingText := generateBillingHeaderWithTurn(cchSigning, version, messageText, entrypoint, workload, isSubagent, prevReq, promptID, turnOrigin, promptIndex, turnIndex, includeTurnCounters)
 	billingBlock := buildTextBlock(billingText, nil)
+	if keepClassifierShape && !strictMode && helps.IsClaudeAutoModeClassifierRequest(system, doc.Get("messages")) {
+		keepClaudeClassifierSystemPromptDoc(doc, system, billingBlock)
+		return true
+	}
 
 	isExplicit := explicitFlag || isExplicitPromptCacheModeDoc(doc)
 	var agentCC *claudeCacheControl = &claudeCodeCacheControl
@@ -1819,6 +1828,49 @@ func validateClaudeCallerSystemBlocks(system ojson.Result) error {
 		return true
 	})
 	return blockErr
+}
+
+// keepClaudeClassifierSystemPromptDoc sends the auto-mode classifier in the shape
+// Claude Code itself uses: the billing header, then the caller's own system
+// blocks with their cache_control. It adds no CLI identity block, no
+// mid-conversation system turn, and no date reminder. The classifier's
+// messages are all user turns with the transcript last, so relocating its
+// system prompt would put the large stable prompt after the volatile
+// transcript and defeat prompt caching on every call.
+func keepClaudeClassifierSystemPromptDoc(doc *ojson.Doc, system ojson.Result, billingBlock string) {
+	blocks := []string{billingBlock}
+	if system.Type == ojson.String {
+		if text := system.String(); strings.TrimSpace(text) != "" && !util.IsClaudeCodeAttributionSystemText(text) {
+			blocks = append(blocks, buildTextBlock(text, nil))
+		}
+	}
+	system.ForEach(func(_, part ojson.Result) bool {
+		text := part.Get("text").String()
+		if part.Get("type").String() == "text" && strings.TrimSpace(text) != "" && !util.IsClaudeCodeAttributionSystemText(text) {
+			blocks = append(blocks, part.Raw)
+		}
+		return true
+	})
+	_ = doc.SetRawBytes("system", []byte("["+strings.Join(blocks, ",")+"]"))
+}
+
+// claudeSystemTextRewrittenBy reports whether the sensitive-word rules would
+// change any system text. The classifier keeps its own prompt shape only when
+// that prompt reaches Anthropic unchanged; otherwise it takes the normal path.
+func claudeSystemTextRewrittenBy(system ojson.Result, matcher *helps.SensitiveWordMatcher) bool {
+	if matcher == nil {
+		return false
+	}
+	if system.Type == ojson.String {
+		return matcher.ObfuscateText(system.String()) != system.String()
+	}
+	rewritten := false
+	system.ForEach(func(_, part ojson.Result) bool {
+		text := part.Get("text").String()
+		rewritten = part.Get("type").String() == "text" && !util.IsClaudeCodeAttributionSystemText(text) && matcher.ObfuscateText(text) != text
+		return !rewritten
+	})
+	return rewritten
 }
 
 func collectForwardedClaudeSystemPromptBlocks(system ojson.Result) []string {
@@ -3793,6 +3845,10 @@ func applyCloakingInternalDoc(
 		includeTurnCounters,
 		!policy.OAuth, // OAuth top-level caller prompts trigger Anthropic's third-party classifier (#6432).
 		settings.callerSystemAsReminder,
+		// The classifier keeps its own prompt shape only when cloaking would
+		// send its system text unchanged: no configured prefix and no
+		// sensitive-word rewrite.
+		len(prefixBlocks) == 0 && !claudeSystemTextRewrittenBy(doc.Get("system"), settings.buildSensitiveWordMatcher()),
 		prefixBlocks,
 		isExplicit,
 	)
