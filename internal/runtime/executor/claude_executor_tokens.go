@@ -217,8 +217,17 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 				return cliproxyexecutor.Response{}, errSystem
 			}
 		}
-		relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc, settings.strictMode, explicitCacheMode, !policy.OAuth, settings.callerSystemAsReminder)
-		if matcher := settings.buildSensitiveWordMatcher(); matcher != nil {
+		matcher := settings.buildSensitiveWordMatcher()
+		if claudeKeepsClassifierShapeDoc(doc, settings.strictMode, matcher) {
+			// Count the classifier in the shape the Messages path sends it.
+			_ = doc.SetRawBytes("system", []byte("["+strings.Join(claudeClassifierSystemBlocks(doc.Get("system")), ",")+"]"))
+			// count_tokens sends no extended-cache-ttl beta, and a ttl does not
+			// change the count.
+			stripClaudeCacheControlTTLDoc(doc)
+		} else {
+			relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc, settings.strictMode, explicitCacheMode, !policy.OAuth, settings.callerSystemAsReminder)
+		}
+		if matcher != nil {
 			helps.ObfuscateSensitiveWordsDoc(doc, matcher)
 		}
 	} else if policy.Uncloak {
