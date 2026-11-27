@@ -530,7 +530,10 @@ func (h *ClaudeCodeAPIHandler) forwardClaudeStreamWithState(c *gin.Context, flus
 			}
 			state.ensureSSEEventBoundary(c.Writer)
 
-			errorBytes, _ := json.Marshal(h.toClaudeError(errMsg))
+			errorBytes, errMarshal := json.Marshal(h.toClaudeError(errMsg))
+			if errMarshal != nil {
+				errorBytes = []byte(claudeFallbackErrorBody)
+			}
 			_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errorBytes)
 		},
 		CloseError: func() *interfaces.ErrorMessage {
@@ -626,7 +629,7 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 			Details: claudeErrorDetailsFromText(errText),
 		},
 	}
-	if clienterror.IsClaudeThreadNotFound(status, errors.New(errText)) && !ojson.GetBytes(response.Error.Details, "error_code").Exists() {
+	if clienterror.IsClaudeThreadNotFound(status, errors.New(errText)) && !hasClaudeErrorCode(response.Error.Details) {
 		details := []byte(response.Error.Details)
 		if len(details) == 0 {
 			details = []byte("{}")
@@ -638,6 +641,13 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 	}
 	return response
 }
+
+func hasClaudeErrorCode(details json.RawMessage) bool {
+	code := ojson.GetBytes(details, "error_code")
+	return code.Type == ojson.String && strings.TrimSpace(code.String()) != ""
+}
+
+const claudeFallbackErrorBody = `{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`
 
 func hasResponseBody(err error) bool {
 	if err == nil {
@@ -726,7 +736,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 
 	body, err := json.Marshal(h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter))
 	if err != nil {
-		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
+		body = []byte(claudeFallbackErrorBody)
 	}
 	appendClaudeAPIResponse(c, body)
 	if !c.Writer.Written() {
@@ -787,7 +797,10 @@ func claudeErrorDetailFromText(status int, errText string) (string, string) {
 // claudeErrorDetailsFromText returns the upstream error.details object, if any.
 func claudeErrorDetailsFromText(errText string) json.RawMessage {
 	details := ojson.Get(strings.TrimSpace(errText), "error.details")
-	if !details.IsObject() {
+	// Get can return an object for malformed input, and json.Marshal rejects
+	// raw values that json.Valid rejects (including its depth limit, which
+	// ojson.Valid does not enforce). A rejected value would erase the envelope.
+	if !details.IsObject() || !json.Valid([]byte(details.Raw)) {
 		return nil
 	}
 	return json.RawMessage(details.Raw)
