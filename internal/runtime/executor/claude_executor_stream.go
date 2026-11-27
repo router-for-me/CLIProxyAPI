@@ -215,7 +215,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	// probes omit both 1h cache and extended-cache-ttl.
 	isSubagent := isClaudeSubagentRequestDoc(incomingHeaders, doc)
 	subagent1h := isSubagent && claudeSubagentRequests1hDoc(incomingHeaders, doc)
-	nativeMain1h := claudeNativeMainCacheTTL1h(e.cfg, fp, claudeCodeDetection, isSubagent, isProbeOrHelper)
+	nativeMain1h := claudeNativeMainCacheTTL1h(ctx, e.cfg, auth, baseURL, incomingHeaders, fp, claudeCodeDetection, isSubagent, isProbeOrHelper)
 	applyClaudeCacheControlTTLPolicyDoc(doc, cpaOwnsCacheControl, cloaked, fp, wireSettings, isSubagent, subagent1h, isProbeOrHelper, explicitCacheMode, preEvictHas5m, preEvictHas1h, nativeMain1h)
 
 	// Normalize TTL values to prevent ordering violations under prompt-caching-scope-2026-01-05.
