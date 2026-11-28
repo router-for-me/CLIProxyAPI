@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
@@ -384,11 +385,11 @@ func (o *CodexAuth) RefreshSIWCTokensWithRetry(ctx context.Context, refreshToken
 			return nil, errRefresh
 		}
 		if isNonRetryableRefreshErr(errRefresh) {
-			log.Warnf("SIWC token refresh attempt %d failed with non-retryable error: %v", attempt+1, errRefresh)
+			log.WithField("provider", "codex").Debugf("SIWC token refresh attempt %d failed with non-retryable error: %s", attempt+1, logging.SafeErrorDiagnostic(errRefresh))
 			return nil, errRefresh
 		}
 		lastErr = errRefresh
-		log.Warnf("SIWC token refresh attempt %d failed: %v", attempt+1, errRefresh)
+		log.WithField("provider", "codex").Debugf("SIWC token refresh attempt %d failed: %s", attempt+1, logging.SafeErrorDiagnostic(errRefresh))
 	}
 	return nil, fmt.Errorf("SIWC token refresh failed after %d attempts: %w", maxRetries, lastErr)
 }
