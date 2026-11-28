@@ -15,6 +15,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -1564,10 +1565,10 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	if alreadyTried || !authHasRefreshCredential(auth) || hasUnauthorizedAuthFailure(auth) {
 		return auth, false
 	}
-	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
+	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", sanitizeProviderForLog(auth.Provider), authFileLabelForLog(auth))
 	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
 	if errRefresh != nil || refreshed == nil {
-		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
+		log.Debugf("credential refresh before fallback failed for %s (%s): %s", sanitizeProviderForLog(auth.Provider), authFileLabelForLog(auth), internallogging.SafeErrorDiagnostic(errRefresh))
 		return auth, false
 	}
 	if failedToken != "" && authAccessTokenForRequest(ctx, refreshed, clientHeaders...) == failedToken && (refreshed.RejectedAccessToken == failedToken || refreshed.RejectedSIWCAccessToken == failedToken) {
@@ -1652,6 +1653,54 @@ var (
 	errVerifyCredentialRemoved    = errors.New("credential removed before or during refresh")
 	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
 )
+
+func recordTerminalRefreshWarn(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	warnKey := auth.RejectedRefreshToken + "|" + auth.RejectedSIWCRefreshToken
+	if warnKey == "|" {
+		warnKey = "terminal"
+	}
+	if auth.RenewalWarnedRefreshToken == warnKey {
+		return false
+	}
+	auth.RenewalWarnedRefreshToken = warnKey
+	return true
+}
+
+func logCredentialRefreshFailure(auth *Auth, err error, message string) {
+	if err == nil {
+		return
+	}
+	provider := "unknown"
+	authFile := "unknown"
+	authIndex := ""
+	if auth != nil {
+		provider = sanitizeProviderForLog(auth.Provider)
+		if base := AuthFileBasename(auth); base != "" {
+			authFile = base
+		} else if idx := strings.TrimSpace(auth.Index); idx != "" && !containsASCIIControl(idx) {
+			authIndex = idx
+		}
+	}
+	diagnostic := internallogging.SafeErrorDiagnostic(err)
+	if diagnostic == "" {
+		diagnostic = "unknown"
+	}
+	fields := log.Fields{
+		"provider":   provider,
+		"auth_file":  authFile,
+		"diagnostic": diagnostic,
+	}
+	if authIndex != "" {
+		fields["auth_index"] = authIndex
+	}
+	if message == "" {
+		message = "credential refresh failed"
+	}
+	log.WithFields(fields).Warn(message)
+}
 
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
 	return m.refreshAuthForRequestAtVersion(ctx, id, failedAccessToken, registrationEpoch, 0)
@@ -1906,13 +1955,19 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			}
 		}
 	}
-	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
+	if err != nil {
+		log.Debugf("refreshed %s (%s): %s", sanitizeProviderForLog(auth.Provider), authFileLabelForLog(auth), internallogging.SafeErrorDiagnostic(err))
+	} else {
+		log.Debugf("refreshed %s (%s)", sanitizeProviderForLog(auth.Provider), authFileLabelForLog(auth))
+	}
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)
 		shouldReschedule := false
 		isDisabled := false
 		shouldUnschedule := false
+		var warnAuth *Auth
+		warnMessage := ""
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil {
 			if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
@@ -1991,6 +2046,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 				current.RefreshFailures = 0
 				current.StatusMessage = "disabled (invalid grant)"
 				shouldUnschedule = true
+				if recordTerminalRefreshWarn(current) {
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed"
+				}
 			} else if isDisabled && terminalRefresh {
 				current.Unavailable = true
 				current.Status = StatusDisabled
@@ -2012,6 +2071,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 				} else {
 					current.NextRefreshAfter = time.Time{}
 					shouldUnschedule = true
+				}
+				if recordTerminalRefreshWarn(current) {
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed"
 				}
 			} else if isDisabled {
 				current.Unavailable = true
@@ -2037,6 +2100,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 					current.StatusMessage = "unauthorized (refresh token invalid)"
 				}
 				shouldUnschedule = true
+				if recordTerminalRefreshWarn(current) {
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed"
+				}
 			} else if !hasValidAccessToken || accessTokenRejected {
 				current.Unavailable = true
 				current.Status = StatusError
@@ -2061,16 +2128,24 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 						}
 						shouldUnschedule = true
 					}
+					if recordTerminalRefreshWarn(current) {
+						warnAuth = current.Clone()
+						warnMessage = "credential refresh failed"
+					}
 				} else if invalidGrant {
 					current.RefreshFailures++
 					current.NextRefreshAfter = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
 					current.StatusMessage = "invalid grant (retrying)"
 					shouldReschedule = true
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed"
 				} else {
 					current.RefreshFailures = 0
 					current.NextRefreshAfter = now.Add(refreshFailureBackoff)
 					current.StatusMessage = "token expired"
 					shouldReschedule = true
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed"
 				}
 			} else if terminalRefresh {
 				// Access token remains valid, but refresh grant was terminally rejected.
@@ -2087,13 +2162,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 					current.NextRefreshAfter = time.Time{}
 					shouldUnschedule = true
 				}
-				warnKey := current.RejectedRefreshToken + "|" + current.RejectedSIWCRefreshToken
-				if warnKey == "|" {
-					warnKey = "terminal"
-				}
-				if !current.Unavailable && current.RenewalWarnedRefreshToken != warnKey {
-					current.RenewalWarnedRefreshToken = warnKey
-					log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
+				if !current.Unavailable && recordTerminalRefreshWarn(current) {
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed; retaining active credential as access token is unexpired"
 				}
 			} else {
 				// Access token remains valid. Preserve current in-flight/cooldown status without overwrite.
@@ -2111,7 +2182,8 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 				shouldReschedule = true
 
 				if !current.Unavailable {
-					log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
+					warnAuth = current.Clone()
+					warnMessage = "credential refresh failed; retaining active credential as access token is unexpired"
 				}
 			}
 			m.auths[id] = current
@@ -2123,6 +2195,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			}
 		}
 		m.mu.Unlock()
+		if warnMessage != "" {
+			logCredentialRefreshFailure(warnAuth, err, warnMessage)
+		}
 		if shouldReschedule {
 			m.queueRefreshReschedule(id)
 		} else if shouldUnschedule {
