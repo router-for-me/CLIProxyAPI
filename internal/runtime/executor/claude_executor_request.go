@@ -1885,6 +1885,9 @@ type claudeMCPAliasOptions struct {
 	// declarations keep their client names, but a thread continued from a
 	// message that was sent with aliases keeps using that thread's aliases.
 	keepThreadAliasesOnly bool
+	// noNewAliases keeps client tool names but still normalizes typed custom
+	// tools, which upstream does not accept with their client type.
+	noNewAliases bool
 }
 
 func resolveClaudeMCPAliasOptions(ctx context.Context, metadataSets ...map[string]any) claudeMCPAliasOptions {
@@ -2007,7 +2010,7 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 				passthroughMCPTools = append(passthroughMCPTools, name)
 				return true
 			}
-			if _, exists := forwardMap[name]; exists {
+			if _, exists := forwardMap[name]; exists || mcpAliases.noNewAliases {
 				return true
 			}
 			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
@@ -2293,7 +2296,7 @@ func remapOAuthToolNamesWithOptionsDoc(doc *ojson.Doc, mcpAliases claudeMCPAlias
 				passthroughMCPTools = append(passthroughMCPTools, name)
 				return true
 			}
-			if _, exists := forwardMap[name]; exists {
+			if _, exists := forwardMap[name]; exists || mcpAliases.noNewAliases {
 				return true
 			}
 			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
