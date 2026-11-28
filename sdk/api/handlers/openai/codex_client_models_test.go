@@ -133,6 +133,37 @@ func TestCodexClientModelsResponseClientVersionFiltering(t *testing.T) {
 	}
 }
 
+func TestCodexClientModelsResponseHidesDuplicateHydrogen(t *testing.T) {
+	const baseID = "gemini-4-hydrogen"
+	const legacyID = "gemini-4-hydrogen-xhigh"
+	const clientID = "codex-hydrogen-picker-test"
+	reg := registry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&config.SDKConfig{}, nil))
+	legacy := &registry.ModelInfo{ID: legacyID, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh"}}}
+
+	checkLegacyVisibility := func(want string) {
+		t.Helper()
+		for _, entry := range handler.codexClientModelsResponse("0.172.0")["models"].([]map[string]any) {
+			if entry["slug"] == legacyID {
+				if got := entry["visibility"]; got != want {
+					t.Errorf("legacy Hydrogen visibility = %v, want %s", got, want)
+				}
+				return
+			}
+		}
+		t.Error("legacy Hydrogen was removed from the Codex catalog")
+	}
+	reg.RegisterClient(clientID, "antigravity", []*registry.ModelInfo{legacy})
+	checkLegacyVisibility("list")
+	base := *legacy
+	base.ID = baseID
+	base.OAuthAlias = baseID
+	base.OAuthAliasSource = legacyID
+	reg.RegisterClient(clientID, "antigravity", []*registry.ModelInfo{legacy, &base})
+	checkLegacyVisibility("hide")
+}
+
 func TestOpenAIModels_DoesNotExposeMetadataModelID(t *testing.T) {
 	clientID := "openai-models-no-metadata-id-test"
 	modelRegistry := registry.GetGlobalRegistry()
