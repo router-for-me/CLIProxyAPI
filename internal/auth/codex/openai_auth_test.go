@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -343,6 +344,18 @@ func TestRefreshTokensWithRetry_TerminalGrantErrorsOnlyAttemptOnce(t *testing.T)
 			wantCalls:  1,
 		},
 		{
+			name:       "invalid_refresh_token_401",
+			statusCode: http.StatusUnauthorized,
+			body:       `{"error":{"message":"Could not validate your refresh token","code":"invalid_refresh_token"}}`,
+			wantCalls:  1,
+		},
+		{
+			name:       "invalid_refresh_token_400",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":{"message":"Could not validate your refresh token","code":"invalid_refresh_token"}}`,
+			wantCalls:  1,
+		},
+		{
 			name:       "unqualified_503_does_not_retry",
 			statusCode: http.StatusServiceUnavailable,
 			body:       `{"error":"service_unavailable"}`,
@@ -376,5 +389,42 @@ func TestRefreshTokensWithRetry_TerminalGrantErrorsOnlyAttemptOnce(t *testing.T)
 				t.Fatalf("%s: RefreshTokensWithRetry attempts = %d, want %d", tc.name, got, tc.wantCalls)
 			}
 		})
+	}
+}
+
+func TestRefreshRejectionCodePreservesInvalidRefreshToken(t *testing.T) {
+	resetCodexRefreshGroupForTest()
+	t.Cleanup(resetCodexRefreshGroupForTest)
+
+	errResp := errors.New(`token refresh failed with status 401: {"error":{"message":"Could not validate your refresh token","code":"invalid_refresh_token"}}`)
+	if got := refreshRejectionCode(errResp); got != "invalid_refresh_token" {
+		t.Fatalf("refreshRejectionCode() = %q, want invalid_refresh_token", got)
+	}
+
+	var calls int32
+	auth := &CodexAuth{
+		refreshJournal: &memoryRefreshJournal{},
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&calls, 1)
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Could not validate your refresh token","code":"invalid_refresh_token"}}`)),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		},
+	}
+
+	if _, errFirst := auth.RefreshTokens(context.Background(), "rt-journal-invalid"); errFirst == nil {
+		t.Fatal("expected first refresh call to fail")
+	}
+	_, errSecond := auth.RefreshTokens(context.Background(), "rt-journal-invalid")
+	if errSecond == nil || !strings.Contains(errSecond.Error(), "invalid_refresh_token") {
+		t.Fatalf("journaled replay error = %v, want invalid_refresh_token preserved", errSecond)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1", got)
 	}
 }

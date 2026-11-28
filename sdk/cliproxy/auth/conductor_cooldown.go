@@ -3652,6 +3652,7 @@ func isKnownSafeOAuthErrorCode(code string) bool {
 		"refresh_token_reused",
 		"refresh_token_expired",
 		"refresh_token_invalidated",
+		"invalid_refresh_token",
 		"token_revoked",
 		"invalid_grant",
 		"invalid_client",
@@ -3715,6 +3716,7 @@ func isTerminalRefreshGrantMessage(message string) bool {
 		// Anthropic returns {"error": "invalid_grant", "error_description": "Refresh token expired"}.
 		"refresh token expired",
 		"refresh_token_invalidated",
+		"invalid_refresh_token",
 		"token_revoked",
 		"invalid_client",
 	} {
@@ -3757,6 +3759,7 @@ func terminalRefreshErrorCode(message string, statusCode int) string {
 		"refresh_token_reused",
 		"refresh_token_expired",
 		"refresh_token_invalidated",
+		"invalid_refresh_token",
 		"token_revoked",
 		"invalid_client",
 	} {
