@@ -2161,6 +2161,9 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 	var reservedCallIDs map[string]struct{}
 	if parts := root.Get("candidates.0.content.parts"); parts.Exists() && parts.IsArray() {
 		parts.ForEach(func(_, p ojson.Result) bool {
+			if p.Get("thought").Bool() {
+				return true
+			}
 			if id := strings.TrimSpace(p.Get("functionCall.id").String()); id != "" {
 				if reservedCallIDs == nil {
 					reservedCallIDs = make(map[string]struct{})
