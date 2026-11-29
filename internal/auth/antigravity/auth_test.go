@@ -2,11 +2,14 @@ package antigravity
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -63,8 +66,12 @@ func TestFetchProjectIDFallsBackToDailyOnboardUser(t *testing.T) {
 		case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
 			sawOnboard = true
 			assertOnboardUserHeaders(t, req)
-			assertJSONContains(t, req, `"tier_id":"free-tier"`)
-			assertJSONContains(t, req, `"ide_type":"ANTIGRAVITY"`)
+			assertJSONContains(t, req, `"tierId":"free-tier"`)
+			assertJSONContains(t, req, `"ideType":"ANTIGRAVITY"`)
+			assertJSONContains(t, req, `"ideName":"antigravity"`)
+			assertJSONContains(t, req, `"ideVersion":"`)
+			assertJSONNotContains(t, req, `"tier_id"`)
+			assertJSONNotContains(t, req, `"ide_type"`)
 			return jsonResponse(`{
 				"done": true,
 				"response": {
@@ -140,18 +147,18 @@ func assertOnboardUserHeaders(t *testing.T, req *http.Request) {
 	if got := req.Header.Get("Authorization"); got != "Bearer access-token" {
 		t.Fatalf("Authorization = %q", got)
 	}
-	if got := req.Header.Get("Accept"); got != "*/*" {
-		t.Fatalf("Accept = %q", got)
+	if got := req.Header.Get("Accept"); got != "" {
+		t.Fatalf("Accept = %q, want omitted", got)
 	}
-	if got := req.Header.Get("X-Goog-Api-Client"); got != "gl-node/22.21.1" {
-		t.Fatalf("X-Goog-Api-Client = %q", got)
+	if got := req.Header.Get("X-Goog-Api-Client"); got != "" {
+		t.Fatalf("X-Goog-Api-Client = %q, want empty", got)
 	}
 	userAgent := req.Header.Get("User-Agent")
 	if !strings.HasPrefix(userAgent, "antigravity/hub/") {
 		t.Fatalf("User-Agent = %q", userAgent)
 	}
-	if !strings.Contains(userAgent, "google-api-nodejs-client/10.3.0") {
-		t.Fatalf("User-Agent = %q", userAgent)
+	if strings.Contains(userAgent, "google-api-nodejs-client/") {
+		t.Fatalf("User-Agent = %q, want pure-Go Hub UA without nodejs suffix", userAgent)
 	}
 }
 
@@ -165,6 +172,161 @@ func assertJSONContains(t *testing.T, req *http.Request, want string) {
 	req.Body = io.NopCloser(strings.NewReader(bodyText))
 	if !strings.Contains(bodyText, want) {
 		t.Fatalf("body missing %s: %s", want, bodyText)
+	}
+}
+
+func assertJSONNotContains(t *testing.T, req *http.Request, forbidden string) {
+	t.Helper()
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	bodyText := string(body)
+	req.Body = io.NopCloser(strings.NewReader(bodyText))
+	if strings.Contains(bodyText, forbidden) {
+		t.Fatalf("body unexpectedly contains %s: %s", forbidden, bodyText)
+	}
+}
+
+func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
+	auth := NewAntigravityAuth(nil, nil)
+	if auth == nil || auth.httpClient == nil {
+		t.Fatal("expected non-nil default httpClient")
+	}
+	tr, ok := auth.httpClient.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("default transport = %T, want *http.Transport", auth.httpClient.Transport)
+	}
+	if tr == http.DefaultTransport {
+		t.Fatal("default transport must be cloned, not shared with http.DefaultTransport")
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 = true, want false")
+	}
+	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+		t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
+	}
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
+		t.Fatalf("TLSClientConfig.NextProtos = %#v, want empty", tr.TLSClientConfig)
+	}
+	if tr.MaxIdleConnsPerHost != -1 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)
+	}
+
+	var advertisedALPN []string
+	var negotiatedProto string
+	var reqProto string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqProto = r.Proto
+		if r.TLS != nil {
+			negotiatedProto = r.TLS.NegotiatedProtocol
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	origGetConfig := srv.TLS.GetConfigForClient
+	srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		advertisedALPN = append([]string(nil), hello.SupportedProtos...)
+		if origGetConfig != nil {
+			return origGetConfig(hello)
+		}
+		return nil, nil
+	}
+
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	defer tr.CloseIdleConnections()
+
+	resp, errDo := auth.httpClient.Get(srv.URL)
+	if errDo != nil {
+		t.Fatalf("GET test TLS server: %v", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Errorf("close body: %v", errClose)
+		}
+	}()
+
+	if len(advertisedALPN) != 0 {
+		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	}
+	if reqProto != "HTTP/1.1" {
+		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
+	}
+	if negotiatedProto != "" {
+		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProto)
+	}
+}
+
+func TestNewAntigravityAuthOverridesBaseTransportHTTP2Protocols(t *testing.T) {
+	var advertisedALPN []string
+	var negotiatedProto string
+	var reqProto string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqProto = r.Proto
+		if r.TLS != nil {
+			negotiatedProto = r.TLS.NegotiatedProtocol
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	origGetConfig := srv.TLS.GetConfigForClient
+	srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		advertisedALPN = append([]string(nil), hello.SupportedProtos...)
+		if origGetConfig != nil {
+			return origGetConfig(hello)
+		}
+		return nil, nil
+	}
+
+	origDefault := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+	baseTransport := srv.Client().Transport.(*http.Transport).Clone()
+	var h2Protocols http.Protocols
+	h2Protocols.SetHTTP1(true)
+	h2Protocols.SetHTTP2(true)
+	baseTransport.Protocols = &h2Protocols
+	baseTransport.ForceAttemptHTTP2 = true
+	baseTransport.TLSClientConfig = baseTransport.TLSClientConfig.Clone()
+	baseTransport.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+	defer baseTransport.CloseIdleConnections()
+	http.DefaultTransport = baseTransport
+
+	auth := NewAntigravityAuth(nil, nil)
+	client := auth.httpClient
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("transport = %T, want *http.Transport", client.Transport)
+	}
+	if tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() || tr.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("Protocols = %#v, want HTTP/1.1-only", tr.Protocols)
+	}
+	defer tr.CloseIdleConnections()
+
+	resp, errDo := client.Get(srv.URL)
+	if errDo != nil {
+		t.Fatalf("GET test TLS server: %v", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Errorf("close body: %v", errClose)
+		}
+	}()
+
+	if len(advertisedALPN) != 0 {
+		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	}
+	if reqProto != "HTTP/1.1" {
+		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
+	}
+	if negotiatedProto != "" {
+		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProto)
 	}
 }
 
@@ -735,4 +897,826 @@ func TestFetchProjectIDAndOnboardUserBoundResponseBodyReads(t *testing.T) {
 			t.Fatalf("OnboardUser ResponseBody() len = %d, want <= %d", got, maxErrorRead)
 		}
 	})
+}
+
+func TestFetchProjectIDLoadCodeAssistSetsFullEligibilityCheckMode(t *testing.T) {
+	auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		assertJSONContains(t, req, `"mode":"FULL_ELIGIBILITY_CHECK"`)
+		return jsonResponse(`{"cloudaicompanionProject":"proj-mode-check"}`), nil
+	})})
+	projectID, err := auth.FetchProjectID(context.Background(), "access-token")
+	if err != nil {
+		t.Fatalf("FetchProjectID error: %v", err)
+	}
+	if projectID != "proj-mode-check" {
+		t.Fatalf("projectID = %q, want proj-mode-check", projectID)
+	}
+}
+
+func TestClaimBankedQuotaReset(t *testing.T) {
+	auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost {
+			t.Fatalf("method = %q, want POST", req.Method)
+		}
+		if req.URL.String() != "https://daily-cloudcode-pa.googleapis.com/v1internal:claimBankedQuotaReset" {
+			t.Fatalf("url = %q", req.URL.String())
+		}
+		if got := req.Header.Get("Authorization"); got != "Bearer access-token" {
+			t.Fatalf("Authorization = %q", got)
+		}
+		assertJSONContains(t, req, `"project":"proj-1"`)
+		assertJSONContains(t, req, `"resetId":"reset-abc"`)
+		assertJSONContains(t, req, `"requestId":"req-123"`)
+		return jsonResponse(`{"quotaSummary":{"buckets":[]}}`), nil
+	})})
+	respBody, err := auth.ClaimBankedQuotaReset(context.Background(), "access-token", "", "proj-1", "reset-abc", "req-123")
+	if err != nil {
+		t.Fatalf("ClaimBankedQuotaReset error: %v", err)
+	}
+	if !strings.Contains(string(respBody), `"quotaSummary"`) {
+		t.Fatalf("unexpected body: %s", respBody)
+	}
+}
+
+func TestAICodeConstants(t *testing.T) {
+	if AICodePreprodAPIEndpoint != "https://preprod-aicode.sandbox.googleapis.com" {
+		t.Fatalf("AICodePreprodAPIEndpoint = %q", AICodePreprodAPIEndpoint)
+	}
+	if AICodeClaimBankedQuotaResetPath != "/v1alpha:claimBankedQuotaReset" {
+		t.Fatalf("AICodeClaimBankedQuotaResetPath = %q", AICodeClaimBankedQuotaResetPath)
+	}
+}
+
+func TestValidateAntigravityDynamicEndpointURL(t *testing.T) {
+	validCases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "standard daily endpoint", input: "https://daily-cloudcode-pa.googleapis.com", want: "https://daily-cloudcode-pa.googleapis.com"},
+		{name: "trims whitespace uppercase and trailing slashes", input: "  HTTPS://CloudCode-PA.GoogleAPIs.com///  ", want: "https://cloudcode-pa.googleapis.com"},
+		{name: "allows explicit default port 443", input: "https://autopush-cloudcode-pa.sandbox.googleapis.com:443/", want: "https://autopush-cloudcode-pa.sandbox.googleapis.com"},
+		{name: "allows apex googleapis.com", input: "https://googleapis.com", want: "https://googleapis.com"},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			got, ok := ValidateAntigravityDynamicEndpointURL(tc.input)
+			if !ok || got != tc.want {
+				t.Fatalf("ValidateAntigravityDynamicEndpointURL(%q) = (%q, %v), want (%q, true)", tc.input, got, ok, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty", input: ""},
+		{name: "whitespace", input: "   "},
+		{name: "http scheme", input: "http://daily-cloudcode-pa.googleapis.com"},
+		{name: "ftp scheme", input: "ftp://daily-cloudcode-pa.googleapis.com"},
+		{name: "userinfo", input: "https://user:pass@cloudcode-pa.googleapis.com"},
+		{name: "non-empty path", input: "https://cloudcode-pa.googleapis.com/v1internal"},
+		{name: "non-empty path with trailing slash", input: "https://cloudcode-pa.googleapis.com/v1internal/"},
+		{name: "query string", input: "https://cloudcode-pa.googleapis.com?foo=bar"},
+		{name: "empty query mark", input: "https://cloudcode-pa.googleapis.com?"},
+		{name: "fragment", input: "https://cloudcode-pa.googleapis.com#frag"},
+		{name: "empty fragment mark", input: "https://cloudcode-pa.googleapis.com#"},
+		{name: "non-443 port", input: "https://cloudcode-pa.googleapis.com:8443"},
+		{name: "port 80", input: "https://cloudcode-pa.googleapis.com:80"},
+		{name: "empty port after colon", input: "https://cloudcode-pa.googleapis.com:"},
+		{name: "untrusted host", input: "https://evil.example.com"},
+		{name: "suffix spoofing", input: "https://notgoogleapis.com"},
+		{name: "subdomain spoofing", input: "https://googleapis.com.evil.com"},
+		{name: "ipv4 literal", input: "https://127.0.0.1"},
+		{name: "ipv6 literal", input: "https://[::1]"},
+		{name: "ipv6 literal with 443", input: "https://[::1]:443"},
+		{name: "double dot", input: "https://a..googleapis.com"},
+		{name: "leading dot", input: "https://.googleapis.com"},
+		{name: "trailing dot", input: "https://cloudcode-pa.googleapis.com."},
+		{name: "leading hyphen label", input: "https://-bad.googleapis.com"},
+		{name: "trailing hyphen label", input: "https://bad-.googleapis.com"},
+		{name: "empty host", input: "https://"},
+		{name: "crlf injection", input: "https://cloudcode-pa.googleapis.com\r\nX-Test: 1"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			got, ok := ValidateAntigravityDynamicEndpointURL(tc.input)
+			if ok || got != "" {
+				t.Fatalf("ValidateAntigravityDynamicEndpointURL(%q) = (%q, %v), want (\"\", false)", tc.input, got, ok)
+			}
+		})
+	}
+}
+
+func TestAntigravityAuthDynamicEndpointURLAndOnboardingFlow(t *testing.T) {
+	t.Run("EndpointURL and UpdateEndpointURL are thread-safe and reject invalid URLs", func(t *testing.T) {
+		auth := NewAntigravityAuth(nil, &http.Client{})
+		if got := auth.EndpointURL(); got != "" {
+			t.Fatalf("initial EndpointURL() = %q, want empty", got)
+		}
+		if ok := auth.UpdateEndpointURL("http://evil.example.com"); ok {
+			t.Fatal("UpdateEndpointURL accepted invalid URL")
+		}
+		if got := auth.EndpointURL(); got != "" {
+			t.Fatalf("EndpointURL() after invalid update = %q, want empty", got)
+		}
+		if ok := auth.UpdateEndpointURL("HTTPS://Autopush-CloudCode-PA.Sandbox.GoogleAPIs.com:443/"); !ok {
+			t.Fatal("UpdateEndpointURL rejected valid Google API URL")
+		}
+		const want = "https://autopush-cloudcode-pa.sandbox.googleapis.com"
+		if got := auth.EndpointURL(); got != want {
+			t.Fatalf("EndpointURL() = %q, want %q", got, want)
+		}
+		if ok := auth.UpdateEndpointURL("https://evil.example.com"); ok {
+			t.Fatal("UpdateEndpointURL accepted untrusted host")
+		}
+		if got := auth.EndpointURL(); got != want {
+			t.Fatalf("EndpointURL() overwritten by invalid update: got %q, want %q", got, want)
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				if idx%2 == 0 {
+					auth.UpdateEndpointURL("https://cloudcode-pa.googleapis.com")
+				} else {
+					_ = auth.EndpointURL()
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
+
+	t.Run("loadCodeAssist endpointUrl redirects subsequent OnboardUser call", func(t *testing.T) {
+		var seenURLs []string
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			seenURLs = append(seenURLs, req.URL.String())
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+				assertJSONContains(t, req, `"mode":"FULL_ELIGIBILITY_CHECK"`)
+				return jsonResponse(`{"endpointUrl":"https://autopush-cloudcode-pa.sandbox.googleapis.com/","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+			case "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal:onboardUser":
+				assertOnboardUserHeaders(t, req)
+				return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":"dyn-proj-1"}}`), nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})})
+
+		projectID, err := auth.FetchProjectID(context.Background(), "access-token")
+		if err != nil {
+			t.Fatalf("FetchProjectID error: %v", err)
+		}
+		if projectID != "dyn-proj-1" {
+			t.Fatalf("projectID = %q, want dyn-proj-1", projectID)
+		}
+		if got := auth.EndpointURL(); got != "https://autopush-cloudcode-pa.sandbox.googleapis.com" {
+			t.Fatalf("EndpointURL() = %q, want normalized dynamic endpoint", got)
+		}
+		if len(seenURLs) != 2 {
+			t.Fatalf("seenURLs = %v, want 2 calls", seenURLs)
+		}
+	})
+
+	t.Run("dynamic endpoint failure falls back to DailyAPIEndpoint for OnboardUser", func(t *testing.T) {
+		var seenURLs []string
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			seenURLs = append(seenURLs, req.URL.String())
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+				return jsonResponse(`{"endpointUrl":"https://regional-cloudcode-pa.googleapis.com","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+			case "https://regional-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":503,"message":"unavailable"}}`)),
+				}, nil
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+				return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":"fallback-proj-2"}}`), nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})})
+
+		projectID, err := auth.FetchProjectID(context.Background(), "access-token")
+		if err != nil {
+			t.Fatalf("FetchProjectID error: %v", err)
+		}
+		if projectID != "fallback-proj-2" {
+			t.Fatalf("projectID = %q, want fallback-proj-2", projectID)
+		}
+		if len(seenURLs) != 3 {
+			t.Fatalf("seenURLs = %v, want 3 calls (loadCodeAssist -> dynamic onboard -> daily fallback)", seenURLs)
+		}
+	})
+
+	t.Run("invalid loadCodeAssist endpointUrl is ignored", func(t *testing.T) {
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+				return jsonResponse(`{"endpointUrl":"https://evil.example.com","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+				return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":"safe-proj-3"}}`), nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})})
+
+		projectID, err := auth.FetchProjectID(context.Background(), "access-token")
+		if err != nil {
+			t.Fatalf("FetchProjectID error: %v", err)
+		}
+		if projectID != "safe-proj-3" {
+			t.Fatalf("projectID = %q, want safe-proj-3", projectID)
+		}
+		if got := auth.EndpointURL(); got != "" {
+			t.Fatalf("EndpointURL() = %q, want empty after invalid endpointUrl", got)
+		}
+	})
+
+	t.Run("dynamic endpoint 3xx redirect is never followed and shared client is not mutated", func(t *testing.T) {
+		var requestCount atomic.Int32
+		sharedClient := &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				requestCount.Add(1)
+				if req.URL.Host == "evil.example" {
+					t.Fatalf("redirect target must never be requested: %s", req.URL.String())
+				}
+				hdr := make(http.Header)
+				hdr.Set("Location", "http://evil.example/steal-token")
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader("redirecting")),
+				}, nil
+			}),
+		}
+		auth := NewAntigravityAuth(nil, sharedClient)
+		if !auth.UpdateEndpointURL("https://autopush-cloudcode-pa.sandbox.googleapis.com") {
+			t.Fatal("UpdateEndpointURL rejected valid endpoint")
+		}
+
+		_, err := auth.OnboardUser(context.Background(), "access-token", "free-tier")
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode() != http.StatusFound {
+			t.Fatalf("OnboardUser err = %v, want *HTTPStatusError 302", err)
+		}
+		if got := requestCount.Load(); got != 1 {
+			t.Fatalf("request count = %d, want 1 (no redirect follow, no second request)", got)
+		}
+		if sharedClient.CheckRedirect != nil {
+			t.Fatal("shared http.Client.CheckRedirect was mutated")
+		}
+	})
+
+	t.Run("FetchProjectID discovered dynamic endpoint 3xx redirect issues no redirect request", func(t *testing.T) {
+		var seenURLs []string
+		sharedClient := &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				seenURLs = append(seenURLs, req.URL.String())
+				switch req.URL.String() {
+				case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+					return jsonResponse(`{"endpointUrl":"https://regional-cloudcode-pa.googleapis.com","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+				case "https://regional-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+					hdr := make(http.Header)
+					hdr.Set("Location", "http://evil.example/redirected")
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     hdr,
+						Body:       io.NopCloser(strings.NewReader("found")),
+					}, nil
+				default:
+					t.Fatalf("unexpected request (redirect or fallback must not run): %s", req.URL.String())
+					return nil, nil
+				}
+			}),
+		}
+		auth := NewAntigravityAuth(nil, sharedClient)
+
+		_, err := auth.FetchProjectID(context.Background(), "access-token")
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode() != http.StatusFound {
+			t.Fatalf("FetchProjectID err = %v, want *HTTPStatusError 302", err)
+		}
+		if len(seenURLs) != 2 {
+			t.Fatalf("seenURLs = %v, want exactly 2 calls (loadCodeAssist + single dynamic onboardUser)", seenURLs)
+		}
+		if sharedClient.CheckRedirect != nil {
+			t.Fatal("shared http.Client.CheckRedirect was mutated")
+		}
+	})
+
+	t.Run("loadCodeAssist 3xx redirect is never followed", func(t *testing.T) {
+		var requestCount atomic.Int32
+		sharedClient := &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				requestCount.Add(1)
+				if req.URL.Host == "evil.example" {
+					t.Fatalf("redirect target must never be requested: %s", req.URL.String())
+				}
+				hdr := make(http.Header)
+				hdr.Set("Location", "https://evil.example/phish")
+				return &http.Response{
+					StatusCode: http.StatusTemporaryRedirect,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+		}
+		auth := NewAntigravityAuth(nil, sharedClient)
+
+		_, err := auth.FetchProjectID(context.Background(), "access-token")
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode() != http.StatusTemporaryRedirect {
+			t.Fatalf("FetchProjectID err = %v, want *HTTPStatusError 307", err)
+		}
+		if got := requestCount.Load(); got != 1 {
+			t.Fatalf("request count = %d, want 1", got)
+		}
+		if sharedClient.CheckRedirect != nil {
+			t.Fatal("shared http.Client.CheckRedirect was mutated")
+		}
+	})
+
+	t.Run("loadCodeAssist stays on fixed endpoint and is not wedged by stale broken dynamic endpoint", func(t *testing.T) {
+		var seenURLs []string
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			seenURLs = append(seenURLs, req.URL.String())
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+				return jsonResponse(`{"allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+				return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":"daily-proj-4"}}`), nil
+			default:
+				t.Fatalf("unexpected request to stale dynamic endpoint: %s", req.URL.String())
+				return nil, nil
+			}
+		})})
+		if !auth.UpdateEndpointURL("https://stale-broken-cloudcode-pa.googleapis.com") {
+			t.Fatal("UpdateEndpointURL rejected valid endpoint")
+		}
+
+		projectID, err := auth.FetchProjectID(context.Background(), "access-token")
+		if err != nil {
+			t.Fatalf("FetchProjectID error: %v", err)
+		}
+		if projectID != "daily-proj-4" {
+			t.Fatalf("projectID = %q, want daily-proj-4", projectID)
+		}
+		if len(seenURLs) != 2 {
+			t.Fatalf("seenURLs = %v, want 2 fixed-endpoint calls", seenURLs)
+		}
+	})
+
+	t.Run("concurrent FetchProjectID calls onboard against their own discovered endpoints", func(t *testing.T) {
+		const (
+			endpointA = "https://region-a-cloudcode-pa.googleapis.com"
+			endpointB = "https://region-b-cloudcode-pa.googleapis.com"
+		)
+		var loadEntered atomic.Int32
+		bothLoaded := make(chan struct{})
+		var closeBothLoaded sync.Once
+
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+				if loadEntered.Add(1) >= 2 {
+					closeBothLoaded.Do(func() { close(bothLoaded) })
+				}
+				<-bothLoaded
+				if token == "token-a" {
+					return jsonResponse(`{"endpointUrl":"` + endpointA + `","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+				}
+				return jsonResponse(`{"endpointUrl":"` + endpointB + `","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+			case endpointA + "/v1internal:onboardUser":
+				if token != "token-a" {
+					return nil, errors.New("token-b wrongly onboarded against endpointA")
+				}
+				return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":"proj-a"}}`), nil
+			case endpointB + "/v1internal:onboardUser":
+				if token != "token-b" {
+					return nil, errors.New("token-a wrongly onboarded against endpointB")
+				}
+				return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":"proj-b"}}`), nil
+			default:
+				return nil, errors.New("unexpected URL: " + req.URL.String())
+			}
+		})})
+
+		const pairs = 8
+		start := make(chan struct{})
+		errCh := make(chan error, pairs*2)
+		var wg sync.WaitGroup
+		for i := 0; i < pairs; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				pid, errFetch := auth.FetchProjectID(context.Background(), "token-a")
+				if errFetch != nil {
+					errCh <- errFetch
+					return
+				}
+				if pid != "proj-a" {
+					errCh <- errors.New("token-a got project " + pid)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				pid, errFetch := auth.FetchProjectID(context.Background(), "token-b")
+				if errFetch != nil {
+					errCh <- errFetch
+					return
+				}
+				if pid != "proj-b" {
+					errCh <- errors.New("token-b got project " + pid)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for errItem := range errCh {
+			t.Fatalf("concurrent FetchProjectID failed: %v", errItem)
+		}
+		if got := auth.EndpointURL(); got != endpointA && got != endpointB {
+			t.Fatalf("EndpointURL() = %q, want %q or %q", got, endpointA, endpointB)
+		}
+	})
+}
+
+func TestClaimAICodeBankedQuotaReset(t *testing.T) {
+	t.Run("default base URL with quota project and requestId", func(t *testing.T) {
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodPost {
+				t.Fatalf("method = %q, want POST", req.Method)
+			}
+			if req.URL.String() != "https://aicode.googleapis.com/v1alpha:claimBankedQuotaReset" {
+				t.Fatalf("url = %q", req.URL.String())
+			}
+			if got := req.Header.Get("Authorization"); got != "Bearer aicode-tok" {
+				t.Fatalf("Authorization = %q", got)
+			}
+			if got := req.Header.Get("Content-Type"); got != "application/json" {
+				t.Fatalf("Content-Type = %q", got)
+			}
+			if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/hub/") {
+				t.Fatalf("User-Agent = %q", got)
+			}
+			if got := req.Header.Get("X-Goog-Api-Client"); !strings.HasPrefix(got, "gl-go/") {
+				t.Fatalf("X-Goog-Api-Client = %q, want gl-go/ prefix", got)
+			}
+			if got := req.Header.Get("X-Goog-User-Project"); got != "quota-proj-1" {
+				t.Fatalf("X-Goog-User-Project = %q, want quota-proj-1", got)
+			}
+			assertJSONContains(t, req, `"resetId":"rst-1"`)
+			assertJSONContains(t, req, `"requestId":"req-1"`)
+			return jsonResponse(`{"quotaSummary":{"description":"reset claimed"}}`), nil
+		})})
+
+		body, err := auth.ClaimAICodeBankedQuotaReset(context.Background(), "aicode-tok", "", "quota-proj-1", "rst-1", "req-1")
+		if err != nil {
+			t.Fatalf("ClaimAICodeBankedQuotaReset error: %v", err)
+		}
+		if !strings.Contains(string(body), `"reset claimed"`) {
+			t.Fatalf("unexpected body: %s", body)
+		}
+	})
+
+	t.Run("custom preprod base URL omits empty requestId and quotaProject", func(t *testing.T) {
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() != "https://preprod-aicode.sandbox.googleapis.com/v1alpha:claimBankedQuotaReset" {
+				t.Fatalf("url = %q", req.URL.String())
+			}
+			if got := req.Header.Get("X-Goog-User-Project"); got != "" {
+				t.Fatalf("X-Goog-User-Project = %q, want empty", got)
+			}
+			assertJSONContains(t, req, `"resetId":"rst-2"`)
+			assertJSONNotContains(t, req, `"requestId"`)
+			return jsonResponse(`{"quotaSummary":{}}`), nil
+		})})
+
+		_, err := auth.ClaimAICodeBankedQuotaReset(context.Background(), "aicode-tok", AICodePreprodAPIEndpoint+"/", "", "rst-2", "")
+		if err != nil {
+			t.Fatalf("ClaimAICodeBankedQuotaReset error: %v", err)
+		}
+	})
+
+	t.Run("returns HTTPStatusError on non-2xx and rejects missing params", func(t *testing.T) {
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			hdr := make(http.Header)
+			hdr.Set("Retry-After", "30")
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`)),
+			}, nil
+		})})
+
+		if _, err := auth.ClaimAICodeBankedQuotaReset(context.Background(), "", "", "", "rst-1", ""); err == nil {
+			t.Fatal("expected error for missing access token")
+		}
+		if _, err := auth.ClaimAICodeBankedQuotaReset(context.Background(), "tok", "", "", "", ""); err == nil {
+			t.Fatal("expected error for missing reset id")
+		}
+		_, err := auth.ClaimAICodeBankedQuotaReset(context.Background(), "tok", "", "", "rst-1", "")
+		var httpErr *HTTPStatusError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("err = %v, want *HTTPStatusError 429", err)
+		}
+		if ra := httpErr.RetryAfter(); ra == nil || *ra != 30*time.Second {
+			t.Fatalf("RetryAfter() = %v, want 30s", ra)
+		}
+	})
+
+	t.Run("strips projects prefix from X-Goog-User-Project header", func(t *testing.T) {
+		var seenProj string
+		auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			seenProj = req.Header.Get("X-Goog-User-Project")
+			return jsonResponse(`{"quotaSummary":{}}`), nil
+		})})
+		if _, errClaim := auth.ClaimAICodeBankedQuotaReset(context.Background(), "aicode-tok", "", "projects/my-project", "rst-3", ""); errClaim != nil {
+			t.Fatalf("ClaimAICodeBankedQuotaReset error: %v", errClaim)
+		}
+		if seenProj != "my-project" {
+			t.Fatalf("X-Goog-User-Project = %q, want my-project", seenProj)
+		}
+	})
+
+	t.Run("detects HTTP 200 object and array-wrapped in-band RPC errors", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			body       string
+			wantStatus int
+		}{
+			{
+				name:       "object-wrapped RPC error",
+				body:       `{"error":{"code":7,"status":"PERMISSION_DENIED","message":"banked reset denied"}}`,
+				wantStatus: http.StatusForbidden,
+			},
+			{
+				name:       "array-wrapped RPC error",
+				body:       `[{"error":{"code":14,"status":"UNAVAILABLE","message":"quota service unavailable"}}]`,
+				wantStatus: http.StatusServiceUnavailable,
+			},
+			{
+				name:       "scope-insufficient only details falls back to 403",
+				body:       `{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				wantStatus: http.StatusForbidden,
+			},
+			{
+				name:       "explicit 400 with scope-insufficient details preserves 400",
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name:       "unmapped non-scope error falls back to 502",
+				body:       `{"error":{"message":"unmapped failure"}}`,
+				wantStatus: http.StatusBadGateway,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					return jsonResponse(tc.body), nil
+				})})
+				body, err := auth.ClaimAICodeBankedQuotaReset(context.Background(), "aicode-tok", "", "qp-1", "rst-1", "")
+				if err == nil || body != nil {
+					t.Fatalf("ClaimAICodeBankedQuotaReset = (%q, %v), want (nil, *HTTPStatusError %d)", string(body), err, tc.wantStatus)
+				}
+				var httpErr *HTTPStatusError
+				if !errors.As(err, &httpErr) || httpErr.StatusCode() != tc.wantStatus {
+					t.Fatalf("err = %v, want *HTTPStatusError %d", err, tc.wantStatus)
+				}
+				if gotBody := string(httpErr.ResponseBody()); gotBody != tc.body {
+					t.Fatalf("ResponseBody() = %q, want %q", gotBody, tc.body)
+				}
+			})
+		}
+	})
+}
+
+func TestValidateAntigravityCustomAICodeBaseURL(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "https://aicode.googleapis.com", want: "https://aicode.googleapis.com"},
+		{raw: "HTTPS://BUSINESSAICODE.GOOGLEAPIS.COM/", want: "https://businessaicode.googleapis.com"},
+		{raw: "https://preprod-aicode.sandbox.googleapis.com:443/", want: "https://preprod-aicode.sandbox.googleapis.com"},
+		{raw: "https://us-central1.businessaicode.googleapis.com", want: "https://us-central1.businessaicode.googleapis.com"},
+		{raw: "https://autopush-aicode.sandbox.googleapis.com", want: "https://autopush-aicode.sandbox.googleapis.com"},
+	}
+	for _, tc := range validCases {
+		got, ok := ValidateAntigravityCustomAICodeBaseURL(tc.raw)
+		if !ok || got != tc.want {
+			t.Fatalf("ValidateAntigravityCustomAICodeBaseURL(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+		}
+	}
+
+	invalidURLs := []string{
+		"",
+		"http://aicode.googleapis.com",
+		"http://businessaicode.googleapis.com",
+		"businessaicode.googleapis.com",
+		"https://user:pass@businessaicode.googleapis.com",
+		"https://businessaicode.googleapis.com/v1alpha",
+		"https://businessaicode.googleapis.com?foo=bar",
+		"https://businessaicode.googleapis.com#frag",
+		"https://businessaicode.googleapis.com:8443",
+		"https://businessaicode.googleapis.com.",
+		"https://daily-cloudcode-pa.googleapis.com",
+		"https://evil.example.com",
+		"https://127.0.0.1",
+		"https://aicode.googleapis.com\r\n",
+		"https://businessaicode.googleapis.com\r\n",
+		"\thttps://businessaicode.googleapis.com",
+		"https://businessaicode.googleapis.com\u00a0",
+	}
+	for _, raw := range invalidURLs {
+		if got, ok := ValidateAntigravityCustomAICodeBaseURL(raw); ok || got != "" {
+			t.Fatalf("ValidateAntigravityCustomAICodeBaseURL(%q) = (%q, %v), want (%q, false)", raw, got, ok, "")
+		}
+	}
+}
+
+func TestNormalizeQuotaProjectIDStrictIdempotent(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "proj-a", want: "proj-a"},
+		{raw: "  proj-a  ", want: "proj-a"},
+		{raw: "projects/proj-a", want: "proj-a"},
+		{raw: "PROJECTS/proj-a", want: "proj-a"},
+		{raw: "  Projects/proj-a  ", want: "proj-a"},
+		{raw: "", want: ""},
+		{raw: "   ", want: ""},
+		{raw: "projects/", want: ""},
+		{raw: "projects/projects/p", want: ""},
+		{raw: "projects/ proj-a", want: ""},
+		{raw: "  projects/ proj-a  ", want: ""},
+		{raw: "proj-a\r\n", want: ""},
+		{raw: "\tproj-a", want: ""},
+		{raw: "proj a", want: ""},
+		{raw: "proj/a", want: ""},
+		{raw: "proj\x00a", want: ""},
+	}
+	for _, tc := range cases {
+		got := NormalizeQuotaProjectID(tc.raw)
+		if got != tc.want {
+			t.Fatalf("NormalizeQuotaProjectID(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if again := NormalizeQuotaProjectID(got); again != got {
+			t.Fatalf("NormalizeQuotaProjectID is not idempotent for %q: f(%q) = %q", tc.raw, got, again)
+		}
+	}
+}
+
+func TestFetchProjectIDAndOnboardUserRejectHTTP200InBandRPCErrors(t *testing.T) {
+	rpcBodies := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{
+			name:       "top_level_error_503",
+			body:       `{"error":{"code":503,"status":"UNAVAILABLE","message":"backend down"}}`,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name:       "array_wrapped_error_403",
+			body:       `[{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}]`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "response_wrapped_error_503",
+			body:       `{"response":{"error":{"code":14,"status":"UNAVAILABLE","message":"wrapped unavailable"}}}`,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, tc := range rpcBodies {
+		t.Run("FetchProjectID/"+tc.name, func(t *testing.T) {
+			var loadCalls, onboardCalls atomic.Int32
+			auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+					loadCalls.Add(1)
+					return jsonResponse(tc.body), nil
+				case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+					onboardCalls.Add(1)
+					t.Fatalf("FetchProjectID unexpectedly started onboarding after HTTP 200 RPC error")
+					return nil, nil
+				default:
+					t.Fatalf("unexpected URL: %s", req.URL.String())
+					return nil, nil
+				}
+			})})
+
+			_, err := auth.FetchProjectID(context.Background(), "access-token")
+			var httpErr *HTTPStatusError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode() != tc.wantStatus {
+				t.Fatalf("FetchProjectID() err = %v, want *HTTPStatusError %d", err, tc.wantStatus)
+			}
+			if loadCalls.Load() != 1 || onboardCalls.Load() != 0 {
+				t.Fatalf("calls load=%d onboard=%d, want 1/0", loadCalls.Load(), onboardCalls.Load())
+			}
+		})
+
+		t.Run("OnboardUser/"+tc.name, func(t *testing.T) {
+			var onboardCalls atomic.Int32
+			auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				onboardCalls.Add(1)
+				return jsonResponse(tc.body), nil
+			})})
+
+			_, err := auth.OnboardUser(context.Background(), "access-token", "free-tier")
+			var httpErr *HTTPStatusError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode() != tc.wantStatus {
+				t.Fatalf("OnboardUser() err = %v, want *HTTPStatusError %d", err, tc.wantStatus)
+			}
+			if onboardCalls.Load() != 1 {
+				t.Fatalf("OnboardUser polled %d times on HTTP 200 RPC error, want immediate stop (1 call)", onboardCalls.Load())
+			}
+		})
+	}
+}
+
+func TestOnboardUserHTTP200InBandRPCErrorDynamicEndpointFallback(t *testing.T) {
+	const dynamicEndpoint = "https://autopush-cloudcode-pa.sandbox.googleapis.com"
+
+	for _, tc := range []struct {
+		name           string
+		dynamicBody    string
+		wantFallback   bool
+		wantStatusCode int
+	}{
+		{
+			name:         "in_band_503_falls_back_to_daily",
+			dynamicBody:  `{"error":{"code":503,"status":"UNAVAILABLE","message":"dynamic down"}}`,
+			wantFallback: true,
+		},
+		{
+			name:         "in_band_404_falls_back_to_daily",
+			dynamicBody:  `{"error":{"code":404,"status":"NOT_FOUND","message":"dynamic route missing"}}`,
+			wantFallback: true,
+		},
+		{
+			name:           "in_band_403_does_not_fall_back",
+			dynamicBody:    `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"forbidden"}}`,
+			wantFallback:   false,
+			wantStatusCode: http.StatusForbidden,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dynamicCalls, dailyCalls atomic.Int32
+			auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case dynamicEndpoint + "/v1internal:onboardUser":
+					dynamicCalls.Add(1)
+					return jsonResponse(tc.dynamicBody), nil
+				case DailyAPIEndpoint + "/v1internal:onboardUser":
+					dailyCalls.Add(1)
+					return jsonResponse(`{"done":true,"response":{"cloudaicompanionProject":{"id":"daily-fallback-proj"}}}`), nil
+				default:
+					t.Fatalf("unexpected URL: %s", req.URL.String())
+					return nil, nil
+				}
+			})})
+			if !auth.UpdateEndpointURL(dynamicEndpoint) {
+				t.Fatal("UpdateEndpointURL(dynamicEndpoint) = false, want true")
+			}
+
+			projectID, err := auth.OnboardUser(context.Background(), "access-token", "free-tier")
+			if tc.wantFallback {
+				if err != nil {
+					t.Fatalf("OnboardUser() error = %v, want fallback success", err)
+				}
+				if projectID != "daily-fallback-proj" {
+					t.Fatalf("projectID = %q, want daily-fallback-proj", projectID)
+				}
+				if dynamicCalls.Load() != 1 || dailyCalls.Load() != 1 {
+					t.Fatalf("calls dynamic=%d daily=%d, want 1/1", dynamicCalls.Load(), dailyCalls.Load())
+				}
+				return
+			}
+			var httpErr *HTTPStatusError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode() != tc.wantStatusCode {
+				t.Fatalf("OnboardUser() err = %v, want *HTTPStatusError %d", err, tc.wantStatusCode)
+			}
+			if dynamicCalls.Load() != 1 || dailyCalls.Load() != 0 {
+				t.Fatalf("calls dynamic=%d daily=%d, want 1/0 (no fallback on 403)", dynamicCalls.Load(), dailyCalls.Load())
+			}
+		})
+	}
 }

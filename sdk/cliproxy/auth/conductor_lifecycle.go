@@ -800,7 +800,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
 	}
-	if existing.Metadata != nil {
+	if existing.Metadata != nil && AntigravityAuthGrantFingerprint(existing) == AntigravityAuthGrantFingerprint(auth) {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {
 			if auth.Metadata == nil {
 				auth.Metadata = make(map[string]any)
@@ -915,7 +915,7 @@ func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
 	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 		return false
 	}
-	changed := false
+	changed := clearTOSViolationMetadata(auth)
 	for _, state := range auth.ModelStates {
 		if state == nil || state.Status != StatusDisabled {
 			continue

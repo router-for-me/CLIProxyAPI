@@ -446,6 +446,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		"extra_body.task_id",
 		"extra_body.parent_id",
 		"extra_body.parent_task_id",
+		"labels.cascade_id",
 	} {
 		if NormalizeExplicitID(root.Get(path).String()) != "" {
 			return true

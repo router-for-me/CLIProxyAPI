@@ -287,13 +287,6 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		internalcache.ClearAntigravityReasoningReplayCache()
 		t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
 
-		model := "gemini-3-flash-agent"
-		sessionKey := "session:issue7882-invalid-sig"
-		bad := []byte(`{"type":"thought_signature","thoughtSignature":"INVALID_REPLAY_SIGNATURE_ISSUE7882_XXXX","contentIndex":1,"partIndex":0}`)
-		if !internalcache.CacheAntigravityReasoningReplayItems(model, sessionKey, [][]byte{bad}) {
-			t.Fatal("failed to seed replay cache")
-		}
-
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)
 			w.Header().Set("Content-Type", "application/json")
@@ -306,6 +299,13 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		exec := NewAntigravityExecutor(cfg)
 		auth := newIssue7882Auth("issue7882-exec-200-invalid-sig", server.URL)
 		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+		model := "gemini-3-flash-agent"
+		sessionKey := testAntigravityScopedReplayKey(auth, "session:issue7882-invalid-sig")
+		bad := []byte(`{"type":"thought_signature","thoughtSignature":"INVALID_REPLAY_SIGNATURE_ISSUE7882_XXXX","contentIndex":1,"partIndex":0}`)
+		if !internalcache.CacheAntigravityReasoningReplayItems(model, sessionKey, [][]byte{bad}) {
+			t.Fatal("failed to seed replay cache")
+		}
 
 		payload := []byte(`{"sessionId":"issue7882-invalid-sig","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"functionCall":{"id":"id1","name":"Bash","args":{}}}]},{"role":"model","parts":[{"functionResponse":{"id":"id1","name":"Bash","response":{"result":"ok"}}}]}]}}`)
 		_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{

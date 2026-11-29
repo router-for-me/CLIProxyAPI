@@ -45,6 +45,11 @@ type antigravityOAuthService interface {
 	FetchProjectID(ctx context.Context, accessToken string) (string, error)
 }
 
+type antigravityPKCEOAuthService interface {
+	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
+	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
+}
+
 type claudeOAuthService interface {
 	GenerateAuthURL(state string, pkceCodes *claude.PKCECodes) (string, string, error)
 	ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes) (*claude.ClaudeAuthBundle, error)
@@ -728,6 +733,10 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 }
 
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	h.requestAntigravityToken(c, false)
+}
+
+func (h *Handler) requestAntigravityToken(c *gin.Context, enablePKCE bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -744,8 +753,31 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		return
 	}
 
+	var (
+		pkceSvc      antigravityPKCEOAuthService
+		supportsPKCE bool
+		pkceCodes    *antigravity.PKCECodes
+	)
+	if enablePKCE {
+		pkceSvc, supportsPKCE = authSvc.(antigravityPKCEOAuthService)
+		if supportsPKCE {
+			var errPKCE error
+			pkceCodes, errPKCE = antigravity.GeneratePKCECodes()
+			if errPKCE != nil {
+				log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+				return
+			}
+		}
+	}
+
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
-	authURL := authSvc.BuildAuthURL(state, redirectURI)
+	var authURL string
+	if supportsPKCE {
+		authURL = pkceSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	} else {
+		authURL = authSvc.BuildAuthURL(state, redirectURI)
+	}
 
 	RegisterOAuthSessionWithProxy(state, "antigravity", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
@@ -810,7 +842,13 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
-		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		var tokenResp *antigravity.TokenResponse
+		var errToken error
+		if supportsPKCE {
+			tokenResp, errToken = pkceSvc.ExchangeCodeForTokensWithPKCE(ctx, authCode, redirectURI, pkceCodes.CodeVerifier)
+		} else {
+			tokenResp, errToken = authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		}
 		if errToken != nil {
 			log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
 			SetOAuthSessionError(state, "Failed to exchange token")

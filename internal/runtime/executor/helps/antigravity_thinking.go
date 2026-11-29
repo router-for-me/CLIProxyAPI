@@ -22,15 +22,12 @@ type AntigravityRequestModel struct {
 
 // SelectAntigravityRequestModel reads caller intent before translation or static
 // thinking validation can insert defaults or clamp an explicit level.
-func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, model, baseModel, from string, source []byte, countTokens bool) AntigravityRequestModel {
+func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, model, baseModel, from string, source []byte, _ bool) AntigravityRequestModel {
 	if from == "" {
 		from = "antigravity"
 	}
 	level := thinking.RequestedAntigravityThinkingLevel(source, from, model)
-	selection := cliproxyauth.AntigravityModelSelection{ID: baseModel}
-	if level != "" || !countTokens {
-		selection = cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
-	}
+	selection := cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
 	return AntigravityRequestModel{AntigravityModelSelection: selection, Level: level}
 }
 

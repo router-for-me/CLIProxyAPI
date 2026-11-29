@@ -106,7 +106,16 @@ func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, target
 	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil, trackedPaths...)
 }
 
+type payloadRuleHooks struct {
+	onOverride func(string)
+	onFilter   func(string)
+}
+
 func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
+	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, sourceModelIDs, payloadRuleHooks{}, trackedPaths...)
+}
+
+func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
 	payloadConfigEvaluations.Add(1)
 	touched := make(map[string]bool)
 	if doc == nil || doc.Len() == 0 {
@@ -345,6 +354,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 							mutated = true
 						}
 						if applied {
+							if hooks.onOverride != nil {
+								hooks.onOverride(resolvedPath)
+							}
 							noteRuleWrite(resolvedPath)
 						}
 					}
@@ -371,6 +383,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 							mutated = true
 						}
 						if applied {
+							if hooks.onOverride != nil {
+								hooks.onOverride(resolvedPath)
+							}
 							noteRuleWrite(resolvedPath)
 						}
 					}
@@ -400,6 +415,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 					resolvedPaths := resolvePayloadRulePathsDoc(doc, fullPath)
 					for idx := len(resolvedPaths) - 1; idx >= 0; idx-- {
 						resolvedPath := resolvedPaths[idx]
+						if hooks.onFilter != nil {
+							hooks.onFilter(resolvedPath)
+						}
 						existed := doc.Get(resolvedPath).Exists()
 						if errDel := doc.Delete(resolvedPath); errDel != nil {
 							continue

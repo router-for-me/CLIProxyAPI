@@ -83,7 +83,10 @@ func TestAntigravityVersionChangeKeepsPersistedHintsAsStaleFallback(t *testing.T
 	auth := antigravityTestAuth("version-persisted", "https://version.invalid")
 	auth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
 		"project-version-persisted", "https://version.invalid",
-		antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"old": {}}},
+		antigravityModelCapabilityHints{
+			ModelIDs:         map[string]struct{}{"old": {}},
+			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
+		},
 	)
 	var calls atomic.Int32
 	previous := http.DefaultTransport
@@ -132,6 +135,7 @@ func TestAntigravityVersionChangeWithFreshPersistedHintsStillProbesAndKeepsFallb
 			updatedAt:        baseTime.Add(-5 * time.Minute),
 			expiresAt:        baseTime.Add(antigravityCapabilityCacheTTL - 5*time.Minute),
 			routeFingerprint: sdkauth.AntigravityCapabilityRouteFingerprint("", antigravityOldTestUA),
+			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
 		},
 	)
 

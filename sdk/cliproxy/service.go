@@ -175,6 +175,11 @@ type Service struct {
 	antigravityRefreshPending map[string]*antigravityModelRefreshRequest
 	antigravityPersistPending map[string]*antigravityHintPersistRequest
 	antigravityPersistActive  map[string]*antigravityHintPersistRequest
+	// Antigravity published snapshot provenance and removal/disable fences owned by
+	// this Service instance; protected by antigravityCapabilityMu.
+	antigravityPublishedSnapshots map[string]antigravityPublishedSnapshotRef
+	antigravityRemovedEpochs      map[string]antigravityRemovedEpochEntry
+	antigravitySnapshotsClosed    bool
 }
 
 // SetResultPolicy sets an execution result policy on the underlying core auth manager.

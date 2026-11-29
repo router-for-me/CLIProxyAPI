@@ -65,6 +65,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		if idGetter, ok := a.Runtime.(interface{ GetClientID() string }); ok {
 			if rid := idGetter.GetClientID(); rid != "" && rid != a.ID {
 				GlobalModelRegistry().UnregisterClient(rid)
+				s.clearAntigravityPublishedSnapshotForAuth(rid, 0, true)
 			}
 		}
 	}

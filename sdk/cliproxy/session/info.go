@@ -17,6 +17,7 @@ import (
 type SessionInfo struct {
 	SessionID       string         `json:"session_id"`
 	ParentSessionID string         `json:"parent_session_id,omitempty"`
+	AliasSessionIDs []string       `json:"alias_session_ids,omitempty"`
 	AgentName       string         `json:"agent_name,omitempty"`
 	ClientType      string         `json:"client_type,omitempty"`
 	CallerScope     string         `json:"caller_scope,omitempty"`
@@ -79,6 +80,23 @@ func (object sessionObject) Get(path string) ojson.Result {
 	return value
 }
 
+// IsAntigravityPromptCacheKeepalivePayload reports whether raw JSON represents a
+// 270-second Antigravity prompt-cache keepalive ping (nested v1internal or flat aicode).
+func IsAntigravityPromptCacheKeepalivePayload(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(raw, "request.labels.prompt_cache_keep_alive").String()), "true") ||
+		strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(raw, "labels.prompt_cache_keep_alive").String()), "true") {
+		return true
+	}
+	if strings.Contains(ojson.GetBytesNoCopy(raw, "request.labels.request_id").String(), "-keepalive-") ||
+		strings.Contains(ojson.GetBytesNoCopy(raw, "labels.request_id").String(), "-keepalive-") {
+		return true
+	}
+	return false
+}
+
 // ExtractSessionInfo extracts session hierarchy and client identification from request attributes.
 // Priority matches selector.go:
 //  1. X-Claude-Code-Session-Id
@@ -94,6 +112,44 @@ func (object sessionObject) Get(path string) ojson.Result {
 //  11. conversation_id / chat_id
 //  12. execution_session_id metadata
 func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string]any) (SessionInfo, bool) {
+	info, ok := extractSessionInfo(headers, payload, metadata)
+	if !ok || len(payload) == 0 {
+		return info, ok
+	}
+	root := newSessionObject(util.ParseGJSONBytesNoCopy(payload))
+	if !root.Exists() {
+		return info, ok
+	}
+	cascadeID := normalizedSessionCandidate(root.Get("labels.cascade_id").String())
+	if cascadeID == "" {
+		req := root.Get("request")
+		if req.Exists() && !root.Get("contents").Exists() {
+			cascadeID = normalizedSessionCandidate(newSessionObject(req).Get("labels.cascade_id").String())
+		}
+	}
+	if cascadeID != "" {
+		encodedCascade := encodeSessionSegment(cascadeID)
+		addAlias := func(alias string) {
+			alias = strings.Clone(BoundSessionIdentity(alias))
+			if alias == "" || alias == info.SessionID || alias == info.ParentSessionID {
+				return
+			}
+			for _, existing := range info.AliasSessionIDs {
+				if existing == alias {
+					return
+				}
+			}
+			info.AliasSessionIDs = append(info.AliasSessionIDs, alias)
+		}
+		addAlias("session:" + encodedCascade)
+		if prefix, _, hasPrefix := strings.Cut(info.SessionID, ":"); hasPrefix && prefix != "" && prefix != "session" {
+			addAlias(prefix + ":" + encodedCascade)
+		}
+	}
+	return info, true
+}
+
+func extractSessionInfo(headers http.Header, payload []byte, metadata map[string]any) (SessionInfo, bool) {
 	var info SessionInfo
 	if metadata != nil {
 		if scope, ok := metadata[cliproxyexecutor.CallerScopeMetadataKey].(string); ok {
@@ -160,6 +216,22 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			}
 			if hasNestedReq {
 				if val := normalizedSessionCandidate(reqRoot.Get(p).String()); val != "" {
+					parentCandidate = val
+					break
+				}
+			}
+		}
+		if parentCandidate == "" {
+			cascadeID := normalizedSessionCandidate(root.Get("labels.cascade_id").String())
+			if cascadeID == "" && hasNestedReq {
+				cascadeID = normalizedSessionCandidate(reqRoot.Get("labels.cascade_id").String())
+			}
+			for _, p := range []string{"labels.parent_cascade_id", "labels.root_cascade_id"} {
+				val := normalizedSessionCandidate(root.Get(p).String())
+				if val == "" && hasNestedReq {
+					val = normalizedSessionCandidate(reqRoot.Get(p).String())
+				}
+				if val != "" && (cascadeID == "" || val != cascadeID) {
 					parentCandidate = val
 					break
 				}
@@ -538,6 +610,7 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			"metadata.session_id", "metadata.sessionId", "metadata.sessionID",
 			"metadata.child_session_id",
 			"extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",
+			"labels.cascade_id",
 		} {
 			sid := normalizedSessionCandidate(root.Get(path).String())
 			if sid == "" && hasNestedReq {
@@ -778,6 +851,17 @@ func finalizeSessionInfo(info SessionInfo) (SessionInfo, bool) {
 	info.SessionID = strings.Clone(BoundSessionIdentity(info.SessionID))
 	if info.ParentSessionID != "" {
 		info.ParentSessionID = strings.Clone(BoundSessionIdentity(info.ParentSessionID))
+	}
+	if len(info.AliasSessionIDs) > 0 {
+		boundedAliases := make([]string, 0, len(info.AliasSessionIDs))
+		for _, alias := range info.AliasSessionIDs {
+			bounded := strings.Clone(BoundSessionIdentity(alias))
+			if bounded == "" || bounded == info.SessionID || bounded == info.ParentSessionID {
+				continue
+			}
+			boundedAliases = append(boundedAliases, bounded)
+		}
+		info.AliasSessionIDs = boundedAliases
 	}
 	if info.AgentName == "" {
 		info.AgentName = "main"
