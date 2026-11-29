@@ -221,6 +221,18 @@ var responseIDCounter uint64
 // funcCallIDCounter provides a process-wide unique counter for function call identifiers.
 var funcCallIDCounter uint64
 
+func resolveGeminiResponsesFunctionCallID(fc ojson.Result, evidence *geminiFunctionCallEvidence, useEvidence bool) string {
+	if id := strings.TrimSpace(fc.Get("id").String()); id != "" {
+		return id
+	}
+	if useEvidence && evidence != nil {
+		if id := strings.TrimSpace(evidence.UpstreamID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 func pickRequestJSON(originalRequestRawJSON, requestRawJSON []byte) []byte {
 	if len(originalRequestRawJSON) > 0 && ojson.ValidBytes(originalRequestRawJSON) {
 		return originalRequestRawJSON
@@ -1610,10 +1622,9 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				if st.FuncArgsBuf[idx] == nil {
 					st.FuncArgsBuf[idx] = &strings.Builder{}
 				}
-				if identity.ApplyPatch || isToolSearch {
-					st.FuncCallIDs[idx] = strings.Clone(evidence.UpstreamID)
-				}
-				if st.FuncCallIDs[idx] == "" {
+				if callID := resolveGeminiResponsesFunctionCallID(fc, evidence, identity.ApplyPatch || isToolSearch); callID != "" {
+					st.FuncCallIDs[idx] = strings.Clone(callID)
+				} else {
 					st.FuncCallIDs[idx] = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
 				}
 				st.FuncNames[idx] = name
@@ -2323,9 +2334,9 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				if args.Exists() && args.Type != ojson.Null && strings.TrimSpace(args.Raw) != "" {
 					argsStr = args.Raw
 				}
-				callID := fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
-				if (identity.ApplyPatch || identity.ToolSearch) && evidence.UpstreamID != "" {
-					callID = evidence.UpstreamID
+				callID := resolveGeminiResponsesFunctionCallID(fc, evidence, identity.ApplyPatch || identity.ToolSearch)
+				if callID == "" {
+					callID = fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
 				}
 				var itemJSON []byte
 				if identity.ToolSearch {
