@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -25,6 +26,16 @@ const (
 // antigravityCLIQuotaArgs asks the CLI for its slash-command usage report as JSON.
 var antigravityCLIQuotaArgs = []string{"-p", "/usage", "--output-format", "json"}
 
+// antigravityCLINoAutoUpdate stops a quota run from starting the CLI's
+// background updater. The updater runs detached, so on Windows it opens a
+// console window, and a quota probe must not replace the user's CLI.
+const antigravityCLINoAutoUpdate = "AGY_CLI_DISABLE_AUTO_UPDATE=true"
+
+// antigravityCLIEnv is the proxy's environment with auto-update disabled.
+func antigravityCLIEnv(environ []string) []string {
+	return append(environ[:len(environ):len(environ)], antigravityCLINoAutoUpdate)
+}
+
 // FetchAntigravityCLIQuota runs the official CLI's /usage command for the
 // account the CLI is signed into. It sends no model request. The CLI comes only
 // from PATH, so the management config API cannot choose what the proxy runs.
@@ -36,6 +47,7 @@ func FetchAntigravityCLIQuota(ctx context.Context) ([]AntigravityQuotaBucket, er
 	ctx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolved, antigravityCLIQuotaArgs...)
+	cmd.Env = antigravityCLIEnv(os.Environ())
 	backgroundAntigravityCLI(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &out
