@@ -46,6 +46,7 @@ type Params struct {
 	HasIncompleteToolCall        bool
 	LastSignatureTarget          string
 	CurrentThinkingHasText       bool
+	UsedToolIDs                  map[string]struct{}
 }
 
 const geminiMalformedFunctionCallErrorPayload = `{"type":"error","error":{"type":"api_error","message":"Gemini response finished with MALFORMED_FUNCTION_CALL"}}`
@@ -91,6 +92,38 @@ func resolveGeminiClaudeStopReason(finishReason string, sawToolCall bool) string
 
 // toolUseIDCounter provides a process-wide unique counter for tool use identifiers.
 var toolUseIDCounter uint64
+
+func nextGeminiClaudeFallbackToolUseID(toolName string) string {
+	return util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", toolName, atomic.AddUint64(&toolUseIDCounter, 1)))
+}
+
+func resolveGeminiClaudeToolUseID(rawID, fallbackToolName string, used map[string]struct{}) string {
+	trimmed := strings.TrimSpace(rawID)
+	var candidate string
+	if trimmed != "" {
+		sanitized := util.SanitizeClaudeToolID(trimmed)
+		if !util.IsGeminiClaudeToolUseID(sanitized) {
+			if sanitized == trimmed {
+				candidate = strings.Clone(sanitized)
+			} else {
+				candidate = nextGeminiClaudeFallbackToolUseID(sanitized)
+			}
+		}
+	}
+	if candidate == "" {
+		candidate = nextGeminiClaudeFallbackToolUseID(fallbackToolName)
+	}
+	if used != nil {
+		for {
+			if _, exists := used[candidate]; !exists {
+				used[candidate] = struct{}{}
+				break
+			}
+			candidate = nextGeminiClaudeFallbackToolUseID(candidate)
+		}
+	}
+	return candidate
+}
 
 // ConvertGeminiResponseToClaude performs sophisticated streaming response format conversion.
 // This function implements a complex state machine that translates backend client responses
@@ -461,8 +494,11 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 						abortActiveToolCall()
 						continue
 					}
+					if p.UsedToolIDs == nil {
+						p.UsedToolIDs = make(map[string]struct{})
+					}
 					upstreamID := strings.Clone(strings.TrimSpace(functionCallResult.Get("id").String()))
-					toolID := util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1)))
+					toolID := resolveGeminiClaudeToolUseID(upstreamID, upstreamToolName, p.UsedToolIDs)
 					active := translatorcommon.NewVertexStreamingToolCall(rawToolName, clientToolName, upstreamID, toolID, 0)
 					if len(originalRequestRawJSON) > 0 {
 						toolNameForClean := clientToolName
@@ -569,8 +605,12 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 				p.CurrentToolInputEmitted = false
 				p.CurrentToolPendingEmpty = false
 				p.CurrentToolInputOpen = false
+				if p.UsedToolIDs == nil {
+					p.UsedToolIDs = make(map[string]struct{})
+				}
+				toolID := resolveGeminiClaudeToolUseID(functionCallResult.Get("id").String(), upstreamToolName, p.UsedToolIDs)
 				dataDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, p.ResponseIndex))
-				_ = dataDoc.Set("content_block.id", util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1))))
+				_ = dataDoc.Set("content_block.id", toolID)
 				_ = dataDoc.Set("content_block.name", clientToolName)
 				appendEvent("content_block_start", dataDoc.String())
 
@@ -756,6 +796,7 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	hasVisibleOutput := false
 	lastSignatureTarget := ""
 	lastBlockSignedThinking := false
+	usedToolIDs := make(map[string]struct{})
 	var blocks [][]byte
 
 	flushText := func() {
@@ -878,8 +919,9 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 				upstreamToolName := functionCall.Get("name").String()
 				upstreamToolName = util.RestoreSanitizedToolName(sanitizedNameMap, upstreamToolName)
 				clientToolName := util.MapToolName(toolNameMap, upstreamToolName)
+				toolID := resolveGeminiClaudeToolUseID(functionCall.Get("id").String(), upstreamToolName, usedToolIDs)
 				toolBlockDoc := ojson.NewDocString(`{"type":"tool_use","id":"","name":"","input":{}}`)
-				_ = toolBlockDoc.Set("id", util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1))))
+				_ = toolBlockDoc.Set("id", toolID)
 				_ = toolBlockDoc.Set("name", clientToolName)
 				inputRaw := "{}"
 				if args := functionCall.Get("args"); args.Exists() && ojson.Valid(args.Raw) && args.IsObject() {
