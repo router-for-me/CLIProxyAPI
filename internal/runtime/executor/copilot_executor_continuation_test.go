@@ -23,7 +23,10 @@ func TestCopilotPlannedRouteCannotOutliveCatalog(t *testing.T) {
 	e := NewCopilotExecutor(nil)
 	a := copilotTestAuth(t, "account", "claude-opus-5", copilot.Chat)
 	req := x.Request{Model: "claude-opus-5", Payload: []byte(`{"messages":[]}`)}
-	opts := e.PlanRequestRoute(a, req, x.Options{SourceFormat: tr.FormatOpenAI})
+	opts, errPlan := e.PlanRequestRoute(t.Context(), a, req, x.Options{SourceFormat: tr.FormatOpenAI}, false)
+	if errPlan != nil {
+		t.Fatal(errPlan)
+	}
 	plan := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	plan.expiresAt = time.Unix(1, 0)
 	opts.Metadata[copilotRouteKey] = plan

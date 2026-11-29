@@ -27,10 +27,21 @@ const copilotRouteKey = "copilot_attempt_route"
 type CopilotExecutor struct {
 	cfg   *config.Config
 	turns *helps.CopilotTurnLinks
+	auto  *helps.CopilotAutoRouter
+	now   func() time.Time
 }
 
 func NewCopilotExecutor(cfg *config.Config) *CopilotExecutor {
-	return &CopilotExecutor{cfg: cfg, turns: helps.NewCopilotTurnLinks()}
+	turns := helps.NewCopilotTurnLinks()
+	return &CopilotExecutor{cfg: cfg, turns: turns, auto: helps.NewCopilotAutoRouter(turns), now: time.Now}
+}
+
+// WithClock changes the clock used to check Auto inference-token expiry.
+func (e CopilotExecutor) WithClock(now func() time.Time) *CopilotExecutor {
+	if now != nil {
+		e.now = now
+	}
+	return &e
 }
 
 // WithConfig preserves pending tool turns across auth reconciliation and config reload.
@@ -42,21 +53,77 @@ func (e CopilotExecutor) WithConfig(cfg *config.Config) *CopilotExecutor {
 func (*CopilotExecutor) Identifier() string { return copilot.Provider }
 
 type copilotAttemptRoute struct {
-	catalog   *copilot.Catalog
-	route     copilot.Route
-	expiresAt time.Time
+	catalog    *copilot.Catalog
+	route      copilot.Route
+	expiresAt  time.Time
+	auto       *helps.CopilotAutoPlan
+	credential string
 }
 
-func (e *CopilotExecutor) PlanRequestRoute(auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
+func (e *CopilotExecutor) PlanRequestRoute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countOnly bool) (cliproxyexecutor.Options, error) {
 	if auth == nil {
-		return opts
+		return opts, nil
+	}
+	plan, err := e.planRoute(ctx, auth, req, opts, countOnly, nil)
+	if err != nil {
+		return opts, err
 	}
 	opts.Metadata = maps.Clone(opts.Metadata)
 	if opts.Metadata == nil {
 		opts.Metadata = make(map[string]any, 1)
 	}
-	opts.Metadata[copilotRouteKey] = e.resolveRoute(auth, req, time.Now())
-	return opts
+	opts.Metadata[copilotRouteKey] = plan
+	return opts, nil
+}
+
+func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countOnly bool, prepare func(copilotAttemptRoute) error) (copilotAttemptRoute, error) {
+	if thinking.ParseSuffix(req.Model).ModelName != copilot.AutoModelID {
+		return e.resolveRoute(auth, req, time.Now()), nil
+	}
+	if opts.Alt == "responses/compact" {
+		return copilotAttemptRoute{}, statusErr{code: http.StatusBadRequest, msg: "copilot: unsupported Auto request protocol"}
+	}
+	catalog := auth.ActiveCopilotCatalog(time.Now())
+	if !catalog.AutoEnabled() {
+		return copilotAttemptRoute{}, copilot.AutoSelectionError{Status: http.StatusNotFound, Detail: "is unavailable for this account"}
+	}
+	credential := copilotAutoCredential(auth)
+	base, _ := auth.Metadata["base_url"].(string)
+	token, _ := auth.Metadata["access_token"].(string)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
+	preview, _ := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
+	var resolved copilotAttemptRoute
+	err := e.auto.Plan(ctx, credential, sessionID, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest) (copilot.AutoSelection, error) {
+		return copilot.SelectAuto(ctx, helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0), base, token, catalog, input, e.now)
+	}, func(auto *helps.CopilotAutoPlan) error {
+		resolved = copilotAttemptRoute{auto: auto, credential: credential}
+		if auto != nil {
+			resolved.route = auto.Route()
+		} else {
+			// Cold token counts are estimates and do not create an Auto session.
+			model, endpoint := "gpt-4.1", copilot.Chat
+			switch opts.SourceFormat {
+			case sdktranslator.FormatClaude:
+				model, endpoint = "claude-sonnet-5", copilot.Messages
+			case sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex:
+				model, endpoint = "gpt-5.1-codex", copilot.Responses
+			}
+			resolved.route, _ = (copilot.Model{ID: model, Endpoints: []string{endpoint}}).AutoRoute(nil)
+		}
+		if prepare != nil {
+			return prepare(resolved)
+		}
+		return nil
+	})
+	return resolved, err
+}
+
+func copilotAutoCredential(auth *cliproxyauth.Auth) string {
+	base, _ := auth.Metadata["base_url"].(string)
+	return fmt.Sprintf("%s\x00%d\x00%d\x00%s\x00%s", auth.ID, auth.RegistrationEpoch, auth.CredentialVersion, base, cliproxyauth.AccessTokenSHA256(auth))
 }
 
 func (e *CopilotExecutor) resolveRoute(auth *cliproxyauth.Auth, req cliproxyexecutor.Request, now time.Time) copilotAttemptRoute {
@@ -157,6 +224,10 @@ type copilotPreparedRequest struct {
 	capture             *helps.CopilotChatCapture
 	responsesCapture    *helps.CopilotResponsesCapture
 	messagesCapture     *helps.CopilotMessagesCapture
+	responsesInput      ojson.Result
+	auto                *helps.CopilotAutoPlan
+	replayAuth          string
+	replayOpts          cliproxyexecutor.Options
 	original, body      []byte
 }
 
@@ -164,18 +235,31 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 	if auth == nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusUnauthorized, msg: "copilot: missing auth record"}
 	}
+	if thinking.ParseSuffix(req.Model).ModelName == copilot.AutoModelID {
+		var prepared copilotPreparedRequest
+		_, errPlan := e.planRoute(ctx, auth, req, opts, countOnly, func(resolved copilotAttemptRoute) error {
+			var err error
+			prepared, err = e.prepareRoute(ctx, auth, req, opts, stream, countOnly, resolved)
+			return err
+		})
+		return prepared, errPlan
+	}
 	now := time.Now()
-	// Re-resolve against the current allowlist even when the account snapshot is unchanged.
+	// Re-resolve concrete routes against the current account allowlist.
 	resolved := e.resolveRoute(auth, req, now)
-	route := resolved.route
 	if plan, planned := opts.Metadata[copilotRouteKey].(copilotAttemptRoute); planned {
-		if plan.route.Endpoint != route.Endpoint {
+		if plan.route.Endpoint != resolved.route.Endpoint {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusNotFound, msg: "copilot: model route changed after refresh"}
 		}
 		if plan.catalog == resolved.catalog && !plan.expiresAt.IsZero() && !now.Before(plan.expiresAt) {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusNotFound, msg: "copilot: expired model route"}
 		}
 	}
+	return e.prepareRoute(ctx, auth, req, opts, stream, countOnly, resolved)
+}
+
+func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, countOnly bool, resolved copilotAttemptRoute) (copilotPreparedRequest, error) {
+	route := resolved.route
 	if route.Format == "" {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusNotFound, msg: "copilot: no supported endpoint for this model and account"}
 	}
@@ -191,17 +275,36 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 	if opts.Alt == "responses/compact" || (from != to && !requestTranslators.HasRequestTransformer(from, to)) || (!countOnly && to != responseFormat && !hasResponse(responseFormat, to)) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: unsupported request or response protocol for this model"}
 	}
-	if (from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex) && to != sdktranslator.FormatOpenAIResponse && ojson.GetBytesNoCopy(req.Payload, "previous_response_id").String() != "" {
-		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: this model cannot resolve previous_response_id; resend the full conversation history without previous_response_id"}
-	}
 	original := opts.OriginalRequest
 	if len(original) == 0 {
 		original = req.Payload
 	}
+	turnMode := helps.CopilotFixedModel
+	if resolved.credential != "" {
+		turnMode = helps.CopilotAutoInference
+	}
+	input := helps.ParseCopilotTurnInput(req.Payload, from, turnMode)
+	working, translationOriginal := req.Payload, original
+	replayAuth, replayOpts := auth.ID, opts
+	if resolved.auto != nil {
+		replayAuth, replayOpts = resolved.auto.ReplayOptions(opts)
+		var err error
+		working, err = e.auto.PrepareHistory(resolved.auto, req.Payload, from)
+		if err != nil {
+			return copilotPreparedRequest{}, err
+		}
+		if bytes.Equal(original, req.Payload) {
+			translationOriginal = working
+		} else if translationOriginal, err = e.auto.PrepareHistory(resolved.auto, original, from); err != nil {
+			return copilotPreparedRequest{}, err
+		}
+	} else if (from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex) && to != sdktranslator.FormatOpenAIResponse && ojson.GetBytesNoCopy(working, "previous_response_id").String() != "" {
+		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: this model cannot resolve previous_response_id; resend the full conversation history without previous_response_id"}
+	}
 	if to == sdktranslator.FormatOpenAI {
 		ctx = context.WithValue(ctx, common.InlineChatToolMediaKey{}, true)
 	}
-	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, original, req.Payload, stream)
+	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, translationOriginal, working, stream)
 	if err != nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: err.Error()}
 	}
@@ -212,12 +315,11 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 	if errThinking := helps.ApplyCopilotThinking(requestTranslators, doc, route, req, opts, stream, updatesChanged); errThinking != nil {
 		return copilotPreparedRequest{}, errThinking
 	}
-	source := ojson.ParseBytes(req.Payload)
+	source := ojson.ParseBytes(working)
 	helps.NormalizeCopilotRequest(doc, route, from, source, stream)
-	input := helps.ParseCopilotTurnInput(req.Payload, from)
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	var sourceModelIDs []string
-	if resolved.catalog != nil && strings.HasPrefix(req.Model, copilot.ModelPrefix) {
+	if (resolved.catalog != nil || resolved.credential != "") && strings.HasPrefix(req.Model, copilot.ModelPrefix) {
 		sourceModelIDs = []string{thinking.ParseSuffix(req.Model).ModelName}
 	}
 	canReplay := (to == sdktranslator.FormatOpenAI && from != to || to == sdktranslator.FormatOpenAIResponse && from == sdktranslator.FormatOpenAI) && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model")
@@ -227,17 +329,17 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 		input.RelayChatToolMedia(doc)
 		input.UniqueChatToolIDs(doc, from == sdktranslator.FormatClaude && baseModel == "kimi-k3")
 		if canReplay {
-			restored = e.turns.RestoreChatReplay(doc, auth.ID, opts, input)
+			restored = e.turns.RestoreChatReplay(doc, replayAuth, replayOpts, input)
 		}
 	}
 	if to == sdktranslator.FormatOpenAIResponse {
 		helps.NormalizeCopilotSystemPrompt(doc, route, from, source)
 		if from == sdktranslator.FormatOpenAI && canReplay {
-			_, restored = e.turns.RestoreResponsesReplay(doc, auth.ID, opts, ojson.Result{})
+			_, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, ojson.Result{})
 		} else if from == sdktranslator.FormatClaude && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "input", "instructions", "conversation", "previous_response_id") {
 			// No later payload rule can retarget this history. Bind the capture
 			// to both the client transcript and the restored upstream input.
-			responsesCapture, restored = e.turns.RestoreResponsesReplay(doc, auth.ID, opts, source)
+			responsesCapture, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, source)
 			if countOnly || responseFormat != sdktranslator.FormatClaude {
 				responsesCapture = nil
 			}
@@ -247,7 +349,7 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 	if to == sdktranslator.FormatClaude {
 		if from == sdktranslator.FormatOpenAI && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "messages", "system") {
 			// Derive the prefix before rolling cache breakpoints. No matching payload rule can rewrite this history.
-			messagesCapture, restored = e.turns.PrepareMessagesReplay(doc, source, auth.ID, opts)
+			messagesCapture, restored = e.turns.PrepareMessagesReplay(doc, source, replayAuth, replayOpts)
 			if countOnly || responseFormat != sdktranslator.FormatOpenAI {
 				messagesCapture = nil
 			}
@@ -260,7 +362,21 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 		}
 		stripPromptCacheOptionsDoc(doc)
 	}
+	// Rebuild each continuation from the input before user rules. Otherwise a
+	// replacement or positional filter on the stored prefix would run again.
+	var responsesInput ojson.Result
+	if resolved.auto != nil && !countOnly && (responseFormat == sdktranslator.FormatOpenAIResponse || responseFormat == sdktranslator.FormatCodex) {
+		switch {
+		case to == sdktranslator.FormatOpenAIResponse:
+			responsesInput = doc.Get("input")
+		case from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex:
+			responsesInput = source.Get("input")
+		}
+	}
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
+	if resolved.auto != nil && !countOnly && (doc.Get("model").Type != ojson.String || doc.Get("model").String() != baseModel) {
+		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: payload rules cannot change the selected Auto model"}
+	}
 	if restored && (doc.Get("model").Type != ojson.String || doc.Get("model").String() != baseModel) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: private replay cannot be sent to a different model"}
 	}
@@ -270,7 +386,7 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 	if !countOnly && !stream && to == sdktranslator.FormatClaude && route.NonStreamingOutput > 0 && doc.Get("max_tokens").Int() > int64(route.NonStreamingOutput) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: fmt.Sprintf("copilot: max_tokens exceeds this model's non-streaming limit of %d; lower max_tokens or enable streaming", route.NonStreamingOutput)}
 	}
-	return copilotPreparedRequest{responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture}, nil
+	return copilotPreparedRequest{responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture, responsesInput: responsesInput, auto: resolved.auto, replayAuth: replayAuth, replayOpts: replayOpts}, nil
 }
 
 func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options, prepared *copilotPreparedRequest, reporter *helps.UsageReporter) (*http.Response, error) {
@@ -287,12 +403,20 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 	input := prepared.input
 	wire := ojson.ParseBytes(prepared.body)
 	if prepared.route.Format == sdktranslator.FormatOpenAI && cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatOpenAI {
-		prepared.capture = e.turns.NewChatCapture(auth.ID, opts, wire)
+		prepared.capture = e.turns.NewChatCapture(prepared.replayAuth, prepared.replayOpts, wire)
 	}
 	if prepared.route.Format == sdktranslator.FormatOpenAIResponse && cliproxyexecutor.ResponseFormatOrSource(opts) == sdktranslator.FormatOpenAI {
-		prepared.responsesCapture = e.turns.NewResponsesCapture(auth.ID, opts, wire)
+		prepared.responsesCapture = e.turns.NewResponsesCapture(prepared.replayAuth, prepared.replayOpts, wire)
 	}
-	prepared.turn = e.turns.Resolve(auth.ID, input, opts, prepared.route.Format, wire)
+	if prepared.auto != nil {
+		if !prepared.auto.ValidAt(e.now()) {
+			return nil, copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "turn token expired; submit a new user turn"}
+		}
+		prepared.turn = prepared.auto.Turn()
+		httpReq.Header.Set("Copilot-Session-Token", prepared.auto.SessionToken())
+	} else {
+		prepared.turn = e.turns.Resolve(auth.ID, input, opts, prepared.route.Format, wire)
+	}
 	helps.SetCopilotInferenceHeaders(httpReq.Header, prepared.route, wire, input.Initiator, prepared.turn)
 	reporter.SetUpstreamModel(prepared.route.Info.ID)
 	reporter.SetTranslatedRequestMetadata(prepared.body, prepared.route.Format.String())
@@ -305,7 +429,7 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 		URL:       upstreamURL,
 		Method:    http.MethodPost,
 		Headers:   authorizedReq.Header.Clone(),
-		Body:      prepared.body,
+		Body:      prepared.auto.Redact(prepared.body),
 		Provider:  e.Identifier(),
 		AuthID:    auth.ID,
 		AuthLabel: auth.Label,
@@ -329,6 +453,7 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer closeCopilotResponse(resp.Body)
 		payload, errRead := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		payload = prepared.auto.Redact(payload)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, payload)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)

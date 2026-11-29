@@ -18,6 +18,7 @@ import (
 
 const (
 	ModelPrefix   = Provider + "/"
+	AutoModelID   = ModelPrefix + "auto"
 	Chat          = "/chat/completions"
 	Messages      = "/v1/messages"
 	Responses     = "/responses"
@@ -59,7 +60,10 @@ type Model struct {
 	Name          string   `json:"name"`
 	Endpoints     []string `json:"supported_endpoints"`
 	Picker        *bool    `json:"model_picker_enabled,omitempty"`
-	Policy        struct {
+	Billing       struct {
+		RestrictedTo []string `json:"restricted_to,omitempty"`
+	} `json:"billing"`
+	Policy struct {
 		State string `json:"state,omitempty"`
 	} `json:"policy"`
 	Capabilities struct {
@@ -84,8 +88,10 @@ type Model struct {
 
 // Catalog is an immutable account snapshot shared by runtime auth clones.
 type Catalog struct {
-	fetchedAt time.Time
-	models    map[string]Model
+	fetchedAt     time.Time
+	models        map[string]Model
+	auto          AutoMetadata
+	autoExpiresAt time.Time
 }
 
 // PresetCatalog is used only while a usable credential awaits its first discovery.
@@ -138,6 +144,9 @@ func (c *Catalog) Active(now time.Time) *Catalog {
 	if c == nil || now.Before(c.fetchedAt) || !now.Before(c.ExpiresAt()) {
 		return nil
 	}
+	if !c.autoExpiresAt.IsZero() && !now.Before(c.autoExpiresAt) {
+		return c.WithAuto(AutoMetadata{})
+	}
 	return c
 }
 
@@ -149,7 +158,33 @@ func (c *Catalog) ExpiresAt() time.Time {
 }
 
 func (c *Catalog) SameModels(other *Catalog) bool {
-	return c == other || (c != nil && other != nil && c != PresetCatalog && other != PresetCatalog && reflect.DeepEqual(c.models, other.models))
+	return c == other || (c != nil && other != nil && c != PresetCatalog && other != PresetCatalog &&
+		c.AutoEnabled() == other.AutoEnabled() && c.auto.accountPlan == other.auto.accountPlan && reflect.DeepEqual(c.models, other.models))
+}
+
+func (c *Catalog) WithAuto(meta AutoMetadata) *Catalog {
+	snapshot := *c
+	snapshot.auto = meta
+	snapshot.autoExpiresAt = time.Time{}
+	return &snapshot
+}
+
+// WithPreviousAuto retains an entitlement only until its last successful discovery expires.
+func (c *Catalog) WithPreviousAuto(previous *Catalog) *Catalog {
+	if !previous.AutoEnabled() {
+		return c
+	}
+	snapshot := *c
+	snapshot.auto = previous.auto
+	snapshot.autoExpiresAt = previous.autoExpiresAt
+	if snapshot.autoExpiresAt.IsZero() {
+		snapshot.autoExpiresAt = previous.ExpiresAt()
+	}
+	return &snapshot
+}
+
+func (c *Catalog) AutoEnabled() bool {
+	return c != nil && c.auto.enabled()
 }
 
 func (c *Catalog) Routes() []Route {
@@ -290,6 +325,43 @@ func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
 	route.DefaultMaxTokens = profile.DefaultMaxTokens
 	route.AnthropicBetas = profile.AnthropicBetas
 	return route, true
+}
+
+// AutoRoute uses the selected model's capabilities. CLI 1.0.117 chooses its
+// wire protocol from the account's eligible entry for that model ID.
+func (m Model) AutoRoute(catalog *Catalog) (Route, bool) {
+	if m.ID == "" || m.ID == AutoModelID || strings.TrimSpace(m.ID) != m.ID ||
+		!slices.ContainsFunc(m.Endpoints, func(e string) bool { return e == Chat || e == Responses || e == Messages }) {
+		return Route{}, false
+	}
+	if catalog != nil {
+		entry, ok := catalog.models[m.ID]
+		plans := entry.Billing.RestrictedTo
+		endpoint := Chat
+		if ok && len(entry.Endpoints) != 0 && (len(plans) == 0 || catalog.auto.accountPlan == "" || slices.Contains(plans, catalog.auto.accountPlan)) {
+			switch {
+			case slices.Contains(entry.Endpoints, Messages):
+				endpoint = Messages
+			case slices.Contains(entry.Endpoints, Responses):
+				endpoint = Responses
+			}
+		} else {
+			// Built-in protocol defaults observed without an eligible directory entry.
+			switch m.ID {
+			case "o3", "o4-mini":
+				endpoint = Responses
+			case "claude-sonnet-5":
+				endpoint = Messages
+			}
+		}
+		m.Endpoints = []string{endpoint}
+	}
+	info := registry.LookupStaticModelInfoByChannel(m.ID, Provider)
+	if info == nil {
+		info = &registry.ModelInfo{ID: m.ID, DisplayName: m.ID}
+	}
+	m.Picker = nil
+	return m.route(info, false)
 }
 
 func (m Model) accountThinking(endpoint string, profile Compatibility, presetEfforts []string) *registry.ThinkingSupport {
