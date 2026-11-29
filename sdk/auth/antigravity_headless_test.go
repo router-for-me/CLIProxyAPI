@@ -217,7 +217,7 @@ func TestCompleteAntigravityOAuth(t *testing.T) {
 		}),
 	}
 
-	record, err := auth.CompleteAntigravityOAuth(context.Background(), "auth-code-xyz", "http://localhost:51121/oauth-callback", client)
+	record, err := auth.CompleteAntigravityOAuth(context.Background(), "auth-code-xyz", "http://localhost:51121/oauth-callback", "", client)
 	if err != nil {
 		t.Fatalf("CompleteAntigravityOAuth error: %v", err)
 	}

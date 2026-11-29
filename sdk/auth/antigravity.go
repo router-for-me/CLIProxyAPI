@@ -176,16 +176,18 @@ waitForCallback:
 		return nil, fmt.Errorf("antigravity: empty email returned from user info")
 	}
 
-	// Fetch project ID via loadCodeAssist.
+	// Fetch project ID via loadCodeAssist. Accounts without a Gemini Code Assist
+	// project fall back to the project the Antigravity client itself uses, so a
+	// missing cloudaicompanionProject no longer aborts the login flow.
 	projectID := ""
 	if accessToken != "" {
 		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-		if errProject != nil {
-			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
-		} else {
-			projectID = fetchedProjectID
-			log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
+		resolvedProjectID, errResolve := antigravity.ResolveProjectID(email, fetchedProjectID, errProject, cfg.Antigravity.DefaultProjectID)
+		if errResolve != nil {
+			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errResolve)
 		}
+		projectID = resolvedProjectID
+		log.Infof("antigravity: using project ID %s", util.HideAPIKey(projectID))
 	}
 	if strings.TrimSpace(projectID) == "" {
 		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
@@ -380,7 +382,7 @@ func BuildAntigravityAuth(tokenResp *AntigravityTokenResponse, email, projectID 
 
 // CompleteAntigravityOAuth performs code exchange, user identity retrieval, and GCP project discovery
 // using an injected HTTP client, returning an assembled *coreauth.Auth without touching the filesystem.
-func CompleteAntigravityOAuth(ctx context.Context, code, redirectURI string, httpClient *http.Client) (*coreauth.Auth, error) {
+func CompleteAntigravityOAuth(ctx context.Context, code, redirectURI, defaultProjectID string, httpClient *http.Client) (*coreauth.Auth, error) {
 	tokenResp, errExchange := ExchangeAntigravityCode(ctx, code, redirectURI, httpClient)
 	if errExchange != nil {
 		return nil, fmt.Errorf("antigravity: token exchange failed: %w", errExchange)
@@ -400,13 +402,10 @@ func CompleteAntigravityOAuth(ctx context.Context, code, redirectURI string, htt
 		return nil, fmt.Errorf("antigravity: empty email returned from user info")
 	}
 
-	projectID, errProject := FetchAntigravityProjectID(ctx, accessToken, httpClient)
-	if errProject != nil {
-		return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
-	}
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
-		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
+	fetchedProjectID, errProject := FetchAntigravityProjectID(ctx, accessToken, httpClient)
+	projectID, errResolve := antigravity.ResolveProjectID(email, fetchedProjectID, errProject, defaultProjectID)
+	if errResolve != nil {
+		return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errResolve)
 	}
 
 	return BuildAntigravityAuth(tokenResp, email, projectID), nil

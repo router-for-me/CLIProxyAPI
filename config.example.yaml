@@ -1305,6 +1305,7 @@ oauth:
 
     # Antigravity provider behavior.
     antigravity:
+      # default-project-id: ""          # optional: project persisted when loadCodeAssist returns no cloudaicompanionProject (the official client keeps working under a fixed project in that case); empty keeps login failing when discovery returns no project
       # sensitive-words:              # optional: words to obfuscate with combining grapheme joiners (U+034F) in system instructions
       #   - "API"
       #   - "proxy"
