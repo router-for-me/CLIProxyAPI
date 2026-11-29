@@ -2320,6 +2320,79 @@ func TestConvertGeminiResponseToOpenAIResponses_PreservesUpstreamFunctionCallID(
 			t.Fatalf("stream fallback call_ids = %v, want 2 distinct call_ IDs", streamIDs)
 		}
 	})
+
+	t.Run("disambiguates duplicate upstream IDs across parallel calls without losing turn 2 results", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"read"},{"type":"function","name":"write"}]}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_dup", "name": "read", "args": {"path": "a.md"}}},
+						{"functionCall": {"id": "  call_dup  ", "name": "write", "args": {"path": "b.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"responseId": "resp_dup_ids"
+		}`)
+
+		// Non-stream
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		nsOutputs := ojson.GetBytesNoCopy(nonStream, "output").Array()
+		if len(nsOutputs) != 2 {
+			t.Fatalf("non-stream output count = %d, want 2; raw=%s", len(nsOutputs), nonStream)
+		}
+		nsID0, nsID1 := nsOutputs[0].Get("call_id").String(), nsOutputs[1].Get("call_id").String()
+		if nsID0 != "call_dup" || !strings.HasPrefix(nsID1, "call_") || nsID1 == nsID0 {
+			t.Fatalf("non-stream duplicate call_ids = (%q, %q), want (call_dup, distinct call_*)", nsID0, nsID1)
+		}
+		if nsOutputs[0].Get("id").String() == nsOutputs[1].Get("id").String() {
+			t.Fatalf("non-stream item IDs collided: %q", nsOutputs[0].Get("id").String())
+		}
+
+		// Turn 2 round-trip must preserve both distinct tool names and both tool outputs
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","input":[{"type":"message","role":"user","content":"go"}]}`)
+		_ = turn2Doc.SetRaw("input.-1", nsOutputs[0].Raw)
+		_ = turn2Doc.SetRaw("input.-1", nsOutputs[1].Raw)
+		out0Doc := ojson.NewDocString(`{"type":"function_call_output","call_id":"","output":"read_ok"}`)
+		_ = out0Doc.Set("call_id", nsID0)
+		out1Doc := ojson.NewDocString(`{"type":"function_call_output","call_id":"","output":"write_ok"}`)
+		_ = out1Doc.Set("call_id", nsID1)
+		_ = turn2Doc.SetRawBytes("input.-1", out0Doc.Bytes())
+		_ = turn2Doc.SetRawBytes("input.-1", out1Doc.Bytes())
+
+		geminiTurn2, errTurn2 := ConvertOpenAIResponsesRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToGemini error: %v", errTurn2)
+		}
+		respParts := ojson.GetBytesNoCopy(geminiTurn2, "contents.2.parts").Array()
+		if len(respParts) != 2 {
+			t.Fatalf("turn2 functionResponse count = %d, want 2; raw=%s", len(respParts), geminiTurn2)
+		}
+		if respParts[0].Get("functionResponse.name").String() != "read" || respParts[0].Get("functionResponse.response.result").String() != "read_ok" {
+			t.Fatalf("turn2 functionResponse[0] = %s, want read/read_ok", respParts[0].Raw)
+		}
+		if respParts[1].Get("functionResponse.name").String() != "write" || respParts[1].Get("functionResponse.response.result").String() != "write_ok" {
+			t.Fatalf("turn2 functionResponse[1] = %s, want write/write_ok", respParts[1].Raw)
+		}
+
+		// Stream
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+		var sCallIDs, sItemIDs []string
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			if evName == "response.output_item.done" && data.Get("item.type").String() == "function_call" {
+				sCallIDs = append(sCallIDs, data.Get("item.call_id").String())
+				sItemIDs = append(sItemIDs, data.Get("item.id").String())
+			}
+		}
+		if len(sCallIDs) != 2 || sCallIDs[0] != "call_dup" || !strings.HasPrefix(sCallIDs[1], "call_") || sCallIDs[0] == sCallIDs[1] || sItemIDs[0] == sItemIDs[1] {
+			t.Fatalf("stream duplicate call_ids=%v item_ids=%v, want distinct second IDs", sCallIDs, sItemIDs)
+		}
+	})
 }
 
 func BenchmarkConvertGeminiResponseToOpenAIResponses_TextDelta(b *testing.B) {
