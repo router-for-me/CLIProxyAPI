@@ -57,7 +57,7 @@ func (s *Service) queueAntigravitySummaryRefresh(ctx context.Context, auth *core
 }
 
 func (s *Service) queueAntigravityRefresh(ctx context.Context, auth *coreauth.Auth, provider string, fallback *antigravitySummaryFallback, pending *map[string]*antigravityModelRefreshRequest, execute func(context.Context, *antigravityModelRefreshRequest)) {
-	if s == nil || auth == nil || auth.ID == "" || isAntigravityAuthDisabled(auth) || s.antigravityHomeEnabled() {
+	if s == nil || auth == nil || auth.ID == "" || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() {
 		return
 	}
 	if ctx == nil {
@@ -157,8 +157,10 @@ func (s *Service) executeAntigravityRefresh(request *antigravityModelRefreshRequ
 
 func (s *Service) executeAntigravityModelRefresh(ctx context.Context, request *antigravityModelRefreshRequest) {
 	if request.provider != "" {
+		s.checkSeededAntigravityModelEnums(ctx, request.auth)
 		expectedKey, hints := s.probeAndRegisterAntigravityModels(ctx, request.auth, request.provider, request.auth.RegistrationEpoch, request.registryEpoch)
 		if hints.ModelIDs != nil {
+			s.publishAntigravityModelEnums(ctx, request.auth, expectedKey, hints.revision)
 			s.queueAntigravityHintPersistence(request.ctx, request.auth, expectedKey, antigravityModelBaseURLs(request.auth)[0], hints)
 		}
 	}
@@ -264,7 +266,7 @@ func (s *Service) antigravityAccountProbeCurrent(probe *antigravityAccountProbe)
 		}
 	}
 	token, _ := current.Metadata["access_token"].(string)
-	return !current.Disabled && current.Status != coreauth.StatusDisabled &&
+	return !shouldSkipAntigravityModelProbe(current, antigravityNowFunc()) &&
 		antigravityAuthModelSettingsEqual(current, probe.auth) &&
 		s.antigravityCapabilityKey(current) == probe.routeKey && strings.TrimSpace(token) == probe.token
 }

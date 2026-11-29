@@ -10,7 +10,8 @@ import (
 )
 
 // observeStreamQuota publishes watermarks when received, independently of stream completion.
-func (m *Manager) observeStreamQuota(ctx context.Context, auth *Auth, optsHeaders http.Header) context.Context {
+// The response-end stamp follows requestCtx, not the attempt ctx that completes with its stream.
+func (m *Manager) observeStreamQuota(ctx, requestCtx context.Context, auth *Auth, optsHeaders http.Header) context.Context {
 	if m.HomeEnabled() || auth == nil || !ProviderSupportsQuotaObservation(auth.Provider) {
 		return ctx
 	}
@@ -31,7 +32,7 @@ func (m *Manager) observeStreamQuota(ctx context.Context, auth *Auth, optsHeader
 		if recorded {
 			responseEndOnce.Do(func() {
 				// AfterFunc registers no cancellation callback when Done is nil, so Background callers receive no response-end stamp.
-				context.AfterFunc(ctx, func() { m.markResponseEnded(auth.ID) })
+				context.AfterFunc(requestCtx, func() { m.markResponseEnded(auth.ID) })
 			})
 		}
 		if changed {

@@ -157,7 +157,7 @@ func TestAntigravitySummaryAuthErrorDoesNotBackOffCatalogProbe(t *testing.T) {
 	}
 	antigravityCapabilityMu.Unlock()
 
-	_, _ = finishAntigravityModelProbe(context.Background(), cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath, antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError)
+	_, _ = (&Service{}).finishAntigravityModelProbe(context.Background(), antigravityProbeAttempt{}, cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath, antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError)
 
 	antigravityCapabilityMu.RLock()
 	summaryRetry := antigravityFailureNextRetryLocked(cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath)

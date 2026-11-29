@@ -56,6 +56,11 @@ type antigravityCapabilityCacheEntry struct {
 	appliedRevision          uint64
 	appliedEpoch             uint64
 	persistedRevision        uint64
+	pendingEnums             map[string]string
+	pendingGroups            map[string]map[string]int
+	pendingThinkingWebSearch map[string]bool
+	pendingEnumGrant         [sha256.Size]byte
+	checkSeededEnums         bool
 }
 
 type antigravityProbeState struct {
@@ -77,6 +82,14 @@ type antigravityFailureState struct {
 	failures    uint8
 	lastFailure time.Time
 	nextRetry   time.Time
+	terminal    bool
+	authID      string
+}
+
+type antigravityTerminalFailureRef struct {
+	key         string
+	authID      string
+	lastFailure time.Time
 }
 
 func nextAntigravityFailure(previous antigravityFailureState, now time.Time, randomInt64N func(int64) int64) antigravityFailureState {
@@ -119,6 +132,104 @@ func isAntigravityAuthDisabled(auth *coreauth.Auth) bool {
 	return auth != nil && (auth.Disabled || auth.Status == coreauth.StatusDisabled)
 }
 
+func isAntigravityRefreshTerminallyRejected(auth *coreauth.Auth) bool {
+	if auth == nil {
+		return false
+	}
+	refreshToken := ""
+	if auth.Metadata != nil {
+		refreshToken, _ = auth.Metadata["refresh_token"].(string)
+		refreshToken = strings.TrimSpace(refreshToken)
+		if refreshToken == "" {
+			refreshToken, _ = auth.Metadata["refreshToken"].(string)
+			refreshToken = strings.TrimSpace(refreshToken)
+		}
+	}
+	rejected := strings.TrimSpace(auth.RejectedRefreshToken)
+	if rejected != "" {
+		return refreshToken == "" || refreshToken == rejected
+	}
+	return auth.RequiresSignIn
+}
+
+// antigravityTerminalAuthFailureKey scopes confirmed terminal 401 suppression to
+// the credential identity, registration epoch, and access_token only, independent
+// of route attributes such as User-Agent or proxy URL.
+func antigravityTerminalAuthFailureKey(auth *coreauth.Auth, accessToken string) string {
+	if auth == nil {
+		return ""
+	}
+	accessToken = strings.TrimSpace(accessToken)
+	if accessToken == "" {
+		return ""
+	}
+	tokenHash := fmt.Sprintf("%x", sha256.Sum256([]byte(accessToken)))
+	identity := auth.ID
+	if identity == "" {
+		identity = tokenHash
+	}
+	return fmt.Sprintf("terminal:%q/%d/%s", identity, auth.RegistrationEpoch, tokenHash)
+}
+
+func isAntigravityTokenTerminallySuppressed(auth *coreauth.Auth) bool {
+	if !isAntigravityRefreshTerminallyRejected(auth) || auth.Metadata == nil {
+		return false
+	}
+	token, _ := auth.Metadata["access_token"].(string)
+	terminalKey := antigravityTerminalAuthFailureKey(auth, token)
+	if terminalKey == "" {
+		return false
+	}
+	antigravityCapabilityMu.RLock()
+	suppressed := antigravityAuthFailureCache[terminalKey].terminal
+	antigravityCapabilityMu.RUnlock()
+	return suppressed
+}
+
+func shouldSkipAntigravityModelProbe(auth *coreauth.Auth, now time.Time) bool {
+	if auth == nil || isAntigravityAuthDisabled(auth) {
+		return true
+	}
+	if coreauth.HasUnauthorizedAuthFailure(auth) {
+		return true
+	}
+	if now.IsZero() {
+		now = antigravityNowFunc()
+	}
+	if !auth.HasValidAccessToken(now) {
+		return true
+	}
+	return isAntigravityTokenTerminallySuppressed(auth)
+}
+
+func (s *Service) pruneStaleAntigravityTerminalFailures(candidates []antigravityTerminalFailureRef) {
+	if s == nil || s.coreManager == nil || len(candidates) == 0 {
+		return
+	}
+	var stale []antigravityTerminalFailureRef
+	for _, cand := range candidates {
+		currentAuth, exists := s.coreManager.GetByID(cand.authID)
+		if !exists || currentAuth == nil || isAntigravityAuthDisabled(currentAuth) || !isAntigravityRefreshTerminallyRejected(currentAuth) {
+			stale = append(stale, cand)
+			continue
+		}
+		currentToken, _ := currentAuth.Metadata["access_token"].(string)
+		if antigravityTerminalAuthFailureKey(currentAuth, currentToken) != cand.key {
+			stale = append(stale, cand)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+	antigravityCapabilityMu.Lock()
+	for _, cand := range stale {
+		if entry, ok := antigravityAuthFailureCache[cand.key]; ok && entry.terminal && entry.lastFailure.Equal(cand.lastFailure) {
+			delete(antigravityAuthFailureCache, cand.key)
+		}
+	}
+	antigravityCapabilityMu.Unlock()
+}
+
 func antigravityTokenFailureKey(cacheKey, accessToken string) string {
 	return cacheKey + fmt.Sprintf("/%x", sha256.Sum256([]byte(accessToken)))
 }
@@ -151,6 +262,9 @@ var (
 	antigravityProbeSequence     atomic.Uint64
 	antigravityProbeSlots        = make(chan struct{}, modelRegistrationMaxWorkersPerCategory)
 	antigravitySummaryProbeSlots = make(chan struct{}, modelRegistrationMaxWorkersPerCategory)
+
+	errAntigravityProbeUnavailable     = errors.New("antigravity model probe unavailable for credential")
+	errAntigravityProbeCredentialStale = errors.New("antigravity model probe credential is no longer current")
 )
 
 type antigravityModelCapabilityHints struct {
@@ -160,9 +274,15 @@ type antigravityModelCapabilityHints struct {
 	ModelQuotas        map[string]sdkauth.AntigravityModelQuota
 	weeklyModelQuotas  map[string]sdkauth.AntigravityModelQuota
 	quotaBuckets       []sdkauth.AntigravityQuotaBucket
+	modelEnums         map[string]string
+	thinkingGroups     map[string]map[string]int
+	thinkingWebSearch  map[string]bool
 	summaryRequestedAt time.Time
 	lookedUpAt         time.Time
 	revision           uint64
+	updatedAt          time.Time
+	expiresAt          time.Time
+	routeFingerprint   string
 }
 
 type antigravityModelProbeResult struct {
@@ -176,6 +296,8 @@ func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints
 	h.ModelQuotas = maps.Clone(h.ModelQuotas)
 	h.weeklyModelQuotas = maps.Clone(h.weeklyModelQuotas)
 	h.quotaBuckets = slices.Clone(h.quotaBuckets)
+	// Probe enums move to the cache entry's pending fields; cached hints never carry them.
+	h.modelEnums, h.thinkingGroups, h.thinkingWebSearch = nil, nil, nil
 	return h
 }
 
@@ -185,13 +307,40 @@ func (h antigravityModelCapabilityHints) catalogCapabilities() antigravityModelC
 	return h
 }
 
+func resolveAntigravityModelUserAgent(auth *coreauth.Auth) string {
+	configured := ""
+	if auth != nil {
+		if auth.Attributes != nil {
+			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
+				configured = ua
+			}
+		}
+		if configured == "" && auth.Metadata != nil {
+			if ua, ok := auth.Metadata["user_agent"].(string); ok {
+				configured = strings.TrimSpace(ua)
+			}
+		}
+	}
+	if configured != "" {
+		return misc.AntigravityRequestUserAgent(configured)
+	}
+	return antigravityModelUserAgent()
+}
+
 // antigravityCapabilityKey isolates catalogs by account, project, route and client
 // fingerprint. Token rotation alone does not invalidate a successful catalog.
 func (s *Service) antigravityCapabilityKey(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	return antigravityCapabilityKeyForRoute(auth, antigravityQuotaSummaryBaseURLs(auth), s.antigravityModelFetchProxyURL(auth), antigravityModelUserAgent())
+	return antigravityCapabilityKeyForRoute(auth, antigravityQuotaSummaryBaseURLs(auth), s.antigravityModelFetchProxyURL(auth), resolveAntigravityModelUserAgent(auth))
+}
+
+func antigravityCapabilityKeyWithConfig(auth *coreauth.Auth, cfg *config.Config) string {
+	if auth == nil {
+		return ""
+	}
+	return antigravityCapabilityKeyForRoute(auth, antigravityQuotaSummaryBaseURLs(auth), antigravityModelFetchProxyURLWithConfig(auth, cfg), resolveAntigravityModelUserAgent(auth))
 }
 
 func antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoints []string, proxy, userAgent string) string {
@@ -201,7 +350,7 @@ func antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoints []string, p
 		token, _ := auth.Metadata["access_token"].(string)
 		identity = fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
 	}
-	return fmt.Sprintf("%q/%d/%q/%q/%q/%q", identity, auth.RegistrationEpoch, project, endpoints, proxy, userAgent)
+	return fmt.Sprintf("%q/%d/%x/%q/%q/%q/%q", identity, auth.RegistrationEpoch, sha256.Sum256([]byte(antigravityProbeRefreshGrant(auth))), project, endpoints, proxy, userAgent)
 }
 
 func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCapabilityHints {
@@ -209,11 +358,14 @@ func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCa
 		return antigravityModelCapabilityHints{}
 	}
 	endpoint := antigravityModelBaseURLs(auth)[0]
-	key := s.antigravityCapabilityKey(auth)
-	return s.cachedAntigravityHintsForKey(auth, endpoint, key)
+	proxyURL := s.antigravityModelFetchProxyURL(auth)
+	userAgent := resolveAntigravityModelUserAgent(auth)
+	key := antigravityCapabilityKeyForRoute(auth, antigravityQuotaSummaryBaseURLs(auth), proxyURL, userAgent)
+	routeFingerprint := sdkauth.AntigravityCapabilityRouteFingerprint(proxyURL, userAgent)
+	return s.cachedAntigravityHintsForKey(auth, endpoint, routeFingerprint, key)
 }
 
-func (s *Service) cachedAntigravityHintsForKey(auth *coreauth.Auth, endpoint, key string) antigravityModelCapabilityHints {
+func (s *Service) cachedAntigravityHintsForKey(auth *coreauth.Auth, endpoint, routeFingerprint, key string) antigravityModelCapabilityHints {
 	antigravityCapabilityMu.RLock()
 	entry := antigravityCapabilityCache[key]
 	antigravityCapabilityMu.RUnlock()
@@ -226,20 +378,52 @@ func (s *Service) cachedAntigravityHintsForKey(auth *coreauth.Auth, endpoint, ke
 	}
 	antigravityCapabilityMu.Lock()
 	defer antigravityCapabilityMu.Unlock()
-	entry = seedAntigravityCapabilityCacheLocked(key, persisted)
+	entry = seedAntigravityCapabilityCacheLocked(key, persisted, routeFingerprint)
 	return entry.hints.clone()
 }
 
-func seedAntigravityCapabilityCacheLocked(cacheKey string, persisted antigravityModelCapabilityHints) antigravityCapabilityCacheEntry {
+func persistedAntigravityHintsExpiresAt(persisted antigravityModelCapabilityHints, expectedRouteFingerprint string, now time.Time) time.Time {
+	expectedRouteFingerprint = strings.TrimSpace(expectedRouteFingerprint)
+	persistedRouteFingerprint := strings.TrimSpace(persisted.routeFingerprint)
+	if expectedRouteFingerprint == "" || persistedRouteFingerprint == "" || persistedRouteFingerprint != expectedRouteFingerprint {
+		return time.Time{}
+	}
+	var candidate time.Time
+	switch {
+	case !persisted.expiresAt.IsZero():
+		candidate = persisted.expiresAt
+		if !persisted.updatedAt.IsZero() {
+			if updatedCap := persisted.updatedAt.Add(antigravityCapabilityCacheTTL); updatedCap.Before(candidate) {
+				candidate = updatedCap
+			}
+		}
+	case !persisted.updatedAt.IsZero():
+		candidate = persisted.updatedAt.Add(antigravityCapabilityCacheTTL)
+	default:
+		return time.Time{}
+	}
+	if maxExpiry := now.Add(antigravityCapabilityCacheTTL); candidate.After(maxExpiry) {
+		candidate = maxExpiry
+	}
+	if !candidate.After(now) {
+		return time.Time{}
+	}
+	return candidate
+}
+
+func seedAntigravityCapabilityCacheLocked(cacheKey string, persisted antigravityModelCapabilityHints, expectedRouteFingerprint string) antigravityCapabilityCacheEntry {
 	entry := antigravityCapabilityCache[cacheKey]
 	if entry.hints.ModelIDs != nil {
 		return entry
 	}
+	now := antigravityNowFunc()
 	seeded := persisted.clone()
 	seeded.revision = antigravityProbeSequence.Add(1)
 	entry.hints = seeded
 	entry.persistedRevision = seeded.revision
-	entry.lastUsed = antigravityNowFunc()
+	entry.expiresAt = persistedAntigravityHintsExpiresAt(seeded, expectedRouteFingerprint, now)
+	entry.checkSeededEnums = !entry.expiresAt.IsZero()
+	entry.lastUsed = now
 	antigravityCapabilityCache[cacheKey] = entry
 	return entry
 }
@@ -312,6 +496,9 @@ func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hin
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
+		UpdatedAt:         hints.updatedAt,
+		ExpiresAt:         hints.expiresAt,
+		RouteFingerprint:  hints.routeFingerprint,
 	})
 }
 
@@ -323,6 +510,9 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	return antigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
+		updatedAt:         hints.UpdatedAt,
+		expiresAt:         hints.ExpiresAt,
+		routeFingerprint:  hints.RouteFingerprint,
 	}, true
 }
 
@@ -344,8 +534,8 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 }
 
 func (s *Service) fetchAntigravityModelHints(ctx context.Context, auth *coreauth.Auth, usageProbe bool) (string, antigravityModelCapabilityHints, error) {
-	if auth == nil || auth.Metadata == nil || isAntigravityAuthDisabled(auth) || s.antigravityHomeEnabled() {
-		return "", antigravityModelCapabilityHints{}, errors.New("antigravity model probe unavailable for credential")
+	if auth == nil || auth.Metadata == nil || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() {
+		return "", antigravityModelCapabilityHints{}, errAntigravityProbeUnavailable
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -369,7 +559,7 @@ func (s *Service) antigravityProbeRequest(auth *coreauth.Auth) (sdkauth.Antigrav
 	token, _ := auth.Metadata["access_token"].(string)
 	req := sdkauth.AntigravityModelProbeRequest{
 		BaseURLs: antigravityQuotaSummaryBaseURLs(auth), ProxyURL: s.antigravityModelFetchProxyURL(auth),
-		AccessToken: strings.TrimSpace(token), ProjectID: project, UserAgent: antigravityModelUserAgent(),
+		AccessToken: strings.TrimSpace(token), ProjectID: project, UserAgent: resolveAntigravityModelUserAgent(auth),
 	}
 	return req, antigravityCapabilityKeyForRoute(auth, req.BaseURLs, req.ProxyURL, req.UserAgent)
 }
@@ -389,8 +579,9 @@ func (s *Service) fetchAntigravityCatalogFallback(ctx context.Context, auth *cor
 
 func (s *Service) fetchAntigravityProbeHints(ctx context.Context, auth *coreauth.Auth, req sdkauth.AntigravityModelProbeRequest, cacheKey, path string, bypassTTL bool, minCatalogRevision uint64) (antigravityModelCapabilityHints, error) {
 	endpoint := req.BaseURLs[0]
+	routeFingerprint := sdkauth.AntigravityCapabilityRouteFingerprint(req.ProxyURL, req.UserAgent)
 	cached := func() antigravityModelCapabilityHints {
-		return s.cachedAntigravityHintsForKey(auth, endpoint, cacheKey)
+		return s.cachedAntigravityHintsForKey(auth, endpoint, routeFingerprint, cacheKey)
 	}
 	if err := ctx.Err(); err != nil {
 		return cached(), err
@@ -420,7 +611,7 @@ func (s *Service) fetchAntigravityProbeHints(ctx context.Context, auth *coreauth
 		defer antigravityCapabilityMu.Unlock()
 		entry, exists := antigravityCapabilityCache[cacheKey]
 		if entry.hints.ModelIDs == nil && hasPersisted {
-			entry = seedAntigravityCapabilityCacheLocked(cacheKey, persisted)
+			entry = seedAntigravityCapabilityCacheLocked(cacheKey, persisted, routeFingerprint)
 			exists = true
 		}
 		now := antigravityNowFunc()
@@ -446,7 +637,7 @@ func (s *Service) fetchAntigravityProbeHints(ctx context.Context, auth *coreauth
 		}
 		ctx, finish, active := s.beginAntigravityAccountProbe(ctx, auth, cacheKey, flightKey, req.AccessToken)
 		if !active {
-			return antigravityModelProbeResult{hints: cached()}, errors.New("antigravity model probe credential is no longer current")
+			return antigravityModelProbeResult{hints: cached()}, errAntigravityProbeCredentialStale
 		}
 		defer finish()
 		antigravityCapabilityMu.Lock()
@@ -476,6 +667,22 @@ func (s *Service) fetchAntigravityProbeHints(ctx context.Context, auth *coreauth
 		if err := ctx.Err(); err != nil {
 			return antigravityModelProbeResult{hints: cached()}, err
 		}
+		// Re-check current credential eligibility after waiting for a probe slot,
+		// since token expiry passes without emitting an auth-change notification.
+		probeAuth := auth
+		if s.coreManager != nil && auth.ID != "" {
+			currentAuth, exists := s.coreManager.GetByID(auth.ID)
+			if !exists || currentAuth == nil || currentAuth.RegistrationEpoch != auth.RegistrationEpoch {
+				return antigravityModelProbeResult{hints: cached()}, errAntigravityProbeCredentialStale
+			}
+			if currentToken, _ := currentAuth.Metadata["access_token"].(string); strings.TrimSpace(currentToken) != req.AccessToken {
+				return antigravityModelProbeResult{hints: cached()}, errAntigravityProbeCredentialStale
+			}
+			probeAuth = currentAuth
+		}
+		if shouldSkipAntigravityModelProbe(probeAuth, antigravityNowFunc()) {
+			return antigravityModelProbeResult{hints: cached()}, errAntigravityProbeUnavailable
+		}
 		s.cfgMu.RLock()
 		lifetime := s.antigravityContext
 		s.cfgMu.RUnlock()
@@ -490,7 +697,8 @@ func (s *Service) fetchAntigravityProbeHints(ctx context.Context, auth *coreauth
 		}
 		hints, status := probeAntigravity(ctx, req, path)
 		hints.lookedUpAt, hints.revision = lookedUpAt, revision
-		hints, err = finishAntigravityModelProbe(ctx, cacheKey, tokenFailureKey, path, hints, status)
+		attempt := s.newAntigravityProbeAttempt(auth, probeAuth, req.AccessToken, routeFingerprint, status)
+		hints, err = s.finishAntigravityModelProbe(ctx, attempt, cacheKey, tokenFailureKey, path, hints, status)
 		return antigravityModelProbeResult{hints: hints}, err
 	}
 	for {
@@ -523,15 +731,62 @@ func (s *Service) fetchAntigravityProbeHints(ctx context.Context, auth *coreauth
 	}
 }
 
-func finishAntigravityModelProbe(ctx context.Context, cacheKey, tokenFailureKey, path string, hints antigravityModelCapabilityHints, status antigravityProbeStatus) (antigravityModelCapabilityHints, error) {
+// antigravityProbeAttempt identifies the credential snapshot and route a probe ran with.
+type antigravityProbeAttempt struct {
+	probeAuth          *coreauth.Auth
+	routeFingerprint   string
+	terminalFailureKey string
+	terminalAuthID     string
+	terminalAuthError  bool
+}
+
+// newAntigravityProbeAttempt resolves terminal 401 suppression against the latest same-epoch credential.
+func (s *Service) newAntigravityProbeAttempt(auth, probeAuth *coreauth.Auth, accessToken, routeFingerprint string, status antigravityProbeStatus) antigravityProbeAttempt {
+	attempt := antigravityProbeAttempt{
+		probeAuth:          probeAuth,
+		routeFingerprint:   routeFingerprint,
+		terminalFailureKey: antigravityTerminalAuthFailureKey(probeAuth, accessToken),
+	}
+	if probeAuth != nil {
+		attempt.terminalAuthID = probeAuth.ID
+	}
+	if status != antigravityProbeStatusAuthError || probeAuth == nil {
+		return attempt
+	}
+	latestAuth := probeAuth
+	if s != nil && s.coreManager != nil && auth != nil && auth.ID != "" {
+		if currentAuth, exists := s.coreManager.GetByID(auth.ID); exists && currentAuth != nil && currentAuth.RegistrationEpoch == auth.RegistrationEpoch {
+			latestAuth = currentAuth
+		}
+	}
+	attempt.terminalAuthError = isAntigravityRefreshTerminallyRejected(latestAuth)
+	attempt.terminalAuthID = latestAuth.ID
+	attempt.terminalFailureKey = antigravityTerminalAuthFailureKey(latestAuth, accessToken)
+	return attempt
+}
+
+func (s *Service) finishAntigravityModelProbe(ctx context.Context, attempt antigravityProbeAttempt, cacheKey, tokenFailureKey, path string, hints antigravityModelCapabilityHints, status antigravityProbeStatus) (antigravityModelCapabilityHints, error) {
+	trackTerminal := s != nil && s.coreManager != nil
+	result, staleTerminal, catalogFailed, err := recordAntigravityModelProbe(ctx, attempt, cacheKey, tokenFailureKey, path, hints, status, trackTerminal)
+	if catalogFailed && attempt.probeAuth != nil {
+		// A nil map only renews an existing matching local enum snapshot.
+		coreauth.StoreAntigravityModelEnums(ctx, attempt.probeAuth, nil)
+	}
+	s.pruneStaleAntigravityTerminalFailures(staleTerminal)
+	return result, err
+}
+
+// recordAntigravityModelProbe applies one probe result to the capability and failure caches.
+// catalogFailed reports a current catalog probe that did not return a catalog.
+func recordAntigravityModelProbe(ctx context.Context, attempt antigravityProbeAttempt, cacheKey, tokenFailureKey, path string, hints antigravityModelCapabilityHints, status antigravityProbeStatus, trackTerminal bool) (antigravityModelCapabilityHints, []antigravityTerminalFailureRef, bool, error) {
 	antigravityCapabilityMu.Lock()
 	defer antigravityCapabilityMu.Unlock()
 	current := antigravityCapabilityCache[cacheKey]
 	if err := ctx.Err(); err != nil {
-		return current.hints.clone(), err
+		return current.hints.clone(), nil, false, err
 	}
 	if current.probeState(path).revision != hints.revision {
-		return current.hints.clone(), errors.New("antigravity model probe was superseded")
+		return current.hints.clone(), nil, false, errors.New("antigravity model probe was superseded")
 	}
 	now := antigravityNowFunc()
 	for key, other := range antigravityCapabilityCache {
@@ -539,7 +794,15 @@ func finishAntigravityModelProbe(ctx context.Context, cacheKey, tokenFailureKey,
 			delete(antigravityCapabilityCache, key)
 		}
 	}
+	var staleTerminal []antigravityTerminalFailureRef
 	for key, failure := range antigravityAuthFailureCache {
+		if failure.terminal {
+			// Terminal entries expire only once their credential no longer matches; the caller checks that outside the lock.
+			if trackTerminal && failure.authID != "" && now.Sub(failure.lastFailure) > 2*antigravityCapabilityCacheTTL {
+				staleTerminal = append(staleTerminal, antigravityTerminalFailureRef{key: key, authID: failure.authID, lastFailure: failure.lastFailure})
+			}
+			continue
+		}
 		if now.Sub(failure.lastFailure) > 2*antigravityCapabilityCacheTTL {
 			delete(antigravityAuthFailureCache, key)
 		}
@@ -552,16 +815,29 @@ func finishAntigravityModelProbe(ctx context.Context, cacheKey, tokenFailureKey,
 		delete(antigravityAuthFailureCache, forbiddenKey)
 		current.lastUsed = now
 		if !summary {
+			expiresAt := now.Add(antigravityCapabilityCacheTTL)
+			hints.updatedAt, hints.expiresAt, hints.routeFingerprint = now, expiresAt, attempt.routeFingerprint
+			current.pendingEnums = hints.modelEnums
+			current.pendingGroups = hints.thinkingGroups
+			current.pendingThinkingWebSearch = hints.thinkingWebSearch
+			if attempt.probeAuth != nil {
+				current.pendingEnumGrant = antigravityModelEnumGrant(attempt.probeAuth)
+			}
+			current.checkSeededEnums = false
+			hints = hints.clone()
 			current.hints = hints
 			current.catalogTokenKey = tokenFailureKey
-			current.expiresAt = now.Add(antigravityCapabilityCacheTTL)
+			current.expiresAt = expiresAt
 		}
 		antigravityCapabilityCache[cacheKey] = current
 		// An unsupported summary does not validate the token. An overlapping probe may also have recorded a new 401.
 		if (!summary || len(hints.quotaBuckets) > 0) && !hints.lookedUpAt.Before(antigravityAuthFailureCache[authErrorKey].nextRetry) {
 			delete(antigravityAuthFailureCache, authErrorKey)
+			if attempt.terminalFailureKey != "" {
+				delete(antigravityAuthFailureCache, attempt.terminalFailureKey)
+			}
 		}
-		return hints, nil
+		return hints, staleTerminal, false, nil
 	}
 	probeErr := errors.New("antigravity model probe did not return a catalog")
 	if summary {
@@ -573,8 +849,20 @@ func finishAntigravityModelProbe(ctx context.Context, cacheKey, tokenFailureKey,
 		antigravityAuthFailureCache[forbiddenKey] = nextAntigravityForbiddenFailure(antigravityAuthFailureCache[forbiddenKey], now, rand.Int64N)
 		probeErr = errors.New("antigravity model probe forbidden (403)")
 	case antigravityProbeStatusAuthError:
-		// 401 unauthorized failures back off longer for the same token while retrying immediately on token refresh.
-		antigravityAuthFailureCache[authErrorKey] = nextAntigravityAuthErrorFailure(antigravityAuthFailureCache[authErrorKey], now, rand.Int64N)
+		if attempt.terminalAuthError && attempt.terminalFailureKey != "" {
+			// The refresh grant is terminally rejected and this access_token is confirmed unauthorized;
+			// suppress further probes for this credential and token regardless of route.
+			delete(antigravityAuthFailureCache, authErrorKey)
+			antigravityAuthFailureCache[attempt.terminalFailureKey] = antigravityFailureState{
+				failures:    antigravityFailureMaxCount,
+				lastFailure: now,
+				terminal:    true,
+				authID:      attempt.terminalAuthID,
+			}
+		} else {
+			// 401 unauthorized failures back off longer for the same token while retrying immediately on token refresh.
+			antigravityAuthFailureCache[authErrorKey] = nextAntigravityAuthErrorFailure(antigravityAuthFailureCache[authErrorKey], now, rand.Int64N)
+		}
 		probeErr = errors.New("antigravity model probe unauthorized (401)")
 	default:
 		previous := antigravityAuthFailureCache[transientKey]
@@ -587,7 +875,7 @@ func finishAntigravityModelProbe(ctx context.Context, cacheKey, tokenFailureKey,
 	if status == antigravityProbeStatusSuccess && len(hints.WebSearchModelIDs) > 0 {
 		retained.WebSearchModelIDs = hints.WebSearchModelIDs
 	}
-	return retained, probeErr
+	return retained, staleTerminal, !summary, probeErr
 }
 
 func probeAntigravity(ctx context.Context, req sdkauth.AntigravityModelProbeRequest, path string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
@@ -602,6 +890,9 @@ func probeAntigravity(ctx context.Context, req sdkauth.AntigravityModelProbeRequ
 		WebSearchModelIDs: hints.WebSearchModelIDs,
 		ModelQuotas:       hints.ModelQuotas,
 		weeklyModelQuotas: hints.WeeklyModelQuotas,
+		modelEnums:        hints.ModelEnums,
+		thinkingGroups:    hints.ThinkingGroups,
+		thinkingWebSearch: hints.ThinkingWebSearch,
 	}, status
 }
 
@@ -614,66 +905,33 @@ func (s *Service) antigravityModelFetchProxyURL(auth *coreauth.Auth) string {
 	if s != nil {
 		s.cfgMu.RLock()
 		defer s.cfgMu.RUnlock()
-		if s.cfg != nil {
-			return strings.TrimSpace(s.cfg.ProxyURL)
+		return antigravityModelFetchProxyURLWithConfig(auth, s.cfg)
+	}
+	return ""
+}
+
+func antigravityModelFetchProxyURLWithConfig(auth *coreauth.Auth, cfg *config.Config) string {
+	if auth != nil {
+		if proxyURL := strings.TrimSpace(auth.ProxyURL); proxyURL != "" {
+			return proxyURL
 		}
+	}
+	if cfg != nil {
+		return strings.TrimSpace(cfg.ProxyURL)
 	}
 	return ""
 }
 
 func antigravityModelBaseURLs(auth *coreauth.Auth) []string {
-	if urls := configuredAntigravityModelBaseURLs(auth); len(urls) > 0 {
-		return urls
-	}
-	return []string{antigravityModelBaseURLDaily}
+	return coreauth.AntigravityModelProbeBaseURLs(auth)
 }
 
+// antigravityQuotaSummaryBaseURLs tries both Cloud Code endpoints unless the credential pins its own.
 func antigravityQuotaSummaryBaseURLs(auth *coreauth.Auth) []string {
-	if urls := configuredAntigravityModelBaseURLs(auth); len(urls) > 0 {
+	if urls := coreauth.AntigravityConfiguredModelBaseURLs(auth); len(urls) > 0 {
 		return urls
 	}
 	return []string{antigravityModelBaseURLDaily, sdkauth.AntigravityModelBaseURLProd}
-}
-
-func configuredAntigravityModelBaseURLs(auth *coreauth.Auth) []string {
-	if auth != nil && auth.Attributes != nil {
-		if raw := strings.TrimSpace(auth.Attributes["base_urls"]); raw != "" {
-			parts := strings.Split(raw, ",")
-			urls := make([]string, 0, len(parts))
-			for _, p := range parts {
-				if trimmed := strings.TrimRight(strings.TrimSpace(p), "/"); trimmed != "" {
-					urls = append(urls, trimmed)
-				}
-			}
-			if len(urls) > 0 {
-				return urls
-			}
-		}
-	}
-	if baseURL := resolveAntigravityModelBaseURL(auth); baseURL != "" {
-		return []string{baseURL}
-	}
-	return nil
-}
-
-func resolveAntigravityModelBaseURL(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if value := strings.TrimSpace(auth.Attributes["base_url"]); value != "" {
-			return strings.TrimRight(value, "/")
-		}
-	}
-	if auth.Metadata != nil {
-		if value, ok := auth.Metadata["base_url"].(string); ok {
-			value = strings.TrimSpace(value)
-			if value != "" {
-				return strings.TrimRight(value, "/")
-			}
-		}
-	}
-	return ""
 }
 
 func parseAntigravityModelCapabilityHints(body []byte) (antigravityModelCapabilityHints, bool) {
@@ -740,6 +998,10 @@ func (s *Service) antigravityHomeEnabled() bool {
 }
 
 func filterAntigravityModels(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
+	if hints.ModelIDs == nil {
+		return models
+	}
+
 	filtered := make([]*ModelInfo, 0, len(models))
 	for _, model := range models {
 		if model != nil {
@@ -764,10 +1026,7 @@ func (s *Service) antigravityModelsForHintsWithConfig(auth *coreauth.Auth, hints
 	}
 	models := filterAntigravityModels(registry.GetAntigravityModels(), hints)
 	models = applyAntigravityFetchedModelCapabilities(models, hints)
-	excluded := cfg.OAuthExcludedModels[coreauth.OAuthModelAliasChannel(auth.Provider, auth.AuthKind())]
-	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
-		excluded = strings.Split(value, ",")
-	}
+	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
 	models = applyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels("antigravity", models, excluded)
@@ -796,7 +1055,7 @@ func antigravityAuthModelSettingsEqual(a, b *coreauth.Auth) bool {
 }
 
 func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth.Auth, providerKey string, hints antigravityModelCapabilityHints, expectedKey string, expectedEpoch, expectedRegEpoch uint64) {
-	if ctx.Err() != nil || isAntigravityAuthDisabled(auth) || s.antigravityHomeEnabled() || s.antigravityCapabilityKey(auth) != expectedKey {
+	if s == nil || auth == nil || (ctx != nil && ctx.Err() != nil) || isAntigravityAuthDisabled(auth) || s.antigravityHomeEnabled() || s.antigravityCapabilityKey(auth) != expectedKey {
 		return
 	}
 	if hints.ModelIDs == nil && len(hints.WebSearchModelIDs) == 0 {
@@ -808,39 +1067,52 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 			return
 		}
 	}
-	var updated bool
-	if hints.ModelIDs != nil {
-		// Keep the config snapshot stable through publication. Registry CAS must
-		// remain strict: an epoch from another publisher may use newer auth settings.
+	publish := func(current *coreauth.Auth) bool {
+		if current == nil || (ctx != nil && ctx.Err() != nil) {
+			return false
+		}
+		// Keep the config snapshot stable through publication while preserving
+		// lock order: auth mutation lock -> cfgMu.RLock -> antigravityCapabilityMu -> registry.
 		s.cfgMu.RLock()
-		models := s.antigravityModelsForHintsWithConfig(auth, hints, s.cfg)
-		// Fence the cache-to-registry publication as well as the network result.
-		// A newer successful catalog must never be replaced by an older caller.
-		antigravityCapabilityMu.Lock()
-		entry := antigravityCapabilityCache[expectedKey]
-		if entry.hints.revision != hints.revision {
-			antigravityCapabilityMu.Unlock()
-			s.cfgMu.RUnlock()
-			return
+		defer s.cfgMu.RUnlock()
+		if s.cfg != nil && s.cfg.Home.Enabled {
+			return false
 		}
-		reg := registry.GetGlobalRegistry()
-		var appliedEpoch uint64
-		appliedEpoch, updated = reg.ReplaceClientModels(auth.ID, providerKey, expectedRegEpoch, models)
-		if updated {
-			entry.appliedRevision = hints.revision
-			entry.appliedEpoch = appliedEpoch
-			antigravityCapabilityCache[expectedKey] = entry
+		if antigravityCapabilityKeyWithConfig(current, s.cfg) != expectedKey {
+			return false
 		}
-		antigravityCapabilityMu.Unlock()
-		s.cfgMu.RUnlock()
-	} else {
+		if hints.ModelIDs != nil {
+			models := s.antigravityModelsForHintsWithConfig(current, hints, s.cfg)
+			// Fence the cache-to-registry publication as well as the network result.
+			// A newer successful catalog must never be replaced by an older caller.
+			antigravityCapabilityMu.Lock()
+			defer antigravityCapabilityMu.Unlock()
+			entry := antigravityCapabilityCache[expectedKey]
+			if entry.hints.revision != hints.revision {
+				return false
+			}
+			reg := registry.GetGlobalRegistry()
+			appliedEpoch, ok := reg.ReplaceClientModels(current.ID, providerKey, expectedRegEpoch, models)
+			if ok {
+				entry.appliedRevision = hints.revision
+				entry.appliedEpoch = appliedEpoch
+				antigravityCapabilityCache[expectedKey] = entry
+			}
+			return ok
+		}
 		// Older capability-only responses cannot revoke model entitlements.
-		aliasMap := s.buildAntigravityReverseAliasMap(auth)
-		updated = GlobalModelRegistry().ApplyClientModelCapabilities(auth.ID, expectedRegEpoch, func(id string, info *ModelInfo) {
-			if _, ok := hints.WebSearchModelIDs[resolveAntigravityUpstreamModelID(id, auth.Prefix, aliasMap)]; ok {
+		aliasMap := buildAntigravityReverseAliasMapWithConfig(current, s.cfg)
+		return GlobalModelRegistry().ApplyClientModelCapabilities(current.ID, expectedRegEpoch, func(id string, info *ModelInfo) {
+			if _, ok := hints.WebSearchModelIDs[resolveAntigravityUpstreamModelID(id, current.Prefix, aliasMap)]; ok {
 				info.SupportsWebSearch = true
 			}
 		})
+	}
+	var updated bool
+	if s.coreManager != nil {
+		updated = s.coreManager.PublishIfRegistrationCurrentContext(ctx, auth.ID, expectedEpoch, auth.Prefix, auth.Provider, isAntigravityAuthDisabled(auth), auth.AuthKind(), auth.Attributes, publish)
+	} else {
+		updated = publish(auth)
 	}
 	if updated && s.coreManager != nil {
 		s.coreManager.ReconcileRegistryModelStates(ctx, auth.ID)
@@ -870,7 +1142,7 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if auth == nil || isAntigravityAuthDisabled(auth) || !strings.EqualFold(auth.Provider, "antigravity") {
+		if auth == nil || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || !strings.EqualFold(auth.Provider, "antigravity") {
 			continue
 		}
 		snapshot := auth.Clone()
@@ -883,8 +1155,10 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		registered := entry.appliedRevision == entry.hints.revision && entry.appliedEpoch == epoch
 		persisted := s.coreManager == nil || entry.hints.ModelIDs == nil || entry.persistedRevision == entry.hints.revision
 		now := antigravityNowFunc()
-		catalogDue := !(now.Before(entry.expiresAt) && registered && persisted) &&
-			!now.Before(antigravityFailureNextRetryLocked(key, failureKey, antigravityModelsPath))
+		catalogSettled := (now.Before(entry.expiresAt) && registered && persisted) ||
+			now.Before(antigravityFailureNextRetryLocked(key, failureKey, antigravityModelsPath))
+		// Unpublished probe enums or an unverified seeded snapshot keep the catalog due, even in backoff.
+		catalogDue := entry.pendingEnums != nil || entry.checkSeededEnums || !catalogSettled
 		summaryDue := usage.Eligible(snapshot) && !now.Before(antigravitySummaryRefreshAtLocked(key, failureKey))
 		antigravityCapabilityMu.RUnlock()
 		if summaryDue {
@@ -923,7 +1197,7 @@ func (s *Service) nextAntigravityModelRefreshDelay() time.Duration {
 	}
 	usage := s.NewAntigravityUsageLookup()
 	for _, auth := range s.coreManager.List() {
-		if auth == nil || isAntigravityAuthDisabled(auth) || !strings.EqualFold(auth.Provider, "antigravity") {
+		if auth == nil || shouldSkipAntigravityModelProbe(auth, now) || !strings.EqualFold(auth.Provider, "antigravity") {
 			continue
 		}
 		key := s.antigravityCapabilityKey(auth)
@@ -978,11 +1252,17 @@ func (s *Service) buildAntigravityReverseAliasMap(auth *coreauth.Auth) map[strin
 	if auth == nil {
 		return nil
 	}
-	var cfg *config.Config
 	if s != nil {
 		s.cfgMu.RLock()
-		cfg = s.cfg
-		s.cfgMu.RUnlock()
+		defer s.cfgMu.RUnlock()
+		return buildAntigravityReverseAliasMapWithConfig(auth, s.cfg)
+	}
+	return buildAntigravityReverseAliasMapWithConfig(auth, nil)
+}
+
+func buildAntigravityReverseAliasMapWithConfig(auth *coreauth.Auth, cfg *config.Config) map[string]string {
+	if auth == nil {
+		return nil
 	}
 	channel := coreauth.OAuthModelAliasChannel(auth.Provider, auth.AuthKind())
 	aliases := oauthModelAliasesForAuth(cfg, channel, auth.Attributes)
