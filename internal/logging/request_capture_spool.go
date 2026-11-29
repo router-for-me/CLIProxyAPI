@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"context"
 	"crypto/cipher"
 	"encoding/hex"
 	"os"
@@ -79,10 +80,24 @@ type captureJournal interface {
 	View(func(*bolt.Tx) error) error
 	Close() error
 }
+type captureWriteReq struct {
+	events     []CaptureEvent
+	generation uint64
+	claimed    bool
+	done       chan error
+}
+
 type CaptureSpool struct {
+	policyOnce sync.Once
+	policySem  chan struct{}
+	dbMu       sync.RWMutex
+	writeMu    sync.Mutex
+	writeCond  *sync.Cond
+	writing    bool
+	writeQueue []*captureWriteReq
 	mu         sync.Mutex
-	policyMu   sync.Mutex
 	streams    map[string]*CaptureStream
+	retries    map[string]*CaptureStream
 	dir        string
 	key        []byte
 	db         captureJournal
@@ -91,6 +106,7 @@ type CaptureSpool struct {
 	enabled    bool
 	generation uint64
 	error      string
+	compactMin int64
 }
 
 func NewCaptureSpool() *CaptureSpool {
@@ -99,36 +115,88 @@ func NewCaptureSpool() *CaptureSpool {
 	return NewDurableCaptureSpool(os.Getenv("SPILLWAY_CAPTURE_DIR"), key)
 }
 func NewDurableCaptureSpool(dir string, key []byte) *CaptureSpool {
-	return &CaptureSpool{dir: dir, key: append([]byte(nil), key...), streams: make(map[string]*CaptureStream)}
+	s := &CaptureSpool{
+		dir:     dir,
+		key:     append([]byte(nil), key...),
+		streams: make(map[string]*CaptureStream),
+		retries: make(map[string]*CaptureStream),
+	}
+	s.writeCond = sync.NewCond(&s.writeMu)
+	return s
 }
 
 var DesktopCaptures = NewCaptureSpool()
 
+func (s *CaptureSpool) acquirePolicy(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.policyOnce.Do(func() { s.policySem = make(chan struct{}, 1) })
+	select {
+	case s.policySem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (s *CaptureSpool) releasePolicy() {
+	<-s.policySem
+}
+
 // Recording stays enabled until explicitly disabled; consumer stalls cannot silently stop capture.
 func (s *CaptureSpool) Lease(enabled bool) error {
-	s.policyMu.Lock()
-	defer s.policyMu.Unlock()
-	s.mu.Lock()
+	return s.LeaseContext(context.Background(), enabled)
+}
+func (s *CaptureSpool) LeaseContext(ctx context.Context, enabled bool) error {
+	if err := s.acquirePolicy(ctx); err != nil {
+		return err
+	}
 	if enabled {
-		err := s.open()
-		if err != nil {
+		s.mu.Lock()
+		if s.db != nil {
+			s.enabled = true
 			s.mu.Unlock()
+			s.releasePolicy()
+			s.retryFinalizations()
+			return nil
+		}
+		s.mu.Unlock()
+
+		s.dbMu.Lock()
+		err := s.open()
+		if err == nil {
+			s.mu.Lock()
+			s.enabled = true
+			s.mu.Unlock()
+		}
+		s.dbMu.Unlock()
+		s.releasePolicy()
+		if err != nil {
 			return err
 		}
-		s.enabled = true
-		s.mu.Unlock()
 		s.retryFinalizations()
 		return nil
 	}
+
+	s.mu.Lock()
 	s.enabled = false
-	if s.db == nil {
+	needOpen := s.db == nil
+	s.mu.Unlock()
+	if needOpen {
 		if _, err := os.Stat(filepath.Join(s.dir, "captures.db")); err == nil {
-			if errOpen := s.open(); errOpen != nil {
-				s.mu.Unlock()
+			s.dbMu.Lock()
+			errOpen := s.open()
+			s.dbMu.Unlock()
+			if errOpen != nil {
+				s.releasePolicy()
 				return errOpen
 			}
 		}
 	}
+	s.mu.Lock()
 	streams := make([]*CaptureStream, 0, len(s.streams))
 	for _, stream := range s.streams {
 		streams = append(streams, stream)
@@ -137,28 +205,32 @@ func (s *CaptureSpool) Lease(enabled bool) error {
 	for _, stream := range streams {
 		stream.stop("capture-disabled")
 	}
+	s.releasePolicy()
 	return nil
 }
 func (s *CaptureSpool) Close() error {
-	s.policyMu.Lock()
-	defer s.policyMu.Unlock()
+	_ = s.acquirePolicy(context.Background())
+	defer s.releasePolicy()
 	s.mu.Lock()
 	s.enabled = false
 	streams := make([]*CaptureStream, 0, len(s.streams))
 	for _, stream := range s.streams {
 		streams = append(streams, stream)
 	}
+	s.streams = make(map[string]*CaptureStream)
+	s.retries = make(map[string]*CaptureStream)
 	s.mu.Unlock()
 	for _, stream := range streams {
 		stream.abandon()
 	}
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	db := s.db
+	s.db = nil
+	s.mu.Unlock()
+	if db == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	s.streams = make(map[string]*CaptureStream)
-	return err
+	return db.Close()
 }

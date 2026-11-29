@@ -84,9 +84,9 @@ func TestCaptureSmallWritesUseBoundedGroupCommits(t *testing.T) {
 	}
 	stream.Finish(r)
 	_ = s.db.View(func(tx *bolt.Tx) error { after = tx.ID(); return nil })
-	// Start, one coalesced body batch, and terminal metadata each synchronize once.
-	if after-before != 3 {
-		t.Fatalf("1000 small writes required %d commits", after-before)
+	// Start commits once; Finish commits the coalesced body batch and terminal metadata together.
+	if after-before != 2 {
+		t.Fatalf("1000 small writes required %d commits, want 2", after-before)
 	}
 	events := captureEventsAfter(t, s, 0)
 	if len(events) != 3 || events[2].ResponseBytes != 8000 {

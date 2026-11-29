@@ -28,17 +28,39 @@ type CaptureStream struct {
 }
 
 func (s *CaptureSpool) StartCapture(r CaptureRecord) *CaptureStream {
+	s.dbMu.RLock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.db == nil || !s.enabled {
+		s.mu.Unlock()
+		s.dbMu.RUnlock()
 		return nil
 	}
+	gen := s.generation
+	s.mu.Unlock()
+
 	r.State, r.Reason = "pending", "capture-open"
-	stream := &CaptureStream{spool: s, generation: s.generation, event: CaptureEvent{CaptureRecord: r, Event: "start"}, hashes: map[string]hash.Hash{"request": sha256.New(), "response": sha256.New()}, bodies: map[string][]byte{}}
-	if err := s.appendBatchLocked([]CaptureEvent{stream.event}, s.generation); err != nil {
+	stream := &CaptureStream{spool: s, generation: gen, event: CaptureEvent{CaptureRecord: r, Event: "start"}, hashes: map[string]hash.Hash{"request": sha256.New(), "response": sha256.New()}, bodies: map[string][]byte{}}
+	if err := s.appendBatchUnderDBRLock([]CaptureEvent{stream.event}, gen); err != nil {
+		s.dbMu.RUnlock()
 		return nil
+	}
+	s.mu.Lock()
+	if gen != s.generation {
+		s.mu.Unlock()
+		s.dbMu.RUnlock()
+		return nil
+	}
+	if s.streams == nil {
+		s.streams = make(map[string]*CaptureStream)
 	}
 	s.streams[r.ID] = stream
+	disabled := !s.enabled
+	s.mu.Unlock()
+	s.dbMu.RUnlock()
+	if disabled {
+		stream.stop("capture-disabled")
+		return nil
+	}
 	return stream
 }
 func (s *CaptureStream) queue(e CaptureEvent) bool {
@@ -189,9 +211,6 @@ func (s *CaptureStream) finalize() bool {
 	if s.finalRecord == nil {
 		return !s.failed
 	}
-	if !s.flushEvents() {
-		return false
-	}
 	terminal := s.event
 	terminal.CaptureRecord = *s.finalRecord
 	terminal.Event = "end"
@@ -203,10 +222,16 @@ func (s *CaptureStream) finalize() bool {
 	if s.failed {
 		terminal.State, terminal.Reason = "partial", "capture-storage-write-failed"
 	}
-	if err := s.spool.appendBatch([]CaptureEvent{terminal}, s.generation); err != nil {
+	batch := make([]CaptureEvent, len(s.pending)+1)
+	copy(batch, s.pending)
+	batch[len(s.pending)] = terminal
+	if err := s.spool.appendBatch(batch, s.generation); err != nil {
 		s.failed = true
+		s.spool.markRetryFinalization(s)
 		return false
 	}
+	s.pending = nil
+	s.pendingBytes = 0
 	s.finalRecord = nil
 	return true
 }

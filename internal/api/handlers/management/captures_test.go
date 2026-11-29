@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"crypto/rand"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"net/http/httptest"
@@ -44,5 +45,27 @@ func TestCaptureManagementLeaseAndCursorValidation(t *testing.T) {
 		if test.path == "/captures?after=0" && !strings.Contains(res.Body.String(), `"version":2`) {
 			t.Fatal("missing capture version")
 		}
+	}
+}
+
+func TestCaptureManagementCanceledContextReturns499(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	old := logging.DesktopCaptures
+	logging.DesktopCaptures = logging.NewDurableCaptureSpool(t.TempDir(), key)
+	defer func() { _ = logging.DesktopCaptures.Close(); logging.DesktopCaptures = old }()
+	h := &Handler{}
+	router := gin.New()
+	router.PUT("/lease", h.LeaseCaptures)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest("PUT", "/lease", strings.NewReader(`{"enabled":true,"version":2}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(res, req)
+	if res.Code != statusClientClosedRequest {
+		t.Fatalf("expected 499 on canceled lease, got %d", res.Code)
 	}
 }
