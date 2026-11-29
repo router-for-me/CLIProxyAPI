@@ -948,6 +948,10 @@ func (s *Service) nextAntigravityModelRefreshDelay() time.Duration {
 
 func (s *Service) runAntigravityModelRefresh(ctx context.Context) {
 	wake := s.antigravityModelRefreshWake()
+	// Check quota at startup, like Claude/Codex.
+	if !s.antigravityDirectAPIEnabled() {
+		s.refreshAntigravityModels(ctx)
+	}
 	delay := s.nextAntigravityModelRefreshDelay()
 	deadline := antigravityNowFunc().Add(delay)
 	timer := time.NewTimer(delay)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -184,6 +185,43 @@ func TestAntigravityQuotaOnlyRefusesAmbiguousAccount(t *testing.T) {
 	if cliCalls.Load() != 0 {
 		t.Fatalf("cli calls = %d, want 0 when the account is ambiguous", cliCalls.Load())
 	}
+}
+
+func TestAntigravityQuotaOnlyRefreshesAtStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cliCalls atomic.Int32
+		quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+			cliCalls.Add(1)
+			return cliBuckets(), nil
+		})
+		svc := &Service{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}
+		auth, err := svc.coreManager.Register(t.Context(), antigravityTestAuth("quota-only-startup", "https://unused.invalid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go svc.runAntigravityModelRefresh(ctx)
+		synctest.Wait()
+
+		if calls := cliCalls.Load(); calls != 1 {
+			t.Fatalf("CLI quota fetches at startup = %d, want 1", calls)
+		}
+		current, ok := svc.coreManager.GetByID(auth.ID)
+		if !ok {
+			t.Fatalf("credential %q missing after startup", auth.ID)
+		}
+		keys := map[string]float64{}
+		for _, window := range current.Quota.LookupWindows {
+			if window.UsedPercent != nil {
+				keys[window.Key] = *window.UsedPercent
+			}
+		}
+		if len(keys) != 2 || keys["ag_summary:gemini-5h"] != 25 || keys["ag_summary:3p-weekly"] != 50 {
+			t.Fatalf("recorded startup windows = %v, want CLI buckets", keys)
+		}
+	})
 }
 
 func TestAntigravityQuotaOnlyBackgroundSchedule(t *testing.T) {
