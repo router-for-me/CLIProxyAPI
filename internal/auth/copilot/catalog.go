@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	ModelPrefix   = Provider + "/"
-	AutoModelID   = ModelPrefix + "auto"
-	Chat          = "/chat/completions"
-	Messages      = "/v1/messages"
-	Responses     = "/responses"
-	CatalogMaxAge = 2 * time.Hour
+	ModelPrefix         = Provider + "/"
+	FusionStandardModel = ModelPrefix + "fusion-standard"
+	FusionHighModel     = ModelPrefix + "fusion-high"
+	FusionMaxModel      = ModelPrefix + "fusion-max"
+	Chat                = "/chat/completions"
+	Messages            = "/v1/messages"
+	Responses           = "/responses"
+	CatalogMaxAge       = 2 * time.Hour
 )
 
 // The embedded fallbacks reflect the official CLI model catalog and HTTP routes.
@@ -90,6 +92,7 @@ type Model struct {
 type Catalog struct {
 	fetchedAt     time.Time
 	models        map[string]Model
+	order         []string
 	auto          AutoMetadata
 	autoExpiresAt time.Time
 }
@@ -103,12 +106,14 @@ var UnavailableCatalog = &Catalog{}
 // NewCatalog takes ownership of the nested model fields. The first entry for an ID wins.
 func NewCatalog(models []Model, fetchedAt time.Time) *Catalog {
 	byID := make(map[string]Model, len(models))
+	var order []string
 	for _, model := range models {
 		if _, exists := byID[model.ID]; !exists {
 			byID[model.ID] = model
+			order = append(order, model.ID)
 		}
 	}
-	return &Catalog{models: byID, fetchedAt: fetchedAt}
+	return &Catalog{models: byID, order: order, fetchedAt: fetchedAt}
 }
 
 // FetchModels returns the complete upstream response, including unknown fields.
@@ -159,7 +164,7 @@ func (c *Catalog) ExpiresAt() time.Time {
 
 func (c *Catalog) SameModels(other *Catalog) bool {
 	return c == other || (c != nil && other != nil && c != PresetCatalog && other != PresetCatalog &&
-		c.AutoEnabled() == other.AutoEnabled() && c.auto.accountPlan == other.auto.accountPlan && reflect.DeepEqual(c.models, other.models))
+		c.auto.enabledTiers() == other.auto.enabledTiers() && c.auto.accountPlan == other.auto.accountPlan && reflect.DeepEqual(c.models, other.models))
 }
 
 func (c *Catalog) WithAuto(meta AutoMetadata) *Catalog {
@@ -171,7 +176,7 @@ func (c *Catalog) WithAuto(meta AutoMetadata) *Catalog {
 
 // WithPreviousAuto retains an entitlement only until its last successful discovery expires.
 func (c *Catalog) WithPreviousAuto(previous *Catalog) *Catalog {
-	if !previous.AutoEnabled() {
+	if previous == nil || previous.auto.enabledTiers() == 0 {
 		return c
 	}
 	snapshot := *c
@@ -183,8 +188,8 @@ func (c *Catalog) WithPreviousAuto(previous *Catalog) *Catalog {
 	return &snapshot
 }
 
-func (c *Catalog) AutoEnabled() bool {
-	return c != nil && c.auto.enabled()
+func (c *Catalog) HasTier(tier string) bool {
+	return c != nil && c.auto.enabledTiers()&tierMask(tier) != 0
 }
 
 func (c *Catalog) Routes() []Route {
@@ -250,7 +255,7 @@ type Route struct {
 }
 
 func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if m.ID == "auto" || (m.Policy.State != "" && m.Policy.State != "enabled") || (m.Picker != nil && !*m.Picker) || (m.Capabilities.Type != "" && m.Capabilities.Type != "chat") {
+	if reservedModel(m.ID) || (m.Policy.State != "" && m.Policy.State != "enabled") || (m.Picker != nil && !*m.Picker) || (m.Capabilities.Type != "" && m.Capabilities.Type != "chat") {
 		return Route{}, false
 	}
 	profile := compatibility[m.ID]
@@ -330,7 +335,7 @@ func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
 // AutoRoute uses the selected model's capabilities. CLI 1.0.117 chooses its
 // wire protocol from the account's eligible entry for that model ID.
 func (m Model) AutoRoute(catalog *Catalog) (Route, bool) {
-	if m.ID == "" || m.ID == AutoModelID || strings.TrimSpace(m.ID) != m.ID ||
+	if m.ID == "" || reservedModel(m.ID) || strings.TrimSpace(m.ID) != m.ID ||
 		!slices.ContainsFunc(m.Endpoints, func(e string) bool { return e == Chat || e == Responses || e == Messages }) {
 		return Route{}, false
 	}

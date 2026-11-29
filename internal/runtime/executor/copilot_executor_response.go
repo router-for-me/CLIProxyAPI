@@ -16,16 +16,11 @@ import (
 )
 
 func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ cliproxyexecutor.Response, err error) {
-	prepared, err := e.prepare(ctx, auth, req, opts, false, false)
+	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, false)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	reporter := e.copilotUsageReporter(ctx, auth, req.Model, prepared)
 	defer reporter.TrackFailure(ctx, &err)
-	resp, err := e.send(ctx, auth, opts, &prepared, reporter)
-	if err != nil {
-		return cliproxyexecutor.Response{}, err
-	}
 	defer closeCopilotResponse(resp.Body)
 	const maxResponse = 64 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
@@ -74,7 +69,10 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
 	root := ojson.ParseBytes(body)
-	e.turns.Observe(prepared.turn, prepared.route.Format, root)
+	e.auto.ObserveDelivery(prepared.auto, prepared.turn, prepared.route.Format, root)
+	if prepared.auto != nil && format != prepared.route.Format {
+		e.auto.ObserveDelivery(prepared.auto, prepared.turn, format, ojson.ParseBytes(out))
+	}
 	if prepared.responsesInput.Exists() {
 		public := ojson.ParseBytes(out)
 		e.auto.ObserveResponse(prepared.auto, prepared.responsesInput, public, public.Get("output"))
@@ -89,16 +87,11 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 }
 
 func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
-	prepared, err := e.prepare(ctx, auth, req, opts, true, false)
+	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, true)
 	if err != nil {
 		return nil, err
 	}
-	reporter := e.copilotUsageReporter(ctx, auth, req.Model, prepared)
 	defer reporter.TrackFailure(ctx, &err)
-	resp, err := e.send(ctx, auth, opts, &prepared, reporter)
-	if err != nil {
-		return nil, err
-	}
 	streamLogger := helps.BindAPIResponseStreamLogger(ctx, e.cfg)
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go e.copilotStream(ctx, req, opts, prepared, resp.Body, reporter, streamLogger, out)
@@ -135,13 +128,19 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 	}
 	var publicOutput helps.CopilotResponsesOutput
 	emit := func(chunk cliproxyexecutor.StreamChunk) bool {
-		if prepared.responsesInput.Exists() {
+		if prepared.auto != nil {
 			helps.IterateStreamLines(chunk.Payload, func(line []byte) {
 				data := helps.ExtractStreamJSONPayload(line)
 				if len(data) == 0 {
 					return
 				}
 				event := ojson.ParseBytes(data)
+				if from != to {
+					e.auto.ObserveDelivery(prepared.auto, prepared.turn, to, event)
+				}
+				if !prepared.responsesInput.Exists() {
+					return
+				}
 				output := publicOutput.Observe(event)
 				switch event.Get("type").String() {
 				case "response.completed", "response.incomplete":
@@ -268,7 +267,7 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 					}
 				}
 			}
-			e.turns.Observe(prepared.turn, from, ojson.ParseBytes(data))
+			e.auto.ObserveDelivery(prepared.auto, prepared.turn, from, ojson.ParseBytes(data))
 		}
 		for _, chunk := range chunks {
 			if len(chunk) > 0 && !bytes.Equal(bytes.TrimSpace(chunk), []byte("[DONE]")) && !emit(cliproxyexecutor.StreamChunk{Payload: chunk}) {

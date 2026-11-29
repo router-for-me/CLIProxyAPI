@@ -86,8 +86,17 @@ func ParseCopilotTurnInput(source []byte, format translator.Format, mode Copilot
 				role = "user"
 			}
 		case translator.FormatInteractions:
-			if role == "" && msg.Get("type").String() != "function_result" {
-				role = "user"
+			switch msg.Get("type").String() {
+			case "function_result":
+				turn.Initiator = "agent"
+				turn.toolResultIDs = append(turn.toolResultIDs, msg.Get("call_id").String())
+				continue
+			case "function_call", "model_output":
+				role = "assistant"
+			default:
+				if role == "" {
+					role = "user"
+				}
 			}
 		}
 		turn.Initiator = "agent"
@@ -373,7 +382,8 @@ func (c *CopilotTurnLinks) turnForCalls(scope, history uuid.UUID, ids []string, 
 
 // Observe uses the same wire protocol as Resolve, before translating IDs back
 // to the caller. Only opaque, scoped identifiers are retained, never payloads.
-func (c *CopilotTurnLinks) Observe(turn CopilotTurn, format translator.Format, root ojson.Result) {
+func (c *CopilotTurnLinks) Observe(turn CopilotTurn, format translator.Format, root ojson.Result) bool {
+	var observed bool
 	remember := func(key uuid.UUID) {
 		link := c.links.GetOrAdd(key, func() *copilotTurnLink { return &copilotTurnLink{turn: turn} })
 		if link.turn != turn {
@@ -384,12 +394,18 @@ func (c *CopilotTurnLinks) Observe(turn CopilotTurn, format translator.Format, r
 		if id == "" {
 			return
 		}
+		observed = true
 		key := uuid.NewSHA1(turn.scope, []byte(kind+id))
 		if kind == "call:" && turn.history != uuid.Nil {
 			remember(uuid.NewSHA1(key, turn.history[:]))
 		}
 		remember(key)
 	}
+	copilotOutputIDs(format, root, bind)
+	return observed
+}
+
+func copilotOutputIDs(format translator.Format, root ojson.Result, bind func(string, string)) {
 	switch format {
 	case translator.FormatOpenAI:
 		for _, choice := range root.Get("choices").Array() {
@@ -426,4 +442,19 @@ func (c *CopilotTurnLinks) Observe(turn CopilotTurn, format translator.Format, r
 			bind("call:", item.Get("call_id").String())
 		}
 	}
+}
+
+// HasToolResults identifies an inference resuming client-side work.
+func (input CopilotTurnInput) HasToolResults() bool { return len(input.toolResultIDs) != 0 }
+
+// RepeatsAnsweredTool checks the native upstream IDs before exposing a call.
+// Reissuing an answered ID could run a client-side action twice.
+func (input CopilotTurnInput) RepeatsAnsweredTool(format translator.Format, event ojson.Result) bool {
+	var repeated bool
+	copilotOutputIDs(format, event, func(kind, id string) {
+		if kind == "call:" && id != "" && slices.Contains(input.toolResultIDs, id) {
+			repeated = true
+		}
+	})
+	return repeated
 }

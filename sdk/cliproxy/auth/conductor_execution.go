@@ -382,6 +382,32 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 	}
 }
 
+// A provider may bind opaque tool or response IDs to their originating
+// credential. Resolve that binding before the normal availability checks.
+func (m *Manager) withContinuationAuth(providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
+	if pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return opts
+	}
+	for _, provider := range providers {
+		exec, _ := m.Executor(provider)
+		router, ok := exec.(interface {
+			ContinuationAuth(cliproxyexecutor.Request, cliproxyexecutor.Options) string
+		})
+		if !ok {
+			continue
+		}
+		if owner := router.ContinuationAuth(req, opts); owner != "" {
+			opts.Metadata = cloneRequestMetadata(opts.Metadata)
+			if opts.Metadata == nil {
+				opts.Metadata = make(map[string]any)
+			}
+			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
+			return opts
+		}
+	}
+	return opts
+}
+
 // Execute performs a non-streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
@@ -403,6 +429,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	opts = m.withContinuationAuth(normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
@@ -592,6 +619,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	opts = m.withContinuationAuth(normalized, req, opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -680,6 +708,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	opts = m.withContinuationAuth(normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread

@@ -38,7 +38,7 @@ func TestCopilotAutoResponsesContinuation(t *testing.T) {
 					writeCopilotAutoInference(w, c)
 				})
 				account := h.addAccount("account")
-				doc := ojson.NewDocString(`{"model":"copilot/auto","input":"first question"}`)
+				doc := ojson.NewDocString(`{"model":"copilot/fusion-standard","input":"first question"}`)
 				_ = doc.Set("stream", stream)
 				first := h.request("/v1/responses", account, "caller", "", "", doc.Bytes())
 				var id string
@@ -110,7 +110,7 @@ func TestCopilotAutoResponsesContinuationPayloadRules(t *testing.T) {
 			}
 			h.cfg.Payload.Filter = []config.PayloadFilterRule{{Models: []config.PayloadModelRule{{Name: autoCodexModel}}, Params: []string{"input.0.content.1"}}}
 			account := h.addAccount("account")
-			doc := ojson.NewDocString(`{"model":"copilot/auto","input":[{"role":"user","content":[{"type":"input_text","text":"seed first"},{"type":"input_text","text":"filtered block"},{"type":"input_text","text":"retained block"}]}]}`)
+			doc := ojson.NewDocString(`{"model":"copilot/fusion-standard","input":[{"role":"user","content":[{"type":"input_text","text":"seed first"},{"type":"input_text","text":"filtered block"},{"type":"input_text","text":"retained block"}]}]}`)
 			_ = doc.Set("stream", tc.stream)
 			first := h.request("/v1/responses", account, "caller", "session", "", doc.Bytes())
 			if first.Code != 200 || !strings.Contains(first.Body.String(), "resp_auto") || len(wire) != 1 {
@@ -160,13 +160,13 @@ func TestCopilotAutoStoredItemReferences(t *testing.T) {
 			account := h.addAccount("account")
 			other := h.addAccount("other")
 			const path = "/v1/responses"
-			first := h.request(path, account, "caller", "session", "", []byte(`{"model":"copilot/auto","input":"FIRST"}`))
+			first := h.request(path, account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard","input":"FIRST"}`))
 			issued := ojson.GetBytesNoCopy(first.Body.Bytes(), "output.0.id").String()
 			if first.Code != 200 || issued == "" || len(wire) != 1 {
 				t.Fatalf("first response: HTTP %d %s", first.Code, first.Body.String())
 			}
 			<-wire
-			doc := ojson.NewDocString(`{"model":"copilot/auto","input":[{"role":"user","content":"FIRST"},{"type":"item_reference"},{"role":"user","content":"SECOND"}]}`)
+			doc := ojson.NewDocString(`{"model":"copilot/fusion-standard","input":[{"role":"user","content":"FIRST"},{"type":"item_reference"},{"role":"user","content":"SECOND"}]}`)
 			for _, tc := range []struct{ acct, caller, session, id string }{
 				{account, "other", "session", issued}, {account, "caller", "other", issued},
 				{other, "caller", "session", issued}, {account, "caller", "session", "msg_unknown"},
@@ -210,7 +210,7 @@ func TestCopilotAutoRejectedTurnKeepsSelectionWindow(t *testing.T) {
 	account := h.addAccount("account")
 	post := func(body string, status int) {
 		t.Helper()
-		out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/auto",`+body+`}`))
+		out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard",`+body+`}`))
 		if out.Code != status {
 			t.Fatalf("HTTP %d, want %d: %s", out.Code, status, out.Body.String())
 		}
@@ -219,7 +219,7 @@ func TestCopilotAutoRejectedTurnKeepsSelectionWindow(t *testing.T) {
 	post(`"conversation":"conv_server","input":"REJECTED"`, 400)
 	post(`"input":[{"role":"user","content":"FIRST"},{"type":"item_reference","id":"missing"},{"role":"user","content":"REJECTED"}]`, 400)
 	post(`"previous_response_id":"resp_1","input":[{"type":"unknown_item"},{"role":"user","content":"REJECTED"}]`, 400)
-	h.cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: copilot.AutoModelID}}, Params: map[string]any{"model": "another-model"}}}
+	h.cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: copilot.FusionStandardModel}}, Params: map[string]any{"model": "another-model"}}}
 	post(`"input":"REJECTED BY PAYLOAD"`, 400)
 	h.cfg.Payload.Override = nil
 	post(`"input":"SECOND"`, 200)
@@ -261,7 +261,7 @@ func TestCopilotAutoStoredItemsOnSiblingBranches(t *testing.T) {
 	account := h.addAccount("account")
 	post := func(fields string) (copilotAutoCall, copilotAutoCall) {
 		t.Helper()
-		out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/auto",`+fields+`}`))
+		out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard",`+fields+`}`))
 		if out.Code != 200 || len(wire) != 2 {
 			t.Fatalf("HTTP %d, upstream calls=%d: %s", out.Code, len(wire), out.Body.String())
 		}
@@ -270,7 +270,7 @@ func TestCopilotAutoStoredItemsOnSiblingBranches(t *testing.T) {
 	post(`"input":"root"`)
 	post(`"previous_response_id":"resp_1","input":"left"`)
 	post(`"previous_response_id":"resp_1","input":"right"`)
-	out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/auto","input":[{"type":"item_reference","id":"msg_collision"},{"role":"user","content":"ambiguous"}]}`))
+	out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard","input":[{"type":"item_reference","id":"msg_collision"},{"role":"user","content":"ambiguous"}]}`))
 	if out.Code != 400 || len(wire) != 0 {
 		t.Fatalf("reused item ID: HTTP %d, upstream calls=%d", out.Code, len(wire))
 	}
@@ -294,14 +294,14 @@ func TestCopilotAutoCountsConfiguredResponsesHistory(t *testing.T) {
 		writeCopilotAutoInference(w, c)
 	})
 	h.cfg.Payload.Replace = []config.PayloadReplaceRule{{
-		Models: []config.PayloadModelRule{{Name: copilot.AutoModelID}}, Target: config.PayloadReplaceTarget{Role: "user", All: true},
+		Models: []config.PayloadModelRule{{Name: copilot.FusionStandardModel}}, Target: config.PayloadReplaceTarget{Role: "user", All: true},
 		Replacements: []config.PayloadReplacement{{"seed": strings.Repeat("counted ", 48)}},
 	}}
 	account := h.addAccount("account")
 	opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse, Headers: http.Header{"X-Test-Account": {account}, "X-Session-Id": {"count"}}}
 	providers := []string{copilot.Provider}
-	full := ojson.NewDocString(`{"model":"copilot/auto","input":[{"type":"message","role":"user","content":"seed"}]}`)
-	req := cliproxyexecutor.Request{Model: copilot.AutoModelID, Payload: full.Bytes()}
+	full := ojson.NewDocString(`{"model":"copilot/fusion-standard","input":[{"type":"message","role":"user","content":"seed"}]}`)
+	req := cliproxyexecutor.Request{Model: copilot.FusionStandardModel, Payload: full.Bytes()}
 	first, err := h.manager.Execute(t.Context(), providers, req, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestCopilotAutoCountsConfiguredResponsesHistory(t *testing.T) {
 	resp := ojson.ParseBytes(first.Payload)
 	_ = full.SetRaw("input.-1", resp.Get("output.0").Raw)
 	_ = full.SetRaw("input.-1", `{"type":"message","role":"user","content":"next"}`)
-	delta := ojson.NewDocString(`{"model":"copilot/auto","input":"next"}`)
+	delta := ojson.NewDocString(`{"model":"copilot/fusion-standard","input":"next"}`)
 	_ = delta.Set("previous_response_id", resp.Get("id").String())
 	var counts []int64
 	for _, doc := range []*ojson.Doc{full, delta} {
@@ -351,7 +351,7 @@ func TestCopilotAutoResponsesBranches(t *testing.T) {
 		{"resp_2", "left child", "root\n\nleft\n\nleft child", "state-2", "right"},
 		{"resp_3", "right child", "root\n\nright\n\nright child", "state-3", "left"},
 	} {
-		doc := ojson.NewDocString(`{"model":"copilot/auto"}`)
+		doc := ojson.NewDocString(`{"model":"copilot/fusion-standard"}`)
 		_ = doc.Set("input", step.input)
 		if step.parent != "" {
 			_ = doc.Set("previous_response_id", step.parent)
@@ -366,7 +366,7 @@ func TestCopilotAutoResponsesBranches(t *testing.T) {
 			t.Fatalf("branch %q: selector=%s inference=%s", step.input, selected.body.Raw, inferred.body.Raw)
 		}
 	}
-	foreign := []byte(`{"model":"copilot/auto","previous_response_id":"resp_1","input":"another caller"}`)
+	foreign := []byte(`{"model":"copilot/fusion-standard","previous_response_id":"resp_1","input":"another caller"}`)
 	if out := h.request("/v1/responses", account, "another caller", "shared", "", foreign); out.Code != 400 || len(wire) != 0 || len(lookups) != 0 {
 		t.Fatalf("foreign response ID: HTTP %d, selections=%d inferences=%d", out.Code, len(lookups), len(wire))
 	}
@@ -399,11 +399,11 @@ func TestCopilotAutoResponsesStreamItemHistory(t *testing.T) {
 				writeCopilotAutoInference(w, c)
 			})
 			account := h.addAccount("acct")
-			first := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/auto","input":"first","stream":true}`))
+			first := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard","input":"first","stream":true}`))
 			if first.Code != 200 || !strings.Contains(first.Body.String(), "response.completed") {
 				t.Fatalf("stream: %d %s", first.Code, first.Body.String())
 			}
-			next := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/auto","previous_response_id":"resp_items","input":"second"}`))
+			next := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard","previous_response_id":"resp_items","input":"second"}`))
 			if complete && (next.Code != 200 || calls.Load() != 2) || !complete && (next.Code != 400 || calls.Load() != 1 || !strings.Contains(next.Body.String(), "resend the full conversation history")) {
 				t.Fatalf("follow-up: %d %s", next.Code, next.Body.String())
 			}
@@ -433,7 +433,7 @@ func TestCopilotAutoAmbiguousResponseIDOnToolTurn(t *testing.T) {
 		{`"previous_response_id":"resp_reused","input":[{"type":"function_call_output","call_id":"call1","output":"result"}]`, 200},
 		{`"previous_response_id":"resp_reused","input":"follow-up"`, 400},
 	} {
-		out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/auto",`+tc.data+`}`))
+		out := h.request("/v1/responses", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard",`+tc.data+`}`))
 		if out.Code != tc.status {
 			t.Fatalf("reused response ID: %d %s", out.Code, out.Body.String())
 		}
@@ -503,7 +503,7 @@ func TestCopilotAutoGeminiToolContinuation(t *testing.T) {
 				writeCopilotAutoInference(w, c)
 			})
 			account := h.addAccount("acct")
-			const path = "/v1beta/models/copilot/auto:generateContent"
+			const path = "/v1beta/models/copilot/fusion-standard:generateContent"
 			doc := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"Look it up"}]}],"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"object","properties":{}}}]}]}`)
 			first := h.request(path, account, "caller", "session", "", doc.Bytes())
 			msg := ojson.GetBytesNoCopy(first.Body.Bytes(), "candidates.0.content")
@@ -520,7 +520,7 @@ func TestCopilotAutoGeminiToolContinuation(t *testing.T) {
 			_ = doc.SetRaw("contents.-1", fmt.Sprintf(`{"role":%q,"parts":[%s]}`, tc.role, tc.result))
 			continuationPath := path
 			if tc.stream {
-				continuationPath = "/v1beta/models/copilot/auto:streamGenerateContent?alt=sse"
+				continuationPath = "/v1beta/models/copilot/fusion-standard:streamGenerateContent?alt=sse"
 			}
 			out := h.request(continuationPath, account, "caller", "session", "", doc.Bytes())
 			if out.Code != 200 || len(wire) != 1 || selections.Load() != 1 {
@@ -594,7 +594,7 @@ func TestCopilotAutoChatReasoningOnModelSwitch(t *testing.T) {
 			})
 			account := h.addAccount("account")
 			const path = "/v1/chat/completions"
-			doc := ojson.NewDocString(`{"model":"copilot/auto","messages":[{"role":"user","content":"first question"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`)
+			doc := ojson.NewDocString(`{"model":"copilot/fusion-standard","messages":[{"role":"user","content":"first question"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`)
 			first := h.request(path, account, "caller", "session", "", doc.Bytes())
 			if first.Code != 200 || len(wire) != 1 {
 				t.Fatalf("first request: %d %s", first.Code, first.Body.String())
@@ -652,7 +652,7 @@ func TestCopilotAutoGeminiParallelToolResults(t *testing.T) {
 				writeCopilotAutoInference(w, c)
 			})
 			account := h.addAccount("account")
-			const path = "/v1beta/models/copilot/auto:generateContent"
+			const path = "/v1beta/models/copilot/fusion-standard:generateContent"
 			doc := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"use both"}]}],"tools":[{"functionDeclarations":[{"name":"read"},{"name":"write"}]}]}`)
 			first := h.request(path, account, "caller", "session", "", doc.Bytes())
 			msg := ojson.GetBytesNoCopy(first.Body.Bytes(), "candidates.0.content")
