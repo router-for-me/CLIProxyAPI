@@ -202,6 +202,7 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cache.ID)
 	}
 	helps.SanitizeCodexInputItemIDsDoc(doc)
+	helps.ScopeCodexConversationDoc(doc, codexConversationScopeAuthID(auth))
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
@@ -545,6 +546,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 			r.Header.Set("Accept", "application/json")
 		}
 		r.Header.Set("Connection", "Keep-Alive")
+		helps.ScopeCodexConversationHeaders(r.Header, codexConversationScopeAuthID(auth))
 		var attrs map[string]string
 		if auth != nil {
 			attrs = auth.Attributes
@@ -588,6 +590,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 			}
 		}
 	}
+	helps.ScopeCodexConversationHeaders(r.Header, codexConversationScopeAuthID(auth))
 	var attrs map[string]string
 	if auth != nil {
 		attrs = auth.Attributes

@@ -723,6 +723,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
 					}
 					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts))
+					helps.ScopeCodexConversationDoc(steerDoc, codexConversationScopeAuthID(auth))
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
 					_ = steerDoc.Set("type", "response.steer")
 					parent := strings.Clone(steerDoc.Get("previous_response_id").String())

@@ -124,6 +124,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 			betaHeader = codexResponsesWebsocketBetaHeaderValue
 		}
 		headers.Set("OpenAI-Beta", betaHeader)
+		helps.ScopeCodexConversationHeaders(headers, codexConversationScopeAuthID(auth))
 		var attrs map[string]string
 		if auth != nil {
 			attrs = auth.Attributes
@@ -189,6 +190,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 		}
 	}
 
+	helps.ScopeCodexConversationHeaders(headers, codexConversationScopeAuthID(auth))
 	var attrs map[string]string
 	if auth != nil {
 		attrs = auth.Attributes
@@ -198,6 +200,16 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	applyCodexCloakingHeaders(headers, cfg, auth)
 
 	return headers
+}
+
+// codexConversationScopeAuthID names the upstream ChatGPT account a
+// conversation's identifiers are scoped to. API-key credentials are not user
+// sessions and are left unscoped.
+func codexConversationScopeAuthID(auth *cliproxyauth.Auth) string {
+	if auth == nil || codexAuthUsesAPIKey(auth) {
+		return ""
+	}
+	return auth.ID
 }
 
 func ensureCodexWebsocketSessionHeader(target http.Header, source http.Header, fallbackValue string) {
