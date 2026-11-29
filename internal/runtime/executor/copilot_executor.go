@@ -77,15 +77,16 @@ func (e *CopilotExecutor) PlanRequestRoute(ctx context.Context, auth *cliproxyau
 }
 
 func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countOnly bool, prepare func(copilotAttemptRoute) error) (copilotAttemptRoute, error) {
-	if thinking.ParseSuffix(req.Model).ModelName != copilot.AutoModelID {
+	tier := copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName)
+	if tier == "" {
 		return e.resolveRoute(auth, req, time.Now()), nil
 	}
 	if opts.Alt == "responses/compact" {
-		return copilotAttemptRoute{}, statusErr{code: http.StatusBadRequest, msg: "copilot: unsupported Auto request protocol"}
+		return copilotAttemptRoute{}, statusErr{code: http.StatusBadRequest, msg: "copilot: unsupported Fusion request protocol"}
 	}
 	catalog := auth.ActiveCopilotCatalog(time.Now())
-	if !catalog.AutoEnabled() {
-		return copilotAttemptRoute{}, copilot.AutoSelectionError{Status: http.StatusNotFound, Detail: "is unavailable for this account"}
+	if !catalog.HasTier(tier) {
+		return copilotAttemptRoute{}, statusErr{code: http.StatusNotFound, msg: "copilot: Fusion tier is unavailable for this account"}
 	}
 	credential := copilotAutoCredential(auth)
 	base, _ := auth.Metadata["base_url"].(string)
@@ -96,8 +97,15 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 	sessionID := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
 	preview, _ := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	var resolved copilotAttemptRoute
-	err := e.auto.Plan(ctx, credential, sessionID, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest) (copilot.AutoSelection, error) {
-		return copilot.SelectAuto(ctx, helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0), base, token, catalog, input, e.now)
+	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest) (copilot.AutoSelection, error) {
+		client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+		finalize := func(doc *ojson.Doc) {
+			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, opts.SourceFormat.String(), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
+		}
+		if tier != copilot.Balance {
+			return copilot.SelectFusion(ctx, client, base, token, catalog, input, e.now, finalize)
+		}
+		return copilot.SelectAuto(ctx, client, base, token, catalog, input, e.now, finalize)
 	}, func(auto *helps.CopilotAutoPlan) error {
 		resolved = copilotAttemptRoute{auto: auto, credential: credential}
 		if auto != nil {
@@ -225,6 +233,7 @@ type copilotPreparedRequest struct {
 	responsesCapture    *helps.CopilotResponsesCapture
 	messagesCapture     *helps.CopilotMessagesCapture
 	responsesInput      ojson.Result
+	fusionInput         []byte // The publicly replayable input used for this draft.
 	auto                *helps.CopilotAutoPlan
 	replayAuth          string
 	replayOpts          cliproxyexecutor.Options
@@ -235,7 +244,7 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 	if auth == nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusUnauthorized, msg: "copilot: missing auth record"}
 	}
-	if thinking.ParseSuffix(req.Model).ModelName == copilot.AutoModelID {
+	if copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName) != "" {
 		var prepared copilotPreparedRequest
 		_, errPlan := e.planRoute(ctx, auth, req, opts, countOnly, func(resolved copilotAttemptRoute) error {
 			var err error
@@ -301,6 +310,28 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	} else if (from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex) && to != sdktranslator.FormatOpenAIResponse && ojson.GetBytesNoCopy(working, "previous_response_id").String() != "" {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: this model cannot resolve previous_response_id; resend the full conversation history without previous_response_id"}
 	}
+	var publicInput ojson.Result
+	var fusionInput []byte
+	step := resolved.auto.Step()
+	if step.Role == "draft" && !countOnly {
+		fusionInput = working
+	}
+	if step.Role == "revision" || step.Role == "repair" {
+		publicInput = ojson.GetBytesNoCopy(working, "input")
+		var err error
+		if bytes.Equal(working, translationOriginal) {
+			working, err = resolved.auto.PhaseHistory(working, from)
+			translationOriginal = working
+		} else {
+			working, err = resolved.auto.PhaseHistory(working, from)
+			if err == nil {
+				translationOriginal, err = resolved.auto.PhaseHistory(translationOriginal, from)
+			}
+		}
+		if err != nil {
+			return copilotPreparedRequest{}, err
+		}
+	}
 	if to == sdktranslator.FormatOpenAI {
 		ctx = context.WithValue(ctx, common.InlineChatToolMediaKey{}, true)
 	}
@@ -312,7 +343,17 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if errSet := doc.Set("model", baseModel); errSet != nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: invalid request payload"}
 	}
-	if errThinking := helps.ApplyCopilotThinking(requestTranslators, doc, route, req, opts, stream, updatesChanged); errThinking != nil {
+	thinkingReq := req
+	if step.Role != "" {
+		thinkingReq.Model = route.Info.ID
+		if step.Effort != "" {
+			thinkingReq.Model += "(" + step.Effort + ")"
+		} else {
+			thinking.StripThinkingFieldsDoc(doc, to.String())
+			thinkingReq.Payload = thinking.StripThinkingConfig(req.Payload, from.String())
+		}
+	}
+	if errThinking := helps.ApplyCopilotThinking(requestTranslators, doc, route, thinkingReq, opts, stream, updatesChanged); errThinking != nil {
 		return copilotPreparedRequest{}, errThinking
 	}
 	source := ojson.ParseBytes(working)
@@ -367,6 +408,8 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	var responsesInput ojson.Result
 	if resolved.auto != nil && !countOnly && (responseFormat == sdktranslator.FormatOpenAIResponse || responseFormat == sdktranslator.FormatCodex) {
 		switch {
+		case resolved.auto.Step().Role == "revision" || resolved.auto.Step().Role == "repair":
+			responsesInput = publicInput
 		case to == sdktranslator.FormatOpenAIResponse:
 			responsesInput = doc.Get("input")
 		case from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex:
@@ -375,7 +418,10 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	}
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
 	if resolved.auto != nil && !countOnly && (doc.Get("model").Type != ojson.String || doc.Get("model").String() != baseModel) {
-		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: payload rules cannot change the selected Auto model"}
+		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: payload rules cannot change the selected Fusion model"}
+	}
+	if (step.Role == "critic" || step.Role == "escalation") && doc.Get("tools.0").Exists() {
+		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: the Fusion reviewer has no workspace tool executor"}
 	}
 	if restored && (doc.Get("model").Type != ojson.String || doc.Get("model").String() != baseModel) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: private replay cannot be sent to a different model"}
@@ -386,7 +432,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if !countOnly && !stream && to == sdktranslator.FormatClaude && route.NonStreamingOutput > 0 && doc.Get("max_tokens").Int() > int64(route.NonStreamingOutput) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: fmt.Sprintf("copilot: max_tokens exceeds this model's non-streaming limit of %d; lower max_tokens or enable streaming", route.NonStreamingOutput)}
 	}
-	return copilotPreparedRequest{responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture, responsesInput: responsesInput, auto: resolved.auto, replayAuth: replayAuth, replayOpts: replayOpts}, nil
+	return copilotPreparedRequest{responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture, responsesInput: responsesInput, fusionInput: fusionInput, auto: resolved.auto, replayAuth: replayAuth, replayOpts: replayOpts}, nil
 }
 
 func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options, prepared *copilotPreparedRequest, reporter *helps.UsageReporter) (*http.Response, error) {
@@ -413,11 +459,17 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 			return nil, copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "turn token expired; submit a new user turn"}
 		}
 		prepared.turn = prepared.auto.Turn()
-		httpReq.Header.Set("Copilot-Session-Token", prepared.auto.SessionToken())
+		if token := prepared.auto.SessionToken(); token != "" {
+			httpReq.Header.Set("Copilot-Session-Token", token)
+		}
 	} else {
 		prepared.turn = e.turns.Resolve(auth.ID, input, opts, prepared.route.Format, wire)
 	}
 	helps.SetCopilotInferenceHeaders(httpReq.Header, prepared.route, wire, input.Initiator, prepared.turn)
+	if role := prepared.auto.Step().Role; role == "critic" || role == "escalation" {
+		httpReq.Header.Set("X-Interaction-Type", "conversation-agent")
+		httpReq.Header.Set("X-Interaction-Id", httpReq.Header.Get("X-Client-Session-Id"))
+	}
 	reporter.SetUpstreamModel(prepared.route.Info.ID)
 	reporter.SetTranslatedRequestMetadata(prepared.body, prepared.route.Format.String())
 	authorizedReq, errPrepare := e.prepareAuthorizedRequest(ctx, auth, httpReq)
@@ -448,6 +500,7 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 		return nil, statusErr{code: http.StatusBadGateway, msg: "copilot: invalid upstream content encoding"}
 	}
 	resp.Body = body
+	resp.Header.Del("Copilot-Session-Token")
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length")
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

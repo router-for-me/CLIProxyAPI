@@ -13,10 +13,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 )
 
-// AutoMetadata describes the account's default Auto tier. An absent or
-// disabled tier never adds the virtual model to the directory.
+// AutoMetadata contains account-specific routing entitlements from /meta.
 type AutoMetadata struct {
 	accountPlan string
 	Enabled     *bool  `json:"enabled"`
@@ -31,23 +31,21 @@ type AutoMetadata struct {
 	} `json:"tiers"`
 }
 
-func (m AutoMetadata) enabled() bool {
-	if m.DefaultTier == "" || (m.Enabled != nil && !*m.Enabled) {
-		return false
+func (m AutoMetadata) enabledTiers() fusionTiers {
+	var enabled fusionTiers
+	if m.Enabled != nil && !*m.Enabled {
+		return enabled
 	}
 	for _, tier := range m.Tiers {
-		if tier.ID != m.DefaultTier {
+		if (tier.Enabled != nil && !*tier.Enabled) || (tier.Status.Enabled != nil && !*tier.Status.Enabled) ||
+			(tier.Status.State != "" && tier.Status.State != "enabled") {
 			continue
 		}
-		if (tier.Enabled != nil && !*tier.Enabled) || (tier.Status.State != "" && tier.Status.State != "enabled") {
-			return false
+		if tier.Enabled != nil || tier.Status.Enabled != nil || tier.Status.State == "enabled" {
+			enabled |= tierMask(tier.ID)
 		}
-		if tier.Status.Enabled != nil {
-			return *tier.Status.Enabled
-		}
-		return tier.Status.State == "enabled" || tier.Enabled != nil || m.Enabled != nil
 	}
-	return false
+	return enabled
 }
 
 func FetchAutoMetadata(ctx context.Context, client *http.Client, base, token, githubToken string) (AutoMetadata, error) {
@@ -58,7 +56,7 @@ func FetchAutoMetadata(ctx context.Context, client *http.Client, base, token, gi
 		Auto AutoMetadata `json:"auto"`
 	}
 	err := RequestJSON(ctx, client, strings.TrimRight(base, "/")+"/meta", token, nil, &meta)
-	if err == nil && meta.Auto.enabled() && githubToken != "" {
+	if err == nil && meta.Auto.enabledTiers() != 0 && githubToken != "" {
 		var user struct {
 			Plan string `json:"copilot_plan"`
 		}
@@ -79,11 +77,13 @@ func FetchAutoMetadata(ctx context.Context, client *http.Client, base, token, gi
 }
 
 type AutoRequest struct {
-	Prompt   string     `json:"prompt"`
-	HasImage bool       `json:"has_image"`
-	Drift    *AutoDrift `json:"multi_turn,omitempty"`
-	RL       AutoRL     `json:"hydra_rl_multi_turn"`
-	Fusion   bool       `json:"fusion"`
+	SessionID string     `json:"-"`
+	Tier      string     `json:"tier"`
+	Prompt    string     `json:"prompt"`
+	HasImage  bool       `json:"has_image"`
+	Drift     *AutoDrift `json:"multi_turn,omitempty"`
+	RL        AutoRL     `json:"hydra_rl_multi_turn"`
+	Fusion    bool       `json:"fusion"`
 }
 
 type AutoDrift struct {
@@ -139,6 +139,7 @@ var defaultAutoPolicy = AutoPolicy{
 }
 
 type AutoSelection struct {
+	Plan         *FusionPlan
 	Route        Route
 	SessionToken string
 	ExpiresAt    time.Time
@@ -154,11 +155,11 @@ type AutoSelectionError struct {
 	Detail string
 }
 
-func (e AutoSelectionError) Error() string       { return "copilot: /auto " + e.Detail }
+func (e AutoSelectionError) Error() string       { return "copilot: Fusion routing " + e.Detail }
 func (e AutoSelectionError) StatusCode() int     { return e.Status }
 func (e AutoSelectionError) IsRequestStop() bool { return true }
 
-func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time) (AutoSelection, error) {
+func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc)) (AutoSelection, error) {
 	if token == "" || !TrustedAPI(base) {
 		return AutoSelection{}, AutoSelectionError{http.StatusUnauthorized, "requires a usable Copilot credential"}
 	}
@@ -166,20 +167,17 @@ func SelectAuto(ctx context.Context, client *http.Client, base, token string, ca
 	if err != nil {
 		return AutoSelection{}, AutoSelectionError{http.StatusBadRequest, "could not encode request"}
 	}
+	doc := ojson.NewDoc(payload)
+	finalize(doc)
+	if doc.Get("tier").String() != Balance || doc.Get("fusion").Type != ojson.True {
+		return AutoSelection{}, AutoSelectionError{http.StatusBadRequest, "payload rules cannot change the Fusion tier"}
+	}
+	payload = doc.Bytes()
 	for attempt := range 2 {
-		req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/auto", bytes.NewReader(payload))
+		req, errRequest := routingRequest(ctx, strings.TrimRight(base, "/")+"/auto", token, input.SessionID, payload)
 		if errRequest != nil {
 			return AutoSelection{}, AutoSelectionError{http.StatusBadGateway, "could not construct request"}
 		}
-		setJSONHeaders(req.Header, token)
-		req.Header.Set("User-Agent", CLIUserAgent+" client/sdk")
-		req.Header.Set("Editor-Version", CLIEditor)
-		req.Header.Set("Copilot-Integration-Id", "copilot-developer-cli")
-		req.Header.Set("Copilot-Harness-Id", "copilot-sdk")
-		req.Header.Set("X-GitHub-Api-Version", "2026-08-01")
-		req.Header.Set("Openai-Intent", "conversation-agent")
-		req.Header.Set("X-Initiator", "user")
-		req.Header.Set("Content-Type", "application/json")
 		var raw json.RawMessage
 		err = doJSON(client, req, &raw)
 		if err == nil {
@@ -193,6 +191,9 @@ func SelectAuto(ctx context.Context, client *http.Client, base, token string, ca
 		}
 		var status HTTPError
 		if errors.As(err, &status) {
+			if status.Code == http.StatusUnauthorized || status.Code == http.StatusForbidden {
+				return AutoSelection{}, status
+			}
 			if status.Code == http.StatusServiceUnavailable && attempt == 0 {
 				continue
 			}
@@ -296,4 +297,28 @@ func parseAutoExpiry(value ojson.Result) (time.Time, bool) {
 
 func validSessionToken(token string) bool {
 	return token != "" && strings.IndexFunc(token, func(r rune) bool { return r <= ' ' || r > '~' }) == -1
+}
+
+func routingRequest(ctx context.Context, endpoint, token, sessionID string, payload []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	setJSONHeaders(req.Header, token)
+	req.Header.Set("User-Agent", CLIUserAgent+" client/github/cli")
+	req.Header.Set("Editor-Version", CLIEditor)
+	req.Header.Set("Copilot-Integration-Id", "copilot-developer-cli")
+	req.Header.Set("Copilot-Harness-Id", "copilot-sdk")
+	req.Header.Set("X-GitHub-Api-Version", "2026-08-01")
+	req.Header.Set("Openai-Intent", "conversation-agent")
+	req.Header.Set("X-Initiator", "user")
+	req.Header.Set("X-Interaction-Type", "conversation-agent")
+	req.Header.Set("X-Interaction-Id", sessionID)
+	req.Header.Set("X-Client-Session-Id", sessionID)
+	req.Header.Set("X-Agent-Task-Id", uuid.NewString())
+	if req.URL.Path == "/model/fusion" {
+		req.Header.Set("X-Request-Id", "fusion-"+uuid.NewString()+":route")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
 }

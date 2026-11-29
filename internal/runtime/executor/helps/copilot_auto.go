@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tiktoken-go/tokenizer"
@@ -35,6 +37,12 @@ type copilotAutoUser struct {
 
 type CopilotAutoPlan struct {
 	selection          *copilot.AutoSelection
+	phase              int
+	handoff            string
+	originalTrailing   int // Messages after the original task, before the first inference.
+	draftMessages      int // Public draft tool exchanges excluded from the final phase.
+	ownerScope         uuid.UUID
+	owner              string
 	turn               CopilotTurn
 	replay             uuid.UUID
 	firstUser          uuid.UUID
@@ -42,7 +50,34 @@ type CopilotAutoPlan struct {
 	copilotAutoState
 }
 
-func (p *CopilotAutoPlan) Route() copilot.Route       { return p.selection.Route }
+func (p *CopilotAutoPlan) Route() copilot.Route {
+	if p.selection.Plan != nil {
+		return p.selection.Plan.Steps[p.phase].Route
+	}
+	return p.selection.Route
+}
+
+func (p *CopilotAutoPlan) Step() copilot.FusionStep {
+	if p == nil || p.selection.Plan == nil {
+		return copilot.FusionStep{}
+	}
+	return p.selection.Plan.Steps[p.phase]
+}
+
+func (p *CopilotAutoPlan) Pattern() string {
+	if p == nil || p.selection.Plan == nil {
+		return ""
+	}
+	return p.selection.Plan.Pattern
+}
+
+func (p *CopilotAutoPlan) NextPhase(index int, handoff string, draftMessages int) *CopilotAutoPlan {
+	next := *p
+	next.phase, next.handoff, next.draftMessages = index, handoff, draftMessages
+	next.turn.interaction, next.turn.task, next.replay = uuid.New(), uuid.New(), uuid.New()
+	return &next
+}
+
 func (p *CopilotAutoPlan) SessionToken() string       { return p.selection.SessionToken }
 func (p *CopilotAutoPlan) Turn() CopilotTurn          { return p.turn }
 func (p *CopilotAutoPlan) ValidAt(now time.Time) bool { return p.selection.ExpiresAt.After(now) }
@@ -109,12 +144,14 @@ func NewCopilotAutoRouter(turns *CopilotTurnLinks) *CopilotAutoRouter {
 // Plan can preview the format for an interceptor. Execution reuses the preview
 // while its parent is current and publishes it only after use succeeds.
 func (r *CopilotAutoRouter) Plan(
-	ctx context.Context, credential, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+	ctx context.Context, owner, credential, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	countOnly bool, preview *CopilotAutoPlan, commit bool, now func() time.Time,
 	selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error), use func(*CopilotAutoPlan) error,
 ) error {
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
-	scope := uuid.NewSHA1(uuid.NameSpaceURL, []byte(credential+"\x00"+caller+"\x00"+sessionID))
+	tier := copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName)
+	ownerScope := copilotOwnerScope(caller, sessionID, tier)
+	scope := uuid.NewSHA1(ownerScope, []byte(credential))
 	stable := sessionID != ""
 	source := req.Payload
 	var referenced *CopilotAutoPlan
@@ -156,7 +193,7 @@ func (r *CopilotAutoRouter) Plan(
 	}
 
 	requestKey := copilotAutoRequestKey(scope, stable, input, opts)
-	sessionKey := uuid.NewSHA1(uuid.NameSpaceURL, []byte(caller+"\x00"+sessionID))
+	sessionKey := scope
 	if !stable || input.Initiator == "agent" {
 		sessionKey = requestKey
 	}
@@ -231,11 +268,15 @@ func (r *CopilotAutoRouter) Plan(
 	}
 	if plan == nil || plan.turn.scope != scope || plan.parent != parent || !plan.ValidAt(now()) {
 		var err error
-		plan, err = active.advance(input, users, scope, stable, now, selectModel)
+		plan, err = active.advance(tier, input, users, scope, stable, now, selectModel)
 		if err != nil {
 			return err
 		}
+		if plan.Step().Role == "draft" {
+			plan.originalTrailing = len(fusionHistory(source, opts.SourceFormat)) - input.users[len(input.users)-1].index - 1
+		}
 		plan.parent, plan.requestKey = parent, requestKey
+		plan.owner, plan.ownerScope = owner, ownerScope
 	}
 	if !commit {
 		state.pending = plan
@@ -286,7 +327,7 @@ func copilotAutoRequestKey(scope uuid.UUID, stable bool, input CopilotTurnInput,
 	return uuid.Nil
 }
 
-func (active *CopilotAutoPlan) advance(input CopilotTurnInput, users []copilotAutoUser, scope uuid.UUID, stable bool, now func() time.Time, selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error)) (*CopilotAutoPlan, error) {
+func (active *CopilotAutoPlan) advance(tier string, input CopilotTurnInput, users []copilotAutoUser, scope uuid.UUID, stable bool, now func() time.Time, selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error)) (*CopilotAutoPlan, error) {
 	// Every response keeps the policy and user window at its own branch tip.
 	var s copilotAutoState
 	if active != nil {
@@ -294,14 +335,26 @@ func (active *CopilotAutoPlan) advance(input CopilotTurnInput, users []copilotAu
 	}
 	fresh := active != nil && active.selection.ExpiresAt.After(now().Add(copilotAutoRefreshLead))
 	turns := s.turnsSinceAnchor + 1
+	session := scope
+	if active != nil {
+		session = active.turn.session
+	} else if !stable {
+		session = uuid.New()
+	}
 	var selection *copilot.AutoSelection
 	switch {
+	case tier != copilot.Balance:
+		candidate, err := selectModel(copilot.AutoRequest{SessionID: session.String(), Tier: tier, Prompt: users[len(users)-1].text})
+		if err != nil {
+			return nil, err
+		}
+		selection = &candidate
 	case fresh && (s.remaining > 0 || (s.anchor == nil && active.selection.RL.StateToken == "")):
 		selection = active.selection
 		s.remaining = max(0, s.remaining-1)
 		s.turnsSinceAnchor = turns
 	default:
-		request := copilot.AutoRequest{Fusion: true}
+		request := copilot.AutoRequest{SessionID: session.String(), Tier: tier, Fusion: true}
 		window := copilotAutoHistoryWindow
 		if active != nil && active.selection.RL.StateToken != "" {
 			request.RL.StateToken = active.selection.RL.StateToken
@@ -346,12 +399,6 @@ func (active *CopilotAutoPlan) advance(input CopilotTurnInput, users []copilotAu
 		}
 	}
 
-	session := scope
-	if active != nil {
-		session = active.turn.session
-	} else if !stable {
-		session = uuid.New()
-	}
 	turn := CopilotTurn{scope: scope, session: session, history: input.history, interaction: uuid.New(), task: uuid.New()}
 	plan := &CopilotAutoPlan{selection: selection, turn: turn}
 	if active != nil && active.Route().Info.ID == plan.Route().Info.ID && active.Route().Endpoint == plan.Route().Endpoint {
@@ -418,4 +465,41 @@ func copilotAutoPrompt(users []copilotAutoUser, window int) (string, bool) {
 	}
 	slices.Reverse(selected)
 	return strings.Join(selected, "\n\n"), current.image
+}
+
+func copilotOwnerScope(caller, sessionID, tier string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("copilot-owner:"+tier+"\x00"+caller+"\x00"+sessionID))
+}
+
+// ObserveDelivery indexes the public turn under both the private credential
+// scope and a caller-scoped owner lookup used before round-robin selection.
+func (r *CopilotAutoRouter) ObserveDelivery(p *CopilotAutoPlan, turn CopilotTurn, format translator.Format, root ojson.Result) {
+	if !r.turns.Observe(turn, format, root) || p == nil {
+		return
+	}
+	r.plans.GetOrAdd(p.turn.interaction, func() *CopilotAutoPlan { return p })
+	owner := p.turn
+	owner.scope = p.ownerScope
+	r.turns.Observe(owner, format, root)
+}
+
+func (r *CopilotAutoRouter) ContinuationOwner(tier, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	scope := copilotOwnerScope(caller, sessionID, tier)
+	payload := req.Payload
+	if opts.SourceFormat == translator.FormatGemini {
+		var err error
+		payload, err = normalizeCopilotGeminiCallIDs(payload)
+		if err != nil {
+			return ""
+		}
+	}
+	input := ParseCopilotTurnInput(payload, opts.SourceFormat, copilotAutoSelection)
+	if input.Initiator != "agent" && input.previous == "" {
+		return ""
+	}
+	if p := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); p != nil {
+		return p.owner
+	}
+	return ""
 }

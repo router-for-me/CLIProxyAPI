@@ -254,7 +254,6 @@ func (r *CopilotAutoRouter) ObserveResponse(plan *CopilotAutoPlan, input, respon
 			}
 		}
 	}
-	r.turns.Observe(plan.turn, translator.FormatOpenAIResponse, response)
 }
 
 func appendCopilotAutoResponses(prefix []json.RawMessage, inputs ...ojson.Result) ([]json.RawMessage, bool) {

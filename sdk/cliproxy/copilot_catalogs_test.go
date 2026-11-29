@@ -411,7 +411,7 @@ type copilotAccountTransport func(*coreauth.Auth) http.RoundTripper
 
 func TestCopilotAutoMetadataRefresh(t *testing.T) {
 	useCopilotTestModels(t)
-	const meta = `{"default_tier":"standard","tiers":[{"id":"standard","status":{"enabled":true}}]}`
+	const meta = `{"default_tier":"balance","tiers":[{"id":"balance","status":{"enabled":true}}]}`
 	for _, tc := range []struct {
 		name            string
 		status          int
@@ -471,10 +471,10 @@ func TestCopilotAutoMetadataRefresh(t *testing.T) {
 			current, _ := m.GetByID(a.ID)
 			wantAuto := tc.previous && tc.retry
 			if _, ok := current.ActiveCopilotCatalog(now).Route("live"); !ok || !GlobalModelRegistry().ClientSupportsModel(a.ID, "copilot/live") ||
-				GlobalModelRegistry().ClientSupportsModel(a.ID, copilot.AutoModelID) != wantAuto || current.ActiveCopilotCatalog(now).AutoEnabled() != wantAuto {
+				GlobalModelRegistry().ClientSupportsModel(a.ID, copilot.FusionStandardModel) != wantAuto || current.ActiveCopilotCatalog(now).HasTier(copilot.Balance) != wantAuto {
 				t.Fatal("refresh did not independently publish the model list and current Auto entitlement")
 			}
-			if current.ActiveCopilotCatalog(old.ExpiresAt()).AutoEnabled() {
+			if current.ActiveCopilotCatalog(old.ExpiresAt()).HasTier(copilot.Balance) {
 				t.Fatal("a metadata failure extended the original entitlement")
 			}
 			r.reconcileID(t.Context(), a.ID, now.Add(copilotCatalogRetryDelay-time.Second))
@@ -485,14 +485,14 @@ func TestCopilotAutoMetadataRefresh(t *testing.T) {
 			if tc.retry {
 				refresh(at)
 				current, _ = m.GetByID(a.ID)
-				if current.ActiveCopilotCatalog(at).AutoEnabled() != wantAuto || current.ActiveCopilotCatalog(old.ExpiresAt()).AutoEnabled() {
+				if current.ActiveCopilotCatalog(at).HasTier(copilot.Balance) != wantAuto || current.ActiveCopilotCatalog(old.ExpiresAt()).HasTier(copilot.Balance) {
 					t.Fatal("a second metadata failure changed the original entitlement deadline")
 				}
 				at = at.Add(copilotCatalogRetryDelay)
 				status, metaBody = 200, `{"auto":`+meta+`}`
 				refresh(at)
 				r.reconcileID(t.Context(), a.ID, at)
-				if !GlobalModelRegistry().ClientSupportsModel(a.ID, copilot.AutoModelID) {
+				if !GlobalModelRegistry().ClientSupportsModel(a.ID, copilot.FusionStandardModel) {
 					t.Fatal("successful retry did not publish Auto")
 				}
 			} else {

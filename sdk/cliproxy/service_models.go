@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
@@ -197,11 +198,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				setCopilotModelDisplayName(route.Info, route.Info.ID)
 				models = append(models, route.Info)
 			}
-			if catalog.AutoEnabled() {
-				models = append(models, &ModelInfo{
-					ID: "auto", Object: "model", Type: provider, OwnedBy: provider,
-					DisplayName: "Auto (Copilot)", SupportedInputModalities: []string{"TEXT", "IMAGE"},
-				})
+			for _, tier := range copilot.FusionModels {
+				if catalog.HasTier(tier.Tier) {
+					models = append(models, &ModelInfo{ID: strings.TrimPrefix(tier.Model, copilot.ModelPrefix), Object: "model", Type: provider, OwnedBy: provider,
+						DisplayName: tier.Name + " (Copilot)", SupportedInputModalities: []string{"TEXT", "IMAGE"}})
+				}
 			}
 		} else {
 			models = registry.GetDevinModels()
@@ -800,7 +801,7 @@ func (s *Service) copilotPublicPluginModels(auth *coreauth.Auth, models []*Model
 		// Keep exact route suffixes public, but use the base as the native ID.
 		routeID := strings.TrimPrefix(strings.TrimSpace(model.ID), "copilot/")
 		nativeID := strings.TrimSpace(thinking.ParseSuffix(routeID).ModelName)
-		if nativeID == "" {
+		if nativeID == "" || nativeID == "auto" || copilot.ModelTier(copilot.ModelPrefix+nativeID) != "" {
 			continue
 		}
 		if _, available := catalog.Route(nativeID); pluginExecutes || available {

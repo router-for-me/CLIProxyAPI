@@ -61,11 +61,11 @@ func TestCopilotAutoPlanFormatPayloadAndUsage(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(reply)), Request: req}, nil
 	}))
 	cfg := &config.Config{SDKConfig: config.SDKConfig{RequestLog: true}}
-	modelRule := []config.PayloadModelRule{{Name: copilot.AutoModelID}}
+	modelRule := []config.PayloadModelRule{{Name: copilot.FusionStandardModel}}
 	cfg.Payload.Override = []config.PayloadRule{{Models: modelRule, Params: map[string]any{"max_output_tokens": 512}}}
 	cfg.Payload.Filter = []config.PayloadFilterRule{{Models: modelRule, Params: []string{"tools"}}}
 	e := NewCopilotExecutor(cfg)
-	req := x.Request{Model: copilot.AutoModelID, Payload: []byte(`{"model":"copilot/auto","messages":[{"role":"user","content":"hello"}]}`)}
+	req := x.Request{Model: copilot.FusionStandardModel, Payload: []byte(`{"model":"copilot/fusion-standard","messages":[{"role":"user","content":"hello"}]}`)}
 	requestOpts := x.Options{SourceFormat: tr.FormatOpenAI, Headers: http.Header{"X-Session-Id": {"session"}, "Idempotency-Key": {"first"}}}
 	opts, err := e.PlanRequestRoute(ctx, auth, req, requestOpts, false)
 	if err != nil || autoCalls != 1 || e.RequestToFormat(req, opts) != tr.FormatOpenAIResponse {
