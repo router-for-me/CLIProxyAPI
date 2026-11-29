@@ -138,13 +138,17 @@ func TestAntigravityLoadCodeAssistUserAgentUsesShortUA(t *testing.T) {
 	}
 }
 
-func TestAntigravityOnboardUserUserAgentUsesLongUA(t *testing.T) {
+func TestAntigravityOnboardUserUserAgentUsesPureGoHubUA(t *testing.T) {
 	restore := overrideAntigravityVersionCacheForTest(t, "2.35.2", time.Now().Add(time.Hour))
 	defer restore()
 
-	want := "antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64; cl=1029311855) google-api-nodejs-client/10.3.0"
+	want := "antigravity/hub/2.35.2 (aidev_client; os_type=darwin; arch=arm64; cl=1029311855)"
 	if got := AntigravityOnboardUserUserAgent(""); got != want {
 		t.Fatalf("AntigravityOnboardUserUserAgent() = %q, want %q", got, want)
+	}
+	legacy := want + " google-api-nodejs-client/10.3.0"
+	if got := AntigravityOnboardUserUserAgent(legacy); got != want {
+		t.Fatalf("AntigravityOnboardUserUserAgent(legacy) = %q, want %q", got, want)
 	}
 }
 

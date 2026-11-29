@@ -192,11 +192,12 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 
 func assertAntigravityOrderedAgentBody(t *testing.T, body ojson.Result, expectsToolConfig bool) {
 	t.Helper()
-	assertAntigravityKeyOrder(t, body, "", "project", "requestId", "request", "model", "userAgent", "requestType", "x-root-z", "enabledCreditTypes", "x-root-a")
-	requestKeys := []string{"contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId", "x-request-z", "x-request-a"}
+	assertAntigravityKeyOrder(t, body, "", "project", "requestId", "request", "model", "userAgent", "requestType", "enabledCreditTypes", "x-root-z", "x-root-a")
+	requestKeys := []string{"contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"}
 	if expectsToolConfig {
 		requestKeys = append(requestKeys, "toolConfig")
 	}
+	requestKeys = append(requestKeys, "x-request-z", "x-request-a")
 	assertAntigravityKeyOrder(t, body, "request", requestKeys...)
 	assertAntigravityKeyOrder(t, body, "request.labels", "cascade_id", "last_step_index", "model_enum", "request_id", "root_cascade_id", "trajectory_id", "used_claude", "used_claude_conservative", "used_non_gemini_model", "x-label-z", "x-label-a")
 	assertAntigravityKeyOrder(t, body, "request.systemInstruction", "role", "parts")

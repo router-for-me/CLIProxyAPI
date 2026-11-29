@@ -2,14 +2,17 @@ package management
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -203,5 +206,157 @@ func TestRequestAntigravityTokenSucceedsAndTrimsProjectIDWithoutProxy(t *testing
 	gotProject, _ := registered[0].Metadata["project_id"].(string)
 	if gotProject != "ag-proj-123" {
 		t.Fatalf("registered Metadata[project_id] = %q, want %q", gotProject, "ag-proj-123")
+	}
+}
+
+type stubAntigravityPKCEOAuthService struct {
+	stubAntigravityProjectOAuthService
+	mu            sync.Mutex
+	codeChallenge string
+	codeVerifier  string
+}
+
+func (s *stubAntigravityPKCEOAuthService) BuildAuthURLWithPKCE(state, _ string, codeChallenge string) string {
+	s.mu.Lock()
+	s.codeChallenge = codeChallenge
+	s.mu.Unlock()
+	return "https://accounts.google.com/o/oauth2/v2/auth?state=" + state + "&code_challenge=" + codeChallenge + "&code_challenge_method=S256"
+}
+
+func (s *stubAntigravityPKCEOAuthService) ExchangeCodeForTokensWithPKCE(_ context.Context, code, _ string, codeVerifier string) (*antigravity.TokenResponse, error) {
+	s.mu.Lock()
+	s.codeVerifier = codeVerifier
+	s.mu.Unlock()
+	return &antigravity.TokenResponse{
+		AccessToken:  "ag-pkce-access-" + code,
+		RefreshToken: "ag-pkce-refresh-" + code,
+		ExpiresIn:    3600,
+		TokenType:    "Bearer",
+	}, nil
+}
+
+func TestRequestAntigravityTokenUsesPKCES256WhenSupported(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	stub := &stubAntigravityPKCEOAuthService{
+		stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{
+			email:     "pkce-user@example.com",
+			projectID: "ag-proj-pkce",
+		},
+	}
+	origFactory := newAntigravityOAuthService
+	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService {
+		return stub
+	}
+	t.Cleanup(func() { newAntigravityOAuthService = origFactory })
+
+	authDir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+
+	router := gin.New()
+	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/status", h.GetAuthStatus)
+
+	startRec := httptest.NewRecorder()
+	startReq := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(`{"provider":"antigravity"}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+	}
+
+	var startResp struct {
+		State string `json:"state"`
+		URL   string `json:"url"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal start response: %v", errUnmarshal)
+	}
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+	if !strings.Contains(startResp.URL, "code_challenge_method=S256") {
+		t.Fatalf("start URL missing PKCE S256: %q", startResp.URL)
+	}
+
+	if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, "pkce-code", ""); errCb != nil {
+		t.Fatalf("write callback file: %v", errCb)
+	}
+
+	statusResp := waitForOAuthStatus(t, router, startResp.State)
+	if statusResp.Status != "ok" {
+		t.Fatalf("status = %#v, want ok", statusResp)
+	}
+
+	stub.mu.Lock()
+	challenge := stub.codeChallenge
+	verifier := stub.codeVerifier
+	stub.mu.Unlock()
+	if challenge == "" || verifier == "" {
+		t.Fatalf("expected non-empty PKCE challenge (%q) and verifier (%q)", challenge, verifier)
+	}
+	digest := sha256.Sum256([]byte(verifier))
+	wantChallenge := base64.RawURLEncoding.EncodeToString(digest[:])
+	if challenge != wantChallenge {
+		t.Fatalf("PKCE challenge %q does not match SHA256(verifier) %q", challenge, wantChallenge)
+	}
+}
+
+func TestRequestAntigravityTokenLegacyV0RetainsNonPKCEBehavior(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	stub := &stubAntigravityPKCEOAuthService{
+		stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{
+			email:     "legacy-v0@example.com",
+			projectID: "ag-proj-legacy-v0",
+		},
+	}
+	origFactory := newAntigravityOAuthService
+	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService {
+		return stub
+	}
+	t.Cleanup(func() { newAntigravityOAuthService = origFactory })
+
+	authDir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+
+	router := gin.New()
+	router.GET("/v0/management/antigravity-auth-url", h.RequestAntigravityToken)
+	router.GET("/status", h.GetAuthStatus)
+
+	startRec := httptest.NewRecorder()
+	startReq := httptest.NewRequest(http.MethodGet, "/v0/management/antigravity-auth-url", nil)
+	router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("legacy RequestAntigravityToken status = %d, body = %s", startRec.Code, startRec.Body.String())
+	}
+
+	var startResp struct {
+		State string `json:"state"`
+		URL   string `json:"url"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal legacy start response: %v", errUnmarshal)
+	}
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+	if strings.Contains(startResp.URL, "code_challenge_method=S256") || strings.Contains(startResp.URL, "code_challenge=") {
+		t.Fatalf("legacy /v0/management/antigravity-auth-url must not emit PKCE params: %q", startResp.URL)
+	}
+
+	if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, "legacy-code", ""); errCb != nil {
+		t.Fatalf("write callback file: %v", errCb)
+	}
+
+	statusResp := waitForOAuthStatus(t, router, startResp.State)
+	if statusResp.Status != "ok" {
+		t.Fatalf("status = %#v, want ok", statusResp)
+	}
+
+	stub.mu.Lock()
+	challenge := stub.codeChallenge
+	verifier := stub.codeVerifier
+	stub.mu.Unlock()
+	if challenge != "" || verifier != "" {
+		t.Fatalf("legacy /v0/management/antigravity-auth-url must not invoke PKCE hooks: challenge=%q verifier=%q", challenge, verifier)
 	}
 }

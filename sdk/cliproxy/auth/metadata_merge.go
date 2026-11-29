@@ -125,6 +125,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.Status = StatusActive
 		}
 		merged.Metadata["disabled"] = false
+		if baseDisabled {
+			clearTOSViolationMetadata(merged)
+		}
 
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
@@ -144,6 +147,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.StatusMessage = current.StatusMessage
 		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(time.Now())) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearTOSViolationMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""

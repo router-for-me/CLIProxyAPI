@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestCapAntigravityMaxOutputTokensDoc_ClaudeMinBudget(t *testing.T) {
@@ -165,4 +166,35 @@ func TestCapAntigravityMaxOutputTokensDoc_ClaudeMinBudget(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestSelectAntigravityRequestModel_CountTokensReroutesDeprecatedWithoutThinkingLevel(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       "ag-count-tokens-dep-select",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"access_token": "token-count-dep",
+			"project_id":   "project-count-dep",
+		},
+	}
+	stored := cliproxyauth.StoreAntigravityModelCatalogWithDeprecations(
+		t.Context(),
+		auth,
+		map[string]string{"gemini-4-hydrogen-high": "MODEL_PLACEHOLDER_M650"},
+		nil,
+		nil,
+		map[string]string{"gemini-3.8-flash": "gemini-4-hydrogen-high"},
+		map[string]string{"gemini-3.8-flash": "MODEL_PLACEHOLDER_M650"},
+	)
+	if !stored {
+		t.Fatal("StoreAntigravityModelCatalogWithDeprecations() = false")
+	}
+
+	got := SelectAntigravityRequestModel(t.Context(), nil, auth, "gemini-3.8-flash", "gemini-3.8-flash", "openai", []byte(`{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"hi"}]}`), true)
+	if got.Level != "" {
+		t.Fatalf("Level = %q, want empty", got.Level)
+	}
+	if got.ID != "gemini-4-hydrogen-high" || got.Enum != "MODEL_PLACEHOLDER_M650" {
+		t.Fatalf("SelectAntigravityRequestModel(countTokens=true) = %+v, want ID=gemini-4-hydrogen-high Enum=MODEL_PLACEHOLDER_M650", got.AntigravityModelSelection)
+	}
 }

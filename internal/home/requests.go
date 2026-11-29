@@ -16,6 +16,7 @@ type SchedulerContext struct {
 
 type schedulerContextKey struct{}
 type executorPluginsContextKey struct{}
+type sessionAliasesContextKey struct{}
 
 // WithSchedulerContext carries request-scoped scheduling inputs through legacy dispatcher interfaces.
 func WithSchedulerContext(ctx context.Context, input SchedulerContext) context.Context {
@@ -27,6 +28,28 @@ func WithExecutorPlugins(ctx context.Context, plugins map[string][]string) conte
 	return context.WithValue(ctx, executorPluginsContextKey{}, plugins)
 }
 
+// WithSessionAliases carries alternative explicit session identifiers (such as
+// Antigravity cascade_id aliases) through legacy dispatcher interfaces.
+func WithSessionAliases(ctx context.Context, aliases []string) context.Context {
+	var copied []string
+	if len(aliases) > 0 {
+		copied = append([]string(nil), aliases...)
+	}
+	return context.WithValue(ctx, sessionAliasesContextKey{}, copied)
+}
+
+// SessionAliasesFromContext returns a copy of any dispatch session aliases stored in ctx.
+func SessionAliasesFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	aliases, _ := ctx.Value(sessionAliasesContextKey{}).([]string)
+	if len(aliases) == 0 {
+		return nil
+	}
+	return append([]string(nil), aliases...)
+}
+
 type authDispatchRequest struct {
 	SchedulerContext    *SchedulerContext   `json:"scheduler_context,omitempty"`
 	Type                string              `json:"type"`
@@ -36,6 +59,7 @@ type authDispatchRequest struct {
 	ExecutorPlugins     map[string][]string `json:"executor_plugins,omitzero"`
 	SessionID           string              `json:"session_id,omitempty"`
 	ParentSessionID     string              `json:"parent_session_id,omitempty"`
+	SessionAliases      []string            `json:"session_aliases,omitempty"`
 	NodeKind            string              `json:"node_kind,omitempty"`
 	Headers             map[string]string   `json:"headers,omitempty"`
 	CredentialPolicy    string              `json:"credential_policy,omitempty"`
@@ -71,6 +95,13 @@ type LocalExecutorDecision struct {
 type refreshRequest struct {
 	Type                      string `json:"type"`
 	AuthIndex                 string `json:"auth_index"`
+	ObservedAccessTokenSHA256 string `json:"access_token_sha256,omitempty"`
+}
+
+type aicodeTokenRequest struct {
+	Type                      string `json:"type"`
+	AuthIndex                 string `json:"auth_index"`
+	GrantScope                string `json:"grant_scope,omitempty"`
 	ObservedAccessTokenSHA256 string `json:"access_token_sha256,omitempty"`
 }
 

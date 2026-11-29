@@ -57,6 +57,10 @@ const credentialQuotaErrorCode = ErrorCodeCredentialQuota
 // ErrorCodeHomeExecutorPluginUnavailable identifies a local Home executor selection failure.
 const ErrorCodeHomeExecutorPluginUnavailable = "home_executor_plugin_unavailable"
 
+// ErrorCodeAntigravityTOSPoolPaused identifies the local protective 503 error
+// emitted while the Antigravity credential pool is paused after a TOS_VIOLATION.
+const ErrorCodeAntigravityTOSPoolPaused = "antigravity_tos_pool_paused"
+
 func isHomeExecutorPluginUnavailableError(err error) bool {
 	authErr, ok := errors.AsType[*Error](err)
 	return ok && authErr != nil && authErr.Code == ErrorCodeHomeExecutorPluginUnavailable
@@ -506,6 +510,9 @@ func withTrustedRetryAfter(err error, retryAfter *time.Duration) error {
 	}
 	if marked, ok := err.(*upstreamExecutionAttemptError); ok && marked != nil {
 		return markUpstreamExecutionAttemptWithProviderAndID(withTrustedRetryAfter(unwrapUpstreamExecutionAttempt(err), retryAfter), upstreamAttemptProviderFromError(err), marked.attemptID)
+	}
+	if marked, ok := err.(*attemptProviderError); ok && marked != nil && marked.cause != nil {
+		return markAttemptProvider(withTrustedRetryAfter(marked.cause, retryAfter), marked.provider)
 	}
 	if bootstrap, ok := err.(*streamBootstrapError); ok && bootstrap != nil {
 		wrapped := withTrustedRetryAfter(bootstrap.cause, retryAfter)

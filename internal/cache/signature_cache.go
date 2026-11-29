@@ -54,6 +54,11 @@ func WithSignatureCacheScope(ctx context.Context, scope string) context.Context 
 	})
 }
 
+// SignatureCacheScope returns the bound upstream credential signature scope on ctx.
+func SignatureCacheScope(ctx context.Context) (string, bool) {
+	return signatureCacheScope(ctx)
+}
+
 func signatureCacheScope(ctx context.Context) (string, bool) {
 	if ctx == nil {
 		return "", false

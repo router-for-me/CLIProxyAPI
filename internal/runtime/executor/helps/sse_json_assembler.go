@@ -44,7 +44,7 @@ func (a *SSEJSONAssembler) Reset() {
 // becomes valid, or nil if more lines are needed or the line carries no JSON.
 func (a *SSEJSONAssembler) Push(line []byte) []byte {
 	if a == nil {
-		return JSONPayload(line)
+		return sseJSONLinePayload(line)
 	}
 	maxBytes := a.maxBytes
 	if maxBytes <= 0 {
@@ -106,7 +106,7 @@ func (a *SSEJSONAssembler) Push(line []byte) []byte {
 		return payload
 	}
 
-	payload := JSONPayload(line)
+	payload := sseJSONLinePayload(line)
 	if payload == nil {
 		return nil
 	}
@@ -123,6 +123,25 @@ func (a *SSEJSONAssembler) Push(line []byte) []byte {
 	a.pending = append([]byte(nil), payload...)
 	a.fromData = isFromData
 	return nil
+}
+
+// sseJSONLinePayload extracts a JSON object or array fragment from an SSE
+// data line (or raw JSON stream line) while ignoring control lines and [DONE].
+func sseJSONLinePayload(line []byte) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) || isSSEControlLine(trimmed) {
+		return nil
+	}
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		trimmed = bytes.TrimSpace(trimmed[len("data:"):])
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
+		return nil
+	}
+	if trimmed[0] != '{' && trimmed[0] != '[' {
+		return nil
+	}
+	return trimmed
 }
 
 func isSSEControlLine(trimmed []byte) bool {

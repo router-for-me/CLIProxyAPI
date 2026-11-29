@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
@@ -16,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -76,13 +78,19 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		reporter.SetAttemptModel(selection.ID)
 	}
 	doc := ojson.NewDoc(translated)
-	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
-		return nil, errThinking
+	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
+	isContinuationReq := incomingContToken != ""
+	continuationCallerScope := cliproxysession.AntigravityContinuationCallerScope(helps.APIKeyFromContext(ctx), opts.Metadata, req.Metadata)
+	if !isContinuationReq {
+		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+			return nil, errThinking
+		}
 	}
 
 	finalize := helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), selection.ID, "antigravity", "request", prepared.originalTranslated, req, opts, baseModel)
 	ctx = helps.WithPayloadFinalizer(ctx, finalize)
 	e.obfuscateSensitiveWordsDoc(doc)
+	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
 	_ = doc.Delete("request.stream")
 
@@ -99,8 +107,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			helps.MarkCreditsUsed(ctx)
 		}
 	}
+	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if antigravityUsesReasoningReplayCache(selection.ID) {
+	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
 		var errReplay error
 		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 		if errReplay != nil {
@@ -113,77 +122,215 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if replayScope.valid() {
 		replayRequestPayload, _ = antigravityReplayRequestEnvelopeFromDoc(doc)
 	}
-	httpReq, requestPayload, errReq := e.buildRequestForModelDoc(ctx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
+	isNativePassthrough := helps.IsAntigravityNativeContinuationPassthrough(responseFormat)
+	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
+	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
 		return nil, err
 	}
-	translated = requestPayload
+	httpReq := built.httpReq
+	requestPayload := built.payload
+	leg1UnfinalizedBase := built.unfinalizedBase
+	canonicalTranslated := built.canonicalPayload()
+	usingAICode := built.usingAICode
+	aicodeFallbackUsed := false
+	translated = canonicalTranslated
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream").Do(httpReq)
-	if errDo != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-		if errors.Is(errDo, context.Canceled) || errors.Is(errDo, context.DeadlineExceeded) {
-			return nil, errDo
+	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream")
+	sleepFn := antigravityTPURetrySleep
+	var httpResp *http.Response
+	attemptCount := 0
+	for attempt := 0; ; attempt++ {
+		attemptCount = attempt
+		attemptReq := httpReq
+		if attempt > 0 {
+			var errClone error
+			attemptReq, errClone = helps.CloneAntigravityAttemptRequest(reqCtx, httpReq, requestPayload)
+			if errClone != nil {
+				err = errClone
+				return nil, err
+			}
 		}
-		err = errDo
-		return nil, err
-	}
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
-		bodyBytes, errRead := io.ReadAll(httpResp.Body)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity executor: close response body error: %v", errClose)
+		var errDo error
+		httpResp, errDo = tracedClient.Do(attemptReq)
+		if errDo != nil {
+			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
+				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
+				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream transport error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
+				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+					helps.RecordAPIResponseError(ctx, e.cfg, errSleep)
+					if errors.Is(errSleep, context.Canceled) || errors.Is(errSleep, context.DeadlineExceeded) {
+						return nil, errSleep
+					}
+					err = errSleep
+					return nil, err
+				}
+				continue
+			}
+			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+			if errors.Is(errDo, context.Canceled) || errors.Is(errDo, context.DeadlineExceeded) {
+				return nil, errDo
+			}
+			err = errDo
+			return nil, err
 		}
-		helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-		if errRead != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
-			if errors.Is(errRead, context.Canceled) || errors.Is(errRead, context.DeadlineExceeded) {
+		if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
+			bodyBytes, errRead := io.ReadAll(httpResp.Body)
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("antigravity executor: close response body error: %v", errClose)
+			}
+			if errRead != nil {
+				if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) {
+					helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+					helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+					err = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes)
+					helps.RecordAPIResponseError(ctx, e.cfg, err)
+					return nil, err
+				}
+				if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errRead) {
+					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
+					log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream error body read failure (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
+					if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+						helps.RecordAPIResponseError(ctx, e.cfg, errSleep)
+						if errors.Is(errSleep, context.Canceled) || errors.Is(errSleep, context.DeadlineExceeded) {
+							return nil, errSleep
+						}
+						err = errSleep
+						return nil, err
+					}
+					continue
+				}
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+				helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+				if errors.Is(errRead, context.Canceled) || errors.Is(errRead, context.DeadlineExceeded) {
+					err = errRead
+					return nil, err
+				}
+				if errCtx := ctx.Err(); errCtx != nil {
+					err = errCtx
+					return nil, err
+				}
 				err = errRead
 				return nil, err
 			}
-			if errCtx := ctx.Err(); errCtx != nil {
-				err = errCtx
-				return nil, err
+			if usingAICode && !aicodeFallbackUsed && isAICodeInsufficientScopeError(httpResp.StatusCode, bodyBytes) {
+				e.markAICodeScopeMissing(auth, antigravityNow())
+				log.Debugf("antigravity executor: aicode stream returned %d ACCESS_TOKEN_SCOPE_INSUFFICIENT for %s, falling back to v1internal", httpResp.StatusCode, antigravityAuthID(auth))
+				fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
+				if errFB != nil {
+					err = errFB
+					return nil, err
+				}
+				httpReq = fbReq
+				requestPayload = fbPayload
+				canonicalTranslated = fbPayload
+				translated = fbPayload
+				if len(fbUnfinalized) > 0 {
+					leg1UnfinalizedBase = fbUnfinalized
+				}
+				usingAICode = false
+				aicodeFallbackUsed = true
+				reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+				attempt = -1
+				continue
 			}
-			err = errRead
+			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, httpResp.StatusCode, httpResp.Header, bodyBytes); retryable && attempt < helps.AntigravityMaxTPURetries {
+				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
+				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on stream status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, httpResp.StatusCode, backoff)
+				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+					helps.RecordAPIResponseError(ctx, e.cfg, errSleep)
+					if errors.Is(errSleep, context.Canceled) || errors.Is(errSleep, context.DeadlineExceeded) {
+						return nil, errSleep
+					}
+					err = errSleep
+					return nil, err
+				}
+				continue
+			}
+			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+			helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+			err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes)
 			return nil, err
 		}
-		err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes)
-		return nil, err
+		helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+		break
 	}
 	if len(replayRequestPayload) == 0 {
-		replayRequestPayload = requestPayload
+		replayRequestPayload = canonicalTranslated
 	}
-	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+	sigOwnershipScope := antigravitySignatureOwnershipScope(auth)
+	var resumedReplayAcc *antigravityReasoningReplayAccumulator
+	if isContinuationReq && incomingContToken != "" {
+		resumedReplayAcc = peekAntigravityPendingContinuationReplay(sigOwnershipScope, incomingContToken)
+	}
 	out := make(chan cliproxyexecutor.StreamChunk)
+	headersReady := make(chan http.Header, 1)
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
-	go func(resp *http.Response) {
-		defer func() {
-			if errClose := resp.Body.Close(); errClose != nil {
-				log.Errorf("antigravity executor: close response line error: %v", errClose)
+	go func(initialResp *http.Response, initialAttempt int) {
+		resp := initialResp
+		attempt := initialAttempt
+		activeHeaders := initialResp.Header.Clone()
+		publishedHeaders := false
+		publishHeaders := func(h http.Header) {
+			if publishedHeaders {
+				return
 			}
-		}()
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(nil, streamScannerBuffer)
-		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+			publishedHeaders = true
+			var cloned http.Header
+			if h != nil {
+				cloned = h.Clone()
+			}
+			headersReady <- cloned
+		}
+		emitChunk := func(chunk cliproxyexecutor.StreamChunk) bool {
+			publishHeaders(activeHeaders)
+			select {
+			case out <- chunk:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		closeActiveResp := func() {
+			if resp != nil && resp.Body != nil {
+				if errClose := resp.Body.Close(); errClose != nil {
+					log.Errorf("antigravity executor: close response line error: %v", errClose)
+				}
+			}
+			resp = nil
+		}
+		defer closeActiveResp()
+
+		var replayAccumulator *antigravityReasoningReplayAccumulator
+		if resumedReplayAcc != nil {
+			replayAccumulator = resumedReplayAcc.Clone()
+		} else {
+			replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+		}
 		var streamUsage helps.StreamUsageBuffer
-		streamUsage.SetRequestPayload(requestPayload)
+		streamUsage.SetRequestPayload(canonicalTranslated)
 		var streamErr error
 		var translatedClaudeErr error
 		var translatedErrorStopped bool
-		sseJSON := helps.NewSSEJSONAssembler(streamScannerBuffer)
 		var replayCommitted bool
 		var terminalDelivered bool
+		var keepaliveUsageDelivered bool
+		var emittedToClient bool
 		var param any
+		var lastContToken string
 		commitReplay := func() {
 			streamOK := streamErr == nil || (terminalDelivered && errors.Is(streamErr, context.Canceled) && errors.Is(ctx.Err(), context.Canceled))
 			if !replayCommitted && replayAccumulator != nil && replayAccumulator.terminal && streamOK && !translatedErrorStopped && translatedClaudeErr == nil && helps.ApplyPatchTranslationError(param) == nil {
-				replayAccumulator.Commit(ctx)
+				if replayAccumulator.Commit(ctx) {
+					clearAntigravityPendingContinuationReplays(sigOwnershipScope, replayAccumulator, incomingContToken, lastContToken)
+				}
 				replayCommitted = true
 			}
 		}
 		defer func() {
+			publishHeaders(activeHeaders)
 			defer stopDeliverySupport()
 			if helps.ApplyPatchTranslationError(param) != nil {
 				streamErr = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
@@ -210,7 +357,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 			}
 			if streamErr != nil {
-				if terminalDelivered && errors.Is(streamErr, context.Canceled) {
+				if (terminalDelivered || (isKeepalive && keepaliveUsageDelivered)) && errors.Is(streamErr, context.Canceled) {
 					streamUsage.Publish(ctx, reporter)
 					reporter.EnsurePublished(ctx)
 					return
@@ -224,71 +371,254 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			streamUsage.Publish(ctx, reporter)
 			reporter.EnsurePublished(ctx)
 		}()
-		var pendingFilterPayload []byte
-		var pendingFilterMsg string
-		var sawUpstreamJSON bool
-		zeroOutputGuard := helps.NewGeminiZeroOutputStreamGuard(true, responseFormat)
-		failZeroOutput := func(finishReason string) bool {
-			translatedClaudeErr = nil
-			streamErr = newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
-			stopDeliverySupport()
-			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-			if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
-				reporter.PublishFailure(ctx, streamErr)
-			}
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
-			case <-ctx.Done():
-			}
-			return false
+
+		var leg1BaseDoc *ojson.Doc
+		if len(leg1UnfinalizedBase) > 0 {
+			leg1BaseDoc = ojson.NewDoc(leg1UnfinalizedBase)
 		}
-		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+		var (
+			claudeInputTokens *helps.ClaudeInputTokenState
+			zeroOutputGuard   *helps.GeminiZeroOutputStreamGuard
+			sawUpstreamJSON   bool
+			priorLegsUsage    []byte
+			currentLeg        = 1
+			currentLegPayload = requestPayload
+			legAttempt        = 0
+			resetLogicalState = true
+		)
 
-			payload := sseJSON.Push(line)
-			if payload == nil {
-				continue
+		// dialStreamLeg dials a same-auth upstream stream for the given leg payload.
+		// isRetry explicitly controls whether the retry counter is incremented so
+		// zero-delay retries (e.g. RetryInfo.retryDelay == "0s") still consume the
+		// retry budget.
+		dialStreamLeg := func(legPayload []byte, isContinuationLeg, isRetry bool, retryAttempt *int, initialBackoff time.Duration) bool {
+			closeActiveResp()
+			maxRetries := helps.AntigravityMaxTPURetries
+			if isContinuationLeg {
+				maxRetries = helps.AntigravityMaxContinuationRetriesPerLeg
 			}
-			sawUpstreamJSON = true
+			if isRetry {
+				if initialBackoff > 0 {
+					if errSleep := sleepFn(ctx, initialBackoff); errSleep != nil {
+						streamErr = errSleep
+						stopDeliverySupport()
+						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+						emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+						return false
+					}
+				}
+				*retryAttempt++
+			}
+			for {
+				nextReq, errClone := helps.CloneAntigravityAttemptRequest(reqCtx, httpReq, legPayload)
+				if errClone != nil {
+					streamErr = errClone
+					stopDeliverySupport()
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+					return false
+				}
+				nextResp, errDo := tracedClient.Do(nextReq)
+				if errDo != nil {
+					if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
+						backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, nil)
+						if isContinuationLeg {
+							backoff = helps.AntigravityContinuationRetryBackoff(*retryAttempt, nil)
+						}
+						log.Debugf("antigravity executor: same-auth retry %d/%d after stream reconnect error (continuation=%t, backoff=%s)", *retryAttempt+1, maxRetries, isContinuationLeg, backoff)
+						if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+							streamErr = errSleep
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return false
+						}
+						*retryAttempt++
+						continue
+					}
+					streamErr = errDo
+					stopDeliverySupport()
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+					return false
+				}
+				if nextResp.StatusCode < http.StatusOK || nextResp.StatusCode >= http.StatusMultipleChoices {
+					bodyBytes, errRead := io.ReadAll(nextResp.Body)
+					if errClose := nextResp.Body.Close(); errClose != nil {
+						log.Errorf("antigravity executor: close response body error: %v", errClose)
+					}
+					if errRead != nil {
+						if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, nextResp.StatusCode, bodyBytes) {
+							activeHeaders = nextResp.Header.Clone()
+							helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
+							helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+							streamErr = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes)
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return false
+						}
+						if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errRead) {
+							backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, nil)
+							if isContinuationLeg {
+								backoff = helps.AntigravityContinuationRetryBackoff(*retryAttempt, nil)
+							}
+							if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+								streamErr = errSleep
+								stopDeliverySupport()
+								helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+								emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+								return false
+							}
+							*retryAttempt++
+							continue
+						}
+						activeHeaders = nextResp.Header.Clone()
+						streamErr = errRead
+						stopDeliverySupport()
+						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+						emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+						return false
+					}
+					if !isContinuationLeg && usingAICode && !aicodeFallbackUsed && !emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted()) && isAICodeInsufficientScopeError(nextResp.StatusCode, bodyBytes) {
+						e.markAICodeScopeMissing(auth, antigravityNow())
+						log.Debugf("antigravity executor: aicode stream reconnect returned %d ACCESS_TOKEN_SCOPE_INSUFFICIENT for %s, falling back to v1internal", nextResp.StatusCode, antigravityAuthID(auth))
+						fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
+						if errFB != nil {
+							activeHeaders = nextResp.Header.Clone()
+							streamErr = errFB
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return false
+						}
+						httpReq = fbReq
+						requestPayload = fbPayload
+						legPayload = fbPayload
+						currentLegPayload = fbPayload
+						canonicalTranslated = fbPayload
+						translated = fbPayload
+						if len(fbUnfinalized) > 0 {
+							leg1BaseDoc = ojson.NewDoc(fbUnfinalized)
+						}
+						usingAICode = false
+						aicodeFallbackUsed = true
+						*retryAttempt = 0
+						streamUsage.SetRequestPayload(canonicalTranslated)
+						reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+						continue
+					}
+					var retryable bool
+					var retryAfter *time.Duration
+					if isContinuationLeg {
+						retryable, retryAfter = e.shouldAntigravityContinuationLegRetry(ctx, auth, nextResp.StatusCode, nextResp.Header, bodyBytes)
+					} else {
+						retryable, retryAfter = e.shouldAntigravitySameAuthMicroRetry(ctx, auth, nextResp.StatusCode, nextResp.Header, bodyBytes)
+					}
+					if retryable && *retryAttempt < maxRetries {
+						backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, retryAfter)
+						if isContinuationLeg {
+							backoff = helps.AntigravityContinuationRetryBackoff(*retryAttempt, retryAfter)
+						}
+						log.Debugf("antigravity executor: same-auth retry %d/%d on reconnect status %d (continuation=%t, backoff=%s)", *retryAttempt+1, maxRetries, nextResp.StatusCode, isContinuationLeg, backoff)
+						if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+							streamErr = errSleep
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return false
+						}
+						*retryAttempt++
+						continue
+					}
+					activeHeaders = nextResp.Header.Clone()
+					helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
+					helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+					streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes)
+					stopDeliverySupport()
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+					return false
+				}
+				activeHeaders = nextResp.Header.Clone()
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
+				resp = nextResp
+				return true
+			}
+		}
 
-			// Capture accounting before the client-facing filter renames usage.
-			streamUsage.ObserveAntigravityStream(payload)
+	streamAttemptLoop:
+		for {
+			if resetLogicalState {
+				claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+				streamUsage = helps.StreamUsageBuffer{}
+				streamUsage.SetRequestPayload(canonicalTranslated)
+				if resumedReplayAcc != nil {
+					replayAccumulator = resumedReplayAcc.Clone()
+				} else {
+					replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+				}
+				streamErr = nil
+				translatedClaudeErr = nil
+				translatedErrorStopped = false
+				param = nil
+				sawUpstreamJSON = false
+				emittedToClient = false
+				priorLegsUsage = nil
+				currentLeg = 1
+				currentLegPayload = requestPayload
+				legAttempt = 0
+				zeroOutputGuard = helps.NewGeminiZeroOutputStreamGuard(true, responseFormat)
+				helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
+				resetLogicalState = false
+			}
 
-			if errorResult := ojson.GetBytesNoCopy(payload, "error"); errorResult.Exists() && errorResult.Type != ojson.Null {
-				statusCode := antigravityInBandErrorStatusCode(errorResult)
-				streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, nil, payload)
+			scanner := bufio.NewScanner(resp.Body)
+			scanner.Buffer(nil, streamScannerBuffer)
+			sseJSON := helps.NewSSEJSONAssembler(streamScannerBuffer)
+			var pendingFilterPayload []byte
+			var pendingFilterMsg string
+			var legEmittedToClient bool
+			var legSawUpstreamJSON bool
+			var legUsageRaw []byte
+			var legContinuationToken string
+			var legSawContinuation bool
+			var legLastPayload []byte
+
+			failZeroOutput := func(finishReason string) bool {
+				translatedClaudeErr = nil
+				streamErr = newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
 				stopDeliverySupport()
 				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
-				case <-ctx.Done():
+				if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
+					reporter.PublishFailure(ctx, streamErr)
 				}
-				return
-			}
-			if replayAccumulator != nil {
-				replayAccumulator.ObserveSSELine(payload)
+				emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+				return false
 			}
 			emitTranslatedPayload := func(p []byte) bool {
-				// Filter usage metadata for all models after block classification
-				// so only the terminal chunk retains client-visible usage statistics.
-				p = helps.JSONPayload(helps.FilterSSEUsageMetadata(append([]byte("data: "), p...)))
+				// Filter usage metadata for normal requests so only the terminal chunk retains
+				// client-visible usage statistics; 270s prompt-cache keepalives require early
+				// usageMetadata unmodified so the client can cancel immediately.
+				if !isKeepalive {
+					p = helps.JSONPayload(helps.FilterSSEUsageMetadata(append([]byte("data: "), p...)))
+				}
 				if len(p) == 0 {
 					return true
 				}
+				chunkHasUsage := isKeepalive && antigravityPayloadHasUsageMetadata(p)
 				reporter.ObserveResponseModel(p)
 
-				p = e.resolveWebSearchGroundingURLs(ctx, auth, from, originalPayload, translated, p)
+				p = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, p)
 				chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(p), &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, chunks, &translatedClaudeErr, func(msg string) error {
 					return newGeminiTranslatedClaudeErrorStatusErr(msg)
 				})
 				var isTerminalChunk bool
-				if finishReason := ojson.GetBytesNoCopy(p, "candidates.0.finishReason"); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" {
+				if finishReason := ojson.GetBytesNoCopy(p, "candidates.0.finishReason"); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason.String()) {
 					isTerminalChunk = true
-				} else if finishReason := ojson.GetBytesNoCopy(p, "response.candidates.0.finishReason"); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" {
+				} else if finishReason := ojson.GetBytesNoCopy(p, "response.candidates.0.finishReason"); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason.String()) {
 					isTerminalChunk = true
 				} else if replayAccumulator != nil && replayAccumulator.terminal {
 					isTerminalChunk = true
@@ -324,21 +654,32 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					commitReplay()
 				}
 				for i := range chunks {
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
-						if len(chunks[i]) > 0 {
-							zeroOutputGuard.MarkEmitted()
-						}
-					case <-ctx.Done():
+					if len(chunks[i]) == 0 {
+						continue
+					}
+					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
 						return false
+					}
+					emittedToClient = true
+					legEmittedToClient = true
+					zeroOutputGuard.MarkEmitted()
+					if chunkHasUsage {
+						keepaliveUsageDelivered = true
 					}
 				}
 				if isTerminalChunk && translatedClaudeErr == nil {
 					terminalDelivered = true
 				}
-				return !helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+				if helps.ApplyPatchTranslationError(param) != nil {
+					publishHeaders(activeHeaders)
+					return !helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+				}
+				return true
 			}
 			processPayload := func(p []byte) bool {
+				if isKeepalive {
+					return emitTranslatedPayload(p)
+				}
 				shells, action, finishReason := zeroOutputGuard.Observe(p)
 				switch action {
 				case helps.GeminiZeroOutputContinue:
@@ -363,157 +704,372 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					return emitTranslatedPayload(p)
 				}
 			}
-			if len(pendingFilterPayload) > 0 {
-				if !geminiPayloadHasContentParts(payload) {
+			for scanner.Scan() {
+				line := scanner.Bytes()
+				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+
+				payload := sseJSON.Push(line)
+				if payload == nil {
 					continue
 				}
-				flushed := pendingFilterPayload
-				pendingFilterPayload = nil
-				pendingFilterMsg = ""
-				if !processPayload(flushed) {
-					return
-				}
-			}
-			if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(payload); blocked {
-				pendingFilterPayload = bytes.Clone(payload)
-				pendingFilterMsg = filterMsg
-				continue
-			}
-			if !processPayload(payload) {
-				return
-			}
-		}
-		if pendingFilterMsg != "" && scanner.Err() == nil && !terminalDelivered {
-			streamErr = statusErr{code: http.StatusBadRequest, msg: pendingFilterMsg}
-			stopDeliverySupport()
-			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
-			case <-ctx.Done():
-			}
-			return
-		}
-		if scanner.Err() == nil && ctx.Err() == nil && !sawUpstreamJSON {
-			failZeroOutput("")
-			return
-		}
-		if scanner.Err() == nil && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
-			_, action, finishReason := zeroOutputGuard.Finalize()
-			if action == helps.GeminiZeroOutputEmitErrorThenFail {
-				errFrame := zeroOutputGuard.AbnormalFrame()
-				if len(errFrame) == 0 {
-					errFrame = []byte("[DONE]")
-				}
-				tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, errFrame, &param, claudeInputTokens)
-				for i := range tailErr {
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: tailErr[i]}:
-					case <-ctx.Done():
+				sawUpstreamJSON = true
+				legSawUpstreamJSON = true
+
+				unwrappedPayload := helps.UnwrapGoogleRPCErrorObjectBytes(payload)
+				if errorResult := ojson.GetBytesNoCopy(unwrappedPayload, "error"); errorResult.Exists() && errorResult.Type != ojson.Null {
+					statusCode := antigravityInBandErrorStatusCode(errorResult)
+					if currentLeg == 1 && !emittedToClient && !zeroOutputGuard.Emitted() && usingAICode && !aicodeFallbackUsed && isAICodeInsufficientScopeError(statusCode, unwrappedPayload) {
+						e.markAICodeScopeMissing(auth, antigravityNow())
+						log.Debugf("antigravity executor: aicode stream in-band %d ACCESS_TOKEN_SCOPE_INSUFFICIENT for %s, falling back to v1internal", statusCode, antigravityAuthID(auth))
+						fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
+						if errFB != nil {
+							streamErr = errFB
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return
+						}
+						httpReq = fbReq
+						requestPayload = fbPayload
+						currentLegPayload = fbPayload
+						canonicalTranslated = fbPayload
+						translated = fbPayload
+						if len(fbUnfinalized) > 0 {
+							leg1BaseDoc = ojson.NewDoc(fbUnfinalized)
+						}
+						usingAICode = false
+						aicodeFallbackUsed = true
+						attempt = 0
+						streamUsage.SetRequestPayload(canonicalTranslated)
+						reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+						if dialStreamLeg(requestPayload, false, false, &attempt, 0) {
+							resetLogicalState = true
+							continue streamAttemptLoop
+						}
 						return
 					}
-				}
-			}
-			failZeroOutput(finishReason)
-			return
-		}
-		if helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
-			return
-		}
-		if helps.StopTranslatedClaudeStream(ctx, &translatedClaudeErr, reporter, &streamUsage, out) {
-			stopDeliverySupport()
-			translatedErrorStopped = true
-			return
-		}
-		if errScan := scanner.Err(); errScan != nil {
-			streamErr = errScan
-			if errors.Is(errScan, context.Canceled) && ctx.Err() != nil {
-				if terminalDelivered {
-					return
-				}
-				if deliveryErr, tracked := usage.WaitStreamDelivery(ctx); tracked && deliveryErr == nil {
-					return
-				}
-			}
-			stopDeliverySupport()
-			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
-			case <-ctx.Done():
-			}
-		} else if ctx.Err() == nil {
-			shells, action, finishReason := zeroOutputGuard.Finalize()
-			switch action {
-			case helps.GeminiZeroOutputFailNow:
-				failZeroOutput(finishReason)
-				return
-			case helps.GeminiZeroOutputEmitErrorThenFail:
-				errFrame := zeroOutputGuard.AbnormalFrame()
-				if len(errFrame) == 0 {
-					errFrame = []byte("[DONE]")
-				}
-				tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, errFrame, &param, claudeInputTokens)
-				for i := range tailErr {
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: tailErr[i]}:
-					case <-ctx.Done():
-						return
-					}
-				}
-				failZeroOutput(finishReason)
-				return
-			default:
-				for _, shell := range shells {
-					shellFiltered := helps.JSONPayload(helps.FilterSSEUsageMetadata(append([]byte("data: "), shell...)))
-					if len(shellFiltered) == 0 {
-						continue
-					}
-					reporter.ObserveResponseModel(shellFiltered)
-					shellFiltered = e.resolveWebSearchGroundingURLs(ctx, auth, from, originalPayload, translated, shellFiltered)
-					shellChunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(shellFiltered), &param, claudeInputTokens)
-					for i := range shellChunks {
-						select {
-						case out <- cliproxyexecutor.StreamChunk{Payload: shellChunks[i]}:
-						case <-ctx.Done():
+					if currentLeg == 1 {
+						if !emittedToClient && !zeroOutputGuard.Emitted() && attempt < helps.AntigravityMaxTPURetries {
+							if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, nil, unwrappedPayload); retryable {
+								backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
+								log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on pre-first-byte in-band status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, statusCode, backoff)
+								if dialStreamLeg(requestPayload, false, true, &attempt, backoff) {
+									resetLogicalState = true
+									continue streamAttemptLoop
+								}
+								return
+							}
+						}
+					} else if !legEmittedToClient && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg {
+						if retryable, retryAfter := e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, nil, unwrappedPayload); retryable {
+							backoff := helps.AntigravityContinuationRetryBackoff(legAttempt, retryAfter)
+							log.Debugf("antigravity executor: continuation leg %d same-auth retry %d/%d on in-band status %d (backoff=%s)", currentLeg, legAttempt+1, helps.AntigravityMaxContinuationRetriesPerLeg, statusCode, backoff)
+							if dialStreamLeg(currentLegPayload, true, true, &legAttempt, backoff) {
+								continue streamAttemptLoop
+							}
 							return
 						}
 					}
-				}
-			}
-			// Only a clean end of stream may produce a synthetic terminal event.
-			// Translating [DONE] after a read error would report a truncated
-			// stream as a successful completion. A clean EOF is a normal end
-			// even without finishReason: real Antigravity tool-call streams
-			// end that way (see antigravityNoFinishReasonSSE).
-			tail := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("[DONE]"), &param, claudeInputTokens)
-			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
-			helps.CaptureTranslatedClaudeStreamError(responseFormat, tail, &translatedClaudeErr, func(msg string) error {
-				return newGeminiTranslatedClaudeErrorStatusErr(msg)
-			})
-			// Commit upstream output before EOF-generated completion reaches interceptors.
-			// Clean EOF without finishReason is a valid Antigravity completion once
-			// error and zero-output guards pass; Commit still rejects incomplete tool calls.
-			if translatedClaudeErr == nil && helps.ApplyPatchTranslationError(param) == nil {
-				if replayAccumulator != nil && !sseJSON.HasPending() {
-					replayAccumulator.MarkCleanEOF()
-				}
-				commitReplay()
-			}
-			for i := range tail {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: tail[i]}:
-				case <-ctx.Done():
+					streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, nil, unwrappedPayload)
+					stopDeliverySupport()
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return
 				}
+
+				if usingAICode {
+					payload = helps.FromAICodeGenerateContentPayload(payload)
+				}
+				legLastPayload = bytes.Clone(payload)
+				rawUsage := helps.ExtractAntigravityUsageMetadataRaw(payload)
+				if len(rawUsage) > 0 {
+					legUsageRaw = rawUsage
+				}
+				tok, isCont := helps.ExtractAntigravityContinuationToken(payload)
+				if tok != "" {
+					legContinuationToken = tok
+					if isNativePassthrough {
+						cliproxysession.RememberAntigravityContinuationAuth(continuationCallerScope, tok, antigravityAuthID(auth))
+					}
+				}
+				if isCont {
+					legSawContinuation = true
+				}
+
+				workingPayload := payload
+				if !isNativePassthrough && len(priorLegsUsage) > 0 && len(rawUsage) > 0 {
+					combinedUsage := helps.AccumulateAntigravityUsageMetadata(priorLegsUsage, rawUsage)
+					workingPayload = helps.InjectAntigravityUsageMetadata(workingPayload, combinedUsage)
+				}
+
+				// Capture accounting before the client-facing filter renames usage.
+				streamUsage.ObserveAntigravityStream(workingPayload)
+				helps.ObserveAntigravitySafetySignals(antigravityAuthID(auth), workingPayload)
+				if !isKeepalive {
+					helps.RecordAntigravityResponseThoughtSignaturesForScope(sigOwnershipScope, workingPayload)
+				}
+				if replayAccumulator != nil {
+					replayAccumulator.ObserveSSELine(workingPayload)
+				}
+				if tok != "" {
+					lastContToken = tok
+				}
+				if isNativePassthrough && replayAccumulator != nil && legContinuationToken != "" && !replayAccumulator.terminal {
+					// Store a deep-cloned snapshot before emitting the continuationToken
+					// chunk so a fast leg-2 request arriving before leg-1 EOF can resume.
+					storeAntigravityPendingContinuationReplay(sigOwnershipScope, legContinuationToken, replayAccumulator)
+				}
+
+				forwardPayload := workingPayload
+				if !isNativePassthrough && (isCont || tok != "") {
+					forwardPayload = helps.StripAntigravityIntermediateContinuationPayload(workingPayload)
+					if isCont && !helps.AntigravityContinuationFrameHasContent(forwardPayload) {
+						reporter.ObserveResponseModel(workingPayload)
+						continue
+					}
+				}
+				if len(pendingFilterPayload) > 0 {
+					if !geminiPayloadHasContentParts(forwardPayload) {
+						continue
+					}
+					flushed := pendingFilterPayload
+					pendingFilterPayload = nil
+					pendingFilterMsg = ""
+					if !processPayload(flushed) {
+						return
+					}
+				}
+				if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(forwardPayload); blocked {
+					pendingFilterPayload = bytes.Clone(forwardPayload)
+					pendingFilterMsg = filterMsg
+					continue
+				}
+				if !processPayload(forwardPayload) {
+					return
+				}
+			}
+			if errScan := scanner.Err(); errScan != nil {
+				if currentLeg == 1 {
+					if !emittedToClient && !zeroOutputGuard.Emitted() && attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errScan, context.Canceled) && !errors.Is(errScan, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errScan) {
+						backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
+						log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after pre-first-byte stream read error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
+						if dialStreamLeg(requestPayload, false, true, &attempt, backoff) {
+							resetLogicalState = true
+							continue streamAttemptLoop
+						}
+						return
+					}
+				} else if !legEmittedToClient && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg && ctx.Err() == nil && !errors.Is(errScan, context.Canceled) && !errors.Is(errScan, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errScan) {
+					backoff := helps.AntigravityContinuationRetryBackoff(legAttempt, nil)
+					log.Debugf("antigravity executor: continuation leg %d same-auth retry %d/%d after stream read error (backoff=%s)", currentLeg, legAttempt+1, helps.AntigravityMaxContinuationRetriesPerLeg, backoff)
+					if dialStreamLeg(currentLegPayload, true, true, &legAttempt, backoff) {
+						continue streamAttemptLoop
+					}
+					return
+				}
+			}
+			if pendingFilterMsg != "" && scanner.Err() == nil && !terminalDelivered {
+				streamErr = statusErr{code: http.StatusBadRequest, msg: pendingFilterMsg}
+				stopDeliverySupport()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+				return
+			}
+			if scanner.Err() == nil && ctx.Err() == nil && !legSawUpstreamJSON {
+				failZeroOutput("")
+				return
+			}
+			if scanner.Err() == nil && ctx.Err() == nil && legSawContinuation && legContinuationToken == "" {
+				streamErr = statusErr{code: http.StatusBadGateway, msg: "upstream returned CONTINUATION finishReason without continuationToken"}
+				stopDeliverySupport()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+				return
+			}
+			if scanner.Err() == nil && ctx.Err() == nil && !isNativePassthrough && legSawContinuation {
+				priorLegsUsage = helps.AccumulateAntigravityUsageMetadata(priorLegsUsage, legUsageRaw)
+				if currentLeg < helps.AntigravityMaxContinuationLegs {
+					if usingAICode {
+						// ContinuationToken is supported on v1internal CCPA only; route leg 2+ to v1internal.
+						contReq, contPayload, ccpaBaseDoc, errCont := e.buildContinuationV1InternalRequest(reqCtx, auth, built, leg1BaseDoc, legContinuationToken, selection.ID)
+						if errCont != nil {
+							streamErr = errCont
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return
+						}
+						httpReq = contReq
+						currentLegPayload = contPayload
+						if ccpaBaseDoc != nil {
+							leg1BaseDoc = ccpaBaseDoc
+						}
+						usingAICode = false
+					} else {
+						contDoc := helps.BuildAntigravityContinuationDoc(leg1BaseDoc, legContinuationToken)
+						helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
+						helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
+						if built.fallbackSuppressPaidCredits {
+							contDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contDoc)
+						}
+						contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
+						helps.FinalizePayloadDoc(ctx, contDoc)
+						if !helps.HasAntigravityContinuationTokenDoc(contDoc) {
+							streamErr = statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return
+						}
+						legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
+						contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
+						currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+					}
+					currentLeg++
+					legAttempt = 0
+					log.Debugf("antigravity executor: resuming stream continuation leg %d/%d on same auth", currentLeg, helps.AntigravityMaxContinuationLegs)
+					if dialStreamLeg(currentLegPayload, true, false, &legAttempt, 0) {
+						continue streamAttemptLoop
+					}
+					return
+				}
+				// Exhausted all 32 continuation legs with valid tokens: synthesize MAX_TOKENS.
+				synthFrame := helps.SynthesizeAntigravityTerminalMaxTokensFrame(legLastPayload, priorLegsUsage)
+				streamUsage.ObserveAntigravityStream(synthFrame)
+				if replayAccumulator != nil {
+					replayAccumulator.ObserveSSELine(synthFrame)
+				}
+				if !processPayload(synthFrame) {
+					return
+				}
+			}
+			if scanner.Err() == nil && ctx.Err() == nil && !sawUpstreamJSON {
+				failZeroOutput("")
+				return
+			}
+			if scanner.Err() == nil && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
+				_, action, finishReason := zeroOutputGuard.Finalize()
+				if action == helps.GeminiZeroOutputEmitErrorThenFail {
+					errFrame := zeroOutputGuard.AbnormalFrame()
+					if len(errFrame) == 0 {
+						errFrame = []byte("[DONE]")
+					}
+					tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, errFrame, &param, claudeInputTokens)
+					for i := range tailErr {
+						if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tailErr[i]}) {
+							return
+						}
+						emittedToClient = true
+					}
+				}
+				failZeroOutput(finishReason)
+				return
+			}
+			publishHeaders(activeHeaders)
+			if helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+				return
 			}
 			if helps.StopTranslatedClaudeStream(ctx, &translatedClaudeErr, reporter, &streamUsage, out) {
 				stopDeliverySupport()
 				translatedErrorStopped = true
 				return
 			}
-			terminalDelivered = true
+			if errScan := scanner.Err(); errScan != nil {
+				streamErr = errScan
+				if errors.Is(errScan, context.Canceled) && ctx.Err() != nil {
+					if terminalDelivered || (isKeepalive && keepaliveUsageDelivered) {
+						return
+					}
+					if deliveryErr, tracked := usage.WaitStreamDelivery(ctx); tracked && deliveryErr == nil {
+						return
+					}
+				}
+				stopDeliverySupport()
+				helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+				emitChunk(cliproxyexecutor.StreamChunk{Err: errScan})
+			} else if ctx.Err() == nil {
+				shells, action, finishReason := zeroOutputGuard.Finalize()
+				switch action {
+				case helps.GeminiZeroOutputFailNow:
+					failZeroOutput(finishReason)
+					return
+				case helps.GeminiZeroOutputEmitErrorThenFail:
+					errFrame := zeroOutputGuard.AbnormalFrame()
+					if len(errFrame) == 0 {
+						errFrame = []byte("[DONE]")
+					}
+					tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, errFrame, &param, claudeInputTokens)
+					for i := range tailErr {
+						if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tailErr[i]}) {
+							return
+						}
+						emittedToClient = true
+					}
+					failZeroOutput(finishReason)
+					return
+				default:
+					for _, shell := range shells {
+						shellFiltered := shell
+						if !isKeepalive {
+							shellFiltered = helps.JSONPayload(helps.FilterSSEUsageMetadata(append([]byte("data: "), shell...)))
+						}
+						if len(shellFiltered) == 0 {
+							continue
+						}
+						reporter.ObserveResponseModel(shellFiltered)
+						shellFiltered = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, shellFiltered)
+						shellChunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(shellFiltered), &param, claudeInputTokens)
+						for i := range shellChunks {
+							if !emitChunk(cliproxyexecutor.StreamChunk{Payload: shellChunks[i]}) {
+								return
+							}
+							emittedToClient = true
+						}
+					}
+				}
+				// Only a clean end of stream may produce a synthetic terminal event.
+				// Translating [DONE] after a read error would report a truncated
+				// stream as a successful completion. A clean EOF is a normal end
+				// even without finishReason: real Antigravity tool-call streams
+				// end that way (see antigravityNoFinishReasonSSE).
+				tail := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("[DONE]"), &param, claudeInputTokens)
+				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+				helps.CaptureTranslatedClaudeStreamError(responseFormat, tail, &translatedClaudeErr, func(msg string) error {
+					return newGeminiTranslatedClaudeErrorStatusErr(msg)
+				})
+				// Commit upstream output before EOF-generated completion reaches interceptors.
+				// Clean EOF without finishReason is a valid Antigravity completion once
+				// error and zero-output guards pass; Commit still rejects incomplete tool calls.
+				// Native passthrough legs ending with CONTINUATION are non-terminal and must
+				// not commit replay until the final leg finishes.
+				nativeNonTerminalContinuation := isNativePassthrough && legSawContinuation
+				if !nativeNonTerminalContinuation && translatedClaudeErr == nil && helps.ApplyPatchTranslationError(param) == nil {
+					if replayAccumulator != nil && !sseJSON.HasPending() {
+						replayAccumulator.MarkCleanEOF()
+					}
+					commitReplay()
+				}
+				for i := range tail {
+					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tail[i]}) {
+						return
+					}
+					emittedToClient = true
+				}
+				publishHeaders(activeHeaders)
+				if helps.StopTranslatedClaudeStream(ctx, &translatedClaudeErr, reporter, &streamUsage, out) {
+					stopDeliverySupport()
+					translatedErrorStopped = true
+					return
+				}
+				if !nativeNonTerminalContinuation {
+					terminalDelivered = true
+				}
+			}
+			return
 		}
-	}(httpResp)
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	}(httpResp, attemptCount)
+	finalHeaders := <-headersReady
+	return &cliproxyexecutor.StreamResult{Headers: finalHeaders, Chunks: out}, nil
 }
 
 func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {

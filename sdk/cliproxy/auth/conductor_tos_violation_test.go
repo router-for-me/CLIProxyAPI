@@ -13,11 +13,14 @@ func TestApplyAuthFailureState_TOSViolationIsAlwaysTerminal(t *testing.T) {
 		name           string
 		httpStatus     int
 		disableCooling bool
+		wantTerminal   bool
 	}{
-		{name: "disabled cooling", httpStatus: http.StatusForbidden, disableCooling: true},
-		{name: "service unavailable", httpStatus: http.StatusServiceUnavailable},
-		{name: "request error status", httpStatus: http.StatusBadRequest},
-		{name: "missing http status"},
+		{name: "forbidden default cooling", httpStatus: http.StatusForbidden, disableCooling: false, wantTerminal: true},
+		{name: "forbidden disabled cooling", httpStatus: http.StatusForbidden, disableCooling: true, wantTerminal: true},
+		{name: "internal server error", httpStatus: http.StatusInternalServerError, wantTerminal: false},
+		{name: "service unavailable", httpStatus: http.StatusServiceUnavailable, wantTerminal: false},
+		{name: "request error status", httpStatus: http.StatusBadRequest, wantTerminal: false},
+		{name: "missing http status", httpStatus: 0, wantTerminal: false},
 	}
 
 	for _, tt := range tests {
@@ -29,14 +32,29 @@ func TestApplyAuthFailureState_TOSViolationIsAlwaysTerminal(t *testing.T) {
 				Message:    "TOS_VIOLATION",
 			}, nil, now, tt.disableCooling)
 
-			if !auth.Disabled || auth.Status != StatusDisabled {
-				t.Fatalf("disabled=%v status=%q, want true / %q", auth.Disabled, auth.Status, StatusDisabled)
+			if tt.wantTerminal {
+				if !auth.Disabled || auth.Status != StatusDisabled {
+					t.Fatalf("disabled=%v status=%q, want true / %q", auth.Disabled, auth.Status, StatusDisabled)
+				}
+				if !auth.Unavailable {
+					t.Fatal("auth.Unavailable = false, want true")
+				}
+				if !auth.NextRetryAfter.IsZero() {
+					t.Fatalf("auth.NextRetryAfter = %v, want zero", auth.NextRetryAfter)
+				}
+				if gotReason := authMetadataString(auth, antigravityTOSDisabledReasonKey); gotReason != antigravityTOSDisabledReason {
+					t.Fatalf("Metadata[disabled_reason] = %q, want %q", gotReason, antigravityTOSDisabledReason)
+				}
+				return
 			}
-			if !auth.Unavailable {
-				t.Fatal("auth.Unavailable = false, want true")
+			if auth.Disabled || auth.Status == StatusDisabled {
+				t.Fatalf("non-403 status %d unexpectedly disabled credential: disabled=%v status=%q", tt.httpStatus, auth.Disabled, auth.Status)
 			}
-			if !auth.NextRetryAfter.IsZero() {
-				t.Fatalf("auth.NextRetryAfter = %v, want zero", auth.NextRetryAfter)
+			if auth.StatusMessage == "tos_violation" {
+				t.Fatalf("non-403 status %d unexpectedly set StatusMessage=tos_violation", tt.httpStatus)
+			}
+			if gotReason := authMetadataString(auth, antigravityTOSDisabledReasonKey); gotReason != "" {
+				t.Fatalf("non-403 status %d unexpectedly persisted disabled_reason=%q", tt.httpStatus, gotReason)
 			}
 		})
 	}

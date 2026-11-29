@@ -168,3 +168,55 @@ func TestSessionCache_StopNilChannelNoPanic(t *testing.T) {
 	zeroCache := &SessionCache{}
 	zeroCache.Stop()
 }
+
+func TestSessionCache_AliasSessionIDsBoundedAndReverseIndexEvicted(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	cache := newSessionCacheWithOptions(time.Hour, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sessionID  = "session:sess-bounded-main"
+		primaryKey = "antigravity::" + sessionID + "::gemini-4-carbon-high"
+		total      = 80
+	)
+	for i := 1; i <= total; i++ {
+		cascadeID := fmt.Sprintf("session:cascade-%03d", i)
+		aliasKey := "antigravity::" + cascadeID + "::gemini-4-carbon-high"
+		cache.setSessionAliasesWithState("auth-a", "antigravity", sessionID, []string{cascadeID}, false, primaryKey, aliasKey)
+	}
+
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
+
+	group, ok := cache.groups[primaryKey]
+	if !ok {
+		t.Fatalf("primary group %q missing from cache.groups", primaryKey)
+	}
+	if len(group.binding.aliasSessionIDs) != maxStableSessionAliases {
+		t.Fatalf("len(aliasSessionIDs) = %d, want %d", len(group.binding.aliasSessionIDs), maxStableSessionAliases)
+	}
+	if _, okMain := cache.sessionGroups[sessionID]; !okMain {
+		t.Fatalf("primary sessionID %q missing from reverse sessionGroups index", sessionID)
+	}
+	// Oldest aliases beyond maxStableSessionAliases (1..16) must be cleanly evicted from sessionGroups.
+	evictedCount := total - maxStableSessionAliases
+	for i := 1; i <= evictedCount; i++ {
+		oldAlias := fmt.Sprintf("session:cascade-%03d", i)
+		if groups, exists := cache.sessionGroups[oldAlias]; exists {
+			t.Fatalf("evicted alias %q leaked in reverse sessionGroups index: %v", oldAlias, groups)
+		}
+	}
+	// Most recent 64 aliases (17..80) must remain indexed in sessionGroups.
+	for i := evictedCount + 1; i <= total; i++ {
+		liveAlias := fmt.Sprintf("session:cascade-%03d", i)
+		if _, exists := cache.sessionGroups[liveAlias]; !exists {
+			t.Fatalf("recent alias %q missing from reverse sessionGroups index", liveAlias)
+		}
+	}
+	// Total reverse index entries = 1 primary sessionID + 64 live aliases.
+	if got := len(cache.sessionGroups); got != maxStableSessionAliases+1 {
+		t.Fatalf("len(cache.sessionGroups) = %d, want %d", got, maxStableSessionAliases+1)
+	}
+}

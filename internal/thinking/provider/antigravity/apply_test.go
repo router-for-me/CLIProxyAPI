@@ -392,3 +392,47 @@ func TestApplier_ClaudeEffectiveMaxTokensSnakeCase(t *testing.T) {
 		}
 	})
 }
+
+func TestApplier_PreservesIncludeRawThoughtsAndEnableThinking(t *testing.T) {
+	applier := thinking.GetProviderApplier("antigravity")
+	if applier == nil {
+		t.Fatal("antigravity provider applier is not registered")
+	}
+	levelModel := &registry.ModelInfo{
+		ID:                  "gemini-4-carbon-high",
+		Type:                "antigravity",
+		MaxCompletionTokens: 65536,
+		Thinking: &registry.ThinkingSupport{
+			Levels: []string{"low", "medium", "high"},
+		},
+	}
+	budgetModel := claudeSonnet46AntigravityModel()
+
+	t.Run("level_mode_preserves_camel_and_snake_case_fields", func(t *testing.T) {
+		body := []byte(`{"request":{"generationConfig":{"thinking_config":{"include_thoughts":true,"include_raw_thoughts":true,"enable_thinking":true,"thinking_level":"HIGH"}}}}`)
+		out, errApply := applier.Apply(body, thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh}, levelModel)
+		if errApply != nil {
+			t.Fatalf("Apply() error = %v", errApply)
+		}
+		if !ojson.GetBytes(out, "request.generationConfig.thinkingConfig.includeRawThoughts").Bool() {
+			t.Fatalf("includeRawThoughts not preserved in level mode: %s", out)
+		}
+		if !ojson.GetBytes(out, "request.generationConfig.thinkingConfig.enableThinking").Bool() {
+			t.Fatalf("enableThinking not preserved in level mode: %s", out)
+		}
+	})
+
+	t.Run("budget_mode_preserves_camel_and_snake_case_fields", func(t *testing.T) {
+		body := []byte(`{"request":{"generationConfig":{"maxOutputTokens":8192,"thinking_config":{"includeThoughts":true,"includeRawThoughts":true,"enableThinking":true,"thinkingBudget":2048}}}}`)
+		out, errApply := applier.Apply(body, thinking.ThinkingConfig{Mode: thinking.ModeBudget, Budget: 2048}, budgetModel)
+		if errApply != nil {
+			t.Fatalf("Apply() error = %v", errApply)
+		}
+		if !ojson.GetBytes(out, "request.generationConfig.thinkingConfig.includeRawThoughts").Bool() {
+			t.Fatalf("includeRawThoughts not preserved in budget mode: %s", out)
+		}
+		if !ojson.GetBytes(out, "request.generationConfig.thinkingConfig.enableThinking").Bool() {
+			t.Fatalf("enableThinking not preserved in budget mode: %s", out)
+		}
+	})
+}

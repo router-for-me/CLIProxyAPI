@@ -195,3 +195,30 @@ func TestSSEJSONAssembler_RawMultilineJSONAndNilReceiver(t *testing.T) {
 		t.Fatal("assembler after empty event boundary HasPending() = true, want false")
 	}
 }
+
+func TestSSEJSONAssembler_ArrayWrappedErrorFrames(t *testing.T) {
+	asm := NewSSEJSONAssembler(4096)
+
+	single := asm.Push([]byte(`data: [{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}]`))
+	if string(single) != `[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}]` {
+		t.Fatalf("single-line array frame = %q, want complete JSON array", string(single))
+	}
+
+	if done := asm.Push([]byte("data: [DONE]")); done != nil {
+		t.Fatalf("data: [DONE] returned %q, want nil", string(done))
+	}
+	if asm.HasPending() {
+		t.Fatal("data: [DONE] left HasPending() = true, want false")
+	}
+
+	if p := asm.Push([]byte("[")); p != nil {
+		t.Fatalf("multiline array line 1 returned %q, want nil", string(p))
+	}
+	if p := asm.Push([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`)); p != nil {
+		t.Fatalf("multiline array line 2 returned %q, want nil", string(p))
+	}
+	multi := asm.Push([]byte("]"))
+	if multi == nil || !strings.Contains(string(multi), `"code":403`) {
+		t.Fatalf("multiline array frame = %q, want complete JSON array with code 403", string(multi))
+	}
+}

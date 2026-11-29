@@ -133,6 +133,7 @@ func TestAntigravityCachedHints_HonorsPerAuthUserAgentRouteFingerprint(t *testin
 			updatedAt:        baseTime.Add(-5 * time.Minute),
 			expiresAt:        baseTime.Add(antigravityCapabilityCacheTTL - 5*time.Minute),
 			routeFingerprint: sdkauth.AntigravityCapabilityRouteFingerprint("", "custom-ua/1.0"),
+			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
 		},
 	)
 

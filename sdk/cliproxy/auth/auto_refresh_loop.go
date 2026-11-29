@@ -103,7 +103,7 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 			if release, ok := l.manager.beginAutoRefreshJob(ctx, job); ok {
 				func() {
 					defer release()
-					refreshCtx := withAutoRefreshPersistDone(ctx, release)
+					refreshCtx := withAutoRefreshPersistDone(withBackgroundRefresh(ctx), release)
 					_, _ = l.manager.refreshAuthForRequestAtEpoch(refreshCtx, job.id, "", job.registrationEpoch)
 				}()
 			}
@@ -406,7 +406,7 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 // nextRefreshCheckAt excludes local Codex credentials that cannot renew before
 // evaluating generic expiry-based scheduling. Home can renew without a local RT.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if m.codexAutoRefreshUnavailable(auth, now) {
+	if m.codexAutoRefreshUnavailable(auth, now) || m.shouldSkipAntigravityTOSRefresh(auth) {
 		return time.Time{}, false
 	}
 	return nextRefreshCheckAt(now, auth, interval)

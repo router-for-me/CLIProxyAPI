@@ -164,6 +164,7 @@ type HomeDispatchSelection struct {
 	isLCPFork                  bool
 	isLCPCompaction            bool
 	lcpNodeKind                string
+	crossAccount               bool
 	modelInfo                  *registry.ModelInfo
 	configurationUpdateSupport *bool
 	authExecutor               ProviderExecutor
@@ -183,20 +184,27 @@ type HomeDispatchSelection struct {
 }
 
 func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispatchSelection) map[string]any {
-	if selection == nil || (selection.CanonicalSessionID == "" && selection.lcpAffinitySessionID == "") {
+	if selection == nil {
 		return base
 	}
-	meta := make(map[string]any, len(base)+9)
+	_, hasDispatchedCanonical := base[homeDispatchedCanonicalSessionIDMetadataKey]
+	if selection.CanonicalSessionID == "" && selection.lcpAffinitySessionID == "" && !selection.crossAccount && !hasDispatchedCanonical {
+		return base
+	}
+	meta := make(map[string]any, len(base)+11)
 	for k, v := range base {
 		meta[k] = v
 	}
 	if selection.CanonicalSessionID != "" {
 		meta[cliproxyexecutor.CanonicalSessionIDMetadataKey] = selection.CanonicalSessionID
+		meta[homeDispatchedCanonicalSessionIDMetadataKey] = selection.CanonicalSessionID
 		if selection.ParentSessionID != "" && selection.ParentSessionID != selection.CanonicalSessionID {
 			meta[cliproxyexecutor.ParentSessionIDMetadataKey] = selection.ParentSessionID
 		} else {
 			delete(meta, cliproxyexecutor.ParentSessionIDMetadataKey)
 		}
+	} else {
+		delete(meta, homeDispatchedCanonicalSessionIDMetadataKey)
 	}
 	if selection.lcpAffinitySessionID != "" {
 		meta[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = selection.lcpAffinitySessionID
@@ -226,6 +234,9 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 		} else {
 			delete(meta, cliproxyexecutor.NodeKindMetadataKey)
 		}
+	}
+	if selection.crossAccount {
+		meta[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 	}
 	return meta
 }

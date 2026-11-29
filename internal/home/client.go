@@ -2,10 +2,12 @@ package home
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -89,14 +92,15 @@ func IsAmbiguousDispatchError(err error) bool {
 var errClusterDiscoveryTransport = errors.New("home cluster discovery transport failed")
 
 var (
-	ErrDisabled              = errors.New("home client disabled")
-	ErrNotConnected          = errors.New("home not connected")
-	ErrEmptyResponse         = errors.New("home returned empty response")
-	ErrAuthNotFound          = errors.New("home auth not found")
-	ErrConfigNotFound        = errors.New("home config not found")
-	ErrModelsNotFound        = errors.New("home models not found")
-	ErrPluginSyncUnsupported = errors.New("home plugin sync is unsupported")
-	ErrDispatchFenced        = errors.New("home auth dispatch is fenced")
+	ErrDisabled                           = errors.New("home client disabled")
+	ErrNotConnected                       = errors.New("home not connected")
+	ErrEmptyResponse                      = errors.New("home returned empty response")
+	ErrAuthNotFound                       = errors.New("home auth not found")
+	ErrConfigNotFound                     = errors.New("home config not found")
+	ErrModelsNotFound                     = errors.New("home models not found")
+	ErrPluginSyncUnsupported              = errors.New("home plugin sync is unsupported")
+	ErrDispatchFenced                     = errors.New("home auth dispatch is fenced")
+	ErrAntigravityAICodeScopeInsufficient = errors.New("home: antigravity credential missing auth/aicode scope")
 	// ErrCompareAndSwapUnsupported reports that this Home predates the CAS command.
 	ErrCompareAndSwapUnsupported = kvstore.ErrCompareAndSwapUnsupported
 )
@@ -1345,6 +1349,36 @@ func newAuthDispatchRequest(requestedModel string, sessionID string, parentSessi
 	}
 }
 
+const maxDispatchSessionAliases = 8
+
+func normalizeDispatchSessionAliases(aliases []string, sessionID string, parentSessionID string) []string {
+	if len(aliases) == 0 {
+		return nil
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	seen := make(map[string]struct{}, len(aliases))
+	out := make([]string, 0, min(len(aliases), maxDispatchSessionAliases))
+	for _, raw := range aliases {
+		alias := strings.TrimSpace(raw)
+		if alias == "" || alias == sessionID || alias == parentSessionID {
+			continue
+		}
+		if _, exists := seen[alias]; exists {
+			continue
+		}
+		seen[alias] = struct{}{}
+		out = append(out, alias)
+		if len(out) >= maxDispatchSessionAliases {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func newAuthDispatchRequestWithRetryRound(requestedModel string, sessionID string, parentSessionID string, headers http.Header, count int, credentialPolicy string, retryRound int, excludedAuthIDs *[]string, pinnedAuthID string) authDispatchRequest {
 	req := newAuthDispatchRequest(requestedModel, sessionID, parentSessionID, headers, count, credentialPolicy, excludedAuthIDs, pinnedAuthID)
 	if retryRound < 0 {
@@ -1420,6 +1454,9 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID 
 		req.SchedulerContext = &input
 	}
 	req.ExecutorPlugins, _ = ctx.Value(executorPluginsContextKey{}).(map[string][]string)
+	if aliases, ok := ctx.Value(sessionAliasesContextKey{}).([]string); ok && len(aliases) > 0 {
+		req.SessionAliases = normalizeDispatchSessionAliases(aliases, req.SessionID, req.ParentSessionID)
+	}
 	keyBytes, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -1500,6 +1537,173 @@ func (c *Client) GetRefreshAuth(ctx context.Context, authIndex string, accessTok
 		return nil, ErrEmptyResponse
 	}
 	return raw, nil
+}
+
+const maxHomeAICodeTokenExpiresInSeconds = 24 * 60 * 60
+
+func isUnsupportedAICodeTokenError(errType, errMsg string) bool {
+	if strings.EqualFold(strings.TrimSpace(errType), "unsupported_type") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	return strings.Contains(lower, "unsupported type") || strings.Contains(lower, "unsupported_type")
+}
+
+func parseHomeAICodeTokenExpiresIn(node ojson.Result) (int, bool) {
+	if !node.Exists() || node.Type == ojson.Null {
+		return 0, false
+	}
+	var seconds int64
+	switch node.Type {
+	case ojson.Number:
+		raw := strings.TrimSpace(node.Raw)
+		if n, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
+			seconds = n
+		} else if f, errFloat := strconv.ParseFloat(raw, 64); errFloat == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && math.Trunc(f) == f {
+			if f >= float64(maxHomeAICodeTokenExpiresInSeconds) {
+				seconds = maxHomeAICodeTokenExpiresInSeconds
+			} else {
+				seconds = int64(f)
+			}
+		} else {
+			return 0, false
+		}
+	case ojson.String:
+		n, errParse := strconv.ParseInt(strings.TrimSpace(node.Str), 10, 64)
+		if errParse != nil {
+			return 0, false
+		}
+		seconds = n
+	default:
+		return 0, false
+	}
+	if seconds <= 0 {
+		return 0, false
+	}
+	if seconds > maxHomeAICodeTokenExpiresInSeconds {
+		seconds = maxHomeAICodeTokenExpiresInSeconds
+	}
+	return int(seconds), true
+}
+
+func matchHomeAICodeVerifiedBinding(top ojson.Result, field, expected string) bool {
+	expected = strings.TrimSpace(expected)
+	if expected == "" {
+		return false
+	}
+	node := top.Get(field)
+	if !node.Exists() || node.Type != ojson.String {
+		return false
+	}
+	actual := strings.TrimSpace(node.String())
+	if actual == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
+}
+
+// GetAntigravityAICodeToken requests an on-demand downscoped auth/aicode access
+// token for authIndex over the authenticated Home RESP command channel.
+func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (accessToken string, expiresIn int, err error) {
+	cmd, errClient := c.commandClient()
+	if errClient != nil {
+		return "", 0, errClient
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return "", 0, fmt.Errorf("home: auth_index is empty")
+	}
+	grantScope = strings.TrimSpace(grantScope)
+	observedAccessTokenSHA256 = strings.TrimSpace(observedAccessTokenSHA256)
+	if grantScope == "" && observedAccessTokenSHA256 == "" {
+		return "", 0, ErrAuthNotFound
+	}
+	req := aicodeTokenRequest{
+		Type:                      "aicode-token",
+		AuthIndex:                 authIndex,
+		GrantScope:                grantScope,
+		ObservedAccessTokenSHA256: observedAccessTokenSHA256,
+	}
+	keyBytes, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		return "", 0, errMarshal
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	raw, errGet := cmd.WithTimeout(homeRefreshOperationTimeout).Get(ctx, string(keyBytes)).Bytes()
+	if errors.Is(errGet, redis.Nil) {
+		return "", 0, ErrAuthNotFound
+	}
+	if errGet != nil {
+		if isUnsupportedAICodeTokenError("", errGet.Error()) {
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		}
+		return "", 0, errGet
+	}
+	if len(raw) == 0 {
+		return "", 0, ErrEmptyResponse
+	}
+	if !ojson.ValidBytes(raw) {
+		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")
+	}
+	top := ojson.ParseBytes(raw)
+	if !top.IsObject() {
+		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")
+	}
+	if errNode := top.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
+		var errType, errMsg string
+		if errNode.IsObject() {
+			errType = strings.TrimSpace(errNode.Get("type").String())
+			if errType == "" {
+				errType = strings.TrimSpace(errNode.Get("code").String())
+			}
+			errMsg = strings.TrimSpace(errNode.Get("message").String())
+		} else {
+			errMsg = strings.TrimSpace(errNode.String())
+		}
+		switch strings.ToLower(errType) {
+		case "scope_insufficient", "unsupported_type":
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		case "auth_not_found", "auth_mismatch":
+			return "", 0, ErrAuthNotFound
+		}
+		if isUnsupportedAICodeTokenError(errType, errMsg) {
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		}
+		if errType != "" && errMsg != "" {
+			return "", 0, fmt.Errorf("home aicode-token error (%s): %s", errType, errMsg)
+		}
+		if errType != "" {
+			return "", 0, fmt.Errorf("home aicode-token error: %s", errType)
+		}
+		if errMsg != "" {
+			return "", 0, fmt.Errorf("home aicode-token error: %s", errMsg)
+		}
+		return "", 0, fmt.Errorf("home aicode-token error")
+	}
+
+	tokenNode := top.Get("access_token")
+	if !tokenNode.Exists() || tokenNode.Type != ojson.String {
+		return "", 0, ErrEmptyResponse
+	}
+	token := strings.TrimSpace(tokenNode.String())
+	if token == "" {
+		return "", 0, ErrEmptyResponse
+	}
+	parsedExpires, okExpires := parseHomeAICodeTokenExpiresIn(top.Get("expires_in"))
+	if !okExpires {
+		return "", 0, fmt.Errorf("home: invalid aicode-token expires_in")
+	}
+	if grantScope != "" {
+		if !matchHomeAICodeVerifiedBinding(top, "verified_grant_scope", grantScope) {
+			return "", 0, ErrAuthNotFound
+		}
+	} else if !matchHomeAICodeVerifiedBinding(top, "verified_access_token_sha256", observedAccessTokenSHA256) {
+		return "", 0, ErrAuthNotFound
+	}
+	return token, parsedExpires, nil
 }
 
 func (c *Client) LPushUsage(ctx context.Context, payload []byte) error {

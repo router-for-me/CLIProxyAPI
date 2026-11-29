@@ -443,7 +443,7 @@ func TestAntigravityCreditsExecute_StopsOnTerminalAndRequestInvalidErrors(t *tes
 		},
 		{
 			name:              "tos_pool_pause_503",
-			err:               &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "antigravity pool paused after TOS_VIOLATION"},
+			err:               &Error{HTTPStatus: http.StatusServiceUnavailable, Code: ErrorCodeAntigravityTOSPoolPaused, Message: "antigravity pool paused after TOS_VIOLATION"},
 			expectStatus:      http.StatusServiceUnavailable,
 			expectMsgContains: "antigravity pool paused after TOS_VIOLATION",
 		},
@@ -747,7 +747,7 @@ func TestShouldAttemptAntigravityCreditsFallback_GatesNonQuotaErrors(t *testing.
 		},
 		{
 			name: "reject_tos_pool_pause_503",
-			err:  &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "antigravity pool paused after TOS_VIOLATION"},
+			err:  &Error{HTTPStatus: http.StatusServiceUnavailable, Code: ErrorCodeAntigravityTOSPoolPaused, Message: "antigravity pool paused after TOS_VIOLATION"},
 			want: false,
 		},
 		{
@@ -882,7 +882,7 @@ func TestAntigravityCreditsExecute_EndToEndSkipsWAFAndTOSPoolPause(t *testing.T)
 			},
 			{
 				name: "tos_pool_pause_503",
-				err:  &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "antigravity pool paused after TOS_VIOLATION"},
+				err:  &Error{HTTPStatus: http.StatusServiceUnavailable, Code: ErrorCodeAntigravityTOSPoolPaused, Message: "antigravity pool paused after TOS_VIOLATION"},
 			},
 			{
 				name: "generic_503",

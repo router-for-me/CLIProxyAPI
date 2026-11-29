@@ -296,6 +296,9 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	}
 
 	clone := base.Clone()
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	clone.Protocols = &protocols
 	clone.ForceAttemptHTTP2 = false
 	// Wipe TLSNextProto to prevent implicit HTTP/2 upgrade.
 	clone.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
@@ -572,6 +575,47 @@ func sanitizeAntigravityGeminiRequestSignatures(modelName string, rawJSON []byte
 	return normalizeAntigravityGeminiFunctionResponseRoles(rawJSON)
 }
 
+func isAntigravityCrossAccountFailover(opts cliproxyexecutor.Options, req cliproxyexecutor.Request) bool {
+	if opts.Metadata != nil {
+		if flag, ok := opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); ok && flag {
+			return true
+		}
+	}
+	if req.Metadata != nil {
+		if flag, ok := req.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); ok && flag {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravitySignatureOwnershipScope(auth *cliproxyauth.Auth) string {
+	if scope := antigravitySignatureCacheScope(auth); scope != "" {
+		return scope
+	}
+	if auth == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(auth.ID); id != "" {
+		return "id:" + id
+	}
+	return ""
+}
+
+func recordAntigravityResponseThoughtSignatures(auth *cliproxyauth.Auth, payload []byte) {
+	helps.RecordAntigravityResponseThoughtSignaturesForScope(antigravitySignatureOwnershipScope(auth), payload)
+}
+
+func scrubAntigravityThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, auth *cliproxyauth.Auth, modelName string, opts cliproxyexecutor.Options, req cliproxyexecutor.Request) {
+	helps.ScrubForeignAntigravityThoughtSignaturesForScopeDoc(
+		ctx,
+		doc,
+		antigravitySignatureOwnershipScope(auth),
+		modelName,
+		isAntigravityCrossAccountFailover(opts, req),
+	)
+}
+
 func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.Doc) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return
@@ -619,7 +663,7 @@ func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.
 // so the request does not rely only on a synthetic empty user turn (#6530).
 // Claude targets are left unchanged.
 func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if strings.Contains(strings.ToLower(modelName), "claude") || helps.HasAntigravityContinuationTokenBytes(payload) {
 		return payload
 	}
 	payload = helps.DropGeminiTrailingThoughtOnlyContent(payload, "request.contents")
@@ -627,7 +671,7 @@ func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte
 }
 
 func ensureAntigravityGeminiBoundaryUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") {
+	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") || helps.HasAntigravityContinuationTokenDoc(doc) {
 		return false
 	}
 	changed := helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "request.contents")
@@ -1004,11 +1048,11 @@ func shouldResolveAntigravityWebSearchGroundingURLs(from sdktranslator.Format, o
 	}
 }
 
-func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, originalRequestRawJSON, requestRawJSON, responseRawJSON []byte) []byte {
+func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context, auth *cliproxyauth.Auth, baseURL, accessToken string, from sdktranslator.Format, originalRequestRawJSON, requestRawJSON, responseRawJSON []byte) []byte {
 	if !shouldResolveAntigravityWebSearchGroundingURLs(from, originalRequestRawJSON, requestRawJSON) {
 		return responseRawJSON
 	}
-	return helps.ResolveAntigravityGroundingURLs(ctx, e.cfg, auth, responseRawJSON)
+	return helps.ResolveAntigravityGroundingURLsWithToken(ctx, e.cfg, auth, baseURL, accessToken, responseRawJSON)
 }
 
 func countClaudeThinkingBlocks(rawJSON []byte) int {
@@ -1100,7 +1144,8 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpReq.Close = false
 
 	// --- Whitelist: save only the headers we need from the original request ---
-	contentType := httpReq.Header.Get("Content-Type")
+	origHeaders := httpReq.Header
+	contentType := origHeaders.Get("Content-Type")
 
 	// Wipe ALL incoming headers without mutating the caller's header map or panicking on nil Header.
 	httpReq.Header = make(http.Header)
@@ -1109,6 +1154,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)
 	}
+	helps.ForwardAntigravityNativeHeaders(httpReq.Header, origHeaders)
 
 	// Inject Authorization: Bearer <token> and adopt any refreshed/newer auth snapshot.
 	effectiveAuth, errPrepare := e.prepareRequestWithAuth(httpReq, auth)

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -175,6 +176,9 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
+	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+		m.rescheduleAntigravityRefreshLoop()
+	}
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
 	if clearedCooldowns && oldCooldownStore != nil {
 		m.mu.Lock()
@@ -1701,6 +1705,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	scheduleUnauthorizedRefresh := false
 	releasedCredentialQuota := false
 	appliedVerification := false
+	wasTOSSkippedBefore := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched: that only cools the credential.
 	rejectsToken := !result.Success && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
@@ -1751,6 +1756,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		} else {
 			auth.Failed++
 		}
+		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
 
 		// retainModelCooldown pins a still-live model cooldown against a success
@@ -1790,6 +1796,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				auth.InferenceVerified = true
 				auth.LastInferenceVerifiedAt = now
 				appliedVerification = true
+			}
+			if !isDisabled {
+				clearTOSViolationMetadata(auth)
 			}
 			if isDisabled {
 				// A disabled credential (operator action or terminal TOS) stays
@@ -2295,7 +2304,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						auth.Disabled = true
 						auth.Unavailable = true
 						auth.NextRetryAfter = time.Time{}
-						persistTOSAppealMetadata(auth, result.Error)
+						persistTOSViolationMetadata(auth, result.Error)
 					} else {
 						auth.Status = StatusError
 					}
@@ -2474,6 +2483,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			m.queueRefreshReschedule(result.AuthID)
 		} else if scheduleUnauthorizedRefresh {
 			m.queueRefreshReschedule(result.AuthID)
+		} else if wasTOSSkippedBefore || m.shouldSkipAntigravityTOSRefresh(authSnapshot) {
+			m.queueRefreshReschedule(result.AuthID)
 		}
 	}
 
@@ -2548,6 +2559,9 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 	m.hook.OnResult(ctx, result)
 	m.publishErrorEvent(result, snapshot)
 	m.updateSessionAffinity(result)
+	if !isCountTokensResult(result) {
+		m.recordHomeSessionBinding(result)
+	}
 }
 
 func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Result) {
@@ -3189,6 +3203,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 			}
 		}
 	}
+	clearTOSViolationMetadata(auth)
 	auth.Unavailable = false
 	auth.Status = StatusActive
 	auth.StatusMessage = ""
@@ -4092,24 +4107,219 @@ func isTOSViolationResultError(err *Error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation")
+	return statusCodeFromResult(err) == http.StatusForbidden &&
+		strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation")
 }
 
-// persistTOSAppealMetadata copies the appeal detail carried on a TOS_VIOLATION
-// result error onto the credential record so the management API can surface it
-// for the operator. It is a no-op for errors without appeal metadata.
-func persistTOSAppealMetadata(auth *Auth, err *Error) {
-	if auth == nil || err == nil || len(err.Metadata) == 0 {
+func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {
+	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation
+}
+
+func (m *Manager) skipAntigravityTOSRefresh() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return skipAntigravityTOSRefreshEnabled(cfg)
+}
+
+const (
+	antigravityTOSDisabledReasonKey = "disabled_reason"
+	antigravityTOSDisabledReason    = "TOS_VIOLATION"
+	antigravityTOSViolationMetaKey  = "tos_violation"
+	antigravityTOSAppealURLMetaKey  = "tos_appeal_url"
+	antigravityTOSAppealTextMetaKey = "tos_appeal_url_text"
+)
+
+func authMetadataBool(auth *Auth, key string) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	switch value := auth.Metadata[key].(type) {
+	case bool:
+		return value
+	case string:
+		return strings.EqualFold(strings.TrimSpace(value), "true")
+	default:
+		return false
+	}
+}
+
+// isStructuredAntigravityTOSPayload reports whether raw carries a structured
+// Google RPC 403 PERMISSION_DENIED error (HTTP 403 or gRPC code 7) containing
+// a google.rpc.ErrorInfo detail with reason=TOS_VIOLATION. Non-403 HTTP
+// statuses and unstructured text mentioning "TOS_VIOLATION" return false.
+func isStructuredAntigravityTOSPayload(httpStatus int, raw string) bool {
+	if httpStatus != 0 && httpStatus != http.StatusForbidden {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if idx := strings.IndexAny(trimmed, "{["); idx > 0 {
+		trimmed = strings.TrimSpace(trimmed[idx:])
+	}
+	if !ojson.Valid(trimmed) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		first := ojson.Get(trimmed, "0")
+		if !first.Exists() || !first.IsObject() || first.Raw == "" {
+			return false
+		}
+		trimmed = first.Raw
+	}
+	errObj := ojson.Get(trimmed, "error")
+	if !errObj.Exists() || !errObj.IsObject() {
+		return false
+	}
+	codeRes := errObj.Get("code")
+	if !codeRes.Exists() || codeRes.Type != ojson.Number {
+		return false
+	}
+	rpcCode := int(codeRes.Int())
+	if (rpcCode != http.StatusForbidden && rpcCode != 7) || float64(rpcCode) != codeRes.Float() {
+		return false
+	}
+	statusRes := errObj.Get("status")
+	if !statusRes.Exists() || statusRes.Type != ojson.String {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(statusRes.String()), "PERMISSION_DENIED") {
+		return false
+	}
+	details := errObj.Get("details")
+	if !details.Exists() || !details.IsArray() {
+		return false
+	}
+	matched := false
+	details.ForEach(func(_, detail ojson.Result) bool {
+		if !detail.IsObject() {
+			return true
+		}
+		if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), antigravityTOSDisabledReason) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+// hasAntigravityTOSViolation reports whether an Antigravity credential is
+// currently suspended or in error due to 403 TOS_VIOLATION. Classification
+// relies strictly on explicit persisted metadata, canonical tos_violation
+// error/status markers, or a structured Google RPC 403 PERMISSION_DENIED
+// ErrorInfo payload with reason=TOS_VIOLATION.
+func hasAntigravityTOSViolation(auth *Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return false
+	}
+	isDisabled := auth.Disabled || auth.Status == StatusDisabled
+	if !isDisabled && auth.Status == StatusActive {
+		return false
+	}
+	if strings.EqualFold(authMetadataString(auth, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) ||
+		authMetadataBool(auth, antigravityTOSViolationMetaKey) {
+		return true
+	}
+	if isDisabled {
+		if authMetadataString(auth, antigravityTOSAppealURLMetaKey) != "" || authMetadataString(auth, antigravityTOSAppealTextMetaKey) != "" {
+			return true
+		}
+	}
+	lastErrHTTPStatus := 0
+	if auth.LastError != nil {
+		lastErrHTTPStatus = auth.LastError.HTTPStatus
+		if isTOSViolationResultError(auth.LastError) && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
+			return true
+		}
+		if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, auth.LastError.Message) {
+			return true
+		}
+	}
+	statusMsg := strings.TrimSpace(auth.StatusMessage)
+	if strings.EqualFold(statusMsg, "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
+		return true
+	}
+	if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, statusMsg) {
+		return true
+	}
+	return false
+}
+
+func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
+	if !m.skipAntigravityTOSRefresh() {
+		return false
+	}
+	return hasAntigravityTOSViolation(auth)
+}
+
+func (m *Manager) rescheduleAntigravityRefreshLoop() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	loop := m.refreshLoop
+	if loop == nil {
+		m.mu.RUnlock()
+		return
+	}
+	ids := make([]string, 0)
+	for id, auth := range m.auths {
+		if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.RUnlock()
+	for _, id := range ids {
+		loop.queueReschedule(id)
+	}
+}
+
+// persistTOSViolationMetadata persists an explicit disabled_reason=TOS_VIOLATION
+// marker on the credential record so process restarts preserve TOS state even
+// when Google omits appeal_url metadata, and copies any appeal metadata from err.
+func persistTOSViolationMetadata(auth *Auth, err *Error) {
+	if auth == nil {
 		return
 	}
 	if auth.Metadata == nil {
 		auth.Metadata = make(map[string]any)
+	}
+	auth.Metadata[antigravityTOSDisabledReasonKey] = antigravityTOSDisabledReason
+	if err == nil || len(err.Metadata) == 0 {
+		return
 	}
 	for key, value := range err.Metadata {
 		if trimmed := strings.TrimSpace(value); trimmed != "" {
 			auth.Metadata[key] = trimmed
 		}
 	}
+}
+
+// clearTOSViolationMetadata removes persisted TOS deactivation metadata when a
+// credential is re-enabled or recovers to active state.
+func clearTOSViolationMetadata(auth *Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	changed := false
+	if strings.EqualFold(authMetadataString(auth, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
+		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
+		changed = true
+	}
+	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+		if _, exists := auth.Metadata[key]; exists {
+			delete(auth.Metadata, key)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func nextCloudflareCooldown(backoffLevel int, disableCooling bool, now time.Time) (time.Time, int) {
@@ -4443,6 +4653,9 @@ func isRequestInvalidError(err error) bool {
 	if isRequestScopedError(err) {
 		return true
 	}
+	if isCredentialScopedError(err) {
+		return false
+	}
 	if isCloudflareChallengeError(err) {
 		return false
 	}
@@ -4518,7 +4731,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		auth.Unavailable = true
 		auth.NextRetryAfter = time.Time{}
 		auth.LastError = cloneError(resultErr)
-		persistTOSAppealMetadata(auth, resultErr)
+		persistTOSViolationMetadata(auth, resultErr)
 	} else if isTransientRateLimitResultError(resultErr) && statusCode == http.StatusTooManyRequests {
 		// Without a model key the transient capacity rejection degrades to an
 		// auth-level transient cooldown (issue 7017), never quota exhaustion.

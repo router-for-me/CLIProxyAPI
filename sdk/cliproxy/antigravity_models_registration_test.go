@@ -613,6 +613,7 @@ func TestAntigravitySeededPersistedHintsClampsExpiryAndHandlesLegacyMetadata(t *
 			defer server.Close()
 
 			tc.persisted["endpoint"] = server.URL
+			tc.persisted["grant_fingerprint"] = coreauth.AntigravityCredentialGrantFingerprint("", "token-clamp")
 			svc := &Service{cfg: &config.Config{}}
 			auth := &coreauth.Auth{
 				ID:       "antigravity-clamp.json",
@@ -1346,10 +1347,11 @@ func TestAntigravityConcurrentAuthUpdatePreservesBothNewTokenAndPersistedHints(t
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
 		},
 		Metadata: map[string]any{
-			"type":         "antigravity",
-			"access_token": "initial-token",
-			"project_id":   "project-concurrent",
-			"base_url":     server.URL,
+			"type":          "antigravity",
+			"access_token":  "initial-token",
+			"refresh_token": "refresh-concurrent",
+			"project_id":    "project-concurrent",
+			"base_url":      server.URL,
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
