@@ -711,6 +711,9 @@ func (h *Host) TranslateRequest(ctx context.Context, from, to sdktranslator.Form
 }
 
 func (h *Host) NormalizeResponseBefore(ctx context.Context, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) []byte {
+	if !h.anyResponseNormalizer(false) {
+		return bytes.Clone(body)
+	}
 	current := bytes.Clone(body)
 	for _, record := range h.activeRecords() {
 		normalizer := record.plugin.Capabilities.ResponseBeforeTranslator
@@ -738,6 +741,9 @@ func (h *Host) TranslateResponse(ctx context.Context, from, to sdktranslator.For
 }
 
 func (h *Host) NormalizeResponseAfter(ctx context.Context, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) []byte {
+	if !h.anyResponseNormalizer(true) {
+		return bytes.Clone(body)
+	}
 	current := bytes.Clone(body)
 	for _, record := range h.activeRecords() {
 		normalizer := record.plugin.Capabilities.ResponseAfterTranslator
@@ -849,4 +855,22 @@ func (h *Host) callResponseTranslator(ctx context.Context, record capabilityReco
 		return nil, false
 	}
 	return bytes.Clone(resp.Body), true
+}
+
+// anyResponseNormalizer reports whether any plugin in the snapshot in force implements the response
+// normalizer. A snapshot's records are never changed in place, so this reads them without the host
+// lock and allocates nothing; it runs on every call, so a plugin loaded later is seen at once.
+// Without one, a stream chunk gets its copy and skips the active-record walk.
+func (h *Host) anyResponseNormalizer(after bool) bool {
+	if h == nil {
+		return false
+	}
+	records := h.Snapshot().records
+	for i := range records {
+		capabilities := &records[i].plugin.Capabilities
+		if (after && capabilities.ResponseAfterTranslator != nil) || (!after && capabilities.ResponseBeforeTranslator != nil) {
+			return true
+		}
+	}
+	return false
 }
