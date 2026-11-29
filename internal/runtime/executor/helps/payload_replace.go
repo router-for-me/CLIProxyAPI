@@ -3,12 +3,39 @@ package helps
 import (
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	log "github.com/sirupsen/logrus"
 )
+
+const maxCachedPayloadReplaceRegexes = 512
+
+var (
+	payloadReplaceRegexCache      sync.Map
+	payloadReplaceRegexCacheCount atomic.Int32
+)
+
+func compilePayloadReplaceRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := payloadReplaceRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, errCompile := regexp.Compile(pattern)
+	if errCompile != nil {
+		return nil, errCompile
+	}
+	if payloadReplaceRegexCacheCount.Load() >= maxCachedPayloadReplaceRegexes {
+		payloadReplaceRegexCache.Clear()
+		payloadReplaceRegexCacheCount.Store(0)
+	}
+	if _, loaded := payloadReplaceRegexCache.LoadOrStore(pattern, re); !loaded {
+		payloadReplaceRegexCacheCount.Add(1)
+	}
+	return re, nil
+}
 
 // replacePayloadTextDoc edits existing strings selected by paths or protocol-defined role text.
 // Changed values are collected before writes so traversal views remain valid.
@@ -75,8 +102,12 @@ func replacePayloadTextDoc(doc *ojson.Doc, protocol, root string, rule *config.P
 			}
 			step := compiledReplacement{from: source, to: target}
 			if isRegex {
-				re, errCompile := regexp.Compile(source)
-				if source == "" || errCompile != nil {
+				if source == "" {
+					log.Warnf("payload.replace rule %d replacement %d skipped: invalid regex", ruleIndex+1, i+1)
+					continue
+				}
+				re, errCompile := compilePayloadReplaceRegex(source)
+				if errCompile != nil {
 					log.Warnf("payload.replace rule %d replacement %d skipped: invalid regex", ruleIndex+1, i+1)
 					continue
 				}
