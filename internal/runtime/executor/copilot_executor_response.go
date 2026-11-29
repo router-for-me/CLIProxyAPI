@@ -160,13 +160,13 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		usage.PublishFailure(ctx, reporter, err)
 		emit(cliproxyexecutor.StreamChunk{Err: err})
 	}
-	var signedBlocks *kimiThinkingReplayStreamAccumulator
+	var signedBlocks *helps.ClaudeContentStream
 	if prepared.messagesCapture != nil {
-		signedBlocks = newKimiThinkingReplayStreamAccumulator()
+		signedBlocks = &helps.ClaudeContentStream{}
 	}
-	var visibleClaude *kimiThinkingReplayStreamAccumulator
+	var visibleClaude *helps.ClaudeContentStream
 	if prepared.responsesCapture != nil && to == sdktranslator.FormatClaude {
-		visibleClaude = newKimiThinkingReplayStreamAccumulator()
+		visibleClaude = &helps.ClaudeContentStream{}
 	}
 	var terminal, terminalDelivered, chatFinished bool
 	defer func() {
@@ -245,29 +245,30 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 			return
 		}
 		if !done {
+			event := ojson.ParseBytes(data)
 			if prepared.responsesCapture != nil {
 				var content ojson.Result
 				if visibleClaude != nil {
 					for _, chunk := range chunks {
-						visibleClaude.observe(chunk)
+						visibleClaude.ObserveSSE(chunk)
 					}
 					if terminal {
-						if raw, ok := visibleClaude.content(); ok {
+						if raw, ok := visibleClaude.Content(); ok {
 							content = ojson.ParseBytes(raw)
 						}
 					}
 				}
-				prepared.responsesCapture.Observe(ojson.ParseBytes(data), content)
+				prepared.responsesCapture.Observe(event, content)
 			}
 			if signedBlocks != nil {
-				signedBlocks.observe(line)
+				signedBlocks.ObserveEvent(event)
 				if terminal {
-					if content, complete := signedBlocks.content(); complete {
+					if content, complete := signedBlocks.Content(); complete {
 						prepared.messagesCapture.Observe(ojson.ParseBytes(content))
 					}
 				}
 			}
-			e.auto.ObserveDelivery(prepared.auto, prepared.turn, from, ojson.ParseBytes(data))
+			e.auto.ObserveDelivery(prepared.auto, prepared.turn, from, event)
 		}
 		for _, chunk := range chunks {
 			if len(chunk) > 0 && !bytes.Equal(bytes.TrimSpace(chunk), []byte("[DONE]")) && !emit(cliproxyexecutor.StreamChunk{Payload: chunk}) {
