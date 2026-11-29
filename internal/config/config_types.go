@@ -281,6 +281,13 @@ type AntigravityConfig struct {
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
+	// DefaultProjectID is the project to persist when Antigravity's loadCodeAssist
+	// returns no cloudaicompanionProject. The official client keeps working in that
+	// case under a fixed project, so accounts of that kind can be onboarded here by
+	// naming the same project. Empty (the default) keeps credential login failing
+	// when discovery returns no project, matching previous behaviour.
+	DefaultProjectID string `yaml:"default-project-id,omitempty" json:"default-project-id,omitempty"`
+
 	// TOSPauseWindow controls the pool-wide protective pause armed after the first
 	// 403 TOS_VIOLATION. Defaults to "0" (disabled), so only the violating
 	// credential is deactivated unless a positive Go duration string (e.g. "6h")
