@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -711,4 +712,102 @@ func TestDataPlaneCancellationCancelsActiveHTTPOperation(t *testing.T) {
 	if operationCount != 0 {
 		t.Fatalf("stale upstream operations after serving = %d, want 0", operationCount)
 	}
+}
+
+// singleClientLoader hands the same pluginClient to every Open call, letting a
+// test drive the full ApplyConfig lifecycle with a bespoke RPC client.
+type singleClientLoader struct {
+	client pluginClient
+}
+
+func (l singleClientLoader) Open(pluginFile, *Host) (pluginClient, error) {
+	return l.client, nil
+}
+
+// TestValidPluginAcceptsDataPlaneOnlyPlugin guards the regression where a
+// plugin declaring only data_plane_api (e.g. embed-rerank) was rejected with
+// "returned invalid metadata or no capabilities" because validPlugin omitted
+// the DataPlaneAPI capability.
+func TestValidPluginAcceptsDataPlaneOnlyPlugin(t *testing.T) {
+	meta := pluginapi.Metadata{
+		Name:             "embed-rerank",
+		Version:          "1.0.0",
+		Author:           "test",
+		GitHubRepository: "https://github.com/router-for-me/CLIProxyAPI",
+	}
+
+	t.Run("validPlugin accepts DataPlaneAPI-only capabilities", func(t *testing.T) {
+		plugin := pluginapi.Plugin{
+			Metadata:     meta,
+			Capabilities: pluginapi.Capabilities{DataPlaneAPI: &dataPlaneRegistrarDouble{}},
+		}
+		if !validPlugin(plugin) {
+			t.Fatal("validPlugin() = false for a plugin with only DataPlaneAPI, want true")
+		}
+	})
+
+	t.Run("validPlugin rejects empty capabilities", func(t *testing.T) {
+		if validPlugin(pluginapi.Plugin{Metadata: meta, Capabilities: pluginapi.Capabilities{}}) {
+			t.Fatal("validPlugin() = true for a plugin without capabilities, want false")
+		}
+	})
+
+	t.Run("ApplyConfig registers DataPlaneAPI-only plugin and exposes its route", func(t *testing.T) {
+		const (
+			pluginID = "embed-rerank"
+			path     = "/v1/embeddings"
+		)
+		client := &lifecycleTestClient{call: func(_ context.Context, method string, _ []byte) ([]byte, error) {
+			switch method {
+			case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
+				return marshalRPCResult(rpcRegistration{
+					SchemaVersion: pluginabi.SchemaVersion,
+					Metadata:      meta,
+					Capabilities:  rpcCapabilities{DataPlaneAPI: true},
+				})
+			case pluginabi.MethodDataPlaneRegister:
+				return marshalRPCResult(rpcDataPlaneRegistrationResponse{Routes: []pluginapi.DataPlaneRoute{
+					{Method: http.MethodPost, Path: path},
+				}})
+			case pluginabi.MethodDataPlaneHandle:
+				return marshalRPCResult(pluginapi.DataPlaneResponse{
+					StatusCode: http.StatusOK,
+					Body:       []byte(`{"data":[]}`),
+				})
+			case pluginabi.MethodPluginQuiesce:
+				return marshalRPCError("unknown_method", "unknown method "+method), nil
+			default:
+				return marshalRPCResult(rpcEmptyResponse{})
+			}
+		}}
+		host := NewForTest(singleClientLoader{client: client})
+		t.Cleanup(host.ShutdownAll)
+
+		host.ApplyConfig(context.Background(), &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     makePluginDir(t, pluginID),
+				Configs: enabledPluginConfigs(pluginID),
+			},
+		})
+
+		if !host.PluginRegistered(pluginID) {
+			t.Fatal("PluginRegistered(embed-rerank) = false, want true for DataPlaneAPI-only plugin")
+		}
+		if got := len(host.activeRecords()); got != 1 {
+			t.Fatalf("active records = %d, want 1", got)
+		}
+
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+		if !host.HasDataPlaneRoute(http.MethodPost, path) {
+			t.Fatalf("HasDataPlaneRoute(POST, %s) = false, want true", path)
+		}
+		rec := httptest.NewRecorder()
+		if served := host.ServeDataPlaneHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))); !served {
+			t.Fatal("ServeDataPlaneHTTP() = false, want true")
+		}
+		if rec.Code != http.StatusOK || rec.Body.String() != `{"data":[]}` {
+			t.Fatalf("response = %d %q, want 200 {\"data\":[]}", rec.Code, rec.Body.String())
+		}
+	})
 }
