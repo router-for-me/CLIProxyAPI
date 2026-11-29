@@ -18,9 +18,15 @@ type copilotResponsesEntry struct {
 }
 
 type CopilotResponsesCapture struct {
-	claude    bool
-	cache     *CopilotTurnLinks
-	prefix    uuid.UUID
+	claude bool
+	cache  *CopilotTurnLinks
+	prefix uuid.UUID
+	CopilotResponsesOutput
+}
+
+// CopilotResponsesOutput recovers complete output from bounded item.done
+// events when the terminal event omits the output array.
+type CopilotResponsesOutput struct {
 	done      map[int]string
 	size      int
 	itemCount int
@@ -92,7 +98,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 	return key, private || keepCallItems && len(calls) > 0
 }
 
-func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Result) {
+func (c *CopilotResponsesOutput) Observe(event ojson.Result) ojson.Result {
 	var output ojson.Result
 	if index := event.Get("output_index"); index.Type == ojson.Number && index.Int() >= 0 && index.Int() < 128 {
 		c.itemCount = max(c.itemCount, int(index.Int())+1)
@@ -103,7 +109,7 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 	case "response.output_item.done":
 		index, item := event.Get("output_index"), event.Get("item")
 		if c.size > copilotReplayLimit {
-			return
+			return ojson.Result{}
 		}
 		i := int(index.Int())
 		c.size += len(item.Raw)
@@ -113,28 +119,39 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 		if index.Type != ojson.Number || i < 0 || i >= 128 || !item.IsObject() || c.done[i] != "" || c.size > copilotReplayLimit {
 			c.done = nil
 			c.size = copilotReplayLimit + 1
-			return
+			return ojson.Result{}
 		}
 		c.done[i] = strings.Clone(item.Raw)
-		return
+		return ojson.Result{}
 	case "response.completed", "response.incomplete":
 		output = event.Get("response.output")
 	case "":
 		output = event.Get("output")
 	default:
-		return
+		return ojson.Result{}
 	}
-	if output.Get("#").Int() == 0 && len(c.done) > 0 && len(c.done) == c.itemCount {
+	if output.Get("#").Int() < int64(c.itemCount) {
+		if len(c.done) != c.itemCount {
+			return ojson.Result{}
+		}
 		items := make([][]byte, len(c.done))
 		for i := range items {
 			if c.done[i] == "" {
-				return
+				return ojson.Result{}
 			}
 			items[i] = []byte(c.done[i])
 		}
 		output = ojson.ParseBytes(common.JoinRawArray(items))
 	}
 	if !output.IsArray() || len(output.Raw) > copilotReplayLimit {
+		return ojson.Result{}
+	}
+	return output
+}
+
+func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Result) {
+	output := c.CopilotResponsesOutput.Observe(event)
+	if !output.Exists() {
 		return
 	}
 	items := output.Array()

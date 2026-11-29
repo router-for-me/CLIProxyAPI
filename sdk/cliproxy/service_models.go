@@ -192,9 +192,16 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	case "copilot", "devin":
 		if provider == "copilot" {
-			for _, route := range a.ActiveCopilotCatalog(time.Now()).Routes() {
+			catalog := a.ActiveCopilotCatalog(time.Now())
+			for _, route := range catalog.Routes() {
 				setCopilotModelDisplayName(route.Info, route.Info.ID)
 				models = append(models, route.Info)
+			}
+			if catalog.AutoEnabled() {
+				models = append(models, &ModelInfo{
+					ID: "auto", Object: "model", Type: provider, OwnedBy: provider,
+					DisplayName: "Auto (Copilot)", SupportedInputModalities: []string{"TEXT", "IMAGE"},
+				})
 			}
 		} else {
 			models = registry.GetDevinModels()

@@ -57,7 +57,7 @@ func TestCopilotParallelParentsAcrossRoutes(t *testing.T) {
 					continue
 				}
 				src := batch(from, tc.ids, tc.prev)
-				input := ParseCopilotTurnInput([]byte(src), from)
+				input := ParseCopilotTurnInput([]byte(src), from, CopilotFixedModel)
 				got := links.Resolve("account", input, opts, to, ojson.Parse(batch(to, tc.ids, tc.prev)))
 				if (got == one) != tc.reuse || got == two {
 					t.Errorf("%s -> %s ids=%v previous=%s reused unexpected parent", from, to, tc.ids, tc.prev)
@@ -76,7 +76,7 @@ func TestCopilotRecycledChatIDsRequireCompletePairs(t *testing.T) {
 		want bool
 	}{{assistant + "," + result, true}, {assistant, false}, {assistant + "," + user + "," + result, false}, {assistant + "," + result + "," + result, false}} {
 		doc := ojson.NewDocString(`{"messages":[` + assistant + "," + result + "," + user + "," + tc.tail + "]}")
-		input := ParseCopilotTurnInput(doc.Bytes(), tr.FormatOpenAI)
+		input := ParseCopilotTurnInput(doc.Bytes(), tr.FormatOpenAI, CopilotFixedModel)
 		input.UniqueChatToolIDs(doc, false)
 		if (doc.Get("messages.3.tool_calls.0.id").String() == "tool:1") != tc.want {
 			t.Fatal("incorrect call ID rewrite")

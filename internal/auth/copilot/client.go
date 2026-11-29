@@ -2,6 +2,7 @@ package copilot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,6 +52,8 @@ func (e HTTPError) Error() string   { return fmt.Sprintf("copilot: upstream HTTP
 func (e HTTPError) StatusCode() int { return e.Code }
 
 const CLIEditor = "copilot/1.0.114"
+
+var errInvalidJSON = errors.New("copilot: invalid upstream JSON")
 
 var CLIUserAgent = func() string {
 	platform := runtime.GOOS
@@ -102,18 +105,26 @@ func RequestJSON(ctx context.Context, client *http.Client, endpoint, bearer stri
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", CLIUserAgent)
-	req.Header.Set("Accept", "application/json")
+	setJSONHeaders(req.Header, bearer)
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
-	if strings.HasSuffix(endpoint, "/models") {
+	if strings.HasSuffix(endpoint, "/models") || strings.HasSuffix(endpoint, "/meta") {
 		req.Header.Set("Copilot-Integration-Id", "copilot-sdk")
 		req.Header.Set("X-GitHub-Api-Version", "2026-09-21")
 	}
+	return doJSON(client, req, out)
+}
+
+func setJSONHeaders(header http.Header, bearer string) {
+	header.Set("User-Agent", CLIUserAgent)
+	header.Set("Accept", "application/json")
+	if bearer != "" {
+		header.Set("Authorization", "Bearer "+bearer)
+	}
+}
+
+func doJSON(client *http.Client, req *http.Request, out any) error {
 	safeClient := *client
 	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := safeClient.Do(req)
@@ -130,10 +141,10 @@ func RequestJSON(ctx context.Context, client *http.Client, endpoint, bearer stri
 		return err
 	}
 	if len(data) > maxBytes {
-		return fmt.Errorf("copilot: upstream JSON exceeds size limit")
+		return errInvalidJSON
 	}
 	if errDecode := json.Unmarshal(data, out); errDecode != nil {
-		return fmt.Errorf("copilot: invalid upstream JSON")
+		return errInvalidJSON
 	}
 	return nil
 }
