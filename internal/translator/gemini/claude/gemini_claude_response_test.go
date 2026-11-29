@@ -2077,4 +2077,32 @@ func TestConvertGeminiResponseToClaude_PreservesUpstreamFunctionCallID(t *testin
 			t.Fatalf("stream sanitized/disambiguated IDs = %v", sIDs)
 		}
 	})
+
+	t.Run("fallback IDs preserve hyphenated tool name recovery and unnamed distinct-id stream chunk opens new block", func(t *testing.T) {
+		rawFallback := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"my-tool","args":{"x":1}}},{"functionCall":{"args":{"y":2}}}]},"finishReason":"STOP"}],"responseId":"resp_claude_fallback"}`)
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawFallback, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 2 {
+			t.Fatalf("fallback block count = %d, want 2; raw=%s", len(blocks), nonStream)
+		}
+		if gotName := toolNameFromClaudeToolUseID(blocks[0].Get("id").String()); gotName != "my-tool" {
+			t.Fatalf("toolNameFromClaudeToolUseID(%q) = %q, want my-tool", blocks[0].Get("id").String(), gotName)
+		}
+		if !strings.HasPrefix(blocks[1].Get("id").String(), "tool-") {
+			t.Fatalf("empty-name fallback ID = %q, want prefix tool-", blocks[1].Get("id").String())
+		}
+
+		// Standard stream: chunk 2 has empty name but distinct non-empty id -> must NOT merge into call_1
+		var param any
+		chunk1 := []byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"read","args":{"a":1}}}]}}]}`)
+		chunk2 := []byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_2","args":{"b":2}}}]},"finishReason":"STOP"}]}`)
+		var stream []byte
+		stream = append(stream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, chunk1, &param), nil)...)
+		stream = append(stream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, chunk2, &param), nil)...)
+		stream = append(stream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, []byte("[DONE]"), &param), nil)...)
+		sIDs := extractGeminiClaudeStreamToolUseIDs(stream)
+		if len(sIDs) != 2 || sIDs[0] != "call_1" || sIDs[1] != "call_2" {
+			t.Fatalf("distinct-id unnamed chunk tool_use IDs = %v, want [call_1 call_2]; stream=%s", sIDs, stream)
+		}
+	})
 }

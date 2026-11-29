@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
@@ -37,6 +38,7 @@ type Params struct {
 	OutputTokens                 int64
 	CachedTokens                 int64
 	CurrentToolName              string // Client-facing name of the currently open tool_use block
+	CurrentToolUpstreamID        string // Upstream functionCall.id of the currently open standard tool_use block
 	CurrentToolIsParameterless   bool   // Whether the open tool_use block was declared parameterless
 	CurrentToolInputEmitted      bool   // Whether cleaned input JSON was already emitted for the open tool_use block
 	CurrentToolPendingEmpty      bool   // Whether an empty "{}" input_json_delta is deferred awaiting tool_use completion
@@ -94,33 +96,62 @@ func resolveGeminiClaudeStopReason(finishReason string, sawToolCall bool) string
 var toolUseIDCounter uint64
 
 func nextGeminiClaudeFallbackToolUseID(toolName string) string {
-	return util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", toolName, atomic.AddUint64(&toolUseIDCounter, 1)))
+	prefix := strings.TrimSpace(toolName)
+	if prefix == "" {
+		prefix = "tool"
+	}
+	return util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d_%d", prefix, time.Now().UnixNano(), atomic.AddUint64(&toolUseIDCounter, 1)))
 }
 
-func resolveGeminiClaudeToolUseID(rawID, fallbackToolName string, used map[string]struct{}) string {
+func isValidPreservedClaudeToolUseID(rawID string) (string, bool) {
 	trimmed := strings.TrimSpace(rawID)
-	var candidate string
+	if trimmed == "" {
+		return "", false
+	}
+	sanitized := util.SanitizeClaudeToolID(trimmed)
+	if sanitized != trimmed || util.IsGeminiClaudeToolUseID(sanitized) {
+		return "", false
+	}
+	return sanitized, true
+}
+
+func resolveGeminiClaudeToolUseID(rawID, fallbackToolName string, used, reserved map[string]struct{}) string {
+	trimmed := strings.TrimSpace(rawID)
+	isOccupied := func(id string, allowFirstReserved bool) bool {
+		if used != nil {
+			if _, exists := used[id]; exists {
+				return true
+			}
+		}
+		if !allowFirstReserved && reserved != nil {
+			if _, exists := reserved[id]; exists {
+				return true
+			}
+		}
+		return false
+	}
+
+	if validID, ok := isValidPreservedClaudeToolUseID(trimmed); ok && !isOccupied(validID, true) {
+		cloned := strings.Clone(validID)
+		if used != nil {
+			used[cloned] = struct{}{}
+		}
+		return cloned
+	}
+
+	fallbackPrefix := fallbackToolName
 	if trimmed != "" {
 		sanitized := util.SanitizeClaudeToolID(trimmed)
 		if !util.IsGeminiClaudeToolUseID(sanitized) {
-			if sanitized == trimmed {
-				candidate = strings.Clone(sanitized)
-			} else {
-				candidate = nextGeminiClaudeFallbackToolUseID(sanitized)
-			}
+			fallbackPrefix = sanitized
 		}
 	}
-	if candidate == "" {
-		candidate = nextGeminiClaudeFallbackToolUseID(fallbackToolName)
+	candidate := nextGeminiClaudeFallbackToolUseID(fallbackPrefix)
+	for isOccupied(candidate, false) {
+		candidate = nextGeminiClaudeFallbackToolUseID(fallbackPrefix)
 	}
 	if used != nil {
-		for {
-			if _, exists := used[candidate]; !exists {
-				used[candidate] = struct{}{}
-				break
-			}
-			candidate = nextGeminiClaudeFallbackToolUseID(candidate)
-		}
+		used[candidate] = struct{}{}
 	}
 	return candidate
 }
@@ -240,12 +271,14 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		p.ResponseIndex++
 		p.ResponseType = 0
 		if wasToolUse {
+			p.CurrentToolUpstreamID = ""
 			flushPendingToolThoughtSignatures()
 		}
 	}
 	abortActiveToolCall := func() {
 		p.HasIncompleteToolCall = true
 		p.LastSignatureTarget = ""
+		p.CurrentToolUpstreamID = ""
 		if p.ActiveToolCall != nil {
 			p.ActiveToolCall = nil
 			p.PendingToolThoughtSignatures = nil
@@ -498,7 +531,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 						p.UsedToolIDs = make(map[string]struct{})
 					}
 					upstreamID := strings.Clone(strings.TrimSpace(functionCallResult.Get("id").String()))
-					toolID := resolveGeminiClaudeToolUseID(upstreamID, upstreamToolName, p.UsedToolIDs)
+					toolID := resolveGeminiClaudeToolUseID(upstreamID, upstreamToolName, p.UsedToolIDs, nil)
 					active := translatorcommon.NewVertexStreamingToolCall(rawToolName, clientToolName, upstreamID, toolID, 0)
 					if len(originalRequestRawJSON) > 0 {
 						toolNameForClean := clientToolName
@@ -523,6 +556,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 
 					active.Index = p.ResponseIndex
 					p.CurrentToolName = clientToolName
+					p.CurrentToolUpstreamID = ""
 					p.CurrentToolIsParameterless = util.ClaudeToolIsParameterless(clientToolName, originalRequestRawJSON)
 					p.CurrentToolInputEmitted = false
 					p.CurrentToolPendingEmpty = false
@@ -560,7 +594,12 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 				if p.ActiveToolCall != nil {
 					abortActiveToolCall()
 				}
-				if p.ResponseType == 3 && upstreamToolName == "" {
+				incomingUpstreamID := strings.TrimSpace(functionCallResult.Get("id").String())
+				if p.ResponseType == 3 && upstreamToolName == "" &&
+					(incomingUpstreamID == "" || p.CurrentToolUpstreamID == "" || incomingUpstreamID == p.CurrentToolUpstreamID) {
+					if p.CurrentToolUpstreamID == "" && incomingUpstreamID != "" {
+						p.CurrentToolUpstreamID = strings.Clone(incomingUpstreamID)
+					}
 					if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
 						p.SawToolCall = true
 						if fcArgsResult.IsObject() && len(fcArgsResult.Map()) > 0 {
@@ -601,6 +640,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 				closeCurrentBlock()
 
 				p.CurrentToolName = clientToolName
+				p.CurrentToolUpstreamID = strings.Clone(incomingUpstreamID)
 				p.CurrentToolIsParameterless = util.ClaudeToolIsParameterless(clientToolName, originalRequestRawJSON)
 				p.CurrentToolInputEmitted = false
 				p.CurrentToolPendingEmpty = false
@@ -608,7 +648,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 				if p.UsedToolIDs == nil {
 					p.UsedToolIDs = make(map[string]struct{})
 				}
-				toolID := resolveGeminiClaudeToolUseID(functionCallResult.Get("id").String(), upstreamToolName, p.UsedToolIDs)
+				toolID := resolveGeminiClaudeToolUseID(incomingUpstreamID, upstreamToolName, p.UsedToolIDs, nil)
 				dataDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, p.ResponseIndex))
 				_ = dataDoc.Set("content_block.id", toolID)
 				_ = dataDoc.Set("content_block.name", clientToolName)
@@ -797,6 +837,17 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	lastSignatureTarget := ""
 	lastBlockSignedThinking := false
 	usedToolIDs := make(map[string]struct{})
+	var reservedToolIDs map[string]struct{}
+	if parts.IsArray() {
+		for _, part := range parts.Array() {
+			if validID, ok := isValidPreservedClaudeToolUseID(part.Get("functionCall.id").String()); ok {
+				if reservedToolIDs == nil {
+					reservedToolIDs = make(map[string]struct{})
+				}
+				reservedToolIDs[validID] = struct{}{}
+			}
+		}
+	}
 	var blocks [][]byte
 
 	flushText := func() {
@@ -919,7 +970,7 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 				upstreamToolName := functionCall.Get("name").String()
 				upstreamToolName = util.RestoreSanitizedToolName(sanitizedNameMap, upstreamToolName)
 				clientToolName := util.MapToolName(toolNameMap, upstreamToolName)
-				toolID := resolveGeminiClaudeToolUseID(functionCall.Get("id").String(), upstreamToolName, usedToolIDs)
+				toolID := resolveGeminiClaudeToolUseID(functionCall.Get("id").String(), upstreamToolName, usedToolIDs, reservedToolIDs)
 				toolBlockDoc := ojson.NewDocString(`{"type":"tool_use","id":"","name":"","input":{}}`)
 				_ = toolBlockDoc.Set("id", toolID)
 				_ = toolBlockDoc.Set("name", clientToolName)
