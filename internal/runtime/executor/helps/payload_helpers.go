@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"net/http"
 	"reflect"
 	"slices"
@@ -688,7 +689,7 @@ func payloadNotExistConditionsMatchDoc(doc *ojson.Doc, root string, paths []stri
 
 func payloadPathMatchesValueDoc(doc *ojson.Doc, path string, value any) bool {
 	for _, resolvedPath := range resolvePayloadRulePathsDoc(doc, path) {
-		result := doc.Get(resolvedPath)
+		result := payloadGetPathDoc(doc, resolvedPath)
 		if !result.Exists() {
 			continue
 		}
@@ -701,7 +702,7 @@ func payloadPathMatchesValueDoc(doc *ojson.Doc, path string, value any) bool {
 
 func payloadPathExistsDoc(doc *ojson.Doc, path string) bool {
 	for _, resolvedPath := range resolvePayloadRulePathsDoc(doc, path) {
-		result := doc.Get(resolvedPath)
+		result := payloadGetPathDoc(doc, resolvedPath)
 		if result.Exists() && result.Type != ojson.Null {
 			return true
 		}
@@ -711,7 +712,7 @@ func payloadPathExistsDoc(doc *ojson.Doc, path string) bool {
 
 func payloadPathMatchesValue(payload []byte, path string, value any) bool {
 	for _, resolvedPath := range resolvePayloadRulePaths(payload, path) {
-		result := ojson.GetBytesNoCopy(payload, resolvedPath)
+		result := payloadGetPathBytes(payload, resolvedPath)
 		if !result.Exists() {
 			continue
 		}
@@ -724,7 +725,7 @@ func payloadPathMatchesValue(payload []byte, path string, value any) bool {
 
 func payloadPathExists(payload []byte, path string) bool {
 	for _, resolvedPath := range resolvePayloadRulePaths(payload, path) {
-		result := ojson.GetBytesNoCopy(payload, resolvedPath)
+		result := payloadGetPathBytes(payload, resolvedPath)
 		if result.Exists() && result.Type != ojson.Null {
 			return true
 		}
@@ -733,6 +734,9 @@ func payloadPathExists(payload []byte, path string) bool {
 }
 
 func payloadResultEquals(result ojson.Result, value any) bool {
+	if eq, handled := payloadResultEqualsFast(result, value); handled {
+		return eq
+	}
 	actual, ok := normalizedPayloadResult(result)
 	if !ok {
 		return false
@@ -768,7 +772,7 @@ func normalizedPayloadValue(value any) (any, bool) {
 }
 
 func normalizedPayloadJSON(data []byte) (any, bool) {
-	if len(strings.TrimSpace(string(data))) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, false
 	}
 	var out any
@@ -1135,18 +1139,6 @@ func splitPayloadLogical(query, operator string) []string {
 	}
 	parts = append(parts, strings.TrimSpace(query[start:]))
 	return parts
-}
-
-func payloadQueryTermMatches(item ojson.Result, term string) bool {
-	term = strings.TrimSpace(term)
-	if term == "" || item.Raw == "" {
-		return false
-	}
-	wrapped := make([]byte, 0, len(item.Raw)+2)
-	wrapped = append(wrapped, '[')
-	wrapped = append(wrapped, item.Raw...)
-	wrapped = append(wrapped, ']')
-	return ojson.GetBytesNoCopy(wrapped, "#("+term+")").Exists()
 }
 
 func removeToolTypeFromPayloadWithRootDoc(doc *ojson.Doc, root string, toolType string) bool {
