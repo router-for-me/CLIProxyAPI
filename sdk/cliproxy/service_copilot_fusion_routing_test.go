@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
@@ -41,6 +42,101 @@ func TestCopilotFusionRoutingCredentialFailover(t *testing.T) {
 					!slices.Equal(plans, []string{"Bearer cpa-test-a", "Bearer cpa-test-b"}) ||
 					!slices.Equal(inferences, []string{"Bearer cpa-test-b"}) {
 					t.Fatalf("HTTP %d %s, plans=%v, inferences=%v", out.Code, out.Body, plans, inferences)
+				}
+			})
+		}
+	}
+}
+
+func TestCopilotStandardRoutingCredentialFailover(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadRequest} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("status=%d/stream=%t", status, stream), func(t *testing.T) {
+				var calls []string
+				h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
+					owner := strings.TrimPrefix(c.header.Get("Authorization"), "Bearer cpa-test-")
+					calls = append(calls, owner+c.path)
+					if c.path == "/auto" {
+						if owner == "a" {
+							w.WriteHeader(status)
+							return
+						}
+						fmt.Fprint(w, copilotAutoSelection(autoChatModel, copilot.Chat, "grant-b", time.Now().Add(time.Hour), ""))
+						return
+					}
+					fusionChatReply(w, c, "selected account", "")
+				})
+				h.addAccount("a")
+				h.addAccount("b")
+				h.manager.SetSelector(&coreauth.FillFirstSelector{})
+				out := h.request("/v1/chat/completions", "", "caller", "standard", "", fusionConversation(copilot.FusionStandardModel, stream).Bytes())
+				wantCode, wantCalls := http.StatusOK, []string{"a/auto", "b/auto", "b/chat/completions"}
+				if status == http.StatusBadRequest {
+					wantCode, wantCalls = status, []string{"a/auto"}
+				}
+				if out.Code != wantCode || !slices.Equal(calls, wantCalls) {
+					t.Fatalf("HTTP %d %s, calls=%v; want HTTP %d, calls=%v", out.Code, out.Body, calls, wantCode, wantCalls)
+				}
+				if wantCode == http.StatusOK && fusionChatAnswer(t, out, stream) != "selected account" {
+					t.Fatalf("missing selected account response: %s", out.Body)
+				}
+			})
+		}
+	}
+}
+
+func TestCopilotFusionPlanAccountOnRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, rateLimitedModel, verdict, wantAnswer string
+		wantCalls                                      []string
+	}{
+		{"solo", "solver", "", "b/editor", []string{"a/plan", "a/solver", "b/plan", "b/editor"}},
+		{"cascade", "solver", `{"score":2,"rationale":"Needs an example"}`, "b/solver", []string{"a/plan", "a/solver", "b/plan", "b/editor", "b/reviewer", "b/solver"}},
+		{"critique", "solver", fusionRevise, "b/solver", []string{"a/plan", "a/solver", "b/plan", "b/editor", "b/reviewer", "b/solver"}},
+		{"cascade", "reviewer", "", "a/editor", []string{"a/plan", "a/solver", "a/reviewer", "a/editor"}},
+		{"critique", "reviewer", "", "a/solver", []string{"a/plan", "a/solver", "a/reviewer"}},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/stream=%t", tc.pattern, tc.rateLimitedModel, stream), func(t *testing.T) {
+				var calls []string
+				h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
+					owner := strings.TrimPrefix(c.header.Get("Authorization"), "Bearer cpa-test-")
+					token := "plan-grant-" + owner
+					if c.path == "/model/fusion" {
+						calls = append(calls, owner+"/plan")
+						w.Header().Set("Copilot-Session-Token", token)
+						firstModel, lastModel := "solver", "editor"
+						if owner == "b" {
+							firstModel, lastModel = "editor", "solver"
+						}
+						fusionTestPlan(w, copilot.HydraFusion, tc.pattern, firstModel, "reviewer", lastModel)
+						return
+					}
+					model := c.body.Get("model").String()
+					calls = append(calls, owner+"/"+model)
+					if got := c.header.Get("Copilot-Session-Token"); got != token {
+						t.Errorf("account %s ran %s with token %q, want %q", owner, model, got, token)
+					}
+					if owner == "a" && model == tc.rateLimitedModel {
+						w.WriteHeader(http.StatusTooManyRequests)
+						return
+					}
+					if model == "reviewer" {
+						fusionChatReply(w, c, tc.verdict, "")
+						return
+					}
+					fusionChatReply(w, c, owner+"/"+model, "")
+				}, fusionTestCatalog)
+				h.addAccount("a")
+				h.addAccount("b")
+				h.manager.SetSelector(&coreauth.FillFirstSelector{})
+				h.manager.SetRetryConfig(0, 0, 2)
+				out := h.request("/v1/chat/completions", "", "caller", "plan-owner", "", fusionConversation(copilot.FusionHighModel, stream).Bytes())
+				if out.Code != http.StatusOK || !slices.Equal(calls, tc.wantCalls) {
+					t.Fatalf("HTTP %d %s, calls=%v; want %v", out.Code, out.Body, calls, tc.wantCalls)
+				}
+				if got := fusionChatAnswer(t, out, stream); got != tc.wantAnswer {
+					t.Errorf("answer = %q, want %q", got, tc.wantAnswer)
 				}
 			})
 		}
