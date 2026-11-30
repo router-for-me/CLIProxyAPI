@@ -1,7 +1,7 @@
 package helps
 
 import (
-	"embed"
+	_ "embed"
 	"fmt"
 	"strings"
 	"text/template"
@@ -15,15 +15,26 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// Copilot CLI 1.0.117 phase messages. Only the data slots are interpolated.
-// The proxy has no trusted file readers for the caller's workspace.
-//
-//go:embed copilot_fusion/*
-var fusionFiles embed.FS
+//go:embed copilot_fusion/phases.tmpl
+var fusionPhases string
+
+//go:embed copilot_fusion/judge.system.txt
+var fusionJudgeSystem string
+
+//go:embed copilot_fusion/critic.system.txt
+var fusionCriticSystem string
+
+//go:embed copilot_fusion/unavailable.json
+var fusionUnavailable string
 
 var fusionTemplates = template.Must(template.New("fusion").Funcs(template.FuncMap{
 	"json": fusionJSON, "fence": fusionFence,
-}).ParseFS(fusionFiles, "copilot_fusion/phases.tmpl"))
+}).Parse(fusionPromptText(fusionPhases)))
+
+// Normalize only CLI assets. Client text and tool evidence retain their original line endings.
+func fusionPromptText(s string) string {
+	return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+}
 
 func fusionJSON(v any) (string, error) {
 	var out strings.Builder
@@ -218,8 +229,7 @@ func fusionAttachment(part ojson.Result) (name, text string, truncated bool) {
 func (p *CopilotAutoPlan) NewFusionReview(payload []byte, format translator.Format, draft string) (FusionReview, int) {
 	input := ParseCopilotTurnInput(payload, format, copilotAutoSelection)
 	seq := fusionHistory(payload, format)
-	packet, _ := fusionFiles.ReadFile("copilot_fusion/unavailable.json")
-	review := FusionReview{Draft: draft, Evidence: strings.TrimSpace(string(packet)), Actions: "Status: none\nIncluded actions: 0\nOmitted actions: 0\nTruncated: false"}
+	review := FusionReview{Draft: draft, Evidence: fusionPromptText(fusionUnavailable), Actions: "Status: none\nIncluded actions: 0\nOmitted actions: 0\nTruncated: false"}
 	if len(input.users) == 0 {
 		return review, 0
 	}
@@ -309,20 +319,17 @@ func (r FusionReview) render(phase string) (string, error) {
 }
 
 func (r FusionReview) Request(pattern string) ([]byte, error) {
-	name := "critic"
+	name, system := "critic", fusionCriticSystem
 	if pattern == "cascade" {
-		name = "judge"
-	}
-	system, err := fusionFiles.ReadFile("copilot_fusion/" + name + ".system.txt")
-	if err != nil {
-		return nil, err
+		name, system = "judge", fusionJudgeSystem
 	}
 	user, err := r.render(name)
 	if err != nil {
 		return nil, err
 	}
-	doc := ojson.NewDocString(`{"temperature":0,"top_p":0.95,"max_tokens":4096,"messages":[{"role":"system"},{"role":"user"}]}`)
-	_ = doc.Set("messages.0.content", strings.TrimSuffix(string(system), "\n"))
+	// The selected route supplies its own sampling defaults; reasoning models can reject both knobs.
+	doc := ojson.NewDocString(`{"max_tokens":4096,"messages":[{"role":"system"},{"role":"user"}]}`)
+	_ = doc.Set("messages.0.content", fusionPromptText(system))
 	_ = doc.Set("messages.1.content", user)
 	return doc.Bytes(), nil
 }

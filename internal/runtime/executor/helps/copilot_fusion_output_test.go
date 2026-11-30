@@ -7,6 +7,24 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
+func TestFusionPromptLineEndings(t *testing.T) {
+	for name, asset := range map[string]string{
+		"judge": fusionJudgeSystem, "critic": fusionCriticSystem, "phases": fusionPhases, "evidence": fusionUnavailable,
+	} {
+		t.Run(name, func(t *testing.T) {
+			lf := strings.ReplaceAll(asset, "\r\n", "\n")
+			if got := fusionPromptText(strings.ReplaceAll(lf, "\n", "\r\n")); got != strings.TrimSuffix(lf, "\n") {
+				t.Fatal("CRLF checkout changed the CLI template")
+			}
+		})
+	}
+	review := FusionReview{Task: "first\r\nsecond"}
+	user, err := review.render("judge")
+	if err != nil || !strings.Contains(user, review.Task) {
+		t.Fatal("rendering changed client line endings")
+	}
+}
+
 func TestCopilotFusionToolStreamHidesProvisionalBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		format translator.Format
@@ -38,7 +56,7 @@ func TestCopilotFusionToolStreamHidesProvisionalBlocks(t *testing.T) {
 			if err != nil || !output.Tools {
 				t.Fatalf("phase tools=%v, err=%v", output.Tools, err)
 			}
-			public := string(output.ToolBody(tc.format, true))
+			public := string(output.ToolBody(tc.format, true, nil))
 			if strings.Contains(public, "PRIVATE") || !strings.Contains(public, "client-action") || !strings.Contains(public, `":0`) || !strings.Contains(public, "{}") {
 				t.Fatalf("incorrect public tool stream: %s", public)
 			}

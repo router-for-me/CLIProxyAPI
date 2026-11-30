@@ -18,9 +18,10 @@ type copilotResponsesEntry struct {
 }
 
 type CopilotResponsesCapture struct {
-	claude bool
-	cache  *CopilotTurnLinks
-	prefix uuid.UUID
+	DraftOutput ojson.Result // Unfiltered output bound to the tool-only public projection.
+	claude      bool
+	cache       *CopilotTurnLinks
+	prefix      uuid.UUID
 	CopilotResponsesOutput
 }
 
@@ -73,7 +74,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 				}
 				content.WriteString(part.Get("text").String())
 			}
-		case "function_call":
+		case "function_call", "custom_tool_call":
 			calls = append(calls, item)
 		default:
 			return uuid.Nil, false
@@ -90,7 +91,16 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 			return uuid.Nil, false
 		}
 		seen[id] = true
-		key = copilotCallDigest(key, id, call.Get("name").String(), call.Get("arguments").String())
+		args := call.Get("arguments").String()
+		if call.Get("type").String() == "custom_tool_call" {
+			input := call.Get("input")
+			if input.Type != ojson.String {
+				return uuid.Nil, false
+			}
+			key = uuid.NewSHA1(key, []byte("custom_tool_call"))
+			args = input.Raw
+		}
+		key = copilotCallDigest(key, id, call.Get("name").String(), args)
 		if key == uuid.Nil {
 			return uuid.Nil, false
 		}
@@ -156,6 +166,9 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 	}
 	items := output.Array()
 	key, keepOutput := responsesAssistantKey(c.prefix, items, c.claude)
+	if c.DraftOutput.Exists() {
+		output, keepOutput = c.DraftOutput, true
+	}
 	entry := &copilotResponsesEntry{}
 	if c.claude {
 		// Bind the original output to what this client actually received, including
@@ -197,12 +210,12 @@ func (c *CopilotTurnLinks) RestoreResponsesReplay(doc *ojson.Doc, authID string,
 	for i := 0; i < len(items); {
 		end := i + 1
 		item := items[i]
-		assistant := item.Get("role").String() == "assistant" || item.Get("type").String() == "function_call"
+		assistant := item.Get("role").String() == "assistant" || fusionToolBlock(item)
 		if isClaude && item.Get("type").String() == "reasoning" {
 			assistant = true
 		}
 		if assistant {
-			for end < len(items) && (items[end].Get("type").String() == "function_call" || isClaude && (items[end].Get("role").String() == "assistant" || items[end].Get("type").String() == "reasoning")) {
+			for end < len(items) && (fusionToolBlock(items[end]) || isClaude && (items[end].Get("role").String() == "assistant" || items[end].Get("type").String() == "reasoning")) {
 				end++
 			}
 		}

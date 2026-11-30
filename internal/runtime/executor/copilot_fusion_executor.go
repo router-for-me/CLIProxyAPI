@@ -48,13 +48,13 @@ func (e *CopilotExecutor) ContinuationAuth(req x.Request, opts x.Options) string
 // output. All other selected phases can use the native live response body.
 func (e *CopilotExecutor) sendFusionPhase(ctx context.Context, auth *cliproxyauth.Auth, opts x.Options, prepared *copilotPreparedRequest, reporter *helps.UsageReporter, stream, speculative bool) (*http.Response, helps.FusionOutput, error) {
 	resp, err := e.send(ctx, auth, opts, prepared, reporter)
-	continuation := prepared.auto != nil && prepared.input.HasToolResults()
+	continuation := prepared.auto.HasAnsweredTools()
 	if err != nil || (!speculative && !continuation) {
 		return resp, helps.FusionOutput{}, err
 	}
 	defer closeCopilotResponse(resp.Body)
 	check := func(data []byte) error {
-		if continuation && prepared.input.RepeatsAnsweredTool(prepared.route.Format, ojson.ParseBytes(data)) {
+		if continuation && prepared.auto.RepeatsAnsweredTool(prepared.route.Format, ojson.ParseBytes(data)) {
 			return copilotPhaseError{statusErr{code: http.StatusBadGateway, msg: "copilot: Fusion upstream repeated an answered tool call"}}
 		}
 		return copilotResponseError(data)
@@ -69,11 +69,7 @@ func (e *CopilotExecutor) sendFusionPhase(ctx context.Context, auth *cliproxyaut
 
 // Both entry points commit the selected wire response through the same public
 // translation and replay machinery. Nothing from a speculative review enters it.
-func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliproxyauth.Auth, req x.Request, opts x.Options, stream bool) (copilotPreparedRequest, *http.Response, *helps.UsageReporter, error) {
-	prepared, err := e.prepare(ctx, auth, req, opts, stream, false)
-	if err != nil {
-		return prepared, nil, nil, err
-	}
+func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliproxyauth.Auth, req x.Request, opts x.Options, prepared copilotPreparedRequest, stream bool) (copilotPreparedRequest, *http.Response, *helps.UsageReporter, error) {
 	reporter := e.copilotUsageReporter(ctx, auth, req.Model, prepared)
 	isDraft := prepared.auto.Step().Role == "draft"
 	resp, draft, err := e.sendFusionPhase(ctx, auth, opts, &prepared, reporter, stream, isDraft)
@@ -111,7 +107,41 @@ func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliprox
 		}
 	}
 	if draft.Tools && err == nil {
-		resp.Body = io.NopCloser(bytes.NewReader(draft.ToolBody(prepared.route.Format, stream)))
+		// Capture native history before projecting the tool batch for the client.
+		// Responses also needs the public projection to identify the next request.
+		var original helps.CopilotResponsesOutput
+		var draftBlocks *helps.ClaudeContentStream
+		if prepared.capture != nil {
+			prepared.capture.DraftTools = true
+		}
+		if prepared.messagesCapture != nil {
+			prepared.messagesCapture.DraftTools = true
+			if stream {
+				draftBlocks = &helps.ClaudeContentStream{}
+			}
+		}
+		public := draft.ToolBody(prepared.route.Format, stream, func(event ojson.Result) {
+			switch {
+			case prepared.responsesCapture != nil:
+				if output := original.Observe(event); output.Exists() {
+					prepared.responsesCapture.DraftOutput = output
+				}
+			case draftBlocks != nil:
+				draftBlocks.ObserveEvent(event)
+			case prepared.messagesCapture != nil:
+				prepared.messagesCapture.Observe(event.Get("content"))
+			case prepared.capture != nil:
+				prepared.capture.Observe(event)
+			}
+		})
+		if draftBlocks != nil {
+			if content, ok := draftBlocks.Content(); ok {
+				prepared.messagesCapture.Observe(ojson.ParseBytes(content))
+			}
+		}
+		// Observing the filtered response again would mark the original as ambiguous.
+		prepared.capture, prepared.messagesCapture = nil, nil
+		resp.Body = io.NopCloser(bytes.NewReader(public))
 		return prepared, resp, reporter, nil
 	}
 	// Review the same expanded public input the draft received, even if an

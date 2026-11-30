@@ -58,6 +58,7 @@ type copilotAttemptRoute struct {
 	expiresAt  time.Time
 	auto       *helps.CopilotAutoPlan
 	credential string
+	toolResult bool
 }
 
 func (e *CopilotExecutor) PlanRequestRoute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countOnly bool) (cliproxyexecutor.Options, error) {
@@ -106,8 +107,8 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 			return copilot.SelectFusion(ctx, client, base, token, catalog, input, e.now, finalize)
 		}
 		return copilot.SelectAuto(ctx, client, base, token, catalog, input, e.now, finalize)
-	}, func(auto *helps.CopilotAutoPlan) error {
-		resolved = copilotAttemptRoute{auto: auto, credential: credential}
+	}, func(auto *helps.CopilotAutoPlan, toolResult bool) error {
+		resolved = copilotAttemptRoute{auto: auto, credential: credential, toolResult: toolResult}
 		if auto != nil {
 			resolved.route = auto.Route()
 		} else {
@@ -225,6 +226,8 @@ func (e *CopilotExecutor) doHTTPRequest(ctx context.Context, auth *cliproxyauth.
 }
 
 type copilotPreparedRequest struct {
+	cachedToolReply     *helps.CopilotToolReply
+	finishToolRetry     func(*helps.CopilotToolReply)
 	responseTranslators *sdktranslator.Registry
 	route               copilot.Route
 	turn                helps.CopilotTurn
@@ -248,7 +251,19 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 		var prepared copilotPreparedRequest
 		_, errPlan := e.planRoute(ctx, auth, req, opts, countOnly, func(resolved copilotAttemptRoute) error {
 			var err error
+			var finish func(*helps.CopilotToolReply)
+			if resolved.toolResult {
+				prepared.cachedToolReply, finish, err = e.auto.BeginToolRetry(ctx, resolved.auto, req, opts, stream)
+				if prepared.cachedToolReply != nil || err != nil {
+					return err
+				}
+			}
 			prepared, err = e.prepareRoute(ctx, auth, req, opts, stream, countOnly, resolved)
+			if err != nil && finish != nil {
+				finish(nil)
+			} else {
+				prepared.finishToolRetry = finish
+			}
 			return err
 		})
 		return prepared, errPlan
@@ -363,7 +378,8 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if (resolved.catalog != nil || resolved.credential != "") && strings.HasPrefix(req.Model, copilot.ModelPrefix) {
 		sourceModelIDs = []string{thinking.ParseSuffix(req.Model).ModelName}
 	}
-	canReplay := (to == sdktranslator.FormatOpenAI && from != to || to == sdktranslator.FormatOpenAIResponse && from == sdktranslator.FormatOpenAI) && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model")
+	draft := step.Role == "draft"
+	canReplay := (draft || to == sdktranslator.FormatOpenAI && from != to || to == sdktranslator.FormatOpenAIResponse && from == sdktranslator.FormatOpenAI) && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model")
 	var restored bool
 	var responsesCapture *helps.CopilotResponsesCapture
 	if to == sdktranslator.FormatOpenAI {
@@ -375,7 +391,11 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	}
 	if to == sdktranslator.FormatOpenAIResponse {
 		helps.NormalizeCopilotSystemPrompt(doc, route, from, source)
-		if from == sdktranslator.FormatOpenAI && canReplay {
+		if draft {
+			// previous_response_id must expand to the public transcript on the next turn.
+			publicInput = doc.Get("input")
+		}
+		if canReplay && from != sdktranslator.FormatClaude {
 			_, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, ojson.Result{})
 		} else if from == sdktranslator.FormatClaude && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "input", "instructions", "conversation", "previous_response_id") {
 			// No later payload rule can retarget this history. Bind the capture
@@ -388,10 +408,14 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	}
 	var messagesCapture *helps.CopilotMessagesCapture
 	if to == sdktranslator.FormatClaude {
-		if from == sdktranslator.FormatOpenAI && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "messages", "system") {
+		if (from == sdktranslator.FormatOpenAI || draft) && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "messages", "system") {
 			// Derive the prefix before rolling cache breakpoints. No matching payload rule can rewrite this history.
-			messagesCapture, restored = e.turns.PrepareMessagesReplay(doc, source, replayAuth, replayOpts)
-			if countOnly || responseFormat != sdktranslator.FormatOpenAI {
+			var chat ojson.Result
+			if from == sdktranslator.FormatOpenAI {
+				chat = source
+			}
+			messagesCapture, restored = e.turns.PrepareMessagesReplay(doc, chat, replayAuth, replayOpts, draft)
+			if countOnly || (!draft && responseFormat != sdktranslator.FormatOpenAI) {
 				messagesCapture = nil
 			}
 		}
@@ -408,7 +432,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	var responsesInput ojson.Result
 	if resolved.auto != nil && !countOnly && (responseFormat == sdktranslator.FormatOpenAIResponse || responseFormat == sdktranslator.FormatCodex) {
 		switch {
-		case resolved.auto.Step().Role == "revision" || resolved.auto.Step().Role == "repair":
+		case step.Role == "revision" || step.Role == "repair" || (draft && to == sdktranslator.FormatOpenAIResponse):
 			responsesInput = publicInput
 		case to == sdktranslator.FormatOpenAIResponse:
 			responsesInput = doc.Get("input")
@@ -448,10 +472,12 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 	httpReq.Header.Set("Content-Type", "application/json")
 	input := prepared.input
 	wire := ojson.ParseBytes(prepared.body)
-	if prepared.route.Format == sdktranslator.FormatOpenAI && cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatOpenAI {
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	draft := prepared.auto.Step().Role == "draft"
+	if prepared.route.Format == sdktranslator.FormatOpenAI && (draft || responseFormat != sdktranslator.FormatOpenAI) {
 		prepared.capture = e.turns.NewChatCapture(prepared.replayAuth, prepared.replayOpts, wire)
 	}
-	if prepared.route.Format == sdktranslator.FormatOpenAIResponse && cliproxyexecutor.ResponseFormatOrSource(opts) == sdktranslator.FormatOpenAI {
+	if prepared.route.Format == sdktranslator.FormatOpenAIResponse && (responseFormat == sdktranslator.FormatOpenAI || draft && responseFormat != sdktranslator.FormatClaude) {
 		prepared.responsesCapture = e.turns.NewResponsesCapture(prepared.replayAuth, prepared.replayOpts, wire)
 	}
 	if prepared.auto != nil {

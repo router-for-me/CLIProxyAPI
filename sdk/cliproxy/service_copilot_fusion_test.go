@@ -29,16 +29,39 @@ func fusionTestCatalog(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, fusionModelsFixture)
 		return
 	}
-	fmt.Fprint(w, `{"auto":{"default_tier":"efficiency","tiers":[{"id":"balance","enabled":true},{"id":"hydrafusion","status":{"enabled":true}},{"id":"hydrafusion-max","status":{"state":"enabled"}}]}}`)
+	fmt.Fprint(w, `{"auto":{"default_tier":"balance","tiers":[{"id":"balance","status":{"enabled":true}},{"id":"hydrafusion","status":{"enabled":true}},{"id":"hydrafusion-max","status":{"enabled":true}}]}}`)
 }
+
+func fusionTestEndpoints(draft, reviewer, final string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			fusionTestCatalog(w, r)
+			return
+		}
+		models := ojson.NewDocString(fusionModelsFixture)
+		for i, endpoint := range []string{draft, reviewer, final} {
+			_ = models.Set(fmt.Sprintf("data.%d.supported_endpoints.0", i), endpoint)
+			if endpoint == copilot.Messages {
+				_ = models.Set(fmt.Sprintf("data.%d.capabilities.supports.adaptive_thinking", i), true)
+			}
+		}
+		_, _ = w.Write(models.Bytes())
+	}
+}
+
+var fusionPlanSteps = map[string][]struct{ role, effort string }{
+	"solo":     {{"generation", "high"}},
+	"cascade":  {{"draft", "medium"}, {"escalation", "high"}, {"repair", "medium"}},
+	"critique": {{"draft", "medium"}, {"critic", "high"}, {"revision", "high"}},
+}
+
 func fusionTestPlan(w http.ResponseWriter, mode, pattern string, models ...string) {
-	roles := map[string][]string{"solo": {"generation"}, "cascade": {"draft", "escalation", "repair"}, "critique": {"draft", "critic", "revision"}}[pattern]
 	doc := ojson.NewDocString(`{"plan_version":"2","session":{"token":"plan-grant"}}`)
 	_ = doc.Set("session.expires_at", time.Now().Add(time.Hour).Unix())
 	_ = doc.Set("fusion_pattern", pattern)
 	_ = doc.Set("fusion_mode", mode)
-	for i, r := range roles {
-		_ = doc.Set("steps.-1", map[string]string{"role": r, "model_id": models[i], "reasoning_effort": []string{"low", "medium", "high"}[i]})
+	for i, step := range fusionPlanSteps[pattern] {
+		_ = doc.Set("steps.-1", map[string]string{"role": step.role, "model_id": models[i], "reasoning_effort": step.effort})
 	}
 	w.Header().Set("Copilot-Session-Token", "plan-grant")
 	_, _ = w.Write(doc.Bytes())
@@ -64,6 +87,16 @@ func fusionChatReply(w http.ResponseWriter, c copilotAutoCall, text, callID stri
 	_, _ = w.Write(doc.Bytes())
 }
 
+func fusionResponsesText(w http.ResponseWriter, suffix, model, text string) {
+	doc := ojson.NewDocString(`{"object":"response","status":"completed","output":[{"type":"reasoning","summary":[]},{"type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","annotations":[]}]}]}`)
+	_ = doc.Set("id", "resp_"+suffix)
+	_ = doc.Set("model", model)
+	_ = doc.Set("output.0.id", "rs_"+suffix)
+	_ = doc.Set("output.1.id", "msg_"+suffix)
+	_ = doc.Set("output.1.content.0.text", text)
+	_, _ = w.Write(doc.Bytes())
+}
+
 const fusionQuestion = "Compute \"λ\".\nGive an example."
 const fusionDraft = "Preliminary candidate"
 const fusionRepair = "Published correction"
@@ -71,11 +104,44 @@ const fusionRationale = "Missing the explicit example."
 const fusionRevise = `{"assessment":"revise","feedback":"Give the example","defect":{"target":"example","evidence":"Only a number was supplied"}}`
 
 func fusionConversation(model string, stream bool) *ojson.Doc {
-	doc := ojson.NewDocString(`{"messages":[{"role":"system","content":"CLIENT SYSTEM"},{"role":"developer","content":"CLIENT DEVELOPER"},{"role":"user","content":"Previous question"},{"role":"assistant","content":"Previous answer"},{"role":"user"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"reasoning_effort":"high"}`)
+	doc := ojson.NewDocString(`{"messages":[{"role":"system","content":"CLIENT SYSTEM"},{"role":"developer","content":"CLIENT DEVELOPER"},{"role":"user","content":"Previous question"},{"role":"assistant","content":"Previous answer"},{"role":"user"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`)
 	_ = doc.Set("model", model)
 	_ = doc.Set("stream", stream)
 	_ = doc.Set("messages.4.content", fusionQuestion)
 	return doc
+}
+
+func fusionChatAnswer(t *testing.T, out *httptest.ResponseRecorder, stream bool) string {
+	t.Helper()
+	if !stream {
+		return ojson.GetBytesNoCopy(out.Body.Bytes(), "choices.0.message.content").String()
+	}
+	if !strings.HasPrefix(out.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatal("expected a Chat SSE response")
+	}
+	var answer strings.Builder
+	var done bool
+	for line := range strings.SplitSeq(out.Body.String(), "\n") {
+		data, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		if done {
+			t.Fatal("received SSE data after [DONE]")
+		}
+		if data = strings.TrimSpace(data); data == "[DONE]" {
+			done = true
+			continue
+		}
+		if !ojson.Valid(data) {
+			t.Fatalf("invalid Chat chunk %q", data)
+		}
+		answer.WriteString(ojson.Get(data, "choices.0.delta.content").String())
+	}
+	if !done {
+		t.Fatal("missing Chat [DONE] event")
+	}
+	return answer.String()
 }
 
 func TestCopilotFusionWorkflow(t *testing.T) {
@@ -126,7 +192,10 @@ func TestCopilotFusionWorkflow(t *testing.T) {
 			account := h.addAccount("a")
 			// A physical model override must be the final write on every phase.
 			h.cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "reviewer"}}, Params: map[string]any{"temperature": 0.123}}}
-			out := h.request("/v1/chat/completions", account, "caller", "session", "", fusionConversation(tc.tier, tc.stream).Bytes())
+			request := fusionConversation(tc.tier, tc.stream)
+			// A conflicting client effort must not override the individual plan steps.
+			_ = request.Set("reasoning_effort", "low")
+			out := h.request("/v1/chat/completions", account, "caller", "session", "", request.Bytes())
 			if out.Code != 200 || len(calls) != 1+tc.calls {
 				t.Fatalf("HTTP %d body=%s calls=%d", out.Code, out.Body, len(calls))
 			}
@@ -135,14 +204,14 @@ func TestCopilotFusionWorkflow(t *testing.T) {
 				want = fusionRepair
 			}
 			v := out.Body.String()
-			if !strings.Contains(v, want) || (tc.calls == 3 && strings.Contains(v, fusionDraft)) || strings.Contains(v, "handoff") || strings.Contains(v, "assessment") || strings.Contains(v, "rationale") {
+			if fusionChatAnswer(t, out, tc.stream) != want || (tc.calls == 3 && strings.Contains(v, fusionDraft)) || strings.Contains(v, "handoff") || strings.Contains(v, "assessment") || strings.Contains(v, "rationale") {
 				t.Fatalf("unexpected public answer %s", v)
 			}
 			for i, c := range calls[1:] {
 				if c.header.Get("X-Client-Session-Id") == "" || c.header.Get("X-Client-Session-Id") != calls[0].header.Get("X-Client-Session-Id") || (i == 1 && (c.header.Get("X-Interaction-Type") != "conversation-agent" || c.header.Get("X-Interaction-Id") != c.header.Get("X-Client-Session-Id"))) {
 					t.Fatalf("phase %d lost its CLI session headers", i)
 				}
-				if c.body.Get("reasoning_effort").String() != []string{"low", "medium", "high"}[i] {
+				if c.body.Get("reasoning_effort").String() != fusionPlanSteps[tc.pattern][i].effort {
 					t.Errorf("phase %d effort=%s", i, c.body.Get("reasoning_effort"))
 				}
 			}
@@ -191,6 +260,229 @@ func checkFusionReviewMessages(t *testing.T, c copilotAutoCall, pattern string) 
 	fusionGolden(t, role+" user", c.body.Get("messages.1.content").String())
 }
 
+func TestCopilotFusionResponsesStream(t *testing.T) {
+	events := []string{
+		`{"type":"response.created","response":{"id":"resp_fixture_solo","object":"response","model":"solver","status":"in_progress","output":[]}}`,
+		`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_fixture_solo","role":"assistant","status":"in_progress","phase":"final_answer","content":[]}}`,
+		`{"type":"response.content_part.added","output_index":0,"item_id":"msg_fixture_solo","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`,
+		`{"type":"response.output_text.delta","output_index":0,"item_id":"msg_fixture_solo","content_index":0,"delta":"Sample "}`,
+		`{"type":"response.output_text.delta","output_index":0,"item_id":"msg_fixture_solo","content_index":0,"delta":"answer."}`,
+		`{"type":"response.output_text.done","output_index":0,"item_id":"msg_fixture_solo","content_index":0,"text":"Sample answer."}`,
+		`{"type":"response.content_part.done","output_index":0,"item_id":"msg_fixture_solo","content_index":0,"part":{"type":"output_text","text":"Sample answer.","annotations":[]}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_fixture_solo","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"Sample answer.","annotations":[]}]}}`,
+		`{"type":"response.completed","response":{"id":"resp_fixture_solo","object":"response","model":"solver","status":"completed","output":[{"type":"message","id":"msg_fixture_solo","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"Sample answer.","annotations":[]}]}],"usage":{"input_tokens":8,"output_tokens":3,"total_tokens":11}}}`,
+	}
+	const text = "Sample answer."
+	for _, tc := range []struct {
+		model, pattern string
+		want           []string
+	}{
+		{copilot.FusionMaxModel, "solo", []string{"plan", "solver"}},
+		{copilot.FusionHighModel, "cascade", []string{"plan", "solver", "reviewer"}},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			var calls []string
+			h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
+				if c.path == "/model/fusion" {
+					calls = append(calls, "plan")
+					if c.body.Get("fusion_mode").String() != copilot.ModelTier(tc.model) {
+						t.Errorf("unexpected plan request %s", c.body.Raw)
+					}
+					fusionTestPlan(w, copilot.ModelTier(tc.model), tc.pattern, "solver", "reviewer", "editor")
+					return
+				}
+				model := c.body.Get("model").String()
+				calls = append(calls, model)
+				if c.path != copilot.Responses {
+					t.Errorf("unexpected inference endpoint %s", c.path)
+				}
+				switch model {
+				case "solver":
+					if !c.body.Get("stream").Bool() || c.body.Get("reasoning.effort").String() != fusionPlanSteps[tc.pattern][0].effort {
+						t.Errorf("unexpected generation request %s", c.body.Raw)
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, event := range events {
+						fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ojson.Get(event, "type").String(), event)
+					}
+				case "reviewer":
+					// Deltas, the completed item, and the terminal response describe the same text.
+					if c.body.Get("stream").Bool() || strings.Count(c.body.Get("input.1.content.0.text").String(), text) != 1 {
+						t.Error("judge did not receive exactly one copy of the draft")
+					}
+					fusionResponsesText(w, "review", model, `{"score":3,"rationale":"Sufficient"}`)
+				default:
+					t.Errorf("unexpected model %s", model)
+				}
+			}, fusionTestEndpoints(copilot.Responses, copilot.Responses, copilot.Messages))
+			auth := h.addAccount("stream")
+			doc := ojson.NewDocString(`{"stream":true,"messages":[{"role":"user","content":"Give an example."}]}`)
+			_ = doc.Set("model", tc.model)
+			out := h.request("/v1/chat/completions", auth, "caller", "stream", "", doc.Bytes())
+			if out.Code != http.StatusOK || !slices.Equal(calls, tc.want) || fusionChatAnswer(t, out, true) != text {
+				t.Fatalf("HTTP %d, upstream calls %v, public response %s", out.Code, calls, out.Body)
+			}
+		})
+	}
+}
+
+func TestCopilotFusionResponsesReviewerSampling(t *testing.T) {
+	const incomplete = `{
+  "id": "resp_fixture_judge",
+  "object": "response",
+  "model": "reviewer",
+  "status": "incomplete",
+  "incomplete_details": {"reason": "max_output_tokens"},
+  "output": [
+    {"type": "reasoning", "id": "rs_fixture_a", "summary": []},
+    {"type": "reasoning", "id": "rs_fixture_b", "summary": [{"type": "summary_text", "text": "Fixture review in progress."}]}
+  ],
+  "usage": {"input_tokens": 15, "output_tokens": 4096, "output_tokens_details": {"reasoning_tokens": 4096}, "total_tokens": 4111}
+}`
+	for _, tc := range []struct {
+		name, pattern, draftEndpoint, verdict string
+		stream, override                      bool
+	}{
+		{"judge", "cascade", copilot.Responses, `{"score":5,"rationale":"Complete"}`, false, false},
+		{"critic approves streamed draft", "critique", copilot.Messages, `{"assessment":"approve","feedback":"Complete","defect":null}`, true, false},
+		{"explicit payload rule", "cascade", copilot.Responses, `{"score":3,"rationale":"Sufficient"}`, false, true},
+		{"judge exhausts output budget", "cascade", copilot.Responses, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const question = "Check the sample total."
+			var order []string
+			h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
+				order = append(order, c.path)
+				if c.path == "/model/fusion" {
+					fusionTestPlan(w, copilot.HydraFusion, tc.pattern, "solver", "reviewer", "editor")
+					return
+				}
+				switch c.body.Get("model").String() {
+				case "solver":
+					if c.body.Get("stream").Bool() != tc.stream {
+						t.Errorf("draft stream = %s", c.body.Get("stream"))
+					}
+					writeCopilotAutoInference(w, c)
+				case "reviewer":
+					temp, topP := c.body.Get("temperature"), c.body.Get("top_p")
+					if topP.Exists() || temp.Exists() != tc.override || (tc.override && temp.Float() != 0.25) {
+						t.Errorf("unexpected sampling parameters: temperature=%s top_p=%s", temp.Raw, topP.Raw)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					reviewText := c.body.Get("input.1.content.0.text").String()
+					if c.body.Get("stream").Bool() || c.body.Get("reasoning.effort").String() != "high" || c.body.Get("max_output_tokens").Int() <= 0 ||
+						c.body.Get("tools.0").Exists() || !strings.Contains(reviewText, question) ||
+						(!strings.Contains(reviewText, "\nok\n") && !strings.Contains(reviewText, `"ok"`)) {
+						t.Errorf("incorrect review request %s", c.body.Raw)
+					}
+					if tc.verdict == "" {
+						fmt.Fprintln(w, incomplete)
+						return
+					}
+					fusionResponsesText(w, "review", "reviewer", tc.verdict)
+				case "editor":
+					content := c.body.Get("messages.0.content")
+					handoff := content.Get("1.text").String()
+					if c.body.Get("output_config.effort").String() != "medium" || content.Get("0.text").String() != question ||
+						!strings.Contains(handoff, "judge_invalid_output") || !strings.Contains(handoff, "Outcome: review_unavailable") ||
+						!strings.Contains(handoff, "\nok\n") || strings.Contains(handoff, "Fixture review in progress.") {
+						t.Errorf("incorrect repair handoff %s", c.body.Raw)
+					}
+					fmt.Fprint(w, `{"id":"msg_repair","type":"message","model":"editor","role":"assistant","content":[{"type":"text","text":"Corrected total."}],"stop_reason":"end_turn"}`)
+				default:
+					t.Errorf("unexpected inference %s", c.body.Raw)
+				}
+			}, fusionTestEndpoints(tc.draftEndpoint, copilot.Responses, copilot.Messages))
+			if tc.override {
+				h.cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "reviewer"}}, Params: map[string]any{"temperature": 0.25}}}
+			}
+			id := h.addAccount("sampling")
+			doc := ojson.NewDocString(`{"model":"copilot/fusion-high","messages":[{"role":"user"}]}`)
+			_ = doc.Set("messages.0.content", question)
+			_ = doc.Set("stream", tc.stream)
+			out := h.request("/v1/chat/completions", id, "caller", "sampling", "", doc.Bytes())
+			want, routes := "ok", []string{"/model/fusion", tc.draftEndpoint, copilot.Responses}
+			if tc.verdict == "" {
+				want, routes = "Corrected total.", append(routes, copilot.Messages)
+			}
+			if out.Code != http.StatusOK || !slices.Equal(order, routes) {
+				t.Fatalf("HTTP %d, upstream calls %v", out.Code, order)
+			}
+			if fusionChatAnswer(t, out, tc.stream) != want || strings.Contains(out.Body.String(), "judge_invalid_output") || strings.Contains(out.Body.String(), "assessment") {
+				t.Errorf("public response %s", out.Body)
+			}
+		})
+	}
+}
+
+func TestCopilotFusionResponsesReferencesOnOneAccount(t *testing.T) {
+	const question = "Give one sample color."
+	const followup = "Repeat the color."
+	var plans int
+	var requests []ojson.Result
+	h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
+		switch c.path {
+		case "/model/fusion":
+			plans++
+			// A solo plan can also omit the optional effort.
+			plan := ojson.NewDocString(`{"fusion_mode":"hydrafusion","fusion_pattern":"solo","plan_version":"2","session":{"token":"plan-grant"},"steps":[{"role":"generation","model_id":"solver"}]}`)
+			_ = plan.Set("session.expires_at", time.Now().Add(time.Hour).Unix())
+			w.Header().Set("Copilot-Session-Token", "plan-grant")
+			_, _ = w.Write(plan.Bytes())
+		case copilot.Responses:
+			if c.body.Get("model").String() != "solver" || c.header.Get("Copilot-Session-Token") != "plan-grant" {
+				t.Error("inference lost the selected route")
+			}
+			requests = append(requests, c.body)
+			fusionResponsesText(w, fmt.Sprintf("fixture_%d", len(requests)), "solver", "blue")
+		default:
+			t.Errorf("unexpected upstream endpoint %s", c.path)
+		}
+	}, fusionTestEndpoints(copilot.Responses, copilot.Responses, copilot.Messages))
+	auth := h.addAccount("references")
+	doc := ojson.NewDocString(`{"model":"copilot/fusion-high"}`)
+	_ = doc.Set("input", question)
+	const path = "/v1/responses"
+	root := h.request(path, auth, "caller", "reference-session", "", doc.Bytes())
+	respID := ojson.GetBytesNoCopy(root.Body.Bytes(), "id").String()
+	msgID := ojson.GetBytesNoCopy(root.Body.Bytes(), `output.#(type=="message").id`).String()
+	if root.Code != http.StatusOK || respID == "" || msgID == "" {
+		t.Fatalf("missing initial response or item ID: HTTP %d %s", root.Code, root.Body)
+	}
+	for _, link := range []string{"item_reference", "previous_response_id"} {
+		if link == "item_reference" {
+			_ = doc.Set("input", []map[string]string{{"role": "user", "content": question}, {"type": "item_reference", "id": msgID}, {"role": "user", "content": followup}})
+		} else {
+			_ = doc.Set("input", followup)
+			_ = doc.Set("previous_response_id", respID)
+		}
+		before := len(requests)
+		out := h.request(path, auth, "caller", "reference-session", "", doc.Bytes())
+		if out.Code != http.StatusOK || len(requests) != before+1 || ojson.GetBytesNoCopy(out.Body.Bytes(), `output.#(type=="message").content.0.text`).String() != "blue" {
+			t.Fatalf("%s: HTTP %d, inferences=%d", link, out.Code, len(requests))
+		}
+		body := requests[before]
+		history := body.Get("input").Array()
+		if body.Get("previous_response_id").Exists() || body.Get(`input.#(type=="item_reference")`).Exists() {
+			t.Errorf("%s was not expanded before inference", link)
+		}
+		// An item reference restores only the named message. A response reference restores all output items.
+		messageIndex := 1
+		if link == "previous_response_id" {
+			messageIndex++
+		}
+		if len(history) != messageIndex+2 || history[0].Get("content").String() != question ||
+			history[messageIndex].Get("id").String() != msgID || history[messageIndex].Get("content.0.text").String() != "blue" ||
+			history[messageIndex+1].Get("content").String() != followup || (messageIndex == 2 && history[1].Get("type").String() != "reasoning") {
+			t.Errorf("%s restored unexpected history: %s", link, body.Get("input"))
+		}
+	}
+	if plans != 3 || len(requests) != 3 {
+		t.Errorf("plans=%d, inferences=%d for three user turns", plans, len(requests))
+	}
+}
+
 // Golden digests of complete 1.0.117 messages for this fixture, with the
 // workspace marked unavailable. Changes anywhere in a phase prompt are visible.
 func fusionGolden(t *testing.T, phase, message string) {
@@ -225,9 +517,12 @@ func TestCopilotFusionTiersAndRetries(t *testing.T) {
 			return
 		}
 		bearer := r.Header.Get("Authorization")
-		high := strings.HasSuffix(bearer, "-b") || strings.HasSuffix(bearer, "-c") || changed.Load()
+		highState := "disabled"
+		if strings.HasSuffix(bearer, "-b") || strings.HasSuffix(bearer, "-c") || changed.Load() {
+			highState = "enabled"
+		}
 		maxTier := strings.HasSuffix(bearer, "-a") && !changed.Load()
-		fmt.Fprintf(w, `{"auto":{"enabled":true,"default_tier":"efficiency","tiers":[{"id":"efficiency","enabled":true},{"id":"balance"},{"id":"hydrafusion","status":{"enabled":%t}},{"id":"hydrafusion-max","enabled":%t}]}}`, high, maxTier)
+		fmt.Fprintf(w, `{"auto":{"enabled":true,"default_tier":"efficiency","tiers":[{"id":"efficiency","enabled":true},{"id":"balance"},{"id":"hydrafusion","status":{"state":%q}},{"id":"hydrafusion-max","enabled":%t}]}}`, highState, maxTier)
 	})
 	a, b, c := h.addAccount("a"), h.addAccount("b"), h.addAccount("c")
 	list := func() []string {
@@ -448,17 +743,7 @@ func TestCopilotFusionResponsesHistoryAcrossEndpoints(t *testing.T) {
 				default:
 					t.Errorf("unexpected request %s", c.path)
 				}
-			}, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/models" {
-					doc := ojson.NewDocString(fusionModelsFixture)
-					_ = doc.Set("data.1.supported_endpoints.0", copilot.Messages)
-					_ = doc.Set("data.1.capabilities.supports.adaptive_thinking", true)
-					_ = doc.Set("data.2.supported_endpoints.0", copilot.Responses)
-					_, _ = w.Write(doc.Bytes())
-					return
-				}
-				fusionTestCatalog(w, r)
-			})
+			}, fusionTestEndpoints(copilot.Chat, copilot.Messages, copilot.Responses))
 			owner := h.addAccount("mixed")
 			h.addAccount("other")
 			h.manager.SetSelector(&coreauth.RoundRobinSelector{})
@@ -470,7 +755,7 @@ func TestCopilotFusionResponsesHistoryAcrossEndpoints(t *testing.T) {
 			}
 			draft, critic, revision := calls[1], calls[2], calls[3]
 			if draft.path != copilot.Chat || critic.path != copilot.Messages || revision.path != copilot.Responses ||
-				draft.body.Get("reasoning_effort").String() != "low" || critic.body.Get("output_config.effort").String() != "medium" || revision.body.Get("reasoning.effort").String() != "high" {
+				draft.body.Get("reasoning_effort").String() != "medium" || critic.body.Get("output_config.effort").String() != "high" || revision.body.Get("reasoning.effort").String() != "high" {
 				t.Fatalf("phase routing: %s %s %s, critic %s", draft.path, critic.path, revision.path, critic.body.Raw)
 			}
 			if critic.body.Get("tools.0").Exists() || strings.Contains(critic.body.Raw, "Trailing developer") || strings.Contains(critic.body.Raw, "Private client system") || !strings.Contains(critic.body.Get("system").Raw, "HydraFusion critic") {
