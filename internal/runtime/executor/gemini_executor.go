@@ -166,7 +166,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	requestPath := helps.PayloadRequestPath(opts)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	capGeminiMaxOutputTokensDoc(doc, baseModel)
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth, doc)
 
 	action := "generateContent"
 	if req.Metadata != nil {
@@ -188,7 +188,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			return resp, errReplay
 		}
 		if changedReplay {
-			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+			sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth, doc)
 		}
 	}
 	baseURL := resolveGeminiBaseURL(auth)
@@ -339,7 +339,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	requestPath := helps.PayloadRequestPath(opts)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	capGeminiMaxOutputTokensDoc(doc, baseModel)
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth, doc)
 	helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
@@ -351,7 +351,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			return nil, errReplay
 		}
 		if changedReplay {
-			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+			sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth, doc)
 		}
 	}
 
@@ -1046,7 +1046,7 @@ func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	_ = doc.Delete("generationConfig")
 	_ = doc.Delete("safetySettings")
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth, doc)
 	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
 	if antigravityUsesReasoningReplayCache(baseModel) {
 		changedReplay, errReplay := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
@@ -1054,7 +1054,7 @@ func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 			return cliproxyexecutor.Response{}, errReplay
 		}
 		if changedReplay {
-			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+			sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth, doc)
 		}
 	}
 
@@ -1399,3 +1399,13 @@ func newGeminiStatusErr(statusCode int, headers http.Header, body []byte) status
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *GeminiExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// sanitizeGeminiAPIKeyThoughtSignaturesDoc applies the AI Studio replay policy unless the
+// credential opted in to Vertex bare-Tink signatures via allow-vertex-signatures.
+func sanitizeGeminiAPIKeyThoughtSignaturesDoc(auth *cliproxyauth.Auth, doc *ojson.Doc) {
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeGeminiAllowVertexSignatures]), "true") {
+		internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+		return
+	}
+	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+}

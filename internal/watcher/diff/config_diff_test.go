@@ -270,6 +270,14 @@ func TestBuildConfigChangeDetails_CodexAlphaSearch(t *testing.T) {
 	expectContains(t, changes, "codex[0].alpha-search: false -> true")
 }
 
+func TestBuildConfigChangeDetails_GeminiAllowVertexSignatures(t *testing.T) {
+	oldCfg := &config.Config{GeminiKey: []config.GeminiKey{{APIKey: "key", BaseURL: "https://gemini.example.com"}}}
+	newCfg := &config.Config{GeminiKey: []config.GeminiKey{{APIKey: "key", BaseURL: "https://gemini.example.com", AllowVertexSignatures: true}}}
+
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "gemini[0].allow-vertex-signatures: false -> true")
+}
+
 func TestBuildConfigChangeDetails_CodexKey_DisableCodexCloaking(t *testing.T) {
 	disabled := true
 	oldCfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "key", BaseURL: "https://codex.example.com"}}}

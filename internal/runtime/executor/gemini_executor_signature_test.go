@@ -666,3 +666,64 @@ func TestGeminiVertexExecutorExecute_UnsignedRequestNotCorrupted(t *testing.T) {
 		t.Fatalf("text = %q, want 'Hello world'; upstreamBody=%s", text, upstreamBody)
 	}
 }
+
+// testVertexBareTinkThoughtSignature builds a synthetic Vertex AI bare-Tink
+// signature: TINK prefix byte, the observed Vertex key id, then filler bytes.
+func testVertexBareTinkThoughtSignature() string {
+	payload := []byte{0x01, 0x8f, 0x3d, 0x6b, 0x5f}
+	for len(payload) < 64 {
+		payload = append(payload, byte(0xA0+len(payload)%0x20))
+	}
+	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func TestGeminiExecutorExecute_VertexBareTinkSignatureFollowsAllowVertexSignatures(t *testing.T) {
+	bareTinkSig := testVertexBareTinkThoughtSignature()
+	tests := []struct {
+		name  string
+		allow bool
+		want  string
+	}{
+		{name: "default replaces with bypass sentinel", allow: false, want: internalsignature.GeminiSkipThoughtSignatureValidator},
+		{name: "opt-in preserves bare-Tink signature", allow: true, want: bareTinkSig},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamBody []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Fatalf("read request body: %v", errRead)
+				}
+				upstreamBody = append([]byte(nil), body...)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`))
+			}))
+			defer server.Close()
+
+			attrs := map[string]string{
+				"api_key":  "test-api-key",
+				"base_url": server.URL,
+			}
+			if tc.allow {
+				attrs[cliproxyauth.AttributeGeminiAllowVertexSignatures] = "true"
+			}
+			executor := NewGeminiExecutor(&config.Config{})
+			req := cliproxyexecutor.Request{
+				Model: "gemini-2.5-flash",
+				Payload: []byte(`{"contents":[
+					{"role":"model","parts":[{"functionCall":{"name":"search","args":{"q":"go"}},"thoughtSignature":"` + bareTinkSig + `"}]},
+					{"role":"user","parts":[{"functionResponse":{"name":"search","response":{"result":"found"}}}]}
+				]}`),
+			}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+
+			if _, err := executor.Execute(context.Background(), &cliproxyauth.Auth{Attributes: attrs}, req, opts); err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+			if got := ojson.GetBytes(upstreamBody, "contents.1.parts.0.thoughtSignature").String(); got != tc.want {
+				t.Fatalf("thoughtSignature = %q, want %q; upstreamBody=%s", got, tc.want, upstreamBody)
+			}
+		})
+	}
+}

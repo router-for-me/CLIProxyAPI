@@ -1040,6 +1040,11 @@ type GeminiKey struct {
 	// ProxyURL optionally overrides the global proxy for this API key.
 	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
 
+	// AllowVertexSignatures replays Vertex AI bare-Tink thought signatures unchanged.
+	// Enable it only when base-url points at a Vertex-backed endpoint that serves the
+	// AI Studio request path; AI Studio itself rejects these signatures.
+	AllowVertexSignatures bool `yaml:"allow-vertex-signatures,omitempty" json:"allow-vertex-signatures,omitempty"`
+
 	// ConnectionPool configures upstream connection reuse for this credential.
 	// Omitted disables pooling (preserving the fresh-transport-per-request default);
 	// pools stay per credential, so opting in never shares connections with another key.

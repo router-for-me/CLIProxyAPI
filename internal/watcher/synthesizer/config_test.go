@@ -560,6 +560,34 @@ func TestConfigSynthesizer_ClaudeKeys_AllowsEmptyAPIKeyWithBaseURL(t *testing.T)
 	}
 }
 
+func TestConfigSynthesizer_GeminiKeys_AllowVertexSignatures(t *testing.T) {
+	synth := NewConfigSynthesizer()
+	ctx := &SynthesisContext{
+		Config: &config.Config{
+			GeminiKey: []config.GeminiKey{
+				{APIKey: "vertex-backed-key", BaseURL: "https://vertex-backed.example.com", AllowVertexSignatures: true},
+				{APIKey: "ai-studio-key"},
+			},
+		},
+		Now:         time.Now(),
+		IDGenerator: NewStableIDGenerator(),
+	}
+
+	auths, err := synth.Synthesize(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(auths) != 2 {
+		t.Fatalf("expected 2 auths, got %d", len(auths))
+	}
+	if got := auths[0].Attributes[coreauth.AttributeGeminiAllowVertexSignatures]; got != "true" {
+		t.Fatalf("expected %s=true for opted-in key, got %q", coreauth.AttributeGeminiAllowVertexSignatures, got)
+	}
+	if got, ok := auths[1].Attributes[coreauth.AttributeGeminiAllowVertexSignatures]; ok {
+		t.Fatalf("expected %s to be absent by default, got %q", coreauth.AttributeGeminiAllowVertexSignatures, got)
+	}
+}
+
 func TestConfigSynthesizer_GeminiKeys_AllowsEmptyAPIKeyWithBaseURL(t *testing.T) {
 	synth := NewConfigSynthesizer()
 	ctx := &SynthesisContext{

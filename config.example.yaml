@@ -696,6 +696,8 @@ upstream:
 #       keys:
 #         - api-key: "AIzaSy...01"
 #           weight: 5 # optional: weighted-round-robin share; omitted defaults to 1; maximum 1,000,000
+#           allow-vertex-signatures: false # optional: replay Vertex AI (bare-Tink) thought signatures unchanged;
+#                                          # enable only when base-url is Vertex-backed but serves the AI Studio path
 #         # A second key shares this group's endpoint, headers, and models.
 #         - api-key: "replace-with-second-gemini-key"
 #           weight: 2

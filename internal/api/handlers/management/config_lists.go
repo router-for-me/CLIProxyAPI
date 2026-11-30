@@ -202,17 +202,18 @@ func (h *Handler) PutGeminiKeys(c *gin.Context) {
 }
 func (h *Handler) PatchGeminiKey(c *gin.Context) {
 	type geminiKeyPatch struct {
-		APIKey              *string                          `json:"api-key"`
-		Priority            *int                             `json:"priority"`
-		Weight              json.RawMessage                  `json:"weight"`
-		Prefix              *string                          `json:"prefix"`
-		BaseURL             *string                          `json:"base-url"`
-		ProxyURL            *string                          `json:"proxy-url"`
-		Headers             *map[string]string               `json:"headers"`
-		ExcludedModels      *[]string                        `json:"excluded-models"`
-		DisableCooling      json.RawMessage                  `json:"disable-cooling"`
-		RequestRetry        *int                             `json:"request-retry"`
-		RequestScopedErrors *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
+		APIKey                *string                          `json:"api-key"`
+		Priority              *int                             `json:"priority"`
+		Weight                json.RawMessage                  `json:"weight"`
+		Prefix                *string                          `json:"prefix"`
+		BaseURL               *string                          `json:"base-url"`
+		ProxyURL              *string                          `json:"proxy-url"`
+		AllowVertexSignatures *bool                            `json:"allow-vertex-signatures"`
+		Headers               *map[string]string               `json:"headers"`
+		ExcludedModels        *[]string                        `json:"excluded-models"`
+		DisableCooling        json.RawMessage                  `json:"disable-cooling"`
+		RequestRetry          *int                             `json:"request-retry"`
+		RequestScopedErrors   *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
 	}
 	var body struct {
 		Index *int            `json:"index"`
@@ -282,6 +283,9 @@ func (h *Handler) PatchGeminiKey(c *gin.Context) {
 	}
 	if body.Value.ProxyURL != nil {
 		entry.ProxyURL = strings.TrimSpace(*body.Value.ProxyURL)
+	}
+	if body.Value.AllowVertexSignatures != nil {
+		entry.AllowVertexSignatures = *body.Value.AllowVertexSignatures
 	}
 	if body.Value.Headers != nil {
 		entry.Headers = config.NormalizeHeaders(*body.Value.Headers)
