@@ -711,7 +711,8 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 		var errIntercept error
 		execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-		if errIntercept != nil {
+		var routeErr *requestRouteError
+		if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 			if isCredentialTerminatedError(errIntercept) {
 				if auth != nil {
 					recordRequestRefusedAuth(execCtx, auth.ID)
@@ -782,7 +783,11 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		activeAuth.Store(auth)
 		attemptCtx := startAttempt(execCtx)
 		startStream := time.Now()
-		streamResult, errStream := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+		var streamResult *cliproxyexecutor.StreamResult
+		errStream := errIntercept
+		if errStream == nil {
+			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+		}
 		syncActiveAuth()
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 		durationStream := time.Since(startStream)
@@ -795,7 +800,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, errStream, ephemeralResult, executionSeq)
 				return nil, errCtx
 			}
-			if allowRetry && !ephemeralResult {
+			if allowRetry && !ephemeralResult && errIntercept == nil {
 				alreadyTried := didRefreshOnUnauthorized
 				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, errStream, alreadyTried, execOpts.Headers)
 				if okRefresh {

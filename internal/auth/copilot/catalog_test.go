@@ -8,6 +8,40 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
+func TestCopilotAutoEndpointFromAccountCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, plan     string
+		directory, restricted []string
+		advertised, want      string
+	}{
+		{"Sonnet 4.6 on Pro", "claude-sonnet-4.6", "pro", []string{Messages}, []string{"pro_plus"}, Messages, Chat},
+		{"same Sonnet on Pro Plus", "claude-sonnet-4.6", "pro_plus", []string{Messages}, []string{"pro_plus"}, Messages, Messages},
+		{"same Sonnet without restriction", "claude-sonnet-4.6", "pro", []string{Messages}, nil, Messages, Messages},
+		{"eligible Sonnet 5", "claude-sonnet-5", "pro", []string{Chat, Messages}, []string{"pro"}, Chat, Messages},
+		{"directory chooses Responses", "gpt-5.1-codex", "pro", []string{Chat, Responses}, nil, Chat, Responses},
+		{"directory chooses Chat", "gpt-5.1-codex", "pro", []string{Chat}, nil, Responses, Chat},
+		{"all protocols", "new-model", "pro", []string{Chat, Responses, Messages}, nil, Chat, Messages},
+		{"missing model", "new-model", "pro", nil, nil, Responses, Chat},
+		{"missing o3", "o3", "pro", nil, nil, Chat, Responses},
+		{"missing Sonnet 5", "claude-sonnet-5", "pro", nil, nil, Chat, Messages},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := Model{ID: tc.model, Endpoints: []string{tc.advertised}, Picker: new(false)}
+			var models []Model
+			if tc.directory != nil {
+				entry := Model{ID: tc.model, Endpoints: tc.directory, Picker: new(false)}
+				entry.Billing.RestrictedTo = tc.restricted
+				models = append(models, entry)
+			}
+			catalog := NewCatalog(models, time.Now()).WithAuto(AutoMetadata{accountPlan: tc.plan})
+			route, ok := selected.AutoRoute(catalog)
+			if !ok || route.Info.ID != tc.model || route.Endpoint != tc.want {
+				t.Fatalf("Auto route for %s: %s, want %s", tc.model, route.Endpoint, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveAccountEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name, entry, want string

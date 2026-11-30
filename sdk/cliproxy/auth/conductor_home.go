@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -16,10 +17,12 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -385,17 +388,18 @@ func repeatedHomeAuthError() *Error {
 }
 
 type homeAuthDispatchResponse struct {
-	SelectionID    string                 `json:"selection_id,omitempty"`
-	Model          string                 `json:"model"`
-	Provider       string                 `json:"provider"`
-	ExecutorPlugin string                 `json:"executor_plugin,omitempty"`
-	AuthIndex      string                 `json:"auth_index"`
-	UserAPIKey     string                 `json:"user_api_key"`
-	RequestRetry   *int                   `json:"request_retry,omitempty"`
-	ForceMapping   bool                   `json:"force_mapping"`
-	OriginalAlias  string                 `json:"original_alias"`
-	ModelInfo      *homeDispatchModelInfo `json:"model_info,omitempty"`
-	Auth           Auth                   `json:"auth"`
+	SelectionID    string                   `json:"selection_id,omitempty"`
+	Model          string                   `json:"model"`
+	Provider       string                   `json:"provider"`
+	ExecutorPlugin string                   `json:"executor_plugin,omitempty"`
+	AuthIndex      string                   `json:"auth_index"`
+	UserAPIKey     string                   `json:"user_api_key"`
+	RequestRetry   *int                     `json:"request_retry,omitempty"`
+	ForceMapping   bool                     `json:"force_mapping"`
+	OriginalAlias  string                   `json:"original_alias"`
+	ModelInfo      *homeDispatchModelInfo   `json:"model_info,omitempty"`
+	CopilotCatalog *copilot.CatalogSnapshot `json:"copilot_catalog,omitempty"`
+	Auth           Auth                     `json:"auth"`
 }
 
 // HomePluginExecutorResolver exposes the live plugin executors that accept Home credentials.
@@ -514,6 +518,45 @@ func homeDispatchHeaders(ctx context.Context, headers http.Header) http.Header {
 		return out
 	}
 	return headers
+}
+
+// Keep the derived identity on the Copilot lookup or attempt's own metadata.
+func setHomeCopilotCallerScope(ctx context.Context, opts *cliproxyexecutor.Options) {
+	const key = cliproxyexecutor.CallerScopeMetadataKey
+	current := stringMetadataValue(opts.Metadata, key)
+	caller := current
+	if opts.WebsocketCallerScope != nil {
+		caller = *opts.WebsocketCallerScope
+	}
+	if caller == "" {
+		caller = homeContinuationCallerScope(ctx, opts.Headers)
+	}
+	if caller == current {
+		return
+	}
+	opts.Metadata = maps.Clone(opts.Metadata)
+	if caller == "" {
+		delete(opts.Metadata, key)
+		return
+	}
+	opts.EnsureMetadata()[key] = caller
+}
+
+// homeContinuationCallerScope binds a turn to the credentials actually sent to
+// Home. Ordinary HTTP requests have no authenticated principal before RPOP.
+func homeContinuationCallerScope(ctx context.Context, headers http.Header) string {
+	forwarded := homeDispatchHeaders(ctx, headers)
+	authorization := strings.TrimSpace(forwarded.Get("Authorization"))
+	if scheme, value, found := strings.Cut(authorization, " "); found && strings.EqualFold(scheme, "Bearer") {
+		authorization = strings.TrimSpace(value)
+	}
+	var scope strings.Builder
+	for _, key := range []string{authorization, strings.TrimSpace(forwarded.Get("X-Goog-Api-Key")), strings.TrimSpace(forwarded.Get("X-Api-Key"))} {
+		if key != "" {
+			fmt.Fprintf(&scope, "%d:%s", len(key), key)
+		}
+	}
+	return cliproxysession.CallerScope(scope.String())
 }
 
 func homeQueryCredentialFromContext(ctx context.Context) (string, bool) {
@@ -1367,6 +1410,13 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		return nil, errIdentity
 	}
 	logicalProvider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	if logicalProvider == copilot.Provider && dispatch.CopilotCatalog != nil {
+		base, _ := auth.Metadata["base_url"].(string)
+		auth.CopilotCatalog = dispatch.CopilotCatalog.Restore(auth.ID, base, thinking.ParseSuffix(observedModel).ModelName, time.Now())
+		if auth.CopilotCatalog == nil {
+			auth.CopilotCatalog = copilot.UnavailableCatalog
+		}
+	}
 	executorKey := executorKeyFromAuth(&auth)
 	if logicalProvider == "" || executorKey == "" {
 		endScope()

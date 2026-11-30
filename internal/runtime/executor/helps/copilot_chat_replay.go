@@ -23,6 +23,7 @@ const copilotReplayLimit = 128 << 10
 var chatReasoningKeys = [...]string{"reasoning_text", "reasoning_content", "reasoning_opaque"}
 
 type copilotReplayEntry struct {
+	draftText          string
 	reasoning          [3]string
 	signatures         []string
 	arguments          []string
@@ -69,6 +70,9 @@ func copilotJSONDigest(prefix uuid.UUID, raw string) uuid.UUID {
 
 func (entry *copilotReplayEntry) restore(doc *ojson.Doc, i int, fromClaude bool) {
 	p := "messages." + strconv.Itoa(i) + "."
+	if entry.draftText != "" {
+		_ = doc.Set(p+"content", entry.draftText)
+	}
 	// A cross-protocol translator may have copied our visible reasoning_text
 	// into reasoning_content. Restore the original representation, but do not
 	// replace independently supplied, different reasoning text.
@@ -113,8 +117,8 @@ func (c *CopilotTurnLinks) chatPrefix(seed uuid.UUID, messages ojson.Result, res
 			value = ""
 		}
 		calls := msg.Get("tool_calls").Array()
-		prefix = uuid.NewSHA1(prefix, []byte(role))
-		prefix = uuid.NewSHA1(prefix, []byte(value))
+		rolePrefix := uuid.NewSHA1(prefix, []byte(role))
+		prefix = uuid.NewSHA1(rolePrefix, []byte(value))
 		if role == "assistant" && (len(calls) > 0 || value != "") {
 			key, wireKey := prefix, prefix
 			for _, call := range calls {
@@ -137,6 +141,13 @@ func (c *CopilotTurnLinks) chatPrefix(seed uuid.UUID, messages ojson.Result, res
 			if restore != nil {
 				if rec, ok := c.replay.Get(key); ok && !rec.ambiguous.Load() && len(calls) == len(rec.signatures) {
 					rec.restore(restore, i, fromClaude)
+					if rec.draftText != "" {
+						// Subsequent batches were captured against the restored wire transcript.
+						wireKey = uuid.NewSHA1(rolePrefix, []byte(rec.draftText))
+						for _, call := range calls {
+							wireKey = copilotCallDigest(wireKey, call.Get("id").String(), call.Get("function.name").String(), call.Get("function.arguments").String())
+						}
+					}
 					restored = true
 				}
 			}
@@ -157,10 +168,11 @@ func (c *CopilotTurnLinks) RestoreChatReplay(doc *ojson.Doc, authID string, opts
 // CopilotChatCapture belongs to one response. Tool index is only meaningful
 // within its choice; signatures can arrive after the ID in a separate delta.
 type CopilotChatCapture struct {
-	cache   *CopilotTurnLinks
-	prefix  uuid.UUID
-	choices map[int]*copilotReplayChoice
-	bytes   int
+	DraftTools bool // The client receives only the first choice's tool calls.
+	cache      *CopilotTurnLinks
+	prefix     uuid.UUID
+	choices    map[int]*copilotReplayChoice
+	bytes      int
 }
 
 type copilotReplayChoice struct {
@@ -185,7 +197,7 @@ func (c *CopilotChatCapture) Observe(root ojson.Result) {
 	}
 	for _, choice := range root.Get("choices").Array() {
 		idx := int(choice.Get("index").Int())
-		if idx < 0 || idx >= 16 {
+		if idx < 0 || idx >= 16 || (c.DraftTools && idx != 0) {
 			continue
 		}
 		state := c.choices[idx]
@@ -258,7 +270,11 @@ func (c *CopilotChatCapture) commit(s *copilotReplayChoice) {
 		entry.reasoning[i] = s.reasoning[i].String()
 	}
 	key := uuid.NewSHA1(c.prefix, []byte("assistant"))
-	key = uuid.NewSHA1(key, []byte(s.content.String()))
+	text := s.content.String()
+	if c.DraftTools {
+		entry.draftText, text = text, ""
+	}
+	key = uuid.NewSHA1(key, []byte(text))
 	seen := make(map[string]bool, len(s.calls))
 	for i := range len(s.calls) {
 		p := s.calls[i]
@@ -274,7 +290,7 @@ func (c *CopilotChatCapture) commit(s *copilotReplayChoice) {
 		entry.arguments[i] = p.args.String()
 	}
 	old := c.cache.replay.GetOrAdd(key, func() *copilotReplayEntry { return entry })
-	if old.reasoning != entry.reasoning || !slices.Equal(old.signatures, entry.signatures) {
+	if old.draftText != entry.draftText || old.reasoning != entry.reasoning || !slices.Equal(old.signatures, entry.signatures) {
 		old.ambiguous.Store(true)
 	}
 	if !slices.Equal(old.arguments, entry.arguments) {
