@@ -1506,6 +1506,10 @@ type OpenAICompatibilityModel struct {
 	// Image marks this model as callable through /v1/images/generations and /v1/images/edits.
 	Image bool `yaml:"image,omitempty" json:"image,omitempty"`
 
+	// Unlisted keeps the model registered and routable but omits it from model listings
+	// and from "auto" selection. It is independent of Image.
+	Unlisted bool `yaml:"unlisted,omitempty" json:"unlisted,omitempty"`
+
 	// InputModalities declares chat/responses input capabilities (e.g. text, image) for Codex and other clients.
 	// This is separate from Image, which only enables /v1/images/* endpoints.
 	InputModalities []string `yaml:"input-modalities,omitempty" json:"input-modalities,omitempty"`

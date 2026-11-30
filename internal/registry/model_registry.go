@@ -117,6 +117,9 @@ type ModelInfo struct {
 	// IsCompat enables compatibility handling for this configured API-key model.
 	// It is internal metadata and is not exposed in model listings.
 	IsCompat bool `json:"-"`
+	// Unlisted keeps the model registered and routable while omitting it from
+	// model listings and from "auto" resolution.
+	Unlisted bool `json:"-"`
 }
 
 // ModelConfig holds optional runtime overrides for a model definition.
@@ -1803,6 +1806,8 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 }
 
 // GetAvailableModelInfos returns cloned metadata for all currently available models.
+// Unlisted models stay registered and routable but are omitted here, which also
+// keeps them out of GetFirstAvailableModel and "auto" resolution.
 func (r *ModelRegistry) GetAvailableModelInfos() []*ModelInfo {
 	now := r.now()
 	r.mutex.RLock()
@@ -1811,7 +1816,7 @@ func (r *ModelRegistry) GetAvailableModelInfos() []*ModelInfo {
 	result := make([]*ModelInfo, 0, len(r.models))
 	for _, registration := range r.models {
 		available, _ := modelRegistrationAvailability(registration, now)
-		if !available || registration == nil || registration.Info == nil {
+		if !available || registration == nil || registration.Info == nil || registration.Info.Unlisted {
 			continue
 		}
 		result = append(result, cloneModelInfo(registration.Info))
@@ -1831,7 +1836,7 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 		if !registrationExpiresAt.IsZero() && (expiresAt.IsZero() || registrationExpiresAt.Before(expiresAt)) {
 			expiresAt = registrationExpiresAt
 		}
-		if !available || registration == nil {
+		if !available || registration == nil || (registration.Info != nil && registration.Info.Unlisted) {
 			continue
 		}
 
