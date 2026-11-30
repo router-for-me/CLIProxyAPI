@@ -53,4 +53,6 @@ An instance that has not seen another instance's rotation still holds the older 
 | Git | The pulled file is compared before committing; the non-force push rejects later concurrent pushes. |
 | S3-compatible storage | `GET`, then `PUT` with `If-Match` on the ETag, or `If-None-Match: *` when absent; 412 means the write is skipped. A backend that ignores `If-Match` falls back to last-writer-wins between the read and the write. |
 
+A save that adopts a receipt carries a new refresh token and is therefore unconditional. If another instance rotates past that receipt before the adopting save reaches the store, the adopting save can replace the newer stored credential; the journal stops a grant from being sent twice but does not order these saves.
+
 Direct SDK users can attach the journal to `claude.ClaudeAuth` with `SetRefreshJournal` or through the context with `codex.WithRefreshJournal`, and must pass the credential's access token to `RefreshTokensForCredential` so every instance computes the same key.
