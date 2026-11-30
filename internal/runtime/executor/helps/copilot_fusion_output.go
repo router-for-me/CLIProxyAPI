@@ -50,6 +50,7 @@ func ReadFusionOutput(ctx context.Context, body io.Reader, format translator.For
 		if len(raw) > limit || !ojson.ValidBytes(raw) {
 			return result, fmt.Errorf("copilot: invalid Fusion phase response")
 		}
+		result.Body = raw
 		if err = check(raw); err != nil {
 			return result, err
 		}
@@ -77,7 +78,6 @@ func ReadFusionOutput(ctx context.Context, body io.Reader, format translator.For
 			}
 			result.Text, result.Tools = fusionBlocks(root.Get("output"))
 		}
-		result.Body = raw
 		return result, nil
 	}
 

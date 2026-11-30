@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -18,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -98,15 +100,28 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 	sessionID := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
 	preview, _ := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	var resolved copilotAttemptRoute
-	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest) (copilot.AutoSelection, error) {
+	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest) (copilot.AutoSelection, error) {
 		client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 		finalize := func(doc *ojson.Doc) {
 			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, opts.SourceFormat.String(), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
 		}
-		if tier != copilot.Balance {
-			return copilot.SelectFusion(ctx, client, base, token, catalog, input, e.now, finalize)
+		var selection copilot.AutoSelection
+		var errSelect error
+		if tier == copilot.Balance {
+			selection, errSelect = copilot.SelectAuto(ctx, client, base, token, catalog, input, e.now, finalize)
+		} else {
+			selection, errSelect = copilot.SelectFusion(ctx, client, base, token, catalog, input, e.now, finalize)
 		}
-		return copilot.SelectAuto(ctx, client, base, token, catalog, input, e.now, finalize)
+		var status cliproxyexecutor.StatusError
+		if errors.As(errSelect, &status) && copilot.IsCredentialStatus(status.StatusCode()) {
+			if home := usage.HomeSelectionFromContext(ctx); home != nil {
+				model := thinking.ParseSuffix(req.Model).ModelName
+				home.ResultModel = model
+				reporter := helps.NewExecutorUsageReporter(usage.WithHomeSelection(ctx, *home), e, model, auth)
+				reporter.PublishFailure(ctx, errSelect)
+			}
+		}
+		return selection, errSelect
 	}, func(auto *helps.CopilotAutoPlan, toolResult bool) error {
 		resolved = copilotAttemptRoute{auto: auto, credential: credential, toolResult: toolResult}
 		if auto != nil {
@@ -138,9 +153,16 @@ func copilotAutoCredential(auth *cliproxyauth.Auth) string {
 func (e *CopilotExecutor) resolveRoute(auth *cliproxyauth.Auth, req cliproxyexecutor.Request, now time.Time) copilotAttemptRoute {
 	model := strings.TrimPrefix(thinking.ParseSuffix(req.Model).ModelName, copilot.ModelPrefix)
 	if e.cfg != nil && e.cfg.Home.Enabled {
+		var catalog *copilot.Catalog
+		if auth != nil && auth.CopilotCatalog != nil {
+			catalog = auth.ActiveCopilotCatalog(now)
+			if catalog == nil {
+				return copilotAttemptRoute{}
+			}
+		}
 		info, _ := cliproxyauth.ResolvedModelInfo(req)
-		route, _ := copilot.HomeRoute(model, info)
-		return copilotAttemptRoute{route: route}
+		route, _ := catalog.HomeRoute(model, info)
+		return copilotAttemptRoute{catalog: catalog, route: route, expiresAt: catalog.ExpiresAt()}
 	}
 	catalog := auth.ActiveCopilotCatalog(now)
 	route, _ := catalog.Route(model)

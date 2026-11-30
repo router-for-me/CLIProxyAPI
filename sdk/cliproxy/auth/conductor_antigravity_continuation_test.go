@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -176,6 +177,18 @@ func (d *antigravityContHomeDispatcher) RPopAuthWithSessionHierarchy(_ context.C
 	return json.Marshal(homeAuthDispatchResponse{Auth: selected})
 }
 
+type homeCopilotLookupTestExecutor struct {
+	antigravityContPinTestExecutor
+	callerScope string
+}
+
+func (*homeCopilotLookupTestExecutor) Identifier() string { return "copilot" }
+
+func (e *homeCopilotLookupTestExecutor) ContinuationAuth(_ cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	e.callerScope = stringMetadataValue(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	return ""
+}
+
 func TestAntigravityContinuationTokenPinsViaHomeEntryPoint(t *testing.T) {
 	const (
 		model = "gemini-cont-home-pin-test"
@@ -195,10 +208,11 @@ func TestAntigravityContinuationTokenPinsViaHomeEntryPoint(t *testing.T) {
 	})
 	m.PublishHomeDispatch(disp, executionregistry.New(), 1)
 	m.RegisterExecutor(exec)
+	lookup := &homeCopilotLookupTestExecutor{}
+	m.RegisterExecutor(lookup)
 
-	callerScope := cliproxysession.AntigravityContinuationCallerScope("", map[string]any{
-		cliproxyexecutor.CallerScopeMetadataKey: "caller-home-cont-pin",
-	})
+	const apiKey = "home-continuation-test-key"
+	callerScope := cliproxysession.CallerScope(apiKey)
 	cliproxysession.RememberAntigravityContinuationAuth(callerScope, token, authA.ID)
 
 	leg2Req := cliproxyexecutor.Request{
@@ -207,28 +221,42 @@ func TestAntigravityContinuationTokenPinsViaHomeEntryPoint(t *testing.T) {
 	}
 	unaryOpts := cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FormatGemini,
-		Metadata: map[string]any{
-			cliproxyexecutor.CallerScopeMetadataKey: "caller-home-cont-pin",
-		},
+		Headers:      http.Header{"Authorization": {"Bearer " + apiKey}},
+		Metadata:     map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope},
 	}
-	streamOpts := cliproxyexecutor.Options{
-		Stream:       true,
-		SourceFormat: sdktranslator.FormatGemini,
-		Metadata: map[string]any{
-			cliproxyexecutor.CallerScopeMetadataKey: "caller-home-cont-pin",
-		},
-	}
+	streamOpts := unaryOpts
+	streamOpts.Stream = true
+	headerScope := homeContinuationCallerScope(t.Context(), unaryOpts.Headers)
 
-	for i := 0; i < 3; i++ {
-		if _, errExec := m.Execute(context.Background(), []string{"home"}, leg2Req, unaryOpts); errExec != nil {
-			t.Fatalf("Home Execute call %d error: %v", i+1, errExec)
-		}
-		res, errStream := m.ExecuteStream(context.Background(), []string{"home"}, leg2Req, streamOpts)
-		if errStream != nil {
-			t.Fatalf("Home ExecuteStream call %d error: %v", i+1, errStream)
-		}
-		for range res.Chunks {
-		}
+	for _, tc := range []struct {
+		name         string
+		ctx          context.Context
+		optsMetadata map[string]any
+		reqMetadata  map[string]any
+		copilotScope string
+	}{
+		{"options", t.Context(), unaryOpts.Metadata, nil, callerScope},
+		{"request", t.Context(), nil, unaryOpts.Metadata, headerScope},
+		{"context_api_key", coreusage.WithAPIKey(t.Context(), apiKey), nil, nil, headerScope},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup.callerScope = ""
+			req, opts := leg2Req, unaryOpts
+			req.Metadata, opts.Metadata = tc.reqMetadata, tc.optsMetadata
+			if _, errExec := m.Execute(tc.ctx, []string{"home"}, req, opts); errExec != nil {
+				t.Fatalf("Home Execute: %v", errExec)
+			}
+			opts.Stream = true
+			res, errStream := m.ExecuteStream(tc.ctx, []string{"home"}, req, opts)
+			if errStream != nil {
+				t.Fatalf("Home ExecuteStream: %v", errStream)
+			}
+			for range res.Chunks {
+			}
+			if lookup.callerScope != tc.copilotScope {
+				t.Fatalf("Copilot lookup scope = %q, want %q", lookup.callerScope, tc.copilotScope)
+			}
+		})
 	}
 
 	disp.mu.Lock()

@@ -42,8 +42,9 @@ type CopilotAutoPlan struct {
 	phase              int
 	handoff            string
 	originalTrailing   int // Messages after the original task, before the first inference.
-	draftMessages      int // Public draft tool exchanges excluded from the final phase.
+	draftMessages      int // Draft history to project as completed public tool exchanges.
 	ownerScope         uuid.UUID
+	ownerAliasScopes   []uuid.UUID
 	owner              string
 	turn               CopilotTurn
 	replay             uuid.UUID
@@ -173,7 +174,7 @@ func NewCopilotAutoRouter(turns *CopilotTurnLinks) *CopilotAutoRouter {
 // Plan can preview the format for an interceptor. Execution reuses the preview
 // while its parent is current and publishes it only after use succeeds.
 func (r *CopilotAutoRouter) Plan(
-	ctx context.Context, owner, credential, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+	ctx context.Context, owner, credential, sessionID string, catalog *copilot.Catalog, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	countOnly bool, preview *CopilotAutoPlan, commit bool, now func() time.Time,
 	selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error), use func(*CopilotAutoPlan, bool) error,
 ) error {
@@ -311,6 +312,18 @@ func (r *CopilotAutoRouter) Plan(
 		}
 		plan.parent, plan.requestKey = parent, requestKey
 		plan.owner, plan.ownerScope = owner, ownerScope
+		names := catalog.FusionAliases(tier)
+		if len(names) == 0 {
+			// Older dispatches only identify the name used to open this turn.
+			names = []string{thinking.ParseSuffix(PayloadRequestedModel(opts, req.Model)).ModelName}
+		}
+		for _, name := range names {
+			alias := strings.ToLower(strings.TrimSpace(name))
+			if alias == "" || copilot.ModelTier(alias) != "" {
+				continue
+			}
+			plan.ownerAliasScopes = append(plan.ownerAliasScopes, copilotOwnerScope(caller, sessionID, "alias:"+alias))
+		}
 	}
 	if !commit {
 		state.pending = plan
@@ -520,11 +533,13 @@ func (r *CopilotAutoRouter) ObserveDelivery(p *CopilotAutoPlan, turn CopilotTurn
 	owner := p.turn
 	owner.scope = p.ownerScope
 	r.turns.Observe(owner, format, root)
+	for _, aliasScope := range p.ownerAliasScopes {
+		owner.scope = aliasScope
+		r.turns.Observe(owner, format, root)
+	}
 }
 
-func (r *CopilotAutoRouter) ContinuationOwner(tier, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
-	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
-	scope := copilotOwnerScope(caller, sessionID, tier)
+func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
 	payload := req.Payload
 	if opts.SourceFormat == translator.FormatGemini {
 		var err error
@@ -537,8 +552,22 @@ func (r *CopilotAutoRouter) ContinuationOwner(tier, sessionID string, req clipro
 	if input.Initiator != "agent" && input.previous == "" {
 		return ""
 	}
-	if p := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); p != nil {
-		return p.owner
+	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	model = strings.ToLower(strings.TrimSpace(model))
+	base := thinking.ParseSuffix(model).ModelName
+	keys := []string{copilot.ModelTier(base)}
+	if keys[0] == "" {
+		// Home resolves a published base name before a literal suffixed alias.
+		keys[0] = "alias:" + base
+		if base != model {
+			keys = append(keys, "alias:"+model)
+		}
+	}
+	for _, key := range keys {
+		scope := copilotOwnerScope(caller, sessionID, key)
+		if p := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); p != nil {
+			return p.owner
+		}
 	}
 	return ""
 }

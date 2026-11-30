@@ -65,7 +65,7 @@ type FusionPlan struct {
 
 func (c *Catalog) fusionRoute(id string) (Route, bool) {
 	m, ok := c.models[id]
-	if !ok || reservedModel(id) || (len(m.Billing.RestrictedTo) != 0 && c.auto.accountPlan != "" && !slices.Contains(m.Billing.RestrictedTo, c.auto.accountPlan)) {
+	if !ok || reservedModel(id) || (len(m.Billing.RestrictedTo) != 0 && c.accountPlan != "" && !slices.Contains(m.Billing.RestrictedTo, c.accountPlan)) {
 		return Route{}, false
 	}
 	info := registry.LookupStaticModelInfoByChannel(id, Provider)
@@ -110,13 +110,11 @@ func SelectFusion(ctx context.Context, client *http.Client, base, token string, 
 		} else {
 			var status HTTPError
 			if errors.As(err, &status) {
-				switch status.Code {
-				case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+				if IsCredentialStatus(status.Code) {
 					return AutoSelection{}, status
-				case http.StatusServiceUnavailable:
-					if attempt == 0 {
-						continue
-					}
+				}
+				if status.Code == http.StatusServiceUnavailable && attempt == 0 {
+					continue
 				}
 			}
 		}

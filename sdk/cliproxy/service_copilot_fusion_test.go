@@ -67,13 +67,16 @@ func fusionTestPlan(w http.ResponseWriter, mode, pattern string, models ...strin
 	_, _ = w.Write(doc.Bytes())
 }
 
-func fusionChatReply(w http.ResponseWriter, c copilotAutoCall, text, callID string) {
+func fusionChatReply(w http.ResponseWriter, c copilotAutoCall, text, callID string, arguments ...string) {
 	doc := ojson.NewDocString(`{"id":"chat","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
 	_ = doc.Set("model", c.body.Get("model").String())
 	_ = doc.Set("choices.0.message.content", text)
 	if callID != "" {
 		_ = doc.SetRaw("choices.0.message.tool_calls", `[{"index":0,"type":"function","function":{"name":"lookup","arguments":"{}"}}]`)
 		_ = doc.Set("choices.0.message.tool_calls.0.id", callID)
+		if len(arguments) > 0 {
+			_ = doc.Set("choices.0.message.tool_calls.0.function.arguments", arguments[0])
+		}
 		_ = doc.Set("choices.0.finish_reason", "tool_calls")
 	}
 	if c.body.Get("stream").Bool() {
@@ -601,22 +604,41 @@ func TestCopilotFusionTiersAndRetries(t *testing.T) {
 }
 
 func TestCopilotFusionToolPhases(t *testing.T) {
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprint("stream=", stream), func(t *testing.T) {
+	const draftArgs = `{"item":"red","bin":2}`
+	const newArgs = `{"item":"blue","bin":2}`
+	const repeatedArgs = `{ "bin":2, "item":"red" }`
+	const escalate = `{"score":1,"rationale":"Check the other value"}`
+	for _, tc := range []struct {
+		name, pattern, verdict, args string
+		stream, repeat               bool
+	}{
+		{"new action", "cascade", escalate, newArgs, false, false},
+		{"streamed new action", "cascade", escalate, newArgs, true, false},
+		{"same action with new ID", "cascade", escalate, repeatedArgs, false, true},
+		{"streamed same action with new ID", "cascade", escalate, repeatedArgs, true, true},
+		{"revision requests new action", "critique", fusionRevise, newArgs, false, false},
+		{"revision repeats draft action", "critique", fusionRevise, repeatedArgs, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var calls []copilotAutoCall
 			h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
 				calls = append(calls, c)
 				switch len(calls) {
 				case 1:
-					fusionTestPlan(w, copilot.HydraFusion, "cascade", "solver", "reviewer", "editor")
+					fusionTestPlan(w, copilot.HydraFusion, tc.pattern, "solver", "reviewer", "editor")
 				case 2:
-					fusionChatReply(w, c, "hidden pre-tool draft", "draft-call")
+					fusionChatReply(w, c, "hidden pre-tool draft", "draft-call", draftArgs)
 				case 3:
 					fusionChatReply(w, c, fusionDraft, "")
 				case 4:
-					fusionChatReply(w, c, `{"score":1,"rationale":"Check the other value"}`, "")
+					fusionChatReply(w, c, tc.verdict, "")
 				case 5:
-					fusionChatReply(w, c, "", "edit-call")
+					msgs := c.body.Get("messages")
+					if msgs.Get(`#(tool_calls.0.id=="draft-call").tool_calls.0.function.name`).String() != "lookup" ||
+						msgs.Get(`#(tool_call_id=="draft-call").content`).String() != "Client observed value A" {
+						t.Error("repair did not receive the completed draft call and its tool result")
+					}
+					fusionChatReply(w, c, "", "edit-call", tc.args)
 				case 6:
 					fusionChatReply(w, c, fusionRepair, "")
 				default:
@@ -626,7 +648,7 @@ func TestCopilotFusionToolPhases(t *testing.T) {
 			h.addAccount("one")
 			h.addAccount("two")
 			h.manager.SetSelector(&coreauth.RoundRobinSelector{})
-			doc := fusionConversation(copilot.FusionHighModel, stream)
+			doc := fusionConversation(copilot.FusionHighModel, tc.stream)
 			run := func() *httptest.ResponseRecorder {
 				return h.request("/v1/chat/completions", "", "owner", "tools", "", doc.Bytes())
 			}
@@ -634,16 +656,26 @@ func TestCopilotFusionToolPhases(t *testing.T) {
 			if first.Code != 200 || !strings.Contains(first.Body.String(), "draft-call") || strings.Contains(first.Body.String(), "hidden pre-tool draft") || len(calls) != 2 {
 				t.Fatalf("draft tool %d %s (%d calls)", first.Code, first.Body, len(calls))
 			}
-			addResult := func(id, value string) {
-				_ = doc.Set("messages.-1", map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": id, "type": "function", "function": map[string]string{"name": "lookup", "arguments": "{}"}}}})
+			addResult := func(id, args, value string) {
+				_ = doc.Set("messages.-1", map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": id, "type": "function", "function": map[string]string{"name": "lookup", "arguments": args}}}})
 				_ = doc.Set("messages.-1", map[string]string{"role": "tool", "tool_call_id": id, "content": value})
 			}
-			addResult("draft-call", "Client observed value A")
+			addResult("draft-call", draftArgs, "Client observed value A")
 			second := run()
+			if tc.repeat {
+				if second.Code != 200 || fusionChatAnswer(t, second, tc.stream) != fusionDraft || strings.Contains(second.Body.String(), "edit-call") || len(calls) != 5 {
+					t.Fatalf("repeated action escaped or lost the completed draft: %d %s (%d calls)", second.Code, second.Body, len(calls))
+				}
+				retry := run()
+				if retry.Body.String() != second.Body.String() || len(calls) != 5 {
+					t.Fatal("retry executed the tool round again or changed the answer")
+				}
+				return
+			}
 			if second.Code != 200 || !strings.Contains(second.Body.String(), "edit-call") || strings.Contains(second.Body.String(), "draft-call") || len(calls) != 5 {
 				t.Fatalf("repair tool %d %s (%d calls)", second.Code, second.Body, len(calls))
 			}
-			addResult("edit-call", "Client observed value B")
+			addResult("edit-call", tc.args, "Client observed value B")
 			last := run()
 			if last.Code != 200 || !strings.Contains(last.Body.String(), fusionRepair) || len(calls) != 6 {
 				t.Fatalf("final continuation %d %s (%d calls)", last.Code, last.Body, len(calls))
@@ -656,7 +688,7 @@ func TestCopilotFusionToolPhases(t *testing.T) {
 			if !strings.Contains(calls[3].body.Get("messages.1.content").String(), "Client observed value A") {
 				t.Fatal("missing client evidence")
 			}
-			if msgs := calls[5].body.Get("messages").Array(); len(msgs) != 8 || msgs[5].Get("content").String() != calls[4].body.Get("messages.5.content").String() || msgs[6].Get("tool_calls.0.id").String() != "edit-call" || msgs[7].Get("content").String() != "Client observed value B" {
+			if msgs := calls[5].body.Get("messages").Array(); len(msgs) != 10 || msgs[5].Get("content").String() != calls[4].body.Get("messages.5.content").String() || msgs[8].Get("tool_calls.0.id").String() != "edit-call" || msgs[9].Get("content").String() != "Client observed value B" {
 				t.Fatalf("resumed wrong history: %s", calls[5].body.Get("messages"))
 			}
 		})

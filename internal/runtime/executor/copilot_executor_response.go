@@ -7,11 +7,13 @@ import (
 	"net/http"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -153,7 +155,13 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 func (e *CopilotExecutor) copilotUsageReporter(ctx context.Context, auth *cliproxyauth.Auth, requestedModel string, prepared copilotPreparedRequest) *helps.UsageReporter {
 	model := thinking.ParseSuffix(requestedModel).ModelName
 	if prepared.auto != nil {
-		model = prepared.route.Info.ID
+		physical := prepared.route.Info.ID
+		if home := usage.HomeSelectionFromContext(ctx); home != nil {
+			home.ResultModel = model
+			ctx = usage.WithHomeSelection(ctx, *home)
+			physical = copilot.ModelPrefix + physical
+		}
+		model = physical
 	}
 	return helps.NewExecutorUsageReporter(ctx, e, model, auth)
 }
