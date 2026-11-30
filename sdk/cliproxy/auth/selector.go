@@ -2354,7 +2354,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return nil, err
 		}
 		preserveBinding := s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
-		auth, advice, errBinding := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, &reservation, preserveBinding)
+		// Cached auth not available: prefer another login of its account, else keep the binding
+		// through a transient outage, else let the binding advisors replace it.
+		auth, advice, errBinding := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, cachedAuthID, &reservation, preserveBinding)
 		if errBinding != nil {
 			return nil, errBinding
 		}
@@ -2510,7 +2512,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				return nil, errBound
 			}
 			if !isSubagent && !isFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
-				auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+				auth, err := s.pickFailover(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, cachedAuthID, &reservation)
 				if err != nil {
 					return nil, err
 				}
@@ -2724,7 +2726,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			}
 		}
 	}
-	auth, advice, err := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, &reservation, false)
+	auth, advice, err := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failedOverFromAuthID, &reservation, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3340,7 +3342,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 	fallbackAuths := highestPriorityAuths(available)
-	auth, advice, errPick := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, reservation, preservedAuthID != "")
+	auth, advice, errPick := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failedOverFromAuthID, reservation, preservedAuthID != "")
 	if errPick != nil {
 		return nil, true, errPick
 	}

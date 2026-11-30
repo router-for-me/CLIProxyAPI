@@ -364,3 +364,56 @@ func TestClaudeAccountGroupingModelLevelCooling(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeAccountGroupingSessionFailover(t *testing.T) {
+	for _, rebindOn := range []string{SessionAffinityRebindOnAny, SessionAffinityRebindOnQuota} {
+		t.Run(rebindOn, func(t *testing.T) {
+			affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &RoundRobinSelector{},
+				TTL:      time.Hour,
+				RebindOn: rebindOn,
+			})
+			defer affinity.Stop()
+			manager, pool := newAccountGroupManager(t, affinity)
+			session := cliproxyexecutor.Options{Metadata: map[string]any{
+				cliproxyexecutor.DerivedSessionIDMetadataKey: "account-group-session",
+			}}
+			pick := func() string {
+				t.Helper()
+				auth, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, session, nil)
+				if errPick != nil {
+					t.Fatalf("pick: %v", errPick)
+				}
+				return auth.ID
+			}
+
+			if got := pick(); got != pool.aPrimary {
+				t.Fatalf("cold binding = %q, want account A's primary %q", got, pool.aPrimary)
+			}
+			// Other sessions rotating through the pool do not move a bound session.
+			for range 3 {
+				if _, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, cliproxyexecutor.Options{}, nil); errPick != nil {
+					t.Fatalf("unbound pick: %v", errPick)
+				}
+				if got := pick(); got != pool.aPrimary {
+					t.Fatalf("bound session moved to %q while its login %q was available", got, pool.aPrimary)
+				}
+			}
+
+			// The bound login becomes unavailable for a reason that does not cool its
+			// siblings: the session fails over to the same account's standby, not to
+			// whichever account the round-robin cursor reaches next.
+			markAccountGroupFailure(manager, pool.aPrimary, http.StatusInternalServerError, false, accountGroupTestModel)
+			assertAccountGroupBlocked(t, manager, pool.aStandby, accountGroupTestModel, false)
+			if got := pick(); got != pool.aStandby {
+				t.Fatalf("failover from unavailable %q = %q, want the same account's standby %q", pool.aPrimary, got, pool.aStandby)
+			}
+
+			// A quota 429 cools the whole account, so the session leaves it.
+			markAccountGroupQuota(manager, pool.aStandby, true, accountGroupTestModel, time.Hour)
+			if got := pick(); got != pool.bPrimary && got != pool.single {
+				t.Fatalf("failover from a quota-exhausted account = %q, want another account", got)
+			}
+		})
+	}
+}
