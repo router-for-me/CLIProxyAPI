@@ -1939,14 +1939,27 @@ func antigravityRequestedMaxOutputTokensDoc(doc *ojson.Doc) (int, bool) {
 // Background and control-plane calls (OAuth refresh, credits query, model
 // discovery, loadCodeAssist) deliberately bypass it.
 func (e *AntigravityExecutor) doPacedAntigravity(ctx context.Context, auth *cliproxyauth.Auth, client *http.Client, req *http.Request) (*http.Response, error) {
-	if e != nil && e.cfg != nil && e.cfg.Antigravity.RateLimit.RPM > 0 && auth != nil {
-		acquire := helps.AcquireAntigravityPace
-		if e.paceAcquire != nil {
-			acquire = e.paceAcquire
-		}
-		if errPace := acquire(ctx, auth.ID, e.cfg.Antigravity.RateLimit.RPM); errPace != nil {
-			return nil, errPace
-		}
+	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
+		return nil, errPace
+	}
+	// Requests can wait in the pacing queue for a while; a TOS pause armed in the
+	// meantime must also stop the ones already queued. The unused token goes back.
+	if auth != nil && antigravityInTOSPause(e.cfg, auth) {
+		helps.RefundAntigravityPace(auth.ID)
+		return nil, newAntigravityTOSPauseStatusErr()
 	}
 	return client.Do(req)
+}
+
+// acquireAntigravityPace waits for the credential's pacing budget. With pacing
+// disabled (rpm <= 0) it only releases waiters left over from a previous rate.
+func (e *AntigravityExecutor) acquireAntigravityPace(ctx context.Context, auth *cliproxyauth.Auth) error {
+	if e == nil || e.cfg == nil || auth == nil {
+		return nil
+	}
+	acquire := helps.AcquireAntigravityPace
+	if e.paceAcquire != nil {
+		acquire = e.paceAcquire
+	}
+	return acquire(ctx, auth.ID, e.cfg.Antigravity.RateLimit.RPM)
 }

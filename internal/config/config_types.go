@@ -295,6 +295,8 @@ type AntigravityConfig struct {
 	// RateLimit paces client-driven upstream requests per Antigravity credential.
 	// Zero (default) disables pacing. Background and control-plane calls (OAuth
 	// refresh, credits query, model discovery, loadCodeAssist) are not paced.
+	// The budget is enforced inside this process; runtimes that share credentials
+	// through CLIProxyAPIHome each apply it independently.
 	RateLimit AntigravityRateLimitConfig `yaml:"rate-limit,omitempty" json:"rate-limit,omitempty"`
 
 	// TOSPauseWindow controls the pool-wide protective pause armed after the first

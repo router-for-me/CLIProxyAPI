@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 )
@@ -319,5 +320,32 @@ func TestAntigravityNewV1InternalSchemaFieldsPreserved(t *testing.T) {
 	}
 	if got := ojson.GetBytes(out, "request.preambleConfig.mode").String(); got != "SHARED" {
 		t.Fatalf("preambleConfig lost: %s", out)
+	}
+}
+
+func TestAntigravityGroundingRewriteURIDrawsFromPacingBudget(t *testing.T) {
+	const redirectURL = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/pace-token"
+	var sends atomic.Int32
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+		sends.Add(1)
+		return nil, io.EOF
+	}))
+	cfg := &config.Config{}
+	cfg.Antigravity.RateLimit.RPM = 1
+	auth := &cliproxyauth.Auth{ID: "grounding-pace-auth", Provider: "antigravity"}
+
+	got := resolveAntigravityGroundingURLViaRewriteURI(ctx, cfg, auth, "https://example.invalid", "token", redirectURL)
+	if got != redirectURL {
+		t.Fatalf("failed rewrite must return the raw URL, got %q", got)
+	}
+	if sends.Load() != 1 {
+		t.Fatalf("rewriteUri sends = %d, want 1", sends.Load())
+	}
+	p := antigravityPacers.get(auth.ID, 1)
+	p.mu.Lock()
+	tokens := p.tokens
+	p.mu.Unlock()
+	if tokens >= 0.5 {
+		t.Fatalf("rewriteUri must consume a pacing token, bucket holds %v", tokens)
 	}
 }

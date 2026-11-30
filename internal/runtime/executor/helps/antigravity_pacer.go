@@ -59,6 +59,34 @@ func (r *pacerRegistry) get(authID string, rpm int) *antigravityPacer {
 	return p
 }
 
+// disable drains and releases the pacer of authID, if any, when pacing is turned
+// off by a config reload, so queued waiters are not left on the old rate while
+// new requests bypass the queue.
+func (r *pacerRegistry) disable(authID string) {
+	if authID == "" {
+		return
+	}
+	r.mu.Lock()
+	p := r.pacers[authID]
+	r.mu.Unlock()
+	if p != nil {
+		p.drain()
+	}
+}
+
+// refund returns one token to the pacer of authID, if any.
+func (r *pacerRegistry) refund(authID string) {
+	if authID == "" {
+		return
+	}
+	r.mu.Lock()
+	p := r.pacers[authID]
+	r.mu.Unlock()
+	if p != nil {
+		p.refund()
+	}
+}
+
 // antigravityPacer is a FIFO token bucket. Waiters are served in arrival order
 // as tokens refill; a waiter that gives up (context cancelled) leaves the queue,
 // so later waiters move forward instead of inheriting a slot that will never be
@@ -175,6 +203,33 @@ func (p *antigravityPacer) dispatchLocked() {
 	})
 }
 
+// drain grants every queued waiter immediately and refills the bucket. It is used
+// when pacing is disabled so no request stays queued at the former rate.
+func (p *antigravityPacer) drain() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopTimerLocked()
+	for _, w := range p.queue {
+		w.granted = true
+		close(w.ready)
+	}
+	p.queue = nil
+	p.tokens = p.burst
+	p.last = p.clock.Now()
+}
+
+// refund returns one unused token to the bucket (for example when a granted
+// request is rejected locally before it is sent) and serves the next waiter.
+func (p *antigravityPacer) refund() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tokens++
+	if p.tokens > p.burst {
+		p.tokens = p.burst
+	}
+	p.dispatchLocked()
+}
+
 func (p *antigravityPacer) queueLen() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -219,8 +274,19 @@ func (p *antigravityPacer) acquire(ctx context.Context) error {
 	p.dispatchLocked()
 	p.mu.Unlock()
 
+	return p.waitGranted(ctx, w)
+}
+
+// waitGranted waits for w to be granted a token or for ctx to end. When both are
+// ready at once, cancellation wins: the already-granted token is returned to the
+// bucket instead of being spent on a request that will not be sent.
+func (p *antigravityPacer) waitGranted(ctx context.Context, w *pacerWaiter) error {
 	select {
 	case <-w.ready:
+		if errCtx := ctx.Err(); errCtx != nil {
+			p.cancelWaiter(w)
+			return errCtx
+		}
 		return nil
 	case <-ctx.Done():
 		p.cancelWaiter(w)
@@ -234,6 +300,12 @@ func (p *antigravityPacer) acquire(ctx context.Context) error {
 // return is ctx.Err(), which callers treat as request-scoped rather than a
 // credential failure.
 func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
+	if rpm <= 0 {
+		// Pacing was disabled (possibly by a reload): release any waiters queued
+		// under the former rate.
+		antigravityPacers.disable(authID)
+		return nil
+	}
 	p := antigravityPacers.get(authID, rpm)
 	if p == nil {
 		return nil
@@ -242,4 +314,11 @@ func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
 		ctx = context.Background()
 	}
 	return p.acquire(ctx)
+}
+
+// RefundAntigravityPace returns one token to the credential's pacer. It is used
+// when a request that already acquired a token is rejected locally before any
+// upstream send, so it does not consume budget.
+func RefundAntigravityPace(authID string) {
+	antigravityPacers.refund(authID)
 }

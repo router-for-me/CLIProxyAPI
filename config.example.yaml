@@ -1333,6 +1333,8 @@ oauth:
       #                               # FIFO order when over the rate (a cancelled request leaves the queue). Requests
       #                               # rejected locally (validation, TOS pause) never wait. NOT paced: background and
       #                               # control-plane calls (OAuth refresh, credits query, model discovery, loadCodeAssist).
+      #                               # The budget is per CPA process: runtimes sharing credentials through
+      #                               # CLIProxyAPIHome each apply it independently (no distributed coordination).
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

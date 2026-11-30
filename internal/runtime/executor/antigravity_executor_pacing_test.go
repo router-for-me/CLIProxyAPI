@@ -148,3 +148,56 @@ func TestAntigravityPacingHttpRequestIsPaced(t *testing.T) {
 		t.Fatalf("hits=%d tokens=%d, want 1 and 1", f.hits.Load(), f.tokens.Load())
 	}
 }
+
+func TestAntigravityPacingRechecksTOSPauseAfterWaiting(t *testing.T) {
+	f := newPacingFixture(t, 30, pacingOK)
+	auth := newIssue7882Auth("pacing-tos-after-wait", f.server.URL)
+	t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+	// A TOS pause armed while the request waited in the pacing queue must stop it
+	// before the send.
+	f.exec.paceAcquire = func(ctx context.Context, authID string, _ int) error {
+		markAntigravityTOSPause(f.cfg, auth)
+		return nil
+	}
+	_, errExec := f.exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-3-flash",
+		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
+	if errExec == nil {
+		t.Fatal("Execute() error = nil, want TOS pause error")
+	}
+	if f.hits.Load() != 0 {
+		t.Fatalf("hits = %d, want 0: a paused pool must not be contacted by queued requests", f.hits.Load())
+	}
+}
+
+func TestAntigravityPacingHttpRequestPreparesTokenAfterWaiting(t *testing.T) {
+	var sawAuth atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	cfg := newIssue7882PooledConfig("1h", false)
+	cfg.Antigravity.RateLimit.RPM = 30
+	exec := NewAntigravityExecutor(cfg)
+	auth := newIssue7882Auth("pacing-http-token", server.URL)
+	t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+	// The credential gets a newer token while the request waits for its permit.
+	exec.paceAcquire = func(ctx context.Context, authID string, _ int) error {
+		auth.Metadata["access_token"] = "token-after-wait"
+		return nil
+	}
+	req, errReq := http.NewRequest(http.MethodPost, server.URL+"/v1internal:fetchUserInfo", nil)
+	if errReq != nil {
+		t.Fatalf("NewRequest() error = %v", errReq)
+	}
+	resp, errDo := exec.HttpRequest(context.Background(), auth, req)
+	if errDo != nil {
+		t.Fatalf("HttpRequest() error = %v", errDo)
+	}
+	_ = resp.Body.Close()
+	if got, _ := sawAuth.Load().(string); got != "Bearer token-after-wait" {
+		t.Fatalf("Authorization = %q, want the token read after the pacing wait", got)
+	}
+}

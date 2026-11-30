@@ -268,3 +268,62 @@ func TestPacerRPMChangeWithQueuedWaiter(t *testing.T) {
 		t.Fatalf("waiter must be served under the new rate: %v", err)
 	}
 }
+
+func TestPacerCancellationWinsWhenGrantAndCancelRace(t *testing.T) {
+	clock := newFakePacerClock()
+	p := newAntigravityPacer(clock, 1)
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A waiter whose token was granted at the same instant its context ended:
+	// both select arms are ready. Cancellation must win and the token must return.
+	w := &pacerWaiter{ready: make(chan struct{}), granted: true}
+	close(w.ready)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.waitGranted(ctx, w); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitGranted() = %v, want context.Canceled", err)
+	}
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatalf("token granted to a cancelled waiter must be reusable: %v", err)
+	}
+}
+
+func TestPacerRegistryDisableDrainsQueuedWaiters(t *testing.T) {
+	clock := newFakePacerClock()
+	r := newPacerRegistry(clock)
+	p := r.get("a", 1)
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := startAcquire(context.Background(), p)
+	waitQueued(p, 1)
+	// Pacing is disabled by a reload: the queued waiter must be released at once,
+	// without any clock advance, instead of waiting out the former rate.
+	r.disable("a")
+	if err := <-done; err != nil {
+		t.Fatalf("drained waiter must succeed, got %v", err)
+	}
+	if p.queueLen() != 0 {
+		t.Fatalf("queue length after drain = %d, want 0", p.queueLen())
+	}
+	if clock.liveTimers() != 0 {
+		t.Fatal("drain must stop the pending timer")
+	}
+}
+
+func TestPacerRefundReturnsTokenAndServesNextWaiter(t *testing.T) {
+	clock := newFakePacerClock()
+	r := newPacerRegistry(clock)
+	p := r.get("a", 1)
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := startAcquire(context.Background(), p)
+	waitQueued(p, 1)
+	r.refund("a")
+	if err := <-done; err != nil {
+		t.Fatalf("refunded token must serve the queued waiter, got %v", err)
+	}
+	r.refund("unknown") // no pacer for the credential: must be a no-op
+}

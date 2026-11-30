@@ -1139,6 +1139,17 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if antigravityInTOSPause(e.cfg, auth) {
 		return nil, newAntigravityTOSPauseStatusErr()
 	}
+	// Pace before the access token is prepared: a queued request must not carry a
+	// token that expired while it waited, and HttpRequest has no 401 refresh retry.
+	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
+		return nil, errPace
+	}
+	if antigravityInTOSPause(e.cfg, auth) {
+		if auth != nil {
+			helps.RefundAntigravityPace(auth.ID)
+		}
+		return nil, newAntigravityTOSPauseStatusErr()
+	}
 	httpReq := req.WithContext(ctx)
 
 	// Connection management is a Request field, not a header, so the header
@@ -1189,7 +1200,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
-	return e.doPacedAntigravity(ctx, auth, httpClient, httpReq)
+	return httpClient.Do(httpReq)
 }
 
 func installAntigravityHTTPRequestRedirectPolicy(client *http.Client, attrs map[string]string) {
