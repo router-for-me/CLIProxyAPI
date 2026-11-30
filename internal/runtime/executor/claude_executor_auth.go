@@ -2,12 +2,16 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -161,9 +165,32 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if refreshToken == "" {
 		return auth, nil
 	}
+	accessToken := claudeauth.ReadMetadataString(&auth.Metadata, "access_token")
+	if accessToken == "" {
+		accessToken = claudeauth.ReadMetadataString(&auth.Metadata, "accessToken")
+	}
 	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
+	if e.cfg == nil || strings.TrimSpace(e.cfg.AuthDir) == "" {
+		if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+			svc.SetRefreshJournal(&codexauth.FileRefreshJournal{Dir: filepath.Dir(path)})
+		}
+	}
+	if store := sdkauth.GetTokenStore(); store != nil {
+		if _, isFileStore := store.(*sdkauth.FileTokenStore); !isFileStore {
+			if journal, okJournal := store.(codexauth.RefreshJournal); okJournal {
+				svc.SetRefreshJournal(journal)
+			}
+		}
+	}
+	td, err := svc.RefreshTokensForCredential(ctx, refreshToken, accessToken, 3)
 	if err != nil {
+		// Another instance holds the claim for this grant. While the current access
+		// token still works, wait for its receipt instead of reporting a recovery
+		// state; once the token has expired, a stuck claim must become visible.
+		var outcome *codexauth.RefreshOutcomeUnknownError
+		if errors.As(err, &outcome) && outcome.Stage == "pending" && auth.HasValidAccessToken(time.Now()) {
+			return nil, fmt.Errorf("%w: refresh in progress on another instance", claudeauth.ErrClaudeRefreshDeferred)
+		}
 		return nil, err
 	}
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
