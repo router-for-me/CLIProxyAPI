@@ -66,9 +66,21 @@ func newRawPathExecutor(serverURL string) (*OpenAICompatExecutor, *cliproxyauth.
 	return exec, auth
 }
 
-func rawPathOpts(path string) cliproxyexecutor.Options {
+// rawPathOpts builds options for a plugin data-plane request whose route
+// declared upstreamPath. Only plugin data-plane requests carry
+// PluginUpstreamPathMetadataKey; the inbound request path is irrelevant.
+func rawPathOpts(upstreamPath string) cliproxyexecutor.Options {
 	return cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FromString("openai"),
+		Metadata:     map[string]any{cliproxyexecutor.PluginUpstreamPathMetadataKey: upstreamPath},
+	}
+}
+
+// nativePathOpts builds options for a native (non plugin data-plane) request:
+// it carries only the inbound request path.
+func nativePathOpts(format, path string) cliproxyexecutor.Options {
+	return cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString(format),
 		Metadata:     map[string]any{cliproxyexecutor.RequestPathMetadataKey: path},
 	}
 }
@@ -88,31 +100,38 @@ func TestOpenAICompatRawPath_Passthrough(t *testing.T) {
 	}{
 		{
 			name:     "embeddings",
-			path:     "/v1/embeddings",
+			path:     "/embeddings",
 			wantPath: "/v1/embeddings",
 			payload:  `{"model":"upstream-model",  "input":["hello"],"encoding_format":"float"}`,
 			respond:  `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":3,"total_tokens":3}}`,
 		},
 		{
 			name:     "rerank",
-			path:     "/v1/rerank",
+			path:     "/rerank",
 			wantPath: "/v1/rerank",
 			payload:  `{"model":"upstream-model","query":"q","documents":["a","b"],"top_n":2,"max_tokens":100}`,
 			respond:  `{"id":"r1","results":[{"index":1,"relevance_score":0.9}]}`,
 		},
 		{
 			name:     "audio transcriptions",
-			path:     "/v1/audio/transcriptions",
+			path:     "/audio/transcriptions",
 			wantPath: "/v1/audio/transcriptions",
 			payload:  `{"model":"upstream-model","file":"abc","language":"en"}`,
 			respond:  `{"text":"hello world"}`,
 		},
 		{
 			name:     "arbitrary plugin path",
-			path:     "/v1/acme/thing",
+			path:     "/acme/thing",
 			wantPath: "/v1/acme/thing",
 			payload:  `{"x":1}`,
 			respond:  `{"ok":true}`,
+		},
+		{
+			name:     "arbitrary upstream path outside v1",
+			path:     "/v2/infer",
+			wantPath: "/v1/v2/infer",
+			payload:  `{"model":"upstream-model","inputs":"x"}`,
+			respond:  `{"outputs":[1]}`,
 		},
 	}
 	for _, tc := range cases {
@@ -223,7 +242,7 @@ func TestOpenAICompatRawPath_ResolvesModelAlias(t *testing.T) {
 			if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 				Model:   tc.model,
 				Payload: []byte(tc.payload),
-			}, rawPathOpts("/v1/embeddings")); err != nil {
+			}, rawPathOpts("/embeddings")); err != nil {
 				t.Fatalf("Execute error: %v", err)
 			}
 			if capture.path != "/v1/embeddings" {
@@ -242,7 +261,7 @@ func TestOpenAICompatRawPath_ForwardsQueryAndContentType(t *testing.T) {
 	server, capture := newRawPathServer(t, &status, &respond)
 	exec, auth := newRawPathExecutor(server.URL)
 
-	opts := rawPathOpts("/v1/audio/transcriptions")
+	opts := rawPathOpts("/audio/transcriptions")
 	opts.Query = url.Values{"foo": {"bar"}}
 	opts.Headers = http.Header{"Content-Type": {"multipart/form-data; boundary=xyz"}}
 	payload := []byte("--xyz\r\nraw\r\n--xyz--\r\n")
@@ -269,7 +288,7 @@ func TestOpenAICompatRawPath_NativeChatStillTranslated(t *testing.T) {
 	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "upstream-model",
 		Payload: []byte(`{"model":"client-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":50}`),
-	}, rawPathOpts("/v1/chat/completions"))
+	}, nativePathOpts("openai", "/v1/chat/completions"))
 	if err != nil {
 		t.Fatalf("Execute error: %v", err)
 	}
@@ -296,7 +315,7 @@ func TestOpenAICompatRawPath_Upstream429PreservesStatusAndBody(t *testing.T) {
 	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "upstream-model",
 		Payload: []byte(`{"model":"client-alias","query":"q","documents":["a"]}`),
-	}, rawPathOpts("/v1/rerank"))
+	}, rawPathOpts("/rerank"))
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -314,7 +333,7 @@ func TestOpenAICompatRawPath_MissingBaseURL(t *testing.T) {
 	_, err := exec.Execute(context.Background(), &cliproxyauth.Auth{Provider: "openai-compatibility"}, cliproxyexecutor.Request{
 		Model:   "m",
 		Payload: []byte(`{}`),
-	}, rawPathOpts("/v1/embeddings"))
+	}, rawPathOpts("/embeddings"))
 	var se interface{ StatusCode() int }
 	if !errors.As(err, &se) || se.StatusCode() != http.StatusUnauthorized {
 		t.Fatalf("err = %v, want 401", err)
@@ -327,7 +346,7 @@ func TestOpenAICompatRawPath_ExecuteStreamRejected(t *testing.T) {
 	server, capture := newRawPathServer(t, &status, &respond)
 	exec, auth := newRawPathExecutor(server.URL)
 
-	opts := rawPathOpts("/v1/embeddings")
+	opts := rawPathOpts("/embeddings")
 	opts.Stream = true
 	_, err := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "upstream-model",
@@ -348,7 +367,7 @@ func TestOpenAICompatRawPath_ExecuteStreamWithStreamTrueNeverHitsChat(t *testing
 	server, capture := newRawPathServer(t, &status, &respond)
 	exec, auth := newRawPathExecutor(server.URL)
 
-	opts := rawPathOpts("/v1/audio/transcriptions")
+	opts := rawPathOpts("/audio/transcriptions")
 	opts.Stream = true
 	result, err := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "upstream-model",
@@ -372,7 +391,7 @@ func TestOpenAICompatRawPath_UnsafeEndpointNeverSendsCredentials(t *testing.T) {
 	server, capture := newRawPathServer(t, &status, &respond)
 	exec, auth := newRawPathExecutor(server.URL)
 
-	for _, path := range []string{"/v1@evil.com/x", "/v1foo", "/v1//x", "/v1/%2f..%2f", "/v1/a/../b"} {
+	for _, path := range []string{"@evil.com/x", "/@evil.com/x", "//evil.com/x", "/%2f..%2f", "/a/../b", "/a\\b", "/a\x00b", "embeddings"} {
 		*capture = rawPathCapture{}
 		_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 			Model:   "upstream-model",
@@ -410,82 +429,96 @@ func TestOpenAICompatRawPath_VerifyURLRejectsHostChange(t *testing.T) {
 
 func TestOpenAICompatRawPath_EndpointPath(t *testing.T) {
 	cases := []struct {
-		name   string
-		format string
-		path   string
-		want   string
+		name     string
+		format   string
+		upstream any
+		want     string
 	}{
+		{"absent", "openai", nil, ""},
 		{"empty", "openai", "", ""},
-		{"image generations untouched", "openai-image", "/v1/images/generations", ""},
-		{"image edits untouched", "openai-image", "/v1/images/edits", ""},
-		{"image default untouched", "openai-image", "/v1/whatever", ""},
-		{"chat v1", "openai", "/v1/chat/completions", ""},
-		{"chat", "openai", "/chat/completions", ""},
-		{"completions v1", "openai", "/v1/completions", ""},
-		{"completions", "openai", "/completions", ""},
-		{"responses v1", "openai", "/v1/responses", ""},
-		{"responses", "openai", "/responses", ""},
-		{"responses compact v1", "openai", "/v1/responses/compact", ""},
-		{"responses compact", "openai", "/responses/compact", ""},
-		{"messages v1", "claude", "/v1/messages", ""},
-		{"messages", "claude", "/messages", ""},
-		{"interactions v1", "openai", "/v1/interactions", ""},
-		{"interactions", "openai", "/interactions", ""},
-		{"chat trailing slash", "openai", "/v1/chat/completions/", ""},
-		{"chat with query", "openai", "/v1/chat/completions?x=1", ""},
-		{"gemini beta", "gemini", "/v1beta/models/foo:generateContent", ""},
-		{"embeddings", "openai", "/v1/embeddings", "/embeddings"},
-		{"embeddings query", "openai", "/v1/embeddings?x=1", "/embeddings"},
-		{"embeddings fragment", "openai", "/v1/embeddings#frag", "/embeddings"},
-		{"rerank", "openai", "/v1/rerank", "/rerank"},
-		{"audio trailing slash", "openai", "/v1/audio/transcriptions/", "/audio/transcriptions"},
-		{"plugin path", "openai", "/v1/acme/thing", "/acme/thing"},
-		{"no v1 prefix is not raw", "openai", "/embeddings", ""},
-		{"codex direct responses", "openai-response", "/backend-api/codex/responses", ""},
-		{"codex direct compact", "openai-response", "/backend-api/codex/responses/compact", ""},
-		{"codex direct alpha search", "openai", "/backend-api/codex/alpha/search", ""},
-		{"muse-code search", "openai", "/muse-code/search", ""},
-		{"muse-code browser_open", "openai", "/muse-code/browser_open", ""},
-		{"muse-code models", "openai", "/muse-code/models", ""},
-		{"muse-code config", "openai", "/muse-code/config", ""},
-		{"openai/v1 videos", "openai", "/openai/v1/videos", ""},
-		{"openai/v1 videos content", "openai", "/openai/v1/videos/:video_id/content", ""},
-		{"v1 videos", "openai", "/v1/videos", ""},
-		{"v1 videos generations", "openai", "/v1/videos/generations", ""},
-		{"v1 videos edits", "openai", "/v1/videos/edits", ""},
-		{"v1 videos extensions", "openai", "/v1/videos/extensions", ""},
-		{"v1 videos retrieve", "openai", "/v1/videos/:request_id", ""},
-		{"v1 audio speech", "openai", "/v1/audio/speech", ""},
-		{"v1 tts", "openai", "/v1/tts", ""},
-		{"v1 alpha search", "openai", "/v1/alpha/search", ""},
-		{"v1 live", "openai", "/v1/live", ""},
-		{"v1 messages count_tokens", "claude", "/v1/messages/count_tokens", ""},
-		{"v1 images generations non-image format", "openai", "/v1/images/generations", ""},
-		{"v1 images edits non-image format", "openai", "/v1/images/edits", ""},
-		{"v1beta models", "gemini", "/v1beta/models/foo:generateContent", ""},
-		{"bare v1", "openai", "/v1", ""},
-		{"bare v1 slash", "openai", "/v1/", ""},
-		{"v1foo", "openai", "/v1foo", ""},
-		{"v1foo bar", "openai", "/v1foo/bar", ""},
-		{"host injection", "openai", "/v1@evil.com/x", ""},
-		{"host injection after slash", "openai", "/v1/@evil.com/x", ""},
-		{"double slash", "openai", "/v1//x", ""},
-		{"double slash host", "openai", "/v1//evil.com/x", ""},
-		{"encoded traversal", "openai", "/v1/%2f..%2f", ""},
-		{"percent", "openai", "/v1/a%20b", ""},
-		{"dot dot segment", "openai", "/v1/a/../b", ""},
-		{"backslash", "openai", "/v1/a\\b", ""},
-		{"control char", "openai", "/v1/a\x00b", ""},
-		{"newline", "openai", "/v1/a\nb", ""},
+		{"non-string", "openai", 42, ""},
+		{"embeddings", "openai", "/embeddings", "/embeddings"},
+		{"rerank", "openai", "/rerank", "/rerank"},
+		{"arbitrary v2", "openai", "/v2/infer", "/v2/infer"},
+		{"keeps v1 verbatim", "openai", "/v1/embeddings", "/v1/embeddings"},
+		{"native-looking name is still honoured", "openai", "/chat/completions", "/chat/completions"},
+		{"trimmed", "openai", "  /embeddings  ", "/embeddings"},
+		{"image format ignores key", "openai-image", "/embeddings", ""},
+		{"missing leading slash", "openai", "embeddings", ""},
+		{"host injection", "openai", "@evil.com/x", ""},
+		{"host injection after slash", "openai", "/@evil.com/x", ""},
+		{"double slash", "openai", "//x", ""},
+		{"double slash host", "openai", "//evil.com/x", ""},
+		{"encoded traversal", "openai", "/%2f..%2f", ""},
+		{"percent", "openai", "/a%20b", ""},
+		{"dot dot segment", "openai", "/a/../b", ""},
+		{"backslash", "openai", "/a\\b", ""},
+		{"control char", "openai", "/a\x00b", ""},
+		{"newline", "openai", "/a\nb", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := cliproxyexecutor.Options{
 				SourceFormat: sdktranslator.FromString(tc.format),
-				Metadata:     map[string]any{cliproxyexecutor.RequestPathMetadataKey: tc.path},
+				Metadata:     map[string]any{},
+			}
+			if tc.upstream != nil {
+				opts.Metadata[cliproxyexecutor.PluginUpstreamPathMetadataKey] = tc.upstream
 			}
 			if got := openAICompatRawEndpointPath(opts); got != tc.want {
-				t.Fatalf("openAICompatRawEndpointPath(%q) = %q, want %q", tc.path, got, tc.want)
+				t.Fatalf("openAICompatRawEndpointPath(%v) = %q, want %q", tc.upstream, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestOpenAICompatRawPath_NativePathsNeverRaw proves that, without the plugin
+// data-plane metadata key, no inbound request path - including /v1/* paths that
+// the old prefix heuristic treated as raw - is ever proxied raw.
+func TestOpenAICompatRawPath_NativePathsNeverRaw(t *testing.T) {
+	paths := []struct{ format, path string }{
+		{"openai", "/v1/embeddings"},
+		{"openai", "/v1/rerank"},
+		{"openai", "/v1/acme/thing"},
+		{"openai", "/v1/chat/completions"},
+		{"openai", "/v1/completions"},
+		{"openai-response", "/v1/responses"},
+		{"openai-response", "/backend-api/codex/responses"},
+		{"openai-response", "/backend-api/codex/responses/compact"},
+		{"openai", "/backend-api/codex/alpha/search"},
+		{"openai", "/muse-code/search"},
+		{"openai", "/muse-code/browser_open"},
+		{"openai", "/openai/v1/videos"},
+		{"claude", "/v1/messages"},
+		{"gemini", "/v1beta/models/foo:generateContent"},
+	}
+	for _, tc := range paths {
+		if got := openAICompatRawEndpointPath(nativePathOpts(tc.format, tc.path)); got != "" {
+			t.Fatalf("native path %q resolved raw endpoint %q, want none", tc.path, got)
+		}
+	}
+}
+
+func TestOpenAICompatRawPath_NativeRoutesUseTranslationPath(t *testing.T) {
+	status := http.StatusOK
+	respond := `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	exec, auth := newRawPathExecutor(server.URL)
+
+	for _, path := range []string{"/backend-api/codex/responses", "/muse-code/search", "/v1/chat/completions", "/v1/embeddings"} {
+		t.Run(path, func(t *testing.T) {
+			*capture = rawPathCapture{}
+			if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "upstream-model",
+				Payload: []byte(`{"model":"client-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":50}`),
+			}, nativePathOpts("openai", path)); err != nil {
+				t.Fatalf("Execute error: %v", err)
+			}
+			if capture.path != "/v1/chat/completions" {
+				t.Fatalf("upstream path = %q, want translated /v1/chat/completions", capture.path)
+			}
+			if got := ojson.GetBytes(capture.body, "max_completion_tokens").Int(); got != 50 {
+				t.Fatalf("max_completion_tokens = %d, want 50 (normal chat rewrite); body=%s", got, capture.body)
 			}
 		})
 	}
