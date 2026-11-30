@@ -32,3 +32,16 @@ All processes sharing credentials must use the same authoritative journal and th
 Direct SDK users can attach a `codex.RefreshJournal` using `WithRefreshJournal` or `SetRefreshJournal`. Without a configured auth directory or explicit journal, protection is process-local only; a caller persisting credentials across restarts must also provide a durable journal.
 
 CLIProxyAPIHome owns its separate outer-token refresh implementation. These changes cover refreshes performed in this repository (including local SIWC refreshes in Home mode); the Home service requires its own corresponding update.
+
+## Claude
+
+Claude OAuth refreshes use the same journal, in the same locations listed above; the `codex` in those names is historical. Claude entries use their own key space, derived from both the refresh token and the access token, so they never collide with Codex entries and a response that omits `refresh_token` still advances to a new entry.
+
+Claude follows the Codex protocol with these differences:
+
+- A failure inside the OAuth TLS dialer (TCP or proxy dial, ClientHello preparation, or the TLS handshake) releases the claim, because no request bytes are written before the dialer returns. Transport failures after that, unreadable or invalid successful responses, redirects and 5xx responses keep the claim and are not retried in process.
+- A 429 response releases the claim and blocks the refresh token until `Retry-After`, matching the native client, which sends the same token again after the delay. Other 4xx responses are recorded with only the status and an allowlisted OAuth error code, never response text; `invalid_grant` keeps its retry backoff and an expired refresh token still requires sign-in.
+- A receipt whose access token has expired is not a dead end. Its refresh token was never used, so a late caller claims that grant and sends it. This lets an instance that was idle through another instance's rotation recover without sign-in, because PostgreSQL and S3 instances only read the shared credentials at start-up.
+- While another instance holds the claim and the local access token is still valid, the refresh is deferred and rechecked; the late instance adopts the receipt once it is written. After the access token expires, a claim that never completed is reported as `refresh_outcome_unknown`.
+
+Direct SDK users can attach the journal to `claude.ClaudeAuth` with `SetRefreshJournal` or through the context with `codex.WithRefreshJournal`, and must pass the credential's access token to `RefreshTokensForCredential` so every instance computes the same key.
