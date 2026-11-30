@@ -5,6 +5,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
 
@@ -317,6 +318,31 @@ func (m *Manager) resolveOAuthModelAliasWithResult(auth *Auth, requestedModel st
 		return result
 	}
 	return resolveUpstreamModelFromAliasTable(m, auth, requestedModel, channel)
+}
+
+// oauthAliasExcluded keeps an excluded alias from falling back to a published
+// source model retained by fork, including when another account exposes the alias.
+func (m *Manager) oauthAliasExcluded(auth *Auth, routeModel string) bool {
+	if m == nil || auth == nil {
+		return false
+	}
+	var excluded []string
+	if raw := strings.TrimSpace(auth.Attributes["excluded_models"]); raw != "" {
+		excluded = strings.Split(raw, ",")
+	} else if cfg := m.runtimeConfigSnapshot(); cfg != nil {
+		excluded = cfg.OAuthExcludedModels[strings.ToLower(strings.TrimSpace(auth.Provider))]
+	}
+	if len(excluded) == 0 {
+		return false
+	}
+	requested := rewriteModelForAuth(routeModel, auth)
+	entry := m.lookupExactOAuthModelAlias(auth, requested)
+	if entry.upstreamModel == "" {
+		if parsed := thinking.ParseSuffix(requested); parsed.HasSuffix {
+			entry = m.lookupExactOAuthModelAlias(auth, parsed.ModelName)
+		}
+	}
+	return entry.upstreamModel != "" && modelconfig.IsModelExcluded(entry.configAlias, excluded, auth.Prefix)
 }
 
 // lookupExactOAuthModelAlias reads the configured entry without suffix fallback or inheritance.

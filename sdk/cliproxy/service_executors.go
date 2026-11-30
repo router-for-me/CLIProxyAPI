@@ -762,7 +762,7 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 		models = s.copilotPublicPluginModels(activeAuth, models)
 	}
 	models = applyExcludedModels(models, activeExcluded, activeAuth.Prefix)
-	models = applyOAuthModelAliasForAuth(cfg, providerKey, activeAuthKind, activeAuth.Attributes, models)
+	models = applyOAuthModelAliasForAuth(cfg, providerKey, activeAuthKind, activeAuth.Attributes, models, activeExcluded, activeAuth.Prefix)
 	publicationFence := fence
 	if pluginAuthCommitted {
 		// A plugin-returned auth update is a deliberate identity transition,

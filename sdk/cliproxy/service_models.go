@@ -347,7 +347,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		staticModels = nil
 	}
 	models = applyExcludedModels(models, excluded, a.Prefix)
-	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
+	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models, excluded, a.Prefix)
 	if ctx.Err() != nil {
 		return true
 	}
@@ -1302,10 +1302,10 @@ func rewriteModelInfoName(name, oldID, newID string) string {
 }
 
 func applyOAuthModelAlias(cfg *config.Config, provider, authKind string, models []*ModelInfo) []*ModelInfo {
-	return applyOAuthModelAliasForAuth(cfg, provider, authKind, nil, models)
+	return applyOAuthModelAliasForAuth(cfg, provider, authKind, nil, models, nil, "")
 }
 
-func applyOAuthModelAliasForAuth(cfg *config.Config, provider, authKind string, attributes map[string]string, models []*ModelInfo) []*ModelInfo {
+func applyOAuthModelAliasForAuth(cfg *config.Config, provider, authKind string, attributes map[string]string, models []*ModelInfo, excluded []string, authPrefix string) []*ModelInfo {
 	if len(models) == 0 {
 		return models
 	}
@@ -1317,7 +1317,7 @@ func applyOAuthModelAliasForAuth(cfg *config.Config, provider, authKind string, 
 	if len(aliases) == 0 {
 		return models
 	}
-	return applyOAuthModelAliasEntries(aliases, models)
+	return applyExcludedModels(applyOAuthModelAliasEntries(aliases, models), excluded, authPrefix)
 }
 
 func oauthModelAliasesForAuth(cfg *config.Config, channel string, attributes map[string]string) []config.OAuthModelAlias {
