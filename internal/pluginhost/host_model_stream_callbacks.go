@@ -46,15 +46,44 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 	if callbackCtx == nil {
 		callbackCtx = context.Background()
 	}
-	// Detach request cancellation while preserving callback values; callback cleanup owns the model stream lifetime.
+	// Observe parent cancellation during bootstrap. Once the executor returns,
+	// the callback scope and explicit stream close own the established stream.
 	streamCtx, cancel := newStreamContext(context.WithoutCancel(callbackCtx))
+	stopBootstrapCancel := context.AfterFunc(callbackCtx, cancel)
+	defer stopBootstrapCancel()
 	inflightID, okBegin := h.modelStreams.begin(callerPluginID, callbackPluginID, callerInstance, callbackInstance, cancel)
 	if !okBegin {
 		return nil, fmt.Errorf("host plugin callback instance is closed")
 	}
+	defer h.modelStreams.abort(inflightID)
+
+	// Scope teardown must also cancel an in-flight bootstrap, before there
+	// is a stream ID. Keep this cleanup until the stream cleanup is attached.
+	if req.HostCallbackID != "" {
+		stopStartupCleanup, attached := h.addCallbackCleanupHandle(req.HostCallbackID, func() {
+			h.modelStreams.abort(inflightID)
+		})
+		if !attached {
+			return nil, fmt.Errorf("host callback context closed while opening model stream")
+		}
+		defer stopStartupCleanup()
+	}
+	if errContext := callbackCtx.Err(); errContext != nil {
+		return nil, errContext
+	}
+	if errContext := streamCtx.Err(); errContext != nil {
+		return nil, errContext
+	}
+
 	stream, errMsg := executor.ExecuteModelStream(streamCtx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID))
+	stopBootstrapCancel()
+	if errContext := callbackCtx.Err(); errContext != nil {
+		return nil, errContext
+	}
+	if errContext := streamCtx.Err(); errContext != nil {
+		return nil, errContext
+	}
 	if errMsg != nil {
-		h.modelStreams.abort(inflightID)
 		return nil, modelExecutionError(errMsg)
 	}
 	streamID := h.modelStreams.complete(inflightID, callerPluginID, callerInstance, req.HostCallbackID, stream.Chunks, cancel)
