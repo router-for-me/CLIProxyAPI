@@ -159,6 +159,8 @@ func TestClaudeRefreshConcurrentInstances(t *testing.T) {
 	// Instances C and D start alongside A and B but stay idle until after A's rotation, so they still hold the original tokens when they next refresh.
 	instanceC := newClaudeInstance(t, ctx, db)
 	instanceD := newClaudeInstance(t, ctx, db)
+	// Instance E also stays idle, then records ordinary request results.
+	instanceE := newClaudeInstance(t, ctx, db)
 
 	// One near-expiry login: the access token is still valid, so every instance schedules its refresh at the same lead time.
 	login := &cliproxyauth.Auth{
@@ -171,7 +173,7 @@ func TestClaudeRefreshConcurrentInstances(t *testing.T) {
 	if _, errSave := instanceA.store.Save(cliproxyauth.WithAuthCreationIntent(ctx), login); errSave != nil {
 		t.Fatal(errSave)
 	}
-	for _, instance := range []*claudeInstance{instanceA, instanceB, instanceC, instanceD} {
+	for _, instance := range []*claudeInstance{instanceA, instanceB, instanceC, instanceD, instanceE} {
 		instance.load(t, ctx)
 	}
 
@@ -217,6 +219,17 @@ func TestClaudeRefreshConcurrentInstances(t *testing.T) {
 	}
 	if stored := storedClaudeRefreshToken(t, ctx, db); stored != "refresh-1" {
 		t.Fatalf("shared store refresh_token = %q, want refresh-1", stored)
+	}
+
+	// E still holds the original tokens. Recording a request result or a metadata
+	// entry must not write them back over A's rotation in the shared store.
+	instanceE.manager.MarkResult(ctx, cliproxyauth.Result{AuthID: claudeConcurrencyAuthID, Provider: "claude", Model: "claude-sonnet-4-5", Success: true})
+	if stored := storedClaudeRefreshToken(t, ctx, db); stored != "refresh-1" {
+		t.Fatalf("MarkResult on delayed instance E wrote %q back over the rotated refresh-1", stored)
+	}
+	instanceE.manager.PersistMetadataEntry(ctx, claudeConcurrencyAuthID, 0, "organization_name", "Org", nil)
+	if stored := storedClaudeRefreshToken(t, ctx, db); stored != "refresh-1" {
+		t.Fatalf("PersistMetadataEntry on delayed instance E wrote %q back over the rotated refresh-1", stored)
 	}
 
 	// D wakes only after A's new access token has expired. The receipt still names A's unused refresh-1, so D claims and sends that grant, never refresh-0.
