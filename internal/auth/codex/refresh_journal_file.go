@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,14 +36,8 @@ func (j *FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool
 	if errPath != nil {
 		return false, errPath
 	}
-	// Create at most the auth directory and the journal directory; the auth
-	// directory's parent must exist. Every directory a claim can create is then
-	// covered by the fixed set syncRefreshClaimDirectories syncs.
-	journalDir := filepath.Dir(path)
-	for _, dir := range []string{filepath.Dir(journalDir), journalDir} {
-		if errMkdir := os.Mkdir(dir, 0o700); errMkdir != nil && !errors.Is(errMkdir, os.ErrExist) {
-			return false, errMkdir
-		}
+	if errMkdir := os.MkdirAll(filepath.Dir(path), 0o700); errMkdir != nil {
+		return false, errMkdir
 	}
 	if errMkdir := os.Mkdir(path, 0o700); errMkdir != nil {
 		if errors.Is(errMkdir, os.ErrExist) {
@@ -132,32 +127,38 @@ func (j *FileRefreshJournal) RefreshRelease(ctx context.Context, key string) err
 	return syncRefreshDirectory(filepath.Dir(path))
 }
 
-// refreshClaimSyncDepth covers the claim, the journal directory, the auth
-// directory and the auth directory's parent.
-const refreshClaimSyncDepth = 4
+// refreshClaimDirectSyncs counts the claim, the journal directory and the auth
+// directory, which must always be synced directly.
+const refreshClaimDirectSyncs = 3
 
-// Sync every directory entry a claim can depend on before permitting an
-// exchange: the claim and the next directories above it on its physical path,
-// so the journal directory, the auth directory and the auth directory's parent
-// are synced wherever symlinks or relative paths point. The set is fixed
-// rather than derived from which directories exist, so it also covers
-// directories another process created, through any path, and has not synced
-// yet. Directories above it are never created by a claim, and sandboxed
-// services may be unable to open them.
+// Sync every directory entry that can have been created by MkdirAll before
+// permitting an exchange. Canonicalize symlinks so newly-created target
+// ancestors, rather than just the spelling of the configured path, are durable.
+// Sandboxes may forbid opening ancestors such as "/". Above the auth
+// directory, such an ancestor is made durable by syncing its whole filesystem
+// through the last directory opened, where the platform supports that.
 func syncRefreshClaimDirectories(path string) error {
-	// Resolve after making the path absolute, so a symlinked working directory
-	// is resolved too.
-	absolute, errAbs := filepath.Abs(path)
-	if errAbs != nil {
-		return errAbs
-	}
-	dir, errCanonical := filepath.EvalSymlinks(absolute)
+	canonical, errCanonical := filepath.EvalSymlinks(path)
 	if errCanonical != nil {
 		return errCanonical
 	}
-	for range refreshClaimSyncDepth {
-		if errSync := syncRefreshDirectory(dir); errSync != nil {
-			return errSync
+	dir, errAbs := filepath.Abs(canonical)
+	if errAbs != nil {
+		return errAbs
+	}
+	opened := ""
+	for synced := 0; ; synced++ {
+		if errSync := syncRefreshDirectory(dir); errSync == nil {
+			opened = dir
+		} else {
+			var errPath *fs.PathError
+			if synced < refreshClaimDirectSyncs || opened == "" || !errors.As(errSync, &errPath) ||
+				errPath.Op != "open" || !errors.Is(errSync, fs.ErrPermission) {
+				return errSync
+			}
+			if errFilesystem := syncRefreshFilesystem(opened, dir); errFilesystem != nil {
+				return errors.Join(errSync, errFilesystem)
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -165,7 +166,6 @@ func syncRefreshClaimDirectories(path string) error {
 		}
 		dir = parent
 	}
-	return nil
 }
 
 func syncRefreshDirectory(path string) error {
