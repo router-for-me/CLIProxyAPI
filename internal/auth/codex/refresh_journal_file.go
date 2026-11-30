@@ -132,26 +132,38 @@ func (j *FileRefreshJournal) RefreshRelease(ctx context.Context, key string) err
 	return syncRefreshDirectory(filepath.Dir(path))
 }
 
+// refreshClaimSyncDepth covers the claim, the journal directory, the auth
+// directory and the auth directory's parent.
+const refreshClaimSyncDepth = 4
+
 // Sync every directory entry a claim can depend on before permitting an
-// exchange: the claim, the journal directory, the auth directory and the auth
-// directory's parent. The set is fixed rather than derived from which
-// directories exist, so it also covers directories another process created and
-// has not synced yet. Directories above it are never created by a claim, and
-// sandboxed services may be unable to open them. Each directory is resolved
-// separately, so a symlink is synced where its entries live without walking
-// above the set. A claim never creates a symlink's target, so the target must
-// already be durable.
+// exchange: the claim and the next directories above it on its physical path,
+// so the journal directory, the auth directory and the auth directory's parent
+// are synced wherever symlinks or relative paths point. The set is fixed
+// rather than derived from which directories exist, so it also covers
+// directories another process created, through any path, and has not synced
+// yet. Directories above it are never created by a claim, and sandboxed
+// services may be unable to open them.
 func syncRefreshClaimDirectories(path string) error {
-	journalDir := filepath.Dir(path)
-	authDir := filepath.Dir(journalDir)
-	for _, dir := range []string{path, journalDir, authDir, filepath.Dir(authDir)} {
-		canonical, errCanonical := filepath.EvalSymlinks(dir)
-		if errCanonical != nil {
-			return errCanonical
-		}
-		if errSync := syncRefreshDirectory(canonical); errSync != nil {
+	// Resolve after making the path absolute, so a symlinked working directory
+	// is resolved too.
+	absolute, errAbs := filepath.Abs(path)
+	if errAbs != nil {
+		return errAbs
+	}
+	dir, errCanonical := filepath.EvalSymlinks(absolute)
+	if errCanonical != nil {
+		return errCanonical
+	}
+	for range refreshClaimSyncDepth {
+		if errSync := syncRefreshDirectory(dir); errSync != nil {
 			return errSync
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
 	}
 	return nil
 }
