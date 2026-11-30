@@ -72,7 +72,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		}
 	}
 	rejectClaimedInterrupt := func(payload []byte) error {
-		if opts.localInterrupt.wasTerminal(responseInterruptTarget(payload)) {
+		if opts.localInterrupt.wasTerminal(responseIDFromTopLevel(payload)) {
 			return nil
 		}
 		markDownstreamCommitted()
@@ -279,10 +279,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
 					terminalResponseID = completedResponseID
 				} else if eventType == "response.failed" {
-					// A failed response ends the turn without a completion
-					// identity; only its local-interrupt window closes.
+					// A failed response ends local interrupt handling without
+					// advancing the successful continuation state.
 					turnEnded = true
 					terminalResponseID = responseCompletedIDFromPayload(payloads[i])
+					if terminalResponseID == "" {
+						terminalResponseID = strings.Clone(responseIDFromTopLevel(payloads[i]))
+					}
 				}
 				markAPIResponseTimestamp(c)
 				if payloadErrMsg != nil {
@@ -314,7 +317,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// 	websocketPayloadPreview(payloads[i]),
 				// )
 				if turnEnded && opts.localInterrupt != nil && opts.localInterrupt.isActive() {
-					opts.localInterrupt.finishResponse(terminalResponseID)
+					if eventType == wsEventTypeError {
+						opts.localInterrupt.stopClaims()
+					} else {
+						opts.localInterrupt.finishResponse(terminalResponseID)
+					}
 				}
 				markDownstreamCommitted()
 				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
@@ -342,7 +349,7 @@ func completeResponsesWebsocketLocalInterrupt(
 	outputItemsFallback [][]byte,
 	pendingToolCallIDs map[string]struct{},
 ) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
-	responseID := strings.Clone(responseInterruptTarget(payload))
+	responseID := strings.Clone(responseIDFromTopLevel(payload))
 	output := responseCompletedOutputFromPayload([]byte(`{"response":{"output":[]}}`), outputItemsByIndex, outputItemsFallback)
 	incompleteDoc := ojson.NewDoc([]byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"}}}`))
 	if errSet := incompleteDoc.Set("response.id", responseID); errSet != nil {

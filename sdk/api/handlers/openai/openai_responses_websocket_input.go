@@ -100,7 +100,8 @@ func (s *responsesLocalInterrupt) end() {
 }
 
 // finishResponse stops claims and records the HTTP terminal ID before the
-// client can observe the terminal event.
+// client can observe the terminal event. If the event omits the ID, use
+// the response already published on this turn.
 func (s *responsesLocalInterrupt) finishResponse(responseID string) {
 	if s == nil {
 		return
@@ -108,6 +109,9 @@ func (s *responsesLocalInterrupt) finishResponse(responseID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active = false
+	if responseID == "" {
+		responseID = s.responseID
+	}
 	if responseID != "" && !s.wsTurnActive {
 		s.terminalIDs[s.nextTerminal] = responseID
 		s.nextTerminal = (s.nextTerminal + 1) % len(s.terminalIDs)
@@ -140,7 +144,7 @@ func (s *responsesLocalInterrupt) deliver(payload []byte) bool {
 	if s == nil {
 		return false
 	}
-	responseID := responseInterruptTarget(payload)
+	responseID := responseIDFromTopLevel(payload)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.active || s.wsTurnActive || responseID == "" || s.responseID != responseID ||
@@ -199,7 +203,7 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 			// response_id, mode, and extension fields must reach upstream unchanged.
 			if json.Valid(payload) && ojson.GetBytesNoCopy(payload, "type").String() == "response.interrupt" {
 				appendResponsesInterruptDiagnostic(timeline, payload, "")
-				responseID := responseInterruptTarget(payload)
+				responseID := responseIDFromTopLevel(payload)
 				if local.wasTerminal(responseID) {
 					appendResponsesInterruptDiagnostic(timeline, payload, "already_terminal")
 					continue
@@ -265,7 +269,7 @@ func appendResponsesInterruptDiagnostic(timeline websocketTimelineAppender, payl
 	timeline.Append(event, data, time.Now())
 }
 
-func responseInterruptTarget(payload []byte) string {
+func responseIDFromTopLevel(payload []byte) string {
 	responseID := ojson.GetBytesNoCopy(payload, "response_id")
 	if responseID.Type != ojson.String {
 		return ""
@@ -274,7 +278,7 @@ func responseInterruptTarget(payload []byte) string {
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocketInterrupt(ctx context.Context, sessionID string, payload []byte) error {
-	if responseInterruptTarget(payload) == "" {
+	if responseIDFromTopLevel(payload) == "" {
 		return fmt.Errorf("response.interrupt requires response_id")
 	}
 	if h == nil || h.AuthManager == nil {
