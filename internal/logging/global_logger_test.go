@@ -301,3 +301,49 @@ func TestLogFormatterFormatsShortRequestID(t *testing.T) {
 		t.Fatalf("formatted line %q does not contain expected placeholder [--------]", lineEmpty)
 	}
 }
+
+func TestLogFormatterPrintsRefreshDiagnosticFieldsAndPreventsForgedLines(t *testing.T) {
+	formatter := &LogFormatter{}
+
+	entry := log.NewEntry(log.New())
+	entry.Time = time.Date(2026, 11, 27, 12, 0, 0, 0, time.Local)
+	entry.Level = log.WarnLevel
+	entry.Message = "credential refresh failed"
+	entry.Data["provider"] = "codex"
+	entry.Data["auth_file"] = "my account (1).json"
+	entry.Data["diagnostic"] = "oauth_error=refresh_token_reused status=401"
+
+	formatted, errFormat := formatter.Format(entry)
+	if errFormat != nil {
+		t.Fatalf("Format() error = %v", errFormat)
+	}
+	line := string(formatted)
+	for _, want := range []string{
+		"provider=codex",
+		`auth_file="my account (1).json"`,
+		`diagnostic="oauth_error=refresh_token_reused status=401"`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("formatted line %q missing %s", line, want)
+		}
+	}
+
+	forged := log.NewEntry(log.New())
+	forged.Time = time.Date(2026, 11, 27, 12, 0, 1, 0, time.Local)
+	forged.Level = log.WarnLevel
+	forged.Message = "credential refresh failed"
+	forged.Data["provider"] = "antigravity\nforged"
+	forged.Data["auth_file"] = "bad\nname.json"
+
+	forgedBytes, errForged := formatter.Format(forged)
+	if errForged != nil {
+		t.Fatalf("Format(forged) error = %v", errForged)
+	}
+	forgedLine := string(forgedBytes)
+	if strings.Count(forgedLine, "\n") != 1 {
+		t.Fatalf("formatted line contains an unescaped newline: %q", forgedLine)
+	}
+	if !strings.Contains(forgedLine, `provider="antigravity\nforged"`) {
+		t.Fatalf("formatted line did not quote newline in provider: %q", forgedLine)
+	}
+}
