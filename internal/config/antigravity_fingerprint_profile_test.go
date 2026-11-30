@@ -138,3 +138,11 @@ func TestResolveAntigravityFingerprintPlatform_PerAccountIsStableAndDistinct(t *
 		t.Fatalf("empty seed should fall back to default, got %q", got)
 	}
 }
+
+func TestAntigravityPerAccountIndexIsAlwaysInRange(t *testing.T) {
+	for _, sum := range []uint32{0, 1, 1<<31 - 1, 1 << 31, 1<<31 + 1, ^uint32(0)} {
+		if idx := antigravityPerAccountIndex(sum); idx < 0 || idx >= len(antigravityPerAccountPool) {
+			t.Fatalf("index %d out of range for hash %d", idx, sum)
+		}
+	}
+}

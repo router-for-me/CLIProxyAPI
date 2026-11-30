@@ -125,9 +125,16 @@ func ResolveAntigravityFingerprintPlatform(profile, seed string) string {
 		}
 		h := fnv.New32a()
 		_, _ = h.Write([]byte("antigravity:fingerprint:" + seed))
-		pick := antigravityPerAccountPool[int(h.Sum32())%len(antigravityPerAccountPool)]
+		pick := antigravityPerAccountPool[antigravityPerAccountIndex(h.Sum32())]
 		return antigravityFixedPlatforms[pick]
 	default:
 		return antigravityFixedPlatforms[normalized]
 	}
+}
+
+// antigravityPerAccountIndex maps a hash to a pool index. The remainder is taken in
+// uint32 and only the bounded result is converted to int, so the index is never
+// negative on 32-bit targets where int(uint32) can wrap.
+func antigravityPerAccountIndex(sum uint32) int {
+	return int(sum % uint32(len(antigravityPerAccountPool)))
 }
