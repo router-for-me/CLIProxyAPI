@@ -292,6 +292,11 @@ type AntigravityConfig struct {
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
+	// RateLimit paces client-driven upstream requests per Antigravity credential.
+	// Zero (default) disables pacing. Background and control-plane calls (OAuth
+	// refresh, credits query, model discovery, loadCodeAssist) are not paced.
+	RateLimit AntigravityRateLimitConfig `yaml:"rate-limit,omitempty" json:"rate-limit,omitempty"`
+
 	// TOSPauseWindow controls the pool-wide protective pause armed after the first
 	// 403 TOS_VIOLATION. Defaults to "0" (disabled), so only the violating
 	// credential is deactivated unless a positive Go duration string (e.g. "6h")
@@ -308,6 +313,14 @@ type AntigravityConfig struct {
 	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
 	// false to preserve existing self-healing refresh behavior.
 	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
+}
+
+// AntigravityRateLimitConfig paces per-credential outbound requests.
+type AntigravityRateLimitConfig struct {
+	// RPM is the sustained requests per minute allowed per Antigravity credential.
+	// Zero or negative disables pacing. Sends above the rate wait (honoring context
+	// cancellation) instead of failing.
+	RPM int `yaml:"rpm,omitempty" json:"rpm,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

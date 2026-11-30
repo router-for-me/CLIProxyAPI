@@ -158,7 +158,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			}
 		}
 		var errDo error
-		httpResp, errDo = tracedClient.Do(attemptReq)
+		httpResp, errDo = e.doPacedAntigravity(ctx, auth, tracedClient, attemptReq)
 		if errDo != nil {
 			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
@@ -480,7 +480,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return false
 				}
-				nextResp, errDo := tracedClient.Do(nextReq)
+				nextResp, errDo := e.doPacedAntigravity(ctx, auth, tracedClient, nextReq)
 				if errDo != nil {
 					if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 						backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, nil)

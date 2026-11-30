@@ -58,6 +58,9 @@ type AntigravityExecutor struct {
 	matcherMu     sync.RWMutex
 	lastWordsKey  string
 	cachedMatcher *helps.SensitiveWordMatcher
+
+	// paceAcquire overrides the pacing hook in tests; nil uses the shared pacer.
+	paceAcquire func(ctx context.Context, authID string, rpm int) error
 }
 
 // NewAntigravityExecutor creates a new Antigravity executor instance.
@@ -1186,7 +1189,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
-	return httpClient.Do(httpReq)
+	return e.doPacedAntigravity(ctx, auth, httpClient, httpReq)
 }
 
 func installAntigravityHTTPRequestRedirectPolicy(client *http.Client, attrs map[string]string) {

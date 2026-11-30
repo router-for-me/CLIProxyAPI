@@ -1326,6 +1326,13 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+      # rate-limit:                  # optional: per-credential request pacing (default off)
+      #   rpm: 0                      # max requests per minute per credential; 0 disables pacing. Each physical
+      #                               # client-driven send to Antigravity (Execute, ExecuteStream incl. retries, fallback
+      #                               # and continuation legs, CountTokens, HttpRequest) consumes one token and waits in
+      #                               # FIFO order when over the rate (a cancelled request leaves the queue). Requests
+      #                               # rejected locally (validation, TOS pause) never wait. NOT paced: background and
+      #                               # control-plane calls (OAuth refresh, credits query, model discovery, loadCodeAssist).
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

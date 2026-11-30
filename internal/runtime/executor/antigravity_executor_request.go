@@ -1930,3 +1930,23 @@ func antigravityRequestedMaxOutputTokensDoc(doc *ojson.Doc) (int, bool) {
 	}
 	return maxOut, found
 }
+
+// doPacedAntigravity sends one client-driven upstream request, first waiting for
+// the credential's per-account pacing budget (antigravity.rate-limit.rpm). It is
+// the single choke point for Execute, ExecuteStream (including retries, fallback
+// and continuation legs), CountTokens and HttpRequest, and runs immediately
+// before the physical send so locally rejected requests never consume a token.
+// Background and control-plane calls (OAuth refresh, credits query, model
+// discovery, loadCodeAssist) deliberately bypass it.
+func (e *AntigravityExecutor) doPacedAntigravity(ctx context.Context, auth *cliproxyauth.Auth, client *http.Client, req *http.Request) (*http.Response, error) {
+	if e != nil && e.cfg != nil && e.cfg.Antigravity.RateLimit.RPM > 0 && auth != nil {
+		acquire := helps.AcquireAntigravityPace
+		if e.paceAcquire != nil {
+			acquire = e.paceAcquire
+		}
+		if errPace := acquire(ctx, auth.ID, e.cfg.Antigravity.RateLimit.RPM); errPace != nil {
+			return nil, errPace
+		}
+	}
+	return client.Do(req)
+}
