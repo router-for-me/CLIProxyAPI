@@ -157,7 +157,7 @@ func TestAntigravitySummaryAuthErrorDoesNotBackOffCatalogProbe(t *testing.T) {
 	}
 	antigravityCapabilityMu.Unlock()
 
-	_, _ = finishAntigravityModelProbe(context.Background(), cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath, antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError)
+	_, _ = (&Service{}).finishAntigravityModelProbe(context.Background(), antigravityProbeAttempt{}, cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath, antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError)
 
 	antigravityCapabilityMu.RLock()
 	summaryRetry := antigravityFailureNextRetryLocked(cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath)
@@ -169,5 +169,37 @@ func TestAntigravitySummaryAuthErrorDoesNotBackOffCatalogProbe(t *testing.T) {
 	}
 	if catalogRetry.After(now) {
 		t.Fatalf("catalogRetry = %v, want zero (summary 401 must not back off catalog)", catalogRetry)
+	}
+}
+
+func TestAntigravityTerminalSummaryAuthErrorDoesNotSuppressCatalogProbe(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	prevNow := antigravityNowFunc
+	antigravityNowFunc = func() time.Time { return now }
+	t.Cleanup(func() { antigravityNowFunc = prevNow })
+
+	auth := antigravityTestAuth("terminal-summary-401", "http://127.0.0.1:1")
+	auth.RejectedRefreshToken = "dead-rt"
+	auth.Metadata["refresh_token"] = "dead-rt"
+	token, _ := auth.Metadata["access_token"].(string)
+	cacheKey := "ag-terminal-summary"
+	tokenKey := antigravityTokenFailureKey(cacheKey, token)
+	attempt := antigravityProbeAttempt{
+		probeAuth:          auth,
+		terminalFailureKey: antigravityTerminalAuthFailureKey(auth, token),
+		terminalAuthID:     auth.ID,
+		terminalAuthError:  true,
+	}
+
+	_, _ = (&Service{}).finishAntigravityModelProbe(context.Background(), attempt, cacheKey, tokenKey, sdkauth.AntigravityQuotaSummaryPath, antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError)
+	if shouldSkipAntigravityModelProbe(auth, now) {
+		t.Fatal("summary 401 on a terminally rejected credential suppressed the catalog probe")
+	}
+
+	_, _ = (&Service{}).finishAntigravityModelProbe(context.Background(), attempt, cacheKey, tokenKey, antigravityModelsPath, antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError)
+	if !shouldSkipAntigravityModelProbe(auth, now) {
+		t.Fatal("catalog 401 on a terminally rejected credential did not suppress further probes")
 	}
 }

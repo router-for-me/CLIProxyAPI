@@ -26,14 +26,13 @@ func TestSyncAuthDirWatchPreservesSharedConfigDirectory(t *testing.T) {
 	}
 
 	w := &Watcher{
-		configPath:           cfgPath,
-		authDir:              otherDir,
-		started:              true,
-		watchedAuthDir:       dir,
-		watchedConfigDirs:    []string{dir},
-		watchedConfigTargets: []string{cfgPath},
-		watcher:              fsw,
-		config:               &config.Config{AuthDir: otherDir},
+		configPath:       cfgPath,
+		authDir:          otherDir,
+		started:          true,
+		watchedAuthDir:   dir,
+		watchedConfigDir: dir,
+		watcher:          fsw,
+		config:           &config.Config{AuthDir: otherDir},
 	}
 	w.syncAuthDirWatch()
 

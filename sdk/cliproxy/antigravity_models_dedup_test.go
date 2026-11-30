@@ -39,6 +39,17 @@ func antigravityCatalogHandler(catalog http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// antigravitySupportedSummaryHandler serves a one-bucket quota summary, so a summary refresh needs no catalog fallback.
+func antigravitySupportedSummaryHandler(catalog http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == sdkauth.AntigravityQuotaSummaryPath {
+			_, _ = fmt.Fprint(w, `{"groups":[{"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1}]}]}`)
+			return
+		}
+		catalog(w, r)
+	}
+}
+
 func TestAntigravityModelBaseURLs_DefaultDaily(t *testing.T) {
 	urls := antigravityModelBaseURLs(&coreauth.Auth{})
 	if len(urls) != 1 || urls[0] != antigravityModelBaseURLDaily {

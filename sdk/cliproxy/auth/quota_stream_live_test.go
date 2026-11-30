@@ -44,7 +44,7 @@ func TestStreamQuotaVisibleBeforeCompletion(t *testing.T) {
 				}
 				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 			}}
-			_, err = m.executeStreamAttempt(ctx, executor, a, cliproxyexecutor.Request{}, cliproxyexecutor.Options{Stream: true})
+			_, err = m.executeStreamAttempt(ctx, ctx, executor, a, cliproxyexecutor.Request{}, cliproxyexecutor.Options{Stream: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +80,8 @@ func TestStreamQuotaIgnoresReplacedCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(context.Background()), a, nil)
+	observed := logging.WithFreshResponseHeadersHolder(context.Background())
+	ctx := m.observeStreamQuota(observed, observed, a, nil)
 	m.mu.Lock()
 	m.auths[a.ID].RegistrationEpoch++
 	m.mu.Unlock()
@@ -107,7 +108,7 @@ func TestStreamQuotaRequestEndObservationContract(t *testing.T) {
 			if mode == "Background" {
 				ctx = context.Background()
 			}
-			ctx = m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(ctx), a, nil)
+			ctx = m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(ctx), ctx, a, nil)
 			if mode == "stale credential" {
 				m.mu.Lock()
 				m.auths[a.ID].RegistrationEpoch++
