@@ -2,15 +2,164 @@ package cliproxy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 )
+
+type fusionHomeDispatch []byte
+
+func (fusionHomeDispatch) HeartbeatOK() bool       { return true }
+func (fusionHomeDispatch) AbortAmbiguousDispatch() {}
+func (reply fusionHomeDispatch) RPopAuth(context.Context, string, string, http.Header, int) ([]byte, error) {
+	return reply, nil
+}
+
+func TestCopilotFusionHomeWebsocketToolContinuation(t *testing.T) {
+	const apiKey = "fixture-key"
+	for _, tc := range []struct {
+		name             string
+		headers          http.Header
+		upgradePrincipal string
+	}{
+		{"bearer", http.Header{"Authorization": {"Bearer " + apiKey}}, ""},
+		{"fallback key", http.Header{"Authorization": {"Bearer other"}, "X-Api-Key": {apiKey}}, ""},
+		{"upgrade principal", http.Header{"Authorization": {"Bearer " + apiKey}}, "frontend-caller"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var plans, inferences atomic.Int32
+			h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
+				if c.path == "/model/fusion" {
+					plans.Add(1)
+					fusionTestPlan(w, copilot.HydraFusion, "solo", "solver")
+					return
+				}
+				switch inferences.Add(1) {
+				case 1:
+					writeFusionDraftTool(t, w, copilot.Responses, true)
+					return
+				case 2:
+					if c.body.Get(`input.#(type=="function_call_output").output`).String() != "tool result" {
+						t.Error("continuation did not forward the tool result")
+					}
+				}
+				writeCopilotAutoInference(w, c)
+			}, fusionTestEndpoints(copilot.Responses, copilot.Responses, copilot.Messages))
+			account := h.addAccount("socket")
+			auth, _ := h.manager.GetByID(account)
+			base := auth.Metadata["base_url"].(string)
+			reply := ojson.NewDocString(`{"request_retry":0}`)
+			_ = reply.Set("auth", auth)
+			_ = reply.Set("model", copilot.FusionHighModel)
+			_ = reply.Set("user_api_key", apiKey)
+			_ = reply.Set("copilot_catalog", auth.CopilotCatalog.SnapshotForDispatch(account, base, copilot.FusionHighModel, time.Now()))
+			h.cfg.Home.Enabled = true
+			h.manager.SetConfig(h.cfg)
+			h.manager.PublishHomeDispatch(fusionHomeDispatch(reply.Bytes()), executionregistry.New(), 1)
+
+			handler := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&h.cfg.SDKConfig, h.manager))
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				if principal := c.GetHeader("X-Test-Caller"); principal != "" {
+					c.Set("userApiKey", principal)
+				}
+			})
+			router.GET("/v1/responses", handler.ResponsesWebsocket)
+			router.POST("/v1/responses", handler.Responses)
+			server := httptest.NewServer(router)
+			defer server.Close()
+			tc.headers.Set("X-Session-Id", "fusion-websocket-session")
+			tc.headers.Set("X-Test-Caller", tc.upgradePrincipal)
+			conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", tc.headers)
+			if errDial != nil {
+				t.Fatal(errDial)
+			}
+			defer func() {
+				if errClose := conn.Close(); errClose != nil {
+					t.Error(errClose)
+				}
+			}()
+
+			var callID string
+			turn := func(doc *ojson.Doc) ojson.Result {
+				t.Helper()
+				if errWrite := conn.WriteMessage(websocket.TextMessage, doc.Bytes()); errWrite != nil {
+					t.Fatal(errWrite)
+				}
+				for {
+					_, payload, errRead := conn.ReadMessage()
+					if errRead != nil {
+						t.Fatal(errRead)
+					}
+					event := ojson.ParseBytes(payload)
+					switch event.Get("type").String() {
+					case "response.output_item.done":
+						if id := event.Get("item.call_id").String(); id != "" {
+							callID = id
+						}
+					case "response.completed":
+						return event.Get("response")
+					case "error", "response.failed":
+						t.Fatalf("WebSocket turn failed: %s", payload)
+					}
+				}
+			}
+			first := ojson.NewDocString(`{"type":"response.create","input":[{"role":"user","content":"Look this up"}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`)
+			_ = first.Set("model", copilot.FusionHighModel)
+			id := turn(first).Get("id").String()
+			if id == "" || callID == "" {
+				t.Fatalf("first turn response ID = %q, call ID = %q", id, callID)
+			}
+			next := ojson.NewDocString(`{"type":"response.create","input":[{"type":"function_call_output","output":"tool result"}]}`)
+			_ = next.Set("previous_response_id", id)
+			_ = next.Set("input.0.call_id", callID)
+			second := turn(next)
+			if got := second.Get("output.0.content.0.text").String(); got != "ok" || plans.Load() != 1 || inferences.Load() != 2 {
+				t.Fatalf("answer = %q, plans = %d, inferences = %d", got, plans.Load(), inferences.Load())
+			}
+
+			// HTTP preserves previous_response_id and must find the second turn's stored plan.
+			secondID := second.Get("id").String()
+			if secondID == "" {
+				t.Fatal("second turn returned no response ID")
+			}
+			followup := ojson.NewDocString(`{"input":[{"role":"user","content":"Continue"}]}`)
+			_ = followup.Set("model", copilot.FusionHighModel)
+			_ = followup.Set("previous_response_id", secondID)
+			for _, check := range []struct {
+				caller, field, want string
+				status              int
+			}{
+				{"other-frontend-caller", "error.message", "cannot recover the full conversation", http.StatusBadRequest},
+				{tc.upgradePrincipal, "output.0.content.0.text", "ok", http.StatusOK},
+			} {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", bytes.NewReader(followup.Bytes()))
+				req.Header = tc.headers.Clone()
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Test-Caller", check.caller)
+				out := httptest.NewRecorder()
+				router.ServeHTTP(out, req)
+				if got := ojson.GetBytesNoCopy(out.Body.Bytes(), check.field).String(); out.Code != check.status || !strings.Contains(got, check.want) {
+					t.Fatalf("previous_response_id for caller %q: HTTP %d %s", check.caller, out.Code, out.Body)
+				}
+			}
+		})
+	}
+}
 
 func TestCopilotFusionRetryOfToolResult(t *testing.T) {
 	var plans, inferences int

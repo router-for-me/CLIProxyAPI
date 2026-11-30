@@ -523,13 +523,23 @@ func homeDispatchHeaders(ctx context.Context, headers http.Header) http.Header {
 // Keep the derived identity on the Copilot lookup or attempt's own metadata.
 func setHomeCopilotCallerScope(ctx context.Context, opts *cliproxyexecutor.Options) {
 	const key = cliproxyexecutor.CallerScopeMetadataKey
-	if stringMetadataValue(opts.Metadata, key) != "" {
+	current := stringMetadataValue(opts.Metadata, key)
+	caller := current
+	if opts.WebsocketCallerScope != nil {
+		caller = *opts.WebsocketCallerScope
+	}
+	if caller == "" {
+		caller = homeContinuationCallerScope(ctx, opts.Headers)
+	}
+	if caller == current {
 		return
 	}
-	if caller := homeContinuationCallerScope(ctx, opts.Headers); caller != "" {
-		opts.Metadata = maps.Clone(opts.Metadata)
-		opts.EnsureMetadata()[key] = caller
+	opts.Metadata = maps.Clone(opts.Metadata)
+	if caller == "" {
+		delete(opts.Metadata, key)
+		return
 	}
+	opts.EnsureMetadata()[key] = caller
 }
 
 // homeContinuationCallerScope binds a turn to the credentials actually sent to
