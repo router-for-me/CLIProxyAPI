@@ -621,6 +621,9 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 	upper := strings.ToUpper(strings.TrimSpace(raw))
 	switch upper {
 	case "ACCOUNT_SUSPENDED",
+		"SERVICE_SUSPENDED",
+		"USER_SUSPENDED",
+		"ACCOUNT_DISABLED",
 		"USER_DISABLED",
 		"MONETIZATION_DENIED",
 		"GEMINI_ENTERPRISE_LICENSE_NOT_VALID",
@@ -671,6 +674,10 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 //     across healthy sibling credentials in the conductor
 //
 // TOS_VIOLATION is classified as both credentialTerminal and requestTerminal.
+// Account suspension reasons (ACCOUNT_SUSPENDED, SERVICE_SUSPENDED,
+// USER_SUSPENDED, ACCOUNT_DISABLED, or any ErrorInfo carrying
+// metadata.service_suspended_enforcement_id) are credentialTerminal only, so
+// the conductor rotates to a sibling credential without a pool-wide TOS pause.
 func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
 	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
 	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
@@ -686,7 +693,15 @@ func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal
 			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
 				continue
 			}
-			if matchedReason, credTerm, reqTerm := classifyAntigravityPolicyReason(detail.Get("reason").String()); matchedReason != "" {
+			rawReason := detail.Get("reason").String()
+			if strings.TrimSpace(detail.Get("metadata.service_suspended_enforcement_id").String()) != "" {
+				// A suspension enforcement id marks a service suspension even when
+				// the reason string is absent or unrecognized.
+				if matchedReason, _, _ := classifyAntigravityPolicyReason(rawReason); matchedReason == "" {
+					rawReason = "SERVICE_SUSPENDED"
+				}
+			}
+			if matchedReason, credTerm, reqTerm := classifyAntigravityPolicyReason(rawReason); matchedReason != "" {
 				if matchedReason == "TOS_VIOLATION" {
 					return matchedReason, credTerm, reqTerm
 				}

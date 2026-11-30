@@ -103,6 +103,9 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			"GEMINI_ENTERPRISE_LICENSE_REQUIRED",
 			"INELIGIBLE_ACCOUNT",
 			"INELIGIBLE_BYOM_DOWNGRADE",
+			"SERVICE_SUSPENDED",
+			"USER_SUSPENDED",
+			"ACCOUNT_DISABLED",
 		}
 		reqPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
 		for _, reason := range credReasons {
@@ -275,6 +278,9 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			"GEMINI_ENTERPRISE_LICENSE_REQUIRED",
 			"INELIGIBLE_ACCOUNT",
 			"INELIGIBLE_BYOM_DOWNGRADE",
+			"SERVICE_SUSPENDED",
+			"USER_SUSPENDED",
+			"ACCOUNT_DISABLED",
 		}
 		for _, reason := range credFailoverReasons {
 			t.Run(reason, func(t *testing.T) {
