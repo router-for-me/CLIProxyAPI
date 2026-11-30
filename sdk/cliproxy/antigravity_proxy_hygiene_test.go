@@ -4,22 +4,33 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 const testEnvProxyEndpoint = "http://env-proxy:8080"
 
+func hygieneCfg(proxyURL string) *config.Config {
+	cfg := &config.Config{}
+	cfg.ProxyURL = proxyURL
+	return cfg
+}
+
 func stubAntigravityEnvProxy(t *testing.T, active bool) {
 	t.Helper()
-	orig := antigravityEnvProxyEndpoint
-	antigravityEnvProxyEndpoint = func([]string) string {
-		if active {
-			return testEnvProxyEndpoint
+	orig := antigravityEnvProxyEndpoints
+	antigravityEnvProxyEndpoints = func(targets []string) []string {
+		endpoints := make([]string, len(targets))
+		for i := range endpoints {
+			if active {
+				endpoints[i] = testEnvProxyEndpoint
+			}
 		}
-		return ""
+		return endpoints
 	}
-	t.Cleanup(func() { antigravityEnvProxyEndpoint = orig })
+	t.Cleanup(func() { antigravityEnvProxyEndpoints = orig })
 }
 
 func bareSet(ids []string) map[string]bool {
@@ -43,7 +54,7 @@ func hygieneFixture() []*coreauth.Auth {
 
 func TestCollectAntigravityEgressNoProxyAnywhere(t *testing.T) {
 	stubAntigravityEnvProxy(t, false)
-	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), "")
+	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), hygieneCfg(""))
 	bare := bareSet(bareIDs)
 	if !bare["a"] || !bare["d"] {
 		t.Fatalf("expected a and d bare, got %v", bareIDs)
@@ -58,7 +69,7 @@ func TestCollectAntigravityEgressNoProxyAnywhere(t *testing.T) {
 
 func TestCollectAntigravityEgressGlobalProxy(t *testing.T) {
 	stubAntigravityEnvProxy(t, false)
-	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), "socks5://9.9.9.9:1080")
+	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), hygieneCfg("socks5://9.9.9.9:1080"))
 	bare := bareSet(bareIDs)
 	if bare["a"] {
 		t.Fatalf("with global proxy, a should route via global, not bare: %v", bareIDs)
@@ -75,7 +86,7 @@ func TestCollectAntigravityEgressInheritedEnvProxy(t *testing.T) {
 	// HTTPS_PROXY-style inherited egress: unconfigured credentials are proxied,
 	// so they must not be reported as bare (no false real-IP warning).
 	stubAntigravityEnvProxy(t, true)
-	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), "")
+	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), hygieneCfg(""))
 	bare := bareSet(bareIDs)
 	if bare["a"] {
 		t.Fatalf("a inherits the environment proxy and must not be bare: %v", bareIDs)
@@ -94,14 +105,14 @@ func TestCollectAntigravityEgressMalformedAuthProxy(t *testing.T) {
 	// Malformed value wins over a valid global proxy at runtime and falls back to
 	// the inherited transport: without an env proxy that is bare egress.
 	stubAntigravityEnvProxy(t, false)
-	bareIDs, counts := collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
+	bareIDs, counts := collectAntigravityEgress(auths, hygieneCfg("socks5://9.9.9.9:1080"))
 	if len(bareIDs) != 1 || bareIDs[0] != "m" || counts["proxy:socks5://9.9.9.9:1080"] != 0 {
 		t.Fatalf("malformed per-account proxy must not count as global egress: bare=%v counts=%v", bareIDs, counts)
 	}
 
 	// With an inherited env proxy it egresses through that proxy instead.
 	stubAntigravityEnvProxy(t, true)
-	bareIDs, counts = collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
+	bareIDs, counts = collectAntigravityEgress(auths, hygieneCfg("socks5://9.9.9.9:1080"))
 	if len(bareIDs) != 0 || counts["proxy:"+testEnvProxyEndpoint] != 1 {
 		t.Fatalf("malformed proxy with env proxy should be env egress: bare=%v counts=%v", bareIDs, counts)
 	}
@@ -114,25 +125,25 @@ func TestCollectAntigravityEgressMergesGlobalAndExplicitSameProxy(t *testing.T) 
 		{ID: "inherits", Provider: "antigravity"},
 		{ID: "explicit", Provider: "antigravity", ProxyURL: proxy},
 	}
-	_, counts := collectAntigravityEgress(auths, proxy)
+	_, counts := collectAntigravityEgress(auths, hygieneCfg(proxy))
 	if counts["proxy:"+proxy] != 2 {
 		t.Fatalf("global and explicit same proxy must share one bucket, got %v", counts)
 	}
 }
 
 func TestCollectAntigravityEgressProbesEachCredentialTarget(t *testing.T) {
-	orig := antigravityEnvProxyEndpoint
-	t.Cleanup(func() { antigravityEnvProxyEndpoint = orig })
+	orig := antigravityEnvProxyEndpoints
+	t.Cleanup(func() { antigravityEnvProxyEndpoints = orig })
 	var probed [][]string
-	antigravityEnvProxyEndpoint = func(targets []string) string {
+	antigravityEnvProxyEndpoints = func(targets []string) []string {
 		probed = append(probed, targets)
-		return ""
+		return make([]string, len(targets))
 	}
 	auths := []*coreauth.Auth{
 		{ID: "default", Provider: "antigravity"},
 		{ID: "custom", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-ccpa.example.com"}},
 	}
-	collectAntigravityEgress(auths, "")
+	collectAntigravityEgress(auths, hygieneCfg(""))
 	if len(probed) != 2 {
 		t.Fatalf("expected a separate probe per distinct target set, got %v", probed)
 	}
@@ -155,7 +166,7 @@ func TestCollectAntigravityEgressSkipsStatusDisabled(t *testing.T) {
 		{ID: "off", Provider: "antigravity", Status: coreauth.StatusDisabled},
 		{ID: "on", Provider: "antigravity"},
 	}
-	bareIDs, _ := collectAntigravityEgress(auths, "")
+	bareIDs, _ := collectAntigravityEgress(auths, hygieneCfg(""))
 	if len(bareIDs) != 1 || bareIDs[0] != "on" {
 		t.Fatalf("status-disabled credential must be ignored, got %v", bareIDs)
 	}
@@ -164,13 +175,13 @@ func TestCollectAntigravityEgressSkipsStatusDisabled(t *testing.T) {
 func TestWarnAntigravityProxyHygieneForgetsResolvedWarnings(t *testing.T) {
 	stubAntigravityEnvProxy(t, false)
 	s := &Service{}
-	s.warnAntigravityProxyHygiene([]*coreauth.Auth{{ID: "x", Provider: "antigravity"}}, "")
+	s.warnAntigravityProxyHygiene([]*coreauth.Auth{{ID: "x", Provider: "antigravity"}}, hygieneCfg(""))
 	if !s.hasAntigravityHygieneWarnings() {
 		t.Fatal("bare credential must be remembered as warned")
 	}
 	// The credential is removed: the resolved warning must be forgotten so a
 	// recreated bare credential warns again.
-	s.warnAntigravityProxyHygiene(nil, "")
+	s.warnAntigravityProxyHygiene(nil, hygieneCfg(""))
 	if s.hasAntigravityHygieneWarnings() {
 		t.Fatal("resolved warning must be forgotten")
 	}
@@ -183,7 +194,7 @@ func TestAntigravityHygieneWarningsAvoidVerifiedIPClaims(t *testing.T) {
 		{ID: "b", Provider: "antigravity", ProxyURL: "socks5://1.2.3.4:1080"},
 		{ID: "c", Provider: "antigravity"},
 	}
-	warnings := antigravityHygieneWarnings(auths, "")
+	warnings := antigravityHygieneWarnings(auths, hygieneCfg(""))
 	if len(warnings) != 2 {
 		t.Fatalf("expected bare and shared warnings, got %v", warnings)
 	}
@@ -211,44 +222,103 @@ func TestWarnAntigravityProxyHygieneDedupesAndForgetsResolved(t *testing.T) {
 		return n
 	}
 
-	s.warnAntigravityProxyHygiene(bare, "")
-	s.warnAntigravityProxyHygiene(bare, "")
+	s.warnAntigravityProxyHygiene(bare, hygieneCfg(""))
+	s.warnAntigravityProxyHygiene(bare, hygieneCfg(""))
 	if got := count(); got != 1 {
 		t.Fatalf("repeated identical state must log once, got %d", got)
 	}
 
 	withOther := append([]*coreauth.Auth{{ID: "ok", Provider: "antigravity", ProxyURL: "socks5://1.2.3.4:1080"}}, bare...)
-	s.warnAntigravityProxyHygiene(withOther, "")
+	s.warnAntigravityProxyHygiene(withOther, hygieneCfg(""))
 	if got := count(); got != 1 {
 		t.Fatalf("unrelated update must not re-log existing warning, got %d", got)
 	}
 
-	s.warnAntigravityProxyHygiene(nil, "")
-	s.warnAntigravityProxyHygiene(bare, "")
+	s.warnAntigravityProxyHygiene(nil, hygieneCfg(""))
+	s.warnAntigravityProxyHygiene(bare, hygieneCfg(""))
 	if got := count(); got != 2 {
 		t.Fatalf("resolved warning must re-fire when it returns, got %d", got)
 	}
 }
 
 func TestCollectAntigravityEgressKeysEnvProxyByEndpoint(t *testing.T) {
-	orig := antigravityEnvProxyEndpoint
-	t.Cleanup(func() { antigravityEnvProxyEndpoint = orig })
+	orig := antigravityEnvProxyEndpoints
+	t.Cleanup(func() { antigravityEnvProxyEndpoints = orig })
 	// http and https base URLs resolve to different environment proxies.
-	antigravityEnvProxyEndpoint = func(targets []string) string {
-		for _, target := range targets {
+	antigravityEnvProxyEndpoints = func(targets []string) []string {
+		endpoints := make([]string, len(targets))
+		for i, target := range targets {
 			if strings.HasPrefix(target, "http://") {
-				return "http://http-proxy:3128"
+				endpoints[i] = "http://http-proxy:3128"
+			} else {
+				endpoints[i] = "http://https-proxy:3128"
 			}
 		}
-		return "http://https-proxy:3128"
+		return endpoints
 	}
 	auths := []*coreauth.Auth{
 		{ID: "plain", Provider: "antigravity", Attributes: map[string]string{"base_url": "http://custom-a.example.com"}},
 		{ID: "tls", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-b.example.com"}},
 	}
-	_, counts := collectAntigravityEgress(auths, "")
+	_, counts := collectAntigravityEgress(auths, hygieneCfg(""))
 	if counts["proxy:http://http-proxy:3128"] != 1 || counts["proxy:http://https-proxy:3128"] != 1 {
 		t.Fatalf("credentials on different environment proxies must not share a bucket: %v", counts)
+	}
+}
+
+func TestCollectAntigravityEgressCountsEachInheritedEndpointSeparately(t *testing.T) {
+	orig := antigravityEnvProxyEndpoints
+	t.Cleanup(func() { antigravityEnvProxyEndpoints = orig })
+	antigravityEnvProxyEndpoints = func(targets []string) []string {
+		endpoints := make([]string, len(targets))
+		for i, target := range targets {
+			if strings.HasPrefix(target, "http://") {
+				endpoints[i] = "http://http-proxy:3128"
+			} else {
+				endpoints[i] = "http://https-proxy:3128"
+			}
+		}
+		return endpoints
+	}
+	cfg := hygieneCfg("")
+	cfg.Antigravity.AICodeEndpointMode = "auto"
+	auths := []*coreauth.Auth{
+		{ID: "http-ccpa", Provider: "antigravity", Attributes: map[string]string{"base_url": "http://custom-a.example.com"}},
+		{ID: "https-ccpa", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-b.example.com"}},
+	}
+	_, counts := collectAntigravityEgress(auths, cfg)
+	// Both credentials reach the AICode hosts over HTTPS, so both use the https
+	// proxy; only the first also uses the http proxy for its CCPA base.
+	if counts["proxy:http://https-proxy:3128"] != 2 {
+		t.Fatalf("both credentials share the https proxy for AICode traffic: %v", counts)
+	}
+	if counts["proxy:http://http-proxy:3128"] != 1 {
+		t.Fatalf("only the http CCPA credential uses the http proxy: %v", counts)
+	}
+}
+
+func TestCollectAntigravityEgressSkipsAICodeHostsWhenV1InternalForced(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	orig := antigravityEnvProxyEndpoints
+	t.Cleanup(func() { antigravityEnvProxyEndpoints = orig })
+	// The CCPA host is proxied; AICode hosts are exempted by NO_PROXY.
+	antigravityEnvProxyEndpoints = func(targets []string) []string {
+		endpoints := make([]string, len(targets))
+		for i, target := range targets {
+			if strings.Contains(target, "cloudcode-pa") {
+				endpoints[i] = testEnvProxyEndpoint
+			}
+		}
+		return endpoints
+	}
+	auths := []*coreauth.Auth{{ID: "a", Provider: "antigravity"}}
+	if bareIDs, _ := collectAntigravityEgress(auths, hygieneCfg("")); len(bareIDs) != 0 {
+		t.Fatalf("v1internal traffic never reaches AICode hosts, so no bare warning is due: %v", bareIDs)
+	}
+	cfg := hygieneCfg("")
+	cfg.Antigravity.AICodeEndpointMode = "auto"
+	if bareIDs, _ := collectAntigravityEgress(auths, cfg); len(bareIDs) != 1 {
+		t.Fatalf("auto mode can reach direct AICode hosts, so a bare warning is due: %v", bareIDs)
 	}
 }
 
@@ -258,7 +328,7 @@ func TestCollectAntigravityEgressEnvProxyMergesWithSameExplicitProxy(t *testing.
 		{ID: "inherits", Provider: "antigravity"},
 		{ID: "explicit", Provider: "antigravity", ProxyURL: testEnvProxyEndpoint},
 	}
-	_, counts := collectAntigravityEgress(auths, "")
+	_, counts := collectAntigravityEgress(auths, hygieneCfg(""))
 	if counts["proxy:"+testEnvProxyEndpoint] != 2 {
 		t.Fatalf("inherited and explicit identical proxy must share one bucket: %v", counts)
 	}

@@ -99,7 +99,7 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		loadedAuths := s.coreManager.List()
 		if cfg != nil {
-			s.warnAntigravityProxyHygiene(loadedAuths, cfg.ProxyURL)
+			s.warnAntigravityProxyHygiene(loadedAuths, cfg)
 		}
 		s.registerAvailableExecutors(ctx, executorRegistrationOptions{
 			includeBaseline: true,

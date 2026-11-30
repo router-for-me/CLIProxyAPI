@@ -254,7 +254,7 @@ func (s *Service) handleAuthUpdates(ctx context.Context, updates []watcher.AuthU
 			recheck = strings.EqualFold(update.Auth.Provider, "antigravity") || s.hasAntigravityHygieneWarnings()
 		}
 		if recheck {
-			s.warnAntigravityProxyHygiene(s.coreManager.List(), cfg.ProxyURL)
+			s.warnAntigravityProxyHygiene(s.coreManager.List(), cfg)
 			break
 		}
 	}

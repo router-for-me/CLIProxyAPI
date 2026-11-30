@@ -6,7 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -27,70 +28,77 @@ import (
 // credentials.
 const antigravityEgressBare = "\x00bare"
 
-// antigravityEnvProxyEndpoint evaluates the inherited process environment
-// (HTTPS_PROXY / HTTP_PROXY / NO_PROXY, exactly as net/http would) against every
-// given target URL. It returns "" unless all targets are proxied; otherwise it
-// returns the canonical proxy endpoint, or a sorted comma-joined list when the
-// targets resolve to different proxies (for example http and https base URLs
-// with different HTTP_PROXY and HTTPS_PROXY). It is a variable so tests can stub
-// it.
-var antigravityEnvProxyEndpoint = func(targets []string) string {
-	if len(targets) == 0 {
-		return ""
-	}
-	seen := make(map[string]struct{}, len(targets))
-	for _, target := range targets {
+// antigravityEnvProxyEndpoints evaluates the inherited process environment
+// (HTTPS_PROXY / HTTP_PROXY / NO_PROXY, exactly as net/http would) for each given
+// target URL and returns the canonical proxy endpoint per target, aligned with
+// targets; "" means that target is reached directly. It is a variable so tests
+// can stub it.
+var antigravityEnvProxyEndpoints = func(targets []string) []string {
+	endpoints := make([]string, len(targets))
+	for i, target := range targets {
 		req, errReq := http.NewRequest(http.MethodGet, target, nil)
 		if errReq != nil {
-			return ""
+			continue
 		}
 		proxyURL, errProxy := http.ProxyFromEnvironment(req)
 		if errProxy != nil || proxyURL == nil {
-			return ""
+			continue
 		}
-		seen[strings.ToLower(proxyURL.Scheme)+"://"+strings.ToLower(proxyURL.Host)] = struct{}{}
+		endpoints[i] = strings.ToLower(proxyURL.Scheme) + "://" + strings.ToLower(proxyURL.Host)
 	}
-	endpoints := make([]string, 0, len(seen))
-	for endpoint := range seen {
-		endpoints = append(endpoints, endpoint)
-	}
-	sort.Strings(endpoints)
-	return strings.Join(endpoints, ",")
+	return endpoints
 }
 
 // antigravityEgressTargets returns the upstream URLs a credential's requests
-// effectively target, using the executor's own routing resolution (custom
-// base_url, AICODE_ENDPOINT_URL, default hosts). It is a variable so tests can
-// stub it.
-var antigravityEgressTargets = func(auth *coreauth.Auth) []string {
-	return executor.AntigravityEgressTargets(auth)
+// can effectively reach, using the executor's own routing resolution (custom
+// base_url, AICODE_ENDPOINT_URL, effective endpoint mode). It is a variable so
+// tests can stub it.
+var antigravityEgressTargets = func(cfg *config.Config, auth *coreauth.Auth) []string {
+	return helps.AntigravityEgressTargets(cfg, auth)
 }
 
 // collectAntigravityEgress classifies each enabled Antigravity credential by its
 // outbound egress and returns the bare-egress credential IDs and a count of
-// credentials per egress key. It is pure apart from the injectable environment
-// probe, so the hygiene policy can be tested without capturing logs.
-func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (bareIDs []string, egressCounts map[string]int) {
+// credentials per egress key. A credential counts once per distinct egress key,
+// so a credential whose targets resolve to several inherited proxies contributes
+// to each of them. It is pure apart from the injectable environment probe, so
+// the hygiene policy can be tested without capturing logs.
+func collectAntigravityEgress(auths []*coreauth.Auth, cfg *config.Config) (bareIDs []string, egressCounts map[string]int) {
+	globalProxyURL := ""
+	if cfg != nil {
+		globalProxyURL = cfg.ProxyURL
+	}
 	globalSetting, _ := proxyutil.Parse(globalProxyURL)
 	globalMode := globalSetting.Mode
 	egressCounts = make(map[string]int)
 
-	envEndpointByTarget := make(map[string]string)
-	inheritedEgress := func(auth *coreauth.Auth) string {
-		targets := antigravityEgressTargets(auth)
+	inheritedKeysByTarget := make(map[string][]string)
+	inheritedEgress := func(auth *coreauth.Auth) []string {
+		targets := antigravityEgressTargets(cfg, auth)
 		cacheKey := strings.Join(targets, ",")
-		endpoint, ok := envEndpointByTarget[cacheKey]
-		if !ok {
-			endpoint = antigravityEnvProxyEndpoint(targets)
-			envEndpointByTarget[cacheKey] = endpoint
+		if keys, ok := inheritedKeysByTarget[cacheKey]; ok {
+			return keys
 		}
-		if endpoint == "" {
-			return antigravityEgressBare
+		var keys []string
+		seen := make(map[string]struct{})
+		for _, endpoint := range antigravityEnvProxyEndpoints(targets) {
+			key := antigravityEgressBare
+			if endpoint != "" {
+				// Key the inherited environment proxy by its endpoint, like an
+				// explicit proxy, so credentials on different environment proxies
+				// are not counted as sharing one.
+				key = "proxy:" + endpoint
+			}
+			if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				keys = append(keys, key)
+			}
 		}
-		// Key the inherited environment proxy by its endpoint, like an explicit
-		// proxy, so credentials resolving to different environment proxies are not
-		// counted as sharing one.
-		return "proxy:" + endpoint
+		if len(keys) == 0 {
+			keys = []string{antigravityEgressBare}
+		}
+		inheritedKeysByTarget[cacheKey] = keys
+		return keys
 	}
 
 	for _, auth := range auths {
@@ -99,42 +107,44 @@ func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (ba
 		}
 		setting, _ := proxyutil.Parse(auth.ProxyURL)
 		rawAuthProxy := strings.TrimSpace(auth.ProxyURL)
-		var key string
+		var keys []string
 		switch {
 		case setting.Mode == proxyutil.ModeProxy:
-			key = "proxy:" + rawAuthProxy
+			keys = []string{"proxy:" + rawAuthProxy}
 		case setting.Mode == proxyutil.ModeDirect:
 			// Explicit "direct"/"none" bypasses every proxy, including the
 			// global and environment ones.
-			key = antigravityEgressBare
+			keys = []string{antigravityEgressBare}
 		case rawAuthProxy != "":
 			// A non-empty but malformed per-account value still takes precedence
 			// over the global proxy at runtime (see antigravityProxyURL); transport
 			// construction fails and falls back to the inherited default
 			// transport, so it egresses via the environment proxy if any, else bare.
-			key = inheritedEgress(auth)
+			keys = inheritedEgress(auth)
 		case globalMode == proxyutil.ModeProxy:
 			// Key a concrete global proxy by its endpoint, exactly like a
 			// per-account proxy, so an account that explicitly sets the same URL
 			// is recognized as sharing it.
-			key = "proxy:" + strings.TrimSpace(globalProxyURL)
+			keys = []string{"proxy:" + strings.TrimSpace(globalProxyURL)}
 		case globalMode == proxyutil.ModeDirect:
-			key = antigravityEgressBare
+			keys = []string{antigravityEgressBare}
 		default:
 			// Nothing configured: the runtime inherits the process environment.
-			key = inheritedEgress(auth)
+			keys = inheritedEgress(auth)
 		}
-		egressCounts[key]++
-		if key == antigravityEgressBare {
-			bareIDs = append(bareIDs, auth.ID)
+		for _, key := range keys {
+			egressCounts[key]++
+			if key == antigravityEgressBare {
+				bareIDs = append(bareIDs, auth.ID)
+			}
 		}
 	}
 	return bareIDs, egressCounts
 }
 
 // antigravityHygieneWarnings renders the current warning set as messages.
-func antigravityHygieneWarnings(auths []*coreauth.Auth, globalProxyURL string) []string {
-	bareIDs, egressCounts := collectAntigravityEgress(auths, globalProxyURL)
+func antigravityHygieneWarnings(auths []*coreauth.Auth, cfg *config.Config) []string {
+	bareIDs, egressCounts := collectAntigravityEgress(auths, cfg)
 
 	var warnings []string
 	for _, id := range bareIDs {
@@ -153,11 +163,11 @@ func antigravityHygieneWarnings(auths []*coreauth.Auth, globalProxyURL string) [
 // emitted. Warnings that still apply are not repeated on unrelated updates or
 // reloads; warnings whose condition resolved are forgotten so they fire again
 // if the condition returns.
-func (s *Service) warnAntigravityProxyHygiene(auths []*coreauth.Auth, globalProxyURL string) {
+func (s *Service) warnAntigravityProxyHygiene(auths []*coreauth.Auth, cfg *config.Config) {
 	if s == nil {
 		return
 	}
-	warnings := antigravityHygieneWarnings(auths, globalProxyURL)
+	warnings := antigravityHygieneWarnings(auths, cfg)
 
 	s.antigravityHygieneMu.Lock()
 	defer s.antigravityHygieneMu.Unlock()

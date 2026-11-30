@@ -305,25 +305,13 @@ func (b antigravityBuiltRequest) canonicalPayload() []byte {
 // "auto" mode is gated by Mendel flags (use-aicode-jetski-endpoint and
 // use-aicode-preprod-endpoint) loaded into selection.
 func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			}
-			return config.AntigravityAICodeEndpointModeV1Internal, false, false
-		}
-	}
-	if cfg != nil {
-		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			switch norm {
-			case config.AntigravityAICodeEndpointModeV1Alpha:
-				return norm, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			case config.AntigravityAICodeEndpointModeAuto:
-				usePreprod = selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-				useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || selection.AICodePreprodEnabled)
-				return norm, useAICode, usePreprod
-			}
-		}
+	switch norm := helps.AntigravityAICodeEndpointMode(cfg); norm {
+	case config.AntigravityAICodeEndpointModeV1Alpha:
+		return norm, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
+	case config.AntigravityAICodeEndpointModeAuto:
+		usePreprod = selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
+		useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || selection.AICodePreprodEnabled)
+		return norm, useAICode, usePreprod
 	}
 	return config.AntigravityAICodeEndpointModeV1Internal, false, false
 }
@@ -1541,23 +1529,7 @@ func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
 }
 
 func resolveCustomAntigravityBaseURL(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
-			return strings.TrimSuffix(v, "/")
-		}
-	}
-	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["base_url"].(string); ok {
-			v = strings.TrimSpace(v)
-			if v != "" {
-				return strings.TrimSuffix(v, "/")
-			}
-		}
-	}
-	return ""
+	return helps.CustomAntigravityBaseURL(auth)
 }
 
 func antigravityAuthID(auth *cliproxyauth.Auth) string {
@@ -1929,35 +1901,4 @@ func antigravityRequestedMaxOutputTokensDoc(doc *ojson.Doc) (int, bool) {
 		}
 	}
 	return maxOut, found
-}
-
-// AntigravityEgressTargets returns the upstream base URLs a credential's
-// generation requests can reach: the v1internal (CCPA) target and the AICode
-// target, resolved with the same routing helpers the executor uses (custom
-// base_url, AICODE_ENDPOINT_URL precedence, AICode-host exclusion). Egress
-// diagnostics evaluate the environment proxy against each of them.
-func AntigravityEgressTargets(auth *cliproxyauth.Auth) []string {
-	targets := make([]string, 0, 2)
-	if ccpa := resolveAntigravityCCPAFallbackBaseURL(auth, ""); ccpa != "" {
-		targets = append(targets, ccpa)
-	}
-	// The AICode route can resolve to production or, for credentials routed to the
-	// preprod endpoint at runtime, to the preprod host; evaluate both.
-	for _, usePreprod := range []bool{false, true} {
-		aicode, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
-		if aicode == "" {
-			continue
-		}
-		duplicate := false
-		for _, existing := range targets {
-			if existing == aicode {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			targets = append(targets, aicode)
-		}
-	}
-	return targets
 }

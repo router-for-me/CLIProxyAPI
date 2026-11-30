@@ -240,7 +240,7 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 	if s.coreManager != nil {
 		auths = s.coreManager.List()
 	}
-	s.warnAntigravityProxyHygiene(auths, cfg.ProxyURL)
+	s.warnAntigravityProxyHygiene(auths, cfg)
 	s.registerAvailableExecutors(registrationCtx, executorRegistrationOptions{
 		includeBaseline:   cfg.Home.Enabled,
 		forceReplaceAuths: true,
