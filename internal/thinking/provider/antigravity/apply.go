@@ -87,12 +87,16 @@ func (a *Applier) applyCompatibleDoc(doc *ojson.Doc, config thinking.ThinkingCon
 
 func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingConfig) error {
 	includeThoughts, hasIncludeThoughts := extractAntigravityIncludeThoughtsDoc(doc)
+	includeRawThoughts, hasIncludeRawThoughts := extractAntigravityThinkingBoolFieldDoc(doc, "includeRawThoughts", "include_raw_thoughts")
+	enableThinking, hasEnableThinking := extractAntigravityThinkingBoolFieldDoc(doc, "enableThinking", "enable_thinking")
 	stripAntigravityNonCanonicalThinkingDoc(doc)
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinkingBudget")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_budget")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_level")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.includeThoughts")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_raw_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.enable_thinking")
 
 	if config.Mode == thinking.ModeNone {
 		level := formatAntigravityThinkingLevel(config.Level)
@@ -106,6 +110,12 @@ func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingCo
 		if hasIncludeThoughts {
 			_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 		}
+		if hasIncludeRawThoughts {
+			_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+		}
+		if hasEnableThinking {
+			_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+		}
 		return nil
 	}
 
@@ -117,6 +127,12 @@ func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingCo
 	if hasIncludeThoughts {
 		_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 	}
+	if hasIncludeRawThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+	}
+	if hasEnableThinking {
+		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+	}
 	return nil
 }
 
@@ -126,12 +142,16 @@ func formatAntigravityThinkingLevel(level thinking.ThinkingLevel) string {
 
 func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo, isClaude bool) error {
 	includeThoughts, hasIncludeThoughts := extractAntigravityIncludeThoughtsDoc(doc)
+	includeRawThoughts, hasIncludeRawThoughts := extractAntigravityThinkingBoolFieldDoc(doc, "includeRawThoughts", "include_raw_thoughts")
+	enableThinking, hasEnableThinking := extractAntigravityThinkingBoolFieldDoc(doc, "enableThinking", "enable_thinking")
 	stripAntigravityNonCanonicalThinkingDoc(doc)
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinkingLevel")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_level")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_budget")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.includeThoughts")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_raw_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.enable_thinking")
 
 	budget := config.Budget
 	if isClaude && modelInfo != nil {
@@ -144,6 +164,12 @@ func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingC
 	_ = doc.Set("request.generationConfig.thinkingConfig.thinkingBudget", budget)
 	if hasIncludeThoughts {
 		_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
+	}
+	if hasIncludeRawThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+	}
+	if hasEnableThinking {
+		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
 	}
 	return nil
 }
@@ -167,21 +193,27 @@ func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 }
 
 func extractAntigravityIncludeThoughtsDoc(doc *ojson.Doc) (bool, bool) {
-	for _, path := range []string{
-		"request.generationConfig.thinkingConfig.includeThoughts",
-		"request.generationConfig.thinkingConfig.include_thoughts",
-		"request.generationConfig.thinking_config.includeThoughts",
-		"request.generationConfig.thinking_config.include_thoughts",
-		"request.generation_config.thinkingConfig.includeThoughts",
-		"request.generation_config.thinkingConfig.include_thoughts",
-		"request.generation_config.thinking_config.includeThoughts",
-		"request.generation_config.thinking_config.include_thoughts",
-	} {
-		switch value := doc.Get(path); value.Type {
-		case ojson.True:
-			return true, true
-		case ojson.False:
-			return false, true
+	return extractAntigravityThinkingBoolFieldDoc(doc, "includeThoughts", "include_thoughts")
+}
+
+func extractAntigravityThinkingBoolFieldDoc(doc *ojson.Doc, camelKey, snakeKey string) (bool, bool) {
+	containers := []string{
+		"request.generationConfig.thinkingConfig",
+		"request.generationConfig.thinking_config",
+		"request.generation_config.thinkingConfig",
+		"request.generation_config.thinking_config",
+	}
+	for _, container := range containers {
+		for _, key := range []string{camelKey, snakeKey} {
+			if key == "" {
+				continue
+			}
+			switch value := doc.Get(container + "." + key); value.Type {
+			case ojson.True:
+				return true, true
+			case ojson.False:
+				return false, true
+			}
 		}
 	}
 	return false, false

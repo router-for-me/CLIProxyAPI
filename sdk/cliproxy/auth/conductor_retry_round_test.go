@@ -261,6 +261,9 @@ func TestExecuteRetryRoundMixedExclusions(t *testing.T) {
 		{name: "all excluded on exhaustion", failures: []error{excluded, excluded}, wantErr: excluded, wantCounts: []int{1, 1}},
 		{name: "all excluded at credential cap", failures: []error{excluded, excluded}, wantErr: excluded, wantCounts: []int{1, 1}, maxCredentials: 2},
 		{name: "same round recovery", failures: []error{excluded, nil}, wantCounts: []int{1, 1}},
+		{name: "credential scoped unavailable then excluded", failures: []error{credentialScopedStatusError{code: http.StatusServiceUnavailable, msg: "credential temporarily unavailable"}, excluded}, recover: true, wantCounts: []int{2, 1}},
+		{name: "credential scoped bad request then allowed", failures: []error{credentialScopedStatusError{code: http.StatusBadRequest, msg: "credential-local invalid request"}, nil}, wantCounts: []int{1, 1}},
+		{name: "explicit stop overrides retryable failure", failures: []error{transient, wrapRequestStopError(excluded)}, wantErr: excluded, wantCounts: []int{1, 1}},
 	}
 	for _, mode := range []string{"generate", "stream", "count"} {
 		for _, homeEnabled := range []bool{false, true} {

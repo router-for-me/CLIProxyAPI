@@ -3,6 +3,7 @@ package claude
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1933,4 +1934,165 @@ func TestConvertGeminiResponseToClaude_ContinuationMiddleThoughtSignatureKeepsOp
 	if carrierSig != wantSig {
 		t.Fatalf("carrier signature = %q, want %q (stream: %s)", carrierSig, wantSig, streamText)
 	}
+}
+
+func extractGeminiClaudeStreamToolUseIDs(streamBytes []byte) []string {
+	var ids []string
+	for _, line := range strings.Split(string(streamBytes), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if ojson.Get(payload, "type").String() == "content_block_start" &&
+			ojson.Get(payload, "content_block.type").String() == "tool_use" {
+			ids = append(ids, ojson.Get(payload, "content_block.id").String())
+		}
+	}
+	return ids
+}
+
+func TestConvertGeminiResponseToClaude_PreservesUpstreamFunctionCallID(t *testing.T) {
+	ctx := context.Background()
+	requestJSON := []byte(`{"model":"gemini-3-pro","messages":[{"role":"user","content":"read files"}]}`)
+
+	t.Run("standard stream, vertex stream, and non-stream preserve upstream IDs and roundtrip", func(t *testing.T) {
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_upstream_abc123", "name": "read", "args": {"path": "README.md"}}},
+						{"functionCall": {"id": "  call_upstream_def456  ", "name": "read", "args": {"path": "AGENTS.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"modelVersion": "gemini-3-pro",
+			"responseId": "resp_claude_ids"
+		}`)
+		wantIDs := []string{"call_upstream_abc123", "call_upstream_def456"}
+
+		// Non-stream
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 2 {
+			t.Fatalf("non-stream block count = %d, want 2; raw=%s", len(blocks), nonStream)
+		}
+		for i, wantID := range wantIDs {
+			if got := blocks[i].Get("id").String(); got != wantID {
+				t.Fatalf("non-stream content[%d].id = %q, want %q; raw=%s", i, got, wantID, nonStream)
+			}
+		}
+
+		// Standard stream
+		var stdParam any
+		stdStream := bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, &stdParam), nil)
+		stdStream = append(stdStream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, []byte("[DONE]"), &stdParam), nil)...)
+		stdIDs := extractGeminiClaudeStreamToolUseIDs(stdStream)
+		if len(stdIDs) != 2 || stdIDs[0] != wantIDs[0] || stdIDs[1] != wantIDs[1] {
+			t.Fatalf("standard stream tool_use IDs = %v, want %v", stdIDs, wantIDs)
+		}
+
+		// Vertex partialArgs stream
+		vertexChunks := [][]byte{
+			[]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_vertex_1","name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"README","willContinue":true}],"willContinue":true}}]}}]}`),
+			[]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_vertex_1","partialArgs":[{"jsonPath":"$.path","stringValue":".md"}],"willContinue":false}}]}}]}`),
+			[]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_vertex_2","name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"AGENTS.md"}],"willContinue":false}}]},"finishReason":"STOP"}]}`),
+			[]byte("[DONE]"),
+		}
+		var vtxParam any
+		var vtxStream []byte
+		for _, ch := range vertexChunks {
+			vtxStream = append(vtxStream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, ch, &vtxParam), nil)...)
+		}
+		vtxIDs := extractGeminiClaudeStreamToolUseIDs(vtxStream)
+		if len(vtxIDs) != 2 || vtxIDs[0] != "call_vertex_1" || vtxIDs[1] != "call_vertex_2" {
+			t.Fatalf("vertex stream tool_use IDs = %v, want [call_vertex_1 call_vertex_2]", vtxIDs)
+		}
+
+		// Round-trip turn 2 back to Gemini
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","messages":[{"role":"user","content":"read files"},{"role":"assistant","content":[]},{"role":"user","content":[]}]}`)
+		_ = turn2Doc.SetRaw("messages.1.content", ojson.GetBytesNoCopy(nonStream, "content").Raw)
+		_ = turn2Doc.SetRaw("messages.2.content.-1", `{"type":"tool_result","tool_use_id":"call_upstream_def456","content":"agents"}`)
+		_ = turn2Doc.SetRaw("messages.2.content.-1", `{"type":"tool_result","tool_use_id":"call_upstream_abc123","content":"readme"}`)
+		geminiTurn2, errTurn2 := ConvertClaudeRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertClaudeRequestToGemini error: %v", errTurn2)
+		}
+		for i, wantID := range wantIDs {
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.1.parts.%d.functionCall.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionCall[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.2.parts.%d.functionResponse.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionResponse[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+		}
+	})
+
+	t.Run("sanitizes invalid characters without stealing valid IDs and isolates reserved namespace", func(t *testing.T) {
+		reservedID := util.GeminiClaudeToolUseID("native-call-1", "read", `{"path":"d.go"}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call:a", "name": "read", "args": {"path": "1.go"}}},
+						{"functionCall": {"id": "call_a", "name": "read", "args": {"path": "2.go"}}},
+						{"functionCall": {"id": "call/a", "name": "read", "args": {"path": "3.go"}}},
+						{"functionCall": {"id": "` + reservedID + `", "name": "read", "args": {"path": "4.go"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"responseId": "resp_claude_sanitize"
+		}`)
+
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 4 {
+			t.Fatalf("non-stream block count = %d, want 4; raw=%s", len(blocks), nonStream)
+		}
+		nsColon, nsValid, nsSlash, nsReserved := blocks[0].Get("id").String(), blocks[1].Get("id").String(), blocks[2].Get("id").String(), blocks[3].Get("id").String()
+		if nsValid != "call_a" {
+			t.Fatalf("valid Claude ID was overwritten: got %q, want call_a", nsValid)
+		}
+		if !strings.HasPrefix(nsColon, "call_a-") || !strings.HasPrefix(nsSlash, "call_a-") || nsColon == nsSlash || nsColon == nsValid || nsSlash == nsValid {
+			t.Fatalf("non-stream disambiguated IDs collided: colon=%q valid=%q slash=%q", nsColon, nsValid, nsSlash)
+		}
+		if util.SanitizeClaudeToolID(nsColon) != nsColon || util.SanitizeClaudeToolID(nsSlash) != nsSlash {
+			t.Fatalf("non-stream disambiguated IDs are not valid Claude IDs: %q, %q", nsColon, nsSlash)
+		}
+		if nsReserved == "" || nsReserved == reservedID || util.IsGeminiClaudeToolUseID(nsReserved) {
+			t.Fatalf("reserved namespace leaked in non-stream ID = %q", nsReserved)
+		}
+
+		var param any
+		stream := bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, &param), nil)
+		stream = append(stream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, []byte("[DONE]"), &param), nil)...)
+		sIDs := extractGeminiClaudeStreamToolUseIDs(stream)
+		if len(sIDs) != 4 {
+			t.Fatalf("stream tool_use IDs = %v, want 4 IDs", sIDs)
+		}
+		if sIDs[1] != "call_a" || !strings.HasPrefix(sIDs[0], "call_a-") || !strings.HasPrefix(sIDs[2], "call_a-") || sIDs[0] == sIDs[2] || util.IsGeminiClaudeToolUseID(sIDs[3]) {
+			t.Fatalf("stream sanitized/disambiguated IDs = %v", sIDs)
+		}
+	})
+
+	t.Run("fallback IDs preserve hyphenated tool name recovery without stealing later valid IDs", func(t *testing.T) {
+		rawFallback := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"my-tool","args":{"x":1}}},{"functionCall":{"args":{"y":2}}},{"functionCall":{"id":"explicit_valid_id","name":"my-tool","args":{"z":3}}}]},"finishReason":"STOP"}],"responseId":"resp_claude_fallback"}`)
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawFallback, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 3 {
+			t.Fatalf("fallback block count = %d, want 3; raw=%s", len(blocks), nonStream)
+		}
+		if gotName := toolNameFromClaudeToolUseID(blocks[0].Get("id").String()); gotName != "my-tool" {
+			t.Fatalf("toolNameFromClaudeToolUseID(%q) = %q, want my-tool", blocks[0].Get("id").String(), gotName)
+		}
+		if !strings.HasPrefix(blocks[1].Get("id").String(), "tool-") {
+			t.Fatalf("empty-name fallback ID = %q, want prefix tool-", blocks[1].Get("id").String())
+		}
+		if got := blocks[2].Get("id").String(); got != "explicit_valid_id" {
+			t.Fatalf("explicit valid ID = %q, want explicit_valid_id", got)
+		}
+	})
 }

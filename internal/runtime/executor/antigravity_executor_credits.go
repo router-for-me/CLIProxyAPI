@@ -19,13 +19,16 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
@@ -84,11 +87,127 @@ var (
 	antigravityQuotaExhaustedKeywords   = []string{
 		"quota_exhausted",
 		"quota exhausted",
+		"quota_endpoint_exhausted",
+		"quota_product_exhausted",
+		"quota_recipe_exhausted",
+		"gemini_enterprise_user_quota_exhausted",
 	}
 	antigravityClearedCreditsBalancePayload = []byte("null")
 	antigravityCreditsBalanceWriteSeq       atomic.Uint64
 	antigravityCreditsBalanceWritePrefix    = newAntigravityCreditsBalanceWritePrefix()
+	antigravityTPURetrySleep                = defaultAntigravityTPURetrySleep
 )
+
+func defaultAntigravityTPURetrySleep(ctx context.Context, d time.Duration) error {
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errCtx
+		}
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if ctx == nil {
+		<-timer.C
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (e *AntigravityExecutor) matchesRequestScopedStopRule(ctx context.Context, auth *cliproxyauth.Auth, statusCode int, body []byte) bool {
+	if statusCode <= 0 {
+		return false
+	}
+	cfg := cliproxyauth.RequestScopedErrorConfigFromContext(ctx)
+	if cfg == nil && e != nil {
+		cfg = e.cfg
+	}
+	ruleAuth := auth
+	if ruleAuth != nil && strings.TrimSpace(ruleAuth.Provider) == "" {
+		shallow := *ruleAuth
+		shallow.Provider = "antigravity"
+		ruleAuth = &shallow
+	}
+	action, okAction := cliproxyauth.MatchRequestScopedErrorAction(ruleAuth, statusErr{code: statusCode, msg: string(body)}, cfg)
+	if !okAction {
+		return false
+	}
+	return action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionStopAndCooldown
+}
+
+func parseAntigravityPolicyErrorForStatus(statusCode int, body []byte) (string, bool, bool) {
+	reason, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(body)
+	if reason == "TOS_VIOLATION" && statusCode != http.StatusForbidden {
+		return "", false, false
+	}
+	return reason, credentialTerminal, requestTerminal
+}
+
+func (e *AntigravityExecutor) shouldAntigravitySameAuthMicroRetry(ctx context.Context, auth *cliproxyauth.Auth, statusCode int, headers http.Header, body []byte) (bool, *time.Duration) {
+	if e.matchesRequestScopedStopRule(ctx, auth, statusCode, body) {
+		return false, nil
+	}
+	if _, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); credentialTerminal || requestTerminal {
+		return false, nil
+	}
+	switch statusCode {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable:
+		if helps.IsAntigravityTPURetryableError(body, nil) {
+			return true, nil
+		}
+	}
+	if statusCode == http.StatusTooManyRequests {
+		decision := decideAntigravity429WithHeaders(body, headers)
+		if decision.kind == antigravity429DecisionInstantRetrySameAuth {
+			return true, decision.retryAfter
+		}
+	}
+	return false, nil
+}
+
+// shouldAntigravityContinuationLegRetry reports whether a transient error on a
+// continuation leg (leg >= 2) should be retried on the same bound credential
+// with the same continuationToken. Because continuationToken is bound to the
+// serving tenant/session, mid-continuation 503/MODEL_CAPACITY_EXHAUSTED and
+// TPU glitches must retry same-auth rather than fail over.
+func (e *AntigravityExecutor) shouldAntigravityContinuationLegRetry(ctx context.Context, auth *cliproxyauth.Auth, statusCode int, headers http.Header, body []byte) (bool, *time.Duration) {
+	if e.matchesRequestScopedStopRule(ctx, auth, statusCode, body) {
+		return false, nil
+	}
+	if _, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); credentialTerminal || requestTerminal {
+		return false, nil
+	}
+	if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, headers, body); retryable {
+		return true, retryAfter
+	}
+	if statusCode == http.StatusServiceUnavailable {
+		retryAfter, _ := helps.ParseRetryDelayWithHeaders(headers, body, time.Now())
+		return true, retryAfter
+	}
+	if statusCode == http.StatusTooManyRequests {
+		unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
+		for _, detailsPath := range []string{"error.details", "response.error.details"} {
+			details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
+			if !details.IsArray() {
+				continue
+			}
+			for _, detail := range details.Array() {
+				if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "MODEL_CAPACITY_EXHAUSTED") {
+					retryAfter, _ := helps.ParseRetryDelayWithHeaders(headers, body, time.Now())
+					return true, retryAfter
+				}
+			}
+		}
+	}
+	return false, nil
+}
 
 type antigravityKVClient interface {
 	KVGet(ctx context.Context, key string) ([]byte, bool, error)
@@ -103,18 +222,24 @@ var currentAntigravityKVClient = func() (antigravityKVClient, bool, error) {
 }
 
 type antigravityCreditsBalance struct {
-	CreditAmount    float64
-	MinCreditAmount float64
-	PaidTierID      string
-	Known           bool
+	CreditAmount         float64
+	MinCreditAmount      float64
+	CreditAmountInt64    int64 `json:"credit_amount_int64,omitempty"`
+	MinCreditAmountInt64 int64 `json:"min_credit_amount_int64,omitempty"`
+	ExactInt64           bool  `json:"exact_int64,omitempty"`
+	PaidTierID           string
+	Known                bool
 }
 
 type antigravityCreditsBalanceHomeRecord struct {
-	CreditAmount    float64
-	MinCreditAmount float64
-	PaidTierID      string
-	Known           bool
-	WriteVersion    string `json:"write_version,omitempty"`
+	CreditAmount         float64
+	MinCreditAmount      float64
+	CreditAmountInt64    int64 `json:"credit_amount_int64,omitempty"`
+	MinCreditAmountInt64 int64 `json:"min_credit_amount_int64,omitempty"`
+	ExactInt64           bool  `json:"exact_int64,omitempty"`
+	PaidTierID           string
+	Known                bool
+	WriteVersion         string `json:"write_version,omitempty"`
 }
 
 func newAntigravityCreditsBalanceWritePrefix() string {
@@ -147,6 +272,9 @@ type antigravityCreditsHintRefreshState struct {
 	superseded        bool
 	lastAttempt       time.Time
 	task              *antigravityCreditsRefreshTask
+	shadowInFlight    bool
+	shadowCancel      context.CancelFunc
+	shadowDone        chan struct{}
 }
 
 func antigravityCreditsScopeIsOlder(epoch uint64, createdAt, updatedAt time.Time, refEpoch uint64, refCreatedAt, refUpdatedAt time.Time) bool {
@@ -156,11 +284,23 @@ func antigravityCreditsScopeIsOlder(epoch uint64, createdAt, updatedAt time.Time
 }
 
 type antigravityCreditsRefreshTask struct {
-	state     *antigravityCreditsHintRefreshState
-	ctx       context.Context
-	lifecycle context.Context
-	cancel    context.CancelFunc
-	done      chan struct{}
+	state           *antigravityCreditsHintRefreshState
+	ctx             context.Context
+	taskCtx         context.Context
+	lifecycle       context.Context
+	cancel          context.CancelFunc
+	done            chan struct{}
+	v1AlphaInFlight atomic.Bool
+}
+
+func (t *antigravityCreditsRefreshTask) isActive() bool {
+	if t == nil {
+		return false
+	}
+	if t.v1AlphaInFlight.Load() && t.taskCtx != nil && t.taskCtx.Err() == nil {
+		return true
+	}
+	return t.ctx != nil && t.ctx.Err() == nil
 }
 
 type antigravityTokenRefreshData struct {
@@ -233,11 +373,23 @@ func antigravityCreditsAmountsAvailable(creditAmount, minAmount float64) bool {
 	return creditAmount > 0 && creditAmount >= minAmount
 }
 
+func antigravityCreditsInt64AmountsAvailable(creditAmount, minAmount int64) bool {
+	if minAmount < 0 {
+		return false
+	}
+	return creditAmount > 0 && creditAmount >= minAmount
+}
+
 func antigravityCreditsBalanceAvailable(auth *cliproxyauth.Auth, bal antigravityCreditsBalance) bool {
 	if auth == nil || !bal.Known {
 		return false
 	}
-	available := antigravityCreditsAmountsAvailable(bal.CreditAmount, bal.MinCreditAmount)
+	var available bool
+	if bal.ExactInt64 {
+		available = antigravityCreditsInt64AmountsAvailable(bal.CreditAmountInt64, bal.MinCreditAmountInt64)
+	} else {
+		available = antigravityCreditsAmountsAvailable(bal.CreditAmount, bal.MinCreditAmount)
+	}
 	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
 		Known:           true,
 		Available:       available,
@@ -315,19 +467,22 @@ func decideAntigravity429(body []byte) antigravity429Decision {
 
 func decideAntigravity429WithHeaders(body []byte, headers http.Header) antigravity429Decision {
 	decision := antigravity429Decision{kind: antigravity429DecisionSoftRetry}
-	if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(headers, body, time.Now()); parseErr == nil && retryAfter != nil {
+	unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
+	if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(headers, unwrapped, time.Now()); parseErr == nil && retryAfter != nil {
 		decision.retryAfter = retryAfter
 	}
-	if len(body) == 0 {
+	if len(unwrapped) == 0 {
 		return decision
 	}
 
-	status := strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.status").String())
-	if !strings.EqualFold(status, "RESOURCE_EXHAUSTED") {
+	status := strings.TrimSpace(ojson.GetBytesNoCopy(unwrapped, "error.status").String())
+	isResourceExhausted := strings.EqualFold(status, "RESOURCE_EXHAUSTED")
+	isUnavailable := strings.EqualFold(status, "UNAVAILABLE")
+	if !isResourceExhausted && !isUnavailable {
 		return decision
 	}
 
-	details := ojson.GetBytesNoCopy(body, "error.details")
+	details := ojson.GetBytesNoCopy(unwrapped, "error.details")
 	if details.Exists() && details.IsArray() {
 		for _, detail := range details.Array() {
 			if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
@@ -335,11 +490,28 @@ func decideAntigravity429WithHeaders(body []byte, headers http.Header) antigravi
 			}
 			reason := strings.Clone(strings.TrimSpace(detail.Get("reason").String()))
 			decision.reason = reason
-			switch {
-			case strings.EqualFold(reason, "QUOTA_EXHAUSTED"), strings.EqualFold(reason, "INSUFFICIENT_G1_CREDITS_BALANCE"):
-				decision.kind = antigravity429DecisionFullQuotaExhausted
+			switch strings.ToUpper(reason) {
+			case "MODEL_CAPACITY_EXHAUSTED":
+				if decision.retryAfter != nil && *decision.retryAfter < antigravityInstantRetryThreshold {
+					decision.kind = antigravity429DecisionInstantRetrySameAuth
+				} else {
+					decision.kind = antigravity429DecisionShortCooldownSwitchAuth
+				}
 				return decision
-			case strings.EqualFold(reason, "RATE_LIMIT_EXCEEDED"):
+			case "QUOTA_EXHAUSTED",
+				"QUOTA_ENDPOINT_EXHAUSTED",
+				"QUOTA_PRODUCT_EXHAUSTED",
+				"QUOTA_RECIPE_EXHAUSTED",
+				"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+				"INSUFFICIENT_G1_CREDITS_BALANCE":
+				if isResourceExhausted {
+					decision.kind = antigravity429DecisionFullQuotaExhausted
+					return decision
+				}
+			case "RATE_LIMIT_EXCEEDED":
+				if !isResourceExhausted {
+					continue
+				}
 				if decision.retryAfter == nil {
 					decision.kind = antigravity429DecisionSoftRetry
 					return decision
@@ -357,7 +529,11 @@ func decideAntigravity429WithHeaders(body []byte, headers http.Header) antigravi
 		}
 	}
 
-	lowerBody := strings.ToLower(string(body))
+	if !isResourceExhausted {
+		return decision
+	}
+
+	lowerBody := strings.ToLower(string(unwrapped))
 	for _, keyword := range antigravityQuotaExhaustedKeywords {
 		if strings.Contains(lowerBody, keyword) {
 			decision.kind = antigravity429DecisionFullQuotaExhausted
@@ -617,10 +793,11 @@ func clearAntigravityCreditsPermanentlyDisabled(auth *cliproxyauth.Auth) {
 }
 
 func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
-	if len(body) == 0 {
+	unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
+	if len(unwrapped) == 0 {
 		return false
 	}
-	details := ojson.GetBytesNoCopy(body, "error.details")
+	details := ojson.GetBytesNoCopy(unwrapped, "error.details")
 	if !details.Exists() || !details.IsArray() {
 		return false
 	}
@@ -651,17 +828,18 @@ type antigravityTOSViolation struct {
 // Google RPC error body. It returns nil for any other shape, including
 // transient 429 quota errors and non-TOS 403s.
 func parseAntigravityTOSViolation(body []byte) *antigravityTOSViolation {
-	if len(body) == 0 {
+	unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
+	if len(unwrapped) == 0 {
 		return nil
 	}
-	code := int(ojson.GetBytesNoCopy(body, "error.code").Int())
-	status := strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.status").String())
+	code := int(ojson.GetBytesNoCopy(unwrapped, "error.code").Int())
+	status := strings.TrimSpace(ojson.GetBytesNoCopy(unwrapped, "error.status").String())
 	isHTTPForbidden := code == http.StatusForbidden && strings.EqualFold(status, "PERMISSION_DENIED")
 	isGRPCPermissionDenied := code == 7 && (status == "" || strings.EqualFold(status, "PERMISSION_DENIED"))
 	if !isHTTPForbidden && !isGRPCPermissionDenied {
 		return nil
 	}
-	details := ojson.GetBytesNoCopy(body, "error.details")
+	details := ojson.GetBytesNoCopy(unwrapped, "error.details")
 	if !details.Exists() || !details.IsArray() {
 		return nil
 	}
@@ -698,10 +876,34 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		if violation := parseAntigravityTOSViolation(body); violation != nil {
 			err.tosViolation = true
 			err.credentialScoped = true
+			err.requestStop = true
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
+			return err
 		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
 			err.credentialScoped = true
+		}
+	}
+	if reason, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); reason != "" {
+		if reason == "TOS_VIOLATION" {
+			if statusCode != http.StatusForbidden {
+				return err
+			}
+			if violation := parseAntigravityTOSViolation(body); violation != nil {
+				err.tosViolation = true
+				err.tosAppealURL = violation.AppealURL
+				err.tosAppealURLText = violation.AppealURLText
+			}
+		}
+		if credentialTerminal {
+			err.credentialScoped = true
+		}
+		if requestTerminal {
+			err.requestStop = true
+			if !credentialTerminal {
+				err.requestScoped = true
+				err.credentialScoped = false
+			}
 		}
 	}
 	return err
@@ -774,11 +976,7 @@ func (e *AntigravityExecutor) applyAntigravityForbiddenState(cfg *config.Config,
 }
 
 func antigravityInBandErrorStatusCode(errorResult ojson.Result) int {
-	statusCode := int(errorResult.Get("code").Int())
-	if statusCode < http.StatusBadRequest || statusCode > 599 {
-		return http.StatusBadGateway
-	}
-	return statusCode
+	return helps.MapGoogleRPCStatusToHTTP(int(errorResult.Get("code").Int()), errorResult.Get("status").String())
 }
 
 // applyAntigravityUpstreamError performs shared executor-side bookkeeping for
@@ -796,8 +994,10 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	body []byte,
 ) error {
 	if statusCode == http.StatusTooManyRequests {
-		if err429 := e.applyAntigravity429State(ctx, auth, upstreamModel, useCredits, headers, body); err429 != nil {
-			return err429
+		if _, _, requestTerminal := helps.ParseAntigravityPolicyError(body); !requestTerminal {
+			if err429 := e.applyAntigravity429State(ctx, auth, upstreamModel, useCredits, headers, body); err429 != nil {
+				return err429
+			}
 		}
 	}
 	if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, statusCode, body); errClear != nil {
@@ -808,14 +1008,43 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	if e != nil {
 		cfg = e.cfg
 	}
+	_, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, body)
+	requestOnlyPolicy := policyReqTerm && !policyCredTerm
 	switch statusCode {
 	case http.StatusForbidden:
-		e.applyAntigravityForbiddenState(cfg, auth, body)
+		if !requestOnlyPolicy {
+			e.applyAntigravityForbiddenState(cfg, auth, body)
+		}
 	case http.StatusUnauthorized:
-		closeAntigravityAuthIdleTransports(auth)
+		if !requestOnlyPolicy {
+			closeAntigravityAuthIdleTransports(auth)
+		}
+	default:
+		if policyCredTerm {
+			closeAntigravityAuthIdleTransports(auth)
+		}
 	}
 	return newAntigravityStatusErrWithHeaders(statusCode, headers, body)
 }
+
+func (e *AntigravityExecutor) applyAntigravityUpstreamStopError(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	upstreamModel string,
+	useCredits bool,
+	replayScope antigravityReasoningReplayScope,
+	statusCode int,
+	headers http.Header,
+	body []byte,
+) error {
+	errUpstream := e.applyAntigravityUpstreamError(ctx, auth, upstreamModel, useCredits, replayScope, statusCode, headers, body)
+	if sErr, ok := errUpstream.(statusErr); ok {
+		sErr.requestStop = true
+		return sErr
+	}
+	return errUpstream
+}
+
 func (e *AntigravityExecutor) maybeRefreshAntigravityCreditsHint(ctx context.Context, auth *cliproxyauth.Auth, accessToken string) {
 	if e == nil || isAntigravityAuthDisabled(auth) || !antigravityCreditsRetryEnabled(e.cfg) || antigravityCoolingDisabled(auth, e.cfg) {
 		return
@@ -913,6 +1142,9 @@ func advanceAntigravityCreditsRefreshRegistry(auth *cliproxyauth.Auth, ensureSta
 			if oldState.task != nil {
 				oldState.task.cancel()
 			}
+			if oldState.shadowCancel != nil {
+				oldState.shadowCancel()
+			}
 			antigravityCreditsHintRefreshByID.CompareAndDelete(key, oldState)
 			delete(registry.states, key)
 			oldState.registrationEpoch = auth.RegistrationEpoch
@@ -983,7 +1215,7 @@ func (e *AntigravityExecutor) queueAntigravityCreditsRefresh(ctx context.Context
 			state.updatedAt = auth.UpdatedAt
 		}
 		if oldTask != nil {
-			if oldTask.ctx.Err() == nil {
+			if oldTask.isActive() {
 				state.mu.Unlock()
 				return
 			}
@@ -1002,25 +1234,39 @@ func (e *AntigravityExecutor) queueAntigravityCreditsRefresh(ctx context.Context
 	}
 
 	lifecycle := ctx
-	var refreshCtx context.Context
-	var cancelRefresh context.CancelFunc
+	var (
+		taskCtx       context.Context
+		cancelTask    context.CancelFunc
+		refreshCtx    context.Context
+		cancelRefresh context.CancelFunc
+	)
 	if timeout > 0 {
 		// Keep the existing independent warm-hint budget and transport selection
 		// while preserving non-cancellation context values and excluding
 		// execution-scoped request proxy overrides.
+		// taskCtx carries no timeout deadline so post-connection v1alpha quota
+		// probes are cancelled only on task superseding or shutdown.
 		lifecycle = detachedAntigravityCredentialContext(ctx)
-		refreshCtx, cancelRefresh = context.WithTimeout(lifecycle, timeout)
+		taskCtx, cancelTask = context.WithCancel(lifecycle)
+		refreshCtx, cancelRefresh = context.WithTimeout(taskCtx, timeout)
 	} else {
-		// Optional post-refresh work still follows the caller's lifecycle, but a
-		// stalled upstream must not leak the goroutine or wedge state.task, so it
-		// runs under the bounded warm-hint budget instead of an unbounded cancel.
-		refreshCtx, cancelRefresh = context.WithTimeout(cliproxyexecutor.WithoutRequestProxyURL(lifecycle), antigravityCreditsHintRefreshTimeout)
+		// Optional post-refresh work still follows the caller's lifecycle; keep
+		// taskCtx cancel-only (no deadline) for v1alpha probes and refreshCtx
+		// bounded for legacy v1internal loadCodeAssist warm-hint probes.
+		baseCtx := cliproxyexecutor.WithoutRequestProxyURL(lifecycle)
+		taskCtx, cancelTask = context.WithCancel(baseCtx)
+		refreshCtx, cancelRefresh = context.WithTimeout(taskCtx, antigravityCreditsHintRefreshTimeout)
+	}
+	cancelAll := func() {
+		cancelRefresh()
+		cancelTask()
 	}
 	task := &antigravityCreditsRefreshTask{
 		state:     state,
 		ctx:       refreshCtx,
+		taskCtx:   taskCtx,
 		lifecycle: lifecycle,
-		cancel:    cancelRefresh,
+		cancel:    cancelAll,
 		done:      make(chan struct{}),
 	}
 	state.task = task
@@ -1034,6 +1280,7 @@ func (e *AntigravityExecutor) queueAntigravityCreditsRefresh(ctx context.Context
 	go func() {
 		defer close(task.done)
 		defer task.cancel()
+		var shadowLaunch func()
 		defer func() {
 			state.mu.Lock()
 			if state.task == task {
@@ -1043,8 +1290,11 @@ func (e *AntigravityExecutor) queueAntigravityCreditsRefresh(ctx context.Context
 				}
 			}
 			state.mu.Unlock()
+			if shadowLaunch != nil {
+				shadowLaunch()
+			}
 		}()
-		e.updateAntigravityCreditsBalanceForTask(task.ctx, authCopy, accessToken, task)
+		shadowLaunch = e.updateAntigravityCreditsBalanceForTaskWithShadow(task.ctx, authCopy, accessToken, task)
 	}()
 }
 
@@ -1052,64 +1302,326 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalance(ctx context.Contex
 	e.updateAntigravityCreditsBalanceForTask(ctx, auth, accessToken, nil)
 }
 
-func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context.Context, auth *cliproxyauth.Auth, accessToken string, task *antigravityCreditsRefreshTask) {
-	if e == nil || isAntigravityAuthDisabled(auth) || !antigravityCreditsRetryEnabled(e.cfg) || strings.TrimSpace(auth.ID) == "" {
-		return
+// newAntigravityAICodeCreditsProbeHTTPClient builds a dedicated isolated
+// proxy-aware HTTP/1.1 no-ALPN client for v1alpha:fetchQuotaStatus probes so
+// background credits checks never share connections with inference streams and
+// never follow HTTP redirects.
+func newAntigravityAICodeCreditsProbeHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (clientOut *http.Client, cleanup func()) {
+	client, cleanup := newAntigravityOAuthHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
+	if client == nil {
+		client = &http.Client{}
 	}
-	token := strings.TrimSpace(accessToken)
-	if token == "" {
-		token = metaStringValue(auth.Metadata, "access_token")
+	probeClient := *client
+	probeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	if token == "" {
-		return
+	return httptransport.Decorate(ctx, &probeClient), cleanup
+}
+
+type antigravityAICodeQuotaShadowResult struct {
+	ran          bool
+	available    bool
+	hasCredit    bool
+	creditAmount int64
+	minAmount    int64
+	err          error
+}
+
+func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
+	probeCtx context.Context,
+	auth *cliproxyauth.Auth,
+	selection cliproxyauth.AntigravityModelSelection,
+	usePreprod bool,
+) (*sdkAuth.AICodeQuotaStatusResponse, string, sdkAuth.AntigravityProbeStatus, error) {
+	if e.isInAICodeScopeCooldown(auth, antigravityNow()) {
+		return nil, "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errAICodeScopeMissing
+	}
+	// Bound only credential acquisition; keep probeCtx free of any post-connection timeout deadline.
+	tokenCtx, cancelToken := context.WithTimeout(probeCtx, antigravityCreditsHintRefreshTimeout)
+	defer cancelToken()
+	aicodeToken, errMint := e.ensureAICodeAccessToken(tokenCtx, auth)
+	if errMint != nil {
+		if !errors.Is(errMint, errAICodeScopeMissing) {
+			log.Debugf("antigravity executor: aicode token mint for fetchQuotaStatus failed: %v", errMint)
+		}
+		return nil, "", sdkAuth.AntigravityProbeStatusTransientError, errMint
+	}
+	if strings.TrimSpace(aicodeToken) == "" {
+		return nil, "", sdkAuth.AntigravityProbeStatusTransientError, errors.New("empty aicode access token")
 	}
 
-	userAgent := resolveLoadCodeAssistUserAgent(auth)
-	loadReqBody, errMarshal := json.Marshal(map[string]any{
-		"metadata": map[string]string{
-			"ideType": "ANTIGRAVITY",
-		},
+	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
+	projectID := antigravityProjectIDFromAuth(auth)
+	quotaProject := helps.AntigravityAICodeQuotaProject(auth, nil, projectID)
+	userTier := helps.AntigravityAICodeUserTierWithSelection(auth, selection)
+
+	quotaClient, cleanupQuotaClient := newAntigravityAICodeCreditsProbeHTTPClient(probeCtx, e.cfg, auth)
+	defer cleanupQuotaClient()
+	tracedClient := helps.WithAntigravityHTTPClientTrace(quotaClient, auth, "credits_query")
+
+	quotaResp, status, errFetch := sdkAuth.FetchAICodeQuotaStatus(probeCtx, sdkAuth.AICodeProbeRequest{
+		BaseURL:      aicodeBaseURL,
+		AccessToken:  aicodeToken,
+		QuotaProject: quotaProject,
+		UserAgent:    resolveLoadCodeAssistUserAgent(auth),
+		HTTPClient:   tracedClient,
 	})
-	if errMarshal != nil {
-		log.Debugf("antigravity executor: marshal loadCodeAssist request error: %v", errMarshal)
+	return quotaResp, userTier, status, errFetch
+}
+
+func extractAICodeGoogleOneCredit(quotaResp *sdkAuth.AICodeQuotaStatusResponse) (creditAmount, minAmount int64, hasCredit, available bool) {
+	if quotaResp == nil {
+		return 0, 0, false, false
+	}
+	for _, credit := range quotaResp.AvailableCredits {
+		if !strings.EqualFold(credit.CreditType, "GOOGLE_ONE_AI") && credit.CreditType != "1" {
+			continue
+		}
+		if credit.MinimumUsableCreditAmt < 0 {
+			continue
+		}
+		return credit.CreditAmount, credit.MinimumUsableCreditAmt, true,
+			antigravityCreditsInt64AmountsAvailable(credit.CreditAmount, credit.MinimumUsableCreditAmt)
+	}
+	if quotaResp.OverageInfo != nil {
+		return 0, 0, false, quotaResp.OverageInfo.Enabled
+	}
+	return 0, 0, false, false
+}
+
+func (e *AntigravityExecutor) shadowProbeAntigravityCreditsViaAICode(
+	probeCtx context.Context,
+	auth *cliproxyauth.Auth,
+	selection cliproxyauth.AntigravityModelSelection,
+	usePreprod bool,
+	runIfCurrentShadow func(func()),
+) antigravityAICodeQuotaShadowResult {
+	result := antigravityAICodeQuotaShadowResult{ran: true}
+	quotaResp, _, status, errFetch := e.fetchAntigravityAICodeQuotaStatus(probeCtx, auth, selection, usePreprod)
+	if errFetch != nil {
+		if status == sdkAuth.AntigravityProbeStatusScopeInsufficient && !errors.Is(errFetch, errAICodeScopeMissing) {
+			runIfCurrentShadow(func() {
+				e.markAICodeScopeMissing(auth, antigravityNow())
+			})
+		} else if status == sdkAuth.AntigravityProbeStatusForbidden {
+			var httpErr *antigravity.HTTPStatusError
+			if errors.As(errFetch, &httpErr) && parseAntigravityTOSViolation(httpErr.Body) != nil {
+				log.WithFields(log.Fields{
+					"auth_id": antigravityAuthID(auth),
+					"probe":   helps.AntigravityAICodeFlagDarkLaunchQuotaStatus,
+					"reason":  "TOS_VIOLATION",
+				}).Warn("antigravity executor: dark-launch fetchQuotaStatus shadow probe observed 403 TOS_VIOLATION; leaving production TOS pause state to authoritative probes")
+			}
+		}
+		result.err = errFetch
+		log.Debugf("antigravity executor: dark-launch fetchQuotaStatus shadow probe error (status=%d): %v", status, errFetch)
+		return result
+	}
+	if quotaResp == nil {
+		result.err = errors.New("empty fetchQuotaStatus response")
+		return result
+	}
+	result.creditAmount, result.minAmount, result.hasCredit, result.available = extractAICodeGoogleOneCredit(quotaResp)
+	return result
+}
+
+// launchAntigravityAICodeShadowProbe starts an asynchronous, read-only dark-launch
+// fetchQuotaStatus probe decoupled from state.task, using its own per-auth
+// shadowInFlight deduplication slot and cancelable context so a hung shadow probe
+// can never block subsequent authoritative credits refreshes.
+func (e *AntigravityExecutor) launchAntigravityAICodeShadowProbe(
+	lifecycleCtx context.Context,
+	state *antigravityCreditsHintRefreshState,
+	auth *cliproxyauth.Auth,
+	selection cliproxyauth.AntigravityModelSelection,
+	usePreprod bool,
+	authAvailable bool,
+	authCredit float64,
+	authMin float64,
+) {
+	if e == nil || isAntigravityAuthDisabled(auth) || !antigravityCreditsRetryEnabled(e.cfg) {
 		return
 	}
-	baseURL := antigravityLoadCodeAssistBaseURL(auth)
-	endpointURL := strings.TrimSuffix(baseURL, "/") + "/v1internal:loadCodeAssist"
+	authID := strings.TrimSpace(auth.ID)
+	if authID == "" {
+		return
+	}
+	if lifecycleCtx == nil {
+		lifecycleCtx = context.Background()
+	}
+	if lifecycleCtx.Err() != nil {
+		return
+	}
+	if state == nil {
+		var current bool
+		state, current = advanceAntigravityCreditsRefreshRegistry(auth, true)
+		if !current || state == nil {
+			return
+		}
+	}
+	scope := cliproxyauth.AntigravityCreditsScope(auth)
+	refreshKey := antigravityCreditsRefreshKeyForScope(authID, scope)
+
+	state.mu.Lock()
+	current, _ := antigravityCreditsHintRefreshByID.Load(refreshKey)
+	if state.superseded || current != state || state.registrationEpoch != auth.RegistrationEpoch || state.scope != scope || state.shadowInFlight || lifecycleCtx.Err() != nil {
+		state.mu.Unlock()
+		return
+	}
+	baseShadowCtx := util.WithSessionID(cliproxyexecutor.WithoutRequestProxyURL(lifecycleCtx), "")
+	shadowCtx, shadowCancel := context.WithCancel(baseShadowCtx)
+	shadowDone := make(chan struct{})
+	state.shadowInFlight = true
+	state.shadowCancel = shadowCancel
+	state.shadowDone = shadowDone
+	state.mu.Unlock()
+
+	authCopy := auth.Clone()
+	runIfCurrentShadow := func(fn func()) {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		cur, _ := antigravityCreditsHintRefreshByID.Load(refreshKey)
+		if state.superseded || cur != state || state.registrationEpoch != authCopy.RegistrationEpoch || state.scope != scope || shadowCtx.Err() != nil {
+			return
+		}
+		fn()
+	}
+
+	go func() {
+		defer close(shadowDone)
+		defer shadowCancel()
+		defer func() {
+			state.mu.Lock()
+			if state.shadowDone == shadowDone {
+				state.shadowInFlight = false
+				state.shadowCancel = nil
+				state.shadowDone = nil
+			}
+			state.mu.Unlock()
+		}()
+		shadowResult := e.shadowProbeAntigravityCreditsViaAICode(shadowCtx, authCopy, selection, usePreprod, runIfCurrentShadow)
+		if shadowResult.err != nil || shadowResult.available != authAvailable {
+			log.Debugf(
+				"antigravity executor: dark-launch fetchQuotaStatus shadow diff for %s: shadow=(available=%v hasCredit=%v amount=%d min=%d err=%v) authoritative=(available=%v amount=%v min=%v)",
+				authID, shadowResult.available, shadowResult.hasCredit, shadowResult.creditAmount, shadowResult.minAmount, shadowResult.err,
+				authAvailable, authCredit, authMin,
+			)
+		}
+	}()
+}
+
+func (e *AntigravityExecutor) updateAntigravityCreditsBalanceViaAICode(
+	probeCtx context.Context,
+	auth *cliproxyauth.Auth,
+	selection cliproxyauth.AntigravityModelSelection,
+	usePreprod bool,
+	isCurrentTask func() bool,
+	runIfCurrentTask func(func()),
+	publish func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint),
+) bool {
+	quotaResp, userTier, status, errFetch := e.fetchAntigravityAICodeQuotaStatus(probeCtx, auth, selection, usePreprod)
+	if errFetch != nil {
+		if errors.Is(errFetch, errAICodeScopeMissing) {
+			return !isCurrentTask()
+		}
+		if status == sdkAuth.AntigravityProbeStatusScopeInsufficient {
+			runIfCurrentTask(func() {
+				e.markAICodeScopeMissing(auth, antigravityNow())
+			})
+			return !isCurrentTask()
+		}
+		if status == sdkAuth.AntigravityProbeStatusForbidden {
+			var httpErr *antigravity.HTTPStatusError
+			if errors.As(errFetch, &httpErr) && parseAntigravityTOSViolation(httpErr.Body) != nil {
+				runIfCurrentTask(func() {
+					e.applyAntigravityTOSState(e.cfg, auth, httpErr.Body)
+				})
+				return true
+			}
+		}
+		log.Debugf("antigravity executor: fetchQuotaStatus failed (status=%d): %v", status, errFetch)
+		return !isCurrentTask()
+	}
+	if quotaResp == nil {
+		return !isCurrentTask()
+	}
+
+	creditAmt, minAmt, hasCredit, available := extractAICodeGoogleOneCredit(quotaResp)
+	if hasCredit {
+		creditFloat := float64(creditAmt)
+		minFloat := float64(minAmt)
+		bal := antigravityCreditsBalance{
+			CreditAmount:         creditFloat,
+			MinCreditAmount:      minFloat,
+			CreditAmountInt64:    creditAmt,
+			MinCreditAmountInt64: minAmt,
+			ExactInt64:           true,
+			PaidTierID:           userTier,
+			Known:                true,
+		}
+		publish(&bal, cliproxyauth.AntigravityCreditsHint{
+			Known:           true,
+			Available:       available,
+			CreditAmount:    creditFloat,
+			MinCreditAmount: minFloat,
+			PaidTierID:      userTier,
+			UpdatedAt:       time.Now(),
+		})
+		return true
+	}
+	publish(nil, cliproxyauth.AntigravityCreditsHint{
+		Known:      true,
+		Available:  available,
+		PaidTierID: userTier,
+		UpdatedAt:  time.Now(),
+	})
+	return true
+}
+
+func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context.Context, auth *cliproxyauth.Auth, accessToken string, task *antigravityCreditsRefreshTask) {
+	if shadowLaunch := e.updateAntigravityCreditsBalanceForTaskWithShadow(ctx, auth, accessToken, task); shadowLaunch != nil {
+		shadowLaunch()
+	}
+}
+
+func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(ctx context.Context, auth *cliproxyauth.Auth, accessToken string, task *antigravityCreditsRefreshTask) func() {
+	if e == nil || isAntigravityAuthDisabled(auth) || !antigravityCreditsRetryEnabled(e.cfg) || strings.TrimSpace(auth.ID) == "" {
+		return nil
+	}
+
 	reqCtx := ctx
 	if reqCtx != nil {
 		// Credits balance refreshes are credential-scoped background probes;
 		// explicitly clearing the session ID prevents custom header expansion
 		// from touching a caller's pooled *gin.Context or leaking session IDs.
 		reqCtx = util.WithSessionID(reqCtx, "")
+	} else {
+		reqCtx = context.Background()
 	}
-	httpReq, errReq := http.NewRequestWithContext(reqCtx, http.MethodPost, endpointURL, bytes.NewReader(loadReqBody))
-	if errReq != nil {
-		log.Debugf("antigravity executor: create loadCodeAssist request error: %v", errReq)
-		return
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("User-Agent", userAgent)
-	if host := resolveHost(baseURL); host != "" {
-		httpReq.Host = host
-	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes, http.Header{})
 
-	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "credits_query").Do(httpReq)
-	if errDo != nil {
-		log.Debugf("antigravity executor: loadCodeAssist request error: %v", errDo)
-		return
+	// probeCtx has no timeout deadline for established v1alpha:fetchQuotaStatus
+	// connections and cancels only on task superseding or shutdown.
+	probeCtx := reqCtx
+	if task != nil && task.taskCtx != nil {
+		probeCtx = util.WithSessionID(task.taskCtx, "")
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity executor: close loadCodeAssist response body error: %v", errClose)
-		}
-	}()
 
 	authID := strings.TrimSpace(auth.ID)
-	runIfCurrentTask := func(fn func()) {
+	isCurrentTaskForCtx := func(checkCtx context.Context) bool {
+		if task != nil {
+			state := task.state
+			state.mu.Lock()
+			refreshKey := antigravityCreditsRefreshKeyForScope(authID, state.scope)
+			current, _ := antigravityCreditsHintRefreshByID.Load(refreshKey)
+			valid := !state.superseded && current == state && state.task == task && state.registrationEpoch == auth.RegistrationEpoch && state.scope == cliproxyauth.AntigravityCreditsScope(auth)
+			state.mu.Unlock()
+			if !valid {
+				return false
+			}
+		}
+		return checkCtx.Err() == nil
+	}
+	runIfCurrentTaskForCtx := func(checkCtx context.Context, fn func()) {
 		if task != nil {
 			state := task.state
 			state.mu.Lock()
@@ -1120,33 +1632,22 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context
 				return
 			}
 		}
-		if ctx.Err() != nil {
+		if checkCtx.Err() != nil {
 			return
 		}
 		fn()
 	}
-
-	bodyBytes, errRead := io.ReadAll(io.LimitReader(httpResp.Body, antigravityLoadCodeAssistMaxResponseBytes+1))
-	if errRead != nil || httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
-		if errRead == nil && httpResp.StatusCode == http.StatusForbidden && len(bodyBytes) <= antigravityLoadCodeAssistMaxResponseBytes {
-			runIfCurrentTask(func() {
-				e.applyAntigravityTOSState(e.cfg, auth, bodyBytes)
-			})
-		}
-		log.Debugf("antigravity executor: loadCodeAssist returned status %d, err=%v", httpResp.StatusCode, errRead)
-		return
+	runIfCurrentTask := func(fn func()) {
+		runIfCurrentTaskForCtx(reqCtx, fn)
 	}
-	if len(bodyBytes) > antigravityLoadCodeAssistMaxResponseBytes {
-		log.Debugf("antigravity executor: loadCodeAssist response exceeded %d bytes", antigravityLoadCodeAssistMaxResponseBytes)
-		return
+	isCurrentAICodeTask := func() bool {
+		return isCurrentTaskForCtx(probeCtx)
 	}
-	if !ojson.ValidBytes(bodyBytes) {
-		log.Debugf("antigravity executor: loadCodeAssist returned invalid JSON")
-		return
+	runIfCurrentAICodeTask := func(fn func()) {
+		runIfCurrentTaskForCtx(probeCtx, fn)
 	}
-
-	publish := func(balance *antigravityCreditsBalance, hint cliproxyauth.AntigravityCreditsHint) {
-		runIfCurrentTask(func() {
+	publishWithGuard := func(guard func(func()), balance *antigravityCreditsBalance, hint cliproxyauth.AntigravityCreditsHint) {
+		guard(func() {
 			if balance != nil {
 				// Persist hint before balance so concurrent Home KV cleanup (which
 				// reads balance before hint) can never pair an older unavailable hint
@@ -1161,9 +1662,163 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context
 			}
 			deleteAntigravityCreditsBalanceBestEffort(auth)
 			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, hint)
+			if hint.Available {
+				clearAntigravityCreditsPermanentlyDisabled(auth)
+			}
 		})
 	}
+	publish := func(balance *antigravityCreditsBalance, hint cliproxyauth.AntigravityCreditsHint) {
+		publishWithGuard(runIfCurrentTask, balance, hint)
+	}
+	publishAICode := func(balance *antigravityCreditsBalance, hint cliproxyauth.AntigravityCreditsHint) {
+		publishWithGuard(runIfCurrentAICodeTask, balance, hint)
+	}
+
+	selection := e.resolveAntigravityAICodeSnapshotSelection(probeCtx, auth)
+	mode, useAICode, usePreprod := resolveAntigravityAICodeTarget(e.cfg, auth, selection)
+	runShadowComparison := !useAICode &&
+		mode == config.AntigravityAICodeEndpointModeAuto &&
+		selection.AICodeFlagsLoaded &&
+		selection.AICodeExperimentFlags[helps.AntigravityAICodeFlagDarkLaunchQuotaStatus]
+	usedAICodeFallback := false
+	if useAICode {
+		if task != nil {
+			task.v1AlphaInFlight.Store(true)
+			defer task.v1AlphaInFlight.Store(false)
+		}
+		if e.updateAntigravityCreditsBalanceViaAICode(probeCtx, auth, selection, usePreprod, isCurrentAICodeTask, runIfCurrentAICodeTask, publishAICode) {
+			return nil
+		}
+		if !isCurrentAICodeTask() {
+			return nil
+		}
+		usedAICodeFallback = true
+	}
+
+	loadCtx := reqCtx
+	loadRunIfCurrent := runIfCurrentTask
+	loadPublish := publish
+	if usedAICodeFallback {
+		// Do not reuse the potentially expired initial timeout reqCtx on
+		// v1alpha -> v1internal fallback: run loadCodeAssist on the cancel-only
+		// taskCtx (cancelled only on superseding or shutdown), and bound only
+		// OAuth credential acquisition if an access token must be refreshed.
+		loadCtx = probeCtx
+		loadRunIfCurrent = runIfCurrentAICodeTask
+		loadPublish = publishAICode
+	}
+
+	token := strings.TrimSpace(accessToken)
+	if token == "" {
+		token = metaStringValue(auth.Metadata, "access_token")
+	}
+	expiry, expiryKnown := auth.ExpirationTime()
+	fallbackNeedsToken := token == ""
+	if !fallbackNeedsToken && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(antigravityRequestTokenSafetyWindow)) {
+		fallbackNeedsToken = true
+	}
+	if usedAICodeFallback && fallbackNeedsToken {
+		tokenCtx, cancelToken := context.WithTimeout(probeCtx, antigravityCreditsHintRefreshTimeout)
+		refreshedToken, _, _, errToken := e.ensureAccessTokenWithOptions(tokenCtx, auth, false)
+		cancelToken()
+		if errToken == nil && strings.TrimSpace(refreshedToken) != "" {
+			token = strings.TrimSpace(refreshedToken)
+		} else {
+			tokenExpired := expiryKnown && !expiry.IsZero() && !antigravityNow().Before(expiry)
+			if token == "" || tokenExpired {
+				log.Debugf("antigravity executor: fallback loadCodeAssist token acquisition failed (expired=%v): %v", tokenExpired, errToken)
+				return nil
+			}
+		}
+	}
+	if token == "" {
+		return nil
+	}
+
+	userAgent := resolveLoadCodeAssistUserAgent(auth)
+	loadReqDoc := ojson.NewDocString("{}")
+	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
+	_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)
+	loadReqBody := loadReqDoc.Bytes()
+	baseURL := antigravityLoadCodeAssistBaseURL(auth)
+	endpointURL := strings.TrimSuffix(baseURL, "/") + "/v1internal:loadCodeAssist"
+	httpReq, errReq := http.NewRequestWithContext(loadCtx, http.MethodPost, endpointURL, bytes.NewReader(loadReqBody))
+	if errReq != nil {
+		log.Debugf("antigravity executor: create loadCodeAssist request error: %v", errReq)
+		return nil
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", userAgent)
+	if host := resolveHost(baseURL); host != "" {
+		httpReq.Host = host
+	}
+	util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes, http.Header{})
+
+	httpClient := newAntigravityHTTPClient(loadCtx, e.cfg, auth, 0)
+	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "credits_query").Do(httpReq)
+	if errDo != nil {
+		log.Debugf("antigravity executor: loadCodeAssist request error: %v", errDo)
+		return nil
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("antigravity executor: close loadCodeAssist response body error: %v", errClose)
+		}
+	}()
+
+	bodyBytes, errRead := io.ReadAll(io.LimitReader(httpResp.Body, antigravityLoadCodeAssistMaxResponseBytes+1))
+	if errRead != nil || httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
+		if errRead == nil && httpResp.StatusCode == http.StatusForbidden && len(bodyBytes) <= antigravityLoadCodeAssistMaxResponseBytes {
+			loadRunIfCurrent(func() {
+				e.applyAntigravityTOSState(e.cfg, auth, bodyBytes)
+			})
+		}
+		log.Debugf("antigravity executor: loadCodeAssist returned status %d, err=%v", httpResp.StatusCode, errRead)
+		return nil
+	}
+	if len(bodyBytes) > antigravityLoadCodeAssistMaxResponseBytes {
+		log.Debugf("antigravity executor: loadCodeAssist response exceeded %d bytes", antigravityLoadCodeAssistMaxResponseBytes)
+		return nil
+	}
+	if !ojson.ValidBytes(bodyBytes) {
+		log.Debugf("antigravity executor: loadCodeAssist returned invalid JSON")
+		return nil
+	}
+	if rpcErr, hasErr := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasErr {
+		httpCode := antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
+		if httpCode == http.StatusForbidden && parseAntigravityTOSViolation(bodyBytes) != nil {
+			loadRunIfCurrent(func() {
+				e.applyAntigravityTOSState(e.cfg, auth, bodyBytes)
+			})
+		}
+		log.Debugf("antigravity executor: loadCodeAssist returned in-band RPC error (%s)", rpcErr.Summary())
+		return nil
+	}
+	if !ojson.ParseBytes(bodyBytes).IsObject() {
+		log.Debugf("antigravity executor: loadCodeAssist returned non-object JSON")
+		return nil
+	}
 	paidTierID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(bodyBytes, "paidTier.id").String()))
+
+	makeShadowLaunch := func(authAvailable bool, authCredit float64, authMin float64) func() {
+		if !runShadowComparison || !isCurrentAICodeTask() {
+			return nil
+		}
+		// Standalone dark-launch-aicode-quota-status is a read-only shadow
+		// comparison probe launched asynchronously AFTER authoritative
+		// loadCodeAssist finishes and releases state.task so it can never starve
+		// or block subsequent authoritative refreshes or mutate production balance.
+		var state *antigravityCreditsHintRefreshState
+		lifecycleCtx := ctx
+		if task != nil {
+			state = task.state
+			lifecycleCtx = task.lifecycle
+		}
+		return func() {
+			e.launchAntigravityAICodeShadowProbe(lifecycleCtx, state, auth, selection, usePreprod, authAvailable, authCredit, authMin)
+		}
+	}
 
 	credits := ojson.GetBytesNoCopy(bodyBytes, "paidTier.availableCredits")
 	if credits.IsArray() {
@@ -1171,7 +1826,8 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context
 			if !strings.EqualFold(credit.Get("creditType").String(), "GOOGLE_ONE_AI") {
 				continue
 			}
-			creditAmount, errCA := strconv.ParseFloat(strings.TrimSpace(credit.Get("creditAmount").String()), 64)
+			rawCredit := strings.TrimSpace(credit.Get("creditAmount").String())
+			creditAmount, errCA := strconv.ParseFloat(rawCredit, 64)
 			if errCA != nil || math.IsNaN(creditAmount) || math.IsInf(creditAmount, 0) {
 				continue
 			}
@@ -1191,23 +1847,43 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context
 				PaidTierID:      paidTierID,
 				Known:           true,
 			}
-			publish(&bal, cliproxyauth.AntigravityCreditsHint{
+			available := antigravityCreditsAmountsAvailable(creditAmount, minAmount)
+			if creditInt, errCI := strconv.ParseInt(rawCredit, 10, 64); errCI == nil {
+				minInt := int64(0)
+				okMinInt := true
+				if minField.Type != ojson.Null && rawMin != "" {
+					parsedMinInt, errMI := strconv.ParseInt(rawMin, 10, 64)
+					if errMI != nil || parsedMinInt < 0 {
+						okMinInt = false
+					} else {
+						minInt = parsedMinInt
+					}
+				}
+				if okMinInt {
+					bal.CreditAmountInt64 = creditInt
+					bal.MinCreditAmountInt64 = minInt
+					bal.ExactInt64 = true
+					available = antigravityCreditsInt64AmountsAvailable(creditInt, minInt)
+				}
+			}
+			loadPublish(&bal, cliproxyauth.AntigravityCreditsHint{
 				Known:           true,
-				Available:       antigravityCreditsAmountsAvailable(creditAmount, minAmount),
+				Available:       available,
 				CreditAmount:    creditAmount,
 				MinCreditAmount: minAmount,
 				PaidTierID:      paidTierID,
 				UpdatedAt:       time.Now(),
 			})
-			return
+			return makeShadowLaunch(available, creditAmount, minAmount)
 		}
 	}
-	publish(nil, cliproxyauth.AntigravityCreditsHint{
+	loadPublish(nil, cliproxyauth.AntigravityCreditsHint{
 		Known:      true,
 		Available:  false,
 		PaidTierID: paidTierID,
 		UpdatedAt:  time.Now(),
 	})
+	return makeShadowLaunch(false, 0, 0)
 }
 func antigravityShouldBypassShortCooldown(ctx context.Context, cfg *config.Config) bool {
 	return cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(cfg)
@@ -1453,11 +2129,14 @@ func storeAntigravityCreditsBalanceBestEffort(auth *cliproxyauth.Auth, bal antig
 			return
 		}
 		record := antigravityCreditsBalanceHomeRecord{
-			CreditAmount:    bal.CreditAmount,
-			MinCreditAmount: bal.MinCreditAmount,
-			PaidTierID:      bal.PaidTierID,
-			Known:           bal.Known,
-			WriteVersion:    nextAntigravityCreditsBalanceWriteVersion(),
+			CreditAmount:         bal.CreditAmount,
+			MinCreditAmount:      bal.MinCreditAmount,
+			CreditAmountInt64:    bal.CreditAmountInt64,
+			MinCreditAmountInt64: bal.MinCreditAmountInt64,
+			ExactInt64:           bal.ExactInt64,
+			PaidTierID:           bal.PaidTierID,
+			Known:                bal.Known,
+			WriteVersion:         nextAntigravityCreditsBalanceWriteVersion(),
 		}
 		raw, errMarshal := json.Marshal(record)
 		if errMarshal != nil {
@@ -1589,6 +2268,7 @@ func newAntigravityTOSPauseStatusErr() statusErr {
 		code:          http.StatusServiceUnavailable,
 		msg:           "antigravity pool paused after TOS_VIOLATION",
 		requestScoped: true,
+		tosPoolPaused: true,
 	}
 }
 
