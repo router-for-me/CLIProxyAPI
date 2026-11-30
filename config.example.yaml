@@ -1333,6 +1333,7 @@ oauth:
                                     # credential id). Fixed values: "macos-arm64", "macos-x64", "windows-x64", "linux-x64".
                                     # Override per credential with "fingerprint_profile": "<value>" in that auth JSON file;
                                     # an explicit per-credential "user_agent" always wins over the profile.
+                                    # Login, refresh and onboard calls keep the default UA; only runtime request paths apply the profile.
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 
