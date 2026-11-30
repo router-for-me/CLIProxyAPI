@@ -67,6 +67,7 @@ type scheduledAuthMeta struct {
 	priority          int
 	weight            int64
 	websocketEnabled  bool
+	accountGroup      string
 	supportedModelSet map[string]struct{}
 	registryEpoch     uint64
 }
@@ -1197,6 +1198,7 @@ func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}
 		priority:          authPriority(auth),
 		weight:            authWeight(auth),
 		websocketEnabled:  authWebsocketsEnabled(auth),
+		accountGroup:      accountGroupKey(auth),
 		supportedModelSet: modelSet,
 		registryEpoch:     regEpoch,
 	}
@@ -1518,6 +1520,7 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
 	if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
 		view = &bucket.ws
 	}
+	predicate = scheduledAccountLeaderPredicate(view.flat, predicate)
 	var picked *scheduledAuth
 	switch strategy {
 	case schedulerStrategyFillFirst:
@@ -1545,6 +1548,7 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 	if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
 		view = &bucket.ws
 	}
+	predicate = scheduledAccountLeaderPredicate(view.flat, predicate)
 	count := 0
 	for _, entry := range view.flat {
 		if predicate == nil || predicate(entry) {
