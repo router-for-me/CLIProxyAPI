@@ -1,0 +1,91 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+const staleWriteAuthID = "claude-stale.json"
+
+func newStaleWritePostgresStore(t *testing.T) (*PostgresStore, context.Context) {
+	t.Helper()
+	db := startIntegrationPostgres(t)
+	ctx := context.Background()
+	spool := t.TempDir()
+	store := &PostgresStore{
+		db:         db,
+		cfg:        PostgresStoreConfig{ConfigTable: defaultConfigTable, AuthTable: defaultAuthTable, CooldownTable: defaultCooldownTable},
+		spoolRoot:  spool,
+		configPath: filepath.Join(spool, "config", "config.yaml"),
+		authDir:    filepath.Join(spool, "auths"),
+	}
+	store.cooldownStore = &postgresCooldownStateStore{store: store}
+	if errSchema := store.EnsureSchema(ctx); errSchema != nil {
+		t.Fatal(errSchema)
+	}
+	return store, ctx
+}
+
+func staleWriteClaudeAuth(refreshToken string) *cliproxyauth.Auth {
+	return &cliproxyauth.Auth{ID: staleWriteAuthID, FileName: staleWriteAuthID, Provider: "claude", Metadata: map[string]any{
+		"type": "claude", "email": "user@example.com", "access_token": "access", "refresh_token": refreshToken,
+	}}
+}
+
+func storedPostgresDocument(t *testing.T, ctx context.Context, store *PostgresStore) ojson.Result {
+	t.Helper()
+	var content string
+	if errQuery := store.db.QueryRowContext(ctx, "SELECT content FROM "+store.fullTableName(store.cfg.AuthTable)+" WHERE id = $1", staleWriteAuthID).Scan(&content); errQuery != nil {
+		t.Fatal(errQuery)
+	}
+	return ojson.Parse(content)
+}
+
+func TestPostgresSkipsStaleRefreshWrite(t *testing.T) {
+	store, ctx := newStaleWritePostgresStore(t)
+	if _, errSave := store.Save(ctx, staleWriteClaudeAuth("refresh-1")); errSave != nil {
+		t.Fatal(errSave)
+	}
+	expecting := cliproxyauth.WithPersistExpectation(ctx, "refresh-0")
+	if _, errSave := store.Save(expecting, staleWriteClaudeAuth("refresh-0")); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
+		t.Fatalf("stale write: error=%v, want ErrStaleCredentialWrite", errSave)
+	}
+	if got := storedPostgresDocument(t, ctx, store).Get("refresh_token").String(); got != "refresh-1" {
+		t.Fatalf("stale write replaced the stored refresh_token with %q", got)
+	}
+	mirror, errRead := os.ReadFile(filepath.Join(store.authDir, staleWriteAuthID))
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	if got := ojson.ParseBytes(mirror).Get("refresh_token").String(); got != "refresh-1" {
+		t.Fatalf("local mirror after a skipped write holds %q, want the stored refresh-1", got)
+	}
+}
+
+func TestPostgresAppliesExpectedAbsentAndRotatedWrites(t *testing.T) {
+	store, ctx := newStaleWritePostgresStore(t)
+	// No row yet: an expectation never blocks creating the record.
+	if _, errSave := store.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); errSave != nil {
+		t.Fatalf("write expecting a token when no row exists: %v", errSave)
+	}
+	changed := staleWriteClaudeAuth("refresh-0")
+	changed.Metadata["account_uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	if _, errSave := store.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-0"), changed); errSave != nil {
+		t.Fatalf("write expecting the stored token: %v", errSave)
+	}
+	if storedPostgresDocument(t, ctx, store).Get("account_uuid").String() == "" {
+		t.Fatal("a write expecting the stored refresh token was not applied")
+	}
+	if _, errSave := store.Save(ctx, staleWriteClaudeAuth("refresh-1")); errSave != nil {
+		t.Fatalf("rotated write: %v", errSave)
+	}
+	if got := storedPostgresDocument(t, ctx, store).Get("refresh_token").String(); got != "refresh-1" {
+		t.Fatalf("rotated write stored %q, want refresh-1", got)
+	}
+}
