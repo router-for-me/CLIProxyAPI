@@ -363,61 +363,24 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	return resp, nil
 }
 
-// openAICompatNativeV1Endpoints lists the /v1/<endpoint> routes owned by core
-// (translated natively or served by dedicated handlers). A path equal to one of
-// these, or nested below one (e.g. videos/:id), is never raw passthrough.
-var openAICompatNativeV1Endpoints = []string{
-	"chat/completions",
-	"completions",
-	"responses",
-	"responses/compact",
-	"messages",
-	"messages/count_tokens",
-	"interactions",
-	"images/generations",
-	"images/edits",
-	"videos",
-	"videos/generations",
-	"videos/edits",
-	"videos/extensions",
-	"audio/speech",
-	"tts",
-	"alpha/search",
-	"live",
-}
-
 // openAICompatRawEndpointPath returns the upstream endpoint (relative to the
-// provider base-url) for a caller-supplied request path, or "" when the request
-// must take the normal path. Raw handling is opt-in: only paths under "/v1/"
-// that are not natively owned endpoints qualify, and the derived endpoint must
-// be a clean path that cannot alter the base-url host. The "/v1" prefix is
-// stripped, so "/v1/embeddings" maps to "/embeddings".
+// provider base-url) declared for a plugin data-plane request, or "" when the
+// request must take the normal translation path. The endpoint comes only from
+// Options.Metadata[PluginUpstreamPathMetadataKey], which core sets solely for
+// model executions issued while a plugin serves one of its registered
+// data-plane routes; the inbound request path is never inspected, so a native
+// route can never be mistaken for a raw passthrough. The endpoint must still be
+// a clean path that cannot alter the base-url host.
 func openAICompatRawEndpointPath(opts cliproxyexecutor.Options) string {
 	if openAICompatImageEndpointPath(opts) != "" {
 		return ""
 	}
-	path := helps.PayloadRequestPath(opts)
-	if path == "" {
+	if len(opts.Metadata) == 0 {
 		return ""
 	}
-	if i := strings.IndexAny(path, "?#"); i >= 0 {
-		path = path[:i]
-	}
-	path = strings.TrimRight(path, "/")
-	if !strings.HasPrefix(path, "/v1/") {
-		return ""
-	}
-	endpoint := strings.TrimPrefix(path, "/v1")
-	rest := strings.TrimPrefix(endpoint, "/")
-	if rest == "" {
-		return ""
-	}
-	for _, native := range openAICompatNativeV1Endpoints {
-		if rest == native || strings.HasPrefix(rest, native+"/") {
-			return ""
-		}
-	}
-	if !openAICompatSafeEndpoint(endpoint) {
+	endpoint, _ := opts.Metadata[cliproxyexecutor.PluginUpstreamPathMetadataKey].(string)
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" || !openAICompatSafeEndpoint(endpoint) {
 		return ""
 	}
 	return endpoint
@@ -585,7 +548,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
 	if endpoint := openAICompatRawEndpointPath(opts); endpoint != "" {
-		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming is not supported on " + helps.PayloadRequestPath(opts)}
+		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming is not supported on upstream path " + endpoint}
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)

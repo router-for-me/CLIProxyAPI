@@ -15,6 +15,14 @@ const RequestedModelMetadataKey = "requested_model"
 // It is optional and may be absent for non-HTTP executions.
 const RequestPathMetadataKey = "request_path"
 
+// PluginUpstreamPathMetadataKey stores the backend target path (relative to the
+// provider base URL, e.g. "/embeddings") declared by a plugin data-plane route
+// in Options.Metadata. It is set only for model executions issued by a plugin
+// while serving one of its registered data-plane requests; native routes never
+// carry it, so executors may treat its presence as an explicit request to
+// forward the payload to that path verbatim.
+const PluginUpstreamPathMetadataKey = "plugin_upstream_path"
+
 // RequestIDMetadataKey stores the host request lifecycle identifier in Options.Metadata.
 const RequestIDMetadataKey = "request_id"
 
