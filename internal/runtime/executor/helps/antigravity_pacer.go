@@ -1,11 +1,10 @@
-package executor
+package helps
 
 import (
 	"context"
 	"strconv"
 	"sync"
 
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"golang.org/x/time/rate"
 )
 
@@ -35,14 +34,11 @@ func antigravityRateLimiter(authID string, rpm int) *rate.Limiter {
 	return actual.(*rate.Limiter)
 }
 
-// acquireAntigravityPace blocks until the credential's rate budget allows one
+// AcquireAntigravityPace blocks until the credential's rate budget allows one
 // more request, honoring context cancellation. It is a no-op when pacing is
-// disabled (rpm <= 0) or inputs are missing.
-func (e *AntigravityExecutor) acquireAntigravityPace(ctx context.Context, auth *cliproxyauth.Auth) error {
-	if e == nil || e.cfg == nil || auth == nil {
-		return nil
-	}
-	lim := antigravityRateLimiter(auth.ID, e.cfg.Antigravity.RateLimit.RPM)
+// disabled (rpm <= 0) or the credential id is empty.
+func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
+	lim := antigravityRateLimiter(authID, rpm)
 	if lim == nil {
 		return nil
 	}
@@ -50,4 +46,9 @@ func (e *AntigravityExecutor) acquireAntigravityPace(ctx context.Context, auth *
 		ctx = context.Background()
 	}
 	return lim.Wait(ctx)
+}
+
+// AntigravityRateLimiterForTest exposes the shared limiter for unit tests.
+func AntigravityRateLimiterForTest(authID string, rpm int) *rate.Limiter {
+	return antigravityRateLimiter(authID, rpm)
 }

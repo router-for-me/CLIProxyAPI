@@ -92,6 +92,22 @@ func ValidateAntigravityFingerprintProfile(raw string) error {
 	return nil
 }
 
+// ResolveAntigravityCredentialFingerprintPlatform resolves the effective platform
+// fragment for a single credential. perAccountRaw is the credential's own
+// (possibly misspelled) override; globalDefault is the provider-wide profile;
+// seed is a stable per-credential identifier. A non-empty but unrecognized
+// per-account override does NOT win: it falls back to the global default so a
+// typo cannot silently disable a configured global "per-account" profile.
+func ResolveAntigravityCredentialFingerprintPlatform(perAccountRaw, globalDefault, seed string) string {
+	if raw := strings.TrimSpace(perAccountRaw); raw != "" {
+		if normalized, ok := NormalizeAntigravityFingerprintProfile(raw); ok {
+			return ResolveAntigravityFingerprintPlatform(normalized, seed)
+		}
+		// Unrecognized override: ignore it and fall through to the global default.
+	}
+	return ResolveAntigravityFingerprintPlatform(globalDefault, seed)
+}
+
 // ResolveAntigravityFingerprintPlatform returns the User-Agent platform fragment
 // for a resolved profile and credential seed. An empty return means "use the
 // built-in default platform" (caller keeps current behavior). The seed must be a

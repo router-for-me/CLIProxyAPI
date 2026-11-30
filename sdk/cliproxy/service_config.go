@@ -240,6 +240,10 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 	if s.coreManager != nil {
 		auths = s.coreManager.List()
 	}
+	// Re-run proxy hygiene on every config/auth reload (including Home mode), not
+	// just at startup, so a credential that loses its proxy or a changed global
+	// proxy is surfaced without a restart.
+	warnAntigravityProxyHygiene(auths, cfg.ProxyURL)
 	s.registerAvailableExecutors(registrationCtx, executorRegistrationOptions{
 		includeBaseline:   cfg.Home.Enabled,
 		forceReplaceAuths: true,

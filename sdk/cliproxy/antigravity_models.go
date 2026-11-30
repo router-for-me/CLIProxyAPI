@@ -695,7 +695,7 @@ func isCrossRouteAICodePersistedHints(persisted antigravityModelCapabilityHints,
 	return isAICodeActive || persisted.hasAICodeMetadata()
 }
 
-func resolveAntigravityModelUserAgent(auth *coreauth.Auth) string {
+func resolveAntigravityModelUserAgent(cfg *config.Config, auth *coreauth.Auth) string {
 	configured := ""
 	if auth != nil {
 		if auth.Attributes != nil {
@@ -712,7 +712,41 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth) string {
 	if configured != "" {
 		return misc.AntigravityRequestUserAgent(configured)
 	}
+	// Apply the same per-account / global device fingerprint profile as the
+	// generation path, seeded by the same credential ID, so model-discovery
+	// probes never present a second device platform for the credential (which
+	// would undo the per-account correlation countermeasure).
+	global := ""
+	if cfg != nil {
+		global = cfg.Antigravity.FingerprintProfile
+	}
+	seed := ""
+	if auth != nil {
+		seed = auth.ID
+	}
+	if platform := internalconfig.ResolveAntigravityCredentialFingerprintPlatform(antigravityModelCredentialFingerprintRaw(auth), global, seed); platform != "" {
+		return misc.AntigravityRequestUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
 	return antigravityModelUserAgent()
+}
+
+// antigravityModelCredentialFingerprintRaw returns the credential's own
+// "fingerprint_profile" override (attribute first, then metadata), unvalidated.
+func antigravityModelCredentialFingerprintRaw(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Attributes != nil {
+		if v := strings.TrimSpace(auth.Attributes["fingerprint_profile"]); v != "" {
+			return v
+		}
+	}
+	if auth.Metadata != nil {
+		if v, ok := auth.Metadata["fingerprint_profile"].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func resolveAntigravityAICodeModeWithConfig(cfg *config.Config) string {
@@ -767,7 +801,7 @@ func antigravityCapabilityKeyWithConfig(auth *coreauth.Auth, cfg *config.Config)
 		auth,
 		effectiveAntigravityV1InternalEndpoint(auth),
 		antigravityModelFetchProxyURLWithConfig(auth, cfg),
-		resolveAntigravityModelUserAgent(auth),
+		resolveAntigravityModelUserAgent(cfg, auth),
 		resolveAntigravityAICodeModeWithConfig(cfg),
 	)
 }
@@ -831,7 +865,7 @@ func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCa
 	}
 	endpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
-	userAgent := resolveAntigravityModelUserAgent(auth)
+	userAgent := resolveAntigravityModelUserAgent(cfg, auth)
 	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
 	key := antigravityCapabilityKeyForRouteWithAICode(auth, endpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
@@ -1054,7 +1088,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 	v1internalURLs := effectiveAntigravityV1InternalBaseURLs(auth)
 	effectiveEndpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
-	userAgent := resolveAntigravityModelUserAgent(auth)
+	userAgent := resolveAntigravityModelUserAgent(cfg, auth)
 	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
 	cacheKey := antigravityCapabilityKeyForRouteWithAICode(auth, effectiveEndpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)

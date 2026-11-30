@@ -36,12 +36,18 @@ func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (ba
 			continue
 		}
 		setting, _ := proxyutil.Parse(auth.ProxyURL)
+		rawAuthProxy := strings.TrimSpace(auth.ProxyURL)
 		var key string
 		switch {
 		case setting.Mode == proxyutil.ModeProxy:
-			key = "proxy:" + strings.TrimSpace(auth.ProxyURL)
-		case setting.Mode == proxyutil.ModeDirect:
-			// Explicit "direct"/"none": bypasses even the global proxy.
+			key = "proxy:" + rawAuthProxy
+		case rawAuthProxy != "":
+			// Any non-empty per-account value takes precedence over the global
+			// proxy at runtime (see antigravityProxyURL). Explicit "direct"/"none"
+			// bypasses the global proxy, and a malformed value (ModeInvalid) makes
+			// transport construction fall back to a bare context/default transport.
+			// Either way the credential does NOT use the global egress, so classify
+			// it as bare rather than letting a bad value suppress the real-IP warning.
 			key = antigravityEgressBare
 		case hasGlobalProxy:
 			key = antigravityEgressGlobal

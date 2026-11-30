@@ -26,9 +26,6 @@ import (
 
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	if err = e.acquireAntigravityPace(ctx, auth); err != nil {
-		return resp, err
-	}
 	if helps.HasResponsesCompactionItem(req.Payload) {
 		expanded, errExpand := helps.ExpandAntigravityCompactionCapsules(req.Payload)
 		if errExpand != nil {
@@ -46,6 +43,12 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	}
 	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
 		return e.executeCompaction(ctx, auth, req, opts)
+	}
+	// Pace only an actual outbound attempt: acquire after compaction delegation
+	// (the delegated inner Execute paces its own upstream call) and after local
+	// payload expansion, so a single upstream request consumes exactly one token.
+	if err = e.acquireAntigravityPace(ctx, auth); err != nil {
+		return resp, err
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {

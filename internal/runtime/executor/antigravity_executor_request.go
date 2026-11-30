@@ -1484,42 +1484,55 @@ func resolveLoadCodeAssistUserAgent(cfg *config.Config, auth *cliproxyauth.Auth)
 	return misc.AntigravityLoadCodeAssistUserAgent("")
 }
 
-// antigravityConfiguredFingerprintProfile resolves the effective fingerprint
-// profile for a credential: a per-credential "fingerprint_profile" attribute or
-// metadata value wins; otherwise the provider-wide antigravity.fingerprint-profile
-// default applies.
-func antigravityConfiguredFingerprintProfile(cfg *config.Config, auth *cliproxyauth.Auth) string {
+// acquireAntigravityPace blocks until this credential's configured rate budget
+// allows one more upstream request, delegating the limiter state to helps. It is
+// a no-op when pacing is disabled. Callers invoke it only at an actual outbound
+// attempt so a single upstream request consumes exactly one token.
+func (e *AntigravityExecutor) acquireAntigravityPace(ctx context.Context, auth *cliproxyauth.Auth) error {
+	rpm := 0
+	if e != nil && e.cfg != nil {
+		rpm = e.cfg.Antigravity.RateLimit.RPM
+	}
+	authID := ""
 	if auth != nil {
-		if auth.Attributes != nil {
-			if v := strings.TrimSpace(auth.Attributes["fingerprint_profile"]); v != "" {
-				return v
-			}
-		}
-		if auth.Metadata != nil {
-			if v, ok := auth.Metadata["fingerprint_profile"].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
-			}
+		authID = auth.ID
+	}
+	return helps.AcquireAntigravityPace(ctx, authID, rpm)
+}
+
+// antigravityCredentialFingerprintProfileRaw returns the credential's own
+// "fingerprint_profile" override (attribute first, then metadata), unvalidated.
+func antigravityCredentialFingerprintProfileRaw(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Attributes != nil {
+		if v := strings.TrimSpace(auth.Attributes["fingerprint_profile"]); v != "" {
+			return v
 		}
 	}
-	if cfg != nil {
-		return strings.TrimSpace(cfg.Antigravity.FingerprintProfile)
+	if auth.Metadata != nil {
+		if v, ok := auth.Metadata["fingerprint_profile"].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
 	}
 	return ""
 }
 
 // antigravityConfiguredFingerprintPlatform resolves the User-Agent platform
 // fragment for a credential from its fingerprint profile, seeded by the stable
-// credential ID so a per-account pick never drifts.
+// credential ID so a per-account pick never drifts. An unrecognized per-account
+// override falls back to the provider-wide default instead of silently disabling it.
 func antigravityConfiguredFingerprintPlatform(cfg *config.Config, auth *cliproxyauth.Auth) string {
-	profile := antigravityConfiguredFingerprintProfile(cfg, auth)
-	if profile == "" {
-		return ""
+	global := ""
+	if cfg != nil {
+		global = cfg.Antigravity.FingerprintProfile
 	}
 	seed := ""
 	if auth != nil {
 		seed = auth.ID
 	}
-	return config.ResolveAntigravityFingerprintPlatform(profile, seed)
+	return config.ResolveAntigravityCredentialFingerprintPlatform(antigravityCredentialFingerprintProfileRaw(auth), global, seed)
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {

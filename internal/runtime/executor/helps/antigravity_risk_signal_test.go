@@ -1,4 +1,4 @@
-package executor
+package helps
 
 import (
 	"net/http"
@@ -31,7 +31,7 @@ func TestClassifyAntigravityRiskSignal(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyAntigravityRiskSignal(tc.statusCode, tc.body, tc.finish); got != tc.want {
+			if got := ClassifyAntigravityRiskSignal(tc.statusCode, tc.body, tc.finish); got != tc.want {
 				t.Fatalf("classify(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
@@ -51,11 +51,11 @@ func TestAntigravityRiskClassAccountNeutral(t *testing.T) {
 
 func TestRecordAntigravityRiskSignal(t *testing.T) {
 	const id = "test-account-risk-counter"
-	before := antigravityRiskSignalCount(id, AntigravityRiskQuota)
-	recordAntigravityRiskSignal(id, AntigravityRiskQuota)
-	recordAntigravityRiskSignal(id, AntigravityRiskQuota)
-	recordAntigravityRiskSignal(id, AntigravityRiskNone) // no-op
-	if got := antigravityRiskSignalCount(id, AntigravityRiskQuota); got != before+2 {
+	before := AntigravityRiskSignalCount(id, AntigravityRiskQuota)
+	RecordAntigravityRiskSignal(id, AntigravityRiskQuota)
+	RecordAntigravityRiskSignal(id, AntigravityRiskQuota)
+	RecordAntigravityRiskSignal(id, AntigravityRiskNone) // no-op
+	if got := AntigravityRiskSignalCount(id, AntigravityRiskQuota); got != before+2 {
 		t.Fatalf("count = %d, want %d", got, before+2)
 	}
 }

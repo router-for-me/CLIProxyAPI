@@ -880,7 +880,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 			return err
-		} else if suspension := parseAntigravitySuspension(body); suspension != nil {
+		} else if suspension := helps.ParseAntigravitySuspension(body); suspension != nil {
 			// Account/service suspension: terminal for this credential. Rotate away
 			// (credentialScoped) instead of hammering it; distinct from TOS so it
 			// does not arm the pool-wide TOS pause.
@@ -930,7 +930,7 @@ func (e *AntigravityExecutor) applyAntigravity429StateWithEvictAll(ctx context.C
 		cfg = e.cfg
 	}
 	if auth != nil {
-		recordAntigravityRiskSignal(auth.ID, AntigravityRiskQuota)
+		helps.RecordAntigravityRiskSignal(auth.ID, helps.AntigravityRiskQuota)
 	}
 	decision := decideAntigravity429WithHeaders(bodyBytes, headers)
 	switch decision.kind {
@@ -982,11 +982,11 @@ func (e *AntigravityExecutor) applyAntigravityForbiddenState(cfg *config.Config,
 	closeAntigravityAuthIdleTransports(auth)
 	if parseAntigravityTOSViolation(body) != nil {
 		if auth != nil {
-			recordAntigravityRiskSignal(auth.ID, AntigravityRiskTOSViolation)
+			helps.RecordAntigravityRiskSignal(auth.ID, helps.AntigravityRiskTOSViolation)
 		}
 		e.applyAntigravityTOSState(cfg, auth, body)
-	} else if auth != nil && parseAntigravitySuspension(body) != nil {
-		recordAntigravityRiskSignal(auth.ID, AntigravityRiskSuspension)
+	} else if auth != nil && helps.ParseAntigravitySuspension(body) != nil {
+		helps.RecordAntigravityRiskSignal(auth.ID, helps.AntigravityRiskSuspension)
 	}
 }
 

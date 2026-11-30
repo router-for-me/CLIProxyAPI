@@ -1,4 +1,4 @@
-package executor
+package helps
 
 import (
 	"net/http"
@@ -11,12 +11,12 @@ import (
 
 // AntigravityRiskClass categorizes an upstream Antigravity response by the kind
 // of risk-control signal it carries. The classes mirror the enforcement surface
-// recovered from the Antigravity client: account suspension, terms-of-service
-// violation, per-user/quota throttling, and Gemini content filtering. The
-// distinction matters because the appropriate reaction differs sharply:
-// suspension/TOS are account-state problems (rotate away / deactivate), quota is
-// transient (cool down), and a content filter is a property of the *request
-// content*, not the account — it must never cool or disable the credential.
+// of the Antigravity client: account suspension, terms-of-service violation,
+// per-user/quota throttling, and Gemini content filtering. The distinction
+// matters because the appropriate reaction differs sharply: suspension/TOS are
+// account-state problems (rotate away / deactivate), quota is transient (cool
+// down), and a content filter is a property of the *request content*, not the
+// account — it must never cool or disable the credential.
 type AntigravityRiskClass int
 
 const (
@@ -56,8 +56,7 @@ func (c AntigravityRiskClass) AccountNeutral() bool {
 }
 
 // antigravityContentFilterFinishReasons is the set of Gemini finishReason values
-// that indicate the response was filtered rather than completed normally. Values
-// are compared case-insensitively against the upstream finishReason.
+// that indicate the response was filtered rather than completed normally.
 var antigravityContentFilterFinishReasons = map[string]struct{}{
 	"PROHIBITED_CONTENT":       {},
 	"BLOCKLIST":                {},
@@ -79,9 +78,9 @@ func IsAntigravityContentFilterFinishReason(finishReason string) bool {
 	return ok
 }
 
-// antigravitySuspension captures a parsed account/service suspension enforcement
+// AntigravitySuspension captures a parsed account/service suspension enforcement
 // from a 403 PERMISSION_DENIED body.
-type antigravitySuspension struct {
+type AntigravitySuspension struct {
 	EnforcementID string
 	Reason        string
 }
@@ -95,21 +94,47 @@ var antigravitySuspensionReasons = map[string]struct{}{
 	"ACCOUNT_DISABLED":  {},
 }
 
-// parseAntigravitySuspension extracts an account/service suspension signature
-// from a Google RPC error body. It returns nil for any other shape (including
-// TOS_VIOLATION, which is handled separately, and transient 429s). Detection is
-// deliberately narrow: either an ErrorInfo reason in antigravitySuspensionReasons
-// or the presence of the service_suspended_enforcement_id metadata key, so it
-// does not misfire on ordinary permission errors.
-func parseAntigravitySuspension(body []byte) *antigravitySuspension {
-	if len(body) == 0 {
-		return nil
-	}
+// antigravityBodyIsForbidden reports whether an error body is a 403/gRPC
+// PERMISSION_DENIED envelope.
+func antigravityBodyIsForbidden(body []byte) bool {
 	code := int(ojson.GetBytesNoCopy(body, "error.code").Int())
 	status := strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.status").String())
 	isHTTPForbidden := code == http.StatusForbidden && strings.EqualFold(status, "PERMISSION_DENIED")
 	isGRPCPermissionDenied := code == 7 && (status == "" || strings.EqualFold(status, "PERMISSION_DENIED"))
-	if !isHTTPForbidden && !isGRPCPermissionDenied {
+	return isHTTPForbidden || isGRPCPermissionDenied
+}
+
+// antigravityBodyIsTOSViolation reports whether a 403 body carries an ErrorInfo
+// reason=TOS_VIOLATION. It is an internal mirror of the executor's richer
+// parser, used only by ClassifyAntigravityRiskSignal so this package carries no
+// dependency back on the executor package.
+func antigravityBodyIsTOSViolation(body []byte) bool {
+	if len(body) == 0 || !antigravityBodyIsForbidden(body) {
+		return false
+	}
+	details := ojson.GetBytesNoCopy(body, "error.details")
+	if !details.Exists() || !details.IsArray() {
+		return false
+	}
+	for _, detail := range details.Array() {
+		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "TOS_VIOLATION") {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseAntigravitySuspension extracts an account/service suspension signature
+// from a Google RPC error body. It returns nil for any other shape (including
+// TOS_VIOLATION, handled separately, and transient 429s). Detection is
+// deliberately narrow: either an ErrorInfo reason in antigravitySuspensionReasons
+// or the presence of the service_suspended_enforcement_id metadata key, so it
+// does not misfire on ordinary permission errors.
+func ParseAntigravitySuspension(body []byte) *AntigravitySuspension {
+	if len(body) == 0 || !antigravityBodyIsForbidden(body) {
 		return nil
 	}
 	details := ojson.GetBytesNoCopy(body, "error.details")
@@ -127,7 +152,7 @@ func parseAntigravitySuspension(body []byte) *antigravitySuspension {
 		if !reasonMatch && enforcementID == "" {
 			continue
 		}
-		return &antigravitySuspension{
+		return &AntigravitySuspension{
 			EnforcementID: strings.Clone(enforcementID),
 			Reason:        strings.Clone(reason),
 		}
@@ -135,17 +160,17 @@ func parseAntigravitySuspension(body []byte) *antigravitySuspension {
 	return nil
 }
 
-// classifyAntigravityRiskSignal maps an upstream response to a risk class. body
+// ClassifyAntigravityRiskSignal maps an upstream response to a risk class. body
 // is the (possibly empty) error/response body; finishReason is the Gemini
 // candidate finishReason when known (empty otherwise). Precedence: a 403
 // enforcement body (TOS/suspension) first, then 429 quota, then a content-filter
 // finishReason.
-func classifyAntigravityRiskSignal(statusCode int, body []byte, finishReason string) AntigravityRiskClass {
-	if statusCode == http.StatusForbidden || int(ojson.GetBytesNoCopy(body, "error.code").Int()) == http.StatusForbidden {
-		if parseAntigravityTOSViolation(body) != nil {
+func ClassifyAntigravityRiskSignal(statusCode int, body []byte, finishReason string) AntigravityRiskClass {
+	if statusCode == http.StatusForbidden || antigravityBodyIsForbidden(body) {
+		if antigravityBodyIsTOSViolation(body) {
 			return AntigravityRiskTOSViolation
 		}
-		if parseAntigravitySuspension(body) != nil {
+		if ParseAntigravitySuspension(body) != nil {
 			return AntigravityRiskSuspension
 		}
 	}
@@ -159,8 +184,8 @@ func classifyAntigravityRiskSignal(statusCode int, body []byte, finishReason str
 }
 
 // antigravityRiskCounters accumulates per-credential risk-signal counts for
-// observability. It is intentionally lightweight (atomic counters behind a
-// sync.Map) so recording never blocks the request path.
+// observability (atomic counters behind a sync.Map) so recording never blocks
+// the request path.
 var antigravityRiskCounters sync.Map // map[antigravityRiskCounterKey]*int64
 
 type antigravityRiskCounterKey struct {
@@ -168,9 +193,9 @@ type antigravityRiskCounterKey struct {
 	class  AntigravityRiskClass
 }
 
-// recordAntigravityRiskSignal increments the per-credential counter for class.
+// RecordAntigravityRiskSignal increments the per-credential counter for class.
 // It is a no-op for AntigravityRiskNone.
-func recordAntigravityRiskSignal(authID string, class AntigravityRiskClass) {
+func RecordAntigravityRiskSignal(authID string, class AntigravityRiskClass) {
 	if class == AntigravityRiskNone {
 		return
 	}
@@ -179,8 +204,8 @@ func recordAntigravityRiskSignal(authID string, class AntigravityRiskClass) {
 	atomic.AddInt64(v.(*int64), 1)
 }
 
-// antigravityRiskSignalCount returns the recorded count for a credential/class.
-func antigravityRiskSignalCount(authID string, class AntigravityRiskClass) int64 {
+// AntigravityRiskSignalCount returns the recorded count for a credential/class.
+func AntigravityRiskSignalCount(authID string, class AntigravityRiskClass) int64 {
 	if v, ok := antigravityRiskCounters.Load(antigravityRiskCounterKey{authID: authID, class: class}); ok {
 		return atomic.LoadInt64(v.(*int64))
 	}

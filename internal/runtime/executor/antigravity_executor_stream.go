@@ -25,9 +25,6 @@ import (
 
 // ExecuteStream performs a streaming request to the Antigravity API.
 func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
-	if err = e.acquireAntigravityPace(ctx, auth); err != nil {
-		return nil, err
-	}
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
@@ -48,6 +45,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	if helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
 		return e.executeCompactionStream(ctx, auth, req, opts)
+	}
+	// Pace only an actual outbound attempt (see Execute): after compaction
+	// delegation and local payload expansion.
+	if err = e.acquireAntigravityPace(ctx, auth); err != nil {
+		return nil, err
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -591,8 +593,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				// A content-filter finishReason is a property of the request content,
 				// not the account: record it for observability but never cool or
 				// disable the credential (unlike quota/TOS/suspension).
-				if auth != nil && IsAntigravityContentFilterFinishReason(finishReason) {
-					recordAntigravityRiskSignal(auth.ID, AntigravityRiskContentFilter)
+				if auth != nil && helps.IsAntigravityContentFilterFinishReason(finishReason) {
+					helps.RecordAntigravityRiskSignal(auth.ID, helps.AntigravityRiskContentFilter)
 				}
 				translatedClaudeErr = nil
 				streamErr = newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
