@@ -135,6 +135,9 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
 	}
 
 	// The terminal event was already written, so no local interrupt may be taken.
+	if local.isActive() || !local.wasTerminal("resp-1") {
+		t.Fatal("terminal response was not retired before its event was written")
+	}
 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown"}`)) {
 		t.Fatal("local interrupt accepted after terminal event was written downstream")
 	}
