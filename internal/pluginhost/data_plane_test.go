@@ -130,7 +130,8 @@ func TestRegisterDataPlaneRoutes(t *testing.T) {
 		{name: "rejects path parameter", method: http.MethodGet, path: "/v1/kimi/:id"},
 		{name: "rejects wildcard", method: http.MethodGet, path: "/v1/kimi/*path"},
 		{name: "rejects empty path", method: http.MethodPost, path: ""},
-		{name: "rejects v1 root", method: http.MethodPost, path: "/v1"},
+		{name: "accepts bare v1 path", method: http.MethodPost, path: "/v1", wantRegistered: true, wantMethod: http.MethodPost},
+		{name: "accepts path outside v1", method: http.MethodPost, path: "/anything/custom", wantRegistered: true, wantMethod: http.MethodPost},
 		{name: "rejects v1 prefix only", method: http.MethodPost, path: "/v1/"},
 		{name: "rejects trailing slash", method: http.MethodPost, path: "/v1/kimi/tools/"},
 		{name: "rejects missing leading slash", method: http.MethodPost, path: "v1/kimi/tools"},
@@ -186,6 +187,93 @@ func TestRegisterDataPlaneRoutes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("upstream path declarations", func(t *testing.T) {
+		upstreamTests := []struct {
+			name             string
+			path             string
+			upstreamPath     string
+			wantRegistered   bool
+			wantUpstreamPath string
+		}{
+			{name: "declared upstream path", path: "/v1/embeddings", upstreamPath: "/embeddings", wantRegistered: true, wantUpstreamPath: "/embeddings"},
+			{name: "arbitrary inbound path", path: "/anything/custom", wantRegistered: true, wantUpstreamPath: "/anything/custom"},
+			{name: "arbitrary inbound path with upstream path", path: "/custom/path", upstreamPath: "/v2/infer", wantRegistered: true, wantUpstreamPath: "/v2/infer"},
+			{name: "empty upstream path strips v1", path: "/v1/rerank", wantRegistered: true, wantUpstreamPath: "/rerank"},
+			{name: "empty upstream path strips v1 nested", path: "/v1/acme/thing", wantRegistered: true, wantUpstreamPath: "/acme/thing"},
+			{name: "bare v1 has no upstream path", path: "/v1", wantRegistered: true, wantUpstreamPath: ""},
+			{name: "v1x prefix is not stripped", path: "/v1x/thing", wantRegistered: true, wantUpstreamPath: "/v1x/thing"},
+			{name: "upstream path is trimmed", path: "/v1/embeddings", upstreamPath: "  /embeddings ", wantRegistered: true, wantUpstreamPath: "/embeddings"},
+			{name: "rejects v0 management path", path: "/v0/management/x"},
+			{name: "rejects v0 path", path: "/v0/other"},
+			{name: "rejects v0 root", path: "/v0"},
+			{name: "rejects trailing slash", path: "/v1/foo/"},
+			{name: "rejects root", path: "/"},
+			{name: "rejects double slash", path: "/custom//path"},
+			{name: "rejects dot dot", path: "/custom/../path"},
+			{name: "rejects colon", path: "/custom/a:b"},
+			{name: "rejects star", path: "/custom/*"},
+			{name: "rejects whitespace", path: "/custom/a b"},
+			{name: "rejects backslash", path: "/custom/a\\b"},
+			{name: "rejects fragment", path: "/custom/a#b"},
+			{name: "rejects upstream dot dot", path: "/v1/embeddings", upstreamPath: "/a/../b"},
+			{name: "rejects upstream at", path: "/v1/embeddings", upstreamPath: "/@evil.com/x"},
+			{name: "rejects upstream percent", path: "/v1/embeddings", upstreamPath: "/a%2fb"},
+			{name: "rejects upstream double slash", path: "/v1/embeddings", upstreamPath: "//evil.com/x"},
+			{name: "rejects upstream trailing slash", path: "/v1/embeddings", upstreamPath: "/embeddings/"},
+			{name: "rejects upstream root", path: "/v1/embeddings", upstreamPath: "/"},
+			{name: "rejects upstream without leading slash", path: "/v1/embeddings", upstreamPath: "embeddings"},
+			{name: "rejects upstream backslash", path: "/v1/embeddings", upstreamPath: "/a\\b"},
+			{name: "rejects upstream query", path: "/v1/embeddings", upstreamPath: "/a?b=1"},
+			{name: "rejects upstream fragment", path: "/v1/embeddings", upstreamPath: "/a#b"},
+			{name: "rejects upstream control char", path: "/v1/embeddings", upstreamPath: "/a\x00b"},
+			{name: "rejects upstream inner whitespace", path: "/v1/embeddings", upstreamPath: "/a b"},
+			{name: "rejects absolute url upstream", path: "/v1/embeddings", upstreamPath: "https://evil.com/x"},
+		}
+		for _, tt := range upstreamTests {
+			t.Run(tt.name, func(t *testing.T) {
+				route := dataPlaneTestRoute(http.MethodPost, tt.path)
+				route.UpstreamPath = tt.upstreamPath
+				host := newDataPlaneHostForTest("embed-rerank", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+
+				host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+				routes := dataPlaneRoutesForTest(host)
+				if !tt.wantRegistered {
+					if len(routes) != 0 {
+						t.Fatalf("registered routes = %#v, want none", routes)
+					}
+					return
+				}
+				record, okRoute := routes[http.MethodPost+" "+tt.path]
+				if !okRoute {
+					t.Fatalf("route %s not registered; routes = %#v", tt.path, routes)
+				}
+				if record.upstreamPath != tt.wantUpstreamPath {
+					t.Fatalf("upstreamPath = %q, want %q", record.upstreamPath, tt.wantUpstreamPath)
+				}
+				if !host.HasDataPlaneRoute(http.MethodPost, tt.path) {
+					t.Fatalf("HasDataPlaneRoute(POST, %q) = false, want true", tt.path)
+				}
+			})
+		}
+	})
+
+	t.Run("native route conflict still rejects arbitrary paths", func(t *testing.T) {
+		reserved := []RoutePattern{
+			{Method: http.MethodPost, Path: "/backend-api/codex/responses"},
+			{Method: http.MethodPost, Path: "/muse-code/*rest"},
+		}
+		registrar := &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{
+			dataPlaneTestRoute(http.MethodPost, "/backend-api/codex/responses"),
+			dataPlaneTestRoute(http.MethodPost, "/muse-code/search"),
+		}}
+		host := newDataPlaneHostForTest("embed-rerank", 5, registrar)
+		host.RegisterDataPlaneRoutes(context.Background(), reserved)
+		if routes := dataPlaneRoutesForTest(host); len(routes) != 0 {
+			t.Fatalf("registered routes = %#v, want none", routes)
+		}
+	})
 
 	t.Run("sends host registration context", func(t *testing.T) {
 		registrar := &dataPlaneRegistrarDouble{}

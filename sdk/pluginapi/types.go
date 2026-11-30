@@ -1988,6 +1988,10 @@ type DataPlaneRoute struct {
 	Method string
 	// Path is the exact path to expose.
 	Path string
+	// UpstreamPath is the optional backend target path (relative to the provider
+	// base URL) that requests for Path should be forwarded to, e.g. "/embeddings".
+	// When empty, core falls back to deriving it from Path by stripping a leading "/v1".
+	UpstreamPath string `json:"upstream_path,omitempty"`
 	// Handler processes matching data-plane requests.
 	Handler DataPlaneHandler
 }
