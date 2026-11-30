@@ -366,7 +366,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(e.cfg, auth))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -1464,12 +1464,62 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
-func resolveUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
+func resolveUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	if raw := antigravityConfiguredUserAgent(auth); raw != "" {
+		return misc.AntigravityRequestUserAgent(raw)
+	}
+	if platform := antigravityConfiguredFingerprintPlatform(cfg, auth); platform != "" {
+		return misc.AntigravityRequestUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
+	return misc.AntigravityRequestUserAgent("")
 }
 
-func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityLoadCodeAssistUserAgent(antigravityConfiguredUserAgent(auth))
+func resolveLoadCodeAssistUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	if raw := antigravityConfiguredUserAgent(auth); raw != "" {
+		return misc.AntigravityLoadCodeAssistUserAgent(raw)
+	}
+	if platform := antigravityConfiguredFingerprintPlatform(cfg, auth); platform != "" {
+		return misc.AntigravityLoadCodeAssistUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
+	return misc.AntigravityLoadCodeAssistUserAgent("")
+}
+
+// antigravityConfiguredFingerprintProfile resolves the effective fingerprint
+// profile for a credential: a per-credential "fingerprint_profile" attribute or
+// metadata value wins; otherwise the provider-wide antigravity.fingerprint-profile
+// default applies.
+func antigravityConfiguredFingerprintProfile(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	if auth != nil {
+		if auth.Attributes != nil {
+			if v := strings.TrimSpace(auth.Attributes["fingerprint_profile"]); v != "" {
+				return v
+			}
+		}
+		if auth.Metadata != nil {
+			if v, ok := auth.Metadata["fingerprint_profile"].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	if cfg != nil {
+		return strings.TrimSpace(cfg.Antigravity.FingerprintProfile)
+	}
+	return ""
+}
+
+// antigravityConfiguredFingerprintPlatform resolves the User-Agent platform
+// fragment for a credential from its fingerprint profile, seeded by the stable
+// credential ID so a per-account pick never drifts.
+func antigravityConfiguredFingerprintPlatform(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	profile := antigravityConfiguredFingerprintProfile(cfg, auth)
+	if profile == "" {
+		return ""
+	}
+	seed := ""
+	if auth != nil {
+		seed = auth.ID
+	}
+	return config.ResolveAntigravityFingerprintPlatform(profile, seed)
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {

@@ -880,6 +880,13 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 			return err
+		} else if suspension := parseAntigravitySuspension(body); suspension != nil {
+			// Account/service suspension: terminal for this credential. Rotate away
+			// (credentialScoped) instead of hammering it; distinct from TOS so it
+			// does not arm the pool-wide TOS pause.
+			err.credentialScoped = true
+			err.diagnostic = "antigravity account suspension (reason=" + suspension.Reason + " enforcement_id=" + suspension.EnforcementID + ")"
+			log.Warnf("antigravity executor: account suspension detected (reason=%s enforcement_id=%s); rotating away from credential", suspension.Reason, suspension.EnforcementID)
 		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
 			err.credentialScoped = true
 		}
@@ -921,6 +928,9 @@ func (e *AntigravityExecutor) applyAntigravity429StateWithEvictAll(ctx context.C
 	var cfg *config.Config
 	if e != nil {
 		cfg = e.cfg
+	}
+	if auth != nil {
+		recordAntigravityRiskSignal(auth.ID, AntigravityRiskQuota)
 	}
 	decision := decideAntigravity429WithHeaders(bodyBytes, headers)
 	switch decision.kind {
@@ -971,7 +981,12 @@ func (e *AntigravityExecutor) applyAntigravityTOSState(cfg *config.Config, auth 
 func (e *AntigravityExecutor) applyAntigravityForbiddenState(cfg *config.Config, auth *cliproxyauth.Auth, body []byte) {
 	closeAntigravityAuthIdleTransports(auth)
 	if parseAntigravityTOSViolation(body) != nil {
+		if auth != nil {
+			recordAntigravityRiskSignal(auth.ID, AntigravityRiskTOSViolation)
+		}
 		e.applyAntigravityTOSState(cfg, auth, body)
+	} else if auth != nil && parseAntigravitySuspension(body) != nil {
+		recordAntigravityRiskSignal(auth.ID, AntigravityRiskSuspension)
 	}
 }
 
@@ -1363,7 +1378,7 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 		BaseURL:      aicodeBaseURL,
 		AccessToken:  aicodeToken,
 		QuotaProject: quotaProject,
-		UserAgent:    resolveLoadCodeAssistUserAgent(auth),
+		UserAgent:    resolveLoadCodeAssistUserAgent(e.cfg, auth),
 		HTTPClient:   tracedClient,
 	})
 	return quotaResp, userTier, status, errFetch
@@ -1735,7 +1750,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		return nil
 	}
 
-	userAgent := resolveLoadCodeAssistUserAgent(auth)
+	userAgent := resolveLoadCodeAssistUserAgent(e.cfg, auth)
 	loadReqDoc := ojson.NewDocString("{}")
 	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
 	_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)

@@ -292,6 +292,19 @@ type AntigravityConfig struct {
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
+	// RateLimit paces outbound requests per Antigravity credential to reduce the
+	// chance of tripping PerUserQuota / behavioral risk control. Zero (default)
+	// disables pacing.
+	RateLimit AntigravityRateLimitConfig `yaml:"rate-limit,omitempty" json:"rate-limit,omitempty"`
+
+	// FingerprintProfile is the provider-wide default device fingerprint profile
+	// applied to every Antigravity credential that does not set its own
+	// "fingerprint_profile" attribute. Empty keeps the built-in darwin/arm64
+	// platform for all credentials. "per-account" derives a stable-but-distinct
+	// platform per credential so N accounts no longer share one device fingerprint.
+	// Fixed values: "macos-arm64", "macos-x64", "windows-x64", "linux-x64".
+	FingerprintProfile string `yaml:"fingerprint-profile,omitempty" json:"fingerprint-profile,omitempty"`
+
 	// TOSPauseWindow controls the pool-wide protective pause armed after the first
 	// 403 TOS_VIOLATION. Defaults to "0" (disabled), so only the violating
 	// credential is deactivated unless a positive Go duration string (e.g. "6h")
@@ -308,6 +321,14 @@ type AntigravityConfig struct {
 	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
 	// false to preserve existing self-healing refresh behavior.
 	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
+}
+
+// AntigravityRateLimitConfig paces per-credential outbound requests.
+type AntigravityRateLimitConfig struct {
+	// RPM is the maximum sustained requests per minute per Antigravity credential.
+	// Zero or negative disables pacing. Requests above the rate block (honoring
+	// context cancellation) until a token is available rather than erroring.
+	RPM int `yaml:"rpm,omitempty" json:"rpm,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

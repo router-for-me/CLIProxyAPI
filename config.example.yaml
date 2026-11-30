@@ -1326,6 +1326,20 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+      # rate-limit:                   # optional: pace outbound requests per Antigravity credential to avoid tripping
+      #   rpm: 0                       # PerUserQuota / behavioral risk control. requests/minute per credential;
+                                    # 0 (default) disables pacing. Requests above the rate block (honoring client
+                                    # cancellation) until a token frees up rather than erroring; a 429 still feeds
+                                    # the existing credit cooldown.
+      # fingerprint-profile: ""       # optional: provider-wide default device fingerprint for Antigravity credentials.
+                                    # The request body carries no hardware id, so the User-Agent platform fragment
+                                    # ("os_type=...; arch=...") is the only per-account device signal; by default every
+                                    # credential sends the same darwin/arm64 fragment and is trivially correlatable.
+                                    # "" (default) keeps darwin/arm64 for all. "per-account" derives a stable-but-distinct
+                                    # real platform per credential (seeded by credential id). Fixed values: "macos-arm64",
+                                    # "macos-x64", "windows-x64", "linux-x64". The release version and changelist stay
+                                    # intact (they are release-level, shared across platforms). Override per credential
+                                    # by adding "fingerprint_profile": "<value>" to that account's auth JSON file.
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

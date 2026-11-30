@@ -225,8 +225,21 @@ func antigravityEffectiveVersion() string {
 
 // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
 func AntigravityUserAgent() string {
+	return AntigravityUserAgentForPlatform("")
+}
+
+// AntigravityUserAgentForPlatform returns the Antigravity Hub User-Agent with a
+// caller-supplied platform fragment ("os_type=...; arch=...") in place of the
+// built-in default. An empty platform keeps the default darwin/arm64 fragment.
+// The release version and its changelist are release-level (shared across
+// platforms), so overriding only the platform stays internally consistent.
+func AntigravityUserAgentForPlatform(platform string) string {
 	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
-	metadata := "aidev_client; " + antigravityHubPlatform
+	plat := strings.TrimSpace(platform)
+	if plat == "" {
+		plat = antigravityHubPlatform
+	}
+	metadata := "aidev_client; " + plat
 	if changelist != "" {
 		metadata += "; cl=" + changelist
 	}
