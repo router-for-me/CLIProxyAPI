@@ -443,18 +443,3 @@ func copilotOutputIDs(format translator.Format, root ojson.Result, bind func(str
 		}
 	}
 }
-
-// HasToolResults identifies an inference resuming client-side work.
-func (input CopilotTurnInput) HasToolResults() bool { return len(input.toolResultIDs) != 0 }
-
-// RepeatsAnsweredTool checks the native upstream IDs before exposing a call.
-// Reissuing an answered ID could run a client-side action twice.
-func (input CopilotTurnInput) RepeatsAnsweredTool(format translator.Format, event ojson.Result) bool {
-	var repeated bool
-	copilotOutputIDs(format, event, func(kind, id string) {
-		if kind == "call:" && id != "" && slices.Contains(input.toolResultIDs, id) {
-			repeated = true
-		}
-	})
-	return repeated
-}

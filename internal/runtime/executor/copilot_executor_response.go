@@ -15,8 +15,28 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ cliproxyexecutor.Response, err error) {
-	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, false)
+func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result cliproxyexecutor.Response, err error) {
+	prepared, err := e.prepare(ctx, auth, req, opts, false, false)
+	if err != nil {
+		return result, err
+	}
+	if reply := prepared.cachedToolReply; reply != nil {
+		result = reply.Response
+		result.Headers, result.Payload = result.Headers.Clone(), bytes.Clone(result.Payload)
+		return result, nil
+	}
+	if finish := prepared.finishToolRetry; finish != nil {
+		defer func() {
+			if err != nil {
+				finish(nil)
+				return
+			}
+			saved := result
+			saved.Headers, saved.Payload = saved.Headers.Clone(), bytes.Clone(saved.Payload)
+			finish(&helps.CopilotToolReply{Response: saved})
+		}()
+	}
+	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, prepared, false)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -87,7 +107,22 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 }
 
 func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
-	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, true)
+	prepared, err := e.prepare(ctx, auth, req, opts, true, false)
+	if err != nil {
+		return nil, err
+	}
+	if reply := prepared.cachedToolReply; reply != nil {
+		return reply.Stream(ctx), nil
+	}
+	finish := prepared.finishToolRetry
+	if finish != nil {
+		defer func() {
+			if err != nil {
+				finish(nil)
+			}
+		}()
+	}
+	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, prepared, true)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +130,23 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 	streamLogger := helps.BindAPIResponseStreamLogger(ctx, e.cfg)
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go e.copilotStream(ctx, req, opts, prepared, resp.Body, reporter, streamLogger, out)
+	if finish != nil {
+		// Tool continuations already buffer the selected upstream phase. Finish
+		// capturing its public frames before the first client can disconnect.
+		reply := &helps.CopilotToolReply{Response: cliproxyexecutor.Response{Headers: resp.Header.Clone()}}
+		for chunk := range out {
+			if chunk.Err != nil {
+				return nil, chunk.Err
+			}
+			chunk.Payload = bytes.Clone(chunk.Payload)
+			reply.Chunks = append(reply.Chunks, chunk)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		finish(reply)
+		return reply.Stream(ctx), nil
+	}
 	return &cliproxyexecutor.StreamResult{Headers: resp.Header.Clone(), Chunks: out}, nil
 }
 

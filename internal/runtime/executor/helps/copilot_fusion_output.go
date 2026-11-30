@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -185,9 +186,12 @@ func fusionOnlyToolBlocks(doc *ojson.Doc, path string) {
 
 // ToolBody removes provisional prose and reasoning before exposing a draft's
 // calls. Keep the native protocol and its call IDs for the normal translators.
-func (r FusionOutput) ToolBody(format translator.Format, stream bool) []byte {
+func (r FusionOutput) ToolBody(format translator.Format, stream bool, observe func(ojson.Result)) []byte {
 	indexes := make(map[int64]int)
 	filter := func(raw []byte) []byte {
+		if observe != nil {
+			observe(ojson.ParseBytes(raw))
+		}
 		doc := ojson.NewDoc(raw)
 		switch format {
 		case translator.FormatOpenAI:
@@ -196,6 +200,11 @@ func (r FusionOutput) ToolBody(format translator.Format, stream bool) []byte {
 				msg = "choices.0.delta"
 			}
 			if in := doc.Get(msg); in.IsObject() {
+				for i, call := range in.Get("tool_calls").Array() {
+					if call.Get("extra_content.google.thought_signature").Exists() {
+						_ = doc.Delete(msg + ".tool_calls." + strconv.Itoa(i) + ".extra_content.google.thought_signature")
+					}
+				}
 				for key := range in.Map() {
 					if key != "tool_calls" && key != "role" {
 						_ = doc.Delete(msg + "." + key)

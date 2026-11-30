@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -47,7 +49,28 @@ type CopilotAutoPlan struct {
 	replay             uuid.UUID
 	firstUser          uuid.UUID
 	parent, requestKey uuid.UUID
+	tools              *copilotToolHistory // Shared by all phases of this user turn.
 	copilotAutoState
+}
+
+type copilotToolHistory struct {
+	delivered sync.Map // Native and client-visible call IDs.
+	continued atomic.Bool
+	retries   map[uuid.UUID]*copilotToolAttempt // Guarded by the router's tool retry lock.
+}
+
+func (p *CopilotAutoPlan) HasAnsweredTools() bool {
+	return p != nil && p.tools != nil && p.tools.continued.Load()
+}
+
+func (p *CopilotAutoPlan) RepeatsAnsweredTool(format translator.Format, event ojson.Result) bool {
+	var repeated bool
+	copilotOutputIDs(format, event, func(kind, id string) {
+		if kind == "call:" && !repeated {
+			_, repeated = p.tools.delivered.Load(id)
+		}
+	})
+	return repeated
 }
 
 func (p *CopilotAutoPlan) Route() copilot.Route {
@@ -100,6 +123,11 @@ func (p *CopilotAutoPlan) ReplayOptions(opts cliproxyexecutor.Options) (string, 
 		opts.Metadata = make(map[string]any, 1)
 	}
 	opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = p.turn.session.String()
+	if p.Step().Role == "draft" {
+		// Hidden draft output belongs only to this phase, even when a later
+		// user turn happens to select the same physical model.
+		return p.turn.interaction.String(), opts
+	}
 	return p.replay.String(), opts
 }
 
@@ -122,12 +150,13 @@ type copilotAutoState struct {
 // The session lock serializes decisions for a conversation. The bounded turn
 // indexes let duplicates and interleaved tool branches reuse their own plan.
 type CopilotAutoRouter struct {
-	turns     *CopilotTurnLinks
-	sessions  *cache.BoundedLRU[uuid.UUID, *copilotAutoSession]
-	requests  *cache.BoundedLRU[uuid.UUID, *CopilotAutoPlan]
-	plans     *cache.BoundedLRU[uuid.UUID, *CopilotAutoPlan]
-	responses *cache.BoundedLRU[uuid.UUID, *copilotAutoResponse]
-	items     *cache.BoundedLRU[uuid.UUID, *copilotAutoItem]
+	toolRetries copilotToolRetries
+	turns       *CopilotTurnLinks
+	sessions    *cache.BoundedLRU[uuid.UUID, *copilotAutoSession]
+	requests    *cache.BoundedLRU[uuid.UUID, *CopilotAutoPlan]
+	plans       *cache.BoundedLRU[uuid.UUID, *CopilotAutoPlan]
+	responses   *cache.BoundedLRU[uuid.UUID, *copilotAutoResponse]
+	items       *cache.BoundedLRU[uuid.UUID, *copilotAutoItem]
 }
 
 func NewCopilotAutoRouter(turns *CopilotTurnLinks) *CopilotAutoRouter {
@@ -146,7 +175,7 @@ func NewCopilotAutoRouter(turns *CopilotTurnLinks) *CopilotAutoRouter {
 func (r *CopilotAutoRouter) Plan(
 	ctx context.Context, owner, credential, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	countOnly bool, preview *CopilotAutoPlan, commit bool, now func() time.Time,
-	selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error), use func(*CopilotAutoPlan) error,
+	selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error), use func(*CopilotAutoPlan, bool) error,
 ) error {
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	tier := copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName)
@@ -183,7 +212,12 @@ func (r *CopilotAutoRouter) Plan(
 	if input.Initiator == "agent" {
 		if parent := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); parent != nil {
 			if countOnly || parent.selection.ExpiresAt.After(now()) {
-				return use(parent)
+				// Selection has resolved the client's IDs, including name-only Gemini results.
+				toolResult := commit && !countOnly && len(input.toolResultIDs) > 0
+				if toolResult {
+					parent.tools.continued.Store(true)
+				}
+				return use(parent, toolResult)
 			}
 			return copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "tool turn token expired; resend the full conversation history in a new turn"}
 		}
@@ -201,14 +235,14 @@ func (r *CopilotAutoRouter) Plan(
 	switch {
 	case countOnly:
 		if previous != nil {
-			return use(previous)
+			return use(previous, false)
 		}
 		if referenced != nil {
-			return use(referenced)
+			return use(referenced, false)
 		}
 		state, _ = r.sessions.Get(sessionKey)
 		if state == nil {
-			return use(nil)
+			return use(nil, false)
 		}
 	case sessionKey == uuid.Nil:
 		state = &copilotAutoSession{lock: make(chan struct{}, 1)}
@@ -233,13 +267,13 @@ func (r *CopilotAutoRouter) Plan(
 		active = referenced
 	}
 	if countOnly {
-		return use(active)
+		return use(active, false)
 	}
 	if plan, ok := r.requests.Get(requestKey); ok {
 		if !plan.selection.ExpiresAt.After(now()) {
 			return copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "turn token expired; submit a new user turn"}
 		}
-		return use(plan)
+		return use(plan, false)
 	}
 	if len(input.users) == 0 {
 		return copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "needs a user message or a known continuation; resend the full conversation history"}
@@ -280,12 +314,12 @@ func (r *CopilotAutoRouter) Plan(
 	}
 	if !commit {
 		state.pending = plan
-		return use(plan)
+		return use(plan, false)
 	}
 	if state.pending == plan {
 		state.pending = nil
 	}
-	if err := use(plan); err != nil {
+	if err := use(plan, false); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -400,7 +434,7 @@ func (active *CopilotAutoPlan) advance(tier string, input CopilotTurnInput, user
 	}
 
 	turn := CopilotTurn{scope: scope, session: session, history: input.history, interaction: uuid.New(), task: uuid.New()}
-	plan := &CopilotAutoPlan{selection: selection, turn: turn}
+	plan := &CopilotAutoPlan{selection: selection, turn: turn, tools: &copilotToolHistory{}}
 	if active != nil && active.Route().Info.ID == plan.Route().Info.ID && active.Route().Endpoint == plan.Route().Endpoint {
 		plan.replay, plan.firstUser = active.replay, active.firstUser
 	} else {
@@ -477,6 +511,11 @@ func (r *CopilotAutoRouter) ObserveDelivery(p *CopilotAutoPlan, turn CopilotTurn
 	if !r.turns.Observe(turn, format, root) || p == nil {
 		return
 	}
+	copilotOutputIDs(format, root, func(kind, id string) {
+		if kind == "call:" && id != "" {
+			p.tools.delivered.Store(strings.Clone(id), struct{}{})
+		}
+	})
 	r.plans.GetOrAdd(p.turn.interaction, func() *CopilotAutoPlan { return p })
 	owner := p.turn
 	owner.scope = p.ownerScope
