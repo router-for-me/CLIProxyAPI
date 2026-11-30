@@ -5,7 +5,6 @@
   "claude-haiku-4.5": {"endpoint":"/v1/messages","default_max_tokens":8192,"default_budget":1024,"max_non_streaming_output_tokens":16000},
   "claude-haiku-5.5": {"endpoint":"/v1/messages","adaptive_mode":"adaptive_only","default_max_tokens":128000,"anthropic_betas":["thinking-binding-controls-2026-08-01"],"default_effort":"medium","max_non_streaming_output_tokens":16000},
   "claude-opus-4.8-fast": {"endpoint":"/v1/messages","adaptive_mode":"required","default_max_tokens":32000,"default_effort":"medium","max_non_streaming_output_tokens":16000},
-  "claude-opus-5": {"endpoint":"/v1/messages","adaptive_mode":"required","max_non_streaming_output_tokens":16000},
   "claude-opus-5.5": {"endpoint":"/v1/messages","adaptive_mode":"adaptive_only","default_max_tokens":48000,"anthropic_betas":["thinking-binding-controls-2026-08-01","mid-conversation-output-config-2026-07-01"],"default_effort":"medium","max_non_streaming_output_tokens":16000},
   "claude-sonnet-5": {"endpoint":"/v1/messages","adaptive_mode":"required","default_max_tokens":64000,"default_effort":"medium","max_non_streaming_output_tokens":16000},
   "claude-sonnet-5.5": {"endpoint":"/v1/messages","adaptive_mode":"adaptive_only","default_max_tokens":64000,"anthropic_betas":["thinking-binding-controls-2026-08-01","fallback-credit-2026-07-01"],"default_effort":"medium","max_non_streaming_output_tokens":16000},
