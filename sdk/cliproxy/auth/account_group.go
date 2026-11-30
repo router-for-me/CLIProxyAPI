@@ -148,11 +148,12 @@ func scheduledAccountLeaderPredicate(entries []*scheduledAuth, predicate func(*s
 // would fail the same way. A credential-scoped report cools each sibling as a whole credential;
 // a model-scoped report (model-level cooling) cools only modelKey on each sibling. Siblings keep
 // the reporter's reset time and backoff level, and a longer cooldown a sibling already holds is
-// kept. Disabled, terminally unauthorised and cooling-exempt siblings are left untouched.
+// kept. Disabled, terminally unauthorised and cooling-exempt siblings are left untouched. Like
+// the reporter, each sibling's scheduler shards for modelKey and routeModel are refreshed.
 //
 // It must be called without the manager or any auth mutation lock held: it takes one sibling's
 // mutation lock at a time, so concurrent reports from two siblings cannot deadlock.
-func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, modelKey string, credentialScope bool) {
+func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, modelKey, routeModel string, credentialScope bool) {
 	group := accountGroupKey(reporter)
 	if m == nil || group == "" {
 		return
@@ -225,6 +226,9 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			var targetModels []string
 			if !credentialScope {
 				targetModels = []string{modelKey}
+				if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
+					targetModels = append(targetModels, routeKey)
+				}
 			}
 			m.scheduler.upsertAuthResult(snapshot, targetModels, credentialScope)
 		}
