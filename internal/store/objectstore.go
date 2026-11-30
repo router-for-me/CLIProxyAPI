@@ -18,6 +18,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -512,7 +513,82 @@ func (s *ObjectTokenStore) uploadAuth(ctx context.Context, path string) error {
 		return s.deleteAuthObject(ctx, path)
 	}
 	key := objectStoreAuthPrefix + "/" + filepath.ToSlash(rel)
+	if _, expected := cliproxyauth.PersistExpectedRefreshToken(ctx); expected {
+		return s.putAuthIfUnrotated(ctx, key, path, data)
+	}
 	return s.putObject(ctx, key, data, "application/json")
+}
+
+// putAuthIfUnrotated uploads the credential only while the object still holds
+// the expected refresh token, or creates it when absent. The PUT is conditional
+// on the ETag read, so a rotation written by another instance between the read
+// and the write fails with 412 instead of being replaced. A backend that ignores
+// If-Match falls back to last-writer-wins for that window. When the write is
+// skipped, the local mirror is restored from the stored object.
+func (s *ObjectTokenStore) putAuthIfUnrotated(ctx context.Context, key, path string, data []byte) (err error) {
+	fullKey := s.prefixedKey(key)
+	current, errRead := s.readAuthVersion(ctx, fullKey)
+	if errRead != nil {
+		return fmt.Errorf("object store: read auth %s: %w", fullKey, errRead)
+	}
+	headers := make(http.Header)
+	if current == nil {
+		// The SDK's SetMatchETagExcept quotes the wildcard as a literal ETag.
+		headers.Set("If-None-Match", "*")
+	} else {
+		if cliproxyauth.IsStaleRefreshWrite(ctx, current.data) {
+			return s.restoreStaleAuthMirror(path, current.data)
+		}
+		headers.Set("If-Match", current.etag)
+	}
+	headers.Set("Content-Type", "application/json")
+	resp, errDo := s.singleAttemptObjectRequest(ctx, http.MethodPut, fullKey, headers, data)
+	if errDo != nil {
+		// Request errors may include the presigned URL, which must not be logged.
+		return errors.Join(fmt.Errorf("object store: auth upload outcome unknown for %s", fullKey), ctx.Err())
+	}
+	defer func() { err = errors.Join(err, resp.Body.Close()) }()
+	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
+		latest, errLatest := s.readAuthVersion(ctx, fullKey)
+		if errLatest != nil || latest == nil {
+			return errors.Join(cliproxyauth.ErrStaleCredentialWrite, errLatest)
+		}
+		return s.restoreStaleAuthMirror(path, latest.data)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("object store: auth upload returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// restoreStaleAuthMirror replaces the local mirror with the stored object and
+// reports the skipped write.
+func (s *ObjectTokenStore) restoreStaleAuthMirror(path string, stored []byte) error {
+	if errWrite := misc.WriteFileAtomic(path, stored, 0o600); errWrite != nil {
+		return errors.Join(cliproxyauth.ErrStaleCredentialWrite, fmt.Errorf("object store: restore auth mirror: %w", errWrite))
+	}
+	return cliproxyauth.ErrStaleCredentialWrite
+}
+
+func (s *ObjectTokenStore) readAuthVersion(ctx context.Context, fullKey string) (_ *remoteConfigVersion, err error) {
+	core := minio.Core{Client: s.client}
+	body, _, headers, errGet := core.GetObject(ctx, s.cfg.Bucket, fullKey, minio.GetObjectOptions{})
+	if isObjectNotFound(errGet) {
+		return nil, nil
+	}
+	if errGet != nil {
+		return nil, errGet
+	}
+	defer func() { err = errors.Join(err, body.Close()) }()
+	etag, errETag := objectConfigETag(headers.Get("ETag"))
+	if errETag != nil {
+		return nil, errETag
+	}
+	data, errReadBody := io.ReadAll(body)
+	if errReadBody != nil {
+		return nil, errReadBody
+	}
+	return &remoteConfigVersion{data: data, etag: etag}, nil
 }
 
 func (s *ObjectTokenStore) deleteAuthObject(ctx context.Context, path string) error {
