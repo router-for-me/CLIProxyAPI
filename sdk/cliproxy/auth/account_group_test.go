@@ -176,6 +176,19 @@ func TestClaudeAccountGrouping(t *testing.T) {
 		if !accountLoginBefore(claudeLoginAuth("a", account, time.Time{}), claudeLoginAuth("b", account, time.Time{})) {
 			t.Fatal("logins without a login time must rank by ID")
 		}
+		scheduled := func(auths ...*Auth) []*scheduledAuth {
+			entries := make([]*scheduledAuth, 0, len(auths))
+			for _, auth := range auths {
+				entries = append(entries, &scheduledAuth{auth: auth, meta: &scheduledAuthMeta{auth: auth, accountGroup: accountGroupKey(auth)}})
+			}
+			return entries
+		}
+		if buildReadyView(scheduled(early, claudeLoginAuth("y", uuid.NewString(), first))).accountGrouped {
+			t.Fatal("a view of single-login accounts must not take the account-group path")
+		}
+		if !buildReadyView(scheduled(early, late)).accountGrouped {
+			t.Fatal("a view holding two logins of one account must take the account-group path")
+		}
 	})
 
 	for _, strategy := range []struct {
@@ -214,6 +227,55 @@ func TestClaudeAccountGrouping(t *testing.T) {
 			})
 		}
 	}
+
+	for _, strategy := range []struct {
+		name     string
+		selector func() Selector
+	}{
+		{name: "round-robin", selector: func() Selector { return &RoundRobinSelector{} }},
+		{name: "fill-first", selector: func() Selector { return &FillFirstSelector{} }},
+		{name: "weighted", selector: func() Selector { return &WeightedRoundRobinSelector{} }},
+	} {
+		t.Run("selection/"+strategy.name+"/mixed providers", func(t *testing.T) {
+			manager, pool := newAccountGroupManager(t, strategy.selector())
+			otherProvider := "account-group-other"
+			other := &Auth{ID: pool.single + "-other", Provider: otherProvider, Status: StatusActive}
+			manager.RegisterExecutor(schedulerTestExecutor{provider: otherProvider})
+			registry.GetGlobalRegistry().RegisterClient(other.ID, otherProvider, []*registry.ModelInfo{{ID: accountGroupTestModel}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(other.ID) })
+			if _, errRegister := manager.Register(WithSkipPersist(context.Background()), other); errRegister != nil {
+				t.Fatalf("Register(%s): %v", other.ID, errRegister)
+			}
+			picked := make(map[string]int)
+			for range 8 {
+				auth, _, _, errPick := manager.pickNextMixed(context.Background(), []string{"claude", otherProvider}, accountGroupTestModel, cliproxyexecutor.Options{}, nil)
+				if errPick != nil {
+					t.Fatalf("mixed pick: %v", errPick)
+				}
+				picked[auth.ID]++
+			}
+			if strategy.name == "fill-first" {
+				if len(picked) != 1 || (picked[pool.aPrimary] == 0 && picked[other.ID] == 0) {
+					t.Fatalf("fill-first mixed picks %v, want only %q or %q", picked, pool.aPrimary, other.ID)
+				}
+				return
+			}
+			assertPickedExactly(t, picked, pool.aPrimary, pool.bPrimary, pool.single, other.ID)
+		})
+	}
+
+	t.Run("selection/disabled primary", func(t *testing.T) {
+		manager, pool := newAccountGroupManager(t, &FillFirstSelector{})
+		disabled := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		disabled.Disabled = true
+		disabled.Status = StatusDisabled
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), disabled); errUpdate != nil {
+			t.Fatalf("Update(%s): %v", disabled.ID, errUpdate)
+		}
+		for _, path := range accountGroupPickPaths {
+			assertPickedExactly(t, pickedSet(t, manager, path, accountGroupTestModel, 3), pool.aStandby)
+		}
+	})
 
 	for _, path := range accountGroupPickPaths {
 		t.Run("quota 429 cools the whole account/"+path.name, func(t *testing.T) {
@@ -407,6 +469,18 @@ func TestClaudeAccountGroupingSessionFailover(t *testing.T) {
 			assertAccountGroupBlocked(t, manager, pool.aStandby, accountGroupTestModel, false)
 			if got := pick(); got != pool.aStandby {
 				t.Fatalf("failover from unavailable %q = %q, want the same account's standby %q", pool.aPrimary, got, pool.aStandby)
+			}
+
+			// Once the primary recovers, the session follows the existing rebind rule: a
+			// rebinding failover stays on the login it moved to, while a transient failover
+			// under rebind-on quota kept the binding on the primary.
+			expireSessionAffinityPriorityModelCooldown(t, manager, pool.aPrimary, accountGroupTestModel)
+			wantAfterRecovery := pool.aStandby
+			if rebindOn == SessionAffinityRebindOnQuota {
+				wantAfterRecovery = pool.aPrimary
+			}
+			if got := pick(); got != wantAfterRecovery {
+				t.Fatalf("binding after %q recovered = %q, want %q", pool.aPrimary, got, wantAfterRecovery)
 			}
 
 			// A quota 429 cools the whole account, so the session leaves it.
