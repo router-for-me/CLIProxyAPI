@@ -195,6 +195,9 @@ func TestCopilotFusionWorkflow(t *testing.T) {
 			request := fusionConversation(tc.tier, tc.stream)
 			// A conflicting client effort must not override the individual plan steps.
 			_ = request.Set("reasoning_effort", "low")
+			_ = request.Set("temperature", 0.7)
+			_ = request.Set("top_p", 0.9)
+			_ = request.Set("top_k", 40)
 			out := h.request("/v1/chat/completions", account, "caller", "session", "", request.Bytes())
 			if out.Code != 200 || len(calls) != 1+tc.calls {
 				t.Fatalf("HTTP %d body=%s calls=%d", out.Code, out.Body, len(calls))
@@ -213,6 +216,12 @@ func TestCopilotFusionWorkflow(t *testing.T) {
 				}
 				if c.body.Get("reasoning_effort").String() != fusionPlanSteps[tc.pattern][i].effort {
 					t.Errorf("phase %d effort=%s", i, c.body.Get("reasoning_effort"))
+				}
+				if topP, topK := c.body.Get("top_p"), c.body.Get("top_k"); topP.Exists() || topK.Exists() {
+					t.Errorf("phase %d received client sampling parameters: top_p=%s top_k=%s", i, topP.Raw, topK.Raw)
+				}
+				if c.body.Get("model").String() != "reviewer" && c.body.Get("temperature").Exists() {
+					t.Errorf("phase %d received client temperature: %s", i, c.body.Get("temperature"))
 				}
 			}
 			if tc.calls == 1 {
@@ -298,6 +307,11 @@ func TestCopilotFusionResponsesStream(t *testing.T) {
 				}
 				switch model {
 				case "solver":
+					if c.body.Get("top_p").Exists() {
+						w.WriteHeader(http.StatusBadRequest)
+						fmt.Fprint(w, `{"error":{"message":"Unsupported parameter: 'top_p' is not supported with this model.","code":"invalid_request_body"}}`)
+						return
+					}
 					if !c.body.Get("stream").Bool() || c.body.Get("reasoning.effort").String() != fusionPlanSteps[tc.pattern][0].effort {
 						t.Errorf("unexpected generation request %s", c.body.Raw)
 					}
@@ -316,11 +330,23 @@ func TestCopilotFusionResponsesStream(t *testing.T) {
 				}
 			}, fusionTestEndpoints(copilot.Responses, copilot.Responses, copilot.Messages))
 			auth := h.addAccount("stream")
-			doc := ojson.NewDocString(`{"stream":true,"messages":[{"role":"user","content":"Give an example."}]}`)
+			doc := ojson.NewDocString(`{
+				"temperature":1,"top_p":1,
+				"messages":[
+					{"role":"user","content":"hi"},
+					{"role":"assistant","content":"Hello! How can I help you today?"},
+					{"role":"user","content":"hi"},
+					{"role":"user","content":"hi"}
+				],
+				"stream":true,"stream_options":{"include_usage":true}
+			}`)
 			_ = doc.Set("model", tc.model)
 			out := h.request("/v1/chat/completions", auth, "caller", "stream", "", doc.Bytes())
 			if out.Code != http.StatusOK || !slices.Equal(calls, tc.want) || fusionChatAnswer(t, out, true) != text {
 				t.Fatalf("HTTP %d, upstream calls %v, public response %s", out.Code, calls, out.Body)
+			}
+			if !strings.Contains(out.Body.String(), `"total_tokens":11`) {
+				t.Fatalf("missing streaming usage: %s", out.Body)
 			}
 		})
 	}

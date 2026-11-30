@@ -440,6 +440,12 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 			responsesInput = source.Get("input")
 		}
 	}
+	if resolved.auto != nil {
+		// Fusion can select models that reject explicit sampling controls.
+		_ = doc.Delete("temperature")
+		_ = doc.Delete("top_p")
+		_ = doc.Delete("top_k")
+	}
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
 	if resolved.auto != nil && !countOnly && (doc.Get("model").Type != ojson.String || doc.Get("model").String() != baseModel) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: payload rules cannot change the selected Fusion model"}
