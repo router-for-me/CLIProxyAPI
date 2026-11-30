@@ -28,6 +28,7 @@ type modelExecutionOptions struct {
 	AuthSelectionModel      string
 	ProxyURL                string
 	Path                    string
+	UpstreamPath            string
 	CallerScope             string
 	AllowSpeechModel        bool
 	homeLocalExecutor       *homeLocalExecution
@@ -64,7 +65,11 @@ type ModelExecutionRequest struct {
 	AuthID                  string
 	ProxyURL                string
 	Path                    string
-	CallerScope             string
+	// UpstreamPath is the backend target path resolved for a plugin data-plane
+	// request. When non-empty it is exposed to executors through
+	// coreexecutor.PluginUpstreamPathMetadataKey.
+	UpstreamPath string
+	CallerScope  string
 }
 
 // ModelExecutionResponse describes a non-streaming internal model execution response.
@@ -131,6 +136,7 @@ func (h *BaseAPIHandler) ExecuteModel(ctx context.Context, req ModelExecutionReq
 		ForcedProvider:          req.ForcedProvider,
 		ProxyURL:                strings.TrimSpace(req.ProxyURL),
 		Path:                    strings.TrimSpace(req.Path),
+		UpstreamPath:            strings.TrimSpace(req.UpstreamPath),
 		CallerScope:             strings.TrimSpace(req.CallerScope),
 	})
 	if errMsg != nil {
@@ -169,6 +175,7 @@ func (h *BaseAPIHandler) ExecuteModelStream(ctx context.Context, req ModelExecut
 		ForcedProvider:          req.ForcedProvider,
 		ProxyURL:                strings.TrimSpace(req.ProxyURL),
 		Path:                    strings.TrimSpace(req.Path),
+		UpstreamPath:            strings.TrimSpace(req.UpstreamPath),
 		CallerScope:             strings.TrimSpace(req.CallerScope),
 	})
 	chunks, errMsg := prepareModelExecutionStream(ctx, dataChan, errChan)
