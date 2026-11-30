@@ -56,14 +56,19 @@ var fusionPlanSteps = map[string][]struct{ role, effort string }{
 }
 
 func fusionTestPlan(w http.ResponseWriter, mode, pattern string, models ...string) {
-	doc := ojson.NewDocString(`{"plan_version":"2","session":{"token":"plan-grant"}}`)
+	token := w.Header().Get("Copilot-Session-Token")
+	if token == "" {
+		token = "plan-grant"
+	}
+	doc := ojson.NewDocString(`{"plan_version":"2"}`)
+	_ = doc.Set("session.token", token)
 	_ = doc.Set("session.expires_at", time.Now().Add(time.Hour).Unix())
 	_ = doc.Set("fusion_pattern", pattern)
 	_ = doc.Set("fusion_mode", mode)
 	for i, step := range fusionPlanSteps[pattern] {
 		_ = doc.Set("steps.-1", map[string]string{"role": step.role, "model_id": models[i], "reasoning_effort": step.effort})
 	}
-	w.Header().Set("Copilot-Session-Token", "plan-grant")
+	w.Header().Set("Copilot-Session-Token", token)
 	_, _ = w.Write(doc.Bytes())
 }
 

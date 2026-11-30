@@ -191,7 +191,7 @@ func SelectAuto(ctx context.Context, client *http.Client, base, token string, ca
 		}
 		var status HTTPError
 		if errors.As(err, &status) {
-			if status.Code == http.StatusUnauthorized || status.Code == http.StatusForbidden {
+			if IsCredentialStatus(status.Code) {
 				return AutoSelection{}, status
 			}
 			if status.Code == http.StatusServiceUnavailable && attempt == 0 {
