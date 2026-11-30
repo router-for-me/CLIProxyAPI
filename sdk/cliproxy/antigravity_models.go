@@ -849,9 +849,10 @@ func recordAntigravityModelProbe(ctx context.Context, attempt antigravityProbeAt
 		antigravityAuthFailureCache[forbiddenKey] = nextAntigravityForbiddenFailure(antigravityAuthFailureCache[forbiddenKey], now, rand.Int64N)
 		probeErr = errors.New("antigravity model probe forbidden (403)")
 	case antigravityProbeStatusAuthError:
-		if attempt.terminalAuthError && attempt.terminalFailureKey != "" {
+		if !summary && attempt.terminalAuthError && attempt.terminalFailureKey != "" {
 			// The refresh grant is terminally rejected and this access_token is confirmed unauthorized;
 			// suppress further probes for this credential and token regardless of route.
+			// Fork: only a catalog 401 confirms it; a summary 401 keeps its path-scoped backoff.
 			delete(antigravityAuthFailureCache, authErrorKey)
 			antigravityAuthFailureCache[attempt.terminalFailureKey] = antigravityFailureState{
 				failures:    antigravityFailureMaxCount,
