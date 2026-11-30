@@ -58,6 +58,7 @@ type UsageReporter struct {
 	generate             bool
 	stream               bool
 	requestedAt          time.Time
+	completedAt          time.Time
 	ttftMu               sync.RWMutex
 	ttft                 time.Duration
 	firstPacketDuration  time.Duration
@@ -168,6 +169,18 @@ func (r *UsageReporter) SetAttemptModel(model string) {
 	if r != nil {
 		r.model = model
 	}
+}
+
+// MarkAdditionalHomeUsage marks this phase as part of an already counted execution.
+func (r *UsageReporter) MarkAdditionalHomeUsage() {
+	if r.homeSelection != nil {
+		r.homeSelection.Additional = true
+	}
+}
+
+// MarkUpstreamComplete captures the phase latency before a buffered response is processed.
+func (r *UsageReporter) MarkUpstreamComplete() {
+	r.completedAt = time.Now()
 }
 
 // SetStream records whether the request was executed in streaming mode.
@@ -839,7 +852,11 @@ func (r *UsageReporter) latency() time.Duration {
 	if r == nil || r.requestedAt.IsZero() {
 		return 0
 	}
-	latency := time.Since(r.requestedAt)
+	completedAt := r.completedAt
+	if completedAt.IsZero() {
+		completedAt = time.Now()
+	}
+	latency := completedAt.Sub(r.requestedAt)
 	if latency < 0 {
 		return 0
 	}
