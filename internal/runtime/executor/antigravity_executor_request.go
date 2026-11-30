@@ -373,7 +373,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(e.cfg, auth))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -1515,29 +1515,12 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
-func resolveUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
+func resolveUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	return misc.AntigravityRequestUserAgent(helps.AntigravityEffectiveUserAgent(cfg, auth))
 }
 
-func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityLoadCodeAssistUserAgent(antigravityConfiguredUserAgent(auth))
-}
-
-func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
-	raw := ""
-	if auth != nil {
-		if auth.Attributes != nil {
-			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
-				raw = ua
-			}
-		}
-		if raw == "" && auth.Metadata != nil {
-			if ua, ok := auth.Metadata["user_agent"].(string); ok && strings.TrimSpace(ua) != "" {
-				raw = strings.TrimSpace(ua)
-			}
-		}
-	}
-	return raw
+func resolveLoadCodeAssistUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	return misc.AntigravityLoadCodeAssistUserAgent(helps.AntigravityEffectiveUserAgent(cfg, auth))
 }
 
 func resolveCustomAntigravityBaseURL(auth *cliproxyauth.Auth) string {

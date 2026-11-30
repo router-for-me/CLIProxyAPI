@@ -1996,7 +1996,7 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 		BaseURL:      aicodeBaseURL,
 		AccessToken:  aicodeToken,
 		QuotaProject: quotaProject,
-		UserAgent:    resolveLoadCodeAssistUserAgent(auth),
+		UserAgent:    resolveLoadCodeAssistUserAgent(e.cfg, auth),
 		AuthMode:     helps.AntigravityAuthMode(auth),
 		HTTPClient:   tracedClient,
 	})
@@ -2400,7 +2400,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		return nil
 	}
 
-	userAgent := resolveLoadCodeAssistUserAgent(auth)
+	userAgent := resolveLoadCodeAssistUserAgent(e.cfg, auth)
 	loadReqDoc := ojson.NewDocString("{}")
 	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
 	_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)

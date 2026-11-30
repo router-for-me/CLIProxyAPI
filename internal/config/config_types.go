@@ -292,6 +292,13 @@ type AntigravityConfig struct {
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
+	// FingerprintProfile is the opt-in provider-wide default device fingerprint
+	// profile for Antigravity credentials without their own "fingerprint_profile".
+	// Empty keeps the built-in darwin/arm64 platform. "per-account" derives a
+	// stable-but-distinct platform per credential; fixed values are "macos-arm64",
+	// "macos-x64", "windows-x64" and "linux-x64".
+	FingerprintProfile string `yaml:"fingerprint-profile,omitempty" json:"fingerprint-profile,omitempty"`
+
 	// TOSPauseWindow controls the pool-wide protective pause armed after the first
 	// 403 TOS_VIOLATION. Defaults to "0" (disabled), so only the violating
 	// credential is deactivated unless a positive Go duration string (e.g. "6h")

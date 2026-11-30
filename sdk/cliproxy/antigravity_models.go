@@ -786,21 +786,10 @@ func isCrossRouteAICodePersistedHints(persisted antigravityModelCapabilityHints,
 	return isAICodeActive || persisted.hasAICodeMetadata()
 }
 
-func resolveAntigravityModelUserAgent(auth *coreauth.Auth) string {
-	configured := ""
-	if auth != nil {
-		if auth.Attributes != nil {
-			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
-				configured = ua
-			}
-		}
-		if configured == "" && auth.Metadata != nil {
-			if ua, ok := auth.Metadata["user_agent"].(string); ok {
-				configured = strings.TrimSpace(ua)
-			}
-		}
-	}
-	if configured != "" {
+func resolveAntigravityModelUserAgent(cfg *config.Config, auth *coreauth.Auth) string {
+	// Same resolution as the generation path (explicit user_agent, then the
+	// fingerprint profile) so model probes never present a second platform.
+	if configured := helps.AntigravityEffectiveUserAgent(cfg, auth); configured != "" {
 		return misc.AntigravityRequestUserAgent(configured)
 	}
 	return antigravityModelUserAgent()
@@ -858,7 +847,7 @@ func antigravityCapabilityKeyWithConfig(auth *coreauth.Auth, cfg *config.Config)
 		auth,
 		effectiveAntigravityV1InternalEndpoint(auth),
 		antigravityModelFetchProxyURLWithConfig(auth, cfg),
-		resolveAntigravityModelUserAgent(auth),
+		resolveAntigravityModelUserAgent(cfg, auth),
 		resolveAntigravityAICodeModeWithConfig(cfg),
 	)
 }
@@ -922,7 +911,7 @@ func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCa
 	}
 	endpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
-	userAgent := resolveAntigravityModelUserAgent(auth)
+	userAgent := resolveAntigravityModelUserAgent(cfg, auth)
 	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
 	key := antigravityCapabilityKeyForRouteWithAICode(auth, endpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
@@ -1172,7 +1161,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 	v1internalURLs := effectiveAntigravityV1InternalBaseURLs(auth)
 	effectiveEndpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
-	userAgent := resolveAntigravityModelUserAgent(auth)
+	userAgent := resolveAntigravityModelUserAgent(cfg, auth)
 	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
 	cacheKey := antigravityCapabilityKeyForRouteWithAICode(auth, effectiveEndpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)

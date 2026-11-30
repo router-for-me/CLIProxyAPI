@@ -1326,6 +1326,13 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+      # fingerprint-profile: ""       # optional, opt-in: provider-wide default device fingerprint for Antigravity credentials.
+                                    # Only the User-Agent platform fragment ("os_type=...; arch=...") is varied; the
+                                    # release version and changelist stay intact. "" (default) keeps darwin/arm64 for all.
+                                    # "per-account" derives a stable-but-distinct platform per credential (seeded by
+                                    # credential id). Fixed values: "macos-arm64", "macos-x64", "windows-x64", "linux-x64".
+                                    # Override per credential with "fingerprint_profile": "<value>" in that auth JSON file;
+                                    # an explicit per-credential "user_agent" always wins over the profile.
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

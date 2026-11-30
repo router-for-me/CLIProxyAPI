@@ -36,19 +36,8 @@ func isAntigravityVertexSearchRedirect(rawURL string) bool {
 		strings.HasPrefix(parsed.Path, "/grounding-api-redirect/")
 }
 
-func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
-	var configured string
-	if auth != nil {
-		if auth.Attributes != nil {
-			configured = strings.TrimSpace(auth.Attributes["user_agent"])
-		}
-		if configured == "" && auth.Metadata != nil {
-			if rawUA, ok := auth.Metadata["user_agent"].(string); ok {
-				configured = strings.TrimSpace(rawUA)
-			}
-		}
-	}
-	return misc.AntigravityRequestUserAgent(configured)
+func antigravityGroundingUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	return misc.AntigravityRequestUserAgent(AntigravityEffectiveUserAgent(cfg, auth))
 }
 
 func newAntigravityGroundingHTTP11Client(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
@@ -109,7 +98,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	req.Header.Set("Authorization", "Bearer "+trimmedToken)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", antigravityGroundingUserAgent(auth))
+	req.Header.Set("User-Agent", antigravityGroundingUserAgent(cfg, auth))
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {

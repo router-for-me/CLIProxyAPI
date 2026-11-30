@@ -1258,5 +1258,8 @@ func ValidateV8Config(data []byte) error {
 	if errValidateMode := ValidateAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); errValidateMode != nil {
 		return errValidateMode
 	}
+	if errValidateProfile := ValidateAntigravityFingerprintProfile(cfg.Antigravity.FingerprintProfile); errValidateProfile != nil {
+		return errValidateProfile
+	}
 	return nil
 }

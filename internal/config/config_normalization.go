@@ -515,6 +515,12 @@ func (cfg *Config) SanitizeAntigravity() {
 	} else {
 		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
 	}
+	if normalized, ok := NormalizeAntigravityFingerprintProfile(cfg.Antigravity.FingerprintProfile); ok {
+		cfg.Antigravity.FingerprintProfile = normalized
+	} else {
+		log.Warnf("ignoring unsupported antigravity.fingerprint-profile %q; using default platform", strings.TrimSpace(cfg.Antigravity.FingerprintProfile))
+		cfg.Antigravity.FingerprintProfile = AntigravityFingerprintProfileDefault
+	}
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.
