@@ -1,0 +1,147 @@
+package auth
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+)
+
+// expectationStore records the refresh token each Save was told the store must still hold, and lists a fixed set of auths.
+type expectationStore struct {
+	mu           sync.Mutex
+	list         []*Auth
+	expectations []string
+	saveErr      error
+}
+
+func (s *expectationStore) List(context.Context) ([]*Auth, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	listed := make([]*Auth, 0, len(s.list))
+	for _, auth := range s.list {
+		listed = append(listed, auth.Clone())
+	}
+	return listed, nil
+}
+
+func (s *expectationStore) Save(ctx context.Context, _ *Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expected, ok := PersistExpectedRefreshToken(ctx)
+	if !ok {
+		expected = "<unconditional>"
+	}
+	s.expectations = append(s.expectations, expected)
+	return "", s.saveErr
+}
+
+func (s *expectationStore) Delete(context.Context, string) error { return nil }
+
+func (s *expectationStore) last(t *testing.T) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.expectations) == 0 {
+		t.Fatal("no save reached the store")
+	}
+	return s.expectations[len(s.expectations)-1]
+}
+
+func expectationTestAuth(id, provider, refreshToken string) *Auth {
+	return &Auth{ID: id, FileName: id, Provider: provider, Status: StatusActive, Metadata: map[string]any{
+		"type": provider, "access_token": "access-0", "refresh_token": refreshToken, "expired": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}}
+}
+
+func loadedExpectationManager(t *testing.T, auths ...*Auth) (*Manager, *expectationStore) {
+	t.Helper()
+	store := &expectationStore{list: auths}
+	manager := NewManager(store, nil, nil)
+	if errLoad := manager.Load(context.Background()); errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	return manager, store
+}
+
+func TestPersistExpectsBaselineRefreshTokenForUnrotatedClaudeWrite(t *testing.T) {
+	auth := expectationTestAuth("claude-loaded.json", "claude", "refresh-0")
+	manager, store := loadedExpectationManager(t, auth)
+	manager.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: "claude", Model: "test-model", Success: true})
+	if got := store.last(t); got != "refresh-0" {
+		t.Fatalf("expectation for an unrotated write = %q, want refresh-0", got)
+	}
+}
+
+func TestPersistWritesRotatedClaudeTokenUnconditionally(t *testing.T) {
+	ctx := context.Background()
+	auth := expectationTestAuth("claude-rotated.json", "claude", "refresh-0")
+	manager, store := loadedExpectationManager(t, auth)
+	rotated, _ := manager.GetByID(auth.ID)
+	rotated.Metadata["refresh_token"] = "refresh-1"
+	if _, errUpdate := manager.Update(ctx, rotated); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	if got := store.last(t); got != "<unconditional>" {
+		t.Fatalf("expectation for a rotated write = %q, want unconditional", got)
+	}
+	if saved, _ := manager.PersistMetadataEntry(ctx, auth.ID, 0, "email", "user@example.com", nil); !saved {
+		t.Fatal("metadata entry was not persisted")
+	}
+	if got := store.last(t); got != "refresh-1" {
+		t.Fatalf("expectation after the rotation was saved = %q, want refresh-1; all=%q", got, store.expectations)
+	}
+}
+
+func TestPersistStaleCredentialWriteIsSkippedNotError(t *testing.T) {
+	auth := expectationTestAuth("claude-stale.json", "claude", "refresh-0")
+	manager, store := loadedExpectationManager(t, auth)
+	store.saveErr = ErrStaleCredentialWrite
+	changed, _ := manager.GetByID(auth.ID)
+	changed.Metadata["account_uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	if _, errUpdate := manager.Update(context.Background(), changed); errUpdate != nil {
+		t.Fatalf("a stale write skipped by the store surfaced as an error: %v", errUpdate)
+	}
+	manager.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: "claude", Model: "test-model", Success: true})
+	if got := store.last(t); got != "refresh-0" {
+		t.Fatalf("a skipped write advanced the baseline: expectation=%q, want refresh-0", got)
+	}
+}
+
+func TestPersistExpectationExcludesCodexNewAndCreationIntentWrites(t *testing.T) {
+	ctx := context.Background()
+	codexAuth := expectationTestAuth("codex-loaded.json", "codex", "refresh-0")
+	manager, store := loadedExpectationManager(t, codexAuth)
+	manager.MarkResult(ctx, Result{AuthID: codexAuth.ID, Provider: "codex", Model: "test-model", Success: true})
+	if got := store.last(t); got != "<unconditional>" {
+		t.Fatalf("Codex write expectation = %q, want unconditional", got)
+	}
+
+	fresh := expectationTestAuth("claude-new.json", "claude", "refresh-0")
+	if _, errRegister := manager.Register(ctx, fresh); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if got := store.last(t); got != "<unconditional>" {
+		t.Fatalf("first write of a new credential expectation = %q, want unconditional", got)
+	}
+	current, _ := manager.GetByID(fresh.ID)
+	if _, errUpdate := manager.Update(WithAuthCreationIntent(ctx), current); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	if got := store.last(t); got != "<unconditional>" {
+		t.Fatalf("creation-intent write expectation = %q, want unconditional", got)
+	}
+}
+
+func TestPersistBaselineForgottenOnRemove(t *testing.T) {
+	ctx := context.Background()
+	auth := expectationTestAuth("claude-removed.json", "claude", "refresh-0")
+	manager, store := loadedExpectationManager(t, auth)
+	manager.Remove(ctx, auth.ID)
+	if _, errRegister := manager.Register(ctx, expectationTestAuth("claude-removed.json", "claude", "refresh-0")); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if got := store.last(t); got != "<unconditional>" {
+		t.Fatalf("re-registration after removal expectation = %q, want unconditional", got)
+	}
+}

@@ -1,6 +1,11 @@
 package auth
 
-import "context"
+import (
+	"context"
+	"errors"
+
+	"github.com/MoeForge/moego/ojson"
+)
 
 type skipPersistContextKey struct{}
 type deferAPIKeyModelAliasRebuildContextKey struct{}
@@ -74,4 +79,46 @@ func shouldDeferAPIKeyModelAliasRebuild(ctx context.Context) bool {
 	v := ctx.Value(deferAPIKeyModelAliasRebuildContextKey{})
 	enabled, ok := v.(bool)
 	return ok && enabled
+}
+
+type persistExpectationContextKey struct{}
+
+// ErrStaleCredentialWrite reports that a store skipped a credential write because
+// the stored refresh token is no longer the one the writer expected. Another
+// instance has rotated the credential, so the writer's copy is older than the
+// store's and must not replace it. The manager logs this and does not treat it
+// as a failure.
+var ErrStaleCredentialWrite = errors.New("stale credential write: the stored refresh token has changed")
+
+// WithPersistExpectation returns a derived context telling a store to apply the
+// save only if the stored credential still holds refreshToken, or no record
+// exists. The manager sets it when it writes a credential whose refresh token it
+// has not changed since it last read or wrote the store.
+func WithPersistExpectation(ctx context.Context, refreshToken string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, persistExpectationContextKey{}, refreshToken)
+}
+
+// PersistExpectedRefreshToken returns the refresh token the store must still hold
+// for this save to apply. ok is false when the save is unconditional.
+func PersistExpectedRefreshToken(ctx context.Context) (refreshToken string, ok bool) {
+	if ctx == nil {
+		return "", false
+	}
+	refreshToken, ok = ctx.Value(persistExpectationContextKey{}).(string)
+	return refreshToken, ok
+}
+
+// IsStaleRefreshWrite reports whether a save carrying an expectation must be
+// skipped, given the stored record's JSON. An absent record (empty stored) never
+// makes a write stale; a record whose refresh_token differs from the expected one
+// always does.
+func IsStaleRefreshWrite(ctx context.Context, stored []byte) bool {
+	expected, ok := PersistExpectedRefreshToken(ctx)
+	if !ok || len(stored) == 0 {
+		return false
+	}
+	return ojson.ParseBytes(stored).Get("refresh_token").String() != expected
 }
