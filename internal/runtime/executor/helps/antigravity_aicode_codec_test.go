@@ -2,11 +2,16 @@ package helps
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -1966,6 +1971,423 @@ func TestCrossAliasCreditsFilterAndExperienceOverridePreservation(t *testing.T) 
 		}}
 		if framed := runV1InternalWithExp(t, withCredits, "antigravity", cfgExistDisable, false); framed.Get("enabledCreditTypes").Exists() {
 			t.Fatalf("v1internal failed to disable GOOGLE_ONE_AI under Exist[aicode.experience]: %s", framed.String())
+		}
+	})
+}
+
+func TestAICodeHub2360HardeningCodecAndHelpers(t *testing.T) {
+	t.Run("AntigravityAICodeUserTier enforces paidTier hard gate and ignores current_tier", func(t *testing.T) {
+		currentOnly := &cliproxyauth.Auth{
+			Metadata: map[string]any{"current_tier": "free-tier"},
+		}
+		if got := AntigravityAICodeUserTier(currentOnly); got != "" {
+			t.Fatalf("AntigravityAICodeUserTier(current_tier only) = %q, want empty", got)
+		}
+		paidAuth := &cliproxyauth.Auth{
+			Metadata: map[string]any{"current_tier": "free-tier", "paid_tier": "g1-pro-tier"},
+		}
+		if got := AntigravityAICodeUserTier(paidAuth); got != "g1-pro-tier" {
+			t.Fatalf("AntigravityAICodeUserTier(paid_tier) = %q, want g1-pro-tier", got)
+		}
+	})
+
+	t.Run("FromAICodeGenerateContentPayload normalizes aicode numeric FinishReason +1 shift", func(t *testing.T) {
+		cases := []struct {
+			code       int
+			wantVertex int64
+			wantName   string
+		}{
+			{code: 0, wantVertex: 0, wantName: "FINISH_REASON_UNSPECIFIED"},
+			{code: 1, wantVertex: 1, wantName: "STOP"},
+			{code: 2, wantVertex: 2, wantName: "MAX_TOKENS"},
+			{code: 3, wantVertex: 3, wantName: "SAFETY"},
+			{code: 4, wantVertex: 4, wantName: "RECITATION"},
+			{code: 5, wantVertex: 5, wantName: "OTHER"},
+			{code: 6, wantVertex: 6, wantName: "BLOCKLIST"},
+			{code: 7, wantVertex: 7, wantName: "PROHIBITED_CONTENT"},
+			{code: 8, wantVertex: 8, wantName: "SPII"},
+			{code: 9, wantVertex: 9, wantName: "MALFORMED_FUNCTION_CALL"},
+			// aicode 10..15 shift by +1 to Vertex 11..16 (skipping Vertex 10=MODEL_ARMOR).
+			{code: 10, wantVertex: 11, wantName: "IMAGE_SAFETY"},
+			{code: 11, wantVertex: 12, wantName: "IMAGE_PROHIBITED_CONTENT"},
+			{code: 12, wantVertex: 13, wantName: "IMAGE_RECITATION"},
+			{code: 13, wantVertex: 14, wantName: "IMAGE_OTHER"},
+			{code: 14, wantVertex: 15, wantName: "UNEXPECTED_TOOL_CALL"},
+			{code: 15, wantVertex: 16, wantName: "NO_IMAGE"},
+			{code: 16, wantVertex: 0, wantName: "FINISH_REASON_UNSPECIFIED"},
+			{code: -1, wantVertex: 0, wantName: "FINISH_REASON_UNSPECIFIED"},
+		}
+		for _, tc := range cases {
+			if gotV := MapAICodeFinishReasonToVertex(int64(tc.code)); gotV != tc.wantVertex {
+				t.Fatalf("MapAICodeFinishReasonToVertex(%d) = %d, want %d", tc.code, gotV, tc.wantVertex)
+			}
+			flat := ojson.NewDocString(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}`)
+			_ = flat.Set("candidates.0.finishReason", tc.code)
+			out := FromAICodeGenerateContentPayload(flat.Bytes())
+			gotRes := ojson.GetBytesNoCopy(out, "response.candidates.0.finishReason")
+			if gotRes.Type != ojson.String || gotRes.String() != tc.wantName {
+				t.Fatalf("FromAICodeGenerateContentPayload(finishReason=%d) = %s (type=%v), want %q", tc.code, gotRes.Raw, gotRes.Type, tc.wantName)
+			}
+		}
+		// Quoted numeric FinishReason strings are also normalized (+1 shift).
+		for _, tc := range []struct {
+			raw      string
+			wantName string
+		}{
+			{raw: "10", wantName: "IMAGE_SAFETY"},
+			{raw: "11", wantName: "IMAGE_PROHIBITED_CONTENT"},
+			{raw: "12", wantName: "IMAGE_RECITATION"},
+			{raw: "13", wantName: "IMAGE_OTHER"},
+			{raw: "14", wantName: "UNEXPECTED_TOOL_CALL"},
+			{raw: "15", wantName: "NO_IMAGE"},
+			{raw: "1", wantName: "STOP"},
+		} {
+			flatQuoted := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"` + tc.raw + `"}]}`)
+			outQuoted := FromAICodeGenerateContentPayload(flatQuoted)
+			if got := ojson.GetBytesNoCopy(outQuoted, "response.candidates.0.finishReason").String(); got != tc.wantName {
+				t.Fatalf("quoted finishReason=%q -> %q, want %q", tc.raw, got, tc.wantName)
+			}
+		}
+		// Formal string FinishReason names pass through unchanged.
+		flatStr := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"IMAGE_SAFETY"}]}`)
+		outStr := FromAICodeGenerateContentPayload(flatStr)
+		if got := ojson.GetBytesNoCopy(outStr, "response.candidates.0.finishReason").String(); got != "IMAGE_SAFETY" {
+			t.Fatalf("string finishReason = %q, want IMAGE_SAFETY", got)
+		}
+	})
+
+	t.Run("NormalizeAntigravityAICodeSafetySettingsDoc maps Vertex 0..4, rejects unrepresentable 5..10, and preserves post-FinalizePayloadDoc overrides", func(t *testing.T) {
+		// Exact Vertex 0..10 mapping check.
+		vertexCases := []struct {
+			code int64
+			want string
+		}{
+			{0, "HARM_CATEGORY_UNSPECIFIED"},
+			{1, "HARM_CATEGORY_HATE_SPEECH"},
+			{2, "HARM_CATEGORY_DANGEROUS_CONTENT"},
+			{3, "HARM_CATEGORY_HARASSMENT"},
+			{4, "HARM_CATEGORY_SEXUALLY_EXPLICIT"},
+			{5, "HARM_CATEGORY_CIVIC_INTEGRITY"},
+			{6, "HARM_CATEGORY_IMAGE_HATE"},
+			{7, "HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT"},
+			{8, "HARM_CATEGORY_IMAGE_HARASSMENT"},
+			{9, "HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT"},
+			{10, "HARM_CATEGORY_JAILBREAK"},
+		}
+		for _, tc := range vertexCases {
+			got, ok := VertexHarmCategoryEnumName(tc.code)
+			if !ok || got != tc.want {
+				t.Fatalf("VertexHarmCategoryEnumName(%d) = (%q, %v), want (%q, true)", tc.code, got, ok, tc.want)
+			}
+		}
+
+		doc := ojson.NewDocString(`{
+			"model": "gemini-3-flash",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"safetySettings": [
+					{"category": 2, "threshold": 4, "method": 1},
+					{"category": 3, "threshold": 5, "method": 2},
+					{"category": "4", "threshold": "1"},
+					{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"}
+				]
+			}
+		}`)
+		if errNorm := NormalizeAntigravityAICodeSafetySettingsDoc(doc); errNorm != nil {
+			t.Fatalf("NormalizeAntigravityAICodeSafetySettingsDoc() error: %v", errNorm)
+		}
+		// Simulate a user payload override applied by FinalizePayloadDoc AFTER normalization:
+		// ToAICodeGenerateContentDoc must NOT overwrite user-configured values.
+		if errSet := doc.Set("request.safetySettings.0.threshold", "USER_OVERRIDE_THRESHOLD"); errSet != nil {
+			t.Fatalf("doc.Set override error: %v", errSet)
+		}
+		flat, _, errConv := ToAICodeGenerateContentDoc(doc, "", "", false)
+		if errConv != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc() error: %v", errConv)
+		}
+		if got := flat.Get("safetySettings.0.category").String(); got != "HARM_CATEGORY_DANGEROUS_CONTENT" {
+			t.Fatalf("safetySettings[0].category = %q, want HARM_CATEGORY_DANGEROUS_CONTENT", got)
+		}
+		if got := flat.Get("safetySettings.0.threshold").String(); got != "USER_OVERRIDE_THRESHOLD" {
+			t.Fatalf("safetySettings[0].threshold = %q, want USER_OVERRIDE_THRESHOLD preserved after FinalizePayloadDoc", got)
+		}
+		if got := flat.Get("safetySettings.0.method").String(); got != "SEVERITY" {
+			t.Fatalf("safetySettings[0].method = %q, want SEVERITY", got)
+		}
+		if got := flat.Get("safetySettings.1.category").String(); got != "HARM_CATEGORY_HARASSMENT" {
+			t.Fatalf("safetySettings[1].category = %q, want HARM_CATEGORY_HARASSMENT", got)
+		}
+		if got := flat.Get("safetySettings.1.threshold").String(); got != "OFF" {
+			t.Fatalf("safetySettings[1].threshold = %q, want OFF", got)
+		}
+		if got := flat.Get("safetySettings.1.method").String(); got != "PROBABILITY" {
+			t.Fatalf("safetySettings[1].method = %q, want PROBABILITY", got)
+		}
+		if got := flat.Get("safetySettings.2.category").String(); got != "HARM_CATEGORY_SEXUALLY_EXPLICIT" {
+			t.Fatalf("safetySettings[2].category = %q, want HARM_CATEGORY_SEXUALLY_EXPLICIT", got)
+		}
+		if got := flat.Get("safetySettings.2.threshold").String(); got != "BLOCK_LOW_AND_ABOVE" {
+			t.Fatalf("safetySettings[2].threshold = %q, want BLOCK_LOW_AND_ABOVE", got)
+		}
+		if got := flat.Get("safetySettings.3.category").String(); got != "HARM_CATEGORY_HATE_SPEECH" {
+			t.Fatalf("safetySettings[3].category = %q, want HARM_CATEGORY_HATE_SPEECH", got)
+		}
+
+		// Vertex 5..10 and unknown categories are unrepresentable in AICode and must error explicitly.
+		for _, bad := range []string{
+			`{"request":{"safetySettings":[{"category":5}]}}`,
+			`{"request":{"safetySettings":[{"category":7}]}}`,
+			`{"request":{"safetySettings":[{"category":10}]}}`,
+			`{"request":{"safetySettings":[{"category":"HARM_CATEGORY_CIVIC_INTEGRITY"}]}}`,
+			`{"request":{"safetySettings":[{"category":"HARM_CATEGORY_JAILBREAK"}]}}`,
+			`{"request":{"safetySettings":[{"category":999}]}}`,
+			`{"request":{"safetySettings":[{"category":"HARM_CATEGORY_UNKNOWN_XYZ"}]}}`,
+		} {
+			if errBad := NormalizeAntigravityAICodeSafetySettingsDoc(ojson.NewDocString(bad)); errBad == nil {
+				t.Fatalf("NormalizeAntigravityAICodeSafetySettingsDoc(%s) = nil, want explicit error", bad)
+			}
+		}
+	})
+
+	t.Run("businessaicode falls back to top-level requestId when labels.request_id is absent", func(t *testing.T) {
+		docNoLabels := ojson.NewDocString(`{
+			"model": "gemini-3-flash",
+			"requestId": "agent/casc-1/1700000000000/traj-1/0",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+			}
+		}`)
+		_, hdrs1, err1 := ToAICodeGenerateContentDoc(docNoLabels, "", "", true)
+		if err1 != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc(no labels) error: %v", err1)
+		}
+		if got := hdrs1.Get("X-Aicode-Request-Id"); got != "agent/casc-1/1700000000000/traj-1/0" {
+			t.Fatalf("X-Aicode-Request-Id (no labels) = %q, want top-level requestId", got)
+		}
+
+		docOtherLabels := ojson.NewDocString(`{
+			"model": "gemini-3-flash",
+			"requestId": "top-level-req-2",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"labels": {"prompt_id": "p-2", "CustomKey": "UPPER_VAL"}
+			}
+		}`)
+		flat2, hdrs2, err2 := ToAICodeGenerateContentDoc(docOtherLabels, "", "", true)
+		if err2 != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc(other labels) error: %v", err2)
+		}
+		if got := hdrs2.Get("X-Aicode-Request-Id"); got != "top-level-req-2" {
+			t.Fatalf("X-Aicode-Request-Id (missing label) = %q, want top-level-req-2", got)
+		}
+		if got := hdrs2.Get("X-Aicode-Prompt-Id"); got != "p-2" {
+			t.Fatalf("X-Aicode-Prompt-Id = %q, want p-2", got)
+		}
+		if got := flat2.Get("labels.CustomKey").String(); got != "upper_val" {
+			t.Fatalf("remaining label lowercased = %q, want upper_val", got)
+		}
+	})
+
+	t.Run("X-Goog-User-Project omission rules and IsNonAICodeGoogleHost", func(t *testing.T) {
+		for _, tc := range []struct {
+			rawURL string
+			want   bool
+		}{
+			{rawURL: "https://us-central1.rep.googleapis.com/v1/projects/p", want: true},
+			{rawURL: "https://aiplatform.googleapis.com/v1/projects/p", want: true},
+			{rawURL: "https://us-central1-aiplatform.googleapis.com/v1", want: true},
+			{rawURL: "https://us.aiplatform.googleapis.com.:443/v1", want: true},
+			{rawURL: "https://businessaicode.googleapis.com/v1alpha:generateContent", want: true},
+			{rawURL: "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", want: true},
+			{rawURL: "https://aicode.googleapis.com/v1alpha:generateContent", want: false},
+			{rawURL: "https://aicode.googleapis.com.:443/v1alpha:generateContent", want: false},
+			{rawURL: "https://preprod-aicode.sandbox.googleapis.com/v1alpha:fetchConfig", want: false},
+			{rawURL: "https://proxy.example.com/v1alpha:generateContent", want: false},
+			{rawURL: "https://evil-googleapis.com/v1alpha:generateContent", want: false},
+			{rawURL: "https://aiplatform.attacker.example/v1", want: false},
+		} {
+			if got := antigravity.IsNonAICodeGoogleHost(tc.rawURL); got != tc.want {
+				t.Fatalf("IsNonAICodeGoogleHost(%q) = %v, want %v", tc.rawURL, got, tc.want)
+			}
+		}
+
+		for _, tc := range []struct {
+			name      string
+			authMode  string
+			targetURL string
+			wantOmit  bool
+		}{
+			{name: "paygo_always_omits", authMode: "business_agent_platform_paygo", targetURL: "https://aicode.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "paygo_omits_on_businessaicode", authMode: "business_agent_platform_paygo", targetURL: "https://businessaicode.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "enterprise_omits_on_cloudcode_pa", authMode: "business_licensed_enterprise", targetURL: "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", wantOmit: true},
+			{name: "enterprise_omits_on_consumer_aicode", authMode: "business_licensed_enterprise", targetURL: "https://aicode.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "enterprise_keeps_on_businessaicode", authMode: "business_licensed_enterprise", targetURL: "https://businessaicode.googleapis.com/v1alpha:generateContent", wantOmit: false},
+			{name: "personal_omits_on_businessaicode_agreeing_with_IsNonAICodeGoogleHost", authMode: "personal_consumer", targetURL: "https://businessaicode.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "unspecified_omits_on_businessaicode_agreeing_with_IsNonAICodeGoogleHost", authMode: "", targetURL: "https://businessaicode.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "rep_googleapis_omits", authMode: "", targetURL: "https://us-central1.rep.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "aiplatform_omits", authMode: "", targetURL: "https://aiplatform.googleapis.com/v1alpha:generateContent", wantOmit: true},
+			{name: "regional_aiplatform_trailing_dot_omits", authMode: "", targetURL: "https://US-CENTRAL1-AIPLATFORM.GOOGLEAPIS.COM.:443/v1", wantOmit: true},
+			{name: "cloudcode_pa_omits_for_personal", authMode: "personal_consumer", targetURL: "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", wantOmit: true},
+			{name: "personal_aicode_keeps", authMode: "personal_consumer", targetURL: "https://aicode.googleapis.com/v1alpha:generateContent", wantOmit: false},
+			{name: "personal_aicode_trailing_dot_keeps", authMode: "personal_consumer", targetURL: "https://AICODE.GOOGLEAPIS.COM.:443/v1alpha:generateContent", wantOmit: false},
+			{name: "custom_proxy_keeps", authMode: "personal_consumer", targetURL: "https://proxy.example.com/v1alpha:generateContent", wantOmit: false},
+		} {
+			if got := antigravity.ShouldOmitAntigravityUserProjectHeader(tc.authMode, tc.targetURL); got != tc.wantOmit {
+				t.Fatalf("ShouldOmitAntigravityUserProjectHeader(%s) = %v, want %v", tc.name, got, tc.wantOmit)
+			}
+		}
+	})
+
+	t.Run("strict 06 §19.3 backend 403 PERMISSION_DENIED and structured-reason precedence", func(t *testing.T) {
+		// Valid strict zero-ErrorInfo HTTP 403 PERMISSION_DENIED.
+		valid403 := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"route denied"}}`)
+		if !IsAntigravityBackendPermissionDenied(http.StatusForbidden, valid403) {
+			t.Fatal("expected HTTP 403 zero-ErrorInfo PERMISSION_DENIED to match")
+		}
+		// Strict 06 §19.3: HTTP 200 in-band frames (statusCode == 0) must NEVER match backend 403 fallback.
+		validInBand7 := []byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","message":"route denied"}}`)
+		if IsAntigravityBackendPermissionDenied(0, validInBand7) {
+			t.Fatal("HTTP 200 in-band code=7 PERMISSION_DENIED must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		if IsAntigravityBackendPermissionDenied(0, valid403) {
+			t.Fatal("HTTP 200 in-band code=403 PERMISSION_DENIED must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		if IsAntigravityBackendPermissionDenied(http.StatusOK, valid403) {
+			t.Fatal("wire HTTP 200 PERMISSION_DENIED must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		// Strict exact string match on error.status (no TrimSpace or EqualFold).
+		for _, bad := range []string{
+			`{"error":{"code":403,"status":"permission_denied","message":"lowercase"}}`,
+			`{"error":{"code":403,"status":" PERMISSION_DENIED ","message":"padded"}}`,
+			`{"error":{"code":403,"status":7,"message":"numeric status"}}`,
+			`{"error":"PERMISSION_DENIED"}`,
+		} {
+			if IsAntigravityBackendPermissionDenied(http.StatusForbidden, []byte(bad)) {
+				t.Fatalf("non-exact status %s must NOT match IsAntigravityBackendPermissionDenied", bad)
+			}
+		}
+		// Must REJECT non-403 HTTP status even if inner body says PERMISSION_DENIED.
+		if IsAntigravityBackendPermissionDenied(http.StatusBadRequest, valid403) {
+			t.Fatal("HTTP 400 must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		if IsAntigravityBackendPermissionDenied(http.StatusInternalServerError, valid403) {
+			t.Fatal("HTTP 500 must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		// Must REJECT missing/blank status or mismatched status.
+		if IsAntigravityBackendPermissionDenied(http.StatusForbidden, []byte(`{"error":{"code":403,"message":"denied"}}`)) {
+			t.Fatal("blank status must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		if IsAntigravityBackendPermissionDenied(http.StatusForbidden, []byte(`{"error":{"code":403,"status":"FAILED_PRECONDITION","message":"denied"}}`)) {
+			t.Fatal("non-PERMISSION_DENIED status must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		// Must REJECT in-band code != 7 and != 403.
+		if IsAntigravityBackendPermissionDenied(0, []byte(`{"error":{"code":13,"status":"PERMISSION_DENIED"}}`)) {
+			t.Fatal("in-band code=13 must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		// Must REJECT any ErrorInfo detail or ACCESS_TOKEN_SCOPE_INSUFFICIENT in body.
+		if IsAntigravityBackendPermissionDenied(http.StatusForbidden, []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`)) {
+			t.Fatal("body mentioning ACCESS_TOKEN_SCOPE_INSUFFICIENT must NOT match IsAntigravityBackendPermissionDenied")
+		}
+		if IsAntigravityBackendPermissionDenied(http.StatusForbidden, []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`)) {
+			t.Fatal("ErrorInfo TOS_VIOLATION must NOT match IsAntigravityBackendPermissionDenied")
+		}
+
+		// Strict structured ErrorInfo denials override quoted scope/location strings.
+		tosWithQuotedScope := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"TOS_VIOLATION (not ACCESS_TOKEN_SCOPE_INSUFFICIENT)","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`)
+		if reason, okStrict := HasAntigravityStrictDenialErrorInfo(tosWithQuotedScope); !okStrict || reason != "TOS_VIOLATION" {
+			t.Fatalf("HasAntigravityStrictDenialErrorInfo() = (%q, %v), want (TOS_VIOLATION, true)", reason, okStrict)
+		}
+		if IsAICodeInsufficientScopeError(http.StatusForbidden, tosWithQuotedScope) {
+			t.Fatal("TOS_VIOLATION must override ACCESS_TOKEN_SCOPE_INSUFFICIENT substring")
+		}
+		if _, okLoc := ParseAntigravityLocationNotEligible(http.StatusForbidden, tosWithQuotedScope); okLoc {
+			t.Fatal("TOS_VIOLATION must override LOCATION_NOT_ELIGIBLE")
+		}
+	})
+
+	t.Run("AntigravityAICodeUserTier ignores generic user_tier and current_tier", func(t *testing.T) {
+		authGenericOnly := &cliproxyauth.Auth{
+			ID:         "tier-generic-only",
+			Attributes: map[string]string{"user_tier": "free-tier", "current_tier": "free-tier"},
+			Metadata:   map[string]any{"user_tier": "standard-tier", "current_tier": "free-tier"},
+		}
+		if got := AntigravityAICodeUserTier(authGenericOnly); got != "" {
+			t.Fatalf("AntigravityAICodeUserTier(generic only) = %q, want empty", got)
+		}
+		authPaid := &cliproxyauth.Auth{
+			ID:       "tier-paid",
+			Metadata: map[string]any{"user_tier": "free-tier", "paid_tier": "g1-pro-tier"},
+		}
+		if got := AntigravityAICodeUserTier(authPaid); got != "g1-pro-tier" {
+			t.Fatalf("AntigravityAICodeUserTier(paid_tier) = %q, want g1-pro-tier", got)
+		}
+	})
+
+	t.Run("BeginAntigravityAICodeTokenExchange and CommitAntigravityAICodeTokenIfUnchanged survive cooldown expiry and 9000-key LRU churn", func(t *testing.T) {
+		ResetAntigravityAICodeScopeCooldown()
+		t.Cleanup(ResetAntigravityAICodeScopeCooldown)
+
+		key := "gen-guard-key"
+		t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+		guard0, active0 := BeginAntigravityAICodeTokenExchange(key, t0)
+		if active0 || guard0 == nil {
+			t.Fatalf("initial BeginAntigravityAICodeTokenExchange = (%v, %v), want (non-nil, false)", guard0, active0)
+		}
+		defer guard0.Finish()
+
+		// Concurrent cooldown activates while exchange is in flight.
+		MarkAntigravityAICodeScopeMissing(key, t0, time.Hour)
+		active1, gen1 := AntigravityAICodeScopeCooldownState(key, t0.Add(time.Minute))
+		if !active1 || gen1 == 0 {
+			t.Fatalf("after mark state = (%v, %d), want (true, >0)", active1, gen1)
+		}
+		called := false
+		if CommitAntigravityAICodeTokenIfUnchanged(guard0, t0.Add(time.Minute), func() { called = true }) {
+			t.Fatal("CommitAntigravityAICodeTokenIfUnchanged() succeeded during active cooldown, want false")
+		}
+		if called {
+			t.Fatal("commitFn must not be invoked when cooldown activated")
+		}
+		// Even after cooldown expires, a stale in-flight exchange started before mark must still be discarded.
+		if CommitAntigravityAICodeTokenIfUnchanged(guard0, t0.Add(2*time.Hour), func() { called = true }) {
+			t.Fatal("CommitAntigravityAICodeTokenIfUnchanged(stale guard0 after expiry) succeeded, want false")
+		}
+		if called {
+			t.Fatal("commitFn must not be invoked for stale guard after expiry")
+		}
+		// Churn >8192 unrelated keys to evict key from the bounded cooldown LRU.
+		for i := 0; i < antigravityAICodeSharedCooldownCapacity+900; i++ {
+			MarkAntigravityAICodeScopeMissing(fmt.Sprintf("churn-key-%d", i), t0, time.Hour)
+		}
+		if IsAntigravityAICodeScopeCooldown(key, t0.Add(time.Minute)) {
+			t.Fatal("expected churn to evict key from bounded cooldown LRU")
+		}
+		// Pinned guard0 MUST still reject commit despite LRU eviction.
+		if CommitAntigravityAICodeTokenIfUnchanged(guard0, t0.Add(time.Minute), func() { called = true }) {
+			t.Fatal("CommitAntigravityAICodeTokenIfUnchanged(guard0 after >9000-key LRU churn) succeeded, want false")
+		}
+		if called {
+			t.Fatal("commitFn must not be invoked for invalidated guard after LRU eviction")
+		}
+		guard0.Finish()
+		antigravityAICodeScopeCooldownMu.Lock()
+		_, leaked := antigravityAICodeInFlight[key]
+		antigravityAICodeScopeCooldownMu.Unlock()
+		if leaked {
+			t.Fatal("expected guard0.Finish() to remove key from antigravityAICodeInFlight")
+		}
+
+		// A fresh exchange started after churn succeeds.
+		guard1, activeFresh := BeginAntigravityAICodeTokenExchange(key, t0.Add(2*time.Hour))
+		if activeFresh || guard1 == nil {
+			t.Fatalf("fresh BeginAntigravityAICodeTokenExchange = (%v, %v), want (non-nil, false)", guard1, activeFresh)
+		}
+		defer guard1.Finish()
+		if !CommitAntigravityAICodeTokenIfUnchanged(guard1, t0.Add(2*time.Hour), func() { called = true }) {
+			t.Fatal("CommitAntigravityAICodeTokenIfUnchanged(fresh guard1) = false, want true")
+		}
+		if !called {
+			t.Fatal("commitFn was not invoked on valid commit")
 		}
 	})
 }

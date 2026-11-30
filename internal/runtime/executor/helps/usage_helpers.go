@@ -4156,7 +4156,7 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 		return true
 	})
 
-	if finishReason != "" || (!topUsage.Exists() && !respUsage.Exists()) {
+	if (finishReason != "" && !IsNonTerminalAntigravityFinishReason(finishReason)) || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
 	}
 
@@ -4220,7 +4220,7 @@ func isStopChunkWithoutUsage(jsonBytes []byte) bool {
 		finishReason = ojson.GetBytesNoCopy(jsonBytes, "response.candidates.0.finishReason")
 	}
 	trimmed := strings.TrimSpace(finishReason.String())
-	if !finishReason.Exists() || trimmed == "" {
+	if !finishReason.Exists() || trimmed == "" || IsNonTerminalAntigravityFinishReason(trimmed) {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)

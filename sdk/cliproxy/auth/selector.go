@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1740,11 +1741,42 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	fallbackAuths := highestPriorityAuths(available)
 
 	modelKey := canonicalModelKey(model)
+	canonicalID := primaryID
 	cacheKey := provider + "::" + primaryID + "::" + modelKey
+	canonicalCacheKey := cacheKey
 	aliasKeys := make([]string, 0, len(aliasIDs))
 	for _, aliasID := range aliasIDs {
 		aliasKeys = append(aliasKeys, provider+"::"+aliasID+"::"+modelKey)
 	}
+	adoptCanonicalSessionID := func(matchedSessionID string, matchedAliases []string) bool {
+		matchedSessionID = strings.TrimSpace(matchedSessionID)
+		if matchedSessionID == "" || matchedSessionID == canonicalID {
+			return false
+		}
+		// Distinguish account affinity hit from identity equivalence: only promote
+		// binding.sessionID when the incoming request did not use a higher-priority
+		// explicit header override and its primary SessionID is a verified FNV-1a64
+		// reverse alias of binding.sessionID ("session:<cascade>").
+		if !cliproxysession.IsVerifiedAntigravityFNVAlias(matchedSessionID, primaryID) {
+			return false
+		}
+		mergedAliases := mergeSessionAliases(aliasIDs, canonicalID)
+		if len(matchedAliases) > 0 {
+			mergedAliases = mergeSessionAliases(mergedAliases, matchedAliases...)
+		}
+		aliasIDs = compactBindingAliasSessionIDs(matchedSessionID, mergedAliases)
+		canonicalID = matchedSessionID
+		canonicalCacheKey = provider + "::" + canonicalID + "::" + modelKey
+		aliasKeys = aliasKeys[:0]
+		for _, aliasID := range aliasIDs {
+			aliasKeys = append(aliasKeys, provider+"::"+aliasID+"::"+modelKey)
+		}
+		if opts.Metadata != nil {
+			opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = canonicalID
+		}
+		return true
+	}
+	aliasAffinityOnly := false
 	isFork := false
 	if opts.Metadata != nil {
 		if forkFlag, ok := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); ok && forkFlag {
@@ -1757,18 +1789,29 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		fallbackKey = provider + "::" + fallbackID + "::" + modelKey
 	}
 	bind := func(authID string, recordSelection bool, crossAccount bool) {
-		keys := make([]string, 0, 2+len(aliasKeys))
-		keys = append(keys, cacheKey)
-		keys = append(keys, aliasKeys...)
-		if fallbackKey != "" && !isSubagent && !isFork {
-			keys = append(keys, fallbackKey)
-		}
-		if !recordSelection {
-			s.cache.setAliasesWithCrossAccount(authID, crossAccount, keys...)
-			if crossAccount {
-				s.cache.MarkSessionCrossAccount(append([]string{primaryID}, aliasIDs...)...)
+		var aliasCandidates []sessionAliasCandidate
+		if !aliasAffinityOnly && len(aliasKeys) > 0 {
+			// Pass candidate aliases into SessionCache so ownership checks run
+			// atomically under c.mu.Lock() and racing explicit session headers
+			// sharing a body cascade_id can never steal or merge each other's
+			// canonical binding groups.
+			aliasCandidates = make([]sessionAliasCandidate, 0, len(aliasKeys))
+			for idx, aliasKey := range aliasKeys {
+				aliasID := aliasIDs[idx]
+				aliasCandidates = append(aliasCandidates, sessionAliasCandidate{
+					sessionID:           aliasID,
+					cacheKey:            aliasKey,
+					verifiedSameSession: cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, aliasID),
+				})
 			}
-			return
+		}
+		primaryKeys := make([]string, 0, 3)
+		primaryKeys = append(primaryKeys, canonicalCacheKey)
+		if cacheKey != canonicalCacheKey {
+			primaryKeys = append(primaryKeys, cacheKey)
+		}
+		if fallbackKey != "" && !isSubagent && !isFork {
+			primaryKeys = append(primaryKeys, fallbackKey)
 		}
 		bindingProvider := canonicalSchedulingProvider(provider)
 		for _, candidate := range auths {
@@ -1779,35 +1822,56 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				break
 			}
 		}
-		s.cache.setSessionAliasesWithState(authID, bindingProvider, primaryID, aliasIDs, crossAccount, keys...)
+		if !recordSelection {
+			s.cache.setAliasesWithCrossAccountPreserveForeignOwners(authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, aliasCandidates)
+			return
+		}
+		s.cache.setSessionAliasesPreserveForeignOwners(authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, aliasCandidates)
 	}
 
 	if isKeepalive {
 		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
 	}
 
-	cachedAuthID, cachedCrossAccount, cacheHit := s.cache.GetAndRefreshWithState(cacheKey)
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
+	matchedSessionID, matchedAliases, cachedAuthID, cachedCrossAccount, cacheHit := s.cache.GetAndRefreshWithBinding(cacheKey)
+	if cacheHit {
+		adopted := adoptCanonicalSessionID(matchedSessionID, matchedAliases)
+		if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
+			cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders)
+		}
+	}
 	if !cacheHit && isAG {
-		if crossModelAuthID, crossModelXA := s.cache.latestSessionAuthWithState(primaryID, agProviders); crossModelAuthID != "" {
+		if crossModelSessionID, crossModelAliases, crossModelAuthID, crossModelXA, okCross := s.cache.latestSessionBindingWithState(primaryID, agProviders); okCross && crossModelAuthID != "" {
 			cachedAuthID = crossModelAuthID
 			cachedCrossAccount = crossModelXA
 			cacheHit = true
+			adoptCanonicalSessionID(crossModelSessionID, crossModelAliases)
 		}
 	}
 	if !cacheHit {
 		for idx, aliasKey := range aliasKeys {
-			if aliasAuthID, aliasXA, okAlias := s.cache.GetAndRefreshWithState(aliasKey); okAlias {
+			if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasXA, okAlias := s.cache.GetAndRefreshWithBinding(aliasKey); okAlias {
 				cachedAuthID = aliasAuthID
 				cachedCrossAccount = aliasXA
 				cacheHit = true
+				adopted := adoptCanonicalSessionID(aliasSessionID, aliasBindingAliases)
+				if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
+					aliasAffinityOnly = true
+					cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders)
+				}
 				break
 			}
 			if isAG {
-				if aliasAuthID, aliasXA := s.cache.latestSessionAuthWithState(aliasIDs[idx], agProviders); aliasAuthID != "" {
+				if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasXA, okAlias := s.cache.latestSessionBindingWithState(aliasIDs[idx], agProviders); okAlias && aliasAuthID != "" {
 					cachedAuthID = aliasAuthID
 					cachedCrossAccount = aliasXA
 					cacheHit = true
+					adopted := adoptCanonicalSessionID(aliasSessionID, aliasBindingAliases)
+					if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
+						aliasAffinityOnly = true
+						cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders)
+					}
 					break
 				}
 			}
@@ -1888,12 +1952,21 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 
 	if fallbackKey != "" {
-		cachedAuthID, fallbackXA, fallbackHit := s.cache.GetWithState(fallbackKey)
+		cachedAuthID, fallbackXA, fallbackAffinityOnly, fallbackHit := s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
+		if fallbackHit && isSubagent && s.subagentAffinity && fallbackAffinityOnly {
+			fallbackXA = s.ownSessionCrossAccountHistory(fallbackID, nil, cachedAuthID, provider, availabilityCandidates, agProviders)
+		}
 		if !fallbackHit && (!isSubagent || s.subagentAffinity) && isAG {
 			if parentAuthID, parentXA := s.cache.latestSessionAuthWithState(fallbackID, agProviders); parentAuthID != "" {
 				cachedAuthID = parentAuthID
 				fallbackXA = parentXA
 				fallbackHit = true
+			} else if isSubagent && s.subagentAffinity {
+				if parentAffinityAuthID := s.cache.latestParentAffinityAuth(fallbackID, agProviders); parentAffinityAuthID != "" {
+					cachedAuthID = parentAffinityAuthID
+					fallbackXA = false
+					fallbackHit = true
+				}
 			}
 		}
 		if fallbackHit {
@@ -2051,6 +2124,69 @@ func isCrossAccountFailoverMetadata(meta map[string]any) bool {
 	return ok && flag
 }
 
+func isAliasAffinityOnlyMatch(adopted bool, matchedSessionID, canonicalID string) bool {
+	matchedSessionID = strings.TrimSpace(matchedSessionID)
+	return !adopted && matchedSessionID != "" && matchedSessionID != canonicalID &&
+		!cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, matchedSessionID) &&
+		!cliproxysession.IsVerifiedAntigravityFNVAlias(matchedSessionID, canonicalID)
+}
+
+func (s *SessionAffinitySelector) ownSessionCrossAccountHistory(
+	canonicalID string,
+	aliasIDs []string,
+	pickedAuthID, provider string,
+	auths []*Auth,
+	agProviders map[string]struct{},
+) bool {
+	if s == nil || s.cache == nil || canonicalID == "" {
+		return false
+	}
+	var providers map[string]struct{}
+	bindingProvider := canonicalSchedulingProvider(provider)
+	if pickedAuthID != "" {
+		for _, candidate := range auths {
+			if candidate != nil && candidate.ID == pickedAuthID {
+				if candidateProvider := canonicalSchedulingProvider(executorKeyFromAuth(candidate)); candidateProvider != "" {
+					bindingProvider = candidateProvider
+				}
+				break
+			}
+		}
+	}
+	if bindingProvider != "" && bindingProvider != "mixed" {
+		if _, ok := agProviders[bindingProvider]; ok && len(agProviders) == 1 {
+			providers = agProviders
+		} else {
+			providers = map[string]struct{}{bindingProvider: {}}
+		}
+	} else if len(agProviders) > 0 {
+		providers = agProviders
+	}
+	if len(providers) == 0 {
+		return false
+	}
+	if _, _, ownAuthID, ownXA, okOwn := s.cache.latestSessionBindingWithState(canonicalID, providers); okOwn {
+		if ownXA || (pickedAuthID != "" && ownAuthID != "" && ownAuthID != pickedAuthID) {
+			return true
+		}
+	}
+	for _, aliasID := range aliasIDs {
+		if aliasID == "" || aliasID == canonicalID {
+			continue
+		}
+		if !cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, aliasID) &&
+			!cliproxysession.IsVerifiedAntigravityFNVAlias(aliasID, canonicalID) {
+			continue
+		}
+		if _, _, ownAuthID, ownXA, okOwn := s.cache.latestSessionBindingWithState(aliasID, providers); okOwn {
+			if ownXA || (pickedAuthID != "" && ownAuthID != "" && ownAuthID != pickedAuthID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 	ctx context.Context,
 	provider, model string,
@@ -2065,40 +2201,80 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 	now time.Time,
 	entry *log.Entry,
 ) (*Auth, error) {
-	cachedAuthID, cachedCrossAccount, cacheHit := s.cache.GetWithState(cacheKey)
+	canonicalID := primaryID
+	adoptKeepaliveCanonical := func(matchedSessionID string) bool {
+		matchedSessionID = strings.TrimSpace(matchedSessionID)
+		if matchedSessionID == "" || matchedSessionID == canonicalID {
+			return false
+		}
+		if !cliproxysession.IsVerifiedAntigravityFNVAlias(matchedSessionID, primaryID) {
+			return false
+		}
+		canonicalID = matchedSessionID
+		if opts.Metadata != nil {
+			opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = canonicalID
+		}
+		return true
+	}
 	agProviders, isAG := antigravityAffinityProvidersForOptions(provider, availabilityCandidates, opts)
+	matchedSessionID, matchedAliases, cachedAuthID, cachedCrossAccount, cacheHit := s.cache.PeekWithBinding(cacheKey)
+	if cacheHit {
+		adopted := adoptKeepaliveCanonical(matchedSessionID)
+		if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
+			cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders)
+		}
+	}
 	if !cacheHit && isAG {
-		if crossModelAuthID, crossModelXA := s.cache.latestSessionAuthWithState(primaryID, agProviders); crossModelAuthID != "" {
+		if crossModelSessionID, _, crossModelAuthID, crossModelXA, okCross := s.cache.latestSessionBindingWithState(primaryID, agProviders); okCross && crossModelAuthID != "" {
 			cachedAuthID = crossModelAuthID
 			cachedCrossAccount = crossModelXA
 			cacheHit = true
+			adoptKeepaliveCanonical(crossModelSessionID)
 		}
 	}
 	if !cacheHit {
 		for idx, aliasKey := range aliasKeys {
-			if aliasAuthID, aliasXA, okAlias := s.cache.GetWithState(aliasKey); okAlias {
+			if aliasSessionID, _, aliasAuthID, aliasXA, okAlias := s.cache.PeekWithBinding(aliasKey); okAlias {
 				cachedAuthID = aliasAuthID
 				cachedCrossAccount = aliasXA
 				cacheHit = true
+				adopted := adoptKeepaliveCanonical(aliasSessionID)
+				if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
+					cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders)
+				}
 				break
 			}
 			if isAG {
-				if aliasAuthID, aliasXA := s.cache.latestSessionAuthWithState(aliasIDs[idx], agProviders); aliasAuthID != "" {
+				if aliasSessionID, _, aliasAuthID, aliasXA, okAlias := s.cache.latestSessionBindingWithState(aliasIDs[idx], agProviders); okAlias && aliasAuthID != "" {
 					cachedAuthID = aliasAuthID
 					cachedCrossAccount = aliasXA
 					cacheHit = true
+					adopted := adoptKeepaliveCanonical(aliasSessionID)
+					if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
+						cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders)
+					}
 					break
 				}
 			}
 		}
 	}
 	if !cacheHit && fallbackKey != "" && (!isSubagent || s.subagentAffinity) {
-		cachedAuthID, cachedCrossAccount, cacheHit = s.cache.GetWithState(fallbackKey)
+		var fallbackAffinityOnly bool
+		cachedAuthID, cachedCrossAccount, fallbackAffinityOnly, cacheHit = s.cache.peekWithAffinityOnly(fallbackKey, fallbackID)
+		if cacheHit && isSubagent && s.subagentAffinity && fallbackAffinityOnly {
+			cachedCrossAccount = s.ownSessionCrossAccountHistory(fallbackID, nil, cachedAuthID, provider, availabilityCandidates, agProviders)
+		}
 		if !cacheHit && isAG {
 			if parentAuthID, parentXA := s.cache.latestSessionAuthWithState(fallbackID, agProviders); parentAuthID != "" {
 				cachedAuthID = parentAuthID
 				cachedCrossAccount = parentXA
 				cacheHit = true
+			} else if isSubagent && s.subagentAffinity {
+				if parentAffinityAuthID := s.cache.latestParentAffinityAuth(fallbackID, agProviders); parentAffinityAuthID != "" {
+					cachedAuthID = parentAffinityAuthID
+					cachedCrossAccount = false
+					cacheHit = true
+				}
 			}
 		}
 	}
@@ -2806,12 +2982,22 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		if isCrossAccountFailoverMetadata(res.Options.Metadata) {
 			markKeys := make([]string, 0, 2+len(aliasKeys))
 			markKeys = append(markKeys, cacheKey)
-			markKeys = append(markKeys, aliasKeys...)
+			markSessionIDs := make([]string, 0, 1+len(aliasIDs))
+			markSessionIDs = append(markSessionIDs, primaryID)
+			for idx, aliasID := range aliasIDs {
+				if cliproxysession.IsVerifiedAntigravityFNVAlias(primaryID, aliasID) ||
+					cliproxysession.IsVerifiedAntigravityFNVAlias(aliasID, primaryID) {
+					if idx < len(aliasKeys) {
+						markKeys = append(markKeys, aliasKeys[idx])
+					}
+					markSessionIDs = append(markSessionIDs, aliasID)
+				}
+			}
 			if fallbackKey != "" {
 				markKeys = append(markKeys, fallbackKey)
 			}
 			s.cache.MarkCrossAccount(markKeys...)
-			s.cache.MarkSessionCrossAccount(append([]string{primaryID}, aliasIDs...)...)
+			s.cache.MarkSessionCrossAccount(markSessionIDs...)
 		}
 		return
 	}

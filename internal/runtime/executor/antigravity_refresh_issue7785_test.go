@@ -351,8 +351,10 @@ func TestIssue7785DirectCreditsAndPreparePathsRespectConfigAndDisabled(t *testin
 			if got := tokenCalls.Load(); got != 1 {
 				t.Fatalf("oauth2 token calls = %d, want 1", got)
 			}
-			if got := loadCodeAssistCalls.Load(); got != 1 {
-				t.Fatalf("loadCodeAssist calls = %d, want 1 (project discovery only, no credits query)", got)
+			// Hub 2.36.0 FetchProjectID runs 2-pass loadCodeAssist when pass 1 omits paidTier
+			// (no 3rd call for credits query).
+			if got := loadCodeAssistCalls.Load(); got != 2 {
+				t.Fatalf("loadCodeAssist calls = %d, want 2 (2-pass project discovery only, no credits query)", got)
 			}
 		})
 	})

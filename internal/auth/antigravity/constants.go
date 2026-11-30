@@ -1,6 +1,8 @@
 // Package antigravity provides OAuth2 authentication functionality for the Antigravity provider.
 package antigravity
 
+import "time"
+
 // OAuth client credentials and configuration
 const (
 	ClientID     = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
@@ -10,6 +12,11 @@ const (
 
 // AICodeScope is the OAuth scope required for downscoped aicode.googleapis.com tokens.
 const AICodeScope = "https://www.googleapis.com/auth/aicode"
+
+// AICodeScopeMissingCooldown is the exact 1-hour (3600s) cooldown applied when
+// an OAuth /token exchange rejects auth/aicode or returns a non-exact scope,
+// matching Antigravity Hub 2.36.0 (CL 1031268331).
+const AICodeScopeMissingCooldown = 1 * time.Hour
 
 // Scopes defines the OAuth scopes required for Antigravity authentication
 var Scopes = []string{
