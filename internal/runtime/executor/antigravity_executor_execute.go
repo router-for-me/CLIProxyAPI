@@ -157,7 +157,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 			}
 		}
 		var errDo error
-		httpResp, errDo = e.doPacedAntigravity(ctx, auth, tracedClient, attemptReq)
+		httpResp, errDo = e.doPacedAntigravity(ctx, auth, selection.ID, tracedClient, attemptReq)
 		if errDo != nil {
 			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
@@ -644,7 +644,7 @@ claudeLegLoop:
 				}
 			}
 			var errDo error
-			httpResp, errDo = e.doPacedAntigravity(ctx, auth, tracedClient, attemptReq)
+			httpResp, errDo = e.doPacedAntigravity(ctx, auth, selection.ID, tracedClient, attemptReq)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)

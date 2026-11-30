@@ -1938,17 +1938,36 @@ func antigravityRequestedMaxOutputTokensDoc(doc *ojson.Doc) (int, bool) {
 // before the physical send so locally rejected requests never consume a token.
 // Background and control-plane calls (OAuth refresh, credits query, model
 // discovery, loadCodeAssist) deliberately bypass it.
-func (e *AntigravityExecutor) doPacedAntigravity(ctx context.Context, auth *cliproxyauth.Auth, client *http.Client, req *http.Request) (*http.Response, error) {
+func (e *AntigravityExecutor) doPacedAntigravity(ctx context.Context, auth *cliproxyauth.Auth, model string, client *http.Client, req *http.Request) (*http.Response, error) {
 	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
 		return nil, errPace
 	}
-	// Requests can wait in the pacing queue for a while; a TOS pause armed in the
-	// meantime must also stop the ones already queued. The unused token goes back.
-	if auth != nil && antigravityInTOSPause(e.cfg, auth) {
-		helps.RefundAntigravityPace(auth.ID)
-		return nil, newAntigravityTOSPauseStatusErr()
+	if errRecheck := e.recheckAfterAntigravityPace(ctx, auth, model, false); errRecheck != nil {
+		return nil, errRecheck
 	}
 	return client.Do(req)
+}
+
+// recheckAfterAntigravityPace revalidates state that can change while a request
+// waits in the pacing queue: a pool-wide TOS pause and, when model is known, the
+// model's short quota cooldown armed by a concurrent 429. A rejected request
+// returns its unused token to the bucket and fails fast so the conductor can fail
+// over instead of contacting Antigravity during the pause or cooldown.
+func (e *AntigravityExecutor) recheckAfterAntigravityPace(ctx context.Context, auth *cliproxyauth.Auth, model string, countTokens bool) error {
+	if e == nil || e.cfg == nil || auth == nil || e.cfg.Antigravity.RateLimit.RPM <= 0 {
+		return nil
+	}
+	if antigravityInTOSPause(e.cfg, auth) {
+		helps.RefundAntigravityPace(auth.ID)
+		return newAntigravityTOSPauseStatusErr()
+	}
+	if model != "" {
+		if errCooldown := e.checkAntigravityRequestCooldown(ctx, auth, model, countTokens); errCooldown != nil {
+			helps.RefundAntigravityPace(auth.ID)
+			return errCooldown
+		}
+	}
+	return nil
 }
 
 // acquireAntigravityPace waits for the credential's pacing budget. With pacing

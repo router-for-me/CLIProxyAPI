@@ -349,3 +349,32 @@ func TestAntigravityGroundingRewriteURIDrawsFromPacingBudget(t *testing.T) {
 		t.Fatalf("rewriteUri must consume a pacing token, bucket holds %v", tokens)
 	}
 }
+
+func TestAntigravityGroundingRewriteURIHonorsPostPaceGuard(t *testing.T) {
+	const redirectURL = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/guard-token"
+	var sends atomic.Int32
+	rt := groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+		sends.Add(1)
+		return nil, io.EOF
+	})
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
+	ctx = WithAntigravityPostPaceGuard(ctx, func() error { return io.ErrClosedPipe })
+	cfg := &config.Config{}
+	cfg.Antigravity.RateLimit.RPM = 1
+	auth := &cliproxyauth.Auth{ID: "grounding-guard-auth", Provider: "antigravity"}
+
+	got := resolveAntigravityGroundingURLViaRewriteURI(ctx, cfg, auth, "https://example.invalid", "token", redirectURL)
+	if got != redirectURL {
+		t.Fatalf("guarded rewrite must return the raw URL, got %q", got)
+	}
+	if sends.Load() != 0 {
+		t.Fatalf("rewriteUri sends = %d, want 0 when the post-pace guard rejects", sends.Load())
+	}
+	p := antigravityPacers.get(auth.ID, 1)
+	p.mu.Lock()
+	tokens := p.tokens
+	p.mu.Unlock()
+	if tokens < 0.99 {
+		t.Fatalf("the permit must be refunded when the guard rejects, bucket holds %v", tokens)
+	}
+}

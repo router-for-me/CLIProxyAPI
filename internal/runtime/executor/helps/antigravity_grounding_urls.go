@@ -118,6 +118,11 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 			log.WithError(errPace).Debug("antigravity grounding url: pacing wait ended before rewriteUri request")
 			return rawURL
 		}
+		if errGuard := runAntigravityPostPaceGuard(ctx); errGuard != nil {
+			RefundAntigravityPace(auth.ID)
+			log.WithError(errGuard).Debug("antigravity grounding url: rewriteUri request skipped after pacing wait")
+			return rawURL
+		}
 	}
 	resp, errDo := client.Do(req)
 	if errDo != nil {

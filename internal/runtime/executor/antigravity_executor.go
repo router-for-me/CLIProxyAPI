@@ -1056,6 +1056,13 @@ func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context,
 	if !shouldResolveAntigravityWebSearchGroundingURLs(from, originalRequestRawJSON, requestRawJSON) {
 		return responseRawJSON
 	}
+	// Rewrite calls are paced too; a TOS pause armed while one waits must stop it.
+	ctx = helps.WithAntigravityPostPaceGuard(ctx, func() error {
+		if antigravityInTOSPause(e.cfg, auth) {
+			return newAntigravityTOSPauseStatusErr()
+		}
+		return nil
+	})
 	return helps.ResolveAntigravityGroundingURLsWithToken(ctx, e.cfg, auth, baseURL, accessToken, responseRawJSON)
 }
 
@@ -1144,11 +1151,8 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
 		return nil, errPace
 	}
-	if antigravityInTOSPause(e.cfg, auth) {
-		if auth != nil {
-			helps.RefundAntigravityPace(auth.ID)
-		}
-		return nil, newAntigravityTOSPauseStatusErr()
+	if errRecheck := e.recheckAfterAntigravityPace(ctx, auth, "", false); errRecheck != nil {
+		return nil, errRecheck
 	}
 	httpReq := req.WithContext(ctx)
 
@@ -1174,6 +1178,10 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	// Inject Authorization: Bearer <token> and adopt any refreshed/newer auth snapshot.
 	effectiveAuth, errPrepare := e.prepareRequestWithAuth(httpReq, auth)
 	if errPrepare != nil {
+		// Nothing was sent: give the permit back.
+		if auth != nil && e.cfg != nil && e.cfg.Antigravity.RateLimit.RPM > 0 {
+			helps.RefundAntigravityPace(auth.ID)
+		}
 		return nil, errPrepare
 	}
 	if effectiveAuth != nil {

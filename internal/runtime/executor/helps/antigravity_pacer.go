@@ -322,3 +322,23 @@ func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
 func RefundAntigravityPace(authID string) {
 	antigravityPacers.refund(authID)
 }
+
+type antigravityPostPaceGuardKey struct{}
+
+// WithAntigravityPostPaceGuard attaches a check that paced sends outside the
+// executor's own choke point (for example grounding rewrite calls) run right
+// after their permit is granted, to catch state that changed while queued, such
+// as a pool-wide TOS pause. A non-nil error cancels the send.
+func WithAntigravityPostPaceGuard(ctx context.Context, guard func() error) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, antigravityPostPaceGuardKey{}, guard)
+}
+
+func runAntigravityPostPaceGuard(ctx context.Context) error {
+	if guard, ok := ctx.Value(antigravityPostPaceGuardKey{}).(func() error); ok && guard != nil {
+		return guard()
+	}
+	return nil
+}
