@@ -106,6 +106,10 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)
 	}
 
+	if errStale := checkStaleRefreshWrite(ctx, path); errStale != nil {
+		return "", errStale
+	}
+
 	// metadataSetter is a private interface for TokenStorage implementations that support metadata injection.
 	type metadataSetter interface {
 		SetMetadata(map[string]any)
@@ -539,4 +543,25 @@ func deepEqualJSON(a, b any) bool {
 	default:
 		return false
 	}
+}
+
+// checkStaleRefreshWrite returns ErrStaleCredentialWrite when the save expects the
+// file to hold a refresh token it no longer holds. The check and the following
+// write are not one atomic step, so a rotation written by another process between
+// them can still be replaced.
+func checkStaleRefreshWrite(ctx context.Context, path string) error {
+	if _, expected := cliproxyauth.PersistExpectedRefreshToken(ctx); !expected {
+		return nil
+	}
+	existing, errRead := os.ReadFile(path)
+	if errRead != nil {
+		if os.IsNotExist(errRead) {
+			return nil
+		}
+		return fmt.Errorf("auth filestore: read existing failed: %w", errRead)
+	}
+	if cliproxyauth.IsStaleRefreshWrite(ctx, existing) {
+		return cliproxyauth.ErrStaleCredentialWrite
+	}
+	return nil
 }
