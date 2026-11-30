@@ -79,7 +79,7 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 		}
 		defer stopInflightScopeCleanup()
 	}
-	stream, errMsg := executor.ExecuteModelStream(streamCtx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID))
+	stream, errMsg := executor.ExecuteModelStream(streamCtx, modelExecutionRequestFromPluginContext(streamCtx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		h.modelStreams.abort(inflightID)
 		cancel()

@@ -428,7 +428,7 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 	}
 	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
 	ctx = h.resolveCallbackContext(req.HostCallbackID, ctx)
-	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID))
+	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPluginContext(ctx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		return nil, modelExecutionError(errMsg)
 	}
@@ -457,6 +457,21 @@ func modelExecutionRequestFromPlugin(req pluginapi.HostModelExecutionRequest, sk
 		Path:                    strings.TrimSpace(req.Path),
 		CallerScope:             strings.TrimSpace(req.CallerScope),
 	}
+}
+
+// modelExecutionRequestFromPluginContext converts a plugin model execution
+// request and, when ctx belongs to a plugin data-plane request, attaches the
+// upstream path for executors. An explicit request Path from the plugin wins
+// over the route-declared upstream path so a plugin can override it per call.
+func modelExecutionRequestFromPluginContext(ctx context.Context, req pluginapi.HostModelExecutionRequest, skipPluginID string) handlers.ModelExecutionRequest {
+	out := modelExecutionRequestFromPlugin(req, skipPluginID)
+	if routeUpstream := dataPlaneUpstreamPathFromContext(ctx); routeUpstream != "" {
+		out.UpstreamPath = routeUpstream
+		if out.Path != "" {
+			out.UpstreamPath = out.Path
+		}
+	}
+	return out
 }
 
 func validateHostModelProxy(raw string) error {

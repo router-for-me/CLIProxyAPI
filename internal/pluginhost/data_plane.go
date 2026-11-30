@@ -17,6 +17,9 @@ import (
 const (
 	dataPlaneBasePath           = "/v1"
 	maxDataPlaneBodyBytes int64 = 32 << 20
+	// dataPlaneManagementRoot is the host management namespace. Plugin
+	// data-plane routes may never be registered under it.
+	dataPlaneManagementRoot = "/v0"
 )
 
 // RoutePattern describes one native host route that plugin data-plane routes must not shadow.
@@ -29,7 +32,34 @@ type dataPlaneRouteRecord struct {
 	pluginID string
 	path     string
 	version  string
-	route    pluginapi.DataPlaneRoute
+	// upstreamPath is the resolved backend target path for the route: the
+	// plugin-declared UpstreamPath, or Path with a leading "/v1" stripped when
+	// none was declared. Empty means the route has no upstream path.
+	upstreamPath string
+	route        pluginapi.DataPlaneRoute
+}
+
+// dataPlaneUpstreamPathContextKey carries the resolved upstream path of the
+// plugin data-plane route serving the current request.
+type dataPlaneUpstreamPathContextKey struct{}
+
+// withDataPlaneUpstreamPath returns ctx annotated with the upstream path of the
+// matched data-plane route. An empty path leaves ctx unchanged.
+func withDataPlaneUpstreamPath(ctx context.Context, upstreamPath string) context.Context {
+	if ctx == nil || upstreamPath == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, dataPlaneUpstreamPathContextKey{}, upstreamPath)
+}
+
+// dataPlaneUpstreamPathFromContext returns the upstream path of the plugin
+// data-plane route serving ctx, or "" for any other request.
+func dataPlaneUpstreamPathFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	upstreamPath, _ := ctx.Value(dataPlaneUpstreamPathContextKey{}).(string)
+	return upstreamPath
 }
 
 // RegisterDataPlaneRoutes rebuilds the plugin-owned public data-plane route table.
@@ -51,7 +81,7 @@ func (h *Host) RegisterDataPlaneRoutes(ctx context.Context, reserved []RoutePatt
 		}
 
 		for _, item := range resp.Routes {
-			method, path, okRoute := normalizeDataPlaneRoute(item)
+			method, path, upstreamPath, okRoute := normalizeDataPlaneRoute(item)
 			if !okRoute {
 				log.Warnf("pluginhost: plugin %s declared invalid data-plane route %s %s", record.id, item.Method, item.Path)
 				continue
@@ -67,11 +97,13 @@ func (h *Host) RegisterDataPlaneRoutes(ctx context.Context, reserved []RoutePatt
 			}
 			item.Method = method
 			item.Path = path
+			item.UpstreamPath = upstreamPath
 			nextRoutes[key] = dataPlaneRouteRecord{
-				pluginID: record.id,
-				path:     record.path,
-				version:  record.version,
-				route:    item,
+				pluginID:     record.id,
+				path:         record.path,
+				version:      record.version,
+				upstreamPath: upstreamPath,
+				route:        item,
 			}
 		}
 	}
@@ -98,32 +130,92 @@ func (h *Host) callDataPlaneRegistrar(ctx context.Context, record capabilityReco
 	})
 }
 
-func normalizeDataPlaneRoute(item pluginapi.DataPlaneRoute) (string, string, bool) {
+// normalizeDataPlaneRoute validates a plugin-declared route and returns its
+// normalized method, public path and resolved upstream path. Any absolute
+// public path is accepted except paths in the host management namespace
+// ("/v0"); native-route conflicts are checked separately by the caller.
+func normalizeDataPlaneRoute(item pluginapi.DataPlaneRoute) (string, string, string, bool) {
 	if item.Handler == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	method := strings.ToUpper(strings.TrimSpace(item.Method))
 	if method == "" {
 		method = http.MethodGet
 	}
 	if strings.ContainsAny(method, " \t\r\n") {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	path := strings.TrimSpace(item.Path)
-	if path == "" || !strings.HasPrefix(path, dataPlaneBasePath+"/") {
-		return "", "", false
+	if !validDataPlanePublicPath(path) {
+		return "", "", "", false
+	}
+
+	upstreamPath := strings.TrimSpace(item.UpstreamPath)
+	if upstreamPath != "" {
+		if !validDataPlaneUpstreamPath(upstreamPath) {
+			return "", "", "", false
+		}
+	} else {
+		upstreamPath = deriveDataPlaneUpstreamPath(path)
+	}
+	return method, path, upstreamPath, true
+}
+
+// validDataPlanePublicPath reports whether path is a clean, exact, absolute
+// public path outside the management namespace.
+func validDataPlanePublicPath(path string) bool {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return false
 	}
 	if strings.HasSuffix(path, "/") || strings.Contains(path, "//") {
-		return "", "", false
+		return false
 	}
 	if strings.ContainsAny(path, " \t\r\n?#\\") {
-		return "", "", false
+		return false
 	}
 	if strings.Contains(path, ":") || strings.Contains(path, "*") || strings.Contains(path, "..") {
-		return "", "", false
+		return false
 	}
-	return method, path, true
+	if path == dataPlaneManagementRoot || strings.HasPrefix(path, dataPlaneManagementRoot+"/") {
+		return false
+	}
+	return true
+}
+
+// validDataPlaneUpstreamPath reports whether upstreamPath is a clean absolute
+// path that cannot change the provider host, scheme or path root when appended
+// to a provider base URL.
+func validDataPlaneUpstreamPath(upstreamPath string) bool {
+	if !strings.HasPrefix(upstreamPath, "/") || strings.HasSuffix(upstreamPath, "/") {
+		return false
+	}
+	if strings.Contains(upstreamPath, "..") || strings.Contains(upstreamPath, "//") {
+		return false
+	}
+	if strings.ContainsAny(upstreamPath, "%@\\?# ") {
+		return false
+	}
+	for i := 0; i < len(upstreamPath); i++ {
+		if upstreamPath[i] < 0x20 || upstreamPath[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// deriveDataPlaneUpstreamPath derives the upstream path for a route that did
+// not declare one by stripping a leading "/v1" segment from the public path.
+// It returns "" when the result is not a valid upstream path.
+func deriveDataPlaneUpstreamPath(path string) string {
+	derived := path
+	if path == dataPlaneBasePath || strings.HasPrefix(path, dataPlaneBasePath+"/") {
+		derived = strings.TrimPrefix(path, dataPlaneBasePath)
+	}
+	if derived == "" || !validDataPlaneUpstreamPath(derived) {
+		return ""
+	}
+	return derived
 }
 
 func routePatternReserved(reserved []RoutePattern, method, path string) bool {
@@ -246,7 +338,10 @@ func (h *Host) ServeDataPlaneHTTP(w http.ResponseWriter, r *http.Request) bool {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	resp, errHandle := h.callDataPlaneHandler(r.Context(), record, pluginapi.DataPlaneRequest{
+	// Expose the route's resolved upstream path to host callbacks issued while
+	// the plugin serves this request (for example host.model.execute).
+	handlerCtx := withDataPlaneUpstreamPath(r.Context(), record.upstreamPath)
+	resp, errHandle := h.callDataPlaneHandler(handlerCtx, record, pluginapi.DataPlaneRequest{
 		Method:  r.Method,
 		Path:    r.URL.Path,
 		Headers: cloneHeader(r.Header),
