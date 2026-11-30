@@ -1,0 +1,1971 @@
+package helps
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+func TestAICodeFlatRequestAndResponseDocRoundTrip(t *testing.T) {
+	baseV1Internal := []byte(`{
+		"project": "cogent-snow-4mnnp",
+		"requestId": "agent-req-1",
+		"userPromptId": "prompt-1",
+		"userAgent": "antigravity",
+		"requestType": "agent",
+		"model": "gemini-4-carbon-high",
+		"request": {
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"systemInstruction": {"role": "user", "parts": [{"text": "be concise"}]},
+			"tools": [{"functionDeclarations": [{"name": "ping"}]}],
+			"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+			"labels": {
+				"cascade_id": "CAS-123",
+				"prompt_id": "PROMPT-9",
+				"request_id": "REQ-9",
+				"trajectory_id": "TRAJ-9",
+				"used_claude": "TRUE"
+			},
+			"safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}],
+			"generationConfig": {
+				"temperature": 0.2,
+				"thinkingConfig": {
+					"includeThoughts": true,
+					"thinkingLevel": "HIGH",
+					"thinkingBudget": 4096
+				}
+			},
+			"sessionId": "-123456789",
+			"continuationToken": "cont-tok-1"
+		}
+	}`)
+
+	t.Run("model arm hoists request fields omits legacy keys and scrubs thinkingBudget", func(t *testing.T) {
+		inDoc := ojson.NewDoc(baseV1Internal)
+		CanonicalizeAntigravityAICodeRequestDoc(inDoc)
+		flatDoc, extraHeaders, errFrame := ToAICodeGenerateContentDoc(inDoc, "", "pro-tier", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+		if len(extraHeaders) != 0 {
+			t.Fatalf("extraHeaders = %v, want empty for non-business mode", extraHeaders)
+		}
+
+		// Legacy envelope keys must be omitted.
+		for _, omitted := range []string{"project", "requestId", "userPromptId", "userAgent", "requestType", "request", "enabledCreditTypes"} {
+			if flatDoc.Get(omitted).Exists() {
+				t.Fatalf("flat doc unexpectedly retained legacy key %q: %s", omitted, flatDoc.String())
+			}
+		}
+
+		// oneof inference: model arm only.
+		if got := flatDoc.Get("model").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("model = %q, want gemini-4-carbon-high", got)
+		}
+		if flatDoc.Get("aicode").Exists() {
+			t.Fatalf("flat doc must NOT emit both model and aicode: %s", flatDoc.String())
+		}
+
+		// Hoisted fields (continuationToken is unsupported on v1alpha and MUST be omitted).
+		for _, hoisted := range []string{"contents", "systemInstruction", "tools", "toolConfig", "labels", "safetySettings", "generationConfig", "sessionId"} {
+			if !flatDoc.Get(hoisted).Exists() {
+				t.Fatalf("flat doc missing hoisted top-level key %q: %s", hoisted, flatDoc.String())
+			}
+		}
+		if got := flatDoc.Get("sessionId").String(); got != "-123456789" {
+			t.Fatalf("sessionId = %q, want -123456789", got)
+		}
+		if flatDoc.Get("continuationToken").Exists() {
+			t.Fatalf("continuationToken must be omitted in v1alpha payload: %s", flatDoc.String())
+		}
+
+		// ThinkingConfig mutual exclusion: thinkingLevel active -> delete thinkingBudget.
+		if got := flatDoc.Get("generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+			t.Fatalf("thinkingLevel = %q, want HIGH", got)
+		}
+		if flatDoc.Get("generationConfig.thinkingConfig.thinkingBudget").Exists() {
+			t.Fatalf("thinkingBudget must be deleted when thinkingLevel is active: %s", flatDoc.String())
+		}
+
+		// Entitlement userTier.
+		if got := flatDoc.Get("entitlement.userTier").String(); got != "pro-tier" {
+			t.Fatalf("entitlement.userTier = %q, want pro-tier", got)
+		}
+
+		// Input doc must not be mutated.
+		if !inDoc.Get("project").Exists() || !inDoc.Get("request.contents").Exists() {
+			t.Fatalf("input v1internal doc was mutated: %s", inDoc.String())
+		}
+	})
+
+	t.Run("aicode experience + credits arm omits model and filters GOOGLE_ONE_AI", func(t *testing.T) {
+		inDoc := ojson.NewDoc(baseV1Internal)
+		_ = inDoc.SetRawBytes("enabledCreditTypes", []byte(`["OTHER_CREDIT","GOOGLE_ONE_AI"]`))
+		_ = inDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", "THINKING_LEVEL_UNSPECIFIED")
+
+		CanonicalizeAntigravityAICodeRequestDoc(inDoc)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(inDoc, "chat-gemini-3.1-pro-low", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+
+		// oneof inference: aicode arm only, NEVER model.
+		if flatDoc.Get("model").Exists() {
+			t.Fatalf("flat doc must NOT emit top-level model when using aicode arm: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("aicode.experience").String(); got != "chat-gemini-3.1-pro-low" {
+			t.Fatalf("aicode.experience = %q, want chat-gemini-3.1-pro-low", got)
+		}
+		credits := flatDoc.Get("aicode.enabledCredits").Array()
+		if len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
+			t.Fatalf("aicode.enabledCredits = %v, want [GOOGLE_ONE_AI]", flatDoc.Get("aicode.enabledCredits").Raw)
+		}
+
+		// ThinkingConfig mutual exclusion: unspecified thinkingLevel deleted, thinkingBudget retained.
+		if flatDoc.Get("generationConfig.thinkingConfig.thinkingLevel").Exists() {
+			t.Fatalf("thinkingLevel=THINKING_LEVEL_UNSPECIFIED must be deleted: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("generationConfig.thinkingConfig.thinkingBudget").Int(); got != 4096 {
+			t.Fatalf("thinkingBudget = %d, want 4096", got)
+		}
+		if flatDoc.Get("entitlement").Exists() {
+			t.Fatalf("entitlement must be omitted when userTier is empty: %s", flatDoc.String())
+		}
+	})
+
+	t.Run("credits enabled with empty experience uses fallback experience and omits model", func(t *testing.T) {
+		inDoc := ojson.NewDoc(baseV1Internal)
+		_ = inDoc.SetRawBytes("enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`))
+
+		CanonicalizeAntigravityAICodeRequestDoc(inDoc)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(inDoc, "", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+		if flatDoc.Get("model").Exists() {
+			t.Fatalf("flat doc must NOT emit model when credit fallback activates aicode arm: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("aicode.experience").String(); got != AntigravityAICodeFallbackCreditExperience {
+			t.Fatalf("aicode.experience = %q, want %q", got, AntigravityAICodeFallbackCreditExperience)
+		}
+		credits := flatDoc.Get("aicode.enabledCredits").Array()
+		if len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
+			t.Fatalf("aicode.enabledCredits = %s, want [GOOGLE_ONE_AI]", flatDoc.Get("aicode.enabledCredits").Raw)
+		}
+
+		// Existing aicode object with empty experience + GOOGLE_ONE_AI credit also activates fallback.
+		inDocExisting := ojson.NewDoc(baseV1Internal)
+		_ = inDocExisting.SetRawBytes("aicode", []byte(`{"experience":"","enabledCredits":["GOOGLE_ONE_AI"]}`))
+		CanonicalizeAntigravityAICodeRequestDoc(inDocExisting)
+		flatDocExisting, _, errFrameExisting := ToAICodeGenerateContentDoc(inDocExisting, "", "", false)
+		if errFrameExisting != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc(existing) error: %v", errFrameExisting)
+		}
+		if flatDocExisting.Get("model").Exists() {
+			t.Fatalf("flat doc must NOT emit model when existing aicode carries GOOGLE_ONE_AI: %s", flatDocExisting.String())
+		}
+		if got := flatDocExisting.Get("aicode.experience").String(); got != AntigravityAICodeFallbackCreditExperience {
+			t.Fatalf("existing aicode.experience = %q, want %q", got, AntigravityAICodeFallbackCreditExperience)
+		}
+
+		// Without GOOGLE_ONE_AI credits, an empty-experience aicode object must NEVER be emitted.
+		inDocNoCredit := ojson.NewDoc(baseV1Internal)
+		_ = inDocNoCredit.SetRawBytes("aicode", []byte(`{"experience":"","enabledCredits":[]}`))
+		CanonicalizeAntigravityAICodeRequestDoc(inDocNoCredit)
+		flatNoCredit, _, errNoCredit := ToAICodeGenerateContentDoc(inDocNoCredit, "", "", false)
+		if errNoCredit != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc(noCredit) error: %v", errNoCredit)
+		}
+		if flatNoCredit.Get("aicode").Exists() {
+			t.Fatalf("flat doc must NOT emit experience-less aicode without credits: %s", flatNoCredit.String())
+		}
+		if got := flatNoCredit.Get("model").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("model = %q, want gemini-4-carbon-high", got)
+		}
+	})
+
+	t.Run("businessMode moves IDs from labels to X-Aicode headers lowercases remaining labels and omits sessionId", func(t *testing.T) {
+		inDoc := ojson.NewDoc(baseV1Internal)
+		CanonicalizeAntigravityAICodeRequestDoc(inDoc)
+		flatDoc, extraHeaders, errFrame := ToAICodeGenerateContentDoc(inDoc, "", "", true)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+
+		if flatDoc.Get("sessionId").Exists() {
+			t.Fatalf("businessMode must omit sessionId per businessaicode proto: %s", flatDoc.String())
+		}
+		if flatDoc.Get("continuationToken").Exists() {
+			t.Fatalf("businessMode must omit continuationToken: %s", flatDoc.String())
+		}
+
+		if got := extraHeaders.Get("X-Aicode-Prompt-Id"); got != "PROMPT-9" {
+			t.Fatalf("X-Aicode-Prompt-Id = %q, want PROMPT-9", got)
+		}
+		if got := extraHeaders.Get("X-Aicode-Request-Id"); got != "REQ-9" {
+			t.Fatalf("X-Aicode-Request-Id = %q, want REQ-9", got)
+		}
+		if got := extraHeaders.Get("X-Aicode-Trajectory-Id"); got != "TRAJ-9" {
+			t.Fatalf("X-Aicode-Trajectory-Id = %q, want TRAJ-9", got)
+		}
+		for _, moved := range []string{"prompt_id", "request_id", "trajectory_id"} {
+			if flatDoc.Get("labels." + moved).Exists() {
+				t.Fatalf("businessMode must delete %q from labels: %s", moved, flatDoc.Get("labels").Raw)
+			}
+		}
+		if got := flatDoc.Get("labels.cascade_id").String(); got != "cas-123" {
+			t.Fatalf("labels.cascade_id = %q, want lowercased cas-123", got)
+		}
+		if got := flatDoc.Get("labels.used_claude").String(); got != "true" {
+			t.Fatalf("labels.used_claude = %q, want lowercased true", got)
+		}
+	})
+
+	t.Run("FromAICodeGenerateContentPayload wraps flat response and lifts creditUsageMetadata", func(t *testing.T) {
+		flatResp := []byte(`{
+			"candidates": [{"content": {"role": "model", "parts": [{"text": "world"}]}, "finishReason": "STOP"}],
+			"promptFeedback": {"blockReason": "BLOCKED_REASON_UNSPECIFIED"},
+			"usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 5, "totalTokenCount": 17},
+			"modelVersion": "gemini-4-carbon-high",
+			"responseId": "resp-42",
+			"creditUsageMetadata": {
+				"consumedCredits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": 2}],
+				"remainingCredits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": 98}]
+			}
+		}`)
+		nested := FromAICodeGenerateContentPayload(flatResp)
+		if got := ojson.GetBytesNoCopy(nested, "response.candidates.0.content.parts.0.text").String(); got != "world" {
+			t.Fatalf("response.candidates text = %q, want world (nested=%s)", got, string(nested))
+		}
+		if got := ojson.GetBytesNoCopy(nested, "response.usageMetadata.totalTokenCount").Int(); got != 17 {
+			t.Fatalf("response.usageMetadata.totalTokenCount = %d, want 17", got)
+		}
+		if got := ojson.GetBytesNoCopy(nested, "response.modelVersion").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("response.modelVersion = %q, want gemini-4-carbon-high", got)
+		}
+		if got := ojson.GetBytesNoCopy(nested, "response.responseId").String(); got != "resp-42" {
+			t.Fatalf("response.responseId = %q, want resp-42", got)
+		}
+		if got := ojson.GetBytesNoCopy(nested, "response.promptFeedback.blockReason").String(); got != "BLOCKED_REASON_UNSPECIFIED" {
+			t.Fatalf("response.promptFeedback.blockReason = %q", got)
+		}
+		if got := ojson.GetBytesNoCopy(nested, "consumedCredits.0.creditAmount").Int(); got != 2 {
+			t.Fatalf("top-level consumedCredits.0.creditAmount = %d, want 2 (nested=%s)", got, string(nested))
+		}
+		if got := ojson.GetBytesNoCopy(nested, "remainingCredits.0.creditAmount").Int(); got != 98 {
+			t.Fatalf("top-level remainingCredits.0.creditAmount = %d, want 98", got)
+		}
+
+		// Error objects must pass through untouched.
+		errObj := []byte(`{"error":{"code":403,"message":"denied"}}`)
+		if got := string(FromAICodeGenerateContentPayload(errObj)); got != string(errObj) {
+			t.Fatalf("error object modified: got %s, want %s", got, string(errObj))
+		}
+		arrErr := []byte(`[{"error":{"code":403,"message":"denied"}}]`)
+		if got := string(FromAICodeGenerateContentPayload(arrErr)); got != string(arrErr) {
+			t.Fatalf("array error object modified: got %s, want %s", got, string(arrErr))
+		}
+		// Already-wrapped v1internal response passes through untouched.
+		alreadyNested := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}`)
+		if got := string(FromAICodeGenerateContentPayload(alreadyNested)); got != string(alreadyNested) {
+			t.Fatalf("already-wrapped response modified: got %s", got)
+		}
+	})
+}
+
+func TestAICodeFinalizePayloadDocBarrierPreserved(t *testing.T) {
+	t.Run("snake_case generationConfig aliases normalized before FinalizePayloadDoc allow topP filtering and user thinkingBudget override", func(t *testing.T) {
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: map[string]any{
+							"generationConfig.temperature":                   0.77,
+							"generationConfig.thinkingConfig.thinkingBudget": 8192,
+						},
+					},
+				},
+				Filter: []config.PayloadFilterRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: []string{
+							"safetySettings",
+							"generationConfig.topP",
+							"generationConfig.thinkingConfig.thinkingLevel",
+						},
+					},
+				},
+			},
+		}
+
+		raw := []byte(`{
+			"project": "p1",
+			"model": "gemini-4-carbon-high",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}],
+				"generationConfig": {
+					"temperature": 0.1,
+					"top_p": 0.9,
+					"top_k": 40,
+					"max_output_tokens": 1024,
+					"candidate_count": 1,
+					"stop_sequences": ["END"],
+					"response_mime_type": "application/json",
+					"response_schema": {"type": "OBJECT"},
+					"response_json_schema": {"type": "object"},
+					"thinking_config": {
+						"include_thoughts": true,
+						"thinking_level": "HIGH",
+						"thinking_budget": 2048
+					}
+				}
+			}
+		}`)
+		doc := ojson.NewDoc(raw)
+		// Pre-finalization canonicalization normalizes snake_case aliases and scrubs built-in ThinkingConfig.
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		for _, snakeKey := range []string{
+			"request.generationConfig.top_p",
+			"request.generationConfig.top_k",
+			"request.generationConfig.max_output_tokens",
+			"request.generationConfig.candidate_count",
+			"request.generationConfig.stop_sequences",
+			"request.generationConfig.response_mime_type",
+			"request.generationConfig.response_schema",
+			"request.generationConfig.response_json_schema",
+			"request.generationConfig.thinking_config",
+		} {
+			if doc.Get(snakeKey).Exists() {
+				t.Fatalf("snake_case alias %q survived pre-finalization canonicalization: %s", snakeKey, doc.String())
+			}
+		}
+		if doc.Get("request.generationConfig.thinkingConfig.thinkingBudget").Exists() {
+			t.Fatalf("built-in thinkingBudget should be scrubbed before FinalizePayloadDoc when thinkingLevel is active: %s", doc.String())
+		}
+
+		finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-4-carbon-high", "antigravity", "request", raw, cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		ctx := WithPayloadFinalizer(context.Background(), finalizer)
+		FinalizePayloadDoc(ctx, doc)
+
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(doc, "", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+
+		if got := flatDoc.Get("generationConfig.temperature").Float(); got != 0.77 {
+			t.Fatalf("temperature = %v, want user override 0.77", got)
+		}
+		if flatDoc.Get("safetySettings").Exists() {
+			t.Fatalf("filtered safetySettings was restored: %s", flatDoc.String())
+		}
+		if flatDoc.Get("generationConfig.topP").Exists() || flatDoc.Get("generationConfig.top_p").Exists() {
+			t.Fatalf("filtered top_p/topP survived into v1alpha payload: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("generationConfig.topK").Int(); got != 40 {
+			t.Fatalf("topK = %d, want 40", got)
+		}
+		if got := flatDoc.Get("generationConfig.maxOutputTokens").Int(); got != 1024 {
+			t.Fatalf("maxOutputTokens = %d, want 1024", got)
+		}
+		if got := flatDoc.Get("generationConfig.candidateCount").Int(); got != 1 {
+			t.Fatalf("candidateCount = %d, want 1", got)
+		}
+		if got := flatDoc.Get("generationConfig.stopSequences.0").String(); got != "END" {
+			t.Fatalf("stopSequences.0 = %q, want END", got)
+		}
+		if got := flatDoc.Get("generationConfig.responseMimeType").String(); got != "application/json" {
+			t.Fatalf("responseMimeType = %q, want application/json", got)
+		}
+		if !flatDoc.Get("generationConfig.responseSchema").IsObject() || !flatDoc.Get("generationConfig.responseJsonSchema").IsObject() {
+			t.Fatalf("responseSchema/responseJsonSchema missing: %s", flatDoc.String())
+		}
+		if flatDoc.Get("generationConfig.thinkingConfig.thinkingLevel").Exists() {
+			t.Fatalf("filtered thinkingLevel survived: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("generationConfig.thinkingConfig.thinkingBudget").Int(); got != 8192 {
+			t.Fatalf("user-configured thinkingBudget = %d, want 8192", got)
+		}
+		if !flatDoc.Get("generationConfig.thinkingConfig.includeThoughts").Bool() {
+			t.Fatalf("includeThoughts lost: %s", flatDoc.String())
+		}
+	})
+
+	t.Run("user-configured thinkingLevel + thinkingBudget conflict returns clear validation error instead of silently deleting thinkingBudget", func(t *testing.T) {
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: map[string]any{
+							"generationConfig.thinkingConfig.thinkingBudget": 4096,
+						},
+					},
+				},
+			},
+		}
+		raw := []byte(`{
+			"model": "gemini-4-carbon-high",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"generationConfig": {
+					"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "HIGH"}
+				}
+			}
+		}`)
+		doc := ojson.NewDoc(raw)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-4-carbon-high", "antigravity", "request", raw, cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		ctx := WithPayloadFinalizer(context.Background(), finalizer)
+		FinalizePayloadDoc(ctx, doc)
+
+		_, _, errFrame := ToAICodeGenerateContentDoc(doc, "", "", false)
+		if errFrame == nil {
+			t.Fatal("ToAICodeGenerateContentDoc() = nil error for conflicting thinkingLevel + user-set thinkingBudget, want validation error")
+		}
+		// Ensure input doc was NOT mutated (user-configured thinkingBudget preserved).
+		if got := doc.Get("request.generationConfig.thinkingConfig.thinkingBudget").Int(); got != 4096 {
+			t.Fatalf("input doc thinkingBudget = %d, want 4096 untouched", got)
+		}
+	})
+
+	t.Run("post-finalization ToAICodeGenerateContentDoc does not silently re-merge snake_case thinking_config", func(t *testing.T) {
+		doc := ojson.NewDocString(`{
+			"model": "gemini-4-carbon-high",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"generationConfig": {
+					"thinking_config": {"thinking_budget": 1024}
+				}
+			}
+		}`)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(doc, "", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+		if flatDoc.Get("generationConfig.thinkingConfig").Exists() {
+			t.Fatalf("ToAICodeGenerateContentDoc unexpectedly re-merged snake_case thinking_config post-finalization: %s", flatDoc.String())
+		}
+	})
+}
+
+func TestAICodeCanonicalizeBeforeFinalizeDoesNotResurrectFilteredAliases(t *testing.T) {
+	cfg := &config.Config{
+		Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{
+				{
+					Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+					Params: []string{"tools", "safetySettings"},
+				},
+			},
+		},
+	}
+
+	raw := []byte(`{
+		"model": "gemini-4-carbon-high",
+		"tools": [{"functionDeclarations": [{"name": "top_level_tool"}]}],
+		"safety_settings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}],
+		"request": {
+			"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+			"tools": [{"functionDeclarations": [{"name": "nested_tool"}]}],
+			"safety_settings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}]
+		}
+	}`)
+	doc := ojson.NewDoc(raw)
+	finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-4-carbon-high", "antigravity", "request", raw, cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+	ctx := WithPayloadFinalizer(context.Background(), finalizer)
+
+	CanonicalizeAntigravityAICodeRequestDoc(doc)
+	FinalizePayloadDoc(ctx, doc)
+	flatDoc, _, errFrame := ToAICodeGenerateContentDoc(doc, "", "", false)
+	if errFrame != nil {
+		t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+	}
+
+	if flatDoc.Get("tools").Exists() {
+		t.Fatalf("filtered tools was resurrected from top-level alias: %s", flatDoc.String())
+	}
+	if flatDoc.Get("safetySettings").Exists() {
+		t.Fatalf("filtered safetySettings was resurrected from snake_case alias: %s", flatDoc.String())
+	}
+
+	// Direct check: ToAICodeGenerateContentDoc itself must NEVER fall back to
+	// top-level or snake_case aliases when canonical request.* is absent.
+	directDoc := ojson.NewDocString(`{
+		"model": "gemini-4-carbon-high",
+		"tools": [{"functionDeclarations": [{"name": "orphan_top_level"}]}],
+		"request": {
+			"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+			"tool_config": {"function_calling_config": {"mode": "AUTO"}}
+		}
+	}`)
+	directFlat, _, errDirect := ToAICodeGenerateContentDoc(directDoc, "", "", false)
+	if errDirect != nil {
+		t.Fatalf("ToAICodeGenerateContentDoc(direct) error: %v", errDirect)
+	}
+	if directFlat.Get("tools").Exists() {
+		t.Fatalf("ToAICodeGenerateContentDoc resurrected top-level tools: %s", directFlat.String())
+	}
+	if directFlat.Get("toolConfig").Exists() {
+		t.Fatalf("ToAICodeGenerateContentDoc resurrected snake_case tool_config: %s", directFlat.String())
+	}
+}
+
+func TestAICodeMixedCamelAndSnakeGenerationAndThinkingConfigExclusivity(t *testing.T) {
+	t.Run("mixed generationConfig and generation_config with thinkingConfig and thinking_config", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gemini-4-carbon-high",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"generationConfig": {
+					"temperature": 0.4,
+					"thinkingConfig": {
+						"thinkingBudget": 4096
+					}
+				},
+				"generation_config": {
+					"topP": 0.85,
+					"thinking_config": {
+						"thinking_level": "HIGH",
+						"include_thoughts": true
+					}
+				}
+			}
+		}`)
+		doc := ojson.NewDoc(raw)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+
+		if doc.Get("request.generation_config").Exists() {
+			t.Fatalf("request.generation_config must be deleted before FinalizePayloadDoc: %s", doc.String())
+		}
+		if doc.Get("request.generationConfig.thinking_config").Exists() {
+			t.Fatalf("request.generationConfig.thinking_config must be deleted before FinalizePayloadDoc: %s", doc.String())
+		}
+
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(doc, "", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+		if flatDoc.Get("generation_config").Exists() || flatDoc.Get("generationConfig.thinking_config").Exists() {
+			t.Fatalf("snake_case generation/thinking containers leaked into v1alpha JSON: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("generationConfig.temperature").Float(); got != 0.4 {
+			t.Fatalf("temperature = %v, want 0.4", got)
+		}
+		if got := flatDoc.Get("generationConfig.topP").Float(); got != 0.85 {
+			t.Fatalf("topP = %v, want 0.85", got)
+		}
+		if got := flatDoc.Get("generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+			t.Fatalf("thinkingLevel = %q, want HIGH (body=%s)", got, flatDoc.String())
+		}
+		if !flatDoc.Get("generationConfig.thinkingConfig.includeThoughts").Bool() {
+			t.Fatalf("includeThoughts must be preserved as true: %s", flatDoc.String())
+		}
+		if flatDoc.Get("generationConfig.thinkingConfig.thinkingBudget").Exists() || flatDoc.Get("generationConfig.thinkingConfig.thinking_budget").Exists() {
+			t.Fatalf("thinkingBudget must be removed when thinkingLevel is active: %s", flatDoc.String())
+		}
+	})
+
+	t.Run("coexisting thinkingConfig and thinking_config inside generationConfig", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gemini-4-carbon-high",
+			"request": {
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+				"generationConfig": {
+					"thinkingConfig": {
+						"thinkingLevel": "LOW"
+					},
+					"thinking_config": {
+						"thinking_budget": 2048,
+						"include_thoughts": true
+					}
+				}
+			}
+		}`)
+		doc := ojson.NewDoc(raw)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(doc, "", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc error: %v", errFrame)
+		}
+
+		if flatDoc.Get("generationConfig.thinking_config").Exists() {
+			t.Fatalf("thinking_config must be removed: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("generationConfig.thinkingConfig.thinkingLevel").String(); got != "LOW" {
+			t.Fatalf("thinkingLevel = %q, want LOW", got)
+		}
+		if flatDoc.Get("generationConfig.thinkingConfig.thinkingBudget").Exists() || flatDoc.Get("generationConfig.thinkingConfig.thinking_budget").Exists() {
+			t.Fatalf("thinkingBudget must be scrubbed: %s", flatDoc.String())
+		}
+		if !flatDoc.Get("generationConfig.thinkingConfig.includeThoughts").Bool() {
+			t.Fatalf("includeThoughts must be preserved: %s", flatDoc.String())
+		}
+	})
+}
+
+func TestToAICodeGenerateContentDocWithOptions(t *testing.T) {
+	base := []byte(`{
+		"project": "p-legacy",
+		"model": "gemini-4-carbon-high",
+		"request": {
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"sessionId": "sess-1"
+		}
+	}`)
+
+	t.Run("unmapped model without credits keeps model arm even when DefaultExperience is set", func(t *testing.T) {
+		doc := ojson.NewDoc(base)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+			DefaultExperience: "agent-default-exp",
+		})
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDocWithOptions error: %v", errFrame)
+		}
+		if got := flatDoc.Get("model").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("model = %q, want gemini-4-carbon-high", got)
+		}
+		if flatDoc.Get("aicode").Exists() {
+			t.Fatalf("aicode must not be emitted without credits or model experience: %s", flatDoc.String())
+		}
+	})
+
+	t.Run("credits enabled uses DefaultExperience over fallback constant and omits model", func(t *testing.T) {
+		doc := ojson.NewDoc(base)
+		_ = doc.SetRawBytes("enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`))
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+			DefaultExperience: "surface-agent-default",
+		})
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDocWithOptions error: %v", errFrame)
+		}
+		if flatDoc.Get("model").Exists() {
+			t.Fatalf("model must be omitted when aicode arm is emitted: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("aicode.experience").String(); got != "surface-agent-default" {
+			t.Fatalf("aicode.experience = %q, want surface-agent-default", got)
+		}
+		credits := flatDoc.Get("aicode.enabledCredits").Array()
+		if len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
+			t.Fatalf("aicode.enabledCredits = %s, want [GOOGLE_ONE_AI]", flatDoc.Get("aicode.enabledCredits").Raw)
+		}
+	})
+
+	t.Run("businessMode emits top-level parent and consumer mode omits parent", func(t *testing.T) {
+		doc := ojson.NewDoc(base)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		bizFlat, _, errBiz := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+			BusinessMode: true,
+			Parent:       "my-biz-proj",
+		})
+		if errBiz != nil {
+			t.Fatalf("business framing error: %v", errBiz)
+		}
+		if got := bizFlat.Get("parent").String(); got != "projects/my-biz-proj" {
+			t.Fatalf("business parent = %q, want projects/my-biz-proj", got)
+		}
+
+		// Top-level parent is preserved through CanonicalizeAntigravityAICodeRequestDoc into business output.
+		docTopParent := ojson.NewDoc(base)
+		_ = docTopParent.Set("parent", "projects/explicit-parent")
+		CanonicalizeAntigravityAICodeRequestDoc(docTopParent)
+		if docTopParent.Get("parent").Exists() {
+			t.Fatalf("top-level parent should fold into request.parent: %s", docTopParent.String())
+		}
+		if got := docTopParent.Get("request.parent").String(); got != "projects/explicit-parent" {
+			t.Fatalf("request.parent = %q, want projects/explicit-parent", got)
+		}
+		bizExplicit, _, errExplicit := ToAICodeGenerateContentDocWithOptions(docTopParent, AICodeFramingOptions{
+			BusinessMode: true,
+			Parent:       "projects/default-parent",
+		})
+		if errExplicit != nil {
+			t.Fatalf("business explicit parent error: %v", errExplicit)
+		}
+		if got := bizExplicit.Get("parent").String(); got != "projects/explicit-parent" {
+			t.Fatalf("business parent = %q, want projects/explicit-parent", got)
+		}
+
+		// Consumer mode must NEVER emit parent even if provided.
+		consumerFlat, _, errConsumer := ToAICodeGenerateContentDocWithOptions(docTopParent, AICodeFramingOptions{
+			BusinessMode: false,
+			Parent:       "projects/should-not-emit",
+		})
+		if errConsumer != nil {
+			t.Fatalf("consumer framing error: %v", errConsumer)
+		}
+		if consumerFlat.Get("parent").Exists() {
+			t.Fatalf("consumer mode must omit parent: %s", consumerFlat.String())
+		}
+	})
+
+	t.Run("StageAntigravityAICodeDefaultsDoc respects Payload Filter and Override barrier", func(t *testing.T) {
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: map[string]any{
+							"parent":               "projects/override-proj",
+							"entitlement.userTier": "override-tier",
+						},
+					},
+				},
+				Filter: []config.PayloadFilterRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: []string{"aicode"},
+					},
+				},
+			},
+		}
+		// Filtering aicode while GOOGLE_ONE_AI credits remain active must return
+		// an explicit error rather than silently dropping paid credits.
+		docErr := ojson.NewDoc(base)
+		_ = docErr.SetRawBytes("enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`))
+		CanonicalizeAntigravityAICodeRequestDoc(docErr)
+		stagedErr := StageAntigravityAICodeDefaultsDoc(docErr, AICodeFramingOptions{
+			Experience:   "staged-exp",
+			UserTier:     "staged-tier",
+			BusinessMode: true,
+			Parent:       "staged-proj",
+		})
+		finalizerErr := NewPayloadFinalizer(cfg, "antigravity", "gemini-4-carbon-high", "antigravity", "request", base, cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		FinalizePayloadDoc(WithPayloadFinalizer(context.Background(), finalizerErr), docErr)
+		if _, _, errFrame := ToAICodeGenerateContentDocWithOptions(docErr, AICodeFramingOptions{
+			BusinessMode: true,
+			Staged:       &stagedErr,
+		}); errFrame == nil || !strings.Contains(errFrame.Error(), "aicode request requires a non-empty experience") {
+			t.Fatalf("expected non-empty experience error when aicode filtered with active credits, got: %v", errFrame)
+		}
+
+		// When credits are not active (or also filtered), filtering aicode cleanly
+		// switches oneof inference to top-level model while preserving overrides.
+		doc := ojson.NewDoc(base)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		staged := StageAntigravityAICodeDefaultsDoc(doc, AICodeFramingOptions{
+			Experience:   "staged-exp",
+			UserTier:     "staged-tier",
+			BusinessMode: true,
+			Parent:       "staged-proj",
+		})
+		finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-4-carbon-high", "antigravity", "request", base, cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		ctx := WithPayloadFinalizer(context.Background(), finalizer)
+		FinalizePayloadDoc(ctx, doc)
+
+		flatDoc, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+			BusinessMode: true,
+			Staged:       &staged,
+		})
+		if errFrame != nil {
+			t.Fatalf("framing error: %v", errFrame)
+		}
+		if flatDoc.Get("aicode").Exists() {
+			t.Fatalf("Payload.Filter removed aicode but framing resurrected it: %s", flatDoc.String())
+		}
+		if got := flatDoc.Get("model").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("model = %q, want gemini-4-carbon-high after aicode filtered", got)
+		}
+		if got := flatDoc.Get("parent").String(); got != "projects/override-proj" {
+			t.Fatalf("parent = %q, want projects/override-proj", got)
+		}
+		if got := flatDoc.Get("entitlement.userTier").String(); got != "override-tier" {
+			t.Fatalf("entitlement.userTier = %q, want override-tier", got)
+		}
+
+		// Filter parent + entitlement must not be resurrected either.
+		cfgFilterAll := &config.Config{
+			Payload: config.PayloadConfig{
+				Filter: []config.PayloadFilterRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: []string{"parent", "entitlement"},
+					},
+				},
+			},
+		}
+		doc2 := ojson.NewDoc(base)
+		CanonicalizeAntigravityAICodeRequestDoc(doc2)
+		StageAntigravityAICodeDefaultsDoc(doc2, AICodeFramingOptions{
+			UserTier:     "staged-tier",
+			BusinessMode: true,
+			Parent:       "staged-proj",
+		})
+		finalizer2 := NewPayloadFinalizer(cfgFilterAll, "antigravity", "gemini-4-carbon-high", "antigravity", "request", base, cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		FinalizePayloadDoc(WithPayloadFinalizer(context.Background(), finalizer2), doc2)
+		flatDoc2, _, errFrame2 := ToAICodeGenerateContentDocWithOptions(doc2, AICodeFramingOptions{
+			BusinessMode:          true,
+			DisableCreditFallback: true,
+		})
+		if errFrame2 != nil {
+			t.Fatalf("framing2 error: %v", errFrame2)
+		}
+		if flatDoc2.Get("parent").Exists() || flatDoc2.Get("entitlement").Exists() {
+			t.Fatalf("filtered parent/entitlement resurrected: %s", flatDoc2.String())
+		}
+	})
+
+	t.Run("StripAntigravityAICodeOnlyFieldsDoc removes v1alpha fields while keeping enabledCreditTypes", func(t *testing.T) {
+		doc := ojson.NewDocString(`{
+			"model": "gemini-4-carbon-high",
+			"parent": "projects/p1",
+			"entitlement": {"userTier": "tier-1"},
+			"aicode": {"experience": "exp-1"},
+			"enabledCreditTypes": ["GOOGLE_ONE_AI"],
+			"request": {
+				"parent": "projects/p2",
+				"entitlement": {"userTier": "tier-2"},
+				"aicode": {"experience": "exp-2"},
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+			}
+		}`)
+		StripAntigravityAICodeOnlyFieldsDoc(doc)
+		for _, gone := range []string{"parent", "entitlement", "aicode", "request.parent", "request.entitlement", "request.aicode"} {
+			if doc.Get(gone).Exists() {
+				t.Fatalf("field %q survived StripAntigravityAICodeOnlyFieldsDoc: %s", gone, doc.String())
+			}
+		}
+		if !doc.Get("enabledCreditTypes").IsArray() || !doc.Get("request.contents").IsArray() {
+			t.Fatalf("v1internal fields lost: %s", doc.String())
+		}
+	})
+
+	t.Run("bidirectional Payload Filter and Override control enabledCreditTypes and aicode.enabledCredits", func(t *testing.T) {
+		runPipeline := func(t *testing.T, inputJSON string, cfg *config.Config, stageOpts AICodeFramingOptions) (*ojson.Doc, error) {
+			t.Helper()
+			doc := ojson.NewDocString(inputJSON)
+			CanonicalizeAntigravityAICodeRequestDoc(doc)
+			staged := StageAntigravityAICodeDefaultsDoc(doc, stageOpts)
+			finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-unmapped", "antigravity", "request", []byte(inputJSON), cliproxyexecutor.Request{Model: "gemini-unmapped"}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), finalizer)
+			FinalizePayloadDoc(ctx, doc)
+			flatDoc, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+				DefaultExperience: stageOpts.DefaultExperience,
+				BusinessMode:      stageOpts.BusinessMode,
+				Staged:            &staged,
+				AICodeFiltered:    PayloadFiltersPath(ctx, "aicode") || PayloadFiltersPath(ctx, "aicode.experience"),
+			})
+			return flatDoc, errFrame
+		}
+
+		withCredits := `{"model":"gemini-unmapped","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		noCredits := `{"model":"gemini-unmapped","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+
+		// 1) Disabling credits on an unmapped model via any of the 4 rules retracts
+		// synthesized fallback aicode and cleanly emits top-level model.
+		disableCases := []struct {
+			name string
+			cfg  *config.Config
+		}{
+			{
+				name: "filter enabledCreditTypes",
+				cfg: &config.Config{Payload: config.PayloadConfig{Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: []string{"enabledCreditTypes"},
+				}}}},
+			},
+			{
+				name: "override enabledCreditTypes empty",
+				cfg: &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: map[string]any{"enabledCreditTypes": []any{}},
+				}}}},
+			},
+			{
+				name: "filter aicode.enabledCredits",
+				cfg: &config.Config{Payload: config.PayloadConfig{Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: []string{"aicode.enabledCredits"},
+				}}}},
+			},
+			{
+				name: "override aicode.enabledCredits empty",
+				cfg: &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: map[string]any{"aicode.enabledCredits": []any{}},
+				}}}},
+			},
+		}
+		for _, tc := range disableCases {
+			t.Run(tc.name, func(t *testing.T) {
+				flatDoc, err := runPipeline(t, withCredits, tc.cfg, AICodeFramingOptions{})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if flatDoc.Get("aicode").Exists() {
+					t.Fatalf("expected synthesized aicode retracted when credits disabled: %s", flatDoc.String())
+				}
+				if got := flatDoc.Get("model").String(); got != "gemini-unmapped" {
+					t.Fatalf("model = %q, want gemini-unmapped (body=%s)", got, flatDoc.String())
+				}
+			})
+		}
+
+		// 2) Disabling credits on a mapped model keeps aicode.experience and omits enabledCredits.
+		for _, tc := range disableCases {
+			t.Run("mapped_"+tc.name, func(t *testing.T) {
+				flatDoc, err := runPipeline(t, withCredits, tc.cfg, AICodeFramingOptions{Experience: "mapped-exp"})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got := flatDoc.Get("aicode.experience").String(); got != "mapped-exp" {
+					t.Fatalf("aicode.experience = %q, want mapped-exp", got)
+				}
+				if flatDoc.Get("aicode.enabledCredits").Exists() {
+					t.Fatalf("expected aicode.enabledCredits omitted: %s", flatDoc.String())
+				}
+				if flatDoc.Get("model").Exists() {
+					t.Fatalf("model must be omitted when aicode.experience is active: %s", flatDoc.String())
+				}
+			})
+		}
+
+		// 3) Enabling credits via Payload.Override on an unmapped model triggers
+		// DefaultExperience -> AntigravityAICodeFallbackCreditExperience.
+		enableCases := []struct {
+			name       string
+			params     map[string]any
+			defaultExp string
+			wantExp    string
+		}{
+			{
+				name:       "override enabledCreditTypes triggers fallback",
+				params:     map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+				defaultExp: "",
+				wantExp:    AntigravityAICodeFallbackCreditExperience,
+			},
+			{
+				name:       "override enabledCreditTypes uses DefaultExperience",
+				params:     map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+				defaultExp: "surface-default-exp",
+				wantExp:    "surface-default-exp",
+			},
+			{
+				name:       "override aicode.enabledCredits triggers fallback",
+				params:     map[string]any{"aicode.enabledCredits": []any{"GOOGLE_ONE_AI"}},
+				defaultExp: "",
+				wantExp:    AntigravityAICodeFallbackCreditExperience,
+			},
+		}
+		for _, tc := range enableCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: tc.params,
+				}}}}
+				flatDoc, err := runPipeline(t, noCredits, cfg, AICodeFramingOptions{DefaultExperience: tc.defaultExp})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if flatDoc.Get("model").Exists() {
+					t.Fatalf("model must be omitted when credits activate aicode: %s", flatDoc.String())
+				}
+				if got := flatDoc.Get("aicode.experience").String(); got != tc.wantExp {
+					t.Fatalf("aicode.experience = %q, want %q (body=%s)", got, tc.wantExp, flatDoc.String())
+				}
+				if got := flatDoc.Get("aicode.enabledCredits.0").String(); got != "GOOGLE_ONE_AI" {
+					t.Fatalf("aicode.enabledCredits.0 = %q, want GOOGLE_ONE_AI (body=%s)", got, flatDoc.String())
+				}
+			})
+		}
+	})
+
+	t.Run("non-empty aicode without experience returns error instead of dropping aicode", func(t *testing.T) {
+		// 1) aicode retains files after Payload.Filter strips aicode.experience.
+		cfgFilterExp := &config.Config{Payload: config.PayloadConfig{Filter: []config.PayloadFilterRule{{
+			Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+			Params: []string{"aicode.experience"},
+		}}}}
+		docFiles := ojson.NewDocString(`{"model":"gemini-4-carbon-high","aicode":{"files":[{"path":"a.go"}]},"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		CanonicalizeAntigravityAICodeRequestDoc(docFiles)
+		stagedFiles := StageAntigravityAICodeDefaultsDoc(docFiles, AICodeFramingOptions{Experience: "staged-exp"})
+		f1 := NewPayloadFinalizer(cfgFilterExp, "antigravity", "gemini-4-carbon-high", "antigravity", "request", docFiles.Bytes(), cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		FinalizePayloadDoc(WithPayloadFinalizer(context.Background(), f1), docFiles)
+		if _, _, err := ToAICodeGenerateContentDocWithOptions(docFiles, AICodeFramingOptions{Staged: &stagedFiles}); err == nil || !strings.Contains(err.Error(), "aicode request requires a non-empty experience") {
+			t.Fatalf("expected non-empty experience error when aicode.files remains, got: %v", err)
+		}
+
+		// 2) aicode has additionalContent without experience (direct framing call).
+		docAdd := ojson.NewDocString(`{"model":"gemini-4-carbon-high","aicode":{"additionalContent":"ctx"},"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		if _, _, err := ToAICodeGenerateContentDocWithOptions(docAdd, AICodeFramingOptions{}); err == nil || !strings.Contains(err.Error(), "aicode request requires a non-empty experience") {
+			t.Fatalf("expected non-empty experience error for aicode.additionalContent without experience, got: %v", err)
+		}
+
+		// 3) aicode.experience filtered while aicode.enabledCredits remains active.
+		docCredits := ojson.NewDocString(`{"model":"gemini-4-carbon-high","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		CanonicalizeAntigravityAICodeRequestDoc(docCredits)
+		stagedCredits := StageAntigravityAICodeDefaultsDoc(docCredits, AICodeFramingOptions{Experience: "staged-exp"})
+		f2 := NewPayloadFinalizer(cfgFilterExp, "antigravity", "gemini-4-carbon-high", "antigravity", "request", docCredits.Bytes(), cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+		FinalizePayloadDoc(WithPayloadFinalizer(context.Background(), f2), docCredits)
+		if _, _, err := ToAICodeGenerateContentDocWithOptions(docCredits, AICodeFramingOptions{Staged: &stagedCredits}); err == nil || !strings.Contains(err.Error(), "aicode request requires a non-empty experience") {
+			t.Fatalf("expected non-empty experience error when aicode.experience filtered with active credits, got: %v", err)
+		}
+	})
+
+	t.Run("FrameAntigravityV1InternalDoc strips v1alpha fields without mutating original doc", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"model":"gemini-4-carbon-high","parent":"projects/p","entitlement":{"userTier":"t"},"aicode":{"experience":"e"},"request":{"parent":"projects/p2","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		framed := FrameAntigravityV1InternalDoc(doc)
+		if framed == doc {
+			t.Fatal("expected framed copy when v1alpha fields present")
+		}
+		for _, gone := range []string{"parent", "entitlement", "aicode", "request.parent", "request.entitlement", "request.aicode"} {
+			if framed.Get(gone).Exists() {
+				t.Fatalf("framed v1internal doc retained %q: %s", gone, framed.String())
+			}
+		}
+		if !doc.Get("parent").Exists() {
+			t.Fatal("FrameAntigravityV1InternalDoc mutated original doc")
+		}
+		cleanDoc := ojson.NewDocString(`{"model":"gemini-4-carbon-high","request":{"contents":[]}}`)
+		if got := FrameAntigravityV1InternalDoc(cleanDoc); got != cleanDoc {
+			t.Fatal("expected clean doc to be returned without copying")
+		}
+	})
+
+	t.Run("StageAntigravityV1InternalCreditsDoc and FrameAntigravityV1InternalDoc honor Payload Filter and Override", func(t *testing.T) {
+		runV1Internal := func(t *testing.T, inputJSON string, cfg *config.Config) *ojson.Doc {
+			t.Helper()
+			doc := ojson.NewDocString(inputJSON)
+			StripAntigravityAICodeOnlyFieldsDoc(doc)
+			StageAntigravityV1InternalCreditsDoc(doc)
+			finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-4-carbon-high", "antigravity", "request", []byte(inputJSON), cliproxyexecutor.Request{Model: "gemini-4-carbon-high"}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), finalizer)
+			FinalizePayloadDoc(ctx, doc)
+			return FrameAntigravityV1InternalDoc(doc)
+		}
+
+		withCredits := `{"model":"gemini-4-carbon-high","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		noCredits := `{"model":"gemini-4-carbon-high","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+
+		// Passthrough preserves top-level enabledCreditTypes and omits request.enabledCreditTypes.
+		kept := runV1Internal(t, withCredits, &config.Config{})
+		if got := kept.Get("enabledCreditTypes.0").String(); got != "GOOGLE_ONE_AI" {
+			t.Fatalf("kept enabledCreditTypes.0 = %q, want GOOGLE_ONE_AI (doc=%s)", got, kept.String())
+		}
+		if kept.Get("request.enabledCreditTypes").Exists() {
+			t.Fatalf("wire v1internal doc must not retain request.enabledCreditTypes: %s", kept.String())
+		}
+
+		// Filter enabledCreditTypes removes both top-level and request.enabledCreditTypes.
+		filtered := runV1Internal(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+				Params: []string{"enabledCreditTypes"},
+			}},
+		}})
+		if filtered.Get("enabledCreditTypes").Exists() || filtered.Get("request.enabledCreditTypes").Exists() {
+			t.Fatalf("filtered v1internal doc must omit enabledCreditTypes: %s", filtered.String())
+		}
+
+		// Override enabledCreditTypes: [] removes both top-level and request.enabledCreditTypes.
+		emptied := runV1Internal(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{}},
+			}},
+		}})
+		if emptied.Get("enabledCreditTypes").Exists() || emptied.Get("request.enabledCreditTypes").Exists() {
+			t.Fatalf("emptied v1internal doc must omit enabledCreditTypes: %s", emptied.String())
+		}
+
+		// Override enabledCreditTypes: ["GOOGLE_ONE_AI"] hoists to top-level enabledCreditTypes.
+		enabled := runV1Internal(t, noCredits, &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+			}},
+		}})
+		if got := enabled.Get("enabledCreditTypes.0").String(); got != "GOOGLE_ONE_AI" {
+			t.Fatalf("enabled enabledCreditTypes.0 = %q, want GOOGLE_ONE_AI (doc=%s)", got, enabled.String())
+		}
+		if enabled.Get("request.enabledCreditTypes").Exists() {
+			t.Fatalf("wire v1internal doc must not retain request.enabledCreditTypes: %s", enabled.String())
+		}
+	})
+
+	t.Run("PayloadFiltersPath keeps Filter aicode consistent across original and Override enabledCreditTypes", func(t *testing.T) {
+		withCredits := `{"model":"gemini-unmapped","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		noCredits := `{"model":"gemini-unmapped","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+
+		runCase := func(t *testing.T, inputJSON string, cfg *config.Config) (*ojson.Doc, bool, error) {
+			t.Helper()
+			doc := ojson.NewDocString(inputJSON)
+			CanonicalizeAntigravityAICodeRequestDoc(doc)
+			staged := StageAntigravityAICodeDefaultsDoc(doc, AICodeFramingOptions{})
+			beforeEvals := PayloadConfigEvaluationCount()
+			finalizer := NewPayloadFinalizer(cfg, "antigravity", "gemini-unmapped", "antigravity", "request", []byte(inputJSON), cliproxyexecutor.Request{Model: "gemini-unmapped"}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), finalizer)
+			FinalizePayloadDoc(ctx, doc)
+			aicodeFiltered := PayloadFiltersPath(ctx, "aicode") || PayloadFiltersPath(ctx, "aicode.experience")
+			if gotDelta := PayloadConfigEvaluationCount() - beforeEvals; gotDelta != 1 {
+				t.Fatalf("payload rule evaluations = %d, want exactly 1", gotDelta)
+			}
+			flatDoc, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+				Staged:         &staged,
+				AICodeFiltered: aicodeFiltered,
+			})
+			return flatDoc, aicodeFiltered, errFrame
+		}
+
+		// 1) Original credits + Filter: ["aicode"] -> explicit rejection error.
+		cfgFilterOnly := &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode"},
+			}},
+		}}
+		_, filteredOrig, errOrig := runCase(t, withCredits, cfgFilterOnly)
+		if !filteredOrig || errOrig == nil || !strings.Contains(errOrig.Error(), "aicode request requires a non-empty experience") {
+			t.Fatalf("original credits + Filter[aicode] = (filtered=%v, err=%v), want explicit experience error", filteredOrig, errOrig)
+		}
+
+		// 2) Override credits + Filter: ["aicode"] -> identical explicit rejection error.
+		cfgOverrideAndFilter := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode"},
+			}},
+		}}
+		_, filteredOver, errOver := runCase(t, noCredits, cfgOverrideAndFilter)
+		if !filteredOver || errOver == nil || errOver.Error() != errOrig.Error() {
+			t.Fatalf("override credits + Filter[aicode] = (filtered=%v, err=%v), want identical error %q", filteredOver, errOver, errOrig.Error())
+		}
+
+		// 3) Override credits + Filter: ["aicode.experience"] -> identical explicit rejection error.
+		cfgOverrideAndFilterExp := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.experience"},
+			}},
+		}}
+		_, filteredExp, errExp := runCase(t, noCredits, cfgOverrideAndFilterExp)
+		if !filteredExp || errExp == nil || errExp.Error() != errOrig.Error() {
+			t.Fatalf("override credits + Filter[aicode.experience] = (filtered=%v, err=%v), want identical error %q", filteredExp, errExp, errOrig.Error())
+		}
+
+		// 4) No credits + Filter: ["aicode"] -> cleanly emits top-level model.
+		flatNoCredits, filteredNoCredits, errNoCredits := runCase(t, noCredits, cfgFilterOnly)
+		if !filteredNoCredits || errNoCredits != nil {
+			t.Fatalf("no credits + Filter[aicode] = (filtered=%v, err=%v), want (true, nil)", filteredNoCredits, errNoCredits)
+		}
+		if flatNoCredits.Get("aicode").Exists() || flatNoCredits.Get("model").String() != "gemini-unmapped" {
+			t.Fatalf("expected top-level model only: %s", flatNoCredits.String())
+		}
+
+		// 5) Child filter Filter: ["aicode.files"] does NOT count as filtering aicode or aicode.experience.
+		cfgChildFilter := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.files"},
+			}},
+		}}
+		flatChild, filteredChild, errChild := runCase(t, noCredits, cfgChildFilter)
+		if filteredChild || errChild != nil {
+			t.Fatalf("child filter Filter[aicode.files] = (filtered=%v, err=%v), want (false, nil)", filteredChild, errChild)
+		}
+		if got := flatChild.Get("aicode.experience").String(); got != AntigravityAICodeFallbackCreditExperience {
+			t.Fatalf("child filter aicode.experience = %q, want %q", got, AntigravityAICodeFallbackCreditExperience)
+		}
+
+		// 6) Non-matching model Filter: ["aicode"] does NOT trigger AICodeFiltered.
+		cfgOtherModelFilter := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "other-model", Protocol: "antigravity"}},
+				Params: []string{"aicode"},
+			}},
+		}}
+		flatOther, filteredOther, errOther := runCase(t, noCredits, cfgOtherModelFilter)
+		if filteredOther || errOther != nil {
+			t.Fatalf("non-matching model filter = (filtered=%v, err=%v), want (false, nil)", filteredOther, errOther)
+		}
+		if got := flatOther.Get("aicode.experience").String(); got != AntigravityAICodeFallbackCreditExperience {
+			t.Fatalf("non-matching model aicode.experience = %q, want %q", got, AntigravityAICodeFallbackCreditExperience)
+		}
+	})
+}
+
+func TestCrossAliasCreditsFilterAndExperienceOverridePreservation(t *testing.T) {
+	t.Run("cross-alias Filter disables credits regardless of Override alias", func(t *testing.T) {
+		run := func(t *testing.T, model, defaultExp string, cfg *config.Config) *ojson.Doc {
+			t.Helper()
+			in := `{"model":"` + model + `","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+			doc := ojson.NewDocString(in)
+			CanonicalizeAntigravityAICodeRequestDoc(doc)
+			staged := StageAntigravityAICodeDefaultsDoc(doc, AICodeFramingOptions{Experience: defaultExp})
+			before := PayloadConfigEvaluationCount()
+			fin := NewPayloadFinalizer(cfg, "antigravity", model, "antigravity", "request", []byte(in), cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), fin)
+			FinalizePayloadDoc(ctx, doc)
+			if gotDelta := PayloadConfigEvaluationCount() - before; gotDelta != 1 {
+				t.Fatalf("payload rule evaluations = %d, want 1", gotDelta)
+			}
+			if !AntigravityPayloadFiltersCredits(ctx) {
+				t.Fatal("expected AntigravityPayloadFiltersCredits(ctx) = true")
+			}
+			flat, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+				Staged:               &staged,
+				AICodeFiltered:       PayloadFiltersPath(ctx, "aicode") || PayloadFiltersPath(ctx, "aicode.experience"),
+				CreditsFiltered:      AntigravityPayloadFiltersCredits(ctx),
+				ExperienceOverridden: PayloadOverridesPath(ctx, "aicode.experience") || PayloadOverridesPath(ctx, "aicode"),
+			})
+			if errFrame != nil {
+				t.Fatalf("ToAICodeGenerateContentDocWithOptions() error: %v", errFrame)
+			}
+			return flat
+		}
+
+		// Case 1: Override enabledCreditTypes + Filter aicode.enabledCredits
+		cfgOverrideECTFilterAICodeEC := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+				Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+				Params: []string{"aicode.enabledCredits"},
+			}},
+		}}
+		mapped1 := run(t, "gemini-2.5-pro", "antigravity", cfgOverrideECTFilterAICodeEC)
+		if mapped1.Get("aicode.enabledCredits").Exists() || mapped1.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("mapped Override[enabledCreditTypes]+Filter[aicode.enabledCredits] leaked credits: %s", mapped1.String())
+		}
+		if mapped1.Get("aicode.experience").String() != "antigravity" {
+			t.Fatalf("mapped experience = %q, want antigravity: %s", mapped1.Get("aicode.experience").String(), mapped1.String())
+		}
+		unmapped1 := run(t, "gemini-unmapped", "", cfgOverrideECTFilterAICodeEC)
+		if unmapped1.Get("aicode").Exists() || unmapped1.Get("enabledCreditTypes").Exists() || unmapped1.Get("model").String() != "gemini-unmapped" {
+			t.Fatalf("unmapped Override[enabledCreditTypes]+Filter[aicode.enabledCredits] want model only: %s", unmapped1.String())
+		}
+
+		// Case 2: Override aicode.enabledCredits + Filter enabledCreditTypes
+		cfgOverrideAICodeECFilterECT := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+				Params: map[string]any{"aicode.enabledCredits": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+				Params: []string{"enabledCreditTypes"},
+			}},
+		}}
+		mapped2 := run(t, "gemini-2.5-pro", "antigravity", cfgOverrideAICodeECFilterECT)
+		if mapped2.Get("aicode.enabledCredits").Exists() || mapped2.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("mapped Override[aicode.enabledCredits]+Filter[enabledCreditTypes] leaked credits: %s", mapped2.String())
+		}
+		if mapped2.Get("aicode.experience").String() != "antigravity" {
+			t.Fatalf("mapped experience = %q, want antigravity: %s", mapped2.Get("aicode.experience").String(), mapped2.String())
+		}
+		unmapped2 := run(t, "gemini-unmapped", "", cfgOverrideAICodeECFilterECT)
+		if unmapped2.Get("aicode").Exists() || unmapped2.Get("enabledCreditTypes").Exists() || unmapped2.Get("model").String() != "gemini-unmapped" {
+			t.Fatalf("unmapped Override[aicode.enabledCredits]+Filter[enabledCreditTypes] want model only: %s", unmapped2.String())
+		}
+
+		// Verify Filter: ["aicode"] alone does NOT trigger AntigravityPayloadFiltersCredits.
+		cfgFilterAICodeOnly := &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode"},
+			}},
+		}}
+		docOnly := ojson.NewDocString(`{"model":"gemini-unmapped","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		finOnly := NewPayloadFinalizer(cfgFilterAICodeOnly, "antigravity", "gemini-unmapped", "antigravity", "request", docOnly.Bytes(), cliproxyexecutor.Request{Model: "gemini-unmapped"}, cliproxyexecutor.Options{})
+		ctxOnly := WithPayloadFinalizer(context.Background(), finOnly)
+		FinalizePayloadDoc(ctxOnly, docOnly)
+		if AntigravityPayloadFiltersCredits(ctxOnly) {
+			t.Fatal("Filter:[aicode] alone must NOT trigger AntigravityPayloadFiltersCredits")
+		}
+	})
+
+	t.Run("FrameAntigravityV1InternalDocForContext honors dual-alias credit Filter and Override", func(t *testing.T) {
+		runV1InternalCtx := func(t *testing.T, inputJSON string, cfg *config.Config) *ojson.Doc {
+			t.Helper()
+			doc := ojson.NewDocString(inputJSON)
+			StripAntigravityAICodeOnlyFieldsDoc(doc)
+			staged := StageAntigravityV1InternalCreditsDoc(doc)
+			fin := NewPayloadFinalizer(cfg, "antigravity", "gemini-unmapped", "antigravity", "request", []byte(inputJSON), cliproxyexecutor.Request{Model: "gemini-unmapped"}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), fin)
+			FinalizePayloadDoc(ctx, doc)
+			beforeFrame := doc.String()
+			framed := FrameAntigravityV1InternalDocForContext(ctx, doc, staged)
+			if doc.String() != beforeFrame {
+				t.Fatalf("FrameAntigravityV1InternalDocForContext mutated input doc: got %s, want %s", doc.String(), beforeFrame)
+			}
+			for _, forbidden := range []string{"aicode", "request.aicode", "request.enabledCreditTypes", "request.enabled_credit_types", "enabled_credit_types"} {
+				if framed.Get(forbidden).Exists() {
+					t.Fatalf("framed v1internal doc leaked %q: %s", forbidden, framed.String())
+				}
+			}
+			return framed
+		}
+
+		withCredits := `{"project":"p","model":"gemini-unmapped","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		withTwoCredits := `{"project":"p","model":"gemini-unmapped","enabledCreditTypes":["OTHER","GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		noCredits := `{"project":"p","model":"gemini-unmapped","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+
+		// 1) Filter: ["aicode.enabledCredits"] suppresses credits.
+		framedFilter := runV1InternalCtx(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.enabledCredits"},
+			}},
+		}})
+		if framedFilter.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal framed doc leaked enabledCreditTypes under Filter[aicode.enabledCredits]: %s", framedFilter.String())
+		}
+
+		// 2) Override: {"aicode.enabledCredits": []} suppresses initial credits.
+		framedOverrideEmpty := runV1InternalCtx(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"aicode.enabledCredits": []any{}},
+			}},
+		}})
+		if framedOverrideEmpty.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal framed doc leaked enabledCreditTypes under Override[aicode.enabledCredits=[]]: %s", framedOverrideEmpty.String())
+		}
+
+		// 3) Filter: ["aicode.enabledCredits.0"] deletes sole staged credit item and suppresses credits.
+		framedFilterIdx0 := runV1InternalCtx(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.enabledCredits.0"},
+			}},
+		}})
+		if framedFilterIdx0.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal framed doc leaked enabledCreditTypes under Filter[aicode.enabledCredits.0]: %s", framedFilterIdx0.String())
+		}
+
+		// 4a) With no rules, 2-item array ["OTHER","GOOGLE_ONE_AI"] is preserved untouched.
+		framedTwoCreditsPassthrough := runV1InternalCtx(t, withTwoCredits, &config.Config{})
+		if got := framedTwoCreditsPassthrough.Get("enabledCreditTypes").Raw; got != `["OTHER","GOOGLE_ONE_AI"]` {
+			t.Fatalf(`v1internal passthrough enabledCreditTypes = %s, want ["OTHER","GOOGLE_ONE_AI"]`, got)
+		}
+
+		// 4b) Filter: ["aicode.enabledCredits.0"] on 2-item array ["OTHER","GOOGLE_ONE_AI"]
+		// targets normalized ["GOOGLE_ONE_AI"] at index 0 identically to v1alpha and omits GOOGLE_ONE_AI.
+		framedTwoCreditsIdx0 := runV1InternalCtx(t, withTwoCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.enabledCredits.0"},
+			}},
+		}})
+		if framedTwoCreditsIdx0.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal framed doc leaked enabledCreditTypes under Filter[aicode.enabledCredits.0] on 2-item array: %s", framedTwoCreditsIdx0.String())
+		}
+
+		// 4c) Filter: ["enabledCreditTypes.1"] on 2-item array removes GOOGLE_ONE_AI while keeping OTHER.
+		framedFilterECTIdx1 := runV1InternalCtx(t, withTwoCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"enabledCreditTypes.1"},
+			}},
+		}})
+		if got := framedFilterECTIdx1.Get("enabledCreditTypes").Raw; got != `["OTHER"]` {
+			t.Fatalf(`v1internal enabledCreditTypes after Filter[enabledCreditTypes.1] = %s, want ["OTHER"]`, got)
+		}
+
+		// 5) Override: {"aicode.enabledCredits": ["GOOGLE_ONE_AI"]} enables credits cleanly when not filtered.
+		framedOverrideEnable := runV1InternalCtx(t, noCredits, &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"aicode.enabledCredits": []any{"GOOGLE_ONE_AI"}},
+			}},
+		}})
+		if got := framedOverrideEnable.Get("enabledCreditTypes.0").String(); got != "GOOGLE_ONE_AI" {
+			t.Fatalf("v1internal enabledCreditTypes.0 under Override[aicode.enabledCredits=[GOOGLE_ONE_AI]] = %q, want GOOGLE_ONE_AI (doc=%s)", got, framedOverrideEnable.String())
+		}
+
+		// 6) Override: {"aicode.enabledCredits": ["GOOGLE_ONE_AI"]} + Filter: ["enabledCreditTypes"] still suppresses credits.
+		framedOverrideEnableFiltered := runV1InternalCtx(t, noCredits, &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"aicode.enabledCredits": []any{"GOOGLE_ONE_AI"}},
+			}},
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"enabledCreditTypes"},
+			}},
+		}})
+		if framedOverrideEnableFiltered.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal framed doc leaked enabledCreditTypes when enabledCreditTypes filtered: %s", framedOverrideEnableFiltered.String())
+		}
+
+		// 7) Override: {"aicode.experience": "override-exp"} or Filter: ["aicode"] preserves initial credits.
+		framedOverrideExp := runV1InternalCtx(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: map[string]any{"aicode.experience": "override-exp"},
+			}},
+		}})
+		if got := framedOverrideExp.Get("enabledCreditTypes.0").String(); got != "GOOGLE_ONE_AI" {
+			t.Fatalf("v1internal lost enabledCreditTypes under Override[aicode.experience]: %s", framedOverrideExp.String())
+		}
+		framedFilterAICode := runV1InternalCtx(t, withCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode"},
+			}},
+		}})
+		if got := framedFilterAICode.Get("enabledCreditTypes.0").String(); got != "GOOGLE_ONE_AI" {
+			t.Fatalf("v1internal lost enabledCreditTypes under Filter[aicode]: %s", framedFilterAICode.String())
+		}
+
+		// 8) Non-canonical snake_case Override: {"aicode.enabled_credits": ["GOOGLE_ONE_AI"]}
+		// is ignored identically by both v1internal and v1alpha.
+		cfgSnakeEnable := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+				Params: map[string]any{"aicode.enabled_credits": []any{"GOOGLE_ONE_AI"}},
+			}},
+		}}
+		framedSnakeEnable := runV1InternalCtx(t, noCredits, cfgSnakeEnable)
+		if framedSnakeEnable.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal unexpectedly honored snake_case aicode.enabled_credits override: %s", framedSnakeEnable.String())
+		}
+		for _, tc := range []struct {
+			name      string
+			model     string
+			stagedExp string
+		}{
+			{name: "v1alpha_mapped", model: "gemini-2.5-pro", stagedExp: "antigravity"},
+			{name: "v1alpha_unmapped", model: "gemini-unmapped", stagedExp: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				in := `{"model":"` + tc.model + `","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+				doc := ojson.NewDocString(in)
+				CanonicalizeAntigravityAICodeRequestDoc(doc)
+				staged := StageAntigravityAICodeDefaultsDoc(doc, AICodeFramingOptions{Experience: tc.stagedExp})
+				fin := NewPayloadFinalizer(cfgSnakeEnable, "antigravity", tc.model, "antigravity", "request", []byte(in), cliproxyexecutor.Request{Model: tc.model}, cliproxyexecutor.Options{})
+				ctx := WithPayloadFinalizer(context.Background(), fin)
+				FinalizePayloadDoc(ctx, doc)
+				flat, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+					Staged:               &staged,
+					AICodeFiltered:       PayloadFiltersPath(ctx, "aicode") || PayloadFiltersPath(ctx, "aicode.experience"),
+					CreditsFiltered:      AntigravityPayloadFiltersCredits(ctx),
+					ExperienceOverridden: PayloadOverridesPath(ctx, "aicode.experience") || PayloadOverridesPath(ctx, "aicode"),
+				})
+				if errFrame != nil {
+					t.Fatalf("ToAICodeGenerateContentDocWithOptions() error: %v", errFrame)
+				}
+				if AntigravityAICodeDocHasPaidCredits(flat) || flat.Get("aicode.enabledCredits").Exists() || flat.Get("aicode.enabled_credits").Exists() {
+					t.Fatalf("v1alpha unexpectedly emitted paid credits under snake_case aicode.enabled_credits override: %s", flat.String())
+				}
+			})
+		}
+	})
+
+	t.Run("explicit Override aicode.experience equal to fallback default is preserved when credits filtered", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  *config.Config
+		}{
+			{
+				name: "Override string equal to fallback default",
+				cfg: &config.Config{Payload: config.PayloadConfig{
+					Override: []config.PayloadRule{{
+						Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+						Params: map[string]any{"aicode.experience": AntigravityAICodeFallbackCreditExperience},
+					}},
+					Filter: []config.PayloadFilterRule{{
+						Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+						Params: []string{"enabledCreditTypes"},
+					}},
+				}},
+			},
+			{
+				name: "OverrideRaw string equal to fallback default",
+				cfg: &config.Config{Payload: config.PayloadConfig{
+					OverrideRaw: []config.PayloadRule{{
+						Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+						Params: map[string]any{"aicode.experience": `"` + AntigravityAICodeFallbackCreditExperience + `"`},
+					}},
+					Filter: []config.PayloadFilterRule{{
+						Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+						Params: []string{"enabledCreditTypes"},
+					}},
+				}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				in := `{"model":"gemini-unmapped","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+				doc := ojson.NewDocString(in)
+				CanonicalizeAntigravityAICodeRequestDoc(doc)
+				staged := StageAntigravityAICodeDefaultsDoc(doc, AICodeFramingOptions{})
+				if !staged.StagedCreditFallback {
+					t.Fatalf("expected StagedCreditFallback=true, got %+v", staged)
+				}
+				before := PayloadConfigEvaluationCount()
+				fin := NewPayloadFinalizer(tc.cfg, "antigravity", "gemini-unmapped", "antigravity", "request", []byte(in), cliproxyexecutor.Request{Model: "gemini-unmapped"}, cliproxyexecutor.Options{})
+				ctx := WithPayloadFinalizer(context.Background(), fin)
+				FinalizePayloadDoc(ctx, doc)
+				if gotDelta := PayloadConfigEvaluationCount() - before; gotDelta != 1 {
+					t.Fatalf("payload rule evaluations = %d, want 1", gotDelta)
+				}
+				if !PayloadOverridesPath(ctx, "aicode.experience") {
+					t.Fatal("expected PayloadOverridesPath(ctx, aicode.experience) = true")
+				}
+				flat, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+					Staged:               &staged,
+					AICodeFiltered:       PayloadFiltersPath(ctx, "aicode") || PayloadFiltersPath(ctx, "aicode.experience"),
+					CreditsFiltered:      AntigravityPayloadFiltersCredits(ctx),
+					ExperienceOverridden: PayloadOverridesPath(ctx, "aicode.experience") || PayloadOverridesPath(ctx, "aicode"),
+				})
+				if errFrame != nil {
+					t.Fatalf("ToAICodeGenerateContentDocWithOptions() error: %v", errFrame)
+				}
+				if got := flat.Get("aicode.experience").String(); got != AntigravityAICodeFallbackCreditExperience {
+					t.Fatalf("aicode.experience = %q, want %q preserved: %s", got, AntigravityAICodeFallbackCreditExperience, flat.String())
+				}
+				if flat.Get("aicode.enabledCredits").Exists() || flat.Get("enabledCreditTypes").Exists() {
+					t.Fatalf("expected credits stripped: %s", flat.String())
+				}
+				if flat.Get("model").Exists() {
+					t.Fatalf("expected no top-level model when explicit aicode.experience preserved: %s", flat.String())
+				}
+			})
+		}
+	})
+
+	t.Run("explicit empty aicode.experience override never substitutes default experience", func(t *testing.T) {
+		runCase := func(t *testing.T, model, stagedExp, defaultExp, inputJSON string, cfg *config.Config) (*ojson.Doc, error) {
+			t.Helper()
+			doc := ojson.NewDocString(inputJSON)
+			CanonicalizeAntigravityAICodeRequestDoc(doc)
+			staged := StageAntigravityAICodeDefaultsDoc(doc, AICodeFramingOptions{
+				Experience:        stagedExp,
+				DefaultExperience: defaultExp,
+			})
+			before := PayloadConfigEvaluationCount()
+			fin := NewPayloadFinalizer(cfg, "antigravity", model, "antigravity", "request", []byte(inputJSON), cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), fin)
+			FinalizePayloadDoc(ctx, doc)
+			if gotDelta := PayloadConfigEvaluationCount() - before; gotDelta != 1 {
+				t.Fatalf("payload rule evaluations = %d, want 1", gotDelta)
+			}
+			if !PayloadOverridesPath(ctx, "aicode.experience") {
+				t.Fatal("expected PayloadOverridesPath(ctx, aicode.experience) = true")
+			}
+			flat, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{
+				DefaultExperience:    defaultExp,
+				Staged:               &staged,
+				AICodeFiltered:       PayloadFiltersPath(ctx, "aicode") || PayloadFiltersPath(ctx, "aicode.experience"),
+				CreditsFiltered:      AntigravityPayloadFiltersCredits(ctx),
+				ExperienceOverridden: PayloadOverridesPath(ctx, "aicode.experience") || PayloadOverridesPath(ctx, "aicode"),
+			})
+			return flat, errFrame
+		}
+
+		noCredits := `{"model":"gemini-unmapped","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		withCredits := `{"model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+
+		// 1) Unmapped model + NO initial credits + Override: {"enabledCreditTypes": ["GOOGLE_ONE_AI"], "aicode.experience": ""}
+		// MUST reject locally and NEVER substitute DefaultExperience or AntigravityAICodeFallbackCreditExperience.
+		for _, tc := range []struct {
+			name       string
+			defaultExp string
+			cfg        *config.Config
+		}{
+			{
+				name: "Override empty string without DefaultExperience",
+				cfg: &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: map[string]any{
+						"enabledCreditTypes": []any{"GOOGLE_ONE_AI"},
+						"aicode.experience":  "",
+					},
+				}}}},
+			},
+			{
+				name:       "Override empty string with DefaultExperience",
+				defaultExp: "surface-default-exp",
+				cfg: &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: map[string]any{
+						"enabledCreditTypes": []any{"GOOGLE_ONE_AI"},
+						"aicode.experience":  "",
+					},
+				}}}},
+			},
+			{
+				name: "OverrideRaw empty string with aicode.enabledCredits",
+				cfg: &config.Config{Payload: config.PayloadConfig{
+					Override: []config.PayloadRule{{
+						Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+						Params: map[string]any{"aicode.enabledCredits": []any{"GOOGLE_ONE_AI"}},
+					}},
+					OverrideRaw: []config.PayloadRule{{
+						Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+						Params: map[string]any{"aicode.experience": `""`},
+					}},
+				}},
+			},
+			{
+				name: "Override whitespace-only experience with credits",
+				cfg: &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+					Params: map[string]any{
+						"enabledCreditTypes": []any{"GOOGLE_ONE_AI"},
+						"aicode.experience":  "   ",
+					},
+				}}}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				flat, err := runCase(t, "gemini-unmapped", "", tc.defaultExp, noCredits, tc.cfg)
+				if err == nil || !strings.Contains(err.Error(), "aicode request requires a non-empty experience") {
+					t.Fatalf("got (doc=%v, err=%v), want explicit non-empty experience error", flat, err)
+				}
+			})
+		}
+
+		// 2) Mapped model + WITH initial credits + Override: {"aicode.experience": ""} also rejects.
+		cfgEmptyExpOnly := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+			Params: map[string]any{"aicode.experience": ""},
+		}}}}
+		if flat, errRunCase := runCase(t, "gemini-2.5-pro", "antigravity", "", withCredits, cfgEmptyExpOnly); errRunCase == nil || !strings.Contains(errRunCase.Error(), "aicode request requires a non-empty experience") {
+			t.Fatalf("mapped with credits + Override[aicode.experience=''] got (doc=%v, err=%v), want explicit error", flat, errRunCase)
+		}
+
+		// 3) No credits + Override: {"aicode.experience": ""} cleanly omits aicode and emits model
+		// on both unmapped and mapped models.
+		for _, tc := range []struct {
+			name      string
+			model     string
+			stagedExp string
+			input     string
+		}{
+			{name: "unmapped_no_credits", model: "gemini-unmapped", stagedExp: "", input: noCredits},
+			{name: "mapped_no_credits", model: "gemini-2.5-pro", stagedExp: "antigravity", input: `{"model":"gemini-2.5-pro","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				flat, err := runCase(t, tc.model, tc.stagedExp, "", tc.input, cfgEmptyExpOnly)
+				if err != nil {
+					t.Fatalf("unexpected error without credits: %v", err)
+				}
+				if flat.Get("aicode").Exists() {
+					t.Fatalf("expected aicode omitted when experience overridden empty without credits: %s", flat.String())
+				}
+				if got := flat.Get("model").String(); got != tc.model {
+					t.Fatalf("model = %q, want %q (doc=%s)", got, tc.model, flat.String())
+				}
+			})
+		}
+	})
+
+	t.Run("FrameAntigravityV1InternalCountTokensDoc strips credits and AICode fields without mutating doc", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"enabledCreditTypes":["GOOGLE_ONE_AI"],"parent":"p","request":{"enabledCreditTypes":["GOOGLE_ONE_AI"],"enabled_credit_types":["GOOGLE_ONE_AI"],"aicode":{"experience":"exp"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		before := doc.String()
+		framed := FrameAntigravityV1InternalCountTokensDoc(doc)
+		if doc.String() != before {
+			t.Fatalf("FrameAntigravityV1InternalCountTokensDoc mutated input doc: got %s, want %s", doc.String(), before)
+		}
+		for _, forbidden := range []string{"enabledCreditTypes", "enabled_credit_types", "request.enabledCreditTypes", "request.enabled_credit_types", "parent", "aicode", "request.aicode"} {
+			if framed.Get(forbidden).Exists() {
+				t.Fatalf("CountTokens framed doc leaked %q: %s", forbidden, framed.String())
+			}
+		}
+		if !framed.Get("request.contents").Exists() {
+			t.Fatalf("CountTokens framed doc dropped request.contents: %s", framed.String())
+		}
+	})
+
+	t.Run("AntigravityAICodeDocHasPaidCredits and SuppressAntigravityV1InternalPaidCreditsDoc", func(t *testing.T) {
+		if AntigravityAICodeDocHasPaidCredits(nil) {
+			t.Fatal("expected false for nil doc")
+		}
+		if AntigravityAICodeDocHasPaidCredits(ojson.NewDocString(`{"aicode":{"experience":"antigravity"}}`)) {
+			t.Fatal("expected false when enabledCredits omitted")
+		}
+		if !AntigravityAICodeDocHasPaidCredits(ojson.NewDocString(`{"aicode":{"experience":"antigravity","enabledCredits":["GOOGLE_ONE_AI"]}}`)) {
+			t.Fatal("expected true when GOOGLE_ONE_AI present")
+		}
+
+		// Sole GOOGLE_ONE_AI entry deletes enabledCreditTypes without mutating original doc.
+		sole := ojson.NewDocString(`{"project":"p","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"generationConfig":{"temperature":0.2}}}`)
+		beforeSole := sole.String()
+		suppressedSole := SuppressAntigravityV1InternalPaidCreditsDoc(sole)
+		if sole.String() != beforeSole {
+			t.Fatalf("SuppressAntigravityV1InternalPaidCreditsDoc mutated input: got %s, want %s", sole.String(), beforeSole)
+		}
+		if suppressedSole.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("expected enabledCreditTypes deleted when only GOOGLE_ONE_AI present: %s", suppressedSole.String())
+		}
+		if got := suppressedSole.Get("request.generationConfig.temperature").Float(); got != 0.2 {
+			t.Fatalf("non-credit field temperature = %v, want 0.2", got)
+		}
+
+		// Mixed ["OTHER","GOOGLE_ONE_AI"] removes only GOOGLE_ONE_AI and preserves OTHER.
+		mixed := ojson.NewDocString(`{"project":"p","enabledCreditTypes":["OTHER","GOOGLE_ONE_AI"]}`)
+		suppressedMixed := SuppressAntigravityV1InternalPaidCreditsDoc(mixed)
+		if got := suppressedMixed.Get("enabledCreditTypes").Raw; got != `["OTHER"]` {
+			t.Fatalf(`mixed suppressed enabledCreditTypes = %s, want ["OTHER"]`, got)
+		}
+
+		// Numeric enum value 1 is also suppressed cleanly.
+		numeric := ojson.NewDocString(`{"project":"p","enabledCreditTypes":[1]}`)
+		suppressedNumeric := SuppressAntigravityV1InternalPaidCreditsDoc(numeric)
+		if suppressedNumeric.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("expected numeric GOOGLE_ONE_AI (1) deleted: %s", suppressedNumeric.String())
+		}
+
+		// Clean doc without GOOGLE_ONE_AI is returned directly without copying.
+		clean := ojson.NewDocString(`{"project":"p","enabledCreditTypes":["OTHER"]}`)
+		if got := SuppressAntigravityV1InternalPaidCreditsDoc(clean); got != clean {
+			t.Fatal("expected clean doc without GOOGLE_ONE_AI to be returned directly")
+		}
+
+		// AntigravityDocHasInitialPaidCredits detects initial GOOGLE_ONE_AI credits
+		// consistently across top-level, nested, snake_case, and canonical aicode paths.
+		if AntigravityDocHasInitialPaidCredits(nil) {
+			t.Fatal("expected false for nil doc")
+		}
+		if AntigravityDocHasInitialPaidCredits(ojson.NewDocString(`{"project":"p","request":{"contents":[]}}`)) {
+			t.Fatal("expected false when no credits present")
+		}
+		if AntigravityDocHasInitialPaidCredits(ojson.NewDocString(`{"enabledCreditTypes":["OTHER"]}`)) {
+			t.Fatal("expected false when only non-GOOGLE_ONE_AI credit present")
+		}
+		for _, rawDoc := range []string{
+			`{"enabledCreditTypes":["GOOGLE_ONE_AI"]}`,
+			`{"enabled_credit_types":["GOOGLE_ONE_AI"]}`,
+			`{"request":{"enabledCreditTypes":["GOOGLE_ONE_AI"]}}`,
+			`{"request":{"enabled_credit_types":[1]}}`,
+			`{"request":{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]}}}`,
+			`{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]}}`,
+		} {
+			if !AntigravityDocHasInitialPaidCredits(ojson.NewDocString(rawDoc)) {
+				t.Fatalf("expected AntigravityDocHasInitialPaidCredits=true for %s", rawDoc)
+			}
+		}
+
+		// HoistAntigravityAICodeInitialCreditsDoc preserves sole aicode.enabledCredits
+		// credit sources before StripAntigravityAICodeOnlyFieldsDoc deletes aicode.
+		HoistAntigravityAICodeInitialCreditsDoc(nil)
+		for _, rawDoc := range []string{
+			`{"project":"p","request":{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]},"contents":[]}}`,
+			`{"project":"p","aicode":{"enabledCredits":["GOOGLE_ONE_AI"]},"request":{"contents":[]}}`,
+			`{"project":"p","request":{"aicode":{"enabledCredits":[1]},"contents":[]}}`,
+		} {
+			doc := ojson.NewDocString(rawDoc)
+			HoistAntigravityAICodeInitialCreditsDoc(doc)
+			StripAntigravityAICodeOnlyFieldsDoc(doc)
+			if !AntigravityDocHasInitialPaidCredits(doc) || doc.Get("enabledCreditTypes.0").String() != "GOOGLE_ONE_AI" {
+				t.Fatalf("HoistAntigravityAICodeInitialCreditsDoc failed to preserve credit for %s -> %s", rawDoc, doc.String())
+			}
+			if doc.Get("aicode").Exists() || doc.Get("request.aicode").Exists() {
+				t.Fatalf("aicode survived StripAntigravityAICodeOnlyFieldsDoc: %s", doc.String())
+			}
+		}
+
+		// Appends GOOGLE_ONE_AI to existing non-paid enabledCreditTypes without duplicating when already present.
+		withOther := ojson.NewDocString(`{"enabledCreditTypes":["OTHER"],"request":{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]}}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(withOther)
+		StripAntigravityAICodeOnlyFieldsDoc(withOther)
+		if got := withOther.Get("enabledCreditTypes").Array(); len(got) != 2 || got[0].String() != "OTHER" || got[1].String() != "GOOGLE_ONE_AI" {
+			t.Fatalf("expected [OTHER GOOGLE_ONE_AI], got %s", withOther.String())
+		}
+
+		alreadyPaid := ojson.NewDocString(`{"enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]}}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(alreadyPaid)
+		if got := alreadyPaid.Get("enabledCreditTypes").Array(); len(got) != 1 {
+			t.Fatalf("expected no duplicate GOOGLE_ONE_AI, got %s", alreadyPaid.String())
+		}
+
+		noPaid := ojson.NewDocString(`{"request":{"aicode":{"enabledCredits":["OTHER"]},"contents":[]}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(noPaid)
+		if noPaid.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("unexpected enabledCreditTypes hoisted for non-GOOGLE_ONE_AI credits: %s", noPaid.String())
+		}
+
+		// Alias precedence between request.aicode and top-level aicode (both camelCase
+		// enabledCredits and snake_case enabled_credits) matches
+		// CanonicalizeAntigravityAICodeRequestDoc 1:1.
+		for _, tc := range []struct {
+			name     string
+			rawDoc   string
+			wantPaid bool
+		}{
+			{
+				name:     "request empty enabledCredits stops before top-level enabledCredits",
+				rawDoc:   `{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]},"request":{"aicode":{"enabledCredits":[]},"contents":[]}}`,
+				wantPaid: false,
+			},
+			{
+				name:     "request empty enabledCredits stops before top-level enabled_credits",
+				rawDoc:   `{"aicode":{"enabled_credits":["GOOGLE_ONE_AI"]},"request":{"aicode":{"enabledCredits":[]},"contents":[]}}`,
+				wantPaid: false,
+			},
+			{
+				name:     "request empty enabled_credits stops before top-level enabled_credits",
+				rawDoc:   `{"aicode":{"enabled_credits":["GOOGLE_ONE_AI"]},"request":{"aicode":{"enabled_credits":[]},"contents":[]}}`,
+				wantPaid: false,
+			},
+			{
+				name:     "request null enabledCredits shadows top-level enabledCredits",
+				rawDoc:   `{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]},"request":{"aicode":{"enabledCredits":null},"contents":[]}}`,
+				wantPaid: false,
+			},
+			{
+				name:     "sole request enabled_credits enables paid credits",
+				rawDoc:   `{"request":{"aicode":{"enabled_credits":["GOOGLE_ONE_AI"]},"contents":[]}}`,
+				wantPaid: true,
+			},
+			{
+				name:     "sole top-level enabled_credits enables paid credits",
+				rawDoc:   `{"aicode":{"enabled_credits":["GOOGLE_ONE_AI"]},"request":{"contents":[]}}`,
+				wantPaid: true,
+			},
+			{
+				name:     "request aicode without credit keys merges top-level enabled_credits",
+				rawDoc:   `{"aicode":{"enabled_credits":["GOOGLE_ONE_AI"]},"request":{"aicode":{"experience":"exp"},"contents":[]}}`,
+				wantPaid: true,
+			},
+			{
+				name:     "request enabled_credits empty still merges missing top-level enabledCredits key",
+				rawDoc:   `{"aicode":{"enabledCredits":["GOOGLE_ONE_AI"]},"request":{"aicode":{"enabled_credits":[]},"contents":[]}}`,
+				wantPaid: true,
+			},
+			{
+				name:     "top-level empty enabledCredits stops before top-level enabled_credits",
+				rawDoc:   `{"aicode":{"enabledCredits":[],"enabled_credits":["GOOGLE_ONE_AI"]},"request":{"contents":[]}}`,
+				wantPaid: false,
+			},
+		} {
+			raw := ojson.NewDocString(tc.rawDoc)
+			gotBeforeCanon := AntigravityDocHasInitialPaidCredits(raw)
+			canon := ojson.NewDocString(tc.rawDoc)
+			CanonicalizeAntigravityAICodeRequestDoc(canon)
+			gotAfterCanon := AntigravityDocHasInitialPaidCredits(canon)
+			if gotBeforeCanon != tc.wantPaid || gotAfterCanon != tc.wantPaid {
+				t.Fatalf("%s: beforeCanon=%v afterCanon=%v want=%v (canon=%s)", tc.name, gotBeforeCanon, gotAfterCanon, tc.wantPaid, canon.String())
+			}
+			HoistAntigravityAICodeInitialCreditsDoc(raw)
+			StripAntigravityAICodeOnlyFieldsDoc(raw)
+			if hasHoisted := raw.Get("enabledCreditTypes.0").String() == "GOOGLE_ONE_AI"; hasHoisted != tc.wantPaid {
+				t.Fatalf("%s: hoisted=%v want=%v (doc=%s)", tc.name, hasHoisted, tc.wantPaid, raw.String())
+			}
+		}
+
+		// ExtractAntigravityAICodeExperienceDoc extracts trimmed experience from
+		// request.aicode.experience or top-level aicode.experience.
+		if got := ExtractAntigravityAICodeExperienceDoc(nil); got != "" {
+			t.Fatalf("ExtractAntigravityAICodeExperienceDoc(nil) = %q, want empty", got)
+		}
+		if got := ExtractAntigravityAICodeExperienceDoc(ojson.NewDocString(`{"aicode":{"experience":"  top-exp  "}}`)); got != "top-exp" {
+			t.Fatalf("top-level experience = %q, want top-exp", got)
+		}
+		if got := ExtractAntigravityAICodeExperienceDoc(ojson.NewDocString(`{"aicode":{"experience":"top-exp"},"request":{"aicode":{"experience":"req-exp"}}}`)); got != "req-exp" {
+			t.Fatalf("nested experience = %q, want req-exp", got)
+		}
+	})
+
+	t.Run("v1internal Override enabled_credit_types empty disables staged GOOGLE_ONE_AI and preserves Exist(aicode.experience) parity", func(t *testing.T) {
+		runV1InternalWithExp := func(t *testing.T, inputJSON, exp string, cfg *config.Config, standalone bool) *ojson.Doc {
+			t.Helper()
+			doc := ojson.NewDocString(inputJSON)
+			StripAntigravityAICodeOnlyFieldsDoc(doc)
+			staged := StageAntigravityV1InternalCreditsDoc(doc, exp)
+			fin := NewPayloadFinalizer(cfg, "antigravity", "gemini-2.5-pro", "antigravity", "request", []byte(inputJSON), cliproxyexecutor.Request{Model: "gemini-2.5-pro"}, cliproxyexecutor.Options{})
+			ctx := WithPayloadFinalizer(context.Background(), fin)
+			FinalizePayloadDoc(ctx, doc)
+			var framed *ojson.Doc
+			if standalone {
+				framed = FrameAntigravityV1InternalDoc(doc)
+			} else {
+				framed = FrameAntigravityV1InternalDocForContext(ctx, doc, staged)
+			}
+			for _, forbidden := range []string{"aicode", "request.aicode", "request.enabledCreditTypes", "request.enabled_credit_types", "enabled_credit_types"} {
+				if framed.Get(forbidden).Exists() {
+					t.Fatalf("framed v1internal doc leaked %q: %s", forbidden, framed.String())
+				}
+			}
+			return framed
+		}
+
+		withCredits := `{"project":"p","model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+		noCredits := `{"project":"p","model":"gemini-2.5-pro","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`
+
+		// 1) Override: {"enabled_credit_types": []} disables initial GOOGLE_ONE_AI on both contextual and standalone v1internal framing.
+		cfgDisableSnake := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity"}},
+				Params: map[string]any{"enabled_credit_types": []any{}},
+			}},
+		}}
+		if framed := runV1InternalWithExp(t, withCredits, "", cfgDisableSnake, false); framed.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal contextual framing leaked enabledCreditTypes under Override[enabled_credit_types=[]]: %s", framed.String())
+		}
+		if framed := runV1InternalWithExp(t, withCredits, "", cfgDisableSnake, true); framed.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal standalone framing leaked enabledCreditTypes under Override[enabled_credit_types=[]]: %s", framed.String())
+		}
+
+		// 1b) v1alpha matches v1internal and disables initial GOOGLE_ONE_AI under Override: {"enabled_credit_types": []}.
+		alphaDoc := ojson.NewDocString(withCredits)
+		CanonicalizeAntigravityAICodeRequestDoc(alphaDoc)
+		stagedAlpha := StageAntigravityAICodeDefaultsDoc(alphaDoc, AICodeFramingOptions{Experience: "antigravity"})
+		finAlpha := NewPayloadFinalizer(cfgDisableSnake, "antigravity", "gemini-2.5-pro", "antigravity", "request", []byte(withCredits), cliproxyexecutor.Request{Model: "gemini-2.5-pro"}, cliproxyexecutor.Options{})
+		ctxAlpha := WithPayloadFinalizer(context.Background(), finAlpha)
+		FinalizePayloadDoc(ctxAlpha, alphaDoc)
+		flatAlpha, _, errAlpha := ToAICodeGenerateContentDocWithOptions(alphaDoc, AICodeFramingOptions{
+			Staged:               &stagedAlpha,
+			AICodeFiltered:       PayloadFiltersPath(ctxAlpha, "aicode") || PayloadFiltersPath(ctxAlpha, "aicode.experience"),
+			CreditsFiltered:      AntigravityPayloadFiltersCredits(ctxAlpha),
+			ExperienceOverridden: PayloadOverridesPath(ctxAlpha, "aicode.experience") || PayloadOverridesPath(ctxAlpha, "aicode"),
+		})
+		if errAlpha != nil {
+			t.Fatalf("ToAICodeGenerateContentDocWithOptions() error: %v", errAlpha)
+		}
+		if AntigravityAICodeDocHasPaidCredits(flatAlpha) || flatAlpha.Get("aicode.enabledCredits").Exists() {
+			t.Fatalf("v1alpha leaked paid credits under Override[enabled_credit_types=[]]: %s", flatAlpha.String())
+		}
+
+		// 2) Exist: ["aicode.experience"] enable direction on v1internal with staged experience.
+		cfgExistEnable := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity", Exist: []string{"aicode.experience"}}},
+				Params: map[string]any{"aicode.enabledCredits": []any{"GOOGLE_ONE_AI"}},
+			}},
+		}}
+		if framed := runV1InternalWithExp(t, noCredits, "antigravity", cfgExistEnable, false); framed.Get("enabledCreditTypes.0").String() != "GOOGLE_ONE_AI" {
+			t.Fatalf("v1internal failed to enable GOOGLE_ONE_AI under Exist[aicode.experience]: %s", framed.String())
+		}
+		if framed := runV1InternalWithExp(t, noCredits, "", cfgExistEnable, false); framed.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal unexpectedly matched Exist[aicode.experience] with empty experience: %s", framed.String())
+		}
+
+		// 3) Exist: ["aicode.experience"] disable direction on v1internal with staged experience.
+		cfgExistDisable := &config.Config{Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity", Exist: []string{"aicode.experience"}}},
+				Params: map[string]any{"aicode.enabledCredits": []any{}},
+			}},
+		}}
+		if framed := runV1InternalWithExp(t, withCredits, "antigravity", cfgExistDisable, false); framed.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("v1internal failed to disable GOOGLE_ONE_AI under Exist[aicode.experience]: %s", framed.String())
+		}
+	})
+}

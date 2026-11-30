@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -480,13 +481,40 @@ func NormalizeSensitivePatternsReplace(in []SensitivePatternRule) []SensitivePat
 	return out
 }
 
-// SanitizeAntigravity normalizes Antigravity sensitive-word settings.
+// NormalizeAntigravityAICodeEndpointMode validates and normalizes
+// antigravity.aicode-endpoint-mode. Supported values are "", "v1internal",
+// "auto", and "v1alpha".
+func NormalizeAntigravityAICodeEndpointMode(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", AntigravityAICodeEndpointModeV1Internal, AntigravityAICodeEndpointModeAuto, AntigravityAICodeEndpointModeV1Alpha:
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+// ValidateAntigravityAICodeEndpointMode validates antigravity.aicode-endpoint-mode
+// consistently across startup config loading and management writes.
+func ValidateAntigravityAICodeEndpointMode(raw string) error {
+	if _, ok := NormalizeAntigravityAICodeEndpointMode(raw); !ok {
+		return fmt.Errorf("invalid oauth.providers.antigravity.aicode-endpoint-mode %q (allowed: v1internal, auto, v1alpha)", raw)
+	}
+	return nil
+}
+
+// SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
 		return
 	}
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
+	if normalized, ok := NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
+		cfg.Antigravity.AICodeEndpointMode = normalized
+	} else {
+		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
+	}
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.

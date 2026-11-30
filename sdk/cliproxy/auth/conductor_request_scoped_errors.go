@@ -121,6 +121,15 @@ func unwrapRequestStopErrorChanged(err error) (error, bool) {
 			return err, false
 		}
 		return markUpstreamExecutionAttemptWithProviderAndID(inner, wrapped.provider, wrapped.attemptID), true
+	case *attemptProviderError:
+		if wrapped == nil {
+			return nil, false
+		}
+		inner, changed := unwrapRequestStopErrorChanged(wrapped.cause)
+		if !changed {
+			return err, false
+		}
+		return markAttemptProvider(inner, wrapped.provider), true
 	default:
 		return err, false
 	}
@@ -441,11 +450,37 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
 }
 
-func applyRequestScopedActionToResult(action string, okAction bool, result *Result) {
-	if !okAction || result == nil || result.Error == nil {
+func applyRequestScopedActionToResult(err error, action string, okAction bool, result *Result) {
+	if result == nil || result.Error == nil {
 		return
 	}
+	provider := result.Provider
+	if strings.TrimSpace(provider) == "" {
+		provider = attemptProviderFromError(err)
+	}
+	// Classify built-in Antigravity policy stops on the original error before
+	// message conversion/prefixing so request-only policies stay request-scoped
+	// and never cool healthy credentials (including under continue-and-cooldown).
+	policyKind := classifyAntigravityPolicyStopForProvider(provider, err)
+	if policyKind == antigravityPolicyStopNone && err == nil {
+		policyKind = classifyAntigravityPolicyStopForProvider(provider, result.Error)
+	}
+	switch policyKind {
+	case antigravityPolicyStopTOS:
+		result.Error.Code = "tos_violation"
+		result.CredentialScope = true
+		return
+	case antigravityPolicyStopRequestOnly:
+		if !isRequestScopedStop(action, okAction) {
+			result.Error.Code = ErrorCodeRequestScoped
+			result.CredentialScope = false
+			return
+		}
+	}
 	if isTOSViolationResultError(result.Error) {
+		return
+	}
+	if !okAction {
 		return
 	}
 	if action == RequestScopedActionStop || action == RequestScopedActionContinue {
@@ -463,7 +498,7 @@ func (m *Manager) ApplyRequestScopedErrorResult(ctx context.Context, auth *Auth,
 		cfg = m.requestScopedErrorConfig(ctx)
 	}
 	action, okAction := matchRequestScopedErrorAction(auth, err, cfg)
-	applyRequestScopedActionToResult(action, okAction, result)
+	applyRequestScopedActionToResult(err, action, okAction, result)
 	return action, okAction
 }
 
@@ -498,6 +533,9 @@ func wrapRequestScopedContinueError(err error) error {
 	if marked, ok := err.(*upstreamExecutionAttemptError); ok && marked != nil && marked.cause != nil {
 		return markUpstreamExecutionAttemptWithProviderAndID(requestScopedContinueError{error: marked.cause}, marked.provider, marked.attemptID)
 	}
+	if marked, ok := err.(*attemptProviderError); ok && marked != nil && marked.cause != nil {
+		return markAttemptProvider(requestScopedContinueError{error: marked.cause}, marked.provider)
+	}
 	return requestScopedContinueError{error: err}
 }
 
@@ -510,10 +548,14 @@ func isRequestScopedStop(action string, okAction bool) bool {
 // preserved terminal response that is neither credential-scoped nor overridden
 // by a request-scoped continue rule).
 func isTerminalRequestStopError(err error) bool {
+	return isTerminalRequestStopErrorForProvider("", err)
+}
+
+func isTerminalRequestStopErrorForProvider(provider string, err error) bool {
 	if err == nil {
 		return false
 	}
-	if isRequestStopError(err) || isHomeExecutorPluginUnavailableError(err) {
+	if isRequestStopError(err) || isHomeExecutorPluginUnavailableError(err) || isAntigravityTerminalPolicyStopError(provider, err) {
 		return true
 	}
 	return isRequestTerminatedError(err) && !isCredentialScopedError(err) && !IsRequestScopedContinueError(err)
