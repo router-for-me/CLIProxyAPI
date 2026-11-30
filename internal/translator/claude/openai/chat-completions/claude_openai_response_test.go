@@ -409,18 +409,26 @@ func TestConvertClaudeResponseToOpenAI_StreamToolCallIndexIsZeroBased(t *testing
 	}
 	var streamedCalls []toolCallInfo
 
+	// Merge tool call deltas by index, as OpenAI clients do.
 	for _, ev := range events {
 		chunks := ConvertClaudeResponseToOpenAI(ctx, "claude-opus-4-6", nil, nil, ev, &param)
 		for _, chunk := range chunks {
 			tc := ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0")
-			if tc.Exists() {
+			if !tc.Exists() {
+				continue
+			}
+			if id := tc.Get("id").String(); id != "" {
 				streamedCalls = append(streamedCalls, toolCallInfo{
-					Index:     tc.Get("index").Int(),
-					ID:        tc.Get("id").String(),
-					Name:      tc.Get("function.name").String(),
-					Arguments: tc.Get("function.arguments").String(),
+					Index: tc.Get("index").Int(),
+					ID:    id,
+					Name:  tc.Get("function.name").String(),
 				})
 			}
+			last := &streamedCalls[len(streamedCalls)-1]
+			if last.Index != tc.Get("index").Int() {
+				t.Fatalf("argument delta index %d does not follow open call %d", tc.Get("index").Int(), last.Index)
+			}
+			last.Arguments += tc.Get("function.arguments").String()
 		}
 	}
 
@@ -898,5 +906,76 @@ func TestConvertClaudeResponseToOpenAINonStream_HandlesErrorEvents(t *testing.T)
 				t.Fatalf("error response must not contain fabricated choices; output=%s", out)
 			}
 		})
+	}
+}
+
+func TestConvertClaudeResponseToOpenAI_StreamsToolArgumentsIncrementally(t *testing.T) {
+	ctx := context.Background()
+	var param any
+	convert := func(ev string) [][]byte {
+		return ConvertClaudeResponseToOpenAI(ctx, "claude-test", nil, nil, []byte("data: "+ev), &param)
+	}
+
+	convert(`{"type":"message_start","message":{"id":"msg_inc","model":"claude-test","usage":{"input_tokens":5,"output_tokens":0}}}`)
+
+	open := convert(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_inc","name":"write_file","input":{}}}`)
+	if len(open) != 1 {
+		t.Fatalf("content_block_start chunks = %d, want 1", len(open))
+	}
+	head := ojson.GetBytesNoCopy(open[0], "choices.0.delta.tool_calls.0")
+	if head.Get("id").String() != "toolu_inc" || head.Get("type").String() != "function" || head.Get("function.name").String() != "write_file" {
+		t.Fatalf("opening tool call chunk = %s", open[0])
+	}
+	if args := head.Get("function.arguments"); !args.Exists() || args.String() != "" {
+		t.Fatalf("opening chunk arguments = %q, want empty string: %s", args.String(), open[0])
+	}
+
+	if out := convert(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`); len(out) != 0 {
+		t.Fatalf("empty partial_json produced %d chunks", len(out))
+	}
+
+	fragments := []string{`{"path": "/tmp/a`, `.txt", "content": "line one\n`, `line two"}`}
+	var got string
+	for _, fragment := range fragments {
+		ev := ojson.NewDoc([]byte(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`))
+		_ = ev.Set("delta.partial_json", fragment)
+		out := convert(string(ev.Bytes()))
+		if len(out) != 1 {
+			t.Fatalf("fragment %q produced %d chunks, want 1", fragment, len(out))
+		}
+		tc := ojson.GetBytesNoCopy(out[0], "choices.0.delta.tool_calls.0")
+		if tc.Get("index").Int() != 0 || tc.Get("id").Exists() || tc.Get("function.name").Exists() {
+			t.Fatalf("argument delta chunk carries more than index and arguments: %s", out[0])
+		}
+		if tc.Get("function.arguments").String() != fragment {
+			t.Fatalf("argument delta = %q, want %q", tc.Get("function.arguments").String(), fragment)
+		}
+		got += fragment
+	}
+	if want := strings.Join(fragments, ""); got != want {
+		t.Fatalf("joined arguments = %q, want %q", got, want)
+	}
+
+	if out := convert(`{"type":"content_block_stop","index":0}`); len(out) != 0 {
+		t.Fatalf("content_block_stop after streamed arguments produced %d chunks, want 0", len(out))
+	}
+}
+
+func TestConvertClaudeResponseToOpenAI_StreamToolCallWithoutArgumentsGetsEmptyObject(t *testing.T) {
+	ctx := context.Background()
+	var param any
+	var args string
+	for _, ev := range []string{
+		`{"type":"message_start","message":{"id":"msg_noargs","model":"claude-test","usage":{"input_tokens":5,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_noargs","name":"list_files","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`,
+		`{"type":"content_block_stop","index":0}`,
+	} {
+		for _, chunk := range ConvertClaudeResponseToOpenAI(ctx, "claude-test", nil, nil, []byte("data: "+ev), &param) {
+			args += ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0.function.arguments").String()
+		}
+	}
+	if args != "{}" {
+		t.Fatalf("arguments = %q, want {}", args)
 	}
 }
