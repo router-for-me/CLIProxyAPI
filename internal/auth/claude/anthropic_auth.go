@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -52,9 +53,8 @@ var (
 )
 
 type refreshHTTPError struct {
-	status    int
-	message   string
-	retryable bool
+	status  int
+	message string
 }
 
 func (e *refreshHTTPError) Error() string {
@@ -62,7 +62,7 @@ func (e *refreshHTTPError) Error() string {
 }
 
 func (e *refreshHTTPError) Retryable() bool {
-	return e != nil && e.retryable
+	return false
 }
 
 func (e *refreshHTTPError) StatusCode() int {
@@ -87,6 +87,7 @@ func resetClaudeRefreshState() {
 	defer claudeRefreshMu.Unlock()
 	claudeRefreshBlock = make(map[string]time.Time)
 	claudeRefreshGroup.Clear()
+	claudeProcessJournal = codex.NewMemoryRefreshJournal()
 }
 
 func claudeRefreshBlockedUntil(refreshToken string) time.Time {
@@ -138,15 +139,12 @@ func parseClaudeRetryAfter(resp *http.Response) time.Duration {
 }
 
 func isClaudeRefreshRetryable(err error) bool {
-	var httpErr *refreshHTTPError
-	if errors.As(err, &httpErr) {
-		return httpErr.Retryable()
-	}
-	// A transport or response-decoding error is ambiguous: Anthropic may have
-	// consumed the single-use refresh token even though the response was lost.
-	// Retrying the same token can turn a transient network fault into
-	// invalid_grant. Only explicit retryable HTTP responses are safe to replay.
-	return false
+	// Only a failure before the grant was sent is safe to replay. A transport,
+	// response or 5xx failure is ambiguous: Anthropic may have consumed the
+	// single-use refresh token even though the response was lost, and the journal
+	// keeps that claim. A 429 blocks the token until Retry-After instead.
+	var preSend *codex.RefreshPreSendError
+	return errors.As(err, &preSend) && preSend.Stage != "response-429"
 }
 
 // tokenResponse represents the response structure from Anthropic's OAuth token endpoint.
@@ -200,6 +198,9 @@ type OAuthProfile struct {
 type ClaudeAuth struct {
 	httpClient     *http.Client
 	authorizeScope string
+	// refreshJournal coordinates refresh grants with other instances when the
+	// context carries no journal.
+	refreshJournal codex.RefreshJournal
 }
 
 func resolveClaudeAuthorizeScope(cfg *config.Config) string {
@@ -241,9 +242,14 @@ func NewClaudeAuthWithProxyURL(cfg *config.Config, proxyURL string) *ClaudeAuth 
 
 	// Use custom HTTP client with Firefox TLS fingerprint to bypass
 	// Cloudflare's bot detection on Anthropic domains.
+	var journal codex.RefreshJournal
+	if cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+		journal = &codex.FileRefreshJournal{Dir: cfg.AuthDir}
+	}
 	return &ClaudeAuth{
 		httpClient:     NewAnthropicHttpClient(sdkCfg),
 		authorizeScope: resolveClaudeAuthorizeScope(cfg),
+		refreshJournal: journal,
 	}
 }
 
@@ -535,6 +541,13 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 //   - *ClaudeTokenData: The new token data with updated access token
 //   - error: An error if token refresh fails
 func (o *ClaudeAuth) RefreshTokens(ctx context.Context, refreshToken string) (*ClaudeTokenData, error) {
+	return o.refreshTokens(ctx, refreshToken, "")
+}
+
+// refreshTokens refreshes one credential through the refresh journal. The access
+// token is part of the grant key, so every instance holding the same credential
+// coordinates on the same journal entry.
+func (o *ClaudeAuth) refreshTokens(ctx context.Context, refreshToken, accessToken string) (*ClaudeTokenData, error) {
 	if refreshToken == "" {
 		return nil, fmt.Errorf("refresh token is required")
 	}
@@ -543,16 +556,22 @@ func (o *ClaudeAuth) RefreshTokens(ctx context.Context, refreshToken string) (*C
 	}
 	if blockedUntil := claudeRefreshBlockedUntil(refreshToken); blockedUntil.After(time.Now()) {
 		return nil, &refreshHTTPError{
-			status:    http.StatusTooManyRequests,
-			message:   fmt.Sprintf("refresh temporarily blocked until %s", blockedUntil.Format(time.RFC3339)),
-			retryable: false,
+			status:  http.StatusTooManyRequests,
+			message: fmt.Sprintf("refresh temporarily blocked until %s", blockedUntil.Format(time.RFC3339)),
 		}
 	}
+	if client := oauthHTTPClientFromContext(ctx); client != nil {
+		override := *o
+		override.httpClient = client
+		o = &override
+	}
+	journal := o.journal(ctx)
 
+	flightKey := refreshToken + "\x00" + accessToken + "\x00" + claudeJournalIdentity(journal)
 	skipReadiness := baseauth.ShouldSkipRefreshReadiness(ctx)
 	tokenData, err := claudeRefreshGroup.Do(
 		ctx,
-		refreshToken,
+		flightKey,
 		skipReadiness,
 		func(callCtx context.Context) error {
 			readinessCtx, cancelReadiness := context.WithTimeout(context.WithoutCancel(callCtx), claudeRefreshTimeout)
@@ -563,7 +582,36 @@ func (o *ClaudeAuth) RefreshTokens(ctx context.Context, refreshToken string) (*C
 			refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(callCtx), claudeRefreshTimeout)
 			defer cancelRefresh()
 			refreshCtx = context.WithValue(refreshCtx, claudeRefreshHandshakeTimeoutContextKey{}, claudeRefreshHandshakeTimeout)
-			return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
+			tokenData, errRefresh := o.refreshThroughJournal(refreshCtx, journal, refreshToken, accessToken)
+			if errRefresh != nil {
+				return nil, errRefresh
+			}
+			clearClaudeRefreshBlockedUntil(refreshToken)
+			// The profile lookup runs after the receipt is written, so it never
+			// lengthens the window in which the grant is pending for other instances.
+			profile, errProfile := o.FetchOAuthProfile(refreshCtx, tokenData.AccessToken)
+			if errProfile != nil {
+				log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)
+				return tokenData, nil
+			}
+			tokenData.ProfileResolved = true
+			if value := strings.TrimSpace(profile.Account.Email); value != "" {
+				tokenData.Email = value
+			}
+			if value := strings.TrimSpace(profile.Account.UUID); value != "" {
+				tokenData.AccountUUID = value
+			}
+			if value := strings.TrimSpace(profile.Organization.UUID); value != "" {
+				tokenData.OrganizationUUID = value
+			}
+			if value := strings.TrimSpace(profile.Organization.Name); value != "" {
+				tokenData.OrganizationName = value
+			}
+			// Treat a successful profile lookup as authoritative for both plan fields
+			// so a field omitted by profile is never mixed with a value from tokenResp.
+			tokenData.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
+			tokenData.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
+			return tokenData, nil
 		},
 	)
 	if err != nil {
@@ -572,108 +620,9 @@ func (o *ClaudeAuth) RefreshTokens(ctx context.Context, refreshToken string) (*C
 	if tokenData == nil {
 		return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
 	}
-	return tokenData, nil
-}
-
-func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*ClaudeTokenData, error) {
-	if blockedUntil := claudeRefreshBlockedUntil(refreshToken); blockedUntil.After(time.Now()) {
-		return nil, &refreshHTTPError{
-			status:    http.StatusTooManyRequests,
-			message:   fmt.Sprintf("refresh temporarily blocked until %s", blockedUntil.Format(time.RFC3339)),
-			retryable: false,
-		}
-	}
-
-	reqBody := map[string]interface{}{
-		"client_id":     ClientID,
-		"grant_type":    "refresh_token",
-		"refresh_token": refreshToken,
-		"scope":         ClaudeOAuthScope,
-	}
-
-	jsonBody, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", RefreshTokenURL, strings.NewReader(string(jsonBody)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create refresh request: %w", err)
-	}
-	applyClaudeOAuthAxiosHeaders(req)
-
-	resp, err := o.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("token refresh request failed: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	body, err := readClaudeOAuthResponseBody(resp)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read refresh response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		message := string(body)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseClaudeRetryAfter(resp)
-			setClaudeRefreshBlockedUntil(refreshToken, time.Now().Add(retryAfter))
-			return nil, &refreshHTTPError{status: resp.StatusCode, message: message, retryable: false}
-		}
-		return nil, &refreshHTTPError{
-			status:    resp.StatusCode,
-			message:   message,
-			retryable: resp.StatusCode >= http.StatusInternalServerError,
-		}
-	}
-
-	// log.Debugf("Token response: %s", string(body))
-
-	var tokenResp tokenResponse
-	if err = json.Unmarshal(body, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to parse token response: %w", err)
-	}
-
-	clearClaudeRefreshBlockedUntil(refreshToken)
-	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
-		tokenResp.RefreshToken = refreshToken
-	}
-	tokenData := &ClaudeTokenData{
-		AccessToken:      tokenResp.AccessToken,
-		RefreshToken:     tokenResp.RefreshToken,
-		Email:            tokenResp.Account.EmailAddress,
-		AccountUUID:      tokenResp.Account.UUID,
-		OrganizationUUID: tokenResp.Organization.UUID,
-		OrganizationName: tokenResp.Organization.Name,
-		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
-		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
-		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
-	}
-	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
-	if errProfile != nil {
-		log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)
-		return tokenData, nil
-	}
-	tokenData.ProfileResolved = true
-	if value := strings.TrimSpace(profile.Account.Email); value != "" {
-		tokenData.Email = value
-	}
-	if value := strings.TrimSpace(profile.Account.UUID); value != "" {
-		tokenData.AccountUUID = value
-	}
-	if value := strings.TrimSpace(profile.Organization.UUID); value != "" {
-		tokenData.OrganizationUUID = value
-	}
-	if value := strings.TrimSpace(profile.Organization.Name); value != "" {
-		tokenData.OrganizationName = value
-	}
-	// Treat a successful profile lookup as authoritative for both plan fields
-	// so a field omitted by profile is never mixed with a value from tokenResp.
-	tokenData.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
-	tokenData.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
-	return tokenData, nil
+	// Callers of a shared flight must not alias one result.
+	copied := *tokenData
+	return &copied, nil
 }
 
 // CreateTokenStorage creates a new ClaudeTokenStorage from auth bundle and user info.
@@ -716,6 +665,14 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 //   - *ClaudeTokenData: The refreshed token data
 //   - error: An error if all retry attempts fail
 func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken string, maxRetries int) (*ClaudeTokenData, error) {
+	return o.RefreshTokensForCredential(ctx, refreshToken, "", maxRetries)
+}
+
+// RefreshTokensForCredential refreshes the credential identified by its refresh
+// and access tokens, retrying only failures that happened before the grant was
+// sent. Instances sharing a refresh journal and holding the same tokens send the
+// grant at most once; the others adopt the saved receipt.
+func (o *ClaudeAuth) RefreshTokensForCredential(ctx context.Context, refreshToken, accessToken string, maxRetries int) (*ClaudeTokenData, error) {
 	if maxRetries <= 0 {
 		maxRetries = 1
 	}
@@ -731,7 +688,7 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 			}
 		}
 
-		tokenData, err := o.RefreshTokens(ctx, refreshToken)
+		tokenData, err := o.refreshTokens(ctx, refreshToken, accessToken)
 		if err == nil {
 			return tokenData, nil
 		}
