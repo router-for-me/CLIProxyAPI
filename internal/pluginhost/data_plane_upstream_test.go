@@ -134,18 +134,30 @@ func TestDataPlaneUpstreamPathReachesHostModelExecute(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit plugin path overrides route value", func(t *testing.T) {
+	t.Run("declared route value stays authoritative over plugin Path", func(t *testing.T) {
 		override := baseModelReq
-		override.Path = "/v3/override"
+		override.Path = "/v1/embeddings"
 		host, capture := newDataPlaneUpstreamHost(t,
 			pluginapi.DataPlaneRoute{Method: http.MethodPost, Path: "/custom/path", UpstreamPath: "/v2/infer"},
 			override)
 		serveDataPlaneForUpstreamTest(t, host, http.MethodPost, "/custom/path")
-		if capture.req.UpstreamPath != "/v3/override" {
-			t.Fatalf("UpstreamPath = %q, want /v3/override", capture.req.UpstreamPath)
+		if capture.req.UpstreamPath != "/v2/infer" {
+			t.Fatalf("UpstreamPath = %q, want /v2/infer (declared route value must win)", capture.req.UpstreamPath)
 		}
-		if capture.req.Path != "/v3/override" {
-			t.Fatalf("Path = %q, want /v3/override", capture.req.Path)
+		if capture.req.Path != "/v1/embeddings" {
+			t.Fatalf("Path = %q, want /v1/embeddings (request-path plumbing must stay intact)", capture.req.Path)
+		}
+	})
+
+	t.Run("legacy plugin sending path cannot double the v1 prefix", func(t *testing.T) {
+		legacy := baseModelReq
+		legacy.Path = "/v1/embeddings"
+		host, capture := newDataPlaneUpstreamHost(t,
+			pluginapi.DataPlaneRoute{Method: http.MethodPost, Path: "/v1/embeddings"},
+			legacy)
+		serveDataPlaneForUpstreamTest(t, host, http.MethodPost, "/v1/embeddings")
+		if capture.req.UpstreamPath != "/embeddings" {
+			t.Fatalf("UpstreamPath = %q, want /embeddings (no /v1 doubling)", capture.req.UpstreamPath)
 		}
 	})
 }
