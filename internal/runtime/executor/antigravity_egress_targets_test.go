@@ -28,10 +28,20 @@ func TestAntigravityEgressTargetsFollowExecutorRouting(t *testing.T) {
 			t.Fatalf("AICODE_ENDPOINT_URL must be an effective target, got %v", targets)
 		}
 	})
-	t.Run("defaults cover both routes", func(t *testing.T) {
+	t.Run("defaults cover CCPA, AICode and AICode preprod", func(t *testing.T) {
 		t.Setenv("AICODE_ENDPOINT_URL", "")
-		if targets := AntigravityEgressTargets(&cliproxyauth.Auth{}); len(targets) != 2 {
-			t.Fatalf("expected the default CCPA and AICode targets, got %v", targets)
+		targets := AntigravityEgressTargets(&cliproxyauth.Auth{})
+		if len(targets) != 3 {
+			t.Fatalf("expected CCPA, production AICode and preprod AICode targets, got %v", targets)
+		}
+		foundPreprod := false
+		for _, target := range targets {
+			if strings.Contains(target, "preprod") {
+				foundPreprod = true
+			}
+		}
+		if !foundPreprod {
+			t.Fatalf("preprod AICode endpoint missing from targets: %v", targets)
 		}
 	})
 }

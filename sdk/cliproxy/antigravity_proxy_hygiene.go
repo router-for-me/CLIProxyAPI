@@ -25,29 +25,37 @@ import (
 // The check inspects configuration only and cannot observe the actual outbound
 // IP (a proxy may rotate or fan out). It never blocks startup or mutates
 // credentials.
-const (
-	antigravityEgressEnv  = "\x00env"
-	antigravityEgressBare = "\x00bare"
-)
+const antigravityEgressBare = "\x00bare"
 
-// antigravityEnvProxyActive reports whether the inherited process environment
-// would proxy every one of the given target URLs (HTTPS_PROXY / NO_PROXY
-// evaluated exactly as net/http would). It is a variable so tests can stub it.
-var antigravityEnvProxyActive = func(targets []string) bool {
+// antigravityEnvProxyEndpoint evaluates the inherited process environment
+// (HTTPS_PROXY / HTTP_PROXY / NO_PROXY, exactly as net/http would) against every
+// given target URL. It returns "" unless all targets are proxied; otherwise it
+// returns the canonical proxy endpoint, or a sorted comma-joined list when the
+// targets resolve to different proxies (for example http and https base URLs
+// with different HTTP_PROXY and HTTPS_PROXY). It is a variable so tests can stub
+// it.
+var antigravityEnvProxyEndpoint = func(targets []string) string {
 	if len(targets) == 0 {
-		return false
+		return ""
 	}
+	seen := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
 		req, errReq := http.NewRequest(http.MethodGet, target, nil)
 		if errReq != nil {
-			return false
+			return ""
 		}
 		proxyURL, errProxy := http.ProxyFromEnvironment(req)
 		if errProxy != nil || proxyURL == nil {
-			return false
+			return ""
 		}
+		seen[strings.ToLower(proxyURL.Scheme)+"://"+strings.ToLower(proxyURL.Host)] = struct{}{}
 	}
-	return true
+	endpoints := make([]string, 0, len(seen))
+	for endpoint := range seen {
+		endpoints = append(endpoints, endpoint)
+	}
+	sort.Strings(endpoints)
+	return strings.Join(endpoints, ",")
 }
 
 // antigravityEgressTargets returns the upstream URLs a credential's requests
@@ -67,19 +75,22 @@ func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (ba
 	globalMode := globalSetting.Mode
 	egressCounts = make(map[string]int)
 
-	envActiveByTarget := make(map[string]bool)
+	envEndpointByTarget := make(map[string]string)
 	inheritedEgress := func(auth *coreauth.Auth) string {
 		targets := antigravityEgressTargets(auth)
 		cacheKey := strings.Join(targets, ",")
-		active, ok := envActiveByTarget[cacheKey]
+		endpoint, ok := envEndpointByTarget[cacheKey]
 		if !ok {
-			active = antigravityEnvProxyActive(targets)
-			envActiveByTarget[cacheKey] = active
+			endpoint = antigravityEnvProxyEndpoint(targets)
+			envEndpointByTarget[cacheKey] = endpoint
 		}
-		if active {
-			return antigravityEgressEnv
+		if endpoint == "" {
+			return antigravityEgressBare
 		}
-		return antigravityEgressBare
+		// Key the inherited environment proxy by its endpoint, like an explicit
+		// proxy, so credentials resolving to different environment proxies are not
+		// counted as sharing one.
+		return "proxy:" + endpoint
 	}
 
 	for _, auth := range auths {
@@ -129,12 +140,9 @@ func antigravityHygieneWarnings(auths []*coreauth.Auth, globalProxyURL string) [
 	for _, id := range bareIDs {
 		warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: credential %s has no proxy configured and will connect directly from this host; set proxy_url on the account or a global proxy-url", id))
 	}
-	if n := egressCounts[antigravityEgressEnv]; n > 1 {
-		warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share the inherited environment proxy (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n))
-	}
 	for key, n := range egressCounts {
 		if n > 1 && strings.HasPrefix(key, "proxy:") {
-			warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share proxy endpoint %s (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n, proxyutil.Redact(strings.TrimPrefix(key, "proxy:"))))
+			warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share proxy endpoint %s (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n, redactProxyList(strings.TrimPrefix(key, "proxy:"))))
 		}
 	}
 	sort.Strings(warnings)
@@ -172,4 +180,13 @@ func (s *Service) hasAntigravityHygieneWarnings() bool {
 	s.antigravityHygieneMu.Lock()
 	defer s.antigravityHygieneMu.Unlock()
 	return len(s.antigravityHygieneWarned) > 0
+}
+
+// redactProxyList redacts credentials in a comma-joined list of proxy endpoints.
+func redactProxyList(list string) string {
+	parts := strings.Split(list, ",")
+	for i, part := range parts {
+		parts[i] = proxyutil.Redact(part)
+	}
+	return strings.Join(parts, ",")
 }

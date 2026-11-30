@@ -8,11 +8,18 @@ import (
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
+const testEnvProxyEndpoint = "http://env-proxy:8080"
+
 func stubAntigravityEnvProxy(t *testing.T, active bool) {
 	t.Helper()
-	orig := antigravityEnvProxyActive
-	antigravityEnvProxyActive = func([]string) bool { return active }
-	t.Cleanup(func() { antigravityEnvProxyActive = orig })
+	orig := antigravityEnvProxyEndpoint
+	antigravityEnvProxyEndpoint = func([]string) string {
+		if active {
+			return testEnvProxyEndpoint
+		}
+		return ""
+	}
+	t.Cleanup(func() { antigravityEnvProxyEndpoint = orig })
 }
 
 func bareSet(ids []string) map[string]bool {
@@ -76,8 +83,8 @@ func TestCollectAntigravityEgressInheritedEnvProxy(t *testing.T) {
 	if !bare["d"] {
 		t.Fatalf("explicit direct d bypasses the environment proxy and must stay bare")
 	}
-	if counts[antigravityEgressEnv] != 1 {
-		t.Fatalf("expected 1 account on env egress, got %d", counts[antigravityEgressEnv])
+	if counts["proxy:"+testEnvProxyEndpoint] != 1 {
+		t.Fatalf("expected 1 account on env egress, got %d", counts["proxy:"+testEnvProxyEndpoint])
 	}
 }
 
@@ -95,7 +102,7 @@ func TestCollectAntigravityEgressMalformedAuthProxy(t *testing.T) {
 	// With an inherited env proxy it egresses through that proxy instead.
 	stubAntigravityEnvProxy(t, true)
 	bareIDs, counts = collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
-	if len(bareIDs) != 0 || counts[antigravityEgressEnv] != 1 {
+	if len(bareIDs) != 0 || counts["proxy:"+testEnvProxyEndpoint] != 1 {
 		t.Fatalf("malformed proxy with env proxy should be env egress: bare=%v counts=%v", bareIDs, counts)
 	}
 }
@@ -114,12 +121,12 @@ func TestCollectAntigravityEgressMergesGlobalAndExplicitSameProxy(t *testing.T) 
 }
 
 func TestCollectAntigravityEgressProbesEachCredentialTarget(t *testing.T) {
-	orig := antigravityEnvProxyActive
-	t.Cleanup(func() { antigravityEnvProxyActive = orig })
+	orig := antigravityEnvProxyEndpoint
+	t.Cleanup(func() { antigravityEnvProxyEndpoint = orig })
 	var probed [][]string
-	antigravityEnvProxyActive = func(targets []string) bool {
+	antigravityEnvProxyEndpoint = func(targets []string) string {
 		probed = append(probed, targets)
-		return false
+		return ""
 	}
 	auths := []*coreauth.Auth{
 		{ID: "default", Provider: "antigravity"},
@@ -220,5 +227,39 @@ func TestWarnAntigravityProxyHygieneDedupesAndForgetsResolved(t *testing.T) {
 	s.warnAntigravityProxyHygiene(bare, "")
 	if got := count(); got != 2 {
 		t.Fatalf("resolved warning must re-fire when it returns, got %d", got)
+	}
+}
+
+func TestCollectAntigravityEgressKeysEnvProxyByEndpoint(t *testing.T) {
+	orig := antigravityEnvProxyEndpoint
+	t.Cleanup(func() { antigravityEnvProxyEndpoint = orig })
+	// http and https base URLs resolve to different environment proxies.
+	antigravityEnvProxyEndpoint = func(targets []string) string {
+		for _, target := range targets {
+			if strings.HasPrefix(target, "http://") {
+				return "http://http-proxy:3128"
+			}
+		}
+		return "http://https-proxy:3128"
+	}
+	auths := []*coreauth.Auth{
+		{ID: "plain", Provider: "antigravity", Attributes: map[string]string{"base_url": "http://custom-a.example.com"}},
+		{ID: "tls", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-b.example.com"}},
+	}
+	_, counts := collectAntigravityEgress(auths, "")
+	if counts["proxy:http://http-proxy:3128"] != 1 || counts["proxy:http://https-proxy:3128"] != 1 {
+		t.Fatalf("credentials on different environment proxies must not share a bucket: %v", counts)
+	}
+}
+
+func TestCollectAntigravityEgressEnvProxyMergesWithSameExplicitProxy(t *testing.T) {
+	stubAntigravityEnvProxy(t, true)
+	auths := []*coreauth.Auth{
+		{ID: "inherits", Provider: "antigravity"},
+		{ID: "explicit", Provider: "antigravity", ProxyURL: testEnvProxyEndpoint},
+	}
+	_, counts := collectAntigravityEgress(auths, "")
+	if counts["proxy:"+testEnvProxyEndpoint] != 2 {
+		t.Fatalf("inherited and explicit identical proxy must share one bucket: %v", counts)
 	}
 }

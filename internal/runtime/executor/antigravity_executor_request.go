@@ -1941,8 +1941,23 @@ func AntigravityEgressTargets(auth *cliproxyauth.Auth) []string {
 	if ccpa := resolveAntigravityCCPAFallbackBaseURL(auth, ""); ccpa != "" {
 		targets = append(targets, ccpa)
 	}
-	if aicode, _ := resolveAntigravityAICodeBaseURL(auth); aicode != "" && (len(targets) == 0 || targets[0] != aicode) {
-		targets = append(targets, aicode)
+	// The AICode route can resolve to production or, for credentials routed to the
+	// preprod endpoint at runtime, to the preprod host; evaluate both.
+	for _, usePreprod := range []bool{false, true} {
+		aicode, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
+		if aicode == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range targets {
+			if existing == aicode {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			targets = append(targets, aicode)
+		}
 	}
 	return targets
 }
