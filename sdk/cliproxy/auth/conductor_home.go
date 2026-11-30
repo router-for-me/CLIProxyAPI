@@ -1610,7 +1610,7 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 			continue
 		}
 		targetModel := m.selectionModelKeyForAuth(auth, routeModel)
-		if !strings.Contains(strings.ToLower(strings.TrimSpace(targetModel)), "claude") {
+		if !IsAntigravityAnthropicModel(targetModel) {
 			continue
 		}
 		providerKey := executorKeyFromAuth(auth)

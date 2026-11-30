@@ -57,7 +57,7 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 		return nil
 	}
 
-	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+	isClaude := isAntigravityAnthropicModel(modelInfo.ID)
 	if config.Mode == thinking.ModeAuto || config.Mode == thinking.ModeBudget {
 		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 	}
@@ -74,7 +74,7 @@ func (a *Applier) applyCompatibleDoc(doc *ojson.Doc, config thinking.ThinkingCon
 	}
 	isClaude := false
 	if modelInfo != nil {
-		isClaude = strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+		isClaude = isAntigravityAnthropicModel(modelInfo.ID)
 	}
 	if config.Mode == thinking.ModeAuto {
 		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
@@ -134,6 +134,26 @@ func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingCo
 		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
 	}
 	return nil
+}
+
+func isAntigravityAnthropicModel(modelID string) bool {
+	base := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(modelID)).ModelName))
+	if base == "" {
+		return false
+	}
+	if strings.Contains(base, "claude") ||
+		strings.HasPrefix(base, "anthropic/") ||
+		strings.Contains(base, "/anthropic/") {
+		return true
+	}
+	name := base
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		name = base[idx+1:]
+	}
+	return strings.HasPrefix(name, "fable-") ||
+		strings.HasPrefix(name, "opus-") ||
+		strings.HasPrefix(name, "sonnet-") ||
+		strings.HasPrefix(name, "haiku-")
 }
 
 func formatAntigravityThinkingLevel(level thinking.ThinkingLevel) string {

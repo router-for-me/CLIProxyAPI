@@ -434,3 +434,236 @@ func TestClearAntigravityCreditsUnavailableHintForAuth(t *testing.T) {
 		t.Fatalf("after clearFresh=false on stale unavailable hint = %#v (ok=%v), want Known=false Available=false", hint, ok)
 	}
 }
+
+func TestAntigravityCreditsAnthropicAliasModels(t *testing.T) {
+	auth := &Auth{
+		ID:                "ag-anthropic-alias-credits",
+		Provider:          "antigravity",
+		Status:            StatusActive,
+		RegistrationEpoch: 1,
+	}
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: true,
+		UpdatedAt: time.Now(),
+	})
+	t.Cleanup(func() {
+		SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{})
+	})
+
+	for _, model := range []string{"claude-sonnet-5-5", "fable-1-high", "opus-4-6", "sonnet-4-6", "haiku-4-5", "anthropic/custom"} {
+		if !IsAntigravityAnthropicModel(model) {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = false, want true", model)
+		}
+		if !antigravityCreditsAvailableForModel(auth, model) {
+			t.Errorf("antigravityCreditsAvailableForModel(%q) = false, want true", model)
+		}
+	}
+	for _, model := range []string{"gemini-4-carbon-high", "gpt-5", "fable", "my-opus-model", ""} {
+		if IsAntigravityAnthropicModel(model) {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = true, want false", model)
+		}
+		if antigravityCreditsAvailableForModel(auth, model) {
+			t.Errorf("antigravityCreditsAvailableForModel(%q) = true, want false", model)
+		}
+	}
+
+	manager := NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&antigravityCreditsFallbackExecutor{})
+	const aliasModel = "fable-5-1"
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: aliasModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	candidates, errCand := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), aliasModel, cliproxyexecutor.Options{})
+	if errCand != nil {
+		t.Fatalf("findAllAntigravityCreditsCandidateAuths(%q) error = %v", aliasModel, errCand)
+	}
+	if len(candidates) != 1 || candidates[0].auth.ID != auth.ID {
+		t.Fatalf("findAllAntigravityCreditsCandidateAuths(%q) = %d candidates, want 1 (%s)", aliasModel, len(candidates), auth.ID)
+	}
+}
+
+func TestAntigravityCreditsAllowsTargetQuotaGuards(t *testing.T) {
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	future := now.Add(5 * time.Minute)
+	past := now.Add(-5 * time.Minute)
+
+	const quota429Body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
+
+	newBaselineAuth := func() *Auth {
+		return &Auth{
+			ID:       "ag-quota-baseline",
+			Provider: "antigravity",
+			Status:   StatusActive,
+		}
+	}
+
+	newPureQuota429State := func() *ModelState {
+		return &ModelState{
+			Status:         StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: future,
+			LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quota429Body},
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "quota",
+				NextRecoverAt: future,
+			},
+		}
+	}
+
+	// Prove the baseline fixture is positively eligible before mutating individual guards.
+	if !antigravityCreditsAllowsTargetQuota(newBaselineAuth(), newPureQuota429State(), now) {
+		t.Fatal("baseline pure-quota-429 fixture must be allowed by antigravityCreditsAllowsTargetQuota")
+	}
+	if !antigravityCreditsAllowsSwitchedModelState(newBaselineAuth(), newPureQuota429State(), now) {
+		t.Fatal("baseline pure-quota-429 fixture must be allowed by antigravityCreditsAllowsSwitchedModelState")
+	}
+
+	cases := []struct {
+		name  string
+		auth  *Auth
+		state *ModelState
+		want  bool
+	}{
+		{
+			name:  "nil_auth",
+			auth:  nil,
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name:  "nil_state",
+			auth:  newBaselineAuth(),
+			state: nil,
+			want:  false,
+		},
+		{
+			name: "requires_sign_in_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.RequiresSignIn = true
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_credential_retry_after_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_non_auth_credential_retry_after_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.nonAuthCredentialRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_auth_402_cooldown_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.LastError = &Error{HTTPStatus: http.StatusPaymentRequired, Message: "prepaid balance exhausted"}
+				a.NextRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_state_402_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.LastError = &Error{HTTPStatus: http.StatusPaymentRequired, Message: "prepaid balance exhausted"}
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name: "disabled_state_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.Status = StatusDisabled
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name: "active_non_capacity_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.nonCapacityCooldownUntil = future
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name:  "pure_quota_429_still_allows_credits",
+			auth:  newBaselineAuth(),
+			state: newPureQuota429State(),
+			want:  true,
+		},
+		{
+			name: "expired_credential_and_402_cooldowns_allow_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = past
+				a.nonAuthCredentialRetryAfter = past
+				a.LastError = &Error{HTTPStatus: http.StatusPaymentRequired}
+				a.NextRetryAfter = past
+				return a
+			}(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.nonCapacityCooldownUntil = past
+				return st
+			}(),
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := antigravityCreditsAllowsTargetQuota(tc.auth, tc.state, now); got != tc.want {
+				t.Fatalf("antigravityCreditsAllowsTargetQuota() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("switched_model_state_rejects_active_non_capacity_and_non_quota_cooldowns", func(t *testing.T) {
+		auth := newBaselineAuth()
+
+		nonCapState := newPureQuota429State()
+		nonCapState.nonCapacityCooldownUntil = future
+		if antigravityCreditsAllowsSwitchedModelState(auth, nonCapState, now) {
+			t.Fatal("expected switched model state with active nonCapacityCooldownUntil to be rejected")
+		}
+
+		nonQuotaState := newPureQuota429State()
+		nonQuotaState.nonQuotaCooldownUntil = future
+		if antigravityCreditsAllowsSwitchedModelState(auth, nonQuotaState, now) {
+			t.Fatal("expected switched model state with active nonQuotaCooldownUntil to be rejected")
+		}
+
+		expiredState := newPureQuota429State()
+		expiredState.nonCapacityCooldownUntil = past
+		expiredState.nonQuotaCooldownUntil = past
+		if !antigravityCreditsAllowsSwitchedModelState(auth, expiredState, now) {
+			t.Fatal("expected switched model state with pure quota 429 and expired non-capacity/non-quota cooldowns to be allowed")
+		}
+	})
+}

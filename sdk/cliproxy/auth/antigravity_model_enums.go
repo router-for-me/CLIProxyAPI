@@ -35,6 +35,20 @@ const (
 	AntigravityAICodeFlagUseJetskiEndpoint = "use-aicode-jetski-endpoint"
 	// AntigravityAICodeFlagUsePreprodEndpoint is the Mendel flag enabling the AICode preprod endpoint.
 	AntigravityAICodeFlagUsePreprodEndpoint = "use-aicode-preprod-endpoint"
+	// AntigravityAICodeFlagEnableInferenceTrafficMigration is the Mendel flag co-gating AICode inference traffic migration.
+	AntigravityAICodeFlagEnableInferenceTrafficMigration = "enable-inference-traffic-migration"
+	// AntigravityAICodeFlagSignOutMissingAICodeScope is the Mendel flag indicating legacy credentials missing auth/aicode scope require re-authentication.
+	AntigravityAICodeFlagSignOutMissingAICodeScope = "sign-out-missing-aicode-scope"
+	// AntigravityAICodeFlagUseAICodeMendel is the Mendel flag switching experiment config fetches to GET /v1alpha:fetchConfig.
+	AntigravityAICodeFlagUseAICodeMendel = "use-aicode-mendel"
+	// AntigravityAICodeFlagUseFetchLicenses is the Mendel flag switching tier discovery to GET /v1alpha:fetchLicenses.
+	AntigravityAICodeFlagUseFetchLicenses = "use-aicode-fetch-licenses"
+	// AntigravityAICodeFlagShadowCallAICodeModels is the Mendel flag enabling shadow-diffing of the AICode model catalog.
+	AntigravityAICodeFlagShadowCallAICodeModels = "shadow-call-aicode-models"
+	// AntigravityAICodeFlagShadowCallAICodeFetchLicenses is the Mendel flag enabling shadow-diffing of AICode license discovery.
+	AntigravityAICodeFlagShadowCallAICodeFetchLicenses = "shadow-call-aicode-fetch-licenses"
+	// AntigravityAICodeFlagDarkLaunchQuotaStatus is the Mendel flag enabling dark-launch GET /v1alpha:fetchQuotaStatus refreshes.
+	AntigravityAICodeFlagDarkLaunchQuotaStatus = "dark-launch-aicode-quota-status"
 
 	antigravityModelEnumHomeKey          = "antigravity:model-enums:v1:"
 	antigravityModelEnumLocalKey         = "antigravity:model-enums:local:v1:"
@@ -305,46 +319,148 @@ func normalizeAntigravityAICodeCatalogMetadata(meta *AntigravityAICodeCatalogMet
 	}
 }
 
+// AntigravityTieredModelConfig holds the normalized flashLite, flash, and pro
+// model ID tiers persisted alongside credential-scoped model enums in KV snapshots.
+type AntigravityTieredModelConfig struct {
+	FlashLite []string `json:"flashLite,omitempty"`
+	Flash     []string `json:"flash,omitempty"`
+	Pro       []string `json:"pro,omitempty"`
+}
+
+// IsEmpty reports whether all tier slices are empty.
+func (c *AntigravityTieredModelConfig) IsEmpty() bool {
+	if c == nil {
+		return true
+	}
+	return len(c.FlashLite) == 0 && len(c.Flash) == 0 && len(c.Pro) == 0
+}
+
+// Clone returns a deep copy of the tiered model config.
+func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
+	if c == nil {
+		return nil
+	}
+	cloneSlice := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]string, len(in))
+		for i, v := range in {
+			out[i] = strings.Clone(v)
+		}
+		return out
+	}
+	return &AntigravityTieredModelConfig{
+		FlashLite: cloneSlice(c.FlashLite),
+		Flash:     cloneSlice(c.Flash),
+		Pro:       cloneSlice(c.Pro),
+	}
+}
+
 // AntigravityModelCatalogCapabilities holds optional per-model capability
 // hints persisted alongside credential-scoped model enums in KV snapshots.
 type AntigravityModelCatalogCapabilities struct {
+	AdaptiveThinkingModelIDs                     map[string]struct{}
+	ThoughtCirculationModelIDs                   map[string]struct{}
+	DeferredToolLoadingModelIDs                  map[string]struct{}
 	MidConversationDeveloperInstructionsModelIDs map[string]struct{}
 	ModelThinkingLevels                          map[string]string
+	TieredModelIDs                               *AntigravityTieredModelConfig
 }
 
 // IsEmpty reports whether no model capability hints are populated.
 func (c AntigravityModelCatalogCapabilities) IsEmpty() bool {
-	return len(c.MidConversationDeveloperInstructionsModelIDs) == 0 &&
-		len(c.ModelThinkingLevels) == 0
+	return len(c.AdaptiveThinkingModelIDs) == 0 &&
+		len(c.ThoughtCirculationModelIDs) == 0 &&
+		len(c.DeferredToolLoadingModelIDs) == 0 &&
+		len(c.MidConversationDeveloperInstructionsModelIDs) == 0 &&
+		len(c.ModelThinkingLevels) == 0 &&
+		c.TieredModelIDs.IsEmpty()
 }
 
 // Clone returns a deep copy of the catalog capabilities.
 func (c AntigravityModelCatalogCapabilities) Clone() AntigravityModelCatalogCapabilities {
 	return AntigravityModelCatalogCapabilities{
+		AdaptiveThinkingModelIDs:                     maps.Clone(c.AdaptiveThinkingModelIDs),
+		ThoughtCirculationModelIDs:                   maps.Clone(c.ThoughtCirculationModelIDs),
+		DeferredToolLoadingModelIDs:                  maps.Clone(c.DeferredToolLoadingModelIDs),
 		MidConversationDeveloperInstructionsModelIDs: maps.Clone(c.MidConversationDeveloperInstructionsModelIDs),
 		ModelThinkingLevels:                          maps.Clone(c.ModelThinkingLevels),
+		TieredModelIDs:                               c.TieredModelIDs.Clone(),
 	}
 }
 
-func normalizeAntigravityModelCatalogCapabilities(caps *AntigravityModelCatalogCapabilities) ([]string, map[string]string) {
-	if caps == nil || caps.IsEmpty() {
-		return nil, nil
+type normalizedAntigravityModelCatalogCapabilities struct {
+	adaptiveThinkingModelIDs                     []string
+	thoughtCirculationModelIDs                   []string
+	deferredToolLoadingModelIDs                  []string
+	midConversationDeveloperInstructionsModelIDs []string
+	modelThinkingLevels                          map[string]string
+	tieredModelIDs                               *AntigravityTieredModelConfig
+}
+
+func normalizeAntigravityModelIDSet(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
 	}
-	var midConvIDs []string
-	if len(caps.MidConversationDeveloperInstructionsModelIDs) > 0 {
-		seen := make(map[string]struct{}, len(caps.MidConversationDeveloperInstructionsModelIDs))
-		for rawID := range caps.MidConversationDeveloperInstructionsModelIDs {
-			normID := strings.ToLower(strings.TrimSpace(rawID))
-			if normID == "" || len(normID) > antigravityModelEnumMaxBytes {
-				continue
-			}
-			if _, dup := seen[normID]; dup {
-				continue
-			}
-			seen[normID] = struct{}{}
-			midConvIDs = append(midConvIDs, strings.Clone(normID))
+	seen := make(map[string]struct{}, len(set))
+	out := make([]string, 0, len(set))
+	for rawID := range set {
+		normID := strings.ToLower(strings.TrimSpace(rawID))
+		if normID == "" || len(normID) > antigravityModelEnumMaxBytes {
+			continue
 		}
-		slices.Sort(midConvIDs)
+		if _, dup := seen[normID]; dup {
+			continue
+		}
+		seen[normID] = struct{}{}
+		out = append(out, strings.Clone(normID))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func normalizeAntigravityTieredModelSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, rawID := range in {
+		normID := strings.ToLower(strings.TrimSpace(rawID))
+		if normID == "" || len(normID) > antigravityModelEnumMaxBytes {
+			continue
+		}
+		if _, dup := seen[normID]; dup {
+			continue
+		}
+		seen[normID] = struct{}{}
+		out = append(out, strings.Clone(normID))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeAntigravityTieredModelConfig(cfg *AntigravityTieredModelConfig) *AntigravityTieredModelConfig {
+	if cfg.IsEmpty() {
+		return nil
+	}
+	out := &AntigravityTieredModelConfig{
+		FlashLite: normalizeAntigravityTieredModelSlice(cfg.FlashLite),
+		Flash:     normalizeAntigravityTieredModelSlice(cfg.Flash),
+		Pro:       normalizeAntigravityTieredModelSlice(cfg.Pro),
+	}
+	if out.IsEmpty() {
+		return nil
+	}
+	return out
+}
+
+func normalizeAntigravityModelCatalogCapabilities(caps *AntigravityModelCatalogCapabilities) normalizedAntigravityModelCatalogCapabilities {
+	if caps == nil || caps.IsEmpty() {
+		return normalizedAntigravityModelCatalogCapabilities{}
 	}
 	var thinkingLevels map[string]string
 	if len(caps.ModelThinkingLevels) > 0 {
@@ -363,7 +479,14 @@ func normalizeAntigravityModelCatalogCapabilities(caps *AntigravityModelCatalogC
 			thinkingLevels[strings.Clone(normID)] = level
 		}
 	}
-	return midConvIDs, thinkingLevels
+	return normalizedAntigravityModelCatalogCapabilities{
+		adaptiveThinkingModelIDs:                     normalizeAntigravityModelIDSet(caps.AdaptiveThinkingModelIDs),
+		thoughtCirculationModelIDs:                   normalizeAntigravityModelIDSet(caps.ThoughtCirculationModelIDs),
+		deferredToolLoadingModelIDs:                  normalizeAntigravityModelIDSet(caps.DeferredToolLoadingModelIDs),
+		midConversationDeveloperInstructionsModelIDs: normalizeAntigravityModelIDSet(caps.MidConversationDeveloperInstructionsModelIDs),
+		modelThinkingLevels:                          thinkingLevels,
+		tieredModelIDs:                               normalizeAntigravityTieredModelConfig(caps.TieredModelIDs),
+	}
 }
 
 type antigravityModelEnumSnapshot struct {
@@ -375,8 +498,12 @@ type antigravityModelEnumSnapshot struct {
 	ThinkingWebSearch                            map[string]bool                 `json:"thinkingWebSearch,omitempty"`
 	DeprecatedReroutes                           map[string]string               `json:"deprecatedReroutes,omitempty"`
 	DeprecatedEnums                              map[string]string               `json:"deprecatedEnums,omitempty"`
+	AdaptiveThinkingModelIDs                     []string                        `json:"adaptiveThinkingModelIds,omitempty"`
+	ThoughtCirculationModelIDs                   []string                        `json:"thoughtCirculationModelIds,omitempty"`
+	DeferredToolLoadingModelIDs                  []string                        `json:"deferredToolLoadingModelIds,omitempty"`
 	MidConversationDeveloperInstructionsModelIDs []string                        `json:"midConversationDeveloperInstructionsModelIds,omitempty"`
 	ModelThinkingLevels                          map[string]string               `json:"modelThinkingLevels,omitempty"`
+	TieredModelIDs                               *AntigravityTieredModelConfig   `json:"tieredModelIds,omitempty"`
 	AICodeExperiences                            map[string]string               `json:"aicodeExperiences,omitempty"`
 	AICodeSurfaceConfig                          *AntigravityAICodeSurfaceConfig `json:"aicodeSurfaceConfig,omitempty"`
 	AICodeUserTier                               string                          `json:"aicodeUserTier,omitempty"`
@@ -1048,7 +1175,7 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 			return kept && errExpire == nil
 		}
 		aicode := normalizeAntigravityAICodeCatalogMetadata(aicodeMeta)
-		midConvIDs, modelThinkingLevels := normalizeAntigravityModelCatalogCapabilities(capabilities)
+		normCaps := normalizeAntigravityModelCatalogCapabilities(capabilities)
 		doc := ojson.NewDocString("{}")
 		if errSet := doc.Set("scope", scope); errSet != nil {
 			return false
@@ -1079,13 +1206,33 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 				return false
 			}
 		}
-		if len(midConvIDs) > 0 {
-			if errSet := doc.Set("midConversationDeveloperInstructionsModelIds", midConvIDs); errSet != nil {
+		if len(normCaps.adaptiveThinkingModelIDs) > 0 {
+			if errSet := doc.Set("adaptiveThinkingModelIds", normCaps.adaptiveThinkingModelIDs); errSet != nil {
 				return false
 			}
 		}
-		if len(modelThinkingLevels) > 0 {
-			if errSet := doc.Set("modelThinkingLevels", modelThinkingLevels); errSet != nil {
+		if len(normCaps.thoughtCirculationModelIDs) > 0 {
+			if errSet := doc.Set("thoughtCirculationModelIds", normCaps.thoughtCirculationModelIDs); errSet != nil {
+				return false
+			}
+		}
+		if len(normCaps.deferredToolLoadingModelIDs) > 0 {
+			if errSet := doc.Set("deferredToolLoadingModelIds", normCaps.deferredToolLoadingModelIDs); errSet != nil {
+				return false
+			}
+		}
+		if len(normCaps.midConversationDeveloperInstructionsModelIDs) > 0 {
+			if errSet := doc.Set("midConversationDeveloperInstructionsModelIds", normCaps.midConversationDeveloperInstructionsModelIDs); errSet != nil {
+				return false
+			}
+		}
+		if len(normCaps.modelThinkingLevels) > 0 {
+			if errSet := doc.Set("modelThinkingLevels", normCaps.modelThinkingLevels); errSet != nil {
+				return false
+			}
+		}
+		if !normCaps.tieredModelIDs.IsEmpty() {
+			if errSet := doc.Set("tieredModelIds", normCaps.tieredModelIDs); errSet != nil {
 				return false
 			}
 		}
@@ -1134,22 +1281,26 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 	}
 	if models != nil {
 		aicode := normalizeAntigravityAICodeCatalogMetadata(aicodeMeta)
-		midConvIDs, modelThinkingLevels := normalizeAntigravityModelCatalogCapabilities(capabilities)
+		normCaps := normalizeAntigravityModelCatalogCapabilities(capabilities)
 		clonedGroups := cloneAntigravityThinkingGroups(groups)
 		entry := antigravityModelEnums.GetOrAdd(key, func() *atomic.Pointer[antigravityModelEnumSnapshot] {
 			return new(atomic.Pointer[antigravityModelEnumSnapshot])
 		})
 		entry.Store(&antigravityModelEnumSnapshot{
-			Scope:              scope,
-			Registration:       auth.antigravityEnumRegistration,
-			RouteFingerprint:   aicode.RouteFingerprint,
-			Models:             maps.Clone(models),
-			ThinkingGroups:     clonedGroups,
-			ThinkingWebSearch:  maps.Clone(webSearch),
-			DeprecatedReroutes: maps.Clone(deprecatedReroutes),
-			DeprecatedEnums:    maps.Clone(deprecatedEnums),
-			MidConversationDeveloperInstructionsModelIDs: midConvIDs,
-			ModelThinkingLevels:                          modelThinkingLevels,
+			Scope:                       scope,
+			Registration:                auth.antigravityEnumRegistration,
+			RouteFingerprint:            aicode.RouteFingerprint,
+			Models:                      maps.Clone(models),
+			ThinkingGroups:              clonedGroups,
+			ThinkingWebSearch:           maps.Clone(webSearch),
+			DeprecatedReroutes:          maps.Clone(deprecatedReroutes),
+			DeprecatedEnums:             maps.Clone(deprecatedEnums),
+			AdaptiveThinkingModelIDs:    normCaps.adaptiveThinkingModelIDs,
+			ThoughtCirculationModelIDs:  normCaps.thoughtCirculationModelIDs,
+			DeferredToolLoadingModelIDs: normCaps.deferredToolLoadingModelIDs,
+			MidConversationDeveloperInstructionsModelIDs: normCaps.midConversationDeveloperInstructionsModelIDs,
+			ModelThinkingLevels:                          normCaps.modelThinkingLevels,
+			TieredModelIDs:                               normCaps.tieredModelIDs,
 			AICodeExperiences:                            aicode.Experiences,
 			AICodeSurfaceConfig:                          aicode.SurfaceConfig,
 			AICodeUserTier:                               aicode.UserTier,
@@ -1546,15 +1697,23 @@ type AntigravityModelSelection struct {
 	Enum                                         string
 	MaxOutputTokens                              int
 	WebSearch                                    bool
+	AdaptiveThinking                             bool
+	ThoughtCirculation                           bool
+	DeferredToolLoading                          bool
 	MidConversationDeveloperInstructions         bool
 	ModelThinkingLevel                           string
+	AdaptiveThinkingModelIDs                     map[string]struct{}
+	ThoughtCirculationModelIDs                   map[string]struct{}
+	DeferredToolLoadingModelIDs                  map[string]struct{}
 	MidConversationDeveloperInstructionsModelIDs map[string]struct{}
 	ModelThinkingLevels                          map[string]string
+	TieredModelIDs                               *AntigravityTieredModelConfig
 	AICodeExperience                             string
 	AICodeSurfaceConfig                          *AntigravityAICodeSurfaceConfig
 	AICodeUserTier                               string
 	AICodeExperimentFlags                        map[string]bool
 	AICodeJetskiEnabled                          bool
+	AICodeTrafficMigrationEnabled                bool
 	AICodePreprodEnabled                         bool
 	AICodeFlagsLoaded                            bool
 }
@@ -1563,8 +1722,15 @@ func (selection *AntigravityModelSelection) applyCatalogCapabilities(caps Antigr
 	if selection == nil {
 		return
 	}
+	selection.AdaptiveThinkingModelIDs = maps.Clone(caps.AdaptiveThinkingModelIDs)
+	selection.ThoughtCirculationModelIDs = maps.Clone(caps.ThoughtCirculationModelIDs)
+	selection.DeferredToolLoadingModelIDs = maps.Clone(caps.DeferredToolLoadingModelIDs)
 	selection.MidConversationDeveloperInstructionsModelIDs = maps.Clone(caps.MidConversationDeveloperInstructionsModelIDs)
 	selection.ModelThinkingLevels = maps.Clone(caps.ModelThinkingLevels)
+	selection.TieredModelIDs = caps.TieredModelIDs.Clone()
+	selection.AdaptiveThinking = false
+	selection.ThoughtCirculation = false
+	selection.DeferredToolLoading = false
 	selection.MidConversationDeveloperInstructions = false
 	selection.ModelThinkingLevel = ""
 	if caps.IsEmpty() {
@@ -1583,6 +1749,21 @@ func (selection *AntigravityModelSelection) applyCatalogCapabilities(caps Antigr
 		candidates = append(candidates, normEnum)
 	}
 	for _, candidate := range candidates {
+		if !selection.AdaptiveThinking {
+			if _, ok := caps.AdaptiveThinkingModelIDs[candidate]; ok {
+				selection.AdaptiveThinking = true
+			}
+		}
+		if !selection.ThoughtCirculation {
+			if _, ok := caps.ThoughtCirculationModelIDs[candidate]; ok {
+				selection.ThoughtCirculation = true
+			}
+		}
+		if !selection.DeferredToolLoading {
+			if _, ok := caps.DeferredToolLoadingModelIDs[candidate]; ok {
+				selection.DeferredToolLoading = true
+			}
+		}
 		if !selection.MidConversationDeveloperInstructions {
 			if _, ok := caps.MidConversationDeveloperInstructionsModelIDs[candidate]; ok {
 				selection.MidConversationDeveloperInstructions = true
@@ -1602,6 +1783,7 @@ func (selection *AntigravityModelSelection) applyAICodeMetadata(meta Antigravity
 	if len(meta.ExperimentFlags) > 0 {
 		selection.AICodeExperimentFlags = maps.Clone(meta.ExperimentFlags)
 		selection.AICodeJetskiEnabled = selection.AICodeExperimentFlags[AntigravityAICodeFlagUseJetskiEndpoint]
+		selection.AICodeTrafficMigrationEnabled = selection.AICodeExperimentFlags[AntigravityAICodeFlagEnableInferenceTrafficMigration]
 		selection.AICodePreprodEnabled = selection.AICodeExperimentFlags[AntigravityAICodeFlagUsePreprodEndpoint]
 	}
 	selection.AICodeFlagsLoaded = meta.FlagsLoaded
@@ -1751,59 +1933,115 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 	return selection
 }
 
+func antigravityModelIDSetFromSlice(ids []string) map[string]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, rawID := range ids {
+		normID := strings.ToLower(strings.TrimSpace(rawID))
+		if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
+			out[strings.Clone(normID)] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (snapshot *antigravityModelEnumSnapshot) catalogCapabilities() AntigravityModelCatalogCapabilities {
 	if snapshot == nil {
 		return AntigravityModelCatalogCapabilities{}
 	}
-	var midConv map[string]struct{}
-	if len(snapshot.MidConversationDeveloperInstructionsModelIDs) > 0 {
-		midConv = make(map[string]struct{}, len(snapshot.MidConversationDeveloperInstructionsModelIDs))
-		for _, rawID := range snapshot.MidConversationDeveloperInstructionsModelIDs {
-			normID := strings.ToLower(strings.TrimSpace(rawID))
-			if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
-				midConv[strings.Clone(normID)] = struct{}{}
-			}
-		}
-	}
 	return AntigravityModelCatalogCapabilities{
-		MidConversationDeveloperInstructionsModelIDs: midConv,
+		AdaptiveThinkingModelIDs:                     antigravityModelIDSetFromSlice(snapshot.AdaptiveThinkingModelIDs),
+		ThoughtCirculationModelIDs:                   antigravityModelIDSetFromSlice(snapshot.ThoughtCirculationModelIDs),
+		DeferredToolLoadingModelIDs:                  antigravityModelIDSetFromSlice(snapshot.DeferredToolLoadingModelIDs),
+		MidConversationDeveloperInstructionsModelIDs: antigravityModelIDSetFromSlice(snapshot.MidConversationDeveloperInstructionsModelIDs),
 		ModelThinkingLevels:                          maps.Clone(snapshot.ModelThinkingLevels),
+		TieredModelIDs:                               snapshot.TieredModelIDs.Clone(),
 	}
 }
 
-func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) AntigravityModelCatalogCapabilities {
-	var midConv map[string]struct{}
-	midRes := snapshot.Get("midConversationDeveloperInstructionsModelIds")
-	if !midRes.Exists() {
-		midRes = snapshot.Get("mid_conversation_developer_instructions_model_ids")
+func parseAntigravityModelIDSetFromResult(snapshot ojson.Result, camelKey, snakeKey string) map[string]struct{} {
+	res := snapshot.Get(camelKey)
+	if !res.Exists() && snakeKey != "" {
+		res = snapshot.Get(snakeKey)
 	}
-	if midRes.IsArray() {
-		midRes.ForEach(func(_, v ojson.Result) bool {
+	var out map[string]struct{}
+	if res.IsArray() {
+		res.ForEach(func(_, v ojson.Result) bool {
 			if v.Type == ojson.String {
 				normID := strings.ToLower(strings.TrimSpace(v.Str))
 				if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
-					if midConv == nil {
-						midConv = make(map[string]struct{})
+					if out == nil {
+						out = make(map[string]struct{})
 					}
-					midConv[strings.Clone(normID)] = struct{}{}
+					out[strings.Clone(normID)] = struct{}{}
 				}
 			}
 			return true
 		})
-	} else if midRes.IsObject() {
-		midRes.ForEach(func(k, v ojson.Result) bool {
+	} else if res.IsObject() {
+		res.ForEach(func(k, v ojson.Result) bool {
 			if v.Type == ojson.True {
 				normID := strings.ToLower(strings.TrimSpace(k.Str))
 				if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
-					if midConv == nil {
-						midConv = make(map[string]struct{})
+					if out == nil {
+						out = make(map[string]struct{})
 					}
-					midConv[strings.Clone(normID)] = struct{}{}
+					out[strings.Clone(normID)] = struct{}{}
 				}
 			}
 			return true
 		})
 	}
+	return out
+}
+
+func parseAntigravityTieredModelConfigFromResult(snapshot ojson.Result) *AntigravityTieredModelConfig {
+	tieredRes := snapshot.Get("tieredModelIds")
+	if !tieredRes.Exists() {
+		tieredRes = snapshot.Get("tiered_model_ids")
+	}
+	if !tieredRes.IsObject() {
+		return nil
+	}
+	parseSlice := func(camelKey, snakeKey string) []string {
+		arr := tieredRes.Get(camelKey)
+		if !arr.Exists() && snakeKey != "" {
+			arr = tieredRes.Get(snakeKey)
+		}
+		if !arr.IsArray() {
+			return nil
+		}
+		var raw []string
+		arr.ForEach(func(_, v ojson.Result) bool {
+			if v.Type == ojson.String {
+				raw = append(raw, v.Str)
+			}
+			return true
+		})
+		return normalizeAntigravityTieredModelSlice(raw)
+	}
+	cfg := &AntigravityTieredModelConfig{
+		FlashLite: parseSlice("flashLite", "flash_lite"),
+		Flash:     parseSlice("flash", ""),
+		Pro:       parseSlice("pro", ""),
+	}
+	if cfg.IsEmpty() {
+		return nil
+	}
+	return cfg
+}
+
+func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) AntigravityModelCatalogCapabilities {
+	adaptive := parseAntigravityModelIDSetFromResult(snapshot, "adaptiveThinkingModelIds", "adaptive_thinking_model_ids")
+	thoughtCirc := parseAntigravityModelIDSetFromResult(snapshot, "thoughtCirculationModelIds", "thought_circulation_model_ids")
+	deferredTool := parseAntigravityModelIDSetFromResult(snapshot, "deferredToolLoadingModelIds", "deferred_tool_loading_model_ids")
+	midConv := parseAntigravityModelIDSetFromResult(snapshot, "midConversationDeveloperInstructionsModelIds", "mid_conversation_developer_instructions_model_ids")
+	tiered := parseAntigravityTieredModelConfigFromResult(snapshot)
 
 	var thinkingLevels map[string]string
 	levelsRes := snapshot.Get("modelThinkingLevels")
@@ -1836,8 +2074,12 @@ func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) A
 	}
 
 	return AntigravityModelCatalogCapabilities{
+		AdaptiveThinkingModelIDs:                     adaptive,
+		ThoughtCirculationModelIDs:                   thoughtCirc,
+		DeferredToolLoadingModelIDs:                  deferredTool,
 		MidConversationDeveloperInstructionsModelIDs: midConv,
 		ModelThinkingLevels:                          thinkingLevels,
+		TieredModelIDs:                               tiered,
 	}
 }
 

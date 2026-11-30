@@ -73,6 +73,44 @@ const (
 	AntigravityProbeStatusError        = AntigravityProbeStatusTransientError
 )
 
+// AntigravityTieredModelConfig holds the normalized flashLite, flash, and pro
+// model ID tiers from FetchAvailableModelsResponse.tieredModelIds (field 14).
+type AntigravityTieredModelConfig struct {
+	FlashLite []string `json:"flashLite,omitempty"`
+	Flash     []string `json:"flash,omitempty"`
+	Pro       []string `json:"pro,omitempty"`
+}
+
+// IsEmpty reports whether all tier slices are empty.
+func (c *AntigravityTieredModelConfig) IsEmpty() bool {
+	if c == nil {
+		return true
+	}
+	return len(c.FlashLite) == 0 && len(c.Flash) == 0 && len(c.Pro) == 0
+}
+
+// Clone returns a deep copy of the tiered model config.
+func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
+	if c == nil {
+		return nil
+	}
+	cloneSlice := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]string, len(in))
+		for i, v := range in {
+			out[i] = strings.Clone(v)
+		}
+		return out
+	}
+	return &AntigravityTieredModelConfig{
+		FlashLite: cloneSlice(c.FlashLite),
+		Flash:     cloneSlice(c.Flash),
+		Pro:       cloneSlice(c.Pro),
+	}
+}
+
 // AntigravityModelCapabilityHints holds normalized per-account model IDs and web-search capability IDs.
 type AntigravityModelCapabilityHints struct {
 	WebSearchModelIDs map[string]struct{}
@@ -100,6 +138,9 @@ type AntigravityModelCapabilityHints struct {
 	// ModelThinkingLevels maps normalized model IDs to their canonical thinking level
 	// parsed from ModelDetails.thinkingLevel (including THINKING_LEVEL_MAX = 6 -> "max").
 	ModelThinkingLevels map[string]string
+	// TieredModelIDs holds parsed flashLite/flash/pro tier lists from
+	// FetchAvailableModelsResponse.tieredModelIds (field 14).
+	TieredModelIDs *AntigravityTieredModelConfig
 	// AICodeExperiences maps normalized model IDs/names to v1alpha experience names.
 	AICodeExperiences map[string]string
 	// AICodeSurfaceConfig holds parsed agySurfaceConfig routing groups from v1alpha:fetchConfig.
@@ -140,6 +181,7 @@ func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints
 		DeferredToolLoadingModelIDs: maps.Clone(h.DeferredToolLoadingModelIDs),
 		MidConversationDeveloperInstructionsModelIDs: maps.Clone(h.MidConversationDeveloperInstructionsModelIDs),
 		ModelThinkingLevels:                          maps.Clone(h.ModelThinkingLevels),
+		TieredModelIDs:                               h.TieredModelIDs.Clone(),
 		AICodeExperiences:                            maps.Clone(h.AICodeExperiences),
 		AICodeSurfaceConfig:                          h.AICodeSurfaceConfig.Clone(),
 		AICodeUserTier:                               h.AICodeUserTier,
@@ -295,9 +337,8 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 		if hasRPC && rpcErr.HasStrictDenial {
 			return AntigravityModelCapabilityHints{}, classifyStrictDenialProbeStatus(resp.StatusCode, rpcErr)
 		}
-		isScopeHTTPStatus := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden
-		isScope := isScopeHTTPStatus && hasRPC && rpcErr.IsScopeInsufficient
-		if !isScope && !hasRPC && isScopeHTTPStatus &&
+		isScope := hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(resp.StatusCode)
+		if !isScope && !hasRPC && resp.StatusCode == http.StatusForbidden &&
 			strings.Contains(strings.ToUpper(string(errBody)), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
 			isScope = true
 		}
@@ -318,7 +359,7 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 		isScope := false
 		if rpcErr.IsScopeInsufficient {
 			mappedStatus := antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
-			isScope = mappedStatus == http.StatusBadRequest || mappedStatus == http.StatusForbidden
+			isScope = rpcErr.IsScopeInsufficientForHTTPStatus(mappedStatus)
 		}
 		if rpcErr.IsLocationNotEligible && (rpcErr.Code == http.StatusForbidden || rpcErr.Code == 7 || strings.EqualFold(rpcErr.Status, "PERMISSION_DENIED")) {
 			return AntigravityModelCapabilityHints{}, AntigravityProbeStatusLocationNotEligible
@@ -428,6 +469,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 
 	modelsResult := top.Get("models")
 	var modelIDs map[string]struct{}
+	var disabledModels map[string]struct{}
 	var modelEnums map[string]string
 	var thinkingGroups map[string]map[string]int
 	var adaptiveThinkingModels map[string]struct{}
@@ -446,6 +488,20 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		modelIDs = make(map[string]struct{}, len(modelMap))
 		modelEnums = make(map[string]string)
 		for id, entry := range modelMap {
+			// Hub 2.36.0 M-04: skip entries marked disabled: true and record their
+			// normalized IDs so they are excluded from ModelIDs, ModelEnums,
+			// WebSearchModelIDs, synthesized orchestrator models, tieredModelIds,
+			// ThinkingGroups, and capability sets.
+			if entry.IsObject() && entry.Get("disabled").Type == ojson.True {
+				if normalized := NormalizeAntigravityModelID(id); normalized != "" {
+					if disabledModels == nil {
+						disabledModels = make(map[string]struct{})
+					}
+					disabledModels[normalized] = struct{}{}
+					delete(webSearchModels, normalized)
+				}
+				continue
+			}
 			if normalized := NormalizeAntigravityModelID(id); normalized != "" {
 				modelIDs[normalized] = struct{}{}
 				if entry.IsObject() {
@@ -490,12 +546,17 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 				modelEnums[strings.Clone(id)] = strings.Clone(value.Str)
 			}
 		}
-		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap)
-		synthesizeAntigravityOrchestratorModels(modelIDs, modelEnums, webSearchModels)
+		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, disabledModels)
+		synthesizeAntigravityOrchestratorModels(modelIDs, modelEnums, webSearchModels, disabledModels)
 	}
 
 	deprecatedReroutes, deprecatedEnums, okDeprecated := parseAntigravityDeprecatedModels(top)
 	if !okDeprecated {
+		return AntigravityModelCapabilityHints{}, false
+	}
+
+	tieredModelIDs, okTiered := parseAntigravityTieredModelIDs(top, disabledModels)
+	if !okTiered {
 		return AntigravityModelCapabilityHints{}, false
 	}
 
@@ -504,7 +565,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		ModelIDs:                    modelIDs,
 		ModelEnums:                  modelEnums,
 		ThinkingGroups:              thinkingGroups,
-		ThinkingWebSearch:           antigravityThinkingWebSearch(thinkingGroups, webSearchItems),
+		ThinkingWebSearch:           antigravityThinkingWebSearch(thinkingGroups, webSearchItems, disabledModels),
 		DeprecatedModelReroutes:     deprecatedReroutes,
 		DeprecatedModelEnums:        deprecatedEnums,
 		AdaptiveThinkingModelIDs:    adaptiveThinkingModels,
@@ -512,6 +573,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		DeferredToolLoadingModelIDs: deferredToolLoadingModels,
 		MidConversationDeveloperInstructionsModelIDs: midConvDevInstructionsModels,
 		ModelThinkingLevels:                          modelThinkingLevels,
+		TieredModelIDs:                               tieredModelIDs,
 	}, true
 }
 
@@ -561,6 +623,164 @@ func parseAntigravityModelThinkingLevel(entry ojson.Result) string {
 		}
 	}
 	return ""
+}
+
+func parseAntigravityTieredModelIDList(obj ojson.Result, camelKey, snakeKey string, disabledModels map[string]struct{}) ([]string, bool) {
+	field := obj.Get(camelKey)
+	if !field.Exists() && snakeKey != "" {
+		field = obj.Get(snakeKey)
+	}
+	if !field.Exists() || field.Type == ojson.Null {
+		return nil, true
+	}
+	if !field.IsArray() {
+		return nil, false
+	}
+	items := field.Array()
+	if len(items) > antigravityMaxCatalogModels {
+		return nil, false
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if item.Type != ojson.String {
+			return nil, false
+		}
+		norm := NormalizeAntigravityModelID(item.Str)
+		if norm == "" {
+			continue
+		}
+		if _, isDisabled := disabledModels[norm]; isDisabled {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, true
+}
+
+func parseAntigravityTieredModelIDs(top ojson.Result, disabledModels map[string]struct{}) (*AntigravityTieredModelConfig, bool) {
+	tiered := top.Get("tieredModelIds")
+	if !tiered.Exists() {
+		tiered = top.Get("tiered_model_ids")
+	}
+	if !tiered.Exists() || tiered.Type == ojson.Null {
+		return nil, true
+	}
+	if !tiered.IsObject() {
+		return nil, false
+	}
+	flashLite, okFL := parseAntigravityTieredModelIDList(tiered, "flashLite", "flash_lite", disabledModels)
+	if !okFL {
+		return nil, false
+	}
+	flash, okF := parseAntigravityTieredModelIDList(tiered, "flash", "", disabledModels)
+	if !okF {
+		return nil, false
+	}
+	pro, okP := parseAntigravityTieredModelIDList(tiered, "pro", "", disabledModels)
+	if !okP {
+		return nil, false
+	}
+	cfg := &AntigravityTieredModelConfig{
+		FlashLite: flashLite,
+		Flash:     flash,
+		Pro:       pro,
+	}
+	if cfg.IsEmpty() {
+		return nil, true
+	}
+	return cfg, true
+}
+
+func buildPersistedAntigravityTieredModelIDs(cfg *AntigravityTieredModelConfig) map[string]any {
+	if cfg.IsEmpty() {
+		return nil
+	}
+	encodeList := func(in []string) []any {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]any, 0, len(in))
+		seen := make(map[string]struct{}, len(in))
+		for _, id := range in {
+			norm := NormalizeAntigravityModelID(id)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+		return out
+	}
+	m := make(map[string]any, 3)
+	if fl := encodeList(cfg.FlashLite); len(fl) > 0 {
+		m["flashLite"] = fl
+	}
+	if f := encodeList(cfg.Flash); len(f) > 0 {
+		m["flash"] = f
+	}
+	if p := encodeList(cfg.Pro); len(p) > 0 {
+		m["pro"] = p
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+func parsePersistedAntigravityTieredModelIDs(raw any) *AntigravityTieredModelConfig {
+	rawMap, ok := raw.(map[string]any)
+	if !ok || len(rawMap) == 0 {
+		return nil
+	}
+	decodeList := func(val any) []string {
+		var out []string
+		seen := make(map[string]struct{})
+		add := func(s string) {
+			norm := NormalizeAntigravityModelID(s)
+			if norm == "" {
+				return
+			}
+			if _, dup := seen[norm]; dup {
+				return
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+		switch items := val.(type) {
+		case []any:
+			for _, item := range items {
+				if s, okStr := item.(string); okStr {
+					add(s)
+				}
+			}
+		case []string:
+			for _, s := range items {
+				add(s)
+			}
+		}
+		return out
+	}
+	rawFL := rawMap["flashLite"]
+	if rawFL == nil {
+		rawFL = rawMap["flash_lite"]
+	}
+	cfg := &AntigravityTieredModelConfig{
+		FlashLite: decodeList(rawFL),
+		Flash:     decodeList(rawMap["flash"]),
+		Pro:       decodeList(rawMap["pro"]),
+	}
+	if cfg.IsEmpty() {
+		return nil
+	}
+	return cfg
 }
 
 func parseAntigravityDeprecatedModels(top ojson.Result) (map[string]string, map[string]string, bool) {
@@ -621,7 +841,7 @@ func parseAntigravityDeprecatedModels(top ojson.Result) (map[string]string, map[
 	return reroutes, enums, true
 }
 
-func synthesizeAntigravityOrchestratorModels(modelIDs map[string]struct{}, modelEnums map[string]string, webSearchModels map[string]struct{}) {
+func synthesizeAntigravityOrchestratorModels(modelIDs map[string]struct{}, modelEnums map[string]string, webSearchModels map[string]struct{}, disabledModels map[string]struct{}) {
 	if modelIDs == nil {
 		return
 	}
@@ -636,6 +856,9 @@ func synthesizeAntigravityOrchestratorModels(modelIDs map[string]struct{}, model
 		{baseID: AntigravityOrchestratorBaseFlashModelID, synthID: AntigravityOrchestratorWorkerModelID, defaultEnum: AntigravityOrchestratorWorkerModelEnum},
 	}
 	for _, spec := range specs {
+		if _, isDisabled := disabledModels[NormalizeAntigravityModelID(spec.synthID)]; isDisabled {
+			continue
+		}
 		if _, hasBase := modelIDs[spec.baseID]; !hasBase {
 			continue
 		}
@@ -653,19 +876,25 @@ func synthesizeAntigravityOrchestratorModels(modelIDs map[string]struct{}, model
 	}
 }
 
-func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojson.Result) map[string]bool {
+func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojson.Result, disabledModels map[string]struct{}) map[string]bool {
 	if len(groups) == 0 || len(items) == 0 {
 		return nil
 	}
 	// Grouped variants use exact upstream IDs, unlike registration hints.
 	declared := make(map[string]struct{}, len(items))
 	for _, item := range items {
+		if _, isDisabled := disabledModels[NormalizeAntigravityModelID(item.Str)]; isDisabled {
+			continue
+		}
 		declared[item.Str] = struct{}{}
 	}
 	var supported map[string]bool
 	for group, levels := range groups {
 		for level := range levels {
 			id := group + "-" + level
+			if _, isDisabled := disabledModels[NormalizeAntigravityModelID(id)]; isDisabled {
+				continue
+			}
 			if _, ok := declared[id]; ok {
 				if supported == nil {
 					supported = make(map[string]bool)
@@ -677,7 +906,7 @@ func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojso
 	return supported
 }
 
-func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result) map[string]map[string]int {
+func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, disabledModels map[string]struct{}) map[string]map[string]int {
 	if !groupedModels.IsObject() || len(models) == 0 {
 		return nil
 	}
@@ -701,8 +930,12 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 				return true
 			}
 			level := strings.ToLower(suffix.Str)
-			member := models[group+"-"+level]
-			if !member.IsObject() {
+			memberID := group + "-" + level
+			if _, isDisabled := disabledModels[NormalizeAntigravityModelID(memberID)]; isDisabled {
+				return true
+			}
+			member := models[memberID]
+			if !member.IsObject() || member.Get("disabled").Type == ojson.True {
 				return true
 			}
 			// Zero records a declared member that is not eligible as a switch target.
@@ -868,6 +1101,11 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 	if hints.AICodeFlagsLoaded {
 		value["aicode_flags_loaded"] = true
 	}
+	if !hints.TieredModelIDs.IsEmpty() {
+		if persistedTiered := buildPersistedAntigravityTieredModelIDs(hints.TieredModelIDs); len(persistedTiered) > 0 {
+			value["tieredModelIds"] = persistedTiered
+		}
+	}
 	if !hints.AICodeSurfaceConfig.IsEmpty() {
 		if persistedSC := buildPersistedAICodeSurfaceConfig(hints.AICodeSurfaceConfig); len(persistedSC) > 0 {
 			value["aicode_surface_config"] = persistedSC
@@ -947,6 +1185,11 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		rawThinkingLevels = rawMap["model_thinking_levels"]
 	}
 	modelThinkingLevels := parsePersistedAntigravityThinkingLevelMap(rawThinkingLevels)
+	rawTieredModelIDs := rawMap["tieredModelIds"]
+	if rawTieredModelIDs == nil {
+		rawTieredModelIDs = rawMap["tiered_model_ids"]
+	}
+	tieredModelIDs := parsePersistedAntigravityTieredModelIDs(rawTieredModelIDs)
 	aicodeExperiences := parsePersistedAntigravityStringMap(rawMap["aicode_experiences"], false)
 	aicodeUserTier, _ := rawMap["aicode_user_tier"].(string)
 	aicodeUserTierEndpoint, _ := rawMap["aicode_user_tier_endpoint"].(string)
@@ -963,6 +1206,7 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		DeferredToolLoadingModelIDs:                  deferredToolLoading,
 		MidConversationDeveloperInstructionsModelIDs: midConvDevInstructions,
 		ModelThinkingLevels:                          modelThinkingLevels,
+		TieredModelIDs:                               tieredModelIDs,
 		AICodeExperiences:                            aicodeExperiences,
 		AICodeSurfaceConfig:                          aicodeSurfaceConfig,
 		AICodeUserTier:                               strings.TrimSpace(aicodeUserTier),
@@ -3204,12 +3448,14 @@ func classifyAICodeProbeStatus(httpStatus int, rpcErr antigravity.GoogleInBandRP
 		effectiveStatus = antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
 	}
 
-	// 2. Pure ACCESS_TOKEN_SCOPE_INSUFFICIENT / OAuth invalid_scope (strictly gated on 400/403).
+	// 2. Pure ACCESS_TOKEN_SCOPE_INSUFFICIENT / OAuth invalid_scope with exact
+	//    HTTP status gating: structured ErrorInfo on 400/403, OAuth invalid_scope
+	//    only on 400 (or in-band 0), and unstructured scope text only on 403 (or in-band 0).
 	isScope := false
-	if hasRPC && rpcErr.IsScopeInsufficient {
-		isScope = effectiveStatus == http.StatusBadRequest || effectiveStatus == http.StatusForbidden
+	if hasRPC {
+		isScope = rpcErr.IsScopeInsufficientForHTTPStatus(effectiveStatus)
 	}
-	if !isScope && !hasRPC && (isWireInBand || effectiveStatus == http.StatusBadRequest || effectiveStatus == http.StatusForbidden) &&
+	if !isScope && !hasRPC && (isWireInBand || effectiveStatus == http.StatusForbidden) &&
 		strings.Contains(strings.ToUpper(string(body)), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
 		isScope = true
 	}
@@ -3228,7 +3474,7 @@ func classifyAICodeProbeStatus(httpStatus int, rpcErr antigravity.GoogleInBandRP
 	//    - Zero type.googleapis.com/google.rpc.ErrorInfo details
 	//    - Not a scope-insufficient error (already handled in step 2; ignores non-ErrorInfo DebugInfo.detail)
 	if httpStatus == http.StatusForbidden && hasRPC && !rpcErr.HasErrorInfo &&
-		rpcErr.RawStatus == "PERMISSION_DENIED" && !rpcErr.IsScopeInsufficient {
+		rpcErr.RawStatus == "PERMISSION_DENIED" && !isScope {
 		return AntigravityProbeStatusBackendPermissionDenied
 	}
 

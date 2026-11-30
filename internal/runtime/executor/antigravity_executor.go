@@ -58,6 +58,9 @@ type AntigravityExecutor struct {
 	matcherMu     sync.RWMutex
 	lastWordsKey  string
 	cachedMatcher *helps.SensitiveWordMatcher
+
+	// unaryMaxResponseBytes overrides antigravityUnaryMaxResponseBytes when > 0 (used in tests).
+	unaryMaxResponseBytes int64
 }
 
 // NewAntigravityExecutor creates a new Antigravity executor instance.
