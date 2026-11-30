@@ -39,9 +39,10 @@ func failedCopilotRepair(ctx context.Context, err error) error {
 }
 
 func (e *CopilotExecutor) ContinuationAuth(req x.Request, opts x.Options) string {
-	// Only Home can dispatch a Fusion alias whose tier is unknown before selection.
+	// Local OAuth aliases, like Home names, are resolved after owner pinning.
 	homeMode := e.cfg != nil && e.cfg.Home.Enabled
-	if req.Model == "" || (!homeMode && copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName) == "") {
+	localAliases := e.cfg != nil && len(e.cfg.OAuthModelAlias[copilot.Provider]) > 0
+	if req.Model == "" || (!homeMode && !localAliases && copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName) == "") {
 		return ""
 	}
 	session := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)

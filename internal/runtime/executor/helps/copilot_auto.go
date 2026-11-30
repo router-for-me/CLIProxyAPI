@@ -549,7 +549,15 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 		}
 	}
 	input := ParseCopilotTurnInput(payload, opts.SourceFormat, copilotAutoSelection)
-	if input.Initiator != "agent" && input.previous == "" {
+	var references []string
+	if opts.SourceFormat == translator.FormatOpenAIResponse || opts.SourceFormat == translator.FormatCodex {
+		for _, item := range ojson.GetBytesNoCopy(payload, "input").Array() {
+			if item.Get("type").String() == "item_reference" {
+				references = append(references, item.Get("id").String())
+			}
+		}
+	}
+	if input.Initiator != "agent" && input.previous == "" && len(references) == 0 {
 		return ""
 	}
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
@@ -565,8 +573,28 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 	}
 	for _, key := range keys {
 		scope := copilotOwnerScope(caller, sessionID, key)
+		owner := ""
 		if p := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); p != nil {
-			return p.owner
+			owner = p.owner
+		}
+		// Resolve only opaque ownership here. History expansion remains private
+		// to the selected credential and validates every reference again.
+		valid := true
+		for _, id := range references {
+			link, ok := r.turns.links.Get(uuid.NewSHA1(scope, []byte("item:"+id)))
+			if id == "" || !ok || link.ambiguous.Load() {
+				valid = false
+				break
+			}
+			p, ok := r.plans.Get(link.turn.interaction)
+			if !ok || (owner != "" && owner != p.owner) {
+				valid = false
+				break
+			}
+			owner = p.owner
+		}
+		if valid && owner != "" {
+			return owner
 		}
 	}
 	return ""

@@ -557,6 +557,14 @@ func TestCopilotAutoSelectionFailuresRecover(t *testing.T) {
 			if out.Code != tc.want || int(selections.Load()) != tc.tries || inferences.Load() != 0 || strings.Contains(out.Body.String(), "private-selection-token") {
 				t.Fatalf("selection failure status=%d selections=%d inferences=%d body=%s", out.Code, selections.Load(), inferences.Load(), out.Body.String())
 			}
+			if tc.status == http.StatusUnauthorized {
+				// A routing 401 now rejects the credential, just like an inference 401.
+				blocked := h.request("/v1/chat/completions", a, "caller", "session", "", copilotAutoChatInput("U2"))
+				if blocked.Code != http.StatusServiceUnavailable || int(selections.Load()) != tc.tries || inferences.Load() != 0 {
+					t.Fatalf("rejected credential retried: HTTP %d selections=%d inferences=%d", blocked.Code, selections.Load(), inferences.Load())
+				}
+				a = h.addAccount("healthy")
+			}
 			out = h.request("/v1/chat/completions", a, "caller", "session", "", copilotAutoChatInput("U2"))
 			if out.Code != http.StatusOK || int(selections.Load()) != tc.tries+1 || inferences.Load() != 1 {
 				t.Fatalf("next turn failed status=%d selections=%d inferences=%d body=%s", out.Code, selections.Load(), inferences.Load(), out.Body.String())
