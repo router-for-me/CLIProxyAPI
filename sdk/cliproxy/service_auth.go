@@ -243,6 +243,15 @@ func (s *Service) handleAuthUpdates(ctx context.Context, updates []watcher.AuthU
 	if needsAliasRebuild {
 		s.coreManager.RefreshAPIKeyModelAlias()
 	}
+	// Credential-only updates do not pass through applyConfigRuntime; re-check
+	// egress hygiene when an Antigravity credential changed (already-logged
+	// warnings are not repeated).
+	for _, update := range updates {
+		if update.Auth != nil && strings.EqualFold(update.Auth.Provider, "antigravity") {
+			s.warnAntigravityProxyHygiene(s.coreManager.List(), cfg.ProxyURL)
+			break
+		}
+	}
 	locked = false
 	s.authUpdateMu.Unlock()
 	s.runModelRegistrationTasks(registrationCtx, tasks)

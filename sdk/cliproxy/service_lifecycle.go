@@ -97,9 +97,13 @@ func (s *Service) Run(ctx context.Context) error {
 				log.Warnf("failed to restore cooldown state: %v", errRestoreCooldown)
 			}
 		}
+		loadedAuths := s.coreManager.List()
+		if cfg != nil {
+			s.warnAntigravityProxyHygiene(loadedAuths, cfg.ProxyURL)
+		}
 		s.registerAvailableExecutors(ctx, executorRegistrationOptions{
 			includeBaseline: true,
-			auths:           s.coreManager.List(),
+			auths:           loadedAuths,
 		})
 		interval := 15 * time.Minute
 		s.coreManager.StartAutoRefresh(ctx, interval)

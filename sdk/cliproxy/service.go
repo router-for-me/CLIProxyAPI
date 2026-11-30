@@ -47,6 +47,10 @@ type Service struct {
 	configSequence         uint64
 	appliedRoutingState    *routingRuntimeState
 
+	// antigravityHygieneWarned holds egress hygiene warnings already logged.
+	antigravityHygieneMu     sync.Mutex
+	antigravityHygieneWarned map[string]struct{}
+
 	// proxyPoolPublisher scopes connection-pool fencing to this service, so a reload
 	// here never retires config snapshots served by another service.
 	proxyPoolPublisher uint64
