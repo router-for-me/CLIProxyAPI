@@ -200,7 +200,9 @@ func antigravityCreditsAllowsModelState(auth *Auth, state *ModelState, now time.
 		return false
 	}
 	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
-		hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
+		hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) ||
+		(statusCodeFromResult(auth.LastError) == http.StatusPaymentRequired && (auth.Unavailable || auth.NextRetryAfter.After(now))) ||
+		(statusCodeFromResult(state.LastError) == http.StatusPaymentRequired && (state.Unavailable || state.NextRetryAfter.After(now))) {
 		return false
 	}
 	if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {

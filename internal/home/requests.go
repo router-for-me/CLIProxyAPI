@@ -103,6 +103,16 @@ type aicodeTokenRequest struct {
 	AuthIndex                 string `json:"auth_index"`
 	GrantScope                string `json:"grant_scope,omitempty"`
 	ObservedAccessTokenSHA256 string `json:"access_token_sha256,omitempty"`
+	RejectedAICodeTokenSHA256 string `json:"rejected_aicode_token_sha256,omitempty"`
+	ForceRefresh              bool   `json:"force_refresh,omitempty"`
+}
+
+type aicodeTokenResponse struct {
+	AccessToken               string `json:"access_token,omitempty"`
+	ExpiresIn                 int    `json:"expires_in,omitempty"`
+	Scope                     string `json:"scope,omitempty"`
+	VerifiedGrantScope        string `json:"verified_grant_scope,omitempty"`
+	VerifiedAccessTokenSHA256 string `json:"verified_access_token_sha256,omitempty"`
 }
 
 type InFlightFrameKind string

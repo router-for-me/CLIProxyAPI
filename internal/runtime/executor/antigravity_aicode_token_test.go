@@ -82,7 +82,7 @@ func TestMintAICodeAccessTokenDownscopedFormAndCache(t *testing.T) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"access_token":"` + tokenVal + `","expires_in":3600}`)),
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"` + tokenVal + `","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 		}, nil
 	})
 
@@ -301,7 +301,7 @@ func TestAICodeInsufficientScopeEntersCooldownAndFallsBackToCCPA(t *testing.T) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"access_token":"recovered-aicode-tok-` + string(rune('0'+n)) + `","expires_in":3600}`)),
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"recovered-aicode-tok-` + string(rune('0'+n)) + `","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 		}, nil
 	})
 
@@ -383,5 +383,145 @@ func TestAICodeInsufficientScopeEntersCooldownAndFallsBackToCCPA(t *testing.T) {
 	}
 	if got := tokenHits.Load(); got != 4 {
 		t.Fatalf("tokenHits after re-mint = %d, want 4", got)
+	}
+}
+
+func TestAntigravityAICodeStrictSingleScopeAndOneHourCooldown(t *testing.T) {
+	if antigravity.AICodeScopeMissingCooldown != time.Hour {
+		t.Fatalf("antigravity.AICodeScopeMissingCooldown = %v, want 1h", antigravity.AICodeScopeMissingCooldown)
+	}
+	if antigravityAICodeScopeCooldownDuration != time.Hour {
+		t.Fatalf("antigravityAICodeScopeCooldownDuration = %v, want 1h", antigravityAICodeScopeCooldownDuration)
+	}
+
+	cases := []struct {
+		name         string
+		respBody     string
+		wantScopeErr bool
+		wantCooldown bool
+		wantAnyError bool
+	}{
+		{
+			name:         "multi_scope_rejected_as_missing_scope",
+			respBody:     `{"access_token":"broad-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"}`,
+			wantScopeErr: true,
+			wantCooldown: true,
+			wantAnyError: true,
+		},
+		{
+			name:         "missing_scope_rejected_as_missing_scope",
+			respBody:     `{"access_token":"no-scope-tok","expires_in":3600}`,
+			wantScopeErr: true,
+			wantCooldown: true,
+			wantAnyError: true,
+		},
+		{
+			name:         "wrong_single_scope_rejected_as_missing_scope",
+			respBody:     `{"access_token":"wrong-scope-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`,
+			wantScopeErr: true,
+			wantCooldown: true,
+			wantAnyError: true,
+		},
+		{
+			name:         "zero_expires_in_rejected",
+			respBody:     `{"access_token":"zero-exp-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`,
+			wantScopeErr: true,
+			wantCooldown: true,
+			wantAnyError: true,
+		},
+		{
+			name:         "negative_expires_in_rejected",
+			respBody:     `{"access_token":"neg-exp-tok","expires_in":-60,"scope":"https://www.googleapis.com/auth/aicode"}`,
+			wantScopeErr: true,
+			wantCooldown: true,
+			wantAnyError: true,
+		},
+		{
+			name:         "empty_access_token_rejected",
+			respBody:     `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`,
+			wantScopeErr: true,
+			wantCooldown: true,
+			wantAnyError: true,
+		},
+		{
+			name:         "exact_single_aicode_scope_accepted",
+			respBody:     `{"access_token":"valid-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`,
+			wantScopeErr: false,
+			wantCooldown: false,
+			wantAnyError: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAntigravityAICodeCaches()
+			t.Cleanup(resetAntigravityAICodeCaches)
+
+			baseTime := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+			var clockMu sync.Mutex
+			currentNow := baseTime
+			origNow := antigravityNow
+			antigravityNow = func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return currentNow
+			}
+			t.Cleanup(func() { antigravityNow = origNow })
+
+			var tokenHits atomic.Int32
+			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				tokenHits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.respBody)),
+				}, nil
+			})
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+			exec := NewAntigravityExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{
+				ID:                "scope-gate-" + tc.name,
+				Provider:          "antigravity",
+				RegistrationEpoch: 1,
+				Metadata:          map[string]any{"refresh_token": "rt-" + tc.name},
+			}
+
+			tok, errMint := exec.ensureAICodeAccessToken(ctx, auth)
+			if tc.wantAnyError {
+				if errMint == nil {
+					t.Fatalf("ensureAICodeAccessToken() = (%q, nil), want error", tok)
+				}
+				if tc.wantScopeErr && !errors.Is(errMint, errAICodeScopeMissing) {
+					t.Fatalf("ensureAICodeAccessToken() err = %v, want errAICodeScopeMissing", errMint)
+				}
+				if !tc.wantScopeErr && errors.Is(errMint, errAICodeScopeMissing) {
+					t.Fatalf("ensureAICodeAccessToken() err = %v, must NOT be errAICodeScopeMissing", errMint)
+				}
+			} else {
+				if errMint != nil || tok != "valid-aicode-tok" {
+					t.Fatalf("ensureAICodeAccessToken() = (%q, %v), want (valid-aicode-tok, nil)", tok, errMint)
+				}
+			}
+
+			if tc.wantCooldown {
+				if !exec.isInAICodeScopeCooldown(auth, baseTime.Add(59*time.Minute+59*time.Second)) {
+					t.Fatal("expected cooldown active at 59m59s (< 1h)")
+				}
+				clockMu.Lock()
+				currentNow = baseTime.Add(59*time.Minute + 59*time.Second)
+				clockMu.Unlock()
+				if _, errDuring := exec.ensureAICodeAccessToken(ctx, auth); !errors.Is(errDuring, errAICodeScopeMissing) {
+					t.Fatalf("at 59m59s err = %v, want errAICodeScopeMissing", errDuring)
+				}
+				if tokenHits.Load() != 1 {
+					t.Fatalf("tokenHits at 59m59s = %d, want 1", tokenHits.Load())
+				}
+				if exec.isInAICodeScopeCooldown(auth, baseTime.Add(time.Hour+time.Second)) {
+					t.Fatal("expected cooldown expired at 1h+1s")
+				}
+			} else if exec.isInAICodeScopeCooldown(auth, baseTime) {
+				t.Fatal("unexpected scope cooldown armed")
+			}
+		})
 	}
 }

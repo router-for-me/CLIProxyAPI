@@ -1249,3 +1249,475 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 		})
 	})
 }
+
+func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
+	reqPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+
+	t.Run("all 7 hard-billing codes and 4 hard-quota substrings + 12 Gemini markers classify as FullQuotaExhausted and never retry", func(t *testing.T) {
+		hardBillingReasons := []string{
+			"MONETIZATION_DENIED",
+			"USER_SPEND_CAP_EXCEEDED",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+		}
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth("hard-billing-check", "https://example.invalid")
+		for _, reason := range hardBillingReasons {
+			for _, wrapped := range []bool{false, true} {
+				raw := fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"PREFILL_QUEUE_OVERLOADED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`, reason)
+				if wrapped {
+					raw = "[" + raw + "]"
+				}
+				decision := decideAntigravity429WithHeaders([]byte(raw), nil)
+				if decision.kind != antigravity429DecisionFullQuotaExhausted {
+					t.Fatalf("reason=%s wrapped=%v: kind = %q, want %q", reason, wrapped, decision.kind, antigravity429DecisionFullQuotaExhausted)
+				}
+				if retryable, _ := exec.shouldAntigravitySameAuthMicroRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(raw)); retryable {
+					t.Fatalf("shouldAntigravitySameAuthMicroRetry(%s wrapped=%v) = true, want false", reason, wrapped)
+				}
+			}
+		}
+
+		hardQuotaMsgs := []string{
+			"Limit exceeded per day",
+			"Your daily quota has been reached",
+			"Please update your billing account",
+			"Individual quota reached",
+			"Exceeded generate_content_tokens_per_model_per_user",
+			"Upgrade at https://one.google.com/ai",
+			"See https://aistudio.google.com/docs/billing#project-spend-caps",
+			"See https://aistudio.google.com/docs/billing#tier-spend-caps",
+			"See https://aistudio.google.com/docs/billing#prepay",
+			"See https://ai.google.dev/gemini-api/docs/billing#project-spend-caps",
+			"See https://ai.google.dev/gemini-api/docs/billing#tier-spend-caps",
+			"See https://ai.google.dev/gemini-api/docs/billing#prepay",
+			"Visit https://ai.studio/spend",
+			"Visit https://ai.studio/billing",
+			"Visit https://ai.studio/projects",
+		}
+		for _, msg := range hardQuotaMsgs {
+			raw := fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":%q,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`, msg)
+			decision := decideAntigravity429WithHeaders([]byte(raw), nil)
+			if decision.kind != antigravity429DecisionFullQuotaExhausted {
+				t.Fatalf("msg=%q: kind = %q, want %q", msg, decision.kind, antigravity429DecisionFullQuotaExhausted)
+			}
+			if retryable, _ := exec.shouldAntigravitySameAuthMicroRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(raw)); retryable {
+				t.Fatalf("shouldAntigravitySameAuthMicroRetry(msg=%q) = true, want false", msg)
+			}
+		}
+	})
+
+	t.Run("PREPAID_BALANCE_EXHAUSTED permanently disables credits just like INSUFFICIENT_G1_CREDITS_BALANCE", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		body := []byte(`[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Prepaid wallet empty","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXHAUSTED"}]}}]`)
+		if !antigravityHasExplicitCreditsBalanceExhaustedReason(body) {
+			t.Fatal("antigravityHasExplicitCreditsBalanceExhaustedReason(PREPAID_BALANCE_EXHAUSTED) = false, want true")
+		}
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write(body)
+		}))
+		defer server.Close()
+
+		cfg := newIssue7882PooledConfig("", true)
+		exec := NewAntigravityExecutor(cfg)
+		auth := newIssue7882Auth("prepaid-exhausted-credits", server.URL)
+		t.Cleanup(func() {
+			closeAntigravityAuthIdleTransports(auth)
+			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+		})
+
+		_, errExec := exec.Execute(cliproxyauth.WithAntigravityCredits(context.Background()), auth, cliproxyexecutor.Request{
+			Model:   "gemini-4-argon",
+			Payload: reqPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		var sErr statusErr
+		if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests || !sErr.IsCredentialScoped() {
+			t.Fatalf("Execute(PREPAID_BALANCE_EXHAUSTED) err = %#v, want 429 credentialScoped=true", errExec)
+		}
+		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+			t.Fatal("expected PREPAID_BALANCE_EXHAUSTED under credits mode to permanently disable credits")
+		}
+	})
+
+	t.Run("HTTP 402 Payment Required is non-retryable, credentialScoped, disables credits, and fails over to Auth B", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		sleeps := installFakeTPUSleeper(t, nil)
+		body402 := `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"PREFILL_QUEUE_OVERLOADED payment required"}}`
+		var attemptsA atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1internal:loadCodeAssist" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			if strings.Contains(r.Header.Get("Authorization"), "pay402-a") {
+				attemptsA.Add(1)
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = w.Write([]byte(body402))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok-after-402"}]},"finishReason":"STOP"}]}}`))
+		}))
+		defer server.Close()
+
+		// Direct executor check: 1 attempt, 0 sleeps, credentialScoped=true, requestStop=false, credits disabled.
+		cfg := newIssue7882PooledConfig("", true)
+		exec := NewAntigravityExecutor(cfg)
+		authDirect := newIssue7882Auth("pay402-a-direct", server.URL)
+		t.Cleanup(func() {
+			closeAntigravityAuthIdleTransports(authDirect)
+			cliproxyauth.SetAntigravityCreditsHint(authDirect.ID, cliproxyauth.AntigravityCreditsHint{})
+		})
+		_, errDirect := exec.Execute(cliproxyauth.WithAntigravityCredits(context.Background()), authDirect, cliproxyexecutor.Request{
+			Model:   "gemini-4-argon",
+			Payload: reqPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		var sErr statusErr
+		if !errors.As(errDirect, &sErr) || sErr.StatusCode() != http.StatusPaymentRequired || !sErr.IsCredentialScoped() || sErr.IsRequestStop() {
+			t.Fatalf("Execute(402) err = %#v, want 402 credentialScoped=true requestStop=false", errDirect)
+		}
+		if attemptsA.Load() != 1 || len(*sleeps) != 0 {
+			t.Fatalf("Execute(402) attempts=%d sleeps=%v, want 1 attempt and 0 sleeps", attemptsA.Load(), *sleeps)
+		}
+		if _, loaded := antigravityCreditsFailureByAuth.Load(authDirect.ID); !loaded {
+			t.Fatal("expected HTTP 402 under credits mode to permanently disable credits")
+		}
+
+		// Conductor check: Auth A 402 fails over to healthy sibling Auth B.
+		model := "gemini-4-argon-402-failover"
+		countingExec := &countingAntigravityExecutor{AntigravityExecutor: NewAntigravityExecutor(&config.Config{})}
+		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		manager.SetRetryConfig(2, 0, 0)
+		manager.RegisterExecutor(countingExec)
+		reg := registry.GetGlobalRegistry()
+		authA := newIssue7882Auth("pay402-a-mgr", server.URL)
+		authA.Status = cliproxyauth.StatusActive
+		authB := newIssue7882Auth("pay402-b-mgr", server.URL)
+		authB.Status = cliproxyauth.StatusActive
+		for _, a := range []*cliproxyauth.Auth{authA, authB} {
+			reg.RegisterClient(a.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+			id := a.ID
+			authRef := a
+			t.Cleanup(func() {
+				reg.UnregisterClient(id)
+				closeAntigravityAuthIdleTransports(authRef)
+			})
+			if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+				t.Fatalf("Register(%s) error = %v", a.ID, errReg)
+			}
+		}
+		resp, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: reqPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		if errMgr != nil || !strings.Contains(string(resp.Payload), "ok-after-402") {
+			t.Fatalf("Manager.Execute(402 failover) = (%q, %v), want ok-after-402", string(resp.Payload), errMgr)
+		}
+		calls := countingExec.recordedCalls()
+		if len(calls) != 2 || calls[0] != authA.ID || calls[1] != authB.ID {
+			t.Fatalf("Manager.Execute(402 failover) calls = %v, want [%s %s]", calls, authA.ID, authB.ID)
+		}
+	})
+
+	t.Run("LOCATION_NOT_ELIGIBLE is never TOS or credential-terminal and 401 ACCESS_TOKEN_EXPIRED still refreshes once", func(t *testing.T) {
+		locBody := []byte(`[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}]`)
+		sErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, locBody)
+		if sErr.IsTerminalTOSViolation() || sErr.IsCredentialScoped() || sErr.IsRequestStop() {
+			t.Fatalf("LOCATION_NOT_ELIGIBLE statusErr = (tos=%v cred=%v stop=%v), want all false", sErr.IsTerminalTOSViolation(), sErr.IsCredentialScoped(), sErr.IsRequestStop())
+		}
+
+		// 401 ACCESS_TOKEN_EXPIRED must still be eligible for Task 1's 1x OAuth refresh retry.
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth("auth-expired-401", "https://example.invalid")
+		expiredBody := []byte(`{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`)
+		if !exec.shouldAttemptAntigravity401RefreshRetry(context.Background(), auth, "application/json", expiredBody, false) {
+			t.Fatal("shouldAttemptAntigravity401RefreshRetry(ACCESS_TOKEN_EXPIRED) = false, want true")
+		}
+		// Non-refreshable credential-terminal codes like API_KEY_INVALID must NOT trigger OAuth refresh.
+		invalidKeyBody := []byte(`{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}`)
+		if exec.shouldAttemptAntigravity401RefreshRetry(context.Background(), auth, "application/json", invalidKeyBody, false) {
+			t.Fatal("shouldAttemptAntigravity401RefreshRetry(API_KEY_INVALID) = true, want false")
+		}
+	})
+
+	t.Run("applyAntigravityUpstreamError logs Sherlog, Trace-Id, and AI_POLICY_REQUIRED pa_id as structured logrus fields without secrets", func(t *testing.T) {
+		hook := &safetySignalLogHook{}
+		log.AddHook(hook)
+		t.Cleanup(func() {
+			hooks := log.StandardLogger().Hooks
+			for _, level := range hook.Levels() {
+				filtered := hooks[level][:0]
+				for _, existing := range hooks[level] {
+					if existing != hook {
+						filtered = append(filtered, existing)
+					}
+				}
+				hooks[level] = filtered
+			}
+		})
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth("diag-auth-1", "https://example.invalid")
+		auth.Metadata["access_token"] = "secret-bearer-token-never-log"
+		headers := http.Header{
+			"X-Goog-Sherlog-Link":         []string{"https://sherlog.corp.google.com/trace-abc"},
+			"X-Cloudaicompanion-Trace-Id": []string{"0xdeadbeef1234"},
+		}
+		body := []byte(`[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"pa-2360-block"}}]}}]`)
+
+		_ = exec.applyAntigravityUpstreamError(context.Background(), auth, "gemini-4-argon", false, antigravityReasoningReplayScope{}, http.StatusForbidden, headers, body)
+
+		hook.mu.Lock()
+		entries := append([]*log.Entry(nil), hook.entries...)
+		hook.mu.Unlock()
+
+		var matched *log.Entry
+		for _, entry := range entries {
+			if entry.Data["pa_id"] == "pa-2360-block" {
+				matched = entry
+				break
+			}
+		}
+		if matched == nil {
+			t.Fatalf("missing structured diagnostic Warn log with pa_id; entries=%d", len(entries))
+		}
+		if matched.Data["sherlog_link"] != "https://sherlog.corp.google.com/trace-abc" {
+			t.Fatalf("sherlog_link = %v, want https://sherlog.corp.google.com/trace-abc", matched.Data["sherlog_link"])
+		}
+		if matched.Data["trace_id"] != "0xdeadbeef1234" {
+			t.Fatalf("trace_id = %v, want 0xdeadbeef1234", matched.Data["trace_id"])
+		}
+		for k, v := range matched.Data {
+			if strings.Contains(fmt.Sprint(v), "secret-bearer-token-never-log") {
+				t.Fatalf("secret token leaked in log field %q", k)
+			}
+		}
+	})
+}
+
+func TestAntigravityHub2360ReviewRemediationPolicy401AndParity(t *testing.T) {
+	reqPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+
+	t.Run("Finding 1: canonical PROJECT_SPEND_CAP_EXCEEDED and BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED classify as FullQuotaExhausted and never retry", func(t *testing.T) {
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth("spendcap-canonical", "https://example.invalid")
+		for _, reason := range []string{"PROJECT_SPEND_CAP_EXCEEDED", "BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED"} {
+			body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"PREFILL_QUEUE_OVERLOADED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`)
+			dec := decideAntigravity429WithHeaders(body, nil)
+			if dec.kind != antigravity429DecisionFullQuotaExhausted {
+				t.Fatalf("decideAntigravity429WithHeaders(%s).kind = %q, want %q", reason, dec.kind, antigravity429DecisionFullQuotaExhausted)
+			}
+			if retryable, _ := exec.shouldAntigravitySameAuthMicroRetry(context.Background(), auth, http.StatusTooManyRequests, nil, body); retryable {
+				t.Fatalf("shouldAntigravitySameAuthMicroRetry(%s) = true, want false", reason)
+			}
+		}
+	})
+
+	t.Run("Finding 4: real Manager.Execute skips OAuth refresh on 401 API_KEY_INVALID and BILLING_DISABLED and immediately fails over to Auth B", func(t *testing.T) {
+		for _, denialReason := range []string{"API_KEY_INVALID", "BILLING_DISABLED"} {
+			t.Run(denialReason, func(t *testing.T) {
+				var oauthCalls atomic.Int32
+				var attemptsA atomic.Int32
+				var attemptsB atomic.Int32
+
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() == "https://oauth2.googleapis.com/token" {
+						oauthCalls.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"should-not-mint","expires_in":3600}`)),
+						}, nil
+					}
+					if strings.Contains(req.Header.Get("Authorization"), "token-deny-a") {
+						attemptsA.Add(1)
+						body := `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + denialReason + `"}]}}`
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(body)),
+						}, nil
+					}
+					attemptsB.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok-from-b"}]},"finishReason":"STOP"}]}}`)),
+					}, nil
+				})
+
+				model := "gemini-4-argon-401-deny-" + strings.ToLower(denialReason)
+				exec := NewAntigravityExecutor(&config.Config{})
+				manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+				manager.SetRetryConfig(2, 0, 0)
+				manager.RegisterExecutor(exec)
+				reg := registry.GetGlobalRegistry()
+
+				authA := newAntigravity401TestAuth("deny-a-"+denialReason, "https://ag-401-deny.test", "token-deny-a", "rt-deny-a")
+				authA.Status = cliproxyauth.StatusActive
+				authB := newAntigravity401TestAuth("deny-b-"+denialReason, "https://ag-401-deny.test", "token-deny-b", "rt-deny-b")
+				authB.Status = cliproxyauth.StatusActive
+				for _, a := range []*cliproxyauth.Auth{authA, authB} {
+					reg.RegisterClient(a.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+					id := a.ID
+					authRef := a
+					t.Cleanup(func() {
+						reg.UnregisterClient(id)
+						closeAntigravityAuthIdleTransports(authRef)
+					})
+					if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+						t.Fatalf("Register(%s) error = %v", a.ID, errReg)
+					}
+				}
+
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+				resp, errMgr := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+					Model:   model,
+					Payload: reqPayload,
+				}, cliproxyexecutor.Options{
+					SourceFormat:   sdktranslator.FormatAntigravity,
+					ResponseFormat: sdktranslator.FormatAntigravity,
+				})
+				if errMgr != nil || !strings.Contains(string(resp.Payload), "ok-from-b") {
+					t.Fatalf("Manager.Execute(%s) = (%q, %v), want failover success on Auth B", denialReason, string(resp.Payload), errMgr)
+				}
+				if oauthCalls.Load() != 0 {
+					t.Fatalf("%s oauthCalls = %d, want 0 (non-refreshable 401 must not trigger Manager OAuth refresh)", denialReason, oauthCalls.Load())
+				}
+				if attemptsA.Load() != 1 {
+					t.Fatalf("%s attemptsA = %d, want 1 (must not retry rejected Auth A)", denialReason, attemptsA.Load())
+				}
+				if attemptsB.Load() != 1 {
+					t.Fatalf("%s attemptsB = %d, want 1", denialReason, attemptsB.Load())
+				}
+			})
+		}
+
+		// Contrast: 401 ACCESS_TOKEN_EXPIRED still performs its 1 executor refresh retry on Account A.
+		t.Run("ACCESS_TOKEN_EXPIRED_still_refreshes_once", func(t *testing.T) {
+			var oauthCalls atomic.Int32
+			var attemptsA atomic.Int32
+			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == "https://oauth2.googleapis.com/token" {
+					oauthCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"fresh-expired-token","expires_in":3600}`)),
+					}, nil
+				}
+				attemptsA.Add(1)
+				if req.Header.Get("Authorization") == "Bearer stale-expired-token" {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"status":"UNAUTHENTICATED","message":"expired","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered-after-expired-refresh"}]},"finishReason":"STOP"}]}}`)),
+				}, nil
+			})
+
+			model := "gemini-4-argon-401-expired-ok"
+			exec := NewAntigravityExecutor(&config.Config{})
+			manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+			manager.SetRetryConfig(2, 0, 0)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+
+			authA := newAntigravity401TestAuth("expired-a", "https://ag-401-exp.test", "stale-expired-token", "rt-expired-a")
+			authA.Status = cliproxyauth.StatusActive
+			reg.RegisterClient(authA.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() {
+				reg.UnregisterClient(authA.ID)
+				closeAntigravityAuthIdleTransports(authA)
+			})
+			if _, errReg := manager.Register(context.Background(), authA); errReg != nil {
+				t.Fatalf("Register error = %v", errReg)
+			}
+
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+			resp, errMgr := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+				Model:   model,
+				Payload: reqPayload,
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatAntigravity,
+				ResponseFormat: sdktranslator.FormatAntigravity,
+			})
+			if errMgr != nil || !strings.Contains(string(resp.Payload), "recovered-after-expired-refresh") {
+				t.Fatalf("Manager.Execute(ACCESS_TOKEN_EXPIRED) = (%q, %v), want refresh recovery", string(resp.Payload), errMgr)
+			}
+			if oauthCalls.Load() != 1 || attemptsA.Load() != 2 {
+				t.Fatalf("oauthCalls=%d attemptsA=%d, want 1 refresh and 2 attempts", oauthCalls.Load(), attemptsA.Load())
+			}
+		})
+	})
+
+	t.Run("Finding 7: executor hard-quota classification parity table", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			body     string
+			wantHard bool
+		}{
+			{
+				name:     "plain text requests per day",
+				body:     "Quota exceeded: 100 requests per day",
+				wantHard: true,
+			},
+			{
+				name:     "LocalizedMessage hard quota",
+				body:     `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached"}]}}`,
+				wantHard: true,
+			},
+			{
+				name:     "ErrorInfo metadata quota_metric",
+				body:     `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_metric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}}]}}`,
+				wantHard: true,
+			},
+			{
+				name:     "short-term requests per minute",
+				body:     "Quota exceeded: 100 requests per minute",
+				wantHard: false,
+			},
+			{
+				name:     "daily hostname in plain text",
+				body:     "HTTP 502 from daily-cloudcode-pa.googleapis.com",
+				wantHard: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := helps.IsAntigravityHardQuotaExhaustedMessage([]byte(tc.body))
+				if got != tc.wantHard {
+					t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(%q) = %v, want %v", tc.body, got, tc.wantHard)
+				}
+			})
+		}
+	})
+}

@@ -1328,9 +1328,11 @@ oauth:
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
       # rate-limit:                   # optional: pace outbound requests per Antigravity credential to avoid tripping
       #   rpm: 0                       # PerUserQuota / behavioral risk control. requests/minute per credential;
-                                    # 0 (default) disables pacing. Requests above the rate block (honoring client
-                                    # cancellation) until a token frees up rather than erroring; a 429 still feeds
-                                    # the existing credit cooldown.
+                                    # 0 (default) disables pacing. The unit is one outbound HTTP send to Antigravity:
+                                    # same-auth retries and continuation legs each consume a token, while requests
+                                    # rejected locally (validation, TOS pause) never wait. Sends above the rate block
+                                    # (honoring client cancellation) until a token frees up rather than erroring; a 429
+                                    # still feeds the existing credit cooldown.
       # fingerprint-profile: ""       # optional: provider-wide default device fingerprint for Antigravity credentials.
                                     # The request body carries no hardware id, so the User-Agent platform fragment
                                     # ("os_type=...; arch=...") is the only per-account device signal; by default every

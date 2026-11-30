@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"net/http"
 	"strings"
 	"sync"
@@ -210,4 +211,20 @@ func AntigravityRiskSignalCount(authID string, class AntigravityRiskClass) int64
 		return atomic.LoadInt64(v.(*int64))
 	}
 	return 0
+}
+
+// RecordAntigravityContentFilterFromPayload inspects a Gemini-shaped response
+// payload (bare or response-wrapped) and records one content-filter event when
+// its first candidate carries a content-filter finishReason. It is read-only on
+// payload and never affects credential availability.
+func RecordAntigravityContentFilterFromPayload(authID string, payload []byte) {
+	if len(payload) == 0 || !bytes.Contains(payload, []byte("finishReason")) {
+		return
+	}
+	for _, path := range []string{"candidates.0.finishReason", "response.candidates.0.finishReason"} {
+		if r := ojson.GetBytesNoCopy(payload, path); r.Exists() && IsAntigravityContentFilterFinishReason(r.String()) {
+			RecordAntigravityRiskSignal(authID, AntigravityRiskContentFilter)
+			return
+		}
+	}
 }

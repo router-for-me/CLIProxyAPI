@@ -975,8 +975,10 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 				if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
 					t.Fatalf("Execute() error = %v, want second request-retry round to succeed", errExec)
 				}
-				if got := loadCalls.Load(); got != 2 {
-					t.Fatalf("loadCodeAssist calls = %d, want 2 (initial round + retry round)", got)
+				// Round 1 issues 1 loadCodeAssist (before onboardUser fails); round 2 issues
+				// Hub 2.36.0 2-pass loadCodeAssist because pass 1 omits paidTier.
+				if got := loadCalls.Load(); got != 3 {
+					t.Fatalf("loadCodeAssist calls = %d, want 3 (initial round + retry round 2-pass)", got)
 				}
 				if got := generateCalls.Load(); got != 1 {
 					t.Fatalf("generateContent calls = %d, want 1", got)

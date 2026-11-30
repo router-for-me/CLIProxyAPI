@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
@@ -433,6 +434,7 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 	}
 	if c != nil && updateRequestContext {
 		c.Set("userApiKey", result.Principal)
+		c.Set(handlers.WebsocketCallerScopeKey, session.CallerScope(result.Principal))
 		c.Set("accessProvider", result.Provider)
 		if len(result.Metadata) > 0 {
 			c.Set("accessMetadata", result.Metadata)
@@ -468,6 +470,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	defer cancelSocket(nil)
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
+	upgradeScope := ""
+	if principal, ok := c.Get("userApiKey"); ok && principal != nil {
+		upgradeScope = session.CallerScope(fmt.Sprint(principal))
+	}
 	// Start Ping at upgrade, before opening an upstream stream can block.
 	var keepAliveMu sync.Mutex
 	var keepAliveIntervals chan time.Duration
@@ -728,6 +734,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if requestModelName == "" {
 			requestModelName = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(lastRequest, "model").String()))
 		}
+		// Home may have written the last dispatch's usage identity into userApiKey.
+		c.Set(handlers.WebsocketCallerScopeKey, upgradeScope)
 		if _, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, payload, requestModelName, true); errAuth != nil {
 			h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errAuth)
 			markAPIResponseTimestamp(c)

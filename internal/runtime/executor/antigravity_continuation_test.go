@@ -3,11 +3,11 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +24,7 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-func TestAntigravityContinuationDocStripsExactFiveFields(t *testing.T) {
+func TestAntigravityContinuationDocPreservesConversationAndRefreshesRequestID(t *testing.T) {
 	if helps.AntigravityMaxContinuationLegs != 32 {
 		t.Fatalf("AntigravityMaxContinuationLegs = %d, want 32", helps.AntigravityMaxContinuationLegs)
 	}
@@ -33,6 +33,12 @@ func TestAntigravityContinuationDocStripsExactFiveFields(t *testing.T) {
 	}
 	if helps.AntigravityContinuationInitialBackoff != 100*time.Millisecond {
 		t.Fatalf("AntigravityContinuationInitialBackoff = %s, want 100ms", helps.AntigravityContinuationInitialBackoff)
+	}
+	if helps.AntigravityContinuationMaxRetryBackoff != 5*time.Second {
+		t.Fatalf("AntigravityContinuationMaxRetryBackoff = %s, want 5s", helps.AntigravityContinuationMaxRetryBackoff)
+	}
+	if helps.AntigravityContinuationMaxErrorResumeDelay != 60*time.Second {
+		t.Fatalf("AntigravityContinuationMaxErrorResumeDelay = %s, want 60s", helps.AntigravityContinuationMaxErrorResumeDelay)
 	}
 
 	if !helps.IsNonTerminalAntigravityFinishReason("CONTINUATION") ||
@@ -48,7 +54,7 @@ func TestAntigravityContinuationDocStripsExactFiveFields(t *testing.T) {
 	raw := []byte(`{
 		"project": "proj-123",
 		"model": "gemini-4-carbon-high",
-		"requestId": "agent/req-1",
+		"requestId": "agent/casc-1/1700000000000/traj-1/3",
 		"userAgent": "antigravity",
 		"requestType": "agent",
 		"enabledCreditTypes": ["GOOGLE_ONE_AI"],
@@ -56,18 +62,17 @@ func TestAntigravityContinuationDocStripsExactFiveFields(t *testing.T) {
 			"contents": [{"role": "user", "parts": [{"text": "write a long story"}]}],
 			"tools": [{"functionDeclarations": [{"name": "read_file"}]}],
 			"systemInstruction": {"role": "user", "parts": [{"text": "system"}]},
-			"system_instruction": {"role": "user", "parts": [{"text": "snake-system"}]},
 			"generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"includeThoughts": true}},
-			"generation_config": {"temperature": 0.5},
 			"continuationToken": "stale-token",
 			"continuation_token": "stale-snake-token",
-			"labels": {"cascade_id": "casc-1", "model_enum": "MODEL_PLACEHOLDER_M667"},
+			"labels": {"cascade_id": "casc-1", "model_enum": "MODEL_PLACEHOLDER_M667", "request_id": "traj-1-0"},
 			"sessionId": "sess-1",
 			"toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}
 		}
 	}`)
 	baseDoc := ojson.NewDoc(raw)
 	contDoc := helps.BuildAntigravityContinuationDoc(baseDoc, "next-token-base64==")
+	contDoc3 := helps.BuildAntigravityContinuationDoc(baseDoc, "third-token-base64==")
 
 	// Base doc must remain untouched (cloned cleanly).
 	if !baseDoc.Get("request.contents").Exists() {
@@ -77,37 +82,55 @@ func TestAntigravityContinuationDocStripsExactFiveFields(t *testing.T) {
 		t.Fatalf("baseDoc continuationToken = %q, want stale-token", got)
 	}
 
-	// Verify exact 5 fields (including snake_case spellings) are removed.
-	for _, deletedPath := range []string{
+	// Hub 2.36.0 cloneCCPARequestWithContinuationToken (0x14256fd80) keeps
+	// contents, tools, systemInstruction, and generationConfig intact on wire,
+	// deleting only snake_case continuation_token and replacing continuationToken.
+	for _, keptPath := range []string{
 		"request.contents",
 		"request.tools",
 		"request.systemInstruction",
-		"request.system_instruction",
 		"request.generationConfig",
-		"request.generation_config",
-		"request.continuation_token",
 	} {
-		if contDoc.Get(deletedPath).Exists() {
-			t.Fatalf("continuation doc still contains %s: %s", deletedPath, contDoc.String())
+		if !contDoc.Get(keptPath).Exists() {
+			t.Fatalf("continuation doc dropped %s: %s", keptPath, contDoc.String())
 		}
 	}
+	if contDoc.Get("request.continuation_token").Exists() {
+		t.Fatalf("continuation doc still contains snake_case continuation_token: %s", contDoc.String())
+	}
 
-	// Verify new continuationToken is set.
+	// Verify new continuationToken is set and outer requestId is refreshed cleanly
+	// in 5-segment format with unique values across consecutive legs.
 	if got := contDoc.Get("request.continuationToken").String(); got != "next-token-base64==" {
 		t.Fatalf("request.continuationToken = %q, want next-token-base64==", got)
 	}
+	leg2ReqID := contDoc.Get("requestId").String()
+	leg3ReqID := contDoc3.Get("requestId").String()
+	if leg2ReqID == "" || leg2ReqID == "agent/casc-1/1700000000000/traj-1/3" {
+		t.Fatalf("leg 2 requestId = %q, want refreshed distinct 5-segment requestId", leg2ReqID)
+	}
+	if !strings.HasPrefix(leg2ReqID, "agent/casc-1/1700000000000/traj-1/") || len(strings.Split(leg2ReqID, "/")) != 5 {
+		t.Fatalf("leg 2 requestId = %q, want 5-segment agent/casc-1/1700000000000/traj-1/<step>", leg2ReqID)
+	}
+	if leg3ReqID == leg2ReqID || !strings.HasPrefix(leg3ReqID, "agent/casc-1/1700000000000/traj-1/") {
+		t.Fatalf("leg 3 requestId = %q, want distinct refreshed 5-segment requestId != %q", leg3ReqID, leg2ReqID)
+	}
 
-	// Verify all envelope and non-omitted request fields are preserved.
+	// Verify all envelope, conversation, and label fields are preserved.
 	checks := map[string]string{
-		"project":                   "proj-123",
-		"model":                     "gemini-4-carbon-high",
-		"requestId":                 "agent/req-1",
-		"userAgent":                 "antigravity",
-		"requestType":               "agent",
-		"enabledCreditTypes.0":      "GOOGLE_ONE_AI",
-		"request.labels.cascade_id": "casc-1",
-		"request.labels.model_enum": "MODEL_PLACEHOLDER_M667",
-		"request.sessionId":         "sess-1",
+		"project":                         "proj-123",
+		"model":                           "gemini-4-carbon-high",
+		"userAgent":                       "antigravity",
+		"requestType":                     "agent",
+		"enabledCreditTypes.0":            "GOOGLE_ONE_AI",
+		"request.contents.0.parts.0.text": "write a long story",
+		"request.tools.0.functionDeclarations.0.name":   "read_file",
+		"request.systemInstruction.parts.0.text":        "system",
+		"request.generationConfig.maxOutputTokens":      "4096",
+		"request.labels.cascade_id":                     "casc-1",
+		"request.labels.model_enum":                     "MODEL_PLACEHOLDER_M667",
+		"request.labels.request_id":                     "traj-1-0",
+		"request.sessionId":                             "sess-1",
 		"request.toolConfig.functionCallingConfig.mode": "VALIDATED",
 	}
 	for path, want := range checks {
@@ -116,13 +139,27 @@ func TestAntigravityContinuationDocStripsExactFiveFields(t *testing.T) {
 		}
 	}
 
-	// Verify flat top-level document handling (no nested request object).
-	flatBase := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{}],"systemInstruction":{},"generationConfig":{},"sessionId":"flat-sess","toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}`)
+	// Verify 2-segment requestId refreshes to a distinct <type>/<uuid> value.
+	twoSegBase := ojson.NewDocString(`{"requestId":"agent/req-1","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+	twoSegCont := helps.BuildAntigravityContinuationDoc(twoSegBase, "tok-two-seg")
+	if got := twoSegCont.Get("requestId").String(); got == "agent/req-1" || !strings.HasPrefix(got, "agent/") {
+		t.Fatalf("2-segment refreshed requestId = %q, want agent/<new-id> != agent/req-1", got)
+	}
+
+	// Verify flat top-level document handling preserves contents/tools/systemInstruction/generationConfig
+	// and does not synthesize a requestId when absent.
+	flatBase := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{}],"systemInstruction":{"parts":[{"text":"sys"}]},"generationConfig":{"maxOutputTokens":100},"continuation_token":"old","sessionId":"flat-sess","toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}`)
 	flatCont := helps.BuildAntigravityContinuationDoc(flatBase, "flat-tok-2")
-	for _, deletedPath := range []string{"contents", "tools", "systemInstruction", "generationConfig"} {
-		if flatCont.Get(deletedPath).Exists() {
-			t.Fatalf("flat continuation doc still contains %s: %s", deletedPath, flatCont.String())
+	for _, keptPath := range []string{"contents", "tools", "systemInstruction", "generationConfig"} {
+		if !flatCont.Get(keptPath).Exists() {
+			t.Fatalf("flat continuation doc dropped %s: %s", keptPath, flatCont.String())
 		}
+	}
+	if flatCont.Get("continuation_token").Exists() {
+		t.Fatalf("flat continuation doc still contains continuation_token: %s", flatCont.String())
+	}
+	if flatCont.Get("requestId").Exists() {
+		t.Fatalf("flat continuation doc synthesized unexpected requestId: %s", flatCont.String())
 	}
 	if got := flatCont.Get("continuationToken").String(); got != "flat-tok-2" {
 		t.Fatalf("flat continuationToken = %q, want flat-tok-2", got)
@@ -197,10 +234,10 @@ func TestAntigravityStreamContinuationNonNativeAutoResumes(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = io.WriteString(w, `{"error":{"code":503,"status":"UNAVAILABLE","message":"capacity","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`)
 			case 3:
-				// Leg 2 retry: succeeds with CONTINUATION
+				// Leg 2 retry: succeeds with CONTINUATION (omits promptTokenCount to preserve leg 1 prompt tokens)
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world \"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"tok-leg-3\"}],\"usageMetadata\":{\"promptTokenCount\":0,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":3,\"totalTokenCount\":18},\"modelVersion\":\"gemini-3.7-flash\",\"responseId\":\"resp-cont-1\"}}\n\n")
+				_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world \"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"tok-leg-3\"}],\"usageMetadata\":{\"candidatesTokenCount\":15,\"thoughtsTokenCount\":3,\"totalTokenCount\":18},\"modelVersion\":\"gemini-3.7-flash\",\"responseId\":\"resp-cont-1\"}}\n\n")
 			case 4:
 				// Leg 3: still verify replay not committed before STOP, then emit final STOP
 				if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, replayKey); ok && len(items) > 0 {
@@ -210,7 +247,7 @@ func TestAntigravityStreamContinuationNonNativeAutoResumes(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":0,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":2,\"totalTokenCount\":22},\"modelVersion\":\"gemini-3.7-flash\",\"responseId\":\"resp-cont-1\"}}\n\n")
+				_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":20,\"thoughtsTokenCount\":2,\"totalTokenCount\":22},\"modelVersion\":\"gemini-3.7-flash\",\"responseId\":\"resp-cont-1\"}}\n\n")
 			default:
 				w.WriteHeader(http.StatusInternalServerError)
 			}
@@ -273,9 +310,8 @@ func TestAntigravityStreamContinuationNonNativeAutoResumes(t *testing.T) {
 		if got := reqCount.Load(); got != 4 {
 			t.Fatalf("upstream request count = %d, want 4 (leg1 + leg2_503 + leg2_retry + leg3)", got)
 		}
-		wantSleeps := []time.Duration{100 * time.Millisecond}
-		if !reflect.DeepEqual(*sleeps, wantSleeps) {
-			t.Fatalf("sleeps = %v, want %v", *sleeps, wantSleeps)
+		if len(*sleeps) != 1 || (*sleeps)[0] < 50*time.Millisecond || (*sleeps)[0] > 100*time.Millisecond {
+			t.Fatalf("sleeps = %v, want 1 jittered backoff in [50ms, 100ms]", *sleeps)
 		}
 		// All 4 requests must use the exact same Authorization header (same bound auth).
 		for i, hdr := range seenAuthHeaders {
@@ -283,22 +319,27 @@ func TestAntigravityStreamContinuationNonNativeAutoResumes(t *testing.T) {
 				t.Fatalf("request %d Authorization = %q, want %q", i+1, hdr, seenAuthHeaders[0])
 			}
 		}
-		// Leg 2 initial and Leg 2 retry must carry identical body with tok-leg-2 and omitted 5 fields.
+		// Leg 2 initial and Leg 2 retry must carry identical body with tok-leg-2,
+		// preserving leg-1 conversation fields and using a fresh leg requestId.
 		if !bytes.Equal(seenBodies[1], seenBodies[2]) {
 			t.Fatalf("leg 2 retry body differed from leg 2 initial body:\nleg2=%s\nretry=%s", seenBodies[1], seenBodies[2])
+		}
+		leg1ReqID := ojson.GetBytesNoCopy(seenBodies[0], "requestId").String()
+		leg2ReqID := ojson.GetBytesNoCopy(seenBodies[1], "requestId").String()
+		leg3ReqID := ojson.GetBytesNoCopy(seenBodies[3], "requestId").String()
+		if leg2ReqID == "" || leg2ReqID == leg1ReqID {
+			t.Fatalf("leg 2 requestId = %q, want refreshed distinct id != leg-1 %q", leg2ReqID, leg1ReqID)
+		}
+		if leg3ReqID == "" || leg3ReqID == leg1ReqID || leg3ReqID == leg2ReqID {
+			t.Fatalf("leg 3 requestId = %q, want refreshed distinct id != leg-1 %q and leg-2 %q", leg3ReqID, leg1ReqID, leg2ReqID)
 		}
 		for idx, wantTok := range map[int]string{1: "tok-leg-2", 2: "tok-leg-2", 3: "tok-leg-3"} {
 			b := seenBodies[idx]
 			if got := ojson.GetBytesNoCopy(b, "request.continuationToken").String(); got != wantTok {
 				t.Fatalf("req[%d] request.continuationToken = %q, want %q", idx, got, wantTok)
 			}
-			for _, omitted := range []string{"request.contents", "request.tools", "request.systemInstruction", "request.generationConfig"} {
-				if ojson.GetBytesNoCopy(b, omitted).Exists() {
-					t.Fatalf("req[%d] must omit %s, got: %s", idx, omitted, b)
-				}
-			}
-			if got := ojson.GetBytesNoCopy(b, "requestId").String(); got != ojson.GetBytesNoCopy(seenBodies[0], "requestId").String() {
-				t.Fatalf("req[%d] requestId = %q, want leg-1 requestId %q", idx, got, ojson.GetBytesNoCopy(seenBodies[0], "requestId").String())
+			if !ojson.GetBytesNoCopy(b, "request.contents").Exists() {
+				t.Fatalf("req[%d] must preserve request.contents on Hub 2.36.0 wire, got: %s", idx, b)
 			}
 			if got := ojson.GetBytesNoCopy(b, "request.sessionId").String(); got != ojson.GetBytesNoCopy(seenBodies[0], "request.sessionId").String() {
 				t.Fatalf("req[%d] sessionId = %q, want leg-1 sessionId %q", idx, got, ojson.GetBytesNoCopy(seenBodies[0], "request.sessionId").String())
@@ -443,18 +484,15 @@ func TestAntigravityStreamContinuationNonNativeAutoResumes(t *testing.T) {
 		if got := ojson.GetBytesNoCopy(seenBodies[0], "request.labels.custom_rule").String(); got != "keep-me" {
 			t.Fatalf("leg 1 custom_rule = %q, want keep-me", got)
 		}
-		// Leg 2 runs FinalizePayloadDoc as final semantic barrier: explicit user override rules apply,
-		// while omitted built-in fields (contents, tools, systemInstruction) are not reinserted.
+		// Leg 2 keeps conversation fields intact and runs FinalizePayloadDoc as final semantic barrier.
 		if got := ojson.GetBytesNoCopy(seenBodies[1], "request.labels.custom_rule").String(); got != "keep-me" {
 			t.Fatalf("leg 2 custom_rule = %q, want keep-me", got)
 		}
 		if got := ojson.GetBytesNoCopy(seenBodies[1], "request.generationConfig.temperature").Float(); got != 0.25 {
 			t.Fatalf("leg 2 FinalizePayloadDoc override temperature = %v, want 0.25", got)
 		}
-		for _, omitted := range []string{"request.contents", "request.tools", "request.systemInstruction"} {
-			if ojson.GetBytesNoCopy(seenBodies[1], omitted).Exists() {
-				t.Fatalf("leg 2 must not re-insert %s: %s", omitted, seenBodies[1])
-			}
+		if !ojson.GetBytesNoCopy(seenBodies[1], "request.contents").Exists() {
+			t.Fatalf("leg 2 must preserve request.contents: %s", seenBodies[1])
 		}
 	})
 }
@@ -564,7 +602,7 @@ func TestAntigravityExecuteClaudeNonStreamContinuationResumes(t *testing.T) {
 		case 3:
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"second half.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":0,\"candidatesTokenCount\":18,\"totalTokenCount\":18},\"modelVersion\":\"claude-sonnet-4-6\",\"responseId\":\"resp-ns-1\"}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"second half.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":18,\"totalTokenCount\":18},\"modelVersion\":\"claude-sonnet-4-6\",\"responseId\":\"resp-ns-1\"}}\n\n")
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -590,9 +628,8 @@ func TestAntigravityExecuteClaudeNonStreamContinuationResumes(t *testing.T) {
 	if got := reqCount.Load(); got != 3 {
 		t.Fatalf("upstream request count = %d, want 3 (leg1 + leg2_503 + leg2_retry)", got)
 	}
-	wantSleeps := []time.Duration{100 * time.Millisecond}
-	if !reflect.DeepEqual(*sleeps, wantSleeps) {
-		t.Fatalf("sleeps = %v, want %v", *sleeps, wantSleeps)
+	if len(*sleeps) != 1 || (*sleeps)[0] < 50*time.Millisecond || (*sleeps)[0] > 100*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 1 jittered backoff in [50ms, 100ms]", *sleeps)
 	}
 	if got := ojson.GetBytesNoCopy(resp.Payload, "content.0.text").String(); got != "First half second half." {
 		t.Fatalf("non-stream text = %q, want %q; payload=%s", got, "First half second half.", resp.Payload)
@@ -606,14 +643,18 @@ func TestAntigravityExecuteClaudeNonStreamContinuationResumes(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(resp.Payload, "usage.output_tokens").Int(); got != 30 {
 		t.Fatalf("usage.output_tokens = %d, want 30 (12+18); payload=%s", got, resp.Payload)
 	}
-	// Leg 2 body must omit the 5 fields and include claude-tok-2.
+	// Leg 2 body must preserve conversation fields, refresh requestId, and include claude-tok-2.
 	if got := ojson.GetBytesNoCopy(seenBodies[1], "request.continuationToken").String(); got != "claude-tok-2" {
 		t.Fatalf("leg 2 continuationToken = %q, want claude-tok-2", got)
 	}
-	for _, omitted := range []string{"request.contents", "request.tools", "request.systemInstruction", "request.generationConfig"} {
-		if ojson.GetBytesNoCopy(seenBodies[1], omitted).Exists() {
-			t.Fatalf("leg 2 must omit %s, got: %s", omitted, seenBodies[1])
-		}
+	if !ojson.GetBytesNoCopy(seenBodies[1], "request.contents").Exists() {
+		t.Fatalf("leg 2 must preserve request.contents, got: %s", seenBodies[1])
+	}
+	if !ojson.GetBytesNoCopy(seenBodies[1], "request.generationConfig").Exists() {
+		t.Fatalf("leg 2 must preserve request.generationConfig, got: %s", seenBodies[1])
+	}
+	if ojson.GetBytesNoCopy(seenBodies[1], "requestId").String() == ojson.GetBytesNoCopy(seenBodies[0], "requestId").String() {
+		t.Fatalf("leg 2 requestId = %q, want refreshed distinct id", ojson.GetBytesNoCopy(seenBodies[1], "requestId").String())
 	}
 }
 
@@ -1754,5 +1795,1299 @@ func TestAntigravityBuildRequestForModelDocSkipsUnfinalizedSnapshot(t *testing.T
 	}
 	if len(finalAuto) == 0 || len(unfinalizedAuto) == 0 {
 		t.Fatalf("expected both final (%d) and unfinalized (%d) payloads when captureUnfinalizedBase=true", len(finalAuto), len(unfinalizedAuto))
+	}
+}
+
+func TestAntigravityStreamScannerBufferIs256MiB(t *testing.T) {
+	const want = 256 * 1024 * 1024
+	if helps.StreamScannerBuffer != want {
+		t.Fatalf("helps.StreamScannerBuffer = %d, want %d (256 MiB)", helps.StreamScannerBuffer, want)
+	}
+	if streamScannerBuffer != want {
+		t.Fatalf("streamScannerBuffer = %d, want %d (256 MiB)", streamScannerBuffer, want)
+	}
+}
+
+func TestAntigravityContinuationRetryBackoffAnd60sGuard(t *testing.T) {
+	t.Run("backoff_capped_at_5s_with_half_interval_jitter_and_honors_retry_info_floor", func(t *testing.T) {
+		restoreFull := helps.SetAntigravityContinuationJitterFactorForTest(func() float64 { return 1.0 })
+		if got := helps.AntigravityContinuationRetryBackoff(0, nil); got != 100*time.Millisecond {
+			restoreFull()
+			t.Fatalf("attempt 0 (factor=1.0) backoff = %s, want 100ms", got)
+		}
+		if got := helps.AntigravityContinuationRetryBackoff(1, nil); got != 200*time.Millisecond {
+			restoreFull()
+			t.Fatalf("attempt 1 (factor=1.0) backoff = %s, want 200ms", got)
+		}
+		if got := helps.AntigravityContinuationRetryBackoff(2, nil); got != 400*time.Millisecond {
+			restoreFull()
+			t.Fatalf("attempt 2 (factor=1.0) backoff = %s, want 400ms", got)
+		}
+		if got := helps.AntigravityContinuationRetryBackoff(10, nil); got != 5*time.Second {
+			restoreFull()
+			t.Fatalf("attempt 10 (factor=1.0) backoff = %s, want 5s cap", got)
+		}
+		if got := helps.AntigravityContinuationRetryBackoff(100, nil); got != 5*time.Second {
+			restoreFull()
+			t.Fatalf("attempt 100 (factor=1.0) backoff = %s, want 5s cap without overflow", got)
+		}
+
+		hintFloor := 12 * time.Second
+		if got := helps.AntigravityContinuationRetryBackoff(0, &hintFloor); got != 12*time.Second {
+			restoreFull()
+			t.Fatalf("attempt 0 with 12s RetryInfo floor = %s, want 12s", got)
+		}
+		hintOverCap := 90 * time.Second
+		if got := helps.AntigravityContinuationRetryBackoff(0, &hintOverCap); got != 100*time.Millisecond {
+			restoreFull()
+			t.Fatalf("attempt 0 with 90s (>60s) hint = %s, want 100ms", got)
+		}
+		restoreFull()
+
+		restoreLow := helps.SetAntigravityContinuationJitterFactorForTest(func() float64 { return 0.0 })
+		if got := helps.AntigravityContinuationRetryBackoff(0, nil); got != 50*time.Millisecond {
+			restoreLow()
+			t.Fatalf("attempt 0 (factor=0.0) backoff = %s, want 50ms", got)
+		}
+		if got := helps.AntigravityContinuationRetryBackoff(10, nil); got != 2500*time.Millisecond {
+			restoreLow()
+			t.Fatalf("attempt 10 (factor=0.0) backoff = %s, want 2.5s (0.5x of 5s cap)", got)
+		}
+		restoreLow()
+
+		restoreMid := helps.SetAntigravityContinuationJitterFactorForTest(func() float64 { return 0.5 })
+		if got := helps.AntigravityContinuationRetryBackoff(0, nil); got != 75*time.Millisecond {
+			restoreMid()
+			t.Fatalf("attempt 0 (factor=0.5) backoff = %s, want 75ms", got)
+		}
+		restoreMid()
+
+		for i := 0; i < 32; i++ {
+			got := helps.AntigravityContinuationRetryBackoff(10, nil)
+			if got < 2500*time.Millisecond || got > 5*time.Second {
+				t.Fatalf("live jittered attempt 10 backoff = %s, want within [2.5s, 5s]", got)
+			}
+		}
+	})
+
+	t.Run("shouldAntigravityContinuationLegRetry_enforces_60s_last_retryinfo_and_429_floor_separation", func(t *testing.T) {
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth(t.Name(), "https://example.invalid")
+
+		// 503 with 60s retryDelay is allowed; 61s is rejected.
+		ok60, delay60 := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusServiceUnavailable, nil, []byte(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"60s"}]}}`))
+		if !ok60 || delay60 == nil || *delay60 != 60*time.Second {
+			t.Fatalf("503 with 60s delay = (%v, %v), want (true, 60s)", ok60, delay60)
+		}
+		ok61, _ := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusServiceUnavailable, nil, []byte(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"61s"}]}}`))
+		if ok61 {
+			t.Fatal("503 with 61s delay must be rejected by 60s continuation error-resume ceiling")
+		}
+
+		// Multiple RetryInfo entries on 503: LAST entry wins for the non-429 floor,
+		// while ceiling check still rejects if ANY entry exceeds 60s.
+		okMulti, delayMulti := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusServiceUnavailable, nil, []byte(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12s"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3s"}]}}`))
+		if !okMulti || delayMulti == nil || *delayMulti != 3*time.Second {
+			t.Fatalf("503 with [12s, 3s] RetryInfo = (%v, %v), want (true, 3s) (last wins)", okMulti, delayMulti)
+		}
+		okMultiOver, _ := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusServiceUnavailable, nil, []byte(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"61s"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3s"}]}}`))
+		if okMultiOver {
+			t.Fatal("503 with [61s, 3s] RetryInfo must still be rejected by 60s ceiling across all signals")
+		}
+
+		// Ordinary 429 quota / RATE_LIMIT_EXCEEDED with tiny 1s delay MUST NOT resume continuation,
+		// even when error.message happens to mention TPU_EXECUTE_ERROR.
+		for _, body := range []string{
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}]}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}]}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"TPU_EXECUTE_ERROR occurred while checking quota","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"TPU_EXECUTE_ERROR","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}]}}`,
+		} {
+			if retryable, _ := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(body)); retryable {
+				t.Fatalf("ordinary 429 must NOT resume continuation, body=%s", body)
+			}
+			if !antigravityContinuationReadErrorRetryBlocked(http.StatusTooManyRequests, nil, []byte(body)) {
+				t.Fatalf("ordinary 429 read-error retry must be blocked, body=%s", body)
+			}
+		}
+
+		// 429 without an explicit non-capacity ErrorInfo reason, or with an exact
+		// decoded transient TPU ErrorInfo reason (including JSON \uXXXX escapes and
+		// truncated ErrorInfo carrying unrelated nested metadata.reason), remains
+		// retryable with a nil non-429 floor.
+		for _, body := range []string{
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"TPU_EXECUTE_ERROR"}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR"}]}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_\u0045RROR"}]}}`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREFILL_QUEUE_OVERLOADED"}]}}`,
+			`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR"}],"message":"partial`,
+			`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR","metadata":{"reason":"backend_restart","tail":"cut`,
+			`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_\u0045RROR","metadata":{"reason":"backend_restart","tail":"cut`,
+		} {
+			okTPU429, delayTPU429 := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(body))
+			if !okTPU429 || delayTPU429 != nil {
+				t.Fatalf("429 transient TPU body = (%v, %v), want (true, nil); body=%s", okTPU429, delayTPU429, body)
+			}
+			if antigravityContinuationReadErrorRetryBlocked(http.StatusTooManyRequests, nil, []byte(body)) {
+				t.Fatalf("429 transient TPU read-error retry must NOT be blocked; body=%s", body)
+			}
+		}
+
+		// Non-exact/unknown ErrorInfo reasons (even when containing a TPU substring),
+		// unclosed direct ErrorInfo.reason strings truncated before closing quote,
+		// and truncated partial JSON arrays/objects carrying QUOTA_EXHAUSTED must NOT
+		// fall through to a TPU text mention in message/metadata.
+		for _, body := range []string{
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR_QUOTA_EXHAUSTED"}]}}`,
+			`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR_QUOTA_EXHAUSTED","metadata":{"tail":"cut`,
+			`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR_QUOTA_EXHAUSTED`,
+			`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR_QUOTA_EXHAUSTED`,
+			`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR`,
+			`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}],"message":"historical TPU_EXECUTE_ERROR`,
+			`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"note":"historical TPU_EXECUTE_ERROR`,
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TPU_EXECUTE_ERROR"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+		} {
+			if retryable, _ := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(body)); retryable {
+				t.Fatalf("non-exact/truncated/mixed non-capacity 429 must NOT resume continuation, body=%s", body)
+			}
+			if retryable, _ := exec.shouldAntigravityContinuationLegRetryWithErr(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(body), io.ErrUnexpectedEOF); retryable {
+				t.Fatalf("non-exact/truncated/mixed non-capacity 429 read-error must NOT resume continuation, body=%s", body)
+			}
+			if !antigravityContinuationReadErrorRetryBlocked(http.StatusTooManyRequests, nil, []byte(body)) {
+				t.Fatalf("non-exact/truncated/mixed non-capacity 429 read-error retry must be blocked, body=%s", body)
+			}
+		}
+
+		// 429 MODEL_CAPACITY_EXHAUSTED within 60s IS allowed, but does NOT apply the non-429 RetryInfo floor
+		// (returns nil floor so capacity backoff stays capped at 5s); >60s is still rejected.
+		okCap, delayCap := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"15s"}]}}`))
+		if !okCap {
+			t.Fatal("429 MODEL_CAPACITY_EXHAUSTED with 15s delay should be retryable on continuation leg")
+		}
+		if delayCap != nil {
+			t.Fatalf("429 MODEL_CAPACITY_EXHAUSTED returned non-429 floor %v, want nil", *delayCap)
+		}
+		okCap61, _ := exec.shouldAntigravityContinuationLegRetry(context.Background(), auth, http.StatusTooManyRequests, nil, []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"61s"}]}}`))
+		if okCap61 {
+			t.Fatal("429 MODEL_CAPACITY_EXHAUSTED with 61s delay must be rejected by 60s ceiling")
+		}
+	})
+}
+
+func TestAntigravityContinuationBudgetExhaustedSynthesizesMaxTokens(t *testing.T) {
+	t.Run("classifier_matches_exact_3_patterns_only", func(t *testing.T) {
+		matchCases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "invalid_argument_max_output_tokens_exhausted",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens budget has already been exhausted for this continuation"}}`,
+			},
+			{
+				name:   "out_of_range_input_token_count_exceeds",
+				status: http.StatusBadRequest,
+				body:   `[{"error":{"code":11,"status":"OUT_OF_RANGE","message":"The input token count exceeds the maximum number of tokens allowed."}}]`,
+			},
+			{
+				name:   "grpc_code_3_more_than_max_tokens_limit",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":3,"message":"Request requires more than the max tokens limit allowed for this model"}}`,
+			},
+			{
+				name:   "quoted_string_grpc_code_3_allowed",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"3","message":"Request requires more than the max tokens limit allowed for this model"}}`,
+			},
+			{
+				name:   "quoted_string_grpc_code_11_allowed",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"11","message":"The input token count exceeds the maximum number of tokens allowed."}}`,
+			},
+			{
+				name:   "quoted_string_http_400_allowed",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"400","status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted"}}`,
+			},
+		}
+		for _, tc := range matchCases {
+			if !helps.IsAntigravityContinuationBudgetExhaustedError(tc.status, []byte(tc.body)) {
+				t.Fatalf("%s: IsAntigravityContinuationBudgetExhaustedError = false, want true", tc.name)
+			}
+		}
+
+		rejectCases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "unrelated_400",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"invalid tool schema"}}`,
+			},
+			{
+				name:   "only_half_of_pattern_1",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens must be positive"}}`,
+			},
+			{
+				name:   "non_400_500_status",
+				status: http.StatusInternalServerError,
+				body:   `{"error":{"code":500,"status":"INTERNAL","message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "explicit_grpc_code_9_failed_precondition_without_status_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":9,"message":"The input token count exceeds the maximum number of tokens allowed"}}`,
+			},
+			{
+				name:   "http_400_with_failed_precondition_status_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "explicit_grpc_code_7_permission_denied_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":7,"message":"more than the max tokens limit allowed"}}`,
+			},
+			{
+				name:   "quoted_string_grpc_code_9_failed_precondition_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"9","message":"The input token count exceeds the maximum number of tokens allowed"}}`,
+			},
+			{
+				name:   "quoted_string_bogus_code_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"bogus","message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "quoted_string_empty_code_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"","message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "null_code_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":null,"message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "non_integer_float_code_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":3.5,"message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "float64_rounding_fractional_code_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":3.00000000000000001,"message":"max_output_tokens has already been exhausted"}}`,
+			},
+			{
+				name:   "quoted_float64_rounding_fractional_code_rejected",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"3.00000000000000001","message":"max_output_tokens has already been exhausted"}}`,
+			},
+		}
+		for _, tc := range rejectCases {
+			if helps.IsAntigravityContinuationBudgetExhaustedError(tc.status, []byte(tc.body)) {
+				t.Fatalf("%s: IsAntigravityContinuationBudgetExhaustedError = true, want false", tc.name)
+			}
+		}
+	})
+
+	t.Run("synthetic_frame_single_candidate_drops_extra_candidates_and_duplicate_parts", func(t *testing.T) {
+		usage := []byte(`{"promptTokenCount":100,"candidatesTokenCount":30,"thoughtsTokenCount":10,"totalTokenCount":140}`)
+		lastWrapped := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"already emitted 0"}]},"finishReason":"CONTINUATION","continuationToken":"tok-9"},{"content":{"role":"model","parts":[{"text":"already emitted 1"}]},"finishReason":"CONTINUATION"}],"modelVersion":"gemini-4-carbon-high","responseId":"resp-synth-1"}}`)
+		synth := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastWrapped, usage)
+		if got := len(ojson.GetBytesNoCopy(synth, "response.candidates").Array()); got != 1 {
+			t.Fatalf("wrapped candidates len = %d, want 1 (must drop candidates[1:]); frame=%s", got, synth)
+		}
+		if got := ojson.GetBytesNoCopy(synth, "response.candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+			t.Fatalf("finishReason = %q, want MAX_TOKENS; frame=%s", got, synth)
+		}
+		if got := ojson.GetBytesNoCopy(synth, "response.candidates.0.content.role").String(); got != "model" {
+			t.Fatalf("content.role = %q, want model; frame=%s", got, synth)
+		}
+		if ojson.GetBytesNoCopy(synth, "response.candidates.0.content.parts").Exists() {
+			t.Fatalf("synthetic frame must not duplicate parts; frame=%s", synth)
+		}
+		if got := ojson.GetBytesNoCopy(synth, "response.modelVersion").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("modelVersion = %q, want gemini-4-carbon-high", got)
+		}
+		if got := ojson.GetBytesNoCopy(synth, "response.responseId").String(); got != "resp-synth-1" {
+			t.Fatalf("responseId = %q, want resp-synth-1", got)
+		}
+		if got := ojson.GetBytesNoCopy(synth, "response.usageMetadata.totalTokenCount").Int(); got != 140 {
+			t.Fatalf("usageMetadata.totalTokenCount = %d, want 140; frame=%s", got, synth)
+		}
+
+		lastFlat := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"flat 0"}]},"finishReason":"CONTINUATION"},{"content":{"role":"model","parts":[{"text":"flat 1"}]}}],"modelVersion":"gemini-4-flat","responseId":"resp-flat-1"}`)
+		synthFlat := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastFlat, usage)
+		if ojson.GetBytesNoCopy(synthFlat, "response").Exists() {
+			t.Fatalf("flat input must keep flat shape: %s", synthFlat)
+		}
+		if got := len(ojson.GetBytesNoCopy(synthFlat, "candidates").Array()); got != 1 {
+			t.Fatalf("flat candidates len = %d, want 1; frame=%s", got, synthFlat)
+		}
+		if got := ojson.GetBytesNoCopy(synthFlat, "candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+			t.Fatalf("flat finishReason = %q, want MAX_TOKENS; frame=%s", got, synthFlat)
+		}
+		if got := ojson.GetBytesNoCopy(synthFlat, "modelVersion").String(); got != "gemini-4-flat" {
+			t.Fatalf("flat modelVersion = %q, want gemini-4-flat", got)
+		}
+		if got := ojson.GetBytesNoCopy(synthFlat, "usageMetadata.totalTokenCount").Int(); got != 140 {
+			t.Fatalf("flat usageMetadata.totalTokenCount = %d, want 140", got)
+		}
+	})
+
+	for _, inBand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream_leg2_budget_exhausted_inband=%v", inBand), func(t *testing.T) {
+			_ = installFakeTPUSleeper(t, nil)
+			var reqCount atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				if reqCount.Add(1) == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("X-Leg-Source", "leg1-ok")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Partial output "}]},"finishReason":"CONTINUATION","continuationToken":"tok-budget-2"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":25,"thoughtsTokenCount":5,"totalTokenCount":150},"modelVersion":"gemini-4-carbon-high","responseId":"resp-budget-stream"}}`+"\n\n")
+					return
+				}
+				errJSON := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted"}}`
+				if inBand {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: "+errJSON+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, errJSON)
+			}))
+			defer srv.Close()
+
+			auth := newIssue7882Auth(t.Name(), srv.URL)
+			t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+			exec := NewAntigravityExecutor(&config.Config{})
+			res, errExec := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "gemini-4-carbon-high",
+				Payload: []byte(`{"model":"gemini-4-carbon-high","stream":true,"messages":[{"role":"user","content":"long output"}]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatOpenAI,
+				ResponseFormat: sdktranslator.FormatOpenAI,
+				Stream:         true,
+			})
+			if errExec != nil {
+				t.Fatalf("ExecuteStream() error = %v", errExec)
+			}
+			var gotText strings.Builder
+			var gotFinish string
+			var gotPrompt, gotComp, gotTotal int64
+			for chunk := range res.Chunks {
+				if chunk.Err != nil {
+					t.Fatalf("expected synthetic MAX_TOKENS completion, got stream error: %v", chunk.Err)
+				}
+				for _, line := range bytes.Split(chunk.Payload, []byte("\n")) {
+					p := helps.JSONPayload(line)
+					if len(p) == 0 {
+						continue
+					}
+					if d := ojson.GetBytesNoCopy(p, "choices.0.delta.content"); d.Type == ojson.String {
+						gotText.WriteString(d.String())
+					}
+					if fr := ojson.GetBytesNoCopy(p, "choices.0.finish_reason"); fr.Type == ojson.String && fr.String() != "" {
+						gotFinish = fr.String()
+					}
+					if u := ojson.GetBytesNoCopy(p, "usage"); u.IsObject() {
+						gotPrompt = u.Get("prompt_tokens").Int()
+						gotComp = u.Get("completion_tokens").Int()
+						gotTotal = u.Get("total_tokens").Int()
+					}
+				}
+			}
+			if gotText.String() != "Partial output " {
+				t.Fatalf("stream text = %q, want %q", gotText.String(), "Partial output ")
+			}
+			if gotFinish != "length" {
+				t.Fatalf("OpenAI finish_reason = %q, want length (from synthetic MAX_TOKENS)", gotFinish)
+			}
+			if gotPrompt != 120 || gotComp != 30 || gotTotal != 150 {
+				t.Fatalf("usage = prompt:%d comp:%d total:%d, want 120/30/150", gotPrompt, gotComp, gotTotal)
+			}
+			if reqCount.Load() != 2 {
+				t.Fatalf("upstream calls = %d, want 2 (no retries on budget exhaustion)", reqCount.Load())
+			}
+		})
+
+		t.Run(fmt.Sprintf("claude_nonstream_leg2_budget_exhausted_inband=%v", inBand), func(t *testing.T) {
+			_ = installFakeTPUSleeper(t, nil)
+			var reqCount atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				if reqCount.Add(1) == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("X-Leg-Source", "claude-leg1-ok")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Claude leg1 text"}]},"finishReason":"CONTINUATION","continuationToken":"claude-budget-tok-2"}],"usageMetadata":{"promptTokenCount":90,"candidatesTokenCount":14,"totalTokenCount":104},"modelVersion":"claude-sonnet-4-6","responseId":"resp-claude-budget"}}`+"\n\n")
+					return
+				}
+				errJSON := `{"error":{"code":11,"status":"OUT_OF_RANGE","message":"the input token count exceeds the maximum number of tokens allowed"}}`
+				if inBand {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: "+errJSON+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, errJSON)
+			}))
+			defer srv.Close()
+
+			auth := newIssue7882Auth(t.Name(), srv.URL)
+			t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+			exec := NewAntigravityExecutor(&config.Config{})
+			resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-4-6",
+				Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"long"}]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatClaude,
+				ResponseFormat: sdktranslator.FormatClaude,
+			})
+			if errExec != nil {
+				t.Fatalf("Execute() error = %v, want synthetic max_tokens response", errExec)
+			}
+			if got := ojson.GetBytesNoCopy(resp.Payload, "content.0.text").String(); got != "Claude leg1 text" {
+				t.Fatalf("non-stream text = %q, want %q; payload=%s", got, "Claude leg1 text", resp.Payload)
+			}
+			if got := ojson.GetBytesNoCopy(resp.Payload, "stop_reason").String(); got != "max_tokens" {
+				t.Fatalf("stop_reason = %q, want max_tokens; payload=%s", got, resp.Payload)
+			}
+			if got := resp.Headers.Get("X-Leg-Source"); got != "claude-leg1-ok" {
+				t.Fatalf("resp.Headers[X-Leg-Source] = %q, want claude-leg1-ok", got)
+			}
+			if reqCount.Load() != 2 {
+				t.Fatalf("upstream calls = %d, want 2", reqCount.Load())
+			}
+		})
+	}
+}
+
+func TestAntigravityAccumulateUsageMetadataReconciliationAndModalities(t *testing.T) {
+	leg1 := []byte(`{
+		"promptTokenCount": 100,
+		"cachedContentTokenCount": 60,
+		"toolUsePromptTokenCount": 10,
+		"candidatesTokenCount": 20,
+		"thoughtsTokenCount": 5,
+		"totalTokenCount": 135,
+		"promptTokensDetails": [{"modality": "TEXT", "tokenCount": 80}, {"modality": "IMAGE", "tokenCount": 20}],
+		"cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 60}],
+		"cachedContentTokenDetails": [{"modality": "TEXT", "tokenCount": 60}],
+		"candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 20}],
+		"toolUsePromptTokensDetails": [{"modality": "TEXT", "tokenCount": 10}]
+	}`)
+	leg2 := []byte(`{
+		"promptTokenCount": 115,
+		"cachedContentTokenCount": 75,
+		"toolUsePromptTokenCount": 12,
+		"candidatesTokenCount": 30,
+		"thoughtsTokenCount": 8,
+		"totalTokenCount": 165,
+		"promptTokensDetails": [{"modality": "TEXT", "tokenCount": 95}],
+		"cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 75}],
+		"cachedContentTokenDetails": [{"modality": "TEXT", "tokenCount": 75}],
+		"candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 30}, {"modality": "AUDIO", "tokenCount": 4}],
+		"toolUsePromptTokensDetails": [{"modality": "TEXT", "tokenCount": 12}]
+	}`)
+
+	merged := helps.AccumulateAntigravityUsageMetadata(leg1, leg2)
+	if got := ojson.GetBytesNoCopy(merged, "promptTokenCount").Int(); got != 115 {
+		t.Fatalf("promptTokenCount = %d, want 115 (latest, not summed); merged=%s", got, merged)
+	}
+	if got := ojson.GetBytesNoCopy(merged, "cachedContentTokenCount").Int(); got != 75 {
+		t.Fatalf("cachedContentTokenCount = %d, want 75 (latest); merged=%s", got, merged)
+	}
+	if got := ojson.GetBytesNoCopy(merged, "toolUsePromptTokenCount").Int(); got != 12 {
+		t.Fatalf("toolUsePromptTokenCount = %d, want 12 (latest); merged=%s", got, merged)
+	}
+	if got := ojson.GetBytesNoCopy(merged, "candidatesTokenCount").Int(); got != 50 {
+		t.Fatalf("candidatesTokenCount = %d, want 50 (20+30); merged=%s", got, merged)
+	}
+	if got := ojson.GetBytesNoCopy(merged, "thoughtsTokenCount").Int(); got != 13 {
+		t.Fatalf("thoughtsTokenCount = %d, want 13 (5+8); merged=%s", got, merged)
+	}
+	// totalTokenCount = latest prompt(115) + summed candidates(50) + summed thoughts(13) + latest toolUsePrompt(12) = 190
+	if got := ojson.GetBytesNoCopy(merged, "totalTokenCount").Int(); got != 190 {
+		t.Fatalf("totalTokenCount = %d, want 190; merged=%s", got, merged)
+	}
+
+	// Verify modality detail arrays: latest for prompt/cache/toolUse, summed for candidates.
+	toMap := func(field string) map[string]int64 {
+		res := make(map[string]int64)
+		for _, item := range ojson.GetBytesNoCopy(merged, field).Array() {
+			res[item.Get("modality").String()] = item.Get("tokenCount").Int()
+		}
+		return res
+	}
+	if got := toMap("promptTokensDetails"); got["TEXT"] != 95 || got["IMAGE"] != 20 {
+		t.Fatalf("promptTokensDetails = %v, want TEXT:95 IMAGE:20", got)
+	}
+	if got := toMap("cacheTokensDetails"); got["TEXT"] != 75 {
+		t.Fatalf("cacheTokensDetails = %v, want TEXT:75", got)
+	}
+	if got := toMap("cachedContentTokenDetails"); got["TEXT"] != 75 {
+		t.Fatalf("cachedContentTokenDetails = %v, want TEXT:75", got)
+	}
+	if got := toMap("candidatesTokensDetails"); got["TEXT"] != 50 || got["AUDIO"] != 4 {
+		t.Fatalf("candidatesTokensDetails = %v, want TEXT:50 AUDIO:4", got)
+	}
+	if got := toMap("toolUsePromptTokensDetails"); got["TEXT"] != 12 {
+		t.Fatalf("toolUsePromptTokensDetails = %v, want TEXT:12", got)
+	}
+
+	// Leg 3 omitting promptTokenCount, cachedContentTokenCount, toolUsePromptTokenCount,
+	// and modality arrays must preserve prior values.
+	leg3Omitted := []byte(`{"candidatesTokenCount":10,"thoughtsTokenCount":2,"totalTokenCount":12}`)
+	merged3 := helps.AccumulateAntigravityUsageMetadata(merged, leg3Omitted)
+	if got := ojson.GetBytesNoCopy(merged3, "promptTokenCount").Int(); got != 115 {
+		t.Fatalf("leg3 omitted promptTokenCount = %d, want preserved 115; merged=%s", got, merged3)
+	}
+	if got := ojson.GetBytesNoCopy(merged3, "cachedContentTokenCount").Int(); got != 75 {
+		t.Fatalf("leg3 omitted cachedContentTokenCount = %d, want preserved 75; merged=%s", got, merged3)
+	}
+	if got := ojson.GetBytesNoCopy(merged3, "toolUsePromptTokenCount").Int(); got != 12 {
+		t.Fatalf("leg3 omitted toolUsePromptTokenCount = %d, want preserved 12; merged=%s", got, merged3)
+	}
+	if got := ojson.GetBytesNoCopy(merged3, "candidatesTokenCount").Int(); got != 60 {
+		t.Fatalf("leg3 candidatesTokenCount = %d, want 60; merged=%s", got, merged3)
+	}
+	if got := ojson.GetBytesNoCopy(merged3, "thoughtsTokenCount").Int(); got != 15 {
+		t.Fatalf("leg3 thoughtsTokenCount = %d, want 15; merged=%s", got, merged3)
+	}
+	if got := ojson.GetBytesNoCopy(merged3, "totalTokenCount").Int(); got != 202 {
+		t.Fatalf("leg3 totalTokenCount = %d, want 202 (115+60+15+12); merged=%s", got, merged3)
+	}
+
+	// Leg 4 explicitly reporting 0 for promptTokenCount, cachedContentTokenCount,
+	// toolUsePromptTokenCount, and latest modality counts MUST update those fields
+	// to 0 (not keep stale values) and recompute totalTokenCount.
+	leg4ExplicitZero := []byte(`{"promptTokenCount":0,"cachedContentTokenCount":0,"toolUsePromptTokenCount":0,"candidatesTokenCount":5,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":0}],"toolUsePromptTokensDetails":[{"modality":"TEXT","tokenCount":0}]}`)
+	merged4 := helps.AccumulateAntigravityUsageMetadata(merged3, leg4ExplicitZero)
+	if got := ojson.GetBytesNoCopy(merged4, "promptTokenCount").Int(); got != 0 {
+		t.Fatalf("leg4 explicit promptTokenCount=0 got %d, want 0; merged=%s", got, merged4)
+	}
+	if got := ojson.GetBytesNoCopy(merged4, "cachedContentTokenCount").Int(); got != 0 {
+		t.Fatalf("leg4 explicit cachedContentTokenCount=0 got %d, want 0; merged=%s", got, merged4)
+	}
+	if got := ojson.GetBytesNoCopy(merged4, "toolUsePromptTokenCount").Int(); got != 0 {
+		t.Fatalf("leg4 explicit toolUsePromptTokenCount=0 got %d, want 0; merged=%s", got, merged4)
+	}
+	if got := ojson.GetBytesNoCopy(merged4, "cacheTokensDetails.0.tokenCount").Int(); got != 0 {
+		t.Fatalf("leg4 explicit cacheTokensDetails[0].tokenCount=0 got %d, want 0; merged=%s", got, merged4)
+	}
+	if got := ojson.GetBytesNoCopy(merged4, "toolUsePromptTokensDetails.0.tokenCount").Int(); got != 0 {
+		t.Fatalf("leg4 explicit toolUsePromptTokensDetails[0].tokenCount=0 got %d, want 0; merged=%s", got, merged4)
+	}
+	if got := ojson.GetBytesNoCopy(merged4, "totalTokenCount").Int(); got != 80 {
+		t.Fatalf("leg4 totalTokenCount = %d, want 80 (0+65+15+0); merged=%s", got, merged4)
+	}
+
+	// Direct 2-leg contrast: omitted promptTokenCount preserves 50 (total=55),
+	// while explicit promptTokenCount=0 updates to 0 (total=5).
+	basePrompt50 := []byte(`{"promptTokenCount":50}`)
+	withOmittedPrompt := helps.AccumulateAntigravityUsageMetadata(basePrompt50, []byte(`{"candidatesTokenCount":5}`))
+	if gotP, gotT := ojson.GetBytesNoCopy(withOmittedPrompt, "promptTokenCount").Int(), ojson.GetBytesNoCopy(withOmittedPrompt, "totalTokenCount").Int(); gotP != 50 || gotT != 55 {
+		t.Fatalf("omitted promptTokenCount got (prompt=%d, total=%d), want (50, 55); merged=%s", gotP, gotT, withOmittedPrompt)
+	}
+	withZeroPrompt := helps.AccumulateAntigravityUsageMetadata(basePrompt50, []byte(`{"promptTokenCount":0,"candidatesTokenCount":5}`))
+	if gotP, gotT := ojson.GetBytesNoCopy(withZeroPrompt, "promptTokenCount").Int(), ojson.GetBytesNoCopy(withZeroPrompt, "totalTokenCount").Int(); gotP != 0 || gotT != 5 {
+		t.Fatalf("explicit promptTokenCount=0 got (prompt=%d, total=%d), want (0, 5); merged=%s", gotP, gotT, withZeroPrompt)
+	}
+}
+
+func TestAntigravityFullNativeContinuationFilterAbortsAcrossAll4Paths(t *testing.T) {
+	cfg := &config.Config{
+		Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-3-flash", Protocol: "antigravity"}},
+				Params: []string{"continuationToken"},
+			}},
+		},
+	}
+
+	var upstreamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"should not run"}]},"finishReason":"STOP"}]}}`)
+	}))
+	defer srv.Close()
+
+	exec := NewAntigravityExecutor(cfg)
+	auth := newIssue7882Auth(t.Name(), srv.URL)
+	t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+	cases := []struct {
+		name    string
+		format  sdktranslator.Format
+		stream  bool
+		payload []byte
+	}{
+		{
+			name:    "gemini_stream_full_native",
+			format:  sdktranslator.FormatGemini,
+			stream:  true,
+			payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuationToken":"full-filter-gem-stream","sessionId":"sess-full-1"}`),
+		},
+		{
+			name:    "antigravity_stream_full_native",
+			format:  sdktranslator.FormatAntigravity,
+			stream:  true,
+			payload: []byte(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuationToken":"full-filter-ag-stream","sessionId":"sess-full-2"}}`),
+		},
+		{
+			name:    "gemini_unary_full_native",
+			format:  sdktranslator.FormatGemini,
+			stream:  false,
+			payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuationToken":"full-filter-gem-unary","sessionId":"sess-full-3"}`),
+		},
+		{
+			name:    "antigravity_unary_full_native",
+			format:  sdktranslator.FormatAntigravity,
+			stream:  false,
+			payload: []byte(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuationToken":"full-filter-ag-unary","sessionId":"sess-full-4"}}`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: tc.payload}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:   tc.format,
+				ResponseFormat: tc.format,
+				Stream:         tc.stream,
+			}
+			var gotErr error
+			if tc.stream {
+				res, errStream := exec.ExecuteStream(context.Background(), auth, req, opts)
+				gotErr = errStream
+				if gotErr == nil && res != nil {
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							gotErr = chunk.Err
+						}
+					}
+				}
+			} else {
+				_, gotErr = exec.Execute(context.Background(), auth, req, opts)
+			}
+			if gotErr == nil || !strings.Contains(gotErr.Error(), "continuationToken") {
+				t.Fatalf("expected explicit error mentioning filtered continuationToken, got %v", gotErr)
+			}
+		})
+	}
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0 when full native continuationToken is filtered", got)
+	}
+}
+
+func TestAntigravityContinuationReadErrorUses60sClassifierAndExcludesOrdinary429(t *testing.T) {
+	for _, mode := range []string{"stream", "claude_nonstream"} {
+		for _, tc := range []struct {
+			name           string
+			statusCode     int
+			headers        http.Header
+			partialBody    string
+			readErr        error
+			wantLeg2Calls  int32
+			wantRetryFloor time.Duration
+			wantSuccess    bool
+		}{
+			{
+				name:          "503_retry_after_90s_tpu_read_error_does_not_retry",
+				statusCode:    http.StatusServiceUnavailable,
+				headers:       http.Header{"Retry-After": []string{"90"}, "Content-Type": []string{"application/json"}},
+				partialBody:   `{"error":{"code":503,"status":"UNAVAILABLE","message":"overloaded"`,
+				readErr:       errors.New("incomplete envelope: unexpected eof"),
+				wantLeg2Calls: 1,
+				wantSuccess:   false,
+			},
+			{
+				name:          "ordinary_429_tpu_read_error_does_not_retry",
+				statusCode:    http.StatusTooManyRequests,
+				headers:       http.Header{"Retry-After": []string{"2"}, "Content-Type": []string{"application/json"}},
+				partialBody:   `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"`,
+				readErr:       errors.New("incomplete envelope: unexpected eof"),
+				wantLeg2Calls: 1,
+				wantSuccess:   false,
+			},
+			{
+				name:          "truncated_array_429_quota_exhausted_with_tpu_message_does_not_retry",
+				statusCode:    http.StatusTooManyRequests,
+				headers:       http.Header{"Retry-After": []string{"2"}, "Content-Type": []string{"application/json"}},
+				partialBody:   `[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}],"message":"historical TPU_EXECUTE_ERROR`,
+				readErr:       io.ErrUnexpectedEOF,
+				wantLeg2Calls: 1,
+				wantSuccess:   false,
+			},
+			{
+				name:           "503_retry_after_10s_tpu_read_error_retries_with_floor",
+				statusCode:     http.StatusServiceUnavailable,
+				headers:        http.Header{"Retry-After": []string{"10"}, "Content-Type": []string{"application/json"}},
+				partialBody:    `{"error":{"code":503,"status":"UNAVAILABLE","message":"temporary"`,
+				readErr:        errors.New("incomplete envelope: unexpected eof"),
+				wantLeg2Calls:  2,
+				wantRetryFloor: 10 * time.Second,
+				wantSuccess:    true,
+			},
+			{
+				name:           "503_retry_after_10s_eof_read_error_retries_with_floor",
+				statusCode:     http.StatusServiceUnavailable,
+				headers:        http.Header{"Retry-After": []string{"10"}, "Content-Type": []string{"application/json"}},
+				partialBody:    `{"error":{"code":503,"status":"UNAVAILABLE","message":"temporary"`,
+				readErr:        io.ErrUnexpectedEOF,
+				wantLeg2Calls:  2,
+				wantRetryFloor: 10 * time.Second,
+				wantSuccess:    true,
+			},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				sleeps := installFakeTPUSleeper(t, nil)
+				var calls atomic.Int32
+				var leg2Calls atomic.Int32
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					_, _ = io.ReadAll(req.Body)
+					if calls.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+							Body:       io.NopCloser(strings.NewReader("data: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"leg1 "}]},"finishReason":"CONTINUATION","continuationToken":"read-err-tok-2"}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":5,"totalTokenCount":45}}}` + "\n\n")),
+						}, nil
+					}
+					if leg2Calls.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Header:     tc.headers.Clone(),
+							Body: &failingBodyReadCloser{
+								prefix: []byte(tc.partialBody),
+								err:    tc.readErr,
+							},
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader("data: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"leg2-ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":6,"totalTokenCount":6}}}` + "\n\n")),
+					}, nil
+				})
+
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+				exec := NewAntigravityExecutor(&config.Config{})
+				auth := newIssue7882Auth(t.Name(), "https://daily-cloudcode-pa.googleapis.com")
+				t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+				var gotErr error
+				if mode == "stream" {
+					res, errStream := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+						Model:   "gemini-4-carbon-high",
+						Payload: []byte(`{"model":"gemini-4-carbon-high","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+					}, cliproxyexecutor.Options{
+						SourceFormat:   sdktranslator.FormatOpenAI,
+						ResponseFormat: sdktranslator.FormatOpenAI,
+						Stream:         true,
+					})
+					gotErr = errStream
+					if gotErr == nil && res != nil {
+						for chunk := range res.Chunks {
+							if chunk.Err != nil {
+								gotErr = chunk.Err
+							}
+						}
+					}
+				} else {
+					_, gotErr = exec.Execute(ctx, auth, cliproxyexecutor.Request{
+						Model:   "claude-sonnet-4-6",
+						Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`),
+					}, cliproxyexecutor.Options{
+						SourceFormat:   sdktranslator.FormatClaude,
+						ResponseFormat: sdktranslator.FormatClaude,
+					})
+				}
+
+				if tc.wantSuccess && gotErr != nil {
+					t.Fatalf("expected retry success, got error: %v", gotErr)
+				}
+				if !tc.wantSuccess && gotErr == nil {
+					t.Fatal("expected error without continuation retry, got nil")
+				}
+				if got := leg2Calls.Load(); got != tc.wantLeg2Calls {
+					t.Fatalf("leg2Calls = %d, want %d", got, tc.wantLeg2Calls)
+				}
+				if tc.wantRetryFloor > 0 {
+					if len(*sleeps) != 1 || (*sleeps)[0] != tc.wantRetryFloor {
+						t.Fatalf("sleeps = %v, want [%s]", *sleeps, tc.wantRetryFloor)
+					}
+				} else if len(*sleeps) != 0 {
+					t.Fatalf("sleeps = %v, want none", *sleeps)
+				}
+			})
+		}
+	}
+}
+
+func TestAntigravityContinuationBudgetExhaustedRespectsStopRulesAndRejectsCode9(t *testing.T) {
+	t.Run("stream_and_claude_nonstream_reject_inband_grpc_code_9_as_error", func(t *testing.T) {
+		for _, mode := range []string{"stream", "claude_nonstream"} {
+			t.Run(mode, func(t *testing.T) {
+				_ = installFakeTPUSleeper(t, nil)
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					if calls.Add(1) == 1 {
+						_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-code9-2"}]}}`+"\n\n")
+						return
+					}
+					_, _ = io.WriteString(w, "data: "+`{"error":{"code":9,"message":"The input token count exceeds the maximum number of tokens allowed"}}`+"\n\n")
+				}))
+				defer srv.Close()
+
+				exec := NewAntigravityExecutor(&config.Config{})
+				auth := newIssue7882Auth(t.Name(), srv.URL)
+				t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+				var gotErr error
+				if mode == "stream" {
+					res, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+						Model:   "gemini-4-carbon-high",
+						Payload: []byte(`{"model":"gemini-4-carbon-high","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+					}, cliproxyexecutor.Options{
+						SourceFormat:   sdktranslator.FormatOpenAI,
+						ResponseFormat: sdktranslator.FormatOpenAI,
+						Stream:         true,
+					})
+					gotErr = errStream
+					if gotErr == nil && res != nil {
+						for chunk := range res.Chunks {
+							if chunk.Err != nil {
+								gotErr = chunk.Err
+							}
+						}
+					}
+				} else {
+					_, gotErr = exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+						Model:   "claude-sonnet-4-6",
+						Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`),
+					}, cliproxyexecutor.Options{
+						SourceFormat:   sdktranslator.FormatClaude,
+						ResponseFormat: sdktranslator.FormatClaude,
+					})
+				}
+				if gotErr == nil {
+					t.Fatal("expected error for gRPC code 9 FAILED_PRECONDITION, got synthetic MAX_TOKENS success")
+				}
+			})
+		}
+	})
+
+	t.Run("configured_request_scoped_stop_rule_takes_precedence_over_synthetic_max_tokens", func(t *testing.T) {
+		for _, mode := range []string{"stream", "claude_nonstream"} {
+			for _, inBand := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s_inband=%v", mode, inBand), func(t *testing.T) {
+					_ = installFakeTPUSleeper(t, nil)
+					var calls atomic.Int32
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.ReadAll(r.Body)
+						if calls.Add(1) == 1 {
+							w.Header().Set("Content-Type", "text/event-stream")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"leg1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-stop-2"}]}}`+"\n\n")
+							return
+						}
+						errJSON := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted"}}`
+						if inBand {
+							w.Header().Set("Content-Type", "text/event-stream")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, "data: "+errJSON+"\n\n")
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, errJSON)
+					}))
+					defer srv.Close()
+
+					cfg := &config.Config{
+						OAuthRequestScopedErrors: map[string][]config.RequestScopedErrorRule{
+							"antigravity": {{
+								Status: http.StatusBadRequest,
+								Match:  []string{"has already been exhausted"},
+								Action: cliproxyauth.RequestScopedActionStop,
+							}},
+						},
+					}
+					exec := NewAntigravityExecutor(cfg)
+					auth := newIssue7882Auth(t.Name(), srv.URL)
+					t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+					var gotErr error
+					if mode == "stream" {
+						res, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+							Model:   "gemini-4-carbon-high",
+							Payload: []byte(`{"model":"gemini-4-carbon-high","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+						}, cliproxyexecutor.Options{
+							SourceFormat:   sdktranslator.FormatOpenAI,
+							ResponseFormat: sdktranslator.FormatOpenAI,
+							Stream:         true,
+						})
+						gotErr = errStream
+						if gotErr == nil && res != nil {
+							for chunk := range res.Chunks {
+								if chunk.Err != nil {
+									gotErr = chunk.Err
+								}
+							}
+						}
+					} else {
+						_, gotErr = exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+							Model:   "claude-sonnet-4-6",
+							Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`),
+						}, cliproxyexecutor.Options{
+							SourceFormat:   sdktranslator.FormatClaude,
+							ResponseFormat: sdktranslator.FormatClaude,
+						})
+					}
+					if gotErr == nil {
+						t.Fatal("expected request-scoped stop rule error, got synthetic MAX_TOKENS success")
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestAntigravityDirectV1InternalAutoContinuationAbortsWithStrayOuterTokenWhenFiltered(t *testing.T) {
+	for _, mode := range []string{"stream", "claude_nonstream"} {
+		t.Run(mode, func(t *testing.T) {
+			var upstreamCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				callNum := upstreamCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				if callNum == 1 {
+					_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"leg2-filtered-tok"}]}}`+"\n\n")
+					return
+				}
+				_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"should-never-send"}]},"finishReason":"STOP"}]}}`+"\n\n")
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				Payload: config.PayloadConfig{
+					Filter: []config.PayloadFilterRule{{
+						Models: []config.PayloadModelRule{{Name: "*", Protocol: "antigravity"}},
+						Params: []string{"continuationToken"},
+					}},
+				},
+			}
+			exec := NewAntigravityExecutor(cfg)
+			auth := newIssue7882Auth(t.Name(), srv.URL)
+			t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+			var gotErr error
+			if mode == "stream" {
+				// Leg 1 carries request.continuation_token (not matched by camelCase filter)
+				// plus a stray outer continuation_token. Leg 2 replaces request.continuation_token
+				// with request.continuationToken, which the user filter strips; the wire guard
+				// must abort despite the stray outer continuation_token.
+				res, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+					Model:   "gemini-3-flash",
+					Payload: []byte(`{"model":"gemini-3-flash","continuation_token":"stale-outer-tok","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuation_token":"leg1-snake-tok"}}`),
+				}, cliproxyexecutor.Options{
+					SourceFormat:   sdktranslator.FormatAntigravity,
+					ResponseFormat: sdktranslator.FormatOpenAI,
+					Stream:         true,
+				})
+				gotErr = errStream
+				if gotErr == nil && res != nil {
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							gotErr = chunk.Err
+						}
+					}
+				}
+			} else {
+				_, gotErr = exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+					Model:   "claude-sonnet-4-6",
+					Payload: []byte(`{"model":"claude-sonnet-4-6","continuation_token":"stale-outer-tok","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"continuation_token":"leg1-snake-tok"}}`),
+				}, cliproxyexecutor.Options{
+					SourceFormat:   sdktranslator.FormatAntigravity,
+					ResponseFormat: sdktranslator.FormatClaude,
+				})
+			}
+
+			if gotErr == nil || !strings.Contains(gotErr.Error(), "continuationToken") {
+				t.Fatalf("expected explicit error mentioning filtered continuationToken, got %v", gotErr)
+			}
+			if got := upstreamCalls.Load(); got != 1 {
+				t.Fatalf("upstream calls = %d, want 1 (leg 2 must never be sent when wire continuationToken is filtered)", got)
+			}
+		})
+	}
+}
+
+func TestAntigravityContinuationBudgetExhaustedStringCodesInExecutor(t *testing.T) {
+	cases := []struct {
+		name      string
+		codeJSON  string
+		message   string
+		wantSynth bool
+	}{
+		{
+			name:      "string_code_9_rejected",
+			codeJSON:  `"9"`,
+			message:   "The input token count exceeds the maximum number of tokens allowed",
+			wantSynth: false,
+		},
+		{
+			name:      "string_code_bogus_rejected",
+			codeJSON:  `"bogus"`,
+			message:   "max_output_tokens has already been exhausted",
+			wantSynth: false,
+		},
+		{
+			name:      "string_code_3_synthesizes_max_tokens",
+			codeJSON:  `"3"`,
+			message:   "Request requires more than the max tokens limit allowed",
+			wantSynth: true,
+		},
+		{
+			name:      "string_code_11_synthesizes_max_tokens",
+			codeJSON:  `"11"`,
+			message:   "The input token count exceeds the maximum number of tokens allowed",
+			wantSynth: true,
+		},
+	}
+
+	for _, mode := range []string{"stream", "claude_nonstream"} {
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				_ = installFakeTPUSleeper(t, nil)
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					if calls.Add(1) == 1 {
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.WriteHeader(http.StatusOK)
+						_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"leg1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-str-code-2"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":4,"totalTokenCount":54}}}`+"\n\n")
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"error":{"code":%s,"message":%q}}`, tc.codeJSON, tc.message))
+				}))
+				defer srv.Close()
+
+				exec := NewAntigravityExecutor(&config.Config{})
+				auth := newIssue7882Auth(t.Name(), srv.URL)
+				t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+
+				var gotErr error
+				var output string
+				if mode == "stream" {
+					res, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+						Model:   "gemini-4-carbon-high",
+						Payload: []byte(`{"model":"gemini-4-carbon-high","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+					}, cliproxyexecutor.Options{
+						SourceFormat:   sdktranslator.FormatOpenAI,
+						ResponseFormat: sdktranslator.FormatOpenAI,
+						Stream:         true,
+					})
+					gotErr = errStream
+					if gotErr == nil && res != nil {
+						var sb strings.Builder
+						for chunk := range res.Chunks {
+							if chunk.Err != nil {
+								gotErr = chunk.Err
+							}
+							sb.Write(chunk.Payload)
+						}
+						output = sb.String()
+					}
+				} else {
+					resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+						Model:   "claude-sonnet-4-6",
+						Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`),
+					}, cliproxyexecutor.Options{
+						SourceFormat:   sdktranslator.FormatClaude,
+						ResponseFormat: sdktranslator.FormatClaude,
+					})
+					gotErr = errExec
+					output = string(resp.Payload)
+				}
+
+				if tc.wantSynth {
+					if gotErr != nil {
+						t.Fatalf("expected synthetic MAX_TOKENS completion, got error: %v", gotErr)
+					}
+					if mode == "stream" && !strings.Contains(output, `"finish_reason":"length"`) {
+						t.Fatalf("stream output missing length finish_reason: %s", output)
+					}
+					if mode == "claude_nonstream" && !strings.Contains(output, `"stop_reason":"max_tokens"`) {
+						t.Fatalf("claude output missing max_tokens stop_reason: %s", output)
+					}
+				} else if gotErr == nil {
+					t.Fatalf("expected explicit error for %s, got synthetic MAX_TOKENS output=%s", tc.name, output)
+				}
+			})
+		}
+	}
+}
+
+func TestAntigravityLazyProjectDiscoveryCachesPaidTierPerCredential(t *testing.T) {
+	resetAntigravityAICodeCaches()
+	t.Cleanup(resetAntigravityAICodeCaches)
+
+	var passACount atomic.Int32
+	var passBCount atomic.Int32
+	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		switch req.Header.Get("Authorization") {
+		case "Bearer tok-lazy-a":
+			switch passACount.Add(1) {
+			case 1:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-lazy-a","currentTier":{"id":"free-tier"}}`)),
+				}, nil
+			case 2:
+				if !strings.Contains(string(body), `"cloudaicompanionProject":"proj-lazy-a"`) {
+					t.Errorf("pass 2 missing cloudaicompanionProject: %s", body)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-lazy-a","paidTier":{"id":"g1-pro-tier"}}`)),
+				}, nil
+			default:
+				t.Errorf("unexpected extra loadCodeAssist call for authA")
+				return nil, errors.New("unexpected extra call")
+			}
+		case "Bearer tok-lazy-b":
+			passBCount.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-lazy-b","currentTier":{"id":"free-tier"}}`)),
+			}, nil
+		default:
+			t.Errorf("unexpected Authorization header: %s", req.Header.Get("Authorization"))
+			return nil, errors.New("unexpected auth")
+		}
+	})
+
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+	exec := NewAntigravityExecutor(&config.Config{})
+
+	authA := &cliproxyauth.Auth{
+		ID:                "auth-lazy-tier-a",
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+		Metadata: map[string]any{
+			"access_token":  "tok-lazy-a",
+			"refresh_token": "rt-lazy-a",
+			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+	authB := &cliproxyauth.Auth{
+		ID:                "auth-lazy-tier-b",
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+		Metadata: map[string]any{
+			"access_token":  "tok-lazy-b",
+			"refresh_token": "rt-lazy-b",
+			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+
+	projectIDA, errProjA := exec.projectIDForRequest(ctx, authA, "tok-lazy-a", true)
+	if errProjA != nil {
+		t.Fatalf("projectIDForRequest(authA) error = %v", errProjA)
+	}
+	if projectIDA != "proj-lazy-a" {
+		t.Fatalf("projectIDA = %q, want proj-lazy-a", projectIDA)
+	}
+	if passACount.Load() != 2 {
+		t.Fatalf("authA loadCodeAssist passes = %d, want 2", passACount.Load())
+	}
+	// Shared auth metadata must NOT be mutated by lazy discovery.
+	if _, exists := authA.Metadata["paid_tier"]; exists {
+		t.Fatalf("authA.Metadata[paid_tier] was mutated unexpectedly: %v", authA.Metadata["paid_tier"])
+	}
+	if _, exists := authA.Metadata["project_id"]; exists {
+		t.Fatalf("authA.Metadata[project_id] was mutated unexpectedly: %v", authA.Metadata["project_id"])
+	}
+
+	// Subsequent tier resolution for authA uses cached pass-2 paidTier.
+	if got := resolveAntigravityUserTierWithSelection(authA, cliproxyauth.AntigravityModelSelection{}); got != "g1-pro-tier" {
+		t.Fatalf("resolveAntigravityUserTierWithSelection(authA) = %q, want g1-pro-tier", got)
+	}
+	// Second lazy project lookup hits cache without extra loadCodeAssist calls.
+	if projectIDA2, errProjA2 := exec.projectIDForRequest(ctx, authA, "tok-lazy-a", true); errProjA2 != nil || projectIDA2 != "proj-lazy-a" {
+		t.Fatalf("cached projectIDForRequest(authA) = (%q, %v), want (proj-lazy-a, nil)", projectIDA2, errProjA2)
+	}
+	if passACount.Load() != 2 {
+		t.Fatalf("expected cache hit on second lookup, got %d loadCodeAssist calls", passACount.Load())
+	}
+
+	// Explicit metadata or live selection tier still takes precedence over cached lazy paidTier.
+	if got := resolveAntigravityUserTierWithSelection(authA, cliproxyauth.AntigravityModelSelection{AICodeUserTier: "g1-ultra-tier"}); got != "g1-ultra-tier" {
+		t.Fatalf("selection tier priority = %q, want g1-ultra-tier", got)
+	}
+	authAExplicit := authA.Clone()
+	authAExplicit.Metadata["paid_tier"] = "explicit-paid-tier"
+	if got := resolveAntigravityUserTierWithSelection(authAExplicit, cliproxyauth.AntigravityModelSelection{}); got != "explicit-paid-tier" {
+		t.Fatalf("explicit metadata paid_tier priority = %q, want explicit-paid-tier", got)
+	}
+
+	// Matching explicit project_id reuses the cached paidTier; switching project_id
+	// to a different project under the same auth/grant/generation must NOT reuse it.
+	authASameProject := authA.Clone()
+	authASameProject.Metadata["project_id"] = "proj-lazy-a"
+	if got := antigravityCachedLazyPaidTier(authASameProject); got != "g1-pro-tier" {
+		t.Fatalf("antigravityCachedLazyPaidTier(same project) = %q, want g1-pro-tier", got)
+	}
+	if got := resolveAntigravityUserTierWithSelection(authASameProject, cliproxyauth.AntigravityModelSelection{}); got != "g1-pro-tier" {
+		t.Fatalf("resolveAntigravityUserTierWithSelection(same project) = %q, want g1-pro-tier", got)
+	}
+	authASwitchedProject := authA.Clone()
+	authASwitchedProject.Metadata["project_id"] = "proj-switched-b"
+	if got := antigravityCachedLazyPaidTier(authASwitchedProject); got != "" {
+		t.Fatalf("antigravityCachedLazyPaidTier(switched project) = %q, want empty", got)
+	}
+	if got := resolveAntigravityUserTierWithSelection(authASwitchedProject, cliproxyauth.AntigravityModelSelection{}); got != "" {
+		t.Fatalf("resolveAntigravityUserTierWithSelection(switched project) = %q, want empty", got)
+	}
+
+	// Per-credential isolation: authB must NOT see authA's cached paidTier.
+	if got := resolveAntigravityUserTierWithSelection(authB, cliproxyauth.AntigravityModelSelection{}); got != "" {
+		t.Fatalf("authB before discovery resolved tier = %q, want empty", got)
+	}
+	projectIDB, errProjB := exec.projectIDForRequest(ctx, authB, "tok-lazy-b", true)
+	if errProjB != nil || projectIDB != "proj-lazy-b" {
+		t.Fatalf("projectIDForRequest(authB) = (%q, %v), want (proj-lazy-b, nil)", projectIDB, errProjB)
+	}
+	if got := resolveAntigravityUserTierWithSelection(authB, cliproxyauth.AntigravityModelSelection{}); got != "" {
+		t.Fatalf("authB without paidTier resolved tier = %q, want empty", got)
+	}
+	if passBCount.Load() != 2 {
+		t.Fatalf("authB loadCodeAssist passes = %d, want 2", passBCount.Load())
 	}
 }

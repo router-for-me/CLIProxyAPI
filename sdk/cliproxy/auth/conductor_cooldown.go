@@ -1707,8 +1707,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	appliedVerification := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
-	// A 401 condemns the access token, except one a -and-cooldown rule matched: that only cools the credential.
-	rejectsToken := !result.Success && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
+	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
+	rejectsToken := !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
 
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
@@ -3347,6 +3347,15 @@ func resultErrorFromError(err error) *Error {
 	if resultErr.HTTPStatus == 0 {
 		resultErr.HTTPStatus = statusCodeFromError(err)
 	}
+	if resultErr.Code == "" && isAlternateTokenUnauthorizedError(err) {
+		resultErr.Code = ErrorCodeAlternateTokenUnauthorized
+	}
+	if resultErr.Code == "" && isUnclassifiedUnauthorizedError(err) {
+		resultErr.Code = ErrorCodeUnclassifiedUnauthorized
+	}
+	if resultErr.Code == "" && isTerminalUnauthorizedError(err) {
+		resultErr.Code = ErrorCodeTerminalUnauthorized
+	}
 	type tosMetadataProvider interface {
 		TOSAppealMetadata() map[string]string
 	}
@@ -3409,11 +3418,24 @@ func resultErrorFromError(err error) *Error {
 // shouldSkipCredentialCooldown reports failures that must not mark auth/model cooling.
 // Connection lifecycle is intentionally separate from request_scoped so transport
 // drops do not also stop credential rotation via isRequestInvalidError.
+func isAlternateTokenUnauthorizedResultError(err *Error) bool {
+	return err != nil && err.Code == ErrorCodeAlternateTokenUnauthorized
+}
+
+func isUnclassifiedUnauthorizedResultError(err *Error) bool {
+	return err != nil && err.Code == ErrorCodeUnclassifiedUnauthorized
+}
+
 func shouldSkipCredentialCooldown(err *Error) bool {
 	if err != nil && err.Code == ErrorCodeForceCooldown {
 		return false
 	}
-	return isRequestScopedResultError(err) || isConnectionLifecycleResultError(err) || isTransientTransportResultError(err) || isStreamTruncatedResultError(err)
+	return isRequestScopedResultError(err) ||
+		isConnectionLifecycleResultError(err) ||
+		isTransientTransportResultError(err) ||
+		isStreamTruncatedResultError(err) ||
+		isAlternateTokenUnauthorizedResultError(err) ||
+		isUnclassifiedUnauthorizedResultError(err)
 }
 
 // isConnectionLifecycleError reports transport/session lifecycle failures that must
@@ -4097,7 +4119,7 @@ func isCloudflareChallengeResultError(err *Error) bool {
 // isRefreshClearableCredentialError reports whether a credential-scoped non-429
 // failure is an ordinary auth/grant error that an OAuth token refresh may clear.
 func isRefreshClearableCredentialError(err *Error) bool {
-	if err == nil || isForceCooldownError(err) {
+	if err == nil || isForceCooldownError(err) || strings.EqualFold(strings.TrimSpace(err.Code), ErrorCodeTerminalUnauthorized) {
 		return false
 	}
 	return isUnauthorizedError(err) || isInvalidGrantResultError(err)

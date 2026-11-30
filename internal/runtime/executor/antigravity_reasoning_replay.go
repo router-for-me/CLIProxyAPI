@@ -3974,10 +3974,10 @@ func settleAntigravityUnaryContinuationReplay(ctx context.Context, authScope, in
 }
 
 func antigravityUsesReasoningReplayCache(modelName string) bool {
-	modelName = strings.ToLower(modelName)
-	if strings.Contains(modelName, "claude") {
+	if helps.IsAntigravityAnthropicModel(modelName) {
 		return false
 	}
+	modelName = strings.ToLower(modelName)
 	return strings.Contains(modelName, "gemini") || strings.Contains(modelName, "flash") || strings.Contains(modelName, "agent")
 }
 

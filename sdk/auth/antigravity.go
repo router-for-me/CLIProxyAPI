@@ -181,16 +181,17 @@ waitForCallback:
 		return nil, fmt.Errorf("antigravity: empty email returned from user info")
 	}
 
-	// Fetch project ID via loadCodeAssist.
+	// Fetch project ID and paidTier via loadCodeAssist.
 	projectID := ""
+	paidTierID := ""
 	if accessToken != "" {
-		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
+		fetchedProjectID, fetchedPaidTier, errProject := authSvc.FetchProjectIDWithTier(ctx, accessToken)
 		if errProject != nil {
 			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
-		} else {
-			projectID = fetchedProjectID
-			log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 		}
+		projectID = fetchedProjectID
+		paidTierID = fetchedPaidTier
+		log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 	}
 	if strings.TrimSpace(projectID) == "" {
 		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
@@ -200,12 +201,12 @@ waitForCallback:
 	if projectID != "" {
 		fmt.Printf("Using GCP project: %s\n", util.HideAPIKey(projectID))
 	}
-	return BuildAntigravityAuth(&AntigravityTokenResponse{
+	return BuildAntigravityAuthWithTier(&AntigravityTokenResponse{
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		ExpiresIn:    tokenResp.ExpiresIn,
 		TokenType:    tokenResp.TokenType,
-	}, email, projectID), nil
+	}, email, projectID, paidTierID), nil
 }
 
 type callbackResult struct {
@@ -257,9 +258,15 @@ func startAntigravityCallbackServer(port int) (*http.Server, int, <-chan callbac
 
 // FetchAntigravityProjectID exposes project discovery for external callers.
 func FetchAntigravityProjectID(ctx context.Context, accessToken string, httpClient *http.Client) (string, error) {
+	projectID, _, errFetch := FetchAntigravityProjectIDWithTier(ctx, accessToken, httpClient)
+	return projectID, errFetch
+}
+
+// FetchAntigravityProjectIDWithTier exposes project and paidTier discovery for external callers.
+func FetchAntigravityProjectIDWithTier(ctx context.Context, accessToken string, httpClient *http.Client) (string, string, error) {
 	cfg := &config.Config{}
 	authSvc := antigravity.NewAntigravityAuth(cfg, httpClient)
-	return authSvc.FetchProjectID(ctx, accessToken)
+	return authSvc.FetchProjectIDWithTier(ctx, accessToken)
 }
 
 // AntigravityDefaultCallbackPort is the default local port used for Antigravity OAuth loopback callbacks.
@@ -367,6 +374,12 @@ func FetchAntigravityUserInfo(ctx context.Context, accessToken string, httpClien
 
 // BuildAntigravityAuth constructs an in-memory *coreauth.Auth object from token credentials and metadata.
 func BuildAntigravityAuth(tokenResp *AntigravityTokenResponse, email, projectID string) *coreauth.Auth {
+	return BuildAntigravityAuthWithTier(tokenResp, email, projectID, "")
+}
+
+// BuildAntigravityAuthWithTier constructs an in-memory *coreauth.Auth object from token
+// credentials, email, projectID, and optional resolved paidTierID persisted under metadata["paid_tier"].
+func BuildAntigravityAuthWithTier(tokenResp *AntigravityTokenResponse, email, projectID, paidTierID string) *coreauth.Auth {
 	if tokenResp == nil {
 		return nil
 	}
@@ -386,6 +399,10 @@ func BuildAntigravityAuth(tokenResp *AntigravityTokenResponse, email, projectID 
 	projectID = strings.TrimSpace(projectID)
 	if projectID != "" {
 		metadata["project_id"] = projectID
+	}
+	paidTierID = strings.TrimSpace(paidTierID)
+	if paidTierID != "" {
+		metadata["paid_tier"] = paidTierID
 	}
 
 	fileName := antigravity.CredentialFileName(email)
@@ -431,7 +448,7 @@ func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, co
 		return nil, fmt.Errorf("antigravity: empty email returned from user info")
 	}
 
-	projectID, errProject := FetchAntigravityProjectID(ctx, accessToken, httpClient)
+	projectID, paidTierID, errProject := FetchAntigravityProjectIDWithTier(ctx, accessToken, httpClient)
 	if errProject != nil {
 		return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
 	}
@@ -440,5 +457,5 @@ func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, co
 		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
 	}
 
-	return BuildAntigravityAuth(tokenResp, email, projectID), nil
+	return BuildAntigravityAuthWithTier(tokenResp, email, projectID, paidTierID), nil
 }

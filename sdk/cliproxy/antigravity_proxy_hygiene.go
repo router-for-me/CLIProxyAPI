@@ -15,11 +15,12 @@ import (
 //
 //   - a credential with no proxy at all (bare egress) exposes the host's real
 //     IP directly to Antigravity risk control; and
-//   - several credentials sharing one egress IP (the global proxy, the inherited
-//     environment proxy, or the same per-account proxy) are trivially
+//   - several credentials sharing one configured egress (the global proxy, the
+//     inherited environment proxy, or the same per-account proxy) are likely
 //     correlatable as one origin.
 //
-// It only warns; it never blocks startup or mutates credentials.
+// It inspects configuration only and cannot observe the actual outbound IP
+// (a proxy may rotate or fan out). It only warns; it never blocks startup or mutates credentials.
 const (
 	antigravityEgressGlobal = "\x00global"
 	antigravityEgressEnv    = "\x00env"
@@ -106,14 +107,14 @@ func warnAntigravityProxyHygiene(auths []*coreauth.Auth, globalProxyURL string) 
 		log.Warnf("antigravity proxy hygiene: credential %s has no proxy (bare egress); its real IP is exposed to Antigravity risk control — set proxy_url on the account or a global proxy-url", id)
 	}
 	if n := egressCounts[antigravityEgressGlobal]; n > 1 {
-		log.Warnf("antigravity proxy hygiene: %d antigravity credentials share the global proxy egress (one IP); a distinct proxy_url per account avoids cross-account IP correlation", n)
+		log.Warnf("antigravity proxy hygiene: %d antigravity credentials share the global proxy egress (same configured egress; the actual outbound IP is not verified); a distinct proxy_url per account avoids cross-account IP correlation", n)
 	}
 	if n := egressCounts[antigravityEgressEnv]; n > 1 {
-		log.Warnf("antigravity proxy hygiene: %d antigravity credentials share the inherited environment proxy egress (one IP); a distinct proxy_url per account avoids cross-account IP correlation", n)
+		log.Warnf("antigravity proxy hygiene: %d antigravity credentials share the inherited environment proxy egress (same configured egress; the actual outbound IP is not verified); a distinct proxy_url per account avoids cross-account IP correlation", n)
 	}
 	for key, n := range egressCounts {
 		if n > 1 && strings.HasPrefix(key, "proxy:") {
-			log.Warnf("antigravity proxy hygiene: %d antigravity credentials share proxy egress %s (one IP); a distinct proxy_url per account avoids cross-account IP correlation", n, proxyutil.Redact(strings.TrimPrefix(key, "proxy:")))
+			log.Warnf("antigravity proxy hygiene: %d antigravity credentials share proxy egress %s (same configured egress; the actual outbound IP is not verified); a distinct proxy_url per account avoids cross-account IP correlation", n, proxyutil.Redact(strings.TrimPrefix(key, "proxy:")))
 		}
 	}
 }

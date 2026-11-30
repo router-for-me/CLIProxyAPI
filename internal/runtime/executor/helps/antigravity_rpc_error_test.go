@@ -288,3 +288,772 @@ func TestCloneAntigravityAttemptRequest(t *testing.T) {
 		t.Fatalf("cloned headers share map: req2 X-Test = %q", req2.Header.Get("X-Test"))
 	}
 }
+
+func TestAntigravityHub2360ErrorClassifiers(t *testing.T) {
+	t.Run("TPU marker 15 matches case-insensitively", func(t *testing.T) {
+		for _, sample := range []string{
+			"model unreachable due to incomplete envelope: unexpected EOF",
+			"model unreachable due to incomplete envelope: unexpected eof",
+			"MODEL UNREACHABLE DUE TO INCOMPLETE ENVELOPE: UNEXPECTED EOF",
+		} {
+			if !IsAntigravityTPURetryableError([]byte(`{"error":{"message":"`+sample+`"}}`), nil) {
+				t.Fatalf("IsAntigravityTPURetryableError(body %q) = false, want true", sample)
+			}
+			if !IsAntigravityTPURetryableError(nil, errors.New("upstream: "+sample)) {
+				t.Fatalf("IsAntigravityTPURetryableError(err %q) = false, want true", sample)
+			}
+		}
+	})
+
+	t.Run("IsAntigravityPlainText502Error matches all 6 Hub 2.36.0 substrings", func(t *testing.T) {
+		positives := []string{
+			"<html><title>502 Bad Gateway</title></html>",
+			"upstream failed: 502: Bad Gateway",
+			"proxy returned HTTP 502 from backend",
+			"gateway error status 502 while dialing",
+			"backend error (code 502) retry later",
+			"upstream response code: 502",
+		}
+		for _, sample := range positives {
+			if !IsAntigravityPlainText502Error([]byte(sample)) {
+				t.Fatalf("IsAntigravityPlainText502Error(%q) = false, want true", sample)
+			}
+		}
+		negatives := []string{
+			"",
+			"200 OK",
+			"503 Service Unavailable",
+			"code 503)",
+			`{"error":{"code":500,"message":"internal gateway error"}}`,
+		}
+		for _, sample := range negatives {
+			if IsAntigravityPlainText502Error([]byte(sample)) {
+				t.Fatalf("IsAntigravityPlainText502Error(%q) = true, want false", sample)
+			}
+		}
+	})
+
+	t.Run("IsAntigravityIncompleteEnvelopeUnexpectedEOF matches only HTTP 0/400 with UNKNOWN/INVALID_ARGUMENT or absent code", func(t *testing.T) {
+		positives := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "http_400_plain_text",
+				status: http.StatusBadRequest,
+				body:   "incomplete envelope: unexpected EOF",
+			},
+			{
+				name:   "status_0_plain_text_marker_15",
+				status: 0,
+				body:   "model unreachable due to incomplete envelope: unexpected eof",
+			},
+			{
+				name:   "http_400_grpc_code_2_unknown",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":2,"status":"UNKNOWN","message":"incomplete envelope: unexpected EOF"}}`,
+			},
+			{
+				name:   "http_400_grpc_code_3_invalid_argument_array",
+				status: http.StatusBadRequest,
+				body:   `[{"error":{"code":3,"status":"INVALID_ARGUMENT","message":"model unreachable due to incomplete envelope: unexpected EOF"}}]`,
+			},
+			{
+				name:   "http_400_http_code_400_invalid_argument",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"incomplete envelope: unexpected EOF"}}`,
+			},
+			{
+				name:   "http_400_json_no_code_or_status",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"message":"incomplete envelope: unexpected EOF"}}`,
+			},
+		}
+		for _, tc := range positives {
+			t.Run(tc.name, func(t *testing.T) {
+				if !IsAntigravityIncompleteEnvelopeUnexpectedEOF(tc.status, []byte(tc.body)) {
+					t.Fatalf("IsAntigravityIncompleteEnvelopeUnexpectedEOF(%d, %q) = false, want true", tc.status, tc.body)
+				}
+			})
+		}
+
+		negatives := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "unrelated_400_schema_error",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid JSON payload received: unknown field"}}`,
+			},
+			{
+				name:   "http_400_failed_precondition_status",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`,
+			},
+			{
+				name:   "http_400_grpc_code_9_failed_precondition",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":9,"message":"incomplete envelope: unexpected EOF"}}`,
+			},
+			{
+				name:   "http_403_status_rejected",
+				status: http.StatusForbidden,
+				body:   `{"error":{"code":3,"status":"INVALID_ARGUMENT","message":"incomplete envelope: unexpected EOF"}}`,
+			},
+			{
+				name:   "http_500_status_rejected",
+				status: http.StatusInternalServerError,
+				body:   "incomplete envelope: unexpected EOF",
+			},
+			{
+				name:   "empty_body",
+				status: http.StatusBadRequest,
+				body:   "",
+			},
+		}
+		for _, tc := range negatives {
+			t.Run(tc.name, func(t *testing.T) {
+				if IsAntigravityIncompleteEnvelopeUnexpectedEOF(tc.status, []byte(tc.body)) {
+					t.Fatalf("IsAntigravityIncompleteEnvelopeUnexpectedEOF(%d, %q) = true, want false", tc.status, tc.body)
+				}
+			})
+		}
+	})
+
+	t.Run("AntigravityRetryDelayCeiling equals 240s", func(t *testing.T) {
+		if AntigravityRetryDelayCeiling != 240*time.Second {
+			t.Fatalf("AntigravityRetryDelayCeiling = %v, want 240s", AntigravityRetryDelayCeiling)
+		}
+	})
+
+	t.Run("IsAntigravityHardBillingReason covers all 7 Hub 2.36.0 codes", func(t *testing.T) {
+		hardBilling := []string{
+			"MONETIZATION_DENIED",
+			"USER_SPEND_CAP_EXCEEDED",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+		}
+		for _, reason := range hardBilling {
+			if !IsAntigravityHardBillingReason(reason) {
+				t.Fatalf("IsAntigravityHardBillingReason(%q) = false, want true", reason)
+			}
+			if !IsAntigravityHardBillingReason("  " + reason + " ") {
+				t.Fatalf("IsAntigravityHardBillingReason(trimmed %q) = false, want true", reason)
+			}
+		}
+		for _, nonBilling := range []string{"", "QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED", "LOCATION_NOT_ELIGIBLE"} {
+			if IsAntigravityHardBillingReason(nonBilling) {
+				t.Fatalf("IsAntigravityHardBillingReason(%q) = true, want false", nonBilling)
+			}
+		}
+	})
+
+	t.Run("IsAntigravityHardQuotaExhaustedMessage covers 4 substrings and 12 Gemini markers without domain false positives", func(t *testing.T) {
+		markers := []string{
+			"You exceeded your quota per day",
+			"Daily request limit exceeded",
+			"Please check your billing account configuration",
+			"Individual quota reached for this tier",
+			"Quota exceeded for metric generate_content_tokens_per_model_per_user",
+			"Upgrade at https://one.google.com/ai to continue",
+			"See https://aistudio.google.com/docs/billing#project-spend-caps",
+			"See https://aistudio.google.com/docs/billing#tier-spend-caps",
+			"See https://aistudio.google.com/docs/billing#prepay",
+			"See https://ai.google.dev/gemini-api/docs/billing#project-spend-caps",
+			"See https://ai.google.dev/gemini-api/docs/billing#tier-spend-caps",
+			"See https://ai.google.dev/gemini-api/docs/billing#prepay",
+			"Manage at https://ai.studio/spend",
+			"Manage at https://ai.studio/billing",
+			"Manage at https://ai.studio/projects",
+		}
+		for _, msg := range markers {
+			obj := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"` + msg + `"}}`
+			arr := "[" + obj + "]"
+			if !IsAntigravityHardQuotaExhaustedMessage([]byte(obj)) {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(obj %q) = false, want true", msg)
+			}
+			if !IsAntigravityHardQuotaExhaustedMessage([]byte(arr)) {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(arr %q) = false, want true", msg)
+			}
+			if !IsAntigravityHardQuotaExhaustedMessage([]byte(msg)) {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(plain %q) = false, want true", msg)
+			}
+		}
+
+		// Structured QuotaFailure and Help details must also match.
+		quotaFailureBody := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}]}]}}`)
+		if !IsAntigravityHardQuotaExhaustedMessage(quotaFailureBody) {
+			t.Fatal("IsAntigravityHardQuotaExhaustedMessage(QuotaFailure) = false, want true")
+		}
+		helpLinkBody := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.Help","links":[{"url":"https://ai.studio/billing"}]}]}}`)
+		if !IsAntigravityHardQuotaExhaustedMessage(helpLinkBody) {
+			t.Fatal("IsAntigravityHardQuotaExhaustedMessage(Help link) = false, want true")
+		}
+
+		// Domain field containing "daily-cloudcode-pa.googleapis.com" MUST NOT false-positive.
+		softWithDailyDomain := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You have exhausted your capacity on this model. Your quota will reset after 0s.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"}]}}`)
+		if IsAntigravityHardQuotaExhaustedMessage(softWithDailyDomain) {
+			t.Fatal("IsAntigravityHardQuotaExhaustedMessage(daily domain) = true, want false")
+		}
+		if IsAntigravityHardQuotaExhaustedMessage([]byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Too many requests per minute"}}`)) {
+			t.Fatal("IsAntigravityHardQuotaExhaustedMessage(per minute) = true, want false")
+		}
+	})
+
+	t.Run("ParseAntigravityPolicyError covers new account-wide denials and excludes LOCATION_NOT_ELIGIBLE", func(t *testing.T) {
+		credTerminalReasons := []string{
+			"ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER",
+			"BILLING_DISABLED",
+			"CONSUMER_INVALID",
+			"SERVICE_DISABLED",
+			"API_KEY_INVALID",
+			"ACCESS_TOKEN_EXPIRED",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"USER_SPEND_CAP_EXCEEDED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+			"SECURITY_POLICY_VIOLATED",
+			"ACCOUNT_STATE_INVALID",
+			"USER_PROJECT_DENIED",
+		}
+		for _, r := range credTerminalReasons {
+			raw := `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + r + `"}]}}]`
+			gotReason, credTerm, reqTerm := ParseAntigravityPolicyError([]byte(raw))
+			if gotReason != r || !credTerm || reqTerm {
+				t.Fatalf("ParseAntigravityPolicyError(%s) = (%q,%v,%v), want (%q,true,false)", r, gotReason, credTerm, reqTerm, r)
+			}
+		}
+
+		for _, excluded := range []string{
+			"LOCATION_NOT_ELIGIBLE",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+			"VALIDATION_REQUIRED",
+		} {
+			raw := `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + excluded + `"}]}}]`
+			gotReason, credTerm, reqTerm := ParseAntigravityPolicyError([]byte(raw))
+			if gotReason != "" || credTerm || reqTerm {
+				t.Fatalf("ParseAntigravityPolicyError(%s) = (%q,%v,%v), want empty/false/false", excluded, gotReason, credTerm, reqTerm)
+			}
+		}
+	})
+
+	t.Run("ExtractAntigravityAIPolicyRequiredID extracts metadata pa_id from object and array payloads", func(t *testing.T) {
+		obj := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"  pa-policy-2360  "}}]}}`
+		if got := ExtractAntigravityAIPolicyRequiredID([]byte(obj)); got != "pa-policy-2360" {
+			t.Fatalf("ExtractAntigravityAIPolicyRequiredID(obj) = %q, want pa-policy-2360", got)
+		}
+		arr := "[" + obj + "]"
+		if got := ExtractAntigravityAIPolicyRequiredID([]byte(arr)); got != "pa-policy-2360" {
+			t.Fatalf("ExtractAntigravityAIPolicyRequiredID(arr) = %q, want pa-policy-2360", got)
+		}
+		missingID := `{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED"}]}}`
+		if got := ExtractAntigravityAIPolicyRequiredID([]byte(missingID)); got != "" {
+			t.Fatalf("ExtractAntigravityAIPolicyRequiredID(missing) = %q, want empty", got)
+		}
+		otherReason := `{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"pa_id":"ignored"}}]}}`
+		if got := ExtractAntigravityAIPolicyRequiredID([]byte(otherReason)); got != "" {
+			t.Fatalf("ExtractAntigravityAIPolicyRequiredID(other reason) = %q, want empty", got)
+		}
+	})
+}
+
+func TestAntigravityHub2360ReviewRemediationClassifiers(t *testing.T) {
+	t.Run("Finding 1: canonical spend-cap EXCEEDED spellings and EXHAUSTED aliases both classify as hard billing and credential-terminal", func(t *testing.T) {
+		for _, reason := range []string{
+			"PROJECT_SPEND_CAP_EXCEEDED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+		} {
+			if !IsAntigravityHardBillingReason(reason) {
+				t.Fatalf("IsAntigravityHardBillingReason(%q) = false, want true", reason)
+			}
+			body := []byte(`[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}]`)
+			if !HasAntigravityHardBillingReason(body) {
+				t.Fatalf("HasAntigravityHardBillingReason(%s) = false, want true", reason)
+			}
+			gotReason, credTerm, reqTerm := ParseAntigravityPolicyError(body)
+			if gotReason != reason || !credTerm || reqTerm {
+				t.Fatalf("ParseAntigravityPolicyError(%s) = (%q,%v,%v), want (%q,true,false)", reason, gotReason, credTerm, reqTerm, reason)
+			}
+		}
+	})
+
+	t.Run("Finding 2: ExceedsAntigravityRetryDelayCeiling checks response.error and ALL signals without short-circuiting", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		respErr300 := []byte(`{"response":{"error":{"code":503,"status":"UNAVAILABLE","message":"DECODE_PREEMPTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"300s"}]}}}`)
+		if !ExceedsAntigravityRetryDelayCeiling(nil, respErr300, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(response.error retryDelay=300s) = false, want true")
+		}
+
+		zeroBodyWithLongHeader := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"DECODE_PREEMPTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"}]}}`)
+		if !ExceedsAntigravityRetryDelayCeiling(http.Header{"Retry-After": []string{"300"}}, zeroBodyWithLongHeader, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(body 0s + Retry-After 300s) = false, want true")
+		}
+
+		shortRetryLongQuota := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"DECODE_PREEMPTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaResetDelay":"250s"}}]}}`)
+		if !ExceedsAntigravityRetryDelayCeiling(nil, shortRetryLongQuota, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(RetryInfo 1s + quotaResetDelay 250s) = false, want true")
+		}
+
+		shortRetryLongMsg := []byte(`{"response":{"error":{"code":503,"message":"DECODE_PREEMPTED retry in 5m","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"}]}}}`)
+		if !ExceedsAntigravityRetryDelayCeiling(nil, shortRetryLongMsg, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(response.error RetryInfo 0s + message 5m) = false, want true")
+		}
+
+		exact240 := []byte(`{"response":{"error":{"code":503,"message":"DECODE_PREEMPTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"240s"}]}}}`)
+		if ExceedsAntigravityRetryDelayCeiling(http.Header{"Retry-After": []string{"240"}}, exact240, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(exact 240s) = true, want false")
+		}
+	})
+
+	t.Run("Finding 5: IsAntigravityIncompleteEnvelopeUnexpectedEOF ignores non-message JSON fields and explicit code 0", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+			want   bool
+		}{
+			{
+				name:   "detail description only in valid JSON 400 must not match",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":400,"message":"Invalid schema","details":[{"description":"incomplete envelope: unexpected EOF"}]}}`,
+				want:   false,
+			},
+			{
+				name:   "explicit numeric gRPC code 0 (OK) must not match",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":0,"message":"incomplete envelope: unexpected EOF"}}`,
+				want:   false,
+			},
+			{
+				name:   "explicit string code 0 must not match",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"code":"0","message":"incomplete envelope: unexpected EOF"}}`,
+				want:   false,
+			},
+			{
+				name:   "flat JSON with message only matches",
+				status: http.StatusBadRequest,
+				body:   `{"message":"incomplete envelope: unexpected EOF"}`,
+				want:   true,
+			},
+			{
+				name:   "valid JSON with missing code and matching error.message matches",
+				status: http.StatusBadRequest,
+				body:   `{"error":{"message":"incomplete envelope: unexpected EOF"}}`,
+				want:   true,
+			},
+			{
+				name:   "non-JSON plain text still matches",
+				status: http.StatusBadRequest,
+				body:   `upstream failed: incomplete envelope: unexpected EOF`,
+				want:   true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := IsAntigravityIncompleteEnvelopeUnexpectedEOF(tc.status, []byte(tc.body)); got != tc.want {
+					t.Fatalf("IsAntigravityIncompleteEnvelopeUnexpectedEOF(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 6: daily hostname tokens do not false-positive as hard quota", func(t *testing.T) {
+		nonQuota := []string{
+			"HTTP 502 from daily-cloudcode-pa.googleapis.com",
+			"failed dialing daily-cloudcode-pa:443",
+			"connection reset by daily.googleapis.com",
+			"https://daily-sandbox-cloudcode-pa.googleapis.com/v1internal:generateContent",
+			"dailymotion proxy error",
+		}
+		for _, msg := range nonQuota {
+			if IsAntigravityHardQuotaExhaustedMessage([]byte(msg)) {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(%q) = true, want false", msg)
+			}
+		}
+		quota := []string{
+			"Quota exceeded: 100 requests per day",
+			"Daily limit reached",
+			"You exhausted your quota daily.",
+			"Quota exhausted (daily)",
+		}
+		for _, msg := range quota {
+			if !IsAntigravityHardQuotaExhaustedMessage([]byte(msg)) {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(%q) = false, want true", msg)
+			}
+		}
+	})
+}
+
+func TestAntigravityHub2360Round2PartialJSONAndDailyMatching(t *testing.T) {
+	t.Run("Fix 2: MaxRetryDelayWithHeaders and ExceedsAntigravityRetryDelayCeiling handle partial/truncated JSON", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+
+		// Truncated JSON with complete >240s retryDelay.
+		partial300 := []byte(`{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"300s"}`)
+		gotMax := MaxRetryDelayWithHeaders(nil, partial300, now)
+		if gotMax == nil || *gotMax != 300*time.Second {
+			t.Fatalf("MaxRetryDelayWithHeaders(partial 300s) = %v, want 300s", gotMax)
+		}
+		if !ExceedsAntigravityRetryDelayCeiling(nil, partial300, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(partial 300s) = false, want true")
+		}
+
+		// Truncated JSON with complete >240s quotaResetDelay.
+		partialQuota250 := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"250s"`)
+		gotQuotaMax := MaxRetryDelayWithHeaders(nil, partialQuota250, now)
+		if gotQuotaMax == nil || *gotQuotaMax != 250*time.Second {
+			t.Fatalf("MaxRetryDelayWithHeaders(partial quotaResetDelay 250s) = %v, want 250s", gotQuotaMax)
+		}
+		if !ExceedsAntigravityRetryDelayCeiling(nil, partialQuota250, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(partial quotaResetDelay 250s) = false, want true")
+		}
+
+		// Truncated JSON with >240s message duration.
+		partialMsg5m := []byte(`{"error":{"code":503,"message":"DECODE_PREEMPTED retry in 5m"`)
+		gotMsgMax := MaxRetryDelayWithHeaders(nil, partialMsg5m, now)
+		if gotMsgMax == nil || *gotMsgMax != 5*time.Minute {
+			t.Fatalf("MaxRetryDelayWithHeaders(partial msg 5m) = %v, want 5m", gotMsgMax)
+		}
+		if !ExceedsAntigravityRetryDelayCeiling(nil, partialMsg5m, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(partial msg 5m) = false, want true")
+		}
+
+		// Truncated retryDelay / quotaResetDelay values before EOF conservatively trip ceiling.
+		truncatedCases := [][]byte{
+			[]byte(`{"error":{"code":503,"details":[{"retryDelay":"999`),
+			[]byte(`{"error":{"code":503,"details":[{"retryDelay":`),
+			[]byte(`{"error":{"details":[{"retryDelay`),
+			[]byte(`{"error":{"code":429,"details":[{"metadata":{"quotaResetDelay":"1h`),
+			[]byte(`{"error":{"code":429,"details":[{"metadata":{"quotaResetDelay"`),
+			[]byte(`{"error":{"details":[{"quotaResetDelay`),
+		}
+		for _, raw := range truncatedCases {
+			if !ExceedsAntigravityRetryDelayCeiling(nil, raw, now) {
+				t.Fatalf("ExceedsAntigravityRetryDelayCeiling(%q) = false, want true (conservative cap on truncated key)", string(raw))
+			}
+		}
+
+		// Partial JSON with complete short retryDelay (2s) and truncated trailing unrelated field stays within ceiling.
+		partialShort := []byte(`{"error":{"code":503,"details":[{"retryDelay":"2s","other":"trunc`)
+		gotShort := MaxRetryDelayWithHeaders(nil, partialShort, now)
+		if gotShort == nil || *gotShort != 2*time.Second {
+			t.Fatalf("MaxRetryDelayWithHeaders(partial 2s) = %v, want 2s", gotShort)
+		}
+		if ExceedsAntigravityRetryDelayCeiling(nil, partialShort, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(partial complete 2s) = true, want false")
+		}
+
+		// Escaped retryDelay inside a truncated message string is not treated as a JSON key.
+		escapedPartial := []byte(`{"error":{"code":503,"message":"debug \"retryDelay\":\"300s\" trunc`)
+		if ExceedsAntigravityRetryDelayCeiling(nil, escapedPartial, now) {
+			t.Fatal("ExceedsAntigravityRetryDelayCeiling(escaped quote in message) = true, want false")
+		}
+	})
+
+	t.Run("Fix 4: IsAntigravityHardQuotaExhaustedMessage matches structured daily identifiers while excluding daily Google hosts and dailymotion", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+			want bool
+		}{
+			{
+				name: "ErrorInfo metadata.quota_limit DailyRequestsPerUser",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"DailyRequestsPerUser"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_metric daily_requests",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_metric":"generativelanguage.googleapis.com/daily_requests"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo reason DAILY_QUOTA_EXCEEDED",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"DAILY_QUOTA_EXCEEDED"}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure violations quotaId FreeTier-Daily",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier-Daily"}]}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure violations quota_id DailyQuotaLimit",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quota_id":"DailyQuotaLimit"}]}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure violations quotaMetric daily_tokens",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/daily_tokens"}]}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure violations subject user:daily_limit",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"user:daily_limit"}]}]}}`,
+				want: true,
+			},
+			{
+				name: "free-form message with CamelCase DailyRequestsPerUser",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for quota limit DailyRequestsPerUser"}}`,
+				want: true,
+			},
+			{
+				name: "free-form message with snake_case daily_requests_per_user",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for daily_requests_per_user"}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo domain daily-cloudcode-pa.googleapis.com excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"}]}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject daily-cloudcode-pa.googleapis.com excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"daily-cloudcode-pa.googleapis.com"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "message mentioning daily-cloudcode-pa.googleapis.com excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"upstream error from daily-cloudcode-pa.googleapis.com"}}`,
+				want: false,
+			},
+			{
+				name: "dailymotion proxy error excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"dailymotion proxy error"}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject projects/dailymotion excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/dailymotion"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject projects/DAILYMOTION excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/DAILYMOTION"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit daily-limit matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"daily-limit"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit daily_limit matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"daily_limit"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit standalone daily matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"daily"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit APIDailyRequestsPerUser matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"APIDailyRequestsPerUser"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit V1DailyRequestsPerUser matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"V1DailyRequestsPerUser"}}]}}`,
+				want: true,
+			},
+			{
+				name: "free-form message with V1DailyRequestsPerUser matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for V1DailyRequestsPerUser"}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit perDailyLimit matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"perDailyLimit"}}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure subject projects/daily123 excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/daily123"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject projects/123daily excluded",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/123daily"}]}]}}`,
+				want: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := IsAntigravityHardQuotaExhaustedMessage([]byte(tc.body)); got != tc.want {
+					t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(%s) = %v, want %v", tc.body, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("containsDailyQuotaToken handles acronym CamelCase and rejects dailymotion", func(t *testing.T) {
+		tokenCases := []struct {
+			input string
+			want  bool
+		}{
+			{input: "APIDailyRequestsPerUser", want: true},
+			{input: "V1DailyRequestsPerUser", want: true},
+			{input: "DailyRequestsPerUser", want: true},
+			{input: "DAILY_QUOTA_EXCEEDED", want: true},
+			{input: "perDailyLimit", want: true},
+			{input: "projects/dailymotion", want: false},
+			{input: "projects/DAILYMOTION", want: false},
+			{input: "projects/daily123", want: false},
+			{input: "projects/123daily", want: false},
+			{input: "projects/123DAILY", want: false},
+		}
+		for _, tc := range tokenCases {
+			if got := containsDailyQuotaToken(tc.input); got != tc.want {
+				t.Fatalf("containsDailyQuotaToken(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestParseAntigravityLocationNotEligible(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantLoc string
+		wantOK  bool
+	}{
+		{
+			name:    "object_403_with_detected_location",
+			status:  http.StatusForbidden,
+			body:    `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Location not eligible","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"CN"}}]}}`,
+			wantLoc: "CN",
+			wantOK:  true,
+		},
+		{
+			name:    "array_wrapped_403_with_detected_location",
+			status:  http.StatusForbidden,
+			body:    `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"HK"}}]}}]`,
+			wantLoc: "HK",
+			wantOK:  true,
+		},
+		{
+			name:    "response_wrapped_403_without_detected_location",
+			status:  http.StatusForbidden,
+			body:    `{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE"}]}}}`,
+			wantLoc: "",
+			wantOK:  true,
+		},
+		{
+			name:    "flat_details_403_with_detected_location",
+			status:  http.StatusForbidden,
+			body:    `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"RU"}}]}`,
+			wantLoc: "RU",
+			wantOK:  true,
+		},
+		{
+			name:    "non_403_status_rejected",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`,
+			wantLoc: "",
+			wantOK:  false,
+		},
+		{
+			name:    "tos_violation_not_location_block",
+			status:  http.StatusForbidden,
+			body:    `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
+			wantLoc: "",
+			wantOK:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotLoc, gotOK := ParseAntigravityLocationNotEligible(tc.status, []byte(tc.body))
+			if gotOK != tc.wantOK || gotLoc != tc.wantLoc {
+				t.Fatalf("ParseAntigravityLocationNotEligible(%d, %s) = (%q, %v), want (%q, %v)", tc.status, tc.body, gotLoc, gotOK, tc.wantLoc, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestIsAntigravityBackendPermissionDenied(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{
+			name:   "403_permission_denied_no_details",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller does not have permission"}}`,
+			want:   true,
+		},
+		{
+			name:   "403_permission_denied_empty_details",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[]}}`,
+			want:   true,
+		},
+		{
+			name:   "array_wrapped_403_permission_denied_non_errorinfo_detail",
+			status: http.StatusForbidden,
+			body:   `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"denied"}]}}]`,
+			want:   true,
+		},
+		{
+			name:   "403_permission_denied_with_tos_violation_errorinfo_false",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
+			want:   false,
+		},
+		{
+			name:   "403_permission_denied_with_ai_policy_required_errorinfo_false",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"pa-1"}}]}}`,
+			want:   false,
+		},
+		{
+			name:   "403_permission_denied_with_validation_required_errorinfo_false",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`,
+			want:   false,
+		},
+		{
+			name:   "403_permission_denied_with_location_not_eligible_errorinfo_false",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE"}]}}`,
+			want:   false,
+		},
+		{
+			name:   "403_with_access_token_scope_insufficient_text_false",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			want:   false,
+		},
+		{
+			name:   "non_403_status_false",
+			status: http.StatusUnauthorized,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`,
+			want:   false,
+		},
+		{
+			name:   "403_wrong_rpc_status_false",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"UNAUTHENTICATED","message":"denied"}}`,
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAntigravityBackendPermissionDenied(tc.status, []byte(tc.body)); got != tc.want {
+				t.Fatalf("IsAntigravityBackendPermissionDenied(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
+			}
+		})
+	}
+}
