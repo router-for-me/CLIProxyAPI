@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 )
@@ -37,6 +38,14 @@ func antigravityRateLimiter(authID string, rpm int) *rate.Limiter {
 // AcquireAntigravityPace blocks until the credential's rate budget allows one
 // more request, honoring context cancellation. It is a no-op when pacing is
 // disabled (rpm <= 0) or the credential id is empty.
+//
+// It deliberately does not use rate.Limiter.Wait: when the next token falls
+// after the caller's deadline, Wait fails immediately with a plain "would
+// exceed context deadline" error while ctx.Err() is still nil, which upstream
+// retry logic would misread as a credential failure (and cool the credential)
+// although no upstream attempt happened. Instead it reserves a token and truly
+// waits; the only error it can return is ctx.Err() once the context actually
+// ends, which callers already treat as request-scoped.
 func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
 	lim := antigravityRateLimiter(authID, rpm)
 	if lim == nil {
@@ -45,7 +54,30 @@ func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return lim.Wait(ctx)
+	if errCtx := ctx.Err(); errCtx != nil {
+		return errCtx
+	}
+	reservation := lim.Reserve()
+	if !reservation.OK() {
+		// Burst is always >= 1, so a single-token reservation cannot fail;
+		// stay permissive rather than blocking forever if it ever does.
+		return nil
+	}
+	delay := reservation.Delay()
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		// Return the unused token so a cancelled request does not starve the
+		// credential's next request.
+		reservation.Cancel()
+		return ctx.Err()
+	}
 }
 
 // AntigravityRateLimiterForTest exposes the shared limiter for unit tests.

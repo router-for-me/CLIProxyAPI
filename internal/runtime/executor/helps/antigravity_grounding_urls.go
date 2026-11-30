@@ -36,7 +36,7 @@ func isAntigravityVertexSearchRedirect(rawURL string) bool {
 		strings.HasPrefix(parsed.Path, "/grounding-api-redirect/")
 }
 
-func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
+func antigravityGroundingUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
 	var configured string
 	if auth != nil {
 		if auth.Attributes != nil {
@@ -48,7 +48,54 @@ func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
 			}
 		}
 	}
-	return misc.AntigravityRequestUserAgent(configured)
+	if configured != "" {
+		return misc.AntigravityRequestUserAgent(configured)
+	}
+	// Present the same device platform as the generation request for this
+	// credential; otherwise the authenticated rewriteUri call would expose a
+	// second (default darwin/arm64) platform for the same account.
+	if platform := AntigravityFingerprintPlatform(cfg, auth); platform != "" {
+		return misc.AntigravityRequestUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
+	return misc.AntigravityRequestUserAgent("")
+}
+
+// AntigravityFingerprintPlatform resolves the User-Agent platform fragment for
+// a credential from its fingerprint profile: the credential's own
+// "fingerprint_profile" override (validated; an unrecognized value falls back)
+// or the provider-wide antigravity.fingerprint-profile default, seeded by the
+// stable credential ID. Every outbound Antigravity path for a credential must
+// use this so the credential never presents two platforms. Empty means "use
+// the built-in default platform".
+func AntigravityFingerprintPlatform(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	global := ""
+	if cfg != nil {
+		global = cfg.Antigravity.FingerprintProfile
+	}
+	seed := ""
+	if auth != nil {
+		seed = auth.ID
+	}
+	return config.ResolveAntigravityCredentialFingerprintPlatform(antigravityCredentialFingerprintProfileRaw(auth), global, seed)
+}
+
+// antigravityCredentialFingerprintProfileRaw returns the credential's own
+// "fingerprint_profile" override (attribute first, then metadata), unvalidated.
+func antigravityCredentialFingerprintProfileRaw(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Attributes != nil {
+		if v := strings.TrimSpace(auth.Attributes["fingerprint_profile"]); v != "" {
+			return v
+		}
+	}
+	if auth.Metadata != nil {
+		if v, ok := auth.Metadata["fingerprint_profile"].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func newAntigravityGroundingHTTP11Client(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
@@ -109,7 +156,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	req.Header.Set("Authorization", "Bearer "+trimmedToken)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", antigravityGroundingUserAgent(auth))
+	req.Header.Set("User-Agent", antigravityGroundingUserAgent(cfg, auth))
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {

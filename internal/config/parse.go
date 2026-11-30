@@ -109,6 +109,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := ValidateAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := ValidateAntigravityFingerprintProfile(cfg.Antigravity.FingerprintProfile); errValidate != nil {
+		return nil, errValidate
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}

@@ -2,6 +2,7 @@ package helps
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -29,21 +30,38 @@ func TestAntigravityRateLimiterStableAndDistinct(t *testing.T) {
 	}
 }
 
-func TestAntigravityRateLimiterThrottles(t *testing.T) {
+func TestAcquireAntigravityPaceThrottlesAndReturnsContextError(t *testing.T) {
 	// 60 rpm => 1 token/sec, burst rpm/6 = 10. Draining the burst then one more
-	// Wait must block for a measurable interval.
-	lim := antigravityRateLimiter("acct-throttle", 60)
+	// acquire must block until the context actually ends.
+	const id = "acct-throttle"
 	ctx := context.Background()
 	for i := 0; i < 10; i++ {
-		if err := lim.Wait(ctx); err != nil {
-			t.Fatalf("burst token %d unexpectedly blocked: %v", i, err)
+		if err := AcquireAntigravityPace(ctx, id, 60); err != nil {
+			t.Fatalf("burst token %d unexpectedly failed: %v", i, err)
 		}
 	}
-	start := time.Now()
-	cctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
-	// The 11th token at 1/sec is not yet available; Wait must hit the deadline.
-	if err := lim.Wait(cctx); err == nil {
-		t.Fatalf("expected throttling to block past the burst, but Wait returned after %s", time.Since(start))
+	start := time.Now()
+	err := AcquireAntigravityPace(cctx, id, 60)
+	elapsed := time.Since(start)
+	// The next token is ~1s away, past the 300ms deadline. Unlike
+	// rate.Limiter.Wait (which fails immediately with a non-context error), the
+	// pacer must really wait and then surface the context's own error so the
+	// caller treats it as request-scoped rather than a credential failure.
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed < 250*time.Millisecond {
+		t.Fatalf("pacer returned after %s; it must block until the deadline instead of failing fast", elapsed)
+	}
+}
+
+func TestAcquireAntigravityPaceDisabled(t *testing.T) {
+	if err := AcquireAntigravityPace(context.Background(), "acct", 0); err != nil {
+		t.Fatalf("rpm=0 must be a no-op, got %v", err)
+	}
+	if err := AcquireAntigravityPace(context.Background(), "", 60); err != nil {
+		t.Fatalf("empty credential id must be a no-op, got %v", err)
 	}
 }

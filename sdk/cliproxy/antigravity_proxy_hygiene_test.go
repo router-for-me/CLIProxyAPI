@@ -6,21 +6,36 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestCollectAntigravityEgress(t *testing.T) {
-	auths := []*coreauth.Auth{
-		{ID: "a", Provider: "antigravity"},                                    // bare (no proxy, no global)
+func stubAntigravityEnvProxy(t *testing.T, active bool) {
+	t.Helper()
+	orig := antigravityEnvProxyActive
+	antigravityEnvProxyActive = func() bool { return active }
+	t.Cleanup(func() { antigravityEnvProxyActive = orig })
+}
+
+func bareSet(ids []string) map[string]bool {
+	m := map[string]bool{}
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
+}
+
+func hygieneFixture() []*coreauth.Auth {
+	return []*coreauth.Auth{
+		{ID: "a", Provider: "antigravity"},                                    // nothing configured
 		{ID: "b", Provider: "antigravity", ProxyURL: "socks5://1.2.3.4:1080"}, // distinct proxy
 		{ID: "c", Provider: "antigravity", ProxyURL: "socks5://1.2.3.4:1080"}, // shares b's proxy
-		{ID: "d", Provider: "antigravity", ProxyURL: "direct"},                // explicit direct -> bare
+		{ID: "d", Provider: "antigravity", ProxyURL: "direct"},                // explicit direct
 		{ID: "e", Provider: "antigravity", Disabled: true},                    // ignored (disabled)
 		{ID: "f", Provider: "gemini"},                                         // ignored (not antigravity)
 	}
+}
 
-	bareIDs, counts := collectAntigravityEgress(auths, "")
-	bare := map[string]bool{}
-	for _, id := range bareIDs {
-		bare[id] = true
-	}
+func TestCollectAntigravityEgressNoProxyAnywhere(t *testing.T) {
+	stubAntigravityEnvProxy(t, false)
+	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), "")
+	bare := bareSet(bareIDs)
 	if !bare["a"] || !bare["d"] {
 		t.Fatalf("expected a and d bare, got %v", bareIDs)
 	}
@@ -30,21 +45,55 @@ func TestCollectAntigravityEgress(t *testing.T) {
 	if counts["proxy:socks5://1.2.3.4:1080"] != 2 {
 		t.Fatalf("expected shared proxy count 2, got %d", counts["proxy:socks5://1.2.3.4:1080"])
 	}
+}
 
-	// With a global proxy, the two no-proxy-attribute accounts route via global
-	// (not bare); explicit "direct" still counts as bare.
-	bareIDs2, counts2 := collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
-	bare2 := map[string]bool{}
-	for _, id := range bareIDs2 {
-		bare2[id] = true
+func TestCollectAntigravityEgressGlobalProxy(t *testing.T) {
+	stubAntigravityEnvProxy(t, false)
+	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), "socks5://9.9.9.9:1080")
+	bare := bareSet(bareIDs)
+	if bare["a"] {
+		t.Fatalf("with global proxy, a should route via global, not bare: %v", bareIDs)
 	}
-	if bare2["a"] {
-		t.Fatalf("with global proxy, account a should route via global, not bare: %v", bareIDs2)
+	if !bare["d"] {
+		t.Fatalf("explicit direct d must stay bare even with a global proxy")
 	}
-	if !bare2["d"] {
-		t.Fatalf("explicit direct account d should remain bare even with global proxy")
+	if counts[antigravityEgressGlobal] != 1 {
+		t.Fatalf("expected 1 account on global egress, got %d", counts[antigravityEgressGlobal])
 	}
-	if counts2[antigravityEgressGlobal] != 1 {
-		t.Fatalf("expected 1 account on global egress, got %d", counts2[antigravityEgressGlobal])
+}
+
+func TestCollectAntigravityEgressInheritedEnvProxy(t *testing.T) {
+	// HTTPS_PROXY-style inherited egress: unconfigured credentials are proxied,
+	// so they must not be reported as bare (no false real-IP warning).
+	stubAntigravityEnvProxy(t, true)
+	bareIDs, counts := collectAntigravityEgress(hygieneFixture(), "")
+	bare := bareSet(bareIDs)
+	if bare["a"] {
+		t.Fatalf("a inherits the environment proxy and must not be bare: %v", bareIDs)
+	}
+	if !bare["d"] {
+		t.Fatalf("explicit direct d bypasses the environment proxy and must stay bare")
+	}
+	if counts[antigravityEgressEnv] != 1 {
+		t.Fatalf("expected 1 account on env egress, got %d", counts[antigravityEgressEnv])
+	}
+}
+
+func TestCollectAntigravityEgressMalformedAuthProxy(t *testing.T) {
+	auths := []*coreauth.Auth{{ID: "m", Provider: "antigravity", ProxyURL: "::not a proxy::"}}
+
+	// Malformed value wins over a valid global proxy at runtime and falls back to
+	// the inherited transport: without an env proxy that is bare egress.
+	stubAntigravityEnvProxy(t, false)
+	bareIDs, counts := collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
+	if len(bareIDs) != 1 || bareIDs[0] != "m" || counts[antigravityEgressGlobal] != 0 {
+		t.Fatalf("malformed per-account proxy must not count as global egress: bare=%v counts=%v", bareIDs, counts)
+	}
+
+	// With an inherited env proxy it egresses through that proxy instead.
+	stubAntigravityEnvProxy(t, true)
+	bareIDs, counts = collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
+	if len(bareIDs) != 0 || counts[antigravityEgressEnv] != 1 {
+		t.Fatalf("malformed proxy with env proxy should be env egress: bare=%v counts=%v", bareIDs, counts)
 	}
 }
