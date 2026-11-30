@@ -379,7 +379,8 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			var errIntercept error
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, selection.Executor, preparedAuth, selection.Provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-			if errIntercept != nil {
+			var routeErr *requestRouteError
+			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				if isCredentialTerminatedError(errIntercept) {
 					refusedErr = errIntercept
 					break
@@ -444,7 +445,10 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				recordRequestAttemptedAuth(ctx, attemptedAuthID)
 			}
 			startHomeExec := time.Now()
-			response, errExecute = execute()
+			errExecute = errIntercept
+			if errExecute == nil {
+				response, errExecute = execute()
+			}
 			if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != preparedAuth {
 				preparedAuth = currentAuth
 			}
