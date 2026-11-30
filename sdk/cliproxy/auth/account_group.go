@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 // MetadataKeyLoginAt is the credential metadata key holding the RFC 3339 UTC time at which the login that produced the credential completed. Credentials created before the key existed do not carry it.
@@ -289,4 +291,62 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 	state.cooldownRecordedSeq = seq
 	updateAggregatedAvailability(sibling, now)
 	return true
+}
+
+// accountGroupLookupKey carries a func(authID string) string that returns the account group of
+// any registered auth. The manager supplies it to selectors because an unavailable bound login
+// is absent from the candidates a selector receives.
+type accountGroupLookupKey struct{}
+
+// withAccountGroupLookup lets a selector resolve the account group of any registered auth.
+// The lookup takes the manager read lock, so the selector must be called without it held.
+func (m *Manager) withAccountGroupLookup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, accountGroupLookupKey{}, func(authID string) string {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return accountGroupKey(m.auths[authID])
+	})
+}
+
+// firstAvailableAccountSibling returns the first login, in login order, of boundAuthID's
+// account group that is in available, or nil when boundAuthID has no group or no available
+// sibling. The group is read from candidates, or from the manager's lookup in ctx when the
+// bound login is not among them; available holds the eligible logins across priority tiers.
+func firstAvailableAccountSibling(ctx context.Context, candidates, available []*Auth, boundAuthID string) *Auth {
+	if boundAuthID == "" {
+		return nil
+	}
+	group := ""
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.ID == boundAuthID {
+			group = accountGroupKey(candidate)
+			break
+		}
+	}
+	if lookup, ok := ctx.Value(accountGroupLookupKey{}).(func(string) string); ok && group == "" {
+		group = lookup(boundAuthID)
+	}
+	if group == "" {
+		return nil
+	}
+	var sibling *Auth
+	for _, candidate := range available {
+		if candidate == nil || candidate.ID == boundAuthID || accountGroupKey(candidate) != group {
+			continue
+		}
+		if sibling == nil || accountLoginBefore(candidate, sibling) {
+			sibling = candidate
+		}
+	}
+	return sibling
+}
+
+// pickFailover chooses where a session goes when its bound login, boundAuthID, is unavailable:
+// another login of the same account when one is available, because it serves the same account
+// the session was using, otherwise the fallback selector over fallbackAuths.
+func (s *SessionAffinitySelector) pickFailover(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, candidates, available, fallbackAuths []*Auth, boundAuthID string, reservation **weightedReservation) (*Auth, error) {
+	if sibling := firstAvailableAccountSibling(ctx, candidates, available, boundAuthID); sibling != nil {
+		return s.pickWithAffinityReservation(ctx, provider, model, opts, available, sibling, reservation)
+	}
+	return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
 }
