@@ -135,6 +135,7 @@ func antigravityBodyIsTOSViolation(body []byte) bool {
 // or the presence of the service_suspended_enforcement_id metadata key, so it
 // does not misfire on ordinary permission errors.
 func ParseAntigravitySuspension(body []byte) *AntigravitySuspension {
+	body = UnwrapGoogleRPCErrorObjectBytes(body)
 	if len(body) == 0 || !antigravityBodyIsForbidden(body) {
 		return nil
 	}
@@ -214,17 +215,29 @@ func AntigravityRiskSignalCount(authID string, class AntigravityRiskClass) int64
 }
 
 // RecordAntigravityContentFilterFromPayload inspects a Gemini-shaped response
-// payload (bare or response-wrapped) and records one content-filter event when
-// its first candidate carries a content-filter finishReason. It is read-only on
-// payload and never affects credential availability.
+// payload (bare or response-wrapped) and records at most one content-filter
+// event per payload when it carries a prompt-level block
+// (promptFeedback.blockReason) or any candidate with a content-filter
+// finishReason. It is read-only on payload and never affects credential
+// availability.
 func RecordAntigravityContentFilterFromPayload(authID string, payload []byte) {
-	if len(payload) == 0 || !bytes.Contains(payload, []byte("finishReason")) {
+	if len(payload) == 0 || !(bytes.Contains(payload, []byte("finishReason")) || bytes.Contains(payload, []byte("blockReason"))) {
 		return
 	}
-	for _, path := range []string{"candidates.0.finishReason", "response.candidates.0.finishReason"} {
-		if r := ojson.GetBytesNoCopy(payload, path); r.Exists() && IsAntigravityContentFilterFinishReason(r.String()) {
+	for _, prefix := range []string{"", "response."} {
+		if strings.TrimSpace(ojson.GetBytesNoCopy(payload, prefix+"promptFeedback.blockReason").String()) != "" {
 			RecordAntigravityRiskSignal(authID, AntigravityRiskContentFilter)
 			return
+		}
+		candidates := ojson.GetBytesNoCopy(payload, prefix+"candidates")
+		if !candidates.Exists() || !candidates.IsArray() {
+			continue
+		}
+		for _, candidate := range candidates.Array() {
+			if IsAntigravityContentFilterFinishReason(candidate.Get("finishReason").String()) {
+				RecordAntigravityRiskSignal(authID, AntigravityRiskContentFilter)
+				return
+			}
 		}
 	}
 }

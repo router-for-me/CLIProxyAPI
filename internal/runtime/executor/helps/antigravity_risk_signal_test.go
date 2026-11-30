@@ -2,6 +2,7 @@ package helps
 
 import (
 	"net/http"
+	"strconv"
 	"testing"
 )
 
@@ -57,5 +58,36 @@ func TestRecordAntigravityRiskSignal(t *testing.T) {
 	RecordAntigravityRiskSignal(id, AntigravityRiskNone) // no-op
 	if got := AntigravityRiskSignalCount(id, AntigravityRiskQuota); got != before+2 {
 		t.Fatalf("count = %d, want %d", got, before+2)
+	}
+}
+
+func TestRecordAntigravityContentFilterFromPayloadShapes(t *testing.T) {
+	cases := map[string]struct {
+		payload string
+		want    int64
+	}{
+		"first candidate":       {`{"candidates":[{"finishReason":"SAFETY"}]}`, 1},
+		"wrapped later cand":    {`{"response":{"candidates":[{"finishReason":"STOP"},{"finishReason":"PROHIBITED_CONTENT"}]}}`, 1},
+		"prompt block":          {`{"response":{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}}`, 1},
+		"bare prompt block":     {`{"promptFeedback":{"blockReason":"SAFETY"}}`, 1},
+		"both counted once":     {`{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"finishReason":"SAFETY"}]}`, 1},
+		"normal stop":           {`{"candidates":[{"finishReason":"STOP"}]}`, 0},
+		"empty prompt feedback": {`{"promptFeedback":{}}`, 0},
+	}
+	i := 0
+	for name, tc := range cases {
+		i++
+		id := "shapes-" + strconv.Itoa(i)
+		RecordAntigravityContentFilterFromPayload(id, []byte(tc.payload))
+		if got := AntigravityRiskSignalCount(id, AntigravityRiskContentFilter); got != tc.want {
+			t.Errorf("%s: count = %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
+func TestParseAntigravitySuspensionUnwrapsRPCArray(t *testing.T) {
+	body := []byte(`[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}]}}]`)
+	if got := ParseAntigravitySuspension(body); got == nil || got.Reason != "ACCOUNT_SUSPENDED" {
+		t.Fatalf("array-wrapped suspension not detected: %+v", got)
 	}
 }

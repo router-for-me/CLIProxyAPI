@@ -65,3 +65,61 @@ func TestAcquireAntigravityPaceDisabled(t *testing.T) {
 		t.Fatalf("empty credential id must be a no-op, got %v", err)
 	}
 }
+
+func TestAcquireAntigravityPaceCancelledWaiterFreesItsSlot(t *testing.T) {
+	// 600 rpm => 100ms interval, burst 100. Use rpm=6 instead: interval 10s,
+	// burst 1, so a queued waiter that cancels must not delay the next one.
+	const id = "acct-reclaim"
+	if err := AcquireAntigravityPace(context.Background(), id, 6); err != nil {
+		t.Fatalf("burst token failed: %v", err)
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { first <- AcquireAntigravityPace(cctx, id, 6) }()
+	// Wait until the first waiter is queued.
+	p := antigravityRateLimiter(id, 6)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		p.mu.Lock()
+		n := len(p.queue)
+		p.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	second := make(chan error, 1)
+	go func() { second <- AcquireAntigravityPace(context.Background(), id, 6) }()
+	for {
+		p.mu.Lock()
+		n := len(p.queue)
+		p.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first waiter: want context.Canceled, got %v", err)
+	}
+	// The cancelled waiter left the queue, so the second is now head: it is
+	// served after one interval, not two.
+	p.mu.Lock()
+	n := len(p.queue)
+	p.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("queue length after cancel = %d, want 1", n)
+	}
+	select {
+	case <-second:
+		t.Fatal("second waiter must still be waiting for its token")
+	case <-time.After(50 * time.Millisecond):
+	}
+}

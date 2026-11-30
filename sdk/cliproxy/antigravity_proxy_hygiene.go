@@ -27,20 +27,41 @@ const (
 	antigravityEgressBare   = "\x00bare"
 )
 
-// antigravityHygieneProbeURL is a representative Antigravity upstream used to
-// evaluate the inherited environment proxy (HTTPS_PROXY / NO_PROXY) exactly as
-// net/http would for real requests.
-const antigravityHygieneProbeURL = "https://daily-cloudcode-pa.googleapis.com/"
+// antigravityDefaultEgressTargets are the upstream hosts a credential without a
+// custom base_url may reach (generation routes to either depending on the
+// endpoint mode), so the inherited environment proxy is evaluated for each.
+var antigravityDefaultEgressTargets = []string{
+	"https://daily-cloudcode-pa.googleapis.com/",
+	"https://aicode.googleapis.com/",
+}
 
 // antigravityEnvProxyActive reports whether the inherited process environment
-// would proxy Antigravity traffic. It is a variable so tests can stub it.
-var antigravityEnvProxyActive = func() bool {
-	req, errReq := http.NewRequest(http.MethodGet, antigravityHygieneProbeURL, nil)
-	if errReq != nil {
+// would proxy every one of the given target URLs (HTTPS_PROXY / NO_PROXY
+// evaluated exactly as net/http would). It is a variable so tests can stub it.
+var antigravityEnvProxyActive = func(targets []string) bool {
+	if len(targets) == 0 {
 		return false
 	}
-	proxyURL, errProxy := http.ProxyFromEnvironment(req)
-	return errProxy == nil && proxyURL != nil
+	for _, target := range targets {
+		req, errReq := http.NewRequest(http.MethodGet, target, nil)
+		if errReq != nil {
+			return false
+		}
+		proxyURL, errProxy := http.ProxyFromEnvironment(req)
+		if errProxy != nil || proxyURL == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// antigravityEgressTargets returns the upstream URLs a credential's requests
+// effectively target: its custom base URL when valid, else the default hosts.
+func antigravityEgressTargets(auth *coreauth.Auth) []string {
+	if custom, ok := coreauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok && custom != "" {
+		return []string{custom}
+	}
+	return antigravityDefaultEgressTargets
 }
 
 // collectAntigravityEgress classifies each enabled Antigravity credential by its
@@ -52,13 +73,16 @@ func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (ba
 	globalMode := globalSetting.Mode
 	egressCounts = make(map[string]int)
 
-	envChecked, envActive := false, false
-	inheritedEgress := func() string {
-		if !envChecked {
-			envActive = antigravityEnvProxyActive()
-			envChecked = true
+	envActiveByTarget := make(map[string]bool)
+	inheritedEgress := func(auth *coreauth.Auth) string {
+		targets := antigravityEgressTargets(auth)
+		cacheKey := strings.Join(targets, ",")
+		active, ok := envActiveByTarget[cacheKey]
+		if !ok {
+			active = antigravityEnvProxyActive(targets)
+			envActiveByTarget[cacheKey] = active
 		}
-		if envActive {
+		if active {
 			return antigravityEgressEnv
 		}
 		return antigravityEgressBare
@@ -83,14 +107,17 @@ func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (ba
 			// over the global proxy at runtime (see antigravityProxyURL); transport
 			// construction fails and falls back to the inherited default
 			// transport, so it egresses via the environment proxy if any, else bare.
-			key = inheritedEgress()
+			key = inheritedEgress(auth)
 		case globalMode == proxyutil.ModeProxy:
-			key = antigravityEgressGlobal
+			// Key a concrete global proxy by its endpoint, exactly like a
+			// per-account proxy, so an account that explicitly sets the same URL
+			// is recognized as sharing it.
+			key = "proxy:" + strings.TrimSpace(globalProxyURL)
 		case globalMode == proxyutil.ModeDirect:
 			key = antigravityEgressBare
 		default:
 			// Nothing configured: the runtime inherits the process environment.
-			key = inheritedEgress()
+			key = inheritedEgress(auth)
 		}
 		egressCounts[key]++
 		if key == antigravityEgressBare {
@@ -105,9 +132,6 @@ func warnAntigravityProxyHygiene(auths []*coreauth.Auth, globalProxyURL string) 
 
 	for _, id := range bareIDs {
 		log.Warnf("antigravity proxy hygiene: credential %s has no proxy (bare egress); its real IP is exposed to Antigravity risk control — set proxy_url on the account or a global proxy-url", id)
-	}
-	if n := egressCounts[antigravityEgressGlobal]; n > 1 {
-		log.Warnf("antigravity proxy hygiene: %d antigravity credentials share the global proxy egress (same configured egress; the actual outbound IP is not verified); a distinct proxy_url per account avoids cross-account IP correlation", n)
 	}
 	if n := egressCounts[antigravityEgressEnv]; n > 1 {
 		log.Warnf("antigravity proxy hygiene: %d antigravity credentials share the inherited environment proxy egress (same configured egress; the actual outbound IP is not verified); a distinct proxy_url per account avoids cross-account IP correlation", n)

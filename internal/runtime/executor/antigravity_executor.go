@@ -1186,7 +1186,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
-	return httpClient.Do(httpReq)
+	return e.doPacedAntigravity(ctx, auth, httpClient, httpReq)
 }
 
 func installAntigravityHTTPRequestRedirectPolicy(client *http.Client, attrs map[string]string) {

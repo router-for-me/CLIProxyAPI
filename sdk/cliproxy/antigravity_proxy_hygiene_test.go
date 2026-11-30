@@ -9,7 +9,7 @@ import (
 func stubAntigravityEnvProxy(t *testing.T, active bool) {
 	t.Helper()
 	orig := antigravityEnvProxyActive
-	antigravityEnvProxyActive = func() bool { return active }
+	antigravityEnvProxyActive = func([]string) bool { return active }
 	t.Cleanup(func() { antigravityEnvProxyActive = orig })
 }
 
@@ -57,7 +57,7 @@ func TestCollectAntigravityEgressGlobalProxy(t *testing.T) {
 	if !bare["d"] {
 		t.Fatalf("explicit direct d must stay bare even with a global proxy")
 	}
-	if counts[antigravityEgressGlobal] != 1 {
+	if counts["proxy:socks5://9.9.9.9:1080"] != 1 {
 		t.Fatalf("expected 1 account on global egress, got %d", counts[antigravityEgressGlobal])
 	}
 }
@@ -86,7 +86,7 @@ func TestCollectAntigravityEgressMalformedAuthProxy(t *testing.T) {
 	// the inherited transport: without an env proxy that is bare egress.
 	stubAntigravityEnvProxy(t, false)
 	bareIDs, counts := collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
-	if len(bareIDs) != 1 || bareIDs[0] != "m" || counts[antigravityEgressGlobal] != 0 {
+	if len(bareIDs) != 1 || bareIDs[0] != "m" || counts["proxy:socks5://9.9.9.9:1080"] != 0 {
 		t.Fatalf("malformed per-account proxy must not count as global egress: bare=%v counts=%v", bareIDs, counts)
 	}
 
@@ -95,5 +95,36 @@ func TestCollectAntigravityEgressMalformedAuthProxy(t *testing.T) {
 	bareIDs, counts = collectAntigravityEgress(auths, "socks5://9.9.9.9:1080")
 	if len(bareIDs) != 0 || counts[antigravityEgressEnv] != 1 {
 		t.Fatalf("malformed proxy with env proxy should be env egress: bare=%v counts=%v", bareIDs, counts)
+	}
+}
+
+func TestCollectAntigravityEgressMergesGlobalAndExplicitSameProxy(t *testing.T) {
+	stubAntigravityEnvProxy(t, false)
+	const proxy = "socks5://9.9.9.9:1080"
+	auths := []*coreauth.Auth{
+		{ID: "inherits", Provider: "antigravity"},
+		{ID: "explicit", Provider: "antigravity", ProxyURL: proxy},
+	}
+	_, counts := collectAntigravityEgress(auths, proxy)
+	if counts["proxy:"+proxy] != 2 {
+		t.Fatalf("global and explicit same proxy must share one bucket, got %v", counts)
+	}
+}
+
+func TestCollectAntigravityEgressProbesEachCredentialTarget(t *testing.T) {
+	orig := antigravityEnvProxyActive
+	t.Cleanup(func() { antigravityEnvProxyActive = orig })
+	var probed [][]string
+	antigravityEnvProxyActive = func(targets []string) bool {
+		probed = append(probed, targets)
+		return false
+	}
+	auths := []*coreauth.Auth{
+		{ID: "default", Provider: "antigravity"},
+		{ID: "custom", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://aicode.googleapis.com"}},
+	}
+	collectAntigravityEgress(auths, "")
+	if len(probed) != 2 {
+		t.Fatalf("expected a separate probe per distinct target set, got %v", probed)
 	}
 }
