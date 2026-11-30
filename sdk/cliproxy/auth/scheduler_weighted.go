@@ -8,6 +8,10 @@ func (s *authScheduler) pickWeightedPoolLocked(route string, priority int, trans
 	if s.weightedSelector == nil {
 		return nil, &Error{Code: "auth_unavailable", Message: "weighted selector is not configured"}
 	}
+	if pinnedAuthID == "" {
+		// A pin names the login to serve, so only unpinned selection collapses account groups.
+		predicate = scheduledAccountLeaderPredicate(entries, predicate)
+	}
 	auths := make([]*Auth, 0, len(entries))
 	ids := make([]string, 0, len(entries))
 	weights := make([]int64, 0, len(entries))
