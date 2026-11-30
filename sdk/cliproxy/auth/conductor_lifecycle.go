@@ -1283,6 +1283,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	provider := strings.TrimSpace(existing.Provider)
 	removedEpoch := existing.RegistrationEpoch
 	delete(m.auths, id)
+	m.persistRefreshBaselines.Delete(id)
 	m.notifyAuthChangeLocked(id)
 	if m.modelPoolOffsets != nil {
 		delete(m.modelPoolOffsets, id)
@@ -1425,6 +1426,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 			continue
 		}
+		m.recordPersistRefreshBaseline(auth)
 		auth.EnsureIndex()
 		auth.localModelManager = nil
 		if m.usesPublishedModelRoutes(auth) {
@@ -1521,6 +1523,36 @@ type authPersistLock struct {
 	lastGeneration uint64
 }
 
+// recordPersistRefreshBaseline notes the refresh token the store holds for auth,
+// as far as this manager knows: the one it loaded, saved or was told the store
+// already holds.
+func (m *Manager) recordPersistRefreshBaseline(auth *Auth) {
+	m.persistRefreshBaselines.Store(auth.ID, authMetadataString(auth, "refresh_token"))
+}
+
+// persistExpectation makes a Claude save conditional when this manager has not
+// changed the credential's refresh token since it last read or wrote the store.
+// Such a write carries no rotation of its own, so if another instance has since
+// rotated the stored credential, the store skips the write instead of replacing
+// the newer tokens with this instance's older ones. A write carrying a new
+// refresh token is unconditional, because the refresh journal already orders
+// rotations. Codex records keep their own merge-on-save path.
+func (m *Manager) persistExpectation(ctx context.Context, auth *Auth) context.Context {
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") || IsCodexAuthRecord(auth) || HasAuthCreationIntent(ctx) {
+		return ctx
+	}
+	value, ok := m.persistRefreshBaselines.Load(auth.ID)
+	if !ok {
+		return ctx
+	}
+	baseline, _ := value.(string)
+	refreshToken := authMetadataString(auth, "refresh_token")
+	if refreshToken == "" || refreshToken != baseline {
+		return ctx
+	}
+	return WithPersistExpectation(ctx, baseline)
+}
+
 func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 	m.mu.RLock()
 	store := m.store
@@ -1559,32 +1591,35 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 		prevPersistGen := pLock.lastGeneration
 		pLock.lastEpoch = auth.RegistrationEpoch
 		pLock.lastGeneration = auth.Generation
-		if shouldSkipPersist(ctx) {
-			return nil
-		}
-		releaseFg, errWait := m.beginForegroundStoreSave(ctx)
-		if errWait != nil {
-			pLock.lastEpoch = prevPersistEpoch
-			pLock.lastGeneration = prevPersistGen
-			return errWait
-		}
-		defer releaseFg()
-		_, err := store.Save(ctx, auth)
-		if errors.Is(err, ErrCodexAuthKindConflict) {
+		rollback, err := m.saveToStore(ctx, store, auth)
+		if rollback {
 			pLock.lastEpoch = prevPersistEpoch
 			pLock.lastGeneration = prevPersistGen
 		}
 		return err
 	}
+	_, err := m.saveToStore(ctx, store, auth)
+	return err
+}
 
+func (m *Manager) saveToStore(ctx context.Context, store Store, auth *Auth) (bool, error) {
 	if shouldSkipPersist(ctx) {
-		return nil
+		// The caller reacts to the store's own content, such as a watcher event.
+		m.recordPersistRefreshBaseline(auth)
+		return false, nil
 	}
 	releaseFg, errWait := m.beginForegroundStoreSave(ctx)
 	if errWait != nil {
-		return errWait
+		return true, errWait
 	}
 	defer releaseFg()
-	_, err := store.Save(ctx, auth)
-	return err
+	_, err := store.Save(m.persistExpectation(ctx, auth), auth)
+	if errors.Is(err, ErrStaleCredentialWrite) {
+		log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Debugf("skipped saving %s (%s): another instance rotated the stored credential", auth.Provider, auth.ID)
+		return false, nil
+	}
+	if err == nil {
+		m.recordPersistRefreshBaseline(auth)
+	}
+	return errors.Is(err, ErrCodexAuthKindConflict), err
 }
