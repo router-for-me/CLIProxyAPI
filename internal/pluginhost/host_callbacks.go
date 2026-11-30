@@ -461,15 +461,14 @@ func modelExecutionRequestFromPlugin(req pluginapi.HostModelExecutionRequest, sk
 
 // modelExecutionRequestFromPluginContext converts a plugin model execution
 // request and, when ctx belongs to a plugin data-plane request, attaches the
-// upstream path for executors. An explicit request Path from the plugin wins
-// over the route-declared upstream path so a plugin can override it per call.
+// upstream path declared for the matched route. The declared route value is
+// authoritative: a per-call Path from the plugin cannot override it, so a
+// plugin can only forward to the target it registered. Path is still carried
+// for request-path consumers such as image endpoint detection.
 func modelExecutionRequestFromPluginContext(ctx context.Context, req pluginapi.HostModelExecutionRequest, skipPluginID string) handlers.ModelExecutionRequest {
 	out := modelExecutionRequestFromPlugin(req, skipPluginID)
 	if routeUpstream := dataPlaneUpstreamPathFromContext(ctx); routeUpstream != "" {
 		out.UpstreamPath = routeUpstream
-		if out.Path != "" {
-			out.UpstreamPath = out.Path
-		}
 	}
 	return out
 }
