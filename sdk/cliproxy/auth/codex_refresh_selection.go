@@ -11,7 +11,7 @@ import (
 // uncertain refresh exchange into evidence of an upstream access-token rejection.
 // wasTerminalUnauthorized describes the state before applying this refresh result.
 func refreshAccessError(auth *Auth, message string, accessTokenRejected, wasTerminalUnauthorized bool) *Error {
-	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") &&
+	if auth != nil && refreshAccessErrorKeepsOutcome(auth.Provider) &&
 		!accessTokenRejected && !wasTerminalUnauthorized &&
 		(auth.RejectedAccessToken == "" || auth.RejectedAccessToken != authAccessToken(auth)) &&
 		auth.RefreshError != nil && auth.RefreshError.Code == "refresh_outcome_unknown" {
@@ -23,6 +23,13 @@ func refreshAccessError(auth *Auth, message string, accessTokenRejected, wasTerm
 		return outcome
 	}
 	return &Error{Code: "unauthorized", Message: message, HTTPStatus: http.StatusUnauthorized}
+}
+
+// refreshAccessErrorKeepsOutcome reports whether the provider journals refresh
+// grants, so an unknown refresh outcome needs recovery rather than sign-in.
+func refreshAccessErrorKeepsOutcome(provider string) bool {
+	provider = strings.TrimSpace(provider)
+	return strings.EqualFold(provider, "codex") || strings.EqualFold(provider, "claude")
 }
 
 // codexRefreshMissingAccessForRequest keeps model-level availability from
