@@ -108,8 +108,8 @@ func fusionHistory(payload []byte, format translator.Format) []ojson.Result {
 	return seq.Array()
 }
 
-// PhaseHistory inserts a private handoff at the original user turn. Public
-// tool exchanges from the draft are evidence, not revision conversation turns.
+// Keep the handoff at the original user turn and replay its completed public
+// tool exchanges before any subsequent work by the final model.
 func (p *CopilotAutoPlan) PhaseHistory(payload []byte, format translator.Format) ([]byte, error) {
 	if p.handoff == "" {
 		return payload, nil
@@ -135,11 +135,12 @@ func (p *CopilotAutoPlan) PhaseHistory(payload []byte, format translator.Format)
 	default:
 		_ = msg.Set("content", p.handoff)
 	}
-	history := make([]json.RawMessage, 0, end+1+len(seq)-resume)
+	history := make([]json.RawMessage, 0, len(seq)+1)
 	for _, m := range seq[:end] {
 		history = append(history, json.RawMessage(m.Raw))
 	}
 	history = append(history, msg.Bytes())
+	history = appendFusionDraftTools(history, seq[end:resume], format)
 	for _, m := range seq[resume:] {
 		history = append(history, json.RawMessage(m.Raw))
 	}

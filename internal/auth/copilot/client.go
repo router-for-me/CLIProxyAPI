@@ -51,6 +51,15 @@ type HTTPError struct {
 func (e HTTPError) Error() string   { return fmt.Sprintf("copilot: upstream HTTP %d", e.Code) }
 func (e HTTPError) StatusCode() int { return e.Code }
 
+// IsCredentialStatus identifies failures that reflect account availability.
+func IsCredentialStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
 const cliVersion = "1.0.117"
 const CLIEditor = "copilot-cli/" + cliVersion
 

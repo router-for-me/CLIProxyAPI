@@ -59,15 +59,15 @@ type Compatibility struct {
 type Model struct {
 	ID            string   `json:"id"`
 	DefaultEffort string   `json:"default_reasoning_effort,omitempty"`
-	Name          string   `json:"name"`
-	Endpoints     []string `json:"supported_endpoints"`
+	Name          string   `json:"name,omitempty"`
+	Endpoints     []string `json:"supported_endpoints,omitzero"`
 	Picker        *bool    `json:"model_picker_enabled,omitempty"`
 	Billing       struct {
 		RestrictedTo []string `json:"restricted_to,omitempty"`
-	} `json:"billing"`
+	} `json:"billing,omitzero"`
 	Policy struct {
 		State string `json:"state,omitempty"`
-	} `json:"policy"`
+	} `json:"policy,omitzero"`
 	Capabilities struct {
 		Type     string `json:"type,omitempty"`
 		Supports struct {
@@ -78,14 +78,14 @@ type Model struct {
 			Reasoning json.RawMessage `json:"reasoning_effort,omitempty"`
 			MinBudget int             `json:"min_thinking_budget,omitempty"`
 			MaxBudget int             `json:"max_thinking_budget,omitempty"`
-		} `json:"supports"`
+		} `json:"supports,omitzero"`
 		Limits struct {
 			Context            int `json:"max_context_window_tokens,omitempty"`
 			Input              int `json:"max_prompt_tokens,omitempty"`
 			Output             int `json:"max_output_tokens,omitempty"`
 			NonStreamingOutput int `json:"max_non_streaming_output_tokens,omitempty"`
-		} `json:"limits"`
-	} `json:"capabilities"`
+		} `json:"limits,omitzero"`
+	} `json:"capabilities,omitzero"`
 }
 
 // Catalog is an immutable account snapshot shared by runtime auth clones.
@@ -93,7 +93,9 @@ type Catalog struct {
 	fetchedAt     time.Time
 	models        map[string]Model
 	order         []string
-	auto          AutoMetadata
+	tiers         fusionTiers
+	fusionAliases map[string][]string
+	accountPlan   string
 	autoExpiresAt time.Time
 }
 
@@ -136,13 +138,18 @@ func FetchCatalog(ctx context.Context, client *http.Client, base, token string) 
 	if err != nil {
 		return nil, err
 	}
+	return ParseCatalog(raw, time.Now())
+}
+
+// ParseCatalog decodes the ordered models response obtained from FetchModels.
+func ParseCatalog(raw []byte, fetchedAt time.Time) (*Catalog, error) {
 	var payload struct {
 		Models []Model `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("copilot: invalid model directory: %w", err)
 	}
-	return NewCatalog(payload.Models, time.Now()), nil
+	return NewCatalog(payload.Models, fetchedAt), nil
 }
 
 func (c *Catalog) Active(now time.Time) *Catalog {
@@ -164,32 +171,41 @@ func (c *Catalog) ExpiresAt() time.Time {
 
 func (c *Catalog) SameModels(other *Catalog) bool {
 	return c == other || (c != nil && other != nil && c != PresetCatalog && other != PresetCatalog &&
-		c.auto.enabledTiers() == other.auto.enabledTiers() && c.auto.accountPlan == other.auto.accountPlan && reflect.DeepEqual(c.models, other.models))
+		c.tiers == other.tiers && c.accountPlan == other.accountPlan && reflect.DeepEqual(c.models, other.models))
 }
 
 func (c *Catalog) WithAuto(meta AutoMetadata) *Catalog {
 	snapshot := *c
-	snapshot.auto = meta
-	snapshot.autoExpiresAt = time.Time{}
+	snapshot.tiers = meta.enabledTiers()
+	snapshot.accountPlan = meta.accountPlan
+	snapshot.autoExpiresAt = c.ExpiresAt()
 	return &snapshot
 }
 
 // WithPreviousAuto retains an entitlement only until its last successful discovery expires.
 func (c *Catalog) WithPreviousAuto(previous *Catalog) *Catalog {
-	if previous == nil || previous.auto.enabledTiers() == 0 {
+	if previous == nil || previous.tiers == 0 {
 		return c
 	}
 	snapshot := *c
-	snapshot.auto = previous.auto
+	snapshot.tiers = previous.tiers
+	snapshot.accountPlan = previous.accountPlan
 	snapshot.autoExpiresAt = previous.autoExpiresAt
-	if snapshot.autoExpiresAt.IsZero() {
-		snapshot.autoExpiresAt = previous.ExpiresAt()
-	}
 	return &snapshot
 }
 
 func (c *Catalog) HasTier(tier string) bool {
-	return c != nil && c.auto.enabledTiers()&tierMask(tier) != 0
+	return c != nil && c.tiers&tierMask(tier) != 0
+}
+
+// AllowsPublicModel checks picker and policy eligibility. Public model definitions
+// and endpoint availability are resolved separately.
+func (c *Catalog) AllowsPublicModel(id string) bool {
+	if c == nil {
+		return false
+	}
+	model, ok := c.models[id]
+	return ok && model.publicModel()
 }
 
 func (c *Catalog) Routes() []Route {
@@ -228,7 +244,7 @@ func (c *Catalog) resolve(preset *registry.ModelInfo) (Route, bool) {
 }
 
 // HomeRoute applies CLI compatibility to the model selected by Home.
-func HomeRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
+func (c *Catalog) HomeRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
 	selected := registry.ModelInfo{ID: modelID}
 	// Older Homes send native IDs; newer Homes send canonical provider-qualified IDs.
 	if info != nil && strings.TrimPrefix(info.ID, ModelPrefix) == modelID {
@@ -236,7 +252,20 @@ func HomeRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
 		selected.ID = modelID
 		selected.SupportedInputModalities = slices.Clone(info.SupportedInputModalities)
 	}
-	return (Model{ID: modelID}).route(&selected, true)
+	model := Model{ID: modelID}
+	if c != nil {
+		var ok bool
+		model, ok = c.models[modelID]
+		if !ok {
+			return Route{}, false
+		}
+	}
+	return model.route(&selected, true)
+}
+
+func (m Model) publicModel() bool {
+	return m.ID != "" && !reservedModel(m.ID) && (m.Policy.State == "" || m.Policy.State == "enabled") &&
+		(m.Picker == nil || *m.Picker) && (m.Capabilities.Type == "" || m.Capabilities.Type == "chat")
 }
 
 type Route struct {
@@ -255,7 +284,7 @@ type Route struct {
 }
 
 func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if reservedModel(m.ID) || (m.Policy.State != "" && m.Policy.State != "enabled") || (m.Picker != nil && !*m.Picker) || (m.Capabilities.Type != "" && m.Capabilities.Type != "chat") {
+	if !m.publicModel() {
 		return Route{}, false
 	}
 	profile := compatibility[m.ID]
@@ -343,7 +372,7 @@ func (m Model) AutoRoute(catalog *Catalog) (Route, bool) {
 		entry, ok := catalog.models[m.ID]
 		plans := entry.Billing.RestrictedTo
 		endpoint := Chat
-		if ok && len(entry.Endpoints) != 0 && (len(plans) == 0 || catalog.auto.accountPlan == "" || slices.Contains(plans, catalog.auto.accountPlan)) {
+		if ok && len(entry.Endpoints) != 0 && (len(plans) == 0 || catalog.accountPlan == "" || slices.Contains(plans, catalog.accountPlan)) {
 			switch {
 			case slices.Contains(entry.Endpoints, Messages):
 				endpoint = Messages

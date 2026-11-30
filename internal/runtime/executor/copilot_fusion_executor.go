@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
@@ -20,6 +21,8 @@ import (
 // Earlier phases may already have issued tools that the client executed.
 // A duplicate tool call or terminal repair failure must stop this request.
 type copilotPhaseError struct{ statusErr }
+
+var errCopilotRepeatedTool = copilotPhaseError{statusErr{code: http.StatusBadGateway, msg: "copilot: Fusion upstream repeated an answered tool call"}}
 
 func (copilotPhaseError) IsRequestStop() bool { return true }
 
@@ -36,12 +39,13 @@ func failedCopilotRepair(ctx context.Context, err error) error {
 }
 
 func (e *CopilotExecutor) ContinuationAuth(req x.Request, opts x.Options) string {
-	tier := copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName)
-	if tier == "" {
+	// Only Home can dispatch a Fusion alias whose tier is unknown before selection.
+	homeMode := e.cfg != nil && e.cfg.Home.Enabled
+	if req.Model == "" || (!homeMode && copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName) == "") {
 		return ""
 	}
 	session := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
-	return e.auto.ContinuationOwner(tier, session, req, opts)
+	return e.auto.ContinuationOwner(req.Model, session, req, opts)
 }
 
 // Buffer speculative answers and tool continuations before committing any
@@ -55,13 +59,13 @@ func (e *CopilotExecutor) sendFusionPhase(ctx context.Context, auth *cliproxyaut
 	defer closeCopilotResponse(resp.Body)
 	check := func(data []byte) error {
 		if continuation && prepared.auto.RepeatsAnsweredTool(prepared.route.Format, ojson.ParseBytes(data)) {
-			return copilotPhaseError{statusErr{code: http.StatusBadGateway, msg: "copilot: Fusion upstream repeated an answered tool call"}}
+			return errCopilotRepeatedTool
 		}
 		return copilotResponseError(data)
 	}
 	output, err := helps.ReadFusionOutput(ctx, resp.Body, prepared.route.Format, stream, check)
 	if err != nil {
-		return nil, helps.FusionOutput{}, err
+		return nil, output, err
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(output.Body))
 	return resp, output, nil
@@ -75,7 +79,7 @@ func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliprox
 	resp, draft, err := e.sendFusionPhase(ctx, auth, opts, &prepared, reporter, stream, isDraft)
 	if !isDraft {
 		if err != nil {
-			reporter.PublishFailure(ctx, err)
+			publishCopilotPhase(ctx, prepared.route.Format, stream, draft, reporter, err)
 			if prepared.auto.Step().Role == "repair" {
 				err = failedCopilotRepair(ctx, err)
 			}
@@ -83,26 +87,27 @@ func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliprox
 		return prepared, resp, reporter, err
 	}
 	plan := prepared.auto
-	if err != nil {
-		reporter.PublishFailure(ctx, err)
+	reporter.MarkUpstreamComplete()
+	publishDraft := func(additional bool, phaseErr error) {
+		if additional {
+			reporter.MarkAdditionalHomeUsage()
+		}
+		publishCopilotPhase(ctx, prepared.route.Format, stream, draft, reporter, phaseErr)
 	}
-	if ctx.Err() != nil {
-		return prepared, nil, nil, ctx.Err()
+	if errCtx := ctx.Err(); errCtx != nil {
+		publishDraft(false, errCtx)
+		return prepared, nil, nil, errCtx
 	}
 	pattern := plan.Pattern()
 	if err != nil {
 		var stopped copilotPhaseError
 		if errors.As(err, &stopped) {
+			publishDraft(false, err)
 			return prepared, nil, nil, err
 		}
 		var status x.StatusError
-		if errors.As(err, &status) {
-			switch status.StatusCode() {
-			case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
-				return prepared, nil, nil, err
-			}
-		}
-		if pattern != "cascade" {
+		if pattern != "cascade" || (errors.As(err, &status) && copilot.IsCredentialStatus(status.StatusCode())) {
+			publishDraft(false, err)
 			return prepared, nil, nil, err
 		}
 	}
@@ -151,16 +156,19 @@ func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliprox
 	if err != nil {
 		failure = "primary_call_failed"
 	} else {
-		verdict, err = e.reviewFusion(ctx, auth, req, opts, plan, review)
-		if err != nil {
+		var errReview error
+		verdict, errReview = e.reviewFusion(ctx, auth, req, opts, plan, review)
+		if errReview != nil {
 			failure = "judge_call_failed"
 		}
 	}
 	if errCtx := ctx.Err(); errCtx != nil {
+		publishDraft(false, errCtx)
 		return prepared, nil, nil, errCtx
 	}
 	handoff, errHandoff := review.Handoff(pattern, verdict, failure)
 	if errHandoff != nil {
+		publishDraft(false, errHandoff)
 		return prepared, nil, nil, errHandoff
 	}
 	if handoff == "" {
@@ -173,21 +181,35 @@ func (e *CopilotExecutor) openCopilotResponse(ctx context.Context, auth *cliprox
 		if pattern == "critique" && ctx.Err() == nil {
 			return prepared, resp, reporter, nil
 		}
-		return next, nil, nil, failedCopilotRepair(ctx, errPrep)
+		repairErr := failedCopilotRepair(ctx, errPrep)
+		publishDraft(false, repairErr)
+		return next, nil, nil, repairErr
 	}
 	finalReporter := e.copilotUsageReporter(ctx, auth, req.Model, next)
-	// A failed revision keeps the completed draft, including late stream failures.
-	nextResp, _, errFinal := e.sendFusionPhase(ctx, auth, opts, &next, finalReporter, stream, pattern == "critique")
-	if errFinal != nil && pattern == "critique" && ctx.Err() == nil {
-		finalReporter.PublishFailure(ctx, errFinal)
+	// Buffer revisions and handoffs with draft tools before exposing any SSE.
+	nextResp, finalOutput, errFinal := e.sendFusionPhase(ctx, auth, opts, &next, finalReporter, stream, pattern == "critique" || draftMessages > 0)
+	if errFinal == nil && draftMessages > 0 && finalOutput.RepeatsDraftTool(next.body, next.route.Format, stream) {
+		// A new call ID does not make an already completed draft action safe
+		// to execute twice. The final inference still incurred real usage.
+		closeCopilotResponse(nextResp.Body)
+		nextResp = nil
+		if err == nil && strings.TrimSpace(draft.Text) != "" && ctx.Err() == nil {
+			finalReporter.MarkAdditionalHomeUsage()
+			publishCopilotPhase(ctx, next.route.Format, stream, finalOutput, finalReporter, nil)
+			log.WithField("reason", "repeated_draft_action").Debug("Copilot Fusion kept the draft")
+			return prepared, resp, reporter, nil
+		}
+		errFinal = errCopilotRepeatedTool
+	} else if errFinal != nil && pattern == "critique" && ctx.Err() == nil {
+		finalReporter.MarkAdditionalHomeUsage()
+		publishCopilotPhase(ctx, next.route.Format, stream, finalOutput, finalReporter, errFinal)
 		log.WithField("reason", "revision_failed").Debug("Copilot Fusion kept the draft")
 		return prepared, resp, reporter, nil
 	}
-	if draft.Body != nil {
-		publishCopilotPhase(ctx, prepared.route.Format, stream, draft, reporter)
-	}
+	// The delivered or terminal phase is primary. Earlier inference is still billable.
+	publishDraft(true, err)
 	if errFinal != nil {
-		finalReporter.PublishFailure(ctx, errFinal)
+		publishCopilotPhase(ctx, next.route.Format, stream, finalOutput, finalReporter, errFinal)
 		if pattern == "cascade" {
 			errFinal = failedCopilotRepair(ctx, errFinal)
 		}
@@ -211,6 +233,7 @@ func (e *CopilotExecutor) reviewFusion(ctx context.Context, auth *cliproxyauth.A
 		return "", err
 	}
 	reporter := e.copilotUsageReporter(ctx, auth, req.Model, prepared)
+	reporter.MarkAdditionalHomeUsage()
 	res, err := e.send(ctx, auth, opts, &prepared, reporter)
 	if err != nil {
 		reporter.PublishFailure(ctx, err)
@@ -218,28 +241,33 @@ func (e *CopilotExecutor) reviewFusion(ctx context.Context, auth *cliproxyauth.A
 	}
 	defer closeCopilotResponse(res.Body)
 	output, err := helps.ReadFusionOutput(ctx, res.Body, prepared.route.Format, false, copilotResponseError)
+	publishCopilotPhase(ctx, prepared.route.Format, false, output, reporter, err)
 	if err != nil {
-		reporter.PublishFailure(ctx, err)
 		return "", err
 	}
-	publishCopilotPhase(ctx, prepared.route.Format, false, output, reporter)
 	if output.Tools {
 		return "", nil
 	}
 	return output.Text, nil
 }
 
-func publishCopilotPhase(ctx context.Context, format translator.Format, stream bool, output helps.FusionOutput, reporter *helps.UsageReporter) {
+func publishCopilotPhase(ctx context.Context, format translator.Format, stream bool, output helps.FusionOutput, reporter *helps.UsageReporter, err error) {
 	if stream {
-		if !output.Usage.Publish(ctx, reporter) {
+		if err != nil {
+			output.Usage.PublishFailure(ctx, reporter, err)
+		} else if !output.Usage.Publish(ctx, reporter) {
 			reporter.EnsurePublished(ctx)
 		}
 		return
 	}
 	reporter.ObserveResponseModel(output.Body)
+	detail := helps.ParseOpenAIUsage(output.Body)
 	if format == translator.FormatClaude {
-		reporter.Publish(ctx, helps.ParseClaudeUsage(output.Body))
+		detail = helps.ParseClaudeUsage(output.Body)
+	}
+	if err != nil {
+		reporter.PublishFailureWithDetail(ctx, detail, err)
 	} else {
-		reporter.Publish(ctx, helps.ParseOpenAIUsage(output.Body))
+		reporter.Publish(ctx, detail)
 	}
 }

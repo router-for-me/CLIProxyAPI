@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -384,9 +386,14 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 
 // A provider may bind opaque tool or response IDs to their originating
 // credential. Resolve that binding before the normal availability checks.
-func (m *Manager) withContinuationAuth(providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
+func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
 	if pinnedAuthIDFromMetadata(opts.Metadata) != "" {
 		return opts
+	}
+	homeMode := m.HomeEnabled()
+	if homeMode && slices.Contains(providers, "home") && !slices.Contains(providers, copilot.Provider) {
+		// Home resolves the provider at dispatch time, after continuation pinning.
+		providers = append(slices.Clone(providers), copilot.Provider)
 	}
 	for _, provider := range providers {
 		exec, _ := m.Executor(provider)
@@ -396,11 +403,12 @@ func (m *Manager) withContinuationAuth(providers []string, req cliproxyexecutor.
 		if !ok {
 			continue
 		}
-		if owner := router.ContinuationAuth(req, opts); owner != "" {
+		lookupOpts := opts
+		if homeMode && provider == copilot.Provider {
+			setHomeCopilotCallerScope(ctx, &lookupOpts)
+		}
+		if owner := router.ContinuationAuth(req, lookupOpts); owner != "" {
 			opts.Metadata = cloneRequestMetadata(opts.Metadata)
-			if opts.Metadata == nil {
-				opts.Metadata = make(map[string]any)
-			}
 			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
 			return opts
 		}
@@ -429,7 +437,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	opts = m.withContinuationAuth(normalized, req, opts)
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
@@ -619,7 +627,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	opts = m.withContinuationAuth(normalized, req, opts)
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -708,7 +716,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	opts = m.withContinuationAuth(normalized, req, opts)
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread
@@ -1134,6 +1142,9 @@ func isRequestTerminatedError(err error) bool {
 
 // prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
 func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	if _, fromHome := opts.ExecutionLifecycle.(*HomeDispatchSelection); fromHome && provider == copilot.Provider {
+		setHomeCopilotCallerScope(ctx, &opts)
+	}
 	if planner, ok := executor.(interface {
 		PlanRequestRoute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options, bool) (cliproxyexecutor.Options, error)
 	}); ok {
