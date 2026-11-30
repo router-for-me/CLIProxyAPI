@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +109,9 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
+	}
+	if endpoint := openAICompatRawEndpointPath(opts); endpoint != "" {
+		return e.executeRawEndpoint(ctx, auth, req, opts, endpoint)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
@@ -359,6 +363,219 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	return resp, nil
 }
 
+// openAICompatNativeV1Endpoints lists the /v1/<endpoint> routes owned by core
+// (translated natively or served by dedicated handlers). A path equal to one of
+// these, or nested below one (e.g. videos/:id), is never raw passthrough.
+var openAICompatNativeV1Endpoints = []string{
+	"chat/completions",
+	"completions",
+	"responses",
+	"responses/compact",
+	"messages",
+	"messages/count_tokens",
+	"interactions",
+	"images/generations",
+	"images/edits",
+	"videos",
+	"videos/generations",
+	"videos/edits",
+	"videos/extensions",
+	"audio/speech",
+	"tts",
+	"alpha/search",
+	"live",
+}
+
+// openAICompatRawEndpointPath returns the upstream endpoint (relative to the
+// provider base-url) for a caller-supplied request path, or "" when the request
+// must take the normal path. Raw handling is opt-in: only paths under "/v1/"
+// that are not natively owned endpoints qualify, and the derived endpoint must
+// be a clean path that cannot alter the base-url host. The "/v1" prefix is
+// stripped, so "/v1/embeddings" maps to "/embeddings".
+func openAICompatRawEndpointPath(opts cliproxyexecutor.Options) string {
+	if openAICompatImageEndpointPath(opts) != "" {
+		return ""
+	}
+	path := helps.PayloadRequestPath(opts)
+	if path == "" {
+		return ""
+	}
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	path = strings.TrimRight(path, "/")
+	if !strings.HasPrefix(path, "/v1/") {
+		return ""
+	}
+	endpoint := strings.TrimPrefix(path, "/v1")
+	rest := strings.TrimPrefix(endpoint, "/")
+	if rest == "" {
+		return ""
+	}
+	for _, native := range openAICompatNativeV1Endpoints {
+		if rest == native || strings.HasPrefix(rest, native+"/") {
+			return ""
+		}
+	}
+	if !openAICompatSafeEndpoint(endpoint) {
+		return ""
+	}
+	return endpoint
+}
+
+// openAICompatSafeEndpoint reports whether endpoint is a clean absolute path
+// that cannot change the host, scheme or path root when appended to a base URL.
+func openAICompatSafeEndpoint(endpoint string) bool {
+	if !strings.HasPrefix(endpoint, "/") {
+		return false
+	}
+	if strings.ContainsAny(endpoint, "@%\\") || strings.Contains(endpoint, "..") || strings.Contains(endpoint, "//") {
+		return false
+	}
+	for i := 0; i < len(endpoint); i++ {
+		if endpoint[i] < 0x20 || endpoint[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyOpenAICompatRawURL ensures the final request URL keeps the base URL's
+// scheme and host, so credentials are never sent to another origin.
+func verifyOpenAICompatRawURL(baseURL, finalURL string) error {
+	base, err := neturl.Parse(baseURL)
+	if err != nil {
+		return fmt.Errorf("invalid provider baseURL")
+	}
+	final, err := neturl.Parse(finalURL)
+	if err != nil {
+		return fmt.Errorf("invalid upstream request path")
+	}
+	if final.Scheme != base.Scheme || final.Host != base.Host || final.User != nil {
+		return fmt.Errorf("upstream request path escapes provider baseURL")
+	}
+	return nil
+}
+
+// openAICompatRawResolveModel rewrites only the top-level "model" string of a
+// JSON object body to the resolved upstream model id (alias resolution, not
+// protocol translation). Bodies that are not JSON objects, or have no string
+// "model" field, are returned unchanged.
+func openAICompatRawResolveModel(payload []byte, baseModel string) []byte {
+	baseModel = strings.TrimSpace(baseModel)
+	if baseModel == "" {
+		return payload
+	}
+	trimmed := bytes.TrimLeft(payload, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return payload
+	}
+	current := ojson.GetBytes(payload, "model")
+	if current.Type != ojson.String || current.String() == baseModel {
+		return payload
+	}
+	doc := ojson.NewDoc(payload)
+	if !helps.SetStringIfDifferentDoc(doc, "model", baseModel) {
+		return payload
+	}
+	return doc.Bytes()
+}
+
+// executeRawEndpoint proxies a caller-supplied upstream path verbatim: the
+// payload is sent unchanged apart from resolving the top-level model alias to
+// the upstream model id, and the upstream response is returned unchanged. No
+// request/response translation and no chat-specific payload rewrites apply.
+func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, endpoint string) (resp cliproxyexecutor.Response, err error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+
+	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	defer reporter.TrackFailure(ctx, &err)
+
+	baseURL, apiKey := e.resolveCredentials(auth)
+	if baseURL == "" {
+		err = statusErr{code: http.StatusUnauthorized, msg: "missing provider baseURL"}
+		return resp, err
+	}
+
+	payload := openAICompatRawResolveModel(req.Payload, baseModel)
+
+	url := strings.TrimSuffix(baseURL, "/") + endpoint
+	if errURL := verifyOpenAICompatRawURL(baseURL, url); errURL != nil {
+		err = statusErr{code: http.StatusBadRequest, msg: errURL.Error()}
+		return resp, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return resp, err
+	}
+	if len(opts.Query) > 0 {
+		httpReq.URL.RawQuery = opts.Query.Encode()
+	}
+	contentType := strings.TrimSpace(opts.Headers.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	ensureOpenAICompatUserAgent(httpReq, opts.Headers)
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
+	var authID, authLabel, authType, authValue string
+	if auth != nil {
+		authID = auth.ID
+		authLabel = auth.Label
+		authType, authValue = auth.AccountInfo()
+	}
+	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+		URL:       httpReq.URL.String(),
+		Method:    http.MethodPost,
+		Headers:   httpReq.Header.Clone(),
+		Body:      payload,
+		Provider:  e.Identifier(),
+		AuthID:    authID,
+		AuthLabel: authLabel,
+		AuthType:  authType,
+		AuthValue: authValue,
+	})
+
+	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpResp, err := httpClient.Do(httpReq)
+	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return resp, err
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("openai compat executor: close response body error: %v", errClose)
+		}
+	}()
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+
+	body, errRead := io.ReadAll(httpResp.Body)
+	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
+	if errRead != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+		err = errRead
+		return resp, err
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
+		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, body)
+		return resp, err
+	}
+
+	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	reporter.EnsurePublished(ctx)
+	resp = cliproxyexecutor.Response{Payload: body, Headers: httpResp.Header.Clone()}
+	return resp, nil
+}
+
 func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "Decisions does not support streaming"}
@@ -366,6 +583,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
+	}
+	if endpoint := openAICompatRawEndpointPath(opts); endpoint != "" {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming is not supported on " + helps.PayloadRequestPath(opts)}
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
