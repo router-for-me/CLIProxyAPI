@@ -489,18 +489,21 @@ func IsAntigravityPromptCacheKeepaliveDoc(doc *ojson.Doc) bool {
 	return gotLabels && isAntigravityKeepaliveLabelsObject(topLabels)
 }
 
-// ApplyAntigravityAgentEnvelope correlates request and label IDs within the active credential-scoped session.
-func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string) {
-	ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, modelEnum, false)
-}
-
 // ApplyAntigravityAgentEnvelopeWithOptions correlates request and label IDs within the
 // active credential-scoped session, remapping foreign native cascade/trajectory IDs on
 // cross-account failover and enforcing request.sessionId == HashAntigravitySessionID(effectiveCascade).
 func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover bool) {
+	ApplyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover)
+}
+
+// ApplyAntigravityAgentEnvelope correlates request and label IDs within the active
+// credential-scoped session, remapping foreign native cascade/trajectory IDs on
+// cross-account failover and enforcing request.sessionId == HashAntigravitySessionID(effectiveCascade).
+func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailoverOpt ...bool) {
 	if doc == nil {
 		return
 	}
+	forceFailover := len(forceFailoverOpt) > 0 && forceFailoverOpt[0]
 	// Ensure duplicate object keys (e.g. duplicate request or duplicate
 	// cascade_id inside labels) are collapsed before reading or mutating fields.
 	DeduplicateAntigravityPayloadObjectKeysDoc(doc)
@@ -636,9 +639,8 @@ func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth
 		session.lastMillis = stamp
 		if incomingUsedClaude || isAnthropic {
 			session.usedClaude = true
-			session.usedClaudeConservative = true
 		}
-		if incomingUsedClaudeConservative {
+		if incomingUsedClaudeConservative || session.usedClaude {
 			session.usedClaudeConservative = true
 		} else if !session.conservativeKnown && !hasIncomingConservative && hasPriorModelTurn {
 			// Legacy multi-turn history arriving cold without used_claude_conservative
@@ -930,6 +932,45 @@ func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth
 	sanitizeAntigravityAgentLabelsDoc(doc)
 }
 
+// isForbiddenAntigravityAgentLabelKey reports whether key is a Hub 2.36.0
+// internal remote-control or event-time telemetry label that must be scrubbed
+// from client-supplied request.labels before outbound emission.
+func isForbiddenAntigravityAgentLabelKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "via_remote_control",
+		"remote_control_transport",
+		"remote_control_user_agent",
+		"client_event_time_ms":
+		return true
+	default:
+		return false
+	}
+}
+
+// ScrubAntigravityForbiddenLabelsDoc removes Hub 2.36.0 forbidden internal
+// telemetry labels from request.labels on non-agent requests before
+// FinalizePayloadDoc.
+func ScrubAntigravityForbiddenLabelsDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	labels := doc.Get("request.labels")
+	if !labels.IsObject() {
+		return
+	}
+	var dropKeys []string
+	labels.ForEach(func(key, _ ojson.Result) bool {
+		if isForbiddenAntigravityAgentLabelKey(key.Str) {
+			dropKeys = append(dropKeys, key.Str)
+		}
+		return true
+	})
+	for _, key := range dropKeys {
+		log.Debugf("antigravity agent envelope: dropping forbidden internal telemetry label %q", key)
+		_ = doc.Delete("request.labels." + ojson.Escape(key))
+	}
+}
+
 func sanitizeAntigravityAgentLabelsDoc(doc *ojson.Doc) {
 	if doc == nil {
 		return
@@ -944,7 +985,7 @@ func sanitizeAntigravityAgentLabelsDoc(doc *ojson.Doc) {
 	}
 	var cleanVals []sanitizedValue
 	labels.ForEach(func(key, value ojson.Result) bool {
-		if strings.Contains(key.Str, ":") {
+		if strings.Contains(key.Str, ":") || isForbiddenAntigravityAgentLabelKey(key.Str) {
 			dropKeys = append(dropKeys, key.Str)
 			return true
 		}
@@ -961,7 +1002,11 @@ func sanitizeAntigravityAgentLabelsDoc(doc *ojson.Doc) {
 		return true
 	})
 	for _, key := range dropKeys {
-		log.Debugf("antigravity agent envelope: dropping label with invalid colon key %q", key)
+		if isForbiddenAntigravityAgentLabelKey(key) {
+			log.Debugf("antigravity agent envelope: dropping forbidden internal telemetry label %q", key)
+		} else {
+			log.Debugf("antigravity agent envelope: dropping label with invalid colon key %q", key)
+		}
 		_ = doc.Delete("request.labels." + ojson.Escape(key))
 	}
 	for _, item := range cleanVals {

@@ -300,6 +300,28 @@ func antigravityCreditsHintKey(authID string, scope ...string) string {
 	return base + ":" + strings.ReplaceAll(scope[0], ":", "-")
 }
 
+// IsAntigravityAnthropicModel reports whether model identifies an Anthropic
+// model in Antigravity Hub 2.36.0 (claude, fable-*, opus-*, sonnet-*, haiku-*).
+func IsAntigravityAnthropicModel(model string) bool {
+	base := strings.ToLower(strings.TrimSpace(model))
+	if base == "" {
+		return false
+	}
+	if strings.Contains(base, "claude") ||
+		strings.HasPrefix(base, "anthropic/") ||
+		strings.Contains(base, "/anthropic/") {
+		return true
+	}
+	name := base
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		name = base[idx+1:]
+	}
+	return strings.HasPrefix(name, "fable-") ||
+		strings.HasPrefix(name, "opus-") ||
+		strings.HasPrefix(name, "sonnet-") ||
+		strings.HasPrefix(name, "haiku-")
+}
+
 func antigravityCreditsAvailableForModel(auth *Auth, model string) bool {
 	if auth == nil {
 		return false
@@ -307,7 +329,7 @@ func antigravityCreditsAvailableForModel(auth *Auth, model string) bool {
 	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return false
 	}
-	if !strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude") {
+	if !IsAntigravityAnthropicModel(model) {
 		return false
 	}
 	hint, ok := GetAntigravityCreditsHintForAuth(auth)

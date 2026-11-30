@@ -2,6 +2,7 @@ package auth
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -196,6 +197,183 @@ func TestCrossRepoAlignmentHomeKVCapabilityFields(t *testing.T) {
 				sel := SelectAntigravityModel(t.Context(), auth, "gemini-3.1-pro-high", "", nil)
 				if !sel.MidConversationDeveloperInstructions || sel.ModelThinkingLevel != "max" {
 					t.Fatalf("SelectAntigravityModel() midConv=%v level=%q, want (true, max)", sel.MidConversationDeveloperInstructions, sel.ModelThinkingLevel)
+				}
+			})
+		}
+	})
+}
+
+func TestAntigravityModelCatalogCapabilitiesFullRoundTrip(t *testing.T) {
+	t.Run("Home KV snapshot parses adaptive/thoughtCirculation/deferredToolLoading/tieredModelIds in camelCase and snake_case", func(t *testing.T) {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Fatal(errShutdown)
+		}
+		if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "home-full-caps.db")); errConfigure != nil {
+			t.Fatal(errConfigure)
+		}
+		t.Cleanup(func() {
+			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+				t.Error(errShutdown)
+			}
+		})
+
+		client, active, errClient := kvstore.CurrentKVClient()
+		if errClient != nil || !active {
+			t.Fatalf("CurrentKVClient() active=%v err=%v", active, errClient)
+		}
+
+		homeScope := strings.Repeat("c", 64)
+		for _, tc := range []struct {
+			name    string
+			authID  string
+			payload string
+		}{
+			{
+				name:   "camelCase",
+				authID: "home-full-caps-camel",
+				payload: `{
+					"scope": "` + homeScope + `",
+					"models": {
+						"gemini-3.1-pro-high": "MODEL_PLACEHOLDER_M37"
+					},
+					"adaptiveThinkingModelIds": ["Gemini-3.1-Pro-High"],
+					"thoughtCirculationModelIds": ["gemini-3.1-pro-high"],
+					"deferredToolLoadingModelIds": ["GEMINI-3.1-PRO-HIGH"],
+					"tieredModelIds": {
+						"flashLite": ["gemini-3.1-flash-lite"],
+						"flash": ["gemini-3-flash"],
+						"pro": ["gemini-3.1-pro-high"]
+					}
+				}`,
+			},
+			{
+				name:   "snake_case",
+				authID: "home-full-caps-snake",
+				payload: `{
+					"scope": "` + homeScope + `",
+					"models": {
+						"gemini-3.1-pro-high": "MODEL_PLACEHOLDER_M37"
+					},
+					"adaptive_thinking_model_ids": {"gemini-3.1-pro-high": true},
+					"thought_circulation_model_ids": {"gemini-3.1-pro-high": true},
+					"deferred_tool_loading_model_ids": {"gemini-3.1-pro-high": true},
+					"tiered_model_ids": {
+						"flash_lite": ["gemini-3.1-flash-lite"],
+						"flash": ["gemini-3-flash"],
+						"pro": ["gemini-3.1-pro-high"]
+					}
+				}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				auth := &Auth{
+					ID:       tc.authID,
+					Provider: "antigravity",
+					Attributes: map[string]string{
+						AntigravityModelEnumHomeScopeAttribute: homeScope,
+					},
+					Metadata: map[string]any{"refresh_token": "rt-" + tc.authID},
+				}
+				key := antigravityModelEnumHomeKey + kvstore.HashKeyPart(auth.ID) + ":" + homeScope
+				if written, errSet := client.KVSet(t.Context(), key, []byte(tc.payload), kvstore.KVSetOptions{PX: time.Minute}); errSet != nil || !written {
+					t.Fatalf("KVSet() = (%v, %v), want (true, nil)", written, errSet)
+				}
+
+				caps, okCaps := LookupAntigravityModelCapabilities(t.Context(), auth)
+				if !okCaps {
+					t.Fatal("LookupAntigravityModelCapabilities() ok = false, want true")
+				}
+				if _, ok := caps.AdaptiveThinkingModelIDs["gemini-3.1-pro-high"]; !ok {
+					t.Fatalf("AdaptiveThinkingModelIDs = %v, want gemini-3.1-pro-high", caps.AdaptiveThinkingModelIDs)
+				}
+				if _, ok := caps.ThoughtCirculationModelIDs["gemini-3.1-pro-high"]; !ok {
+					t.Fatalf("ThoughtCirculationModelIDs = %v, want gemini-3.1-pro-high", caps.ThoughtCirculationModelIDs)
+				}
+				if _, ok := caps.DeferredToolLoadingModelIDs["gemini-3.1-pro-high"]; !ok {
+					t.Fatalf("DeferredToolLoadingModelIDs = %v, want gemini-3.1-pro-high", caps.DeferredToolLoadingModelIDs)
+				}
+				if caps.TieredModelIDs == nil ||
+					!slices.Equal(caps.TieredModelIDs.FlashLite, []string{"gemini-3.1-flash-lite"}) ||
+					!slices.Equal(caps.TieredModelIDs.Flash, []string{"gemini-3-flash"}) ||
+					!slices.Equal(caps.TieredModelIDs.Pro, []string{"gemini-3.1-pro-high"}) {
+					t.Fatalf("TieredModelIDs = %#v, want populated flashLite/flash/pro", caps.TieredModelIDs)
+				}
+
+				sel := SelectAntigravityModel(t.Context(), auth, "gemini-3.1-pro-high", "", nil)
+				if !sel.AdaptiveThinking || !sel.ThoughtCirculation || !sel.DeferredToolLoading {
+					t.Fatalf("SelectAntigravityModel() flags adaptive=%v thoughtCirc=%v deferred=%v, want all true",
+						sel.AdaptiveThinking, sel.ThoughtCirculation, sel.DeferredToolLoading)
+				}
+				if sel.TieredModelIDs == nil || !slices.Equal(sel.TieredModelIDs.Pro, []string{"gemini-3.1-pro-high"}) {
+					t.Fatalf("sel.TieredModelIDs = %#v, want pro=[gemini-3.1-pro-high]", sel.TieredModelIDs)
+				}
+			})
+		}
+	})
+
+	t.Run("StoreAntigravityModelCatalogWithCapabilities round-trips all fields in memory and local-kv", func(t *testing.T) {
+		for _, mode := range []string{"memory", "local-kv"} {
+			t.Run(mode, func(t *testing.T) {
+				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+					t.Fatal(errShutdown)
+				}
+				if mode == "local-kv" {
+					if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "local-full-caps.db")); errConfigure != nil {
+						t.Fatal(errConfigure)
+					}
+				}
+				t.Cleanup(func() {
+					if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+						t.Error(errShutdown)
+					}
+				})
+
+				manager := NewManager(nil, nil, nil)
+				auth, errReg := manager.Register(t.Context(), &Auth{
+					ID:       "local-full-caps-" + mode,
+					Provider: "antigravity",
+					Metadata: map[string]any{"refresh_token": "rt-local-full-caps-" + mode},
+				})
+				if errReg != nil {
+					t.Fatalf("Register() error = %v", errReg)
+				}
+				stored := manager.StoreAntigravityModelCatalogWithCapabilities(
+					t.Context(),
+					auth,
+					map[string]string{"gemini-3.1-pro-high": "MODEL_PLACEHOLDER_M37"},
+					nil, nil, nil, nil, nil,
+					&AntigravityModelCatalogCapabilities{
+						AdaptiveThinkingModelIDs:    map[string]struct{}{"Gemini-3.1-Pro-High": {}},
+						ThoughtCirculationModelIDs:  map[string]struct{}{"Gemini-3.1-Pro-High": {}},
+						DeferredToolLoadingModelIDs: map[string]struct{}{"Gemini-3.1-Pro-High": {}},
+						TieredModelIDs: &AntigravityTieredModelConfig{
+							FlashLite: []string{"Gemini-3.1-Flash-Lite"},
+							Flash:     []string{"Gemini-3-Flash"},
+							Pro:       []string{"Gemini-3.1-Pro-High"},
+						},
+					},
+				)
+				if !stored {
+					t.Fatal("StoreAntigravityModelCatalogWithCapabilities() = false, want true")
+				}
+				caps, okCaps := manager.LookupAntigravityModelCapabilities(t.Context(), auth)
+				if !okCaps {
+					t.Fatal("LookupAntigravityModelCapabilities() ok = false, want true")
+				}
+				if _, ok := caps.AdaptiveThinkingModelIDs["gemini-3.1-pro-high"]; !ok {
+					t.Fatalf("AdaptiveThinkingModelIDs = %v", caps.AdaptiveThinkingModelIDs)
+				}
+				if _, ok := caps.ThoughtCirculationModelIDs["gemini-3.1-pro-high"]; !ok {
+					t.Fatalf("ThoughtCirculationModelIDs = %v", caps.ThoughtCirculationModelIDs)
+				}
+				if _, ok := caps.DeferredToolLoadingModelIDs["gemini-3.1-pro-high"]; !ok {
+					t.Fatalf("DeferredToolLoadingModelIDs = %v", caps.DeferredToolLoadingModelIDs)
+				}
+				if caps.TieredModelIDs == nil ||
+					!slices.Equal(caps.TieredModelIDs.FlashLite, []string{"gemini-3.1-flash-lite"}) ||
+					!slices.Equal(caps.TieredModelIDs.Flash, []string{"gemini-3-flash"}) ||
+					!slices.Equal(caps.TieredModelIDs.Pro, []string{"gemini-3.1-pro-high"}) {
+					t.Fatalf("TieredModelIDs = %#v", caps.TieredModelIDs)
 				}
 			})
 		}

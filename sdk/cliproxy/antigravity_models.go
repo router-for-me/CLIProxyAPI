@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -49,11 +50,19 @@ const (
 	antigravityAICodeTokenRefreshBuffer    = 5 * time.Minute
 	antigravityAICodeTokenRequestTimeout   = 30 * time.Second
 	antigravityAICodeTokenMaxResponseBytes = 64 << 10
+	antigravityAICodeMaxExpiresInSeconds   = 24 * 60 * 60
 	antigravityAICodeProbeCacheCapacity    = 4096
-	antigravityAICodeFlagUseFetchLicenses  = "use-aicode-fetch-licenses"
+	antigravityAICodeFlagUseFetchLicenses  = coreauth.AntigravityAICodeFlagUseFetchLicenses
 )
 
 type antigravityProbeStatus = sdkauth.AntigravityProbeStatus
+
+type antigravityModelCapabilityProbeResult struct {
+	hints                antigravityModelCapabilityHints
+	status               antigravityProbeStatus
+	broadBearerAuthError bool
+	aicodeAuthError      bool
+}
 
 const (
 	antigravityProbeStatusSuccess        = sdkauth.AntigravityProbeStatusSuccess
@@ -650,6 +659,7 @@ const (
 	antigravityAICodeProbeSkipped antigravityAICodeProbeOutcome = iota
 	antigravityAICodeProbeSuccess
 	antigravityAICodeProbeTransientError
+	antigravityAICodeProbeAuthError
 	antigravityAICodeProbeScopeCooldown
 	antigravityAICodeProbeLocationNotEligible
 	antigravityAICodeProbeBackendPermissionDenied
@@ -683,20 +693,27 @@ var (
 	antigravityAICodeTokenEndpoint   = antigravity.TokenEndpoint
 	antigravityAICodeProdEndpoint    = antigravity.AICodeAPIEndpoint
 	antigravityAICodePreprodEndpoint = antigravity.AICodePreprodAPIEndpoint
+	antigravityAICodeTokenCacheMu    sync.Mutex
 	antigravityAICodeTokenCache      = helps.NewBoundedLRU[string, antigravityAICodeProbeTokenEntry](antigravityAICodeProbeCacheCapacity)
-	antigravityAICodeTokenGroup      singleflight.Group
+	antigravityAICodeTokenGroup      atomic.Pointer[singleflight.Group]
+	// antigravityAICodeTokenFlightRegisteredHook is an optional test-only callback
+	// invoked right after a caller synchronously registers onto antigravityAICodeTokenGroup.
+	antigravityAICodeTokenFlightRegisteredHook func(credKey string)
 )
 
 func init() {
+	antigravityAICodeTokenGroup.Store(&singleflight.Group{})
 	helps.RegisterAntigravityAICodeScopeEvictionHook(func(key string) {
-		antigravityAICodeTokenCache.Delete(key)
+		evictAntigravityAICodeToken(key)
 	})
 }
 
 func resetAntigravityAICodeProbeCaches() {
+	antigravityAICodeTokenCacheMu.Lock()
 	antigravityAICodeTokenCache.Purge()
+	antigravityAICodeTokenCacheMu.Unlock()
 	helps.ResetAntigravityAICodeScopeCooldown()
-	antigravityAICodeTokenGroup = singleflight.Group{}
+	antigravityAICodeTokenGroup.Store(&singleflight.Group{})
 }
 
 type antigravityModelCapabilityHints struct {
@@ -708,8 +725,12 @@ type antigravityModelCapabilityHints struct {
 	thinkingWebSearch                            map[string]bool
 	deprecatedModelReroutes                      map[string]string
 	deprecatedModelEnums                         map[string]string
+	adaptiveThinkingModelIDs                     map[string]struct{}
+	thoughtCirculationModelIDs                   map[string]struct{}
+	deferredToolLoadingModelIDs                  map[string]struct{}
 	midConversationDeveloperInstructionsModelIDs map[string]struct{}
 	modelThinkingLevels                          map[string]string
+	tieredModelIDs                               *sdkauth.AntigravityTieredModelConfig
 	aicodeExperiences                            map[string]string
 	aicodeSurfaceConfig                          *sdkauth.AICodeSurfaceConfig
 	aicodeUserTier                               string
@@ -741,12 +762,16 @@ func stripAntigravityAICodeMetadata(hints *antigravityModelCapabilityHints) {
 
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
-		WebSearchModelIDs:       maps.Clone(h.WebSearchModelIDs),
-		ModelIDs:                maps.Clone(h.ModelIDs),
-		deprecatedModelReroutes: maps.Clone(h.deprecatedModelReroutes),
-		deprecatedModelEnums:    maps.Clone(h.deprecatedModelEnums),
+		WebSearchModelIDs:                            maps.Clone(h.WebSearchModelIDs),
+		ModelIDs:                                     maps.Clone(h.ModelIDs),
+		deprecatedModelReroutes:                      maps.Clone(h.deprecatedModelReroutes),
+		deprecatedModelEnums:                         maps.Clone(h.deprecatedModelEnums),
+		adaptiveThinkingModelIDs:                     maps.Clone(h.adaptiveThinkingModelIDs),
+		thoughtCirculationModelIDs:                   maps.Clone(h.thoughtCirculationModelIDs),
+		deferredToolLoadingModelIDs:                  maps.Clone(h.deferredToolLoadingModelIDs),
 		midConversationDeveloperInstructionsModelIDs: maps.Clone(h.midConversationDeveloperInstructionsModelIDs),
 		modelThinkingLevels:                          maps.Clone(h.modelThinkingLevels),
+		tieredModelIDs:                               h.tieredModelIDs.Clone(),
 		aicodeExperiences:                            maps.Clone(h.aicodeExperiences),
 		aicodeSurfaceConfig:                          h.aicodeSurfaceConfig.Clone(),
 		aicodeUserTier:                               strings.Clone(h.aicodeUserTier),
@@ -1105,12 +1130,16 @@ func (s *Service) persistAntigravityCapabilityHints(ctx context.Context, auth *c
 
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
-		ModelIDs:                hints.ModelIDs,
-		WebSearchModelIDs:       hints.WebSearchModelIDs,
-		DeprecatedModelReroutes: hints.deprecatedModelReroutes,
-		DeprecatedModelEnums:    hints.deprecatedModelEnums,
+		ModelIDs:                                     hints.ModelIDs,
+		WebSearchModelIDs:                            hints.WebSearchModelIDs,
+		DeprecatedModelReroutes:                      hints.deprecatedModelReroutes,
+		DeprecatedModelEnums:                         hints.deprecatedModelEnums,
+		AdaptiveThinkingModelIDs:                     hints.adaptiveThinkingModelIDs,
+		ThoughtCirculationModelIDs:                   hints.thoughtCirculationModelIDs,
+		DeferredToolLoadingModelIDs:                  hints.deferredToolLoadingModelIDs,
 		MidConversationDeveloperInstructionsModelIDs: hints.midConversationDeveloperInstructionsModelIDs,
 		ModelThinkingLevels:                          hints.modelThinkingLevels,
+		TieredModelIDs:                               hints.tieredModelIDs,
 		AICodeExperiences:                            hints.aicodeExperiences,
 		AICodeSurfaceConfig:                          hints.aicodeSurfaceConfig,
 		AICodeUserTier:                               hints.aicodeUserTier,
@@ -1130,12 +1159,16 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		return antigravityModelCapabilityHints{}, false
 	}
 	return antigravityModelCapabilityHints{
-		ModelIDs:                hints.ModelIDs,
-		WebSearchModelIDs:       hints.WebSearchModelIDs,
-		deprecatedModelReroutes: hints.DeprecatedModelReroutes,
-		deprecatedModelEnums:    hints.DeprecatedModelEnums,
+		ModelIDs:                                     hints.ModelIDs,
+		WebSearchModelIDs:                            hints.WebSearchModelIDs,
+		deprecatedModelReroutes:                      hints.DeprecatedModelReroutes,
+		deprecatedModelEnums:                         hints.DeprecatedModelEnums,
+		adaptiveThinkingModelIDs:                     hints.AdaptiveThinkingModelIDs,
+		thoughtCirculationModelIDs:                   hints.ThoughtCirculationModelIDs,
+		deferredToolLoadingModelIDs:                  hints.DeferredToolLoadingModelIDs,
 		midConversationDeveloperInstructionsModelIDs: hints.MidConversationDeveloperInstructionsModelIDs,
 		modelThinkingLevels:                          hints.ModelThinkingLevels,
+		tieredModelIDs:                               hints.TieredModelIDs.Clone(),
 		aicodeExperiences:                            hints.AICodeExperiences,
 		aicodeSurfaceConfig:                          hints.AICodeSurfaceConfig,
 		aicodeUserTier:                               hints.AICodeUserTier,
@@ -1303,11 +1336,12 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 		if ctx.Err() != nil || shouldSkipAntigravityModelProbe(probeAuth, antigravityNowFunc()) {
 			return s.cachedAntigravityHintsForKey(auth, effectiveEndpoint, routeFingerprint, cacheKey, aicodeMode), nil
 		}
-		hints, status := s.probeAntigravityModelCapabilityHints(ctx, probeAuth, cfg, aicodeMode, v1internalURLs, proxyURL, accessToken, userAgent, cacheKey, routeFingerprint, snapshotRouteFingerprint)
+		probeResult := s.probeAntigravityModelCapabilityHints(ctx, probeAuth, cfg, aicodeMode, v1internalURLs, proxyURL, accessToken, userAgent, cacheKey, routeFingerprint, snapshotRouteFingerprint)
+		hints, status := probeResult.hints, probeResult.status
 		terminalFailureKey := antigravityTerminalAuthFailureKey(probeAuth, accessToken)
 		terminalAuthError := false
 		terminalAuthID := probeAuth.ID
-		if status == antigravityProbeStatusAuthError {
+		if status == antigravityProbeStatusAuthError && probeResult.broadBearerAuthError {
 			latestAuth := probeAuth
 			if s.coreManager != nil && auth.ID != "" {
 				if currentAuth, exists := s.coreManager.GetByID(auth.ID); exists && currentAuth != nil && currentAuth.RegistrationEpoch == auth.RegistrationEpoch {
@@ -1461,8 +1495,8 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			}
 		case antigravityProbeStatusAuthError:
 			if terminalAuthError && terminalFailureKey != "" {
-				// Refresh grant is terminally rejected and upstream confirmed this access_token
-				// is unauthorized; suppress further probes for this credential+token independent of route metadata.
+				// Refresh grant is terminally rejected and upstream v1internal confirmed this broad
+				// access_token is unauthorized; suppress further probes for this credential+token independent of route metadata.
 				delete(antigravityAuthFailureCache, flightKey)
 				antigravityAuthFailureCache[terminalFailureKey] = antigravityFailureState{
 					failures:    antigravityFailureMaxCount,
@@ -1470,9 +1504,13 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 					terminal:    true,
 					authID:      terminalAuthID,
 				}
-			} else {
-				// 401 unauthorized failures back off longer for the same token while retrying immediately on token refresh.
+			} else if probeResult.broadBearerAuthError {
+				// 401 unauthorized failures on the broad bearer back off longer for the same token while retrying immediately on token refresh.
 				antigravityAuthFailureCache[flightKey] = nextAntigravityAuthErrorFailure(antigravityAuthFailureCache[flightKey], now, rand.Int64N)
+			} else {
+				// AICode-only auth failure while v1internal failed transiently (e.g. HTTP 503):
+				// keep standard transient backoff so the valid broad bearer recovers promptly once v1internal returns 200.
+				antigravityAuthFailureCache[flightKey] = nextAntigravityFailure(antigravityAuthFailureCache[flightKey], now, rand.Int64N)
 			}
 		default:
 			// Missing models (including legacy capability-only responses) and transient errors
@@ -1484,9 +1522,9 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 		if hints.suppressAICodeMetadata && !forceStrictAICodeClear {
 			// Immediately revoke stale AICode metadata (use-jetski-endpoint,
 			// experiences, surfaceConfig, tier, experiment flags) on
-			// LOCATION_NOT_ELIGIBLE or backend 403 even when the v1internal
-			// fallback probe fails (for example HTTP 503), while preserving
-			// any retained v1internal model catalog.
+			// LOCATION_NOT_ELIGIBLE, backend 403, or AICode auth errors even when
+			// v1internal returns partial hints (ModelIDs == nil) or fails transiently
+			// (for example HTTP 503), while preserving any retained v1internal model catalog.
 			stripAntigravityAICodeMetadata(&current.hints)
 			current.hints.aicodeFreshlyValidated = false
 			current.hints.suppressAICodeMetadata = true
@@ -1546,15 +1584,19 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 
 func convertSDKCapabilityHints(hints sdkauth.AntigravityModelCapabilityHints) antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
-		ModelIDs:                hints.ModelIDs,
-		WebSearchModelIDs:       hints.WebSearchModelIDs,
-		modelEnums:              hints.ModelEnums,
-		thinkingGroups:          hints.ThinkingGroups,
-		thinkingWebSearch:       hints.ThinkingWebSearch,
-		deprecatedModelReroutes: hints.DeprecatedModelReroutes,
-		deprecatedModelEnums:    hints.DeprecatedModelEnums,
+		ModelIDs:                    hints.ModelIDs,
+		WebSearchModelIDs:           hints.WebSearchModelIDs,
+		modelEnums:                  hints.ModelEnums,
+		thinkingGroups:              hints.ThinkingGroups,
+		thinkingWebSearch:           hints.ThinkingWebSearch,
+		deprecatedModelReroutes:     hints.DeprecatedModelReroutes,
+		deprecatedModelEnums:        hints.DeprecatedModelEnums,
+		adaptiveThinkingModelIDs:    hints.AdaptiveThinkingModelIDs,
+		thoughtCirculationModelIDs:  hints.ThoughtCirculationModelIDs,
+		deferredToolLoadingModelIDs: hints.DeferredToolLoadingModelIDs,
 		midConversationDeveloperInstructionsModelIDs: hints.MidConversationDeveloperInstructionsModelIDs,
 		modelThinkingLevels:                          hints.ModelThinkingLevels,
+		tieredModelIDs:                               hints.TieredModelIDs.Clone(),
 		aicodeExperiences:                            hints.AICodeExperiences,
 		aicodeSurfaceConfig:                          hints.AICodeSurfaceConfig,
 		aicodeUserTier:                               hints.AICodeUserTier,
@@ -1715,13 +1757,79 @@ func (s *Service) lookupVerifiedPriorAICodeMetadata(ctx context.Context, auth *c
 	return coreauth.AntigravityAICodeCatalogMetadata{}, false
 }
 
+func convertSDKTieredModelConfigToCore(cfg *sdkauth.AntigravityTieredModelConfig) *coreauth.AntigravityTieredModelConfig {
+	if cfg.IsEmpty() {
+		return nil
+	}
+	cloneSlice := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]string, len(in))
+		for i, v := range in {
+			out[i] = strings.Clone(v)
+		}
+		return out
+	}
+	return &coreauth.AntigravityTieredModelConfig{
+		FlashLite: cloneSlice(cfg.FlashLite),
+		Flash:     cloneSlice(cfg.Flash),
+		Pro:       cloneSlice(cfg.Pro),
+	}
+}
+
+func convertCoreTieredModelConfigToSDK(cfg *coreauth.AntigravityTieredModelConfig) *sdkauth.AntigravityTieredModelConfig {
+	if cfg.IsEmpty() {
+		return nil
+	}
+	cloneSlice := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]string, len(in))
+		for i, v := range in {
+			out[i] = strings.Clone(v)
+		}
+		return out
+	}
+	return &sdkauth.AntigravityTieredModelConfig{
+		FlashLite: cloneSlice(cfg.FlashLite),
+		Flash:     cloneSlice(cfg.Flash),
+		Pro:       cloneSlice(cfg.Pro),
+	}
+}
+
 func buildCoreModelCatalogCapabilities(hints antigravityModelCapabilityHints) *coreauth.AntigravityModelCatalogCapabilities {
-	if len(hints.midConversationDeveloperInstructionsModelIDs) == 0 && len(hints.modelThinkingLevels) == 0 {
+	if len(hints.adaptiveThinkingModelIDs) == 0 &&
+		len(hints.thoughtCirculationModelIDs) == 0 &&
+		len(hints.deferredToolLoadingModelIDs) == 0 &&
+		len(hints.midConversationDeveloperInstructionsModelIDs) == 0 &&
+		len(hints.modelThinkingLevels) == 0 &&
+		hints.tieredModelIDs.IsEmpty() {
 		return nil
 	}
 	return &coreauth.AntigravityModelCatalogCapabilities{
+		AdaptiveThinkingModelIDs:                     maps.Clone(hints.adaptiveThinkingModelIDs),
+		ThoughtCirculationModelIDs:                   maps.Clone(hints.thoughtCirculationModelIDs),
+		DeferredToolLoadingModelIDs:                  maps.Clone(hints.deferredToolLoadingModelIDs),
 		MidConversationDeveloperInstructionsModelIDs: maps.Clone(hints.midConversationDeveloperInstructionsModelIDs),
 		ModelThinkingLevels:                          maps.Clone(hints.modelThinkingLevels),
+		TieredModelIDs:                               convertSDKTieredModelConfigToCore(hints.tieredModelIDs),
+	}
+}
+
+func mergeAntigravityCatalogModelSet(dst *map[string]struct{}, src map[string]struct{}) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[string]struct{}, len(src))
+	}
+	for id := range src {
+		normID := normalizeAntigravityFetchedModelID(id)
+		if normID != "" {
+			(*dst)[normID] = struct{}{}
+		}
 	}
 }
 
@@ -1729,17 +1837,10 @@ func mergeAntigravityCatalogCapabilitiesIntoHints(hints *antigravityModelCapabil
 	if hints == nil || caps.IsEmpty() {
 		return
 	}
-	if len(caps.MidConversationDeveloperInstructionsModelIDs) > 0 {
-		if hints.midConversationDeveloperInstructionsModelIDs == nil {
-			hints.midConversationDeveloperInstructionsModelIDs = make(map[string]struct{}, len(caps.MidConversationDeveloperInstructionsModelIDs))
-		}
-		for id := range caps.MidConversationDeveloperInstructionsModelIDs {
-			normID := normalizeAntigravityFetchedModelID(id)
-			if normID != "" {
-				hints.midConversationDeveloperInstructionsModelIDs[normID] = struct{}{}
-			}
-		}
-	}
+	mergeAntigravityCatalogModelSet(&hints.adaptiveThinkingModelIDs, caps.AdaptiveThinkingModelIDs)
+	mergeAntigravityCatalogModelSet(&hints.thoughtCirculationModelIDs, caps.ThoughtCirculationModelIDs)
+	mergeAntigravityCatalogModelSet(&hints.deferredToolLoadingModelIDs, caps.DeferredToolLoadingModelIDs)
+	mergeAntigravityCatalogModelSet(&hints.midConversationDeveloperInstructionsModelIDs, caps.MidConversationDeveloperInstructionsModelIDs)
 	if len(caps.ModelThinkingLevels) > 0 {
 		if hints.modelThinkingLevels == nil {
 			hints.modelThinkingLevels = make(map[string]string, len(caps.ModelThinkingLevels))
@@ -1753,6 +1854,9 @@ func mergeAntigravityCatalogCapabilitiesIntoHints(hints *antigravityModelCapabil
 				hints.modelThinkingLevels[normID] = strings.Clone(strings.TrimSpace(level))
 			}
 		}
+	}
+	if hints.tieredModelIDs.IsEmpty() && !caps.TieredModelIDs.IsEmpty() {
+		hints.tieredModelIDs = convertCoreTieredModelConfigToSDK(caps.TieredModelIDs)
 	}
 }
 
@@ -1815,11 +1919,98 @@ func markAntigravityAICodeScopeInsufficient(credKey string, now time.Time) {
 	helps.MarkAntigravityAICodeScopeMissing(credKey, now, antigravityAICodeScopeCooldown)
 }
 
+func (s *Service) warnAntigravitySignOutMissingAICodeScope(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode, credKey string, flags map[string]bool, now time.Time) {
+	if auth == nil || strings.TrimSpace(credKey) == "" {
+		return
+	}
+	effectiveFlags := flags
+	if effectiveFlags == nil && ctx != nil {
+		if meta, ok := s.lookupExistingAICodeMetadata(ctx, auth); ok {
+			routeMatch := true
+			if meta.RouteFingerprint != "" {
+				var expectedFP string
+				if strings.TrimSpace(mode) != "" {
+					expectedFP = coreauth.AntigravitySnapshotRouteFingerprintForMode(auth, mode)
+				} else if cfg != nil {
+					expectedFP = coreauth.AntigravitySnapshotRouteFingerprint(auth, cfg)
+				}
+				if expectedFP != "" && meta.RouteFingerprint != expectedFP {
+					routeMatch = false
+				}
+			}
+			if routeMatch {
+				effectiveFlags = meta.ExperimentFlags
+			}
+		}
+	}
+	if len(effectiveFlags) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = antigravityNowFunc()
+	}
+	helps.WarnSignOutMissingAICodeScopeIfEnabled(auth.ID, credKey, effectiveFlags, now, antigravityAICodeScopeCooldown)
+}
+
+func getFreshAntigravityAICodeToken(credKey string, now time.Time) (string, bool) {
+	if credKey == "" {
+		return "", false
+	}
+	antigravityAICodeTokenCacheMu.Lock()
+	defer antigravityAICodeTokenCacheMu.Unlock()
+	entry, ok := antigravityAICodeTokenCache.Get(credKey)
+	if !ok || entry.accessToken == "" {
+		return "", false
+	}
+	if entry.expiresAt.After(now.Add(antigravityAICodeTokenRefreshBuffer)) {
+		return entry.accessToken, true
+	}
+	return "", false
+}
+
 func evictAntigravityAICodeToken(credKey string) {
 	if credKey == "" {
 		return
 	}
+	antigravityAICodeTokenCacheMu.Lock()
 	antigravityAICodeTokenCache.Delete(credKey)
+	antigravityAICodeTokenCacheMu.Unlock()
+}
+
+func evictAntigravityAICodeTokenIfMatch(credKey, failedToken string) {
+	if credKey == "" {
+		return
+	}
+	failedToken = strings.TrimSpace(failedToken)
+	if failedToken == "" {
+		evictAntigravityAICodeToken(credKey)
+		return
+	}
+	antigravityAICodeTokenCacheMu.Lock()
+	defer antigravityAICodeTokenCacheMu.Unlock()
+	entry, ok := antigravityAICodeTokenCache.Get(credKey)
+	if !ok || entry.accessToken == "" {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.accessToken), []byte(failedToken)) == 1 {
+		antigravityAICodeTokenCache.Delete(credKey)
+	}
+}
+
+func isAntigravityOAuthTerminalAuthError(body []byte) bool {
+	if !ojson.ValidBytes(body) {
+		return false
+	}
+	errNode := ojson.GetBytesNoCopy(body, "error")
+	if errNode.Type != ojson.String {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(errNode.String())) {
+	case "invalid_grant", "invalid_client", "unauthorized_client":
+		return true
+	default:
+		return false
+	}
 }
 
 func skipAntigravityAICodeProbeForTOS(auth *coreauth.Auth, cfg *config.Config) bool {
@@ -1880,10 +2071,8 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 	if isAntigravityAICodeScopeCooldown(credKey, now) {
 		return "", sdkauth.AntigravityProbeStatusScopeInsufficient, fmt.Errorf("aicode scope cooldown active")
 	}
-	if entry, ok := antigravityAICodeTokenCache.Get(credKey); ok && entry.accessToken != "" {
-		if entry.expiresAt.After(now.Add(antigravityAICodeTokenRefreshBuffer)) {
-			return entry.accessToken, sdkauth.AntigravityProbeStatusSuccess, nil
-		}
+	if cached, ok := getFreshAntigravityAICodeToken(credKey, now); ok {
+		return cached, sdkauth.AntigravityProbeStatusSuccess, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1896,17 +2085,15 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		token  string
 		status sdkauth.AntigravityProbeStatus
 	}
-	rawRes, errDo, _ := antigravityAICodeTokenGroup.Do(credKey, func() (any, error) {
+	flightCh := antigravityAICodeTokenGroup.Load().DoChan(credKey, func() (any, error) {
 		flightNow := antigravityNowFunc()
 		exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(credKey, flightNow)
 		if cooldownActive {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode scope cooldown active")
 		}
 		defer exchangeGuard.Finish()
-		if entry, ok := antigravityAICodeTokenCache.Get(credKey); ok && entry.accessToken != "" {
-			if entry.expiresAt.After(flightNow.Add(antigravityAICodeTokenRefreshBuffer)) {
-				return tokenFlightResult{token: entry.accessToken, status: sdkauth.AntigravityProbeStatusSuccess}, nil
-			}
+		if cached, ok := getFreshAntigravityAICodeToken(credKey, flightNow); ok {
+			return tokenFlightResult{token: cached, status: sdkauth.AntigravityProbeStatusSuccess}, nil
 		}
 
 		client, cleanup, errClient := newAntigravityAICodeProbeTokenClient(proxyURL)
@@ -1922,7 +2109,9 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		form.Set("client_secret", antigravity.ClientSecret)
 		form.Set("scope", antigravity.AICodeScope)
 
-		tokenCtx, cancelToken := context.WithTimeout(ctx, antigravityAICodeTokenRequestTimeout)
+		// Detach caller cancellation so one caller timing out or canceling does not
+		// abort other singleflight waiters sharing this credential acquisition.
+		tokenCtx, cancelToken := context.WithTimeout(context.WithoutCancel(ctx), antigravityAICodeTokenRequestTimeout)
 		defer cancelToken()
 
 		httpReq, errReq := http.NewRequestWithContext(tokenCtx, http.MethodPost, antigravityAICodeTokenEndpoint, strings.NewReader(form.Encode()))
@@ -1930,7 +2119,9 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("create aicode token request: %w", errReq)
 		}
 		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		httpReq.Header.Set("User-Agent", misc.AntigravityUserAgent())
 
+		reqStart := antigravityNowFunc()
 		resp, errHTTP := client.Do(httpReq)
 		if errHTTP != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("execute aicode token request: %w", errHTTP)
@@ -1946,21 +2137,22 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("read aicode token response failed")
 		}
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-			isScopeHTTPStatus := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden
 			rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(bodyBytes)
-			if isScopeHTTPStatus && ((hasRPC && rpcErr.IsScopeInsufficient) || helps.IsAICodeInsufficientScopeError(resp.StatusCode, bodyBytes)) {
+			if (hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(resp.StatusCode)) ||
+				helps.IsAICodeInsufficientScopeError(resp.StatusCode, bodyBytes) {
 				markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 				return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode token exchange rejected for missing scope")
 			}
 			status := sdkauth.AntigravityProbeStatusTransientError
-			if resp.StatusCode == http.StatusUnauthorized {
+			if resp.StatusCode == http.StatusUnauthorized ||
+				(resp.StatusCode == http.StatusBadRequest && isAntigravityOAuthTerminalAuthError(bodyBytes)) {
 				status = sdkauth.AntigravityProbeStatusAuthError
 			}
 			return tokenFlightResult{status: status}, fmt.Errorf("aicode token exchange failed with status %d", resp.StatusCode)
 		}
 		if rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasRPC {
 			mappedStatus := antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
-			if rpcErr.IsScopeInsufficient && (mappedStatus == http.StatusBadRequest || mappedStatus == http.StatusForbidden) {
+			if rpcErr.IsScopeInsufficientForHTTPStatus(mappedStatus) {
 				markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 				return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode token exchange in-band scope error")
 			}
@@ -1989,24 +2181,38 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode token exchange returned non-positive expires_in")
 		}
-		mintedAt := antigravityNowFunc()
-		if !helps.CommitAntigravityAICodeTokenIfUnchanged(exchangeGuard, mintedAt, func() {
+		if expiresIn > antigravityAICodeMaxExpiresInSeconds {
+			expiresIn = antigravityAICodeMaxExpiresInSeconds
+		}
+		expiresAt := reqStart.Add(time.Duration(expiresIn) * time.Second)
+		commitNow := antigravityNowFunc()
+		if !helps.CommitAntigravityAICodeTokenIfUnchanged(exchangeGuard, commitNow, func() {
+			antigravityAICodeTokenCacheMu.Lock()
 			antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
 				accessToken: strings.Clone(accessToken),
-				expiresAt:   mintedAt.Add(time.Duration(expiresIn) * time.Second),
+				expiresAt:   expiresAt,
 			})
+			antigravityAICodeTokenCacheMu.Unlock()
 		}) {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode scope cooldown activated during token exchange")
 		}
 		return tokenFlightResult{token: strings.Clone(accessToken), status: sdkauth.AntigravityProbeStatusSuccess}, nil
 	})
-	if res, ok := rawRes.(tokenFlightResult); ok {
-		if errDo != nil {
-			return "", res.status, errDo
-		}
-		return res.token, res.status, nil
+	if hook := antigravityAICodeTokenFlightRegisteredHook; hook != nil {
+		hook(credKey)
 	}
-	return "", sdkauth.AntigravityProbeStatusTransientError, errDo
+	select {
+	case <-ctx.Done():
+		return "", sdkauth.AntigravityProbeStatusTransientError, ctx.Err()
+	case sfRes := <-flightCh:
+		if res, ok := sfRes.Val.(tokenFlightResult); ok {
+			if sfRes.Err != nil {
+				return "", res.status, sfRes.Err
+			}
+			return res.token, res.status, nil
+		}
+		return "", sdkauth.AntigravityProbeStatusTransientError, sfRes.Err
+	}
 }
 
 func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode, proxyURL, userAgent string) (*sdkauth.AICodeConfigResponse, *sdkauth.AICodeLicensesResponse, string, antigravityAICodeProbeOutcome, antigravityAICodeLicenseOutcome) {
@@ -2018,17 +2224,24 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
 	}
 	credKey := antigravityAICodeProbeCredentialKey(auth, refreshToken)
-	if isAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()) {
+	if now := antigravityNowFunc(); isAntigravityAICodeScopeCooldown(credKey, now) {
+		s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, nil, now)
 		return nil, nil, "", antigravityAICodeProbeScopeCooldown, antigravityAICodeLicenseNotAttempted
 	}
 
 	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
-		if tokStatus == sdkauth.AntigravityProbeStatusScopeInsufficient {
+		switch tokStatus {
+		case sdkauth.AntigravityProbeStatusScopeInsufficient:
+			s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, nil, antigravityNowFunc())
 			return nil, nil, "", antigravityAICodeProbeScopeCooldown, antigravityAICodeLicenseNotAttempted
+		case sdkauth.AntigravityProbeStatusAuthError:
+			log.Warnf("antigravity aicode probe: downscoped token acquisition returned auth error: %v", errTok)
+			return nil, nil, "", antigravityAICodeProbeAuthError, antigravityAICodeLicenseNotAttempted
+		default:
+			log.Warnf("antigravity aicode probe: downscoped token acquisition failed: %v", errTok)
+			return nil, nil, "", antigravityAICodeProbeTransientError, antigravityAICodeLicenseNotAttempted
 		}
-		log.Warnf("antigravity aicode probe: downscoped token acquisition failed: %v", errTok)
-		return nil, nil, "", antigravityAICodeProbeTransientError, antigravityAICodeLicenseNotAttempted
 	}
 
 	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
@@ -2042,10 +2255,12 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		UserAgent:    userAgent,
 		AuthMode:     helps.AntigravityAuthMode(auth),
 	}
-	classifyConfigFailure := func(stage string, cfgStatus sdkauth.AntigravityProbeStatus, errCfg error) antigravityAICodeProbeOutcome {
+	classifyConfigFailure := func(stage string, cfgStatus sdkauth.AntigravityProbeStatus, errCfg error, flags map[string]bool) antigravityAICodeProbeOutcome {
 		switch cfgStatus {
 		case sdkauth.AntigravityProbeStatusScopeInsufficient:
-			markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
+			now := antigravityNowFunc()
+			markAntigravityAICodeScopeInsufficient(credKey, now)
+			s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, flags, now)
 			return antigravityAICodeProbeScopeCooldown
 		case sdkauth.AntigravityProbeStatusLocationNotEligible:
 			log.Warnf("antigravity aicode probe: %s returned LOCATION_NOT_ELIGIBLE; suppressing AICode flags and falling back to v1internal: %v", stage, errCfg)
@@ -2057,18 +2272,57 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 			log.Warnf("antigravity aicode probe: %s returned strict forbidden denial: %v", stage, errCfg)
 			return antigravityAICodeProbeStrictDenial
 		case sdkauth.AntigravityProbeStatusUnauthorized:
-			evictAntigravityAICodeToken(credKey)
-			log.Warnf("antigravity aicode probe: %s failed: %v", stage, errCfg)
-			return antigravityAICodeProbeTransientError
+			evictAntigravityAICodeTokenIfMatch(credKey, probeReq.AccessToken)
+			log.Warnf("antigravity aicode probe: %s returned unauthorized: %v", stage, errCfg)
+			return antigravityAICodeProbeAuthError
 		default:
 			log.Warnf("antigravity aicode probe: %s failed: %v", stage, errCfg)
 			return antigravityAICodeProbeTransientError
 		}
 	}
 
+	retried401 := false
+	refreshTokenOn401 := func(failedToken string, flags map[string]bool) (retried bool, failureOutcome antigravityAICodeProbeOutcome) {
+		if retried401 {
+			return false, antigravityAICodeProbeSkipped
+		}
+		retried401 = true
+		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
+		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL)
+		if errFresh != nil || freshStatus != sdkauth.AntigravityProbeStatusSuccess || freshToken == "" {
+			switch freshStatus {
+			case sdkauth.AntigravityProbeStatusScopeInsufficient:
+				s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, flags, antigravityNowFunc())
+				return false, antigravityAICodeProbeScopeCooldown
+			case sdkauth.AntigravityProbeStatusAuthError:
+				log.Warnf("antigravity aicode probe: post-401 token refresh returned auth error: %v", errFresh)
+				return false, antigravityAICodeProbeAuthError
+			default:
+				log.Warnf("antigravity aicode probe: post-401 token refresh failed: %v", errFresh)
+				return false, antigravityAICodeProbeTransientError
+			}
+		}
+		if failedToken != "" && subtle.ConstantTimeCompare([]byte(freshToken), []byte(failedToken)) == 1 {
+			evictAntigravityAICodeTokenIfMatch(credKey, freshToken)
+			return false, antigravityAICodeProbeAuthError
+		}
+		probeReq.AccessToken = freshToken
+		return true, antigravityAICodeProbeSkipped
+	}
+
 	cfgResp, cfgStatus, errCfg := sdkauth.FetchAICodeConfig(ctx, probeReq)
+	if (errCfg != nil || cfgStatus != sdkauth.AntigravityProbeStatusSuccess || cfgResp == nil) &&
+		cfgStatus == sdkauth.AntigravityProbeStatusUnauthorized {
+		retried, failureOutcome := refreshTokenOn401(probeReq.AccessToken, nil)
+		if !retried && failureOutcome != antigravityAICodeProbeSkipped {
+			return nil, nil, "", failureOutcome, antigravityAICodeLicenseNotAttempted
+		}
+		if retried {
+			cfgResp, cfgStatus, errCfg = sdkauth.FetchAICodeConfig(ctx, probeReq)
+		}
+	}
 	if errCfg != nil || cfgStatus != sdkauth.AntigravityProbeStatusSuccess || cfgResp == nil {
-		return nil, nil, "", classifyConfigFailure("fetchConfig", cfgStatus, errCfg), antigravityAICodeLicenseNotAttempted
+		return nil, nil, "", classifyConfigFailure("fetchConfig", cfgStatus, errCfg, nil), antigravityAICodeLicenseNotAttempted
 	}
 
 	// Prod/Preprod consistency protection: when prod enables preprod without an explicit
@@ -2077,8 +2331,19 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		preprodReq := probeReq
 		preprodReq.BaseURL = strings.TrimRight(strings.TrimSpace(antigravityAICodePreprodEndpoint), "/")
 		preprodResp, preprodStatus, errPreprod := sdkauth.FetchAICodeConfig(ctx, preprodReq)
+		if (errPreprod != nil || preprodStatus != sdkauth.AntigravityProbeStatusSuccess || preprodResp == nil) &&
+			preprodStatus == sdkauth.AntigravityProbeStatusUnauthorized {
+			retried, failureOutcome := refreshTokenOn401(preprodReq.AccessToken, cfgResp.BoolFlags)
+			if !retried && failureOutcome != antigravityAICodeProbeSkipped {
+				return nil, nil, "", failureOutcome, antigravityAICodeLicenseNotAttempted
+			}
+			if retried {
+				preprodReq.AccessToken = probeReq.AccessToken
+				preprodResp, preprodStatus, errPreprod = sdkauth.FetchAICodeConfig(ctx, preprodReq)
+			}
+		}
 		if errPreprod != nil || preprodStatus != sdkauth.AntigravityProbeStatusSuccess || preprodResp == nil {
-			return nil, nil, "", classifyConfigFailure("preprod fetchConfig", preprodStatus, errPreprod), antigravityAICodeLicenseNotAttempted
+			return nil, nil, "", classifyConfigFailure("preprod fetchConfig", preprodStatus, errPreprod, cfgResp.BoolFlags), antigravityAICodeLicenseNotAttempted
 		}
 		if preprodStillEnabled, _ := preprodResp.BoolFlag(coreauth.AntigravityAICodeFlagUsePreprodEndpoint); !preprodStillEnabled {
 			log.Warn("antigravity aicode probe: contradictory prod/preprod flag state (preprod returned use-aicode-preprod-endpoint=false); treating as transient error")
@@ -2104,7 +2369,9 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		if errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil {
 			switch licStatus {
 			case sdkauth.AntigravityProbeStatusScopeInsufficient:
-				markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
+				now := antigravityNowFunc()
+				markAntigravityAICodeScopeInsufficient(credKey, now)
+				s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, cfgResp.BoolFlags, now)
 				licenseOutcome = antigravityAICodeLicenseScopeInsufficient
 			case sdkauth.AntigravityProbeStatusLocationNotEligible:
 				log.Warnf("antigravity aicode probe: fetchLicenses returned LOCATION_NOT_ELIGIBLE; suppressing AICode flags and falling back to v1internal: %v", errLic)
@@ -2116,7 +2383,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 				log.Warnf("antigravity aicode probe: fetchLicenses returned strict forbidden denial: %v", errLic)
 				return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseStrictDenial
 			case sdkauth.AntigravityProbeStatusUnauthorized:
-				evictAntigravityAICodeToken(credKey)
+				evictAntigravityAICodeTokenIfMatch(credKey, probeReq.AccessToken)
 				licenseOutcome = antigravityAICodeLicenseTransientError
 				log.Warnf("antigravity aicode probe: fetchLicenses unauthorized (retaining fetchConfig): %v", errLic)
 			default:
@@ -2148,7 +2415,7 @@ func effectiveAntigravityV1InternalEndpoint(auth *coreauth.Auth) string {
 	return strings.TrimRight(strings.TrimSpace(antigravityModelDefaultBaseURL), "/")
 }
 
-func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, aicodeMode string, baseURLs []string, proxyURL, accessToken, userAgent, cacheKey, routeFingerprint, snapshotRouteFingerprint string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
+func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, aicodeMode string, baseURLs []string, proxyURL, accessToken, userAgent, cacheKey, routeFingerprint, snapshotRouteFingerprint string) antigravityModelCapabilityProbeResult {
 	project := ""
 	if auth != nil && auth.Metadata != nil {
 		project, _ = auth.Metadata["project_id"].(string)
@@ -2168,13 +2435,18 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			UserAgent:   userAgent,
 		})
 	}
+	broadBearerAuthError := v1internalStatus == sdkauth.AntigravityProbeStatusAuthError
 	if aicodeMode != internalconfig.AntigravityAICodeEndpointModeAuto && aicodeMode != internalconfig.AntigravityAICodeEndpointModeV1Alpha {
 		out := convertSDKCapabilityHints(v1internalHints)
 		if s.hasPendingAICodeKVClear(auth) {
 			stripAntigravityAICodeMetadata(&out)
 			out.suppressAICodeMetadata = true
 		}
-		return out, v1internalStatus
+		return antigravityModelCapabilityProbeResult{
+			hints:                out,
+			status:               v1internalStatus,
+			broadBearerAuthError: broadBearerAuthError,
+		}
 	}
 	if ctx != nil && ctx.Err() != nil {
 		out := convertSDKCapabilityHints(v1internalHints)
@@ -2182,12 +2454,19 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			stripAntigravityAICodeMetadata(&out)
 			out.suppressAICodeMetadata = true
 		}
-		return out, v1internalStatus
+		return antigravityModelCapabilityProbeResult{
+			hints:                out,
+			status:               v1internalStatus,
+			broadBearerAuthError: broadBearerAuthError,
+		}
 	}
 
 	cfgResp, licensesResp, resolvedAICodeEndpoint, aicodeOutcome, licenseOutcome := s.probeAntigravityAICodeControlPlane(ctx, auth, cfg, aicodeMode, proxyURL, userAgent)
 	if aicodeOutcome == antigravityAICodeProbeStrictDenial {
-		return antigravityModelCapabilityHints{strictAICodeDenial: true}, antigravityProbeStatusForbidden
+		return antigravityModelCapabilityProbeResult{
+			hints:  antigravityModelCapabilityHints{strictAICodeDenial: true},
+			status: antigravityProbeStatusForbidden,
+		}
 	}
 	if aicodeOutcome == antigravityAICodeProbeLocationNotEligible || aicodeOutcome == antigravityAICodeProbeBackendPermissionDenied {
 		// Always clear and mark AICode metadata suppressed unconditionally,
@@ -2197,9 +2476,16 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 		stripAntigravityAICodeMetadata(&out)
 		out.suppressAICodeMetadata = true
 		if v1internalStatus == sdkauth.AntigravityProbeStatusSuccess {
-			return out, antigravityProbeStatusSuccess
+			return antigravityModelCapabilityProbeResult{
+				hints:  out,
+				status: antigravityProbeStatusSuccess,
+			}
 		}
-		return out, v1internalStatus
+		return antigravityModelCapabilityProbeResult{
+			hints:                out,
+			status:               v1internalStatus,
+			broadBearerAuthError: broadBearerAuthError,
+		}
 	}
 	if aicodeOutcome == antigravityAICodeProbeCatalogInvalid {
 		out := convertSDKCapabilityHints(v1internalHints)
@@ -2208,9 +2494,16 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			out.suppressAICodeMetadata = true
 		}
 		if v1internalStatus == sdkauth.AntigravityProbeStatusSuccess {
-			return out, antigravityProbeStatusSuccess
+			return antigravityModelCapabilityProbeResult{
+				hints:  out,
+				status: antigravityProbeStatusSuccess,
+			}
 		}
-		return out, v1internalStatus
+		return antigravityModelCapabilityProbeResult{
+			hints:                out,
+			status:               v1internalStatus,
+			broadBearerAuthError: broadBearerAuthError,
+		}
 	}
 	if aicodeOutcome == antigravityAICodeProbeSuccess && cfgResp != nil {
 		hasAuthoritativeV1InternalCatalog := v1internalStatus == sdkauth.AntigravityProbeStatusSuccess &&
@@ -2241,7 +2534,38 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 				}
 			}
 		}
-		return out, antigravityProbeStatusSuccess
+		return antigravityModelCapabilityProbeResult{
+			hints:  out,
+			status: antigravityProbeStatusSuccess,
+		}
+	}
+	if aicodeOutcome == antigravityAICodeProbeAuthError {
+		// Always strip and suppress stale AICode metadata on AICode auth errors
+		// (such as /token 400 invalid_grant or repeated 401 on fetchConfig),
+		// even when v1internal returns partial hints (ModelIDs == nil) or fails
+		// transiently. Preserve broadBearerAuthError separately so an AICode-only
+		// auth failure never writes cross-route terminal suppression for a valid
+		// broad bearer.
+		out := convertSDKCapabilityHints(v1internalHints)
+		stripAntigravityAICodeMetadata(&out)
+		out.suppressAICodeMetadata = true
+		if v1internalStatus == sdkauth.AntigravityProbeStatusSuccess {
+			return antigravityModelCapabilityProbeResult{
+				hints:           out,
+				status:          antigravityProbeStatusSuccess,
+				aicodeAuthError: true,
+			}
+		}
+		status := v1internalStatus
+		if v1internalStatus == sdkauth.AntigravityProbeStatusTransientError || v1internalStatus == sdkauth.AntigravityProbeStatusError {
+			status = antigravityProbeStatusAuthError
+		}
+		return antigravityModelCapabilityProbeResult{
+			hints:                out,
+			status:               status,
+			broadBearerAuthError: broadBearerAuthError,
+			aicodeAuthError:      true,
+		}
 	}
 
 	pendingAICodeKVClear := s.hasPendingAICodeKVClear(auth)
@@ -2252,7 +2576,10 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			// or prior cache when AICode did not freshly succeed.
 			stripAntigravityAICodeMetadata(&out)
 			out.suppressAICodeMetadata = true
-			return out, antigravityProbeStatusSuccess
+			return antigravityModelCapabilityProbeResult{
+				hints:  out,
+				status: antigravityProbeStatusSuccess,
+			}
 		}
 		// Preserve last verified same-scope AICode metadata on transient v1alpha errors,
 		// preprod contradictions, or scope cooldown (not when explicitly skipped for TOS/no grant).
@@ -2266,14 +2593,21 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 				out.aicodeFlagsLoaded = prevMeta.FlagsLoaded
 			}
 		}
-		return out, antigravityProbeStatusSuccess
+		return antigravityModelCapabilityProbeResult{
+			hints:  out,
+			status: antigravityProbeStatusSuccess,
+		}
 	}
 	out := convertSDKCapabilityHints(v1internalHints)
 	if pendingAICodeKVClear {
 		stripAntigravityAICodeMetadata(&out)
 		out.suppressAICodeMetadata = true
 	}
-	return out, v1internalStatus
+	return antigravityModelCapabilityProbeResult{
+		hints:                out,
+		status:               v1internalStatus,
+		broadBearerAuthError: broadBearerAuthError,
+	}
 }
 
 func (s *Service) antigravityModelFetchProxyURL(auth *coreauth.Auth) string {

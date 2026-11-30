@@ -1426,3 +1426,123 @@ func TestAntigravityAgentEnvelopeRound5ReviewFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyAntigravityAgentEnvelopeDurableConservativeLatchAllPaths(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-durable-latch"},
+	}
+
+	// Path 1: Normal session across Anthropic alias prefixes (fable/opus/sonnet/haiku)
+	// latches both used_claude and used_claude_conservative durably.
+	for idx, model := range []string{"fable-1-high", "opus-4-6", "sonnet-4-6", "haiku-4-5"} {
+		sessID := "sess-anthropic-prefix-" + strconv.Itoa(idx)
+		doc1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"subagent_type":"code:review","other":"a:b"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(doc1, auth, sessID, model, "MODEL_ANTHROPIC")
+		if doc1.Get("request.labels.used_claude").String() != "true" ||
+			doc1.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("model %q turn 1 broke conservative superset invariant: %s", model, doc1.Get("request.labels").Raw)
+		}
+		if got := doc1.Get("request.labels.subagent_type").String(); got != "code_review" {
+			t.Fatalf("model %q subagent_type = %q, want code_review", model, got)
+		}
+		if got := doc1.Get("request.labels.other").String(); got != "a-b" {
+			t.Fatalf("model %q other label = %q, want a-b", model, got)
+		}
+
+		// Path 2: Keepalive Peek hit against latched session reports conservative=true
+		// even on a Gemini model without incoming flags.
+		docKAHit := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docKAHit, auth, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docKAHit.Get("request.labels.used_claude").String() != "true" ||
+			docKAHit.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("model %q keepalive hit broke invariant: %s", model, docKAHit.Get("request.labels").Raw)
+		}
+
+		// Path 3: Keepalive Peek miss on an Anthropic alias model sets conservative=true.
+		docKAMiss := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docKAMiss, auth, "sess-ka-miss-"+strconv.Itoa(idx), model, "MODEL_ANTHROPIC")
+		if docKAMiss.Get("request.labels.used_claude").String() != "true" ||
+			docKAMiss.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("model %q keepalive miss broke invariant: %s", model, docKAMiss.Get("request.labels").Raw)
+		}
+	}
+
+	// Verify durable repair when session.usedClaude is already true while
+	// session.usedClaudeConservative was somehow false.
+	repairSessionID := "sess-durable-repair"
+	docSeed := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"seed"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(docSeed, auth, repairSessionID, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+	key := antigravityAgentSessionKey{
+		authID:     auth.ID,
+		sessionID:  repairSessionID,
+		grantScope: antigravityAgentGrantScope(auth),
+	}
+	antigravityAgentOwnershipMu.Lock()
+	sess, ok := antigravityAgentSessions.Peek(key)
+	if ok && sess != nil {
+		sess.mu.Lock()
+		sess.usedClaude = true
+		sess.usedClaudeConservative = false
+		sess.mu.Unlock()
+	}
+	antigravityAgentOwnershipMu.Unlock()
+	if !ok || sess == nil {
+		t.Fatal("expected seeded session in antigravityAgentSessions")
+	}
+	docNext := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"next"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(docNext, auth, repairSessionID, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+	if docNext.Get("request.labels.used_claude").String() != "true" ||
+		docNext.Get("request.labels.used_claude_conservative").String() != "true" {
+		t.Fatalf("session.usedClaude repair failed: %s", docNext.Get("request.labels").Raw)
+	}
+}
+
+func TestAntigravityAgentEnvelopeScrubsForbiddenInternalTelemetryLabels(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-scrub-labels"},
+	}
+	doc := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"labels": {
+				"via_remote_control": "true",
+				"remote_control_transport": "websocket",
+				"remote_control_user_agent": "evil-ua/1.0",
+				"client_event_time_ms": "1713000000000",
+				"Via_Remote_Control": "true",
+				"benign_tag": "keep-me"
+			},
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(doc, auth, "sess-scrub-1", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+	for _, forbidden := range []string{
+		"via_remote_control",
+		"remote_control_transport",
+		"remote_control_user_agent",
+		"client_event_time_ms",
+		"Via_Remote_Control",
+	} {
+		if doc.Get("request.labels." + forbidden).Exists() {
+			t.Fatalf("forbidden label %q was not scrubbed: %s", forbidden, doc.Get("request.labels").Raw)
+		}
+	}
+	if got := doc.Get("request.labels.benign_tag").String(); got != "keep-me" {
+		t.Fatalf("benign_tag = %q, want keep-me", got)
+	}
+
+	nonAgentDoc := ojson.NewDocString(`{"request":{"labels":{"via_remote_control":"1","remote_control_transport":"grpc","remote_control_user_agent":"ua","client_event_time_ms":"42","custom_ok":"yes"}}}`)
+	ScrubAntigravityForbiddenLabelsDoc(nonAgentDoc)
+	for _, forbidden := range []string{"via_remote_control", "remote_control_transport", "remote_control_user_agent", "client_event_time_ms"} {
+		if nonAgentDoc.Get("request.labels." + forbidden).Exists() {
+			t.Fatalf("ScrubAntigravityForbiddenLabelsDoc left %q: %s", forbidden, nonAgentDoc.Get("request.labels").Raw)
+		}
+	}
+	if got := nonAgentDoc.Get("request.labels.custom_ok").String(); got != "yes" {
+		t.Fatalf("custom_ok = %q, want yes", got)
+	}
+}

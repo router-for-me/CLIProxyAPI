@@ -91,7 +91,6 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	e.obfuscateSensitiveWordsDoc(doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
-	_ = doc.Delete("request.stream")
 
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
@@ -186,14 +185,14 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) {
 					helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 					helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-					err = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes)
+					err = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, attemptReq))
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					return nil, err
 				}
 				if ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && antigravityReadErrorRetryBlocked(httpResp.StatusCode, httpResp.Header, bodyBytes) {
 					helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 					helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-					err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, antigravityReadErrFallbackBody(bodyBytes, errRead))
+					err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, antigravityReadErrFallbackBody(bodyBytes, errRead), antigravityFailedAICodeToken(usingAICode, attemptReq))
 					if httpResp.StatusCode == http.StatusUnauthorized {
 						err = annotateAntigravityUnauthorizedError(err, httpResp.StatusCode, retried401, usingAICode, httpResp.Header.Get("Content-Type"), bodyBytes, true)
 					}
@@ -228,7 +227,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				return nil, err
 			}
 			if usingAICode && !aicodeFallbackUsed {
-				if fbReason, okFB := e.shouldFallbackAICodeToV1Internal(auth, httpResp.StatusCode, httpResp.StatusCode, bodyBytes); okFB {
+				if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(reqCtx, auth, built.aicodeExperimentFlags, httpResp.StatusCode, httpResp.StatusCode, bodyBytes); okFB {
 					log.Debugf("antigravity executor: aicode stream returned %d %s for %s, falling back to v1internal", httpResp.StatusCode, fbReason, antigravityAuthID(auth))
 					fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
 					if errFB != nil {
@@ -304,7 +303,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			}
 			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 			helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-			err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes)
+			err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, attemptReq))
 			err = annotateAntigravityUnauthorizedError(err, httpResp.StatusCode, retried401, usingAICode, httpResp.Header.Get("Content-Type"), bodyBytes, bodyTruncated)
 			return nil, err
 		}
@@ -512,7 +511,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							activeHeaders = nextResp.Header.Clone()
 							helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
 							helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-							streamErr = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes)
+							streamErr = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, nextReq))
 							stopDeliverySupport()
 							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
@@ -526,7 +525,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							activeHeaders = nextResp.Header.Clone()
 							helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
 							helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-							streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, antigravityReadErrFallbackBody(bodyBytes, errRead))
+							streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, antigravityReadErrFallbackBody(bodyBytes, errRead), antigravityFailedAICodeToken(usingAICode, nextReq))
 							if nextResp.StatusCode == http.StatusUnauthorized {
 								streamErr = annotateAntigravityUnauthorizedError(streamErr, nextResp.StatusCode, *auth401Retried, usingAICode, nextResp.Header.Get("Content-Type"), bodyBytes, true)
 							}
@@ -568,7 +567,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						return false
 					}
 					if !isContinuationLeg && usingAICode && !aicodeFallbackUsed && !emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted()) {
-						if fbReason, okFB := e.shouldFallbackAICodeToV1Internal(auth, nextResp.StatusCode, nextResp.StatusCode, bodyBytes); okFB {
+						if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(reqCtx, auth, built.aicodeExperimentFlags, nextResp.StatusCode, nextResp.StatusCode, bodyBytes); okFB {
 							log.Debugf("antigravity executor: aicode stream reconnect returned %d %s for %s, falling back to v1internal", nextResp.StatusCode, fbReason, antigravityAuthID(auth))
 							fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
 							if errFB != nil {
@@ -664,7 +663,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					activeHeaders = nextResp.Header.Clone()
 					helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
 					helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
-					streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes)
+					streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, nextReq))
 					streamErr = annotateAntigravityUnauthorizedError(streamErr, nextResp.StatusCode, *auth401Retried, usingAICode, nextResp.Header.Get("Content-Type"), bodyBytes, bodyTruncated)
 					stopDeliverySupport()
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -712,6 +711,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			var pendingFilterPayload []byte
 			var pendingFilterMsg string
 			var legEmittedToClient bool
+			var legObservedPayload bool
 			var legSawUpstreamJSON bool
 			var legUsageRaw []byte
 			var legContinuationToken string
@@ -903,7 +903,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						if usingAICode {
 							// Pass wire HTTP status 0 for HTTP 200 in-band SSE frames so strict
 							// 06 §19.3 zero-ErrorInfo 403 PERMISSION_DENIED fallback never fires on HTTP 200.
-							if fbReason, okFB := e.shouldFallbackAICodeToV1Internal(auth, 0, statusCode, unwrappedPayload); okFB {
+							if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(reqCtx, auth, built.aicodeExperimentFlags, 0, statusCode, unwrappedPayload); okFB {
 								if currentLeg == 1 && !emittedToClient && !zeroOutputGuard.Emitted() && !aicodeFallbackUsed {
 									log.Debugf("antigravity executor: aicode stream in-band %d %s for %s, falling back to v1internal", statusCode, fbReason, antigravityAuthID(auth))
 									fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
@@ -967,7 +967,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							log.Debugf("antigravity executor: continuation leg %d hit in-band budget exhaustion (status=%d), converting to synthetic MAX_TOKENS", currentLeg, statusCode)
 							finalizeSyntheticMaxTokens()
 							return
-						} else if !legEmittedToClient && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg {
+						} else if !legEmittedToClient && !legObservedPayload && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg {
 							if retryable, retryAfter := e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, nil, unwrappedPayload); retryable {
 								backoff := helps.AntigravityContinuationRetryBackoff(legAttempt, retryAfter)
 								log.Debugf("antigravity executor: continuation leg %d same-auth retry %d/%d on in-band status %d (backoff=%s)", currentLeg, legAttempt+1, helps.AntigravityMaxContinuationRetriesPerLeg, statusCode, backoff)
@@ -983,7 +983,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						if usingAICode && statusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, "application/json", unwrappedPayload, false) {
 							e.evictRejectedAICodeAccessToken(auth, antigravityBearerTokenFromRequest(httpReq))
 						}
-						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload)
+						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, httpReq))
 						streamErr = annotateAntigravityUnauthorizedError(streamErr, statusCode, leg401Retried, usingAICode, "application/json", unwrappedPayload, false)
 						stopDeliverySupport()
 						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -995,6 +995,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						e.clearAICodeLocationBlockedIfGeneration(auth, aicodeLocGen)
 						payload = helps.FromAICodeGenerateContentPayload(payload)
 					}
+					legObservedPayload = true
 					legLastPayload = bytes.Clone(payload)
 					lastValidPayload = legLastPayload
 					rawUsage := helps.ExtractAntigravityUsageMetadataRaw(payload)
@@ -1076,7 +1077,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						return
 					}
-				} else if !legEmittedToClient && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg && ctx.Err() == nil && !errors.Is(errScan, context.Canceled) && !errors.Is(errScan, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errScan) {
+				} else if !legEmittedToClient && !legObservedPayload && legAttempt < helps.AntigravityMaxContinuationRetriesPerLeg && ctx.Err() == nil && !errors.Is(errScan, context.Canceled) && !errors.Is(errScan, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errScan) {
 					backoff := helps.AntigravityContinuationRetryBackoff(legAttempt, nil)
 					log.Debugf("antigravity executor: continuation leg %d same-auth retry %d/%d after stream read error (backoff=%s)", currentLeg, legAttempt+1, helps.AntigravityMaxContinuationRetriesPerLeg, backoff)
 					if dialStreamLeg(currentLegPayload, true, true, &legAttempt, &leg401Retried, backoff) {
@@ -1143,6 +1144,13 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
 						contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
+						if errCredits := validateAntigravityPostFinalizeCredits(ctx, contDoc, contWireDoc); errCredits != nil {
+							streamErr = errCredits
+							stopDeliverySupport()
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
+							return
+						}
 						currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
 					}
 					currentLeg++

@@ -4,6 +4,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
 const antigravityAICodeSharedCooldownCapacity = 8192
@@ -25,12 +29,14 @@ type AntigravityAICodeExchangeGuard struct {
 }
 
 var (
-	antigravityAICodeScopeCooldownMu    sync.Mutex
-	antigravityAICodeScopeCooldownSeq   uint64
-	antigravityAICodeScopeCooldownCache = NewBoundedLRU[string, antigravityAICodeScopeCooldownEntry](antigravityAICodeSharedCooldownCapacity)
-	antigravityAICodeInFlight           = make(map[string]map[*AntigravityAICodeExchangeGuard]struct{})
-	antigravityAICodeScopeEvictionMu    sync.RWMutex
-	antigravityAICodeScopeEvictionHooks []func(key string)
+	antigravityAICodeScopeCooldownMu     sync.Mutex
+	antigravityAICodeScopeCooldownSeq    uint64
+	antigravityAICodeScopeCooldownCache  = NewBoundedLRU[string, antigravityAICodeScopeCooldownEntry](antigravityAICodeSharedCooldownCapacity)
+	antigravityAICodeInFlight            = make(map[string]map[*AntigravityAICodeExchangeGuard]struct{})
+	antigravityAICodeScopeEvictionMu     sync.RWMutex
+	antigravityAICodeScopeEvictionHooks  []func(key string)
+	antigravityAICodeScopeSignOutWarnMu  sync.Mutex
+	antigravityAICodeScopeSignOutWarnLRU = NewBoundedLRU[string, time.Time](antigravityAICodeSharedCooldownCapacity)
 )
 
 // RegisterAntigravityAICodeScopeEvictionHook registers a callback invoked
@@ -214,11 +220,55 @@ func MarkAntigravityAICodeScopeMissing(cacheKey string, now time.Time, ttl time.
 	}
 }
 
+// WarnSignOutMissingAICodeScopeIfEnabled emits a rate-limited structured
+// operator warning when the Mendel sign-out-missing-aicode-scope flag is
+// enabled and a credential enters or hits auth/aicode scope cooldown.
+// Rate-limiting is shared across both background SDK probes and runtime
+// executors so each credential logs at most once per cooldown window.
+func WarnSignOutMissingAICodeScopeIfEnabled(authID, cacheKey string, experimentFlags map[string]bool, now time.Time, ttl time.Duration) bool {
+	key := strings.TrimSpace(cacheKey)
+	if key == "" || !experimentFlags[cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope] {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if ttl <= 0 {
+		ttl = antigravity.AICodeScopeMissingCooldown
+	}
+	antigravityAICodeScopeSignOutWarnMu.Lock()
+	if warnedUntil, ok := antigravityAICodeScopeSignOutWarnLRU.Get(key); ok && now.Before(warnedUntil) {
+		antigravityAICodeScopeSignOutWarnMu.Unlock()
+		return false
+	}
+	antigravityAICodeScopeSignOutWarnLRU.Set(key, now.Add(ttl))
+	antigravityAICodeScopeSignOutWarnMu.Unlock()
+
+	trimmedAuthID := strings.TrimSpace(authID)
+	log.WithFields(log.Fields{
+		"auth_id":        trimmedAuthID,
+		"flag":           cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope,
+		"required_scope": antigravity.AICodeScope,
+		"cooldown":       ttl.String(),
+	}).Warnf(
+		"antigravity: credential %s is missing %s scope while %s is enabled; re-authenticate this account to grant auth/aicode scope (falling back to v1internal for %s)",
+		trimmedAuthID,
+		antigravity.AICodeScope,
+		cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope,
+		ttl,
+	)
+	return true
+}
+
 // ResetAntigravityAICodeScopeCooldown clears the shared grant-scoped AICode
-// scope cooldown cache and in-flight guard map (intended for deterministic tests).
+// scope cooldown cache, sign-out warning rate-limit cache, and in-flight guard
+// map (intended for deterministic tests).
 func ResetAntigravityAICodeScopeCooldown() {
 	antigravityAICodeScopeCooldownMu.Lock()
 	antigravityAICodeScopeCooldownCache.Purge()
 	clear(antigravityAICodeInFlight)
 	antigravityAICodeScopeCooldownMu.Unlock()
+	antigravityAICodeScopeSignOutWarnMu.Lock()
+	antigravityAICodeScopeSignOutWarnLRU.Purge()
+	antigravityAICodeScopeSignOutWarnMu.Unlock()
 }

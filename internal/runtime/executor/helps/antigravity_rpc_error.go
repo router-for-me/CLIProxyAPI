@@ -706,12 +706,17 @@ func safetySignalHasViolativeVerdict(node ojson.Result) bool {
 	if node.Type == ojson.String {
 		return strings.EqualFold(strings.TrimSpace(node.String()), "VIOLATIVE")
 	}
+	if node.Type == ojson.Number {
+		return node.Num == 2
+	}
 	if node.IsObject() {
-		if strings.EqualFold(strings.TrimSpace(node.Get("verdict").String()), "VIOLATIVE") {
+		if safetySignalHasViolativeVerdict(node.Get("verdict")) {
 			return true
 		}
-		if verdicts := node.Get("verdicts"); verdicts.Exists() {
-			return safetySignalHasViolativeVerdict(verdicts)
+		for _, key := range []string{"results", "verdicts"} {
+			if child := node.Get(key); child.Exists() && safetySignalHasViolativeVerdict(child) {
+				return true
+			}
 		}
 		return false
 	}
@@ -781,13 +786,17 @@ func IsAICodeInsufficientScopeError(statusCode int, body []byte) bool {
 	if len(unwrapped) == 0 {
 		return false
 	}
+	allowOAuthInvalidScope := statusCode == 0 || statusCode == http.StatusBadRequest
+	allowUnstructuredScopeText := statusCode == 0 || statusCode == http.StatusForbidden
 	if ojson.ValidBytes(unwrapped) {
 		if _, hasStrict := HasAntigravityStrictDenialErrorInfo(unwrapped); hasStrict {
 			return false
 		}
-		if errField := ojson.GetBytesNoCopy(unwrapped, "error"); errField.Type == ojson.String {
-			if strings.EqualFold(strings.TrimSpace(errField.String()), "invalid_scope") {
-				return true
+		if allowOAuthInvalidScope {
+			if errField := ojson.GetBytesNoCopy(unwrapped, "error"); errField.Type == ojson.String {
+				if strings.EqualFold(strings.TrimSpace(errField.String()), "invalid_scope") {
+					return true
+				}
 			}
 		}
 		errObj := ojson.GetBytesNoCopy(unwrapped, "error")
@@ -822,6 +831,9 @@ func IsAICodeInsufficientScopeError(statusCode int, body []byte) bool {
 			return false
 		}
 		if isStructuredRPCError {
+			if !allowUnstructuredScopeText {
+				return false
+			}
 			for _, fieldPath := range []string{"error.message", "response.error.message", "message", "error.status", "response.error.status", "status"} {
 				if field := ojson.GetBytesNoCopy(unwrapped, fieldPath); field.Type == ojson.String {
 					if strings.Contains(strings.ToUpper(field.String()), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
@@ -831,6 +843,12 @@ func IsAICodeInsufficientScopeError(statusCode int, body []byte) bool {
 			}
 			return false
 		}
+		if !allowUnstructuredScopeText {
+			return false
+		}
+	}
+	if !allowUnstructuredScopeText {
+		return false
 	}
 	return strings.Contains(strings.ToUpper(string(unwrapped)), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
 }
@@ -928,28 +946,51 @@ func IsAntigravityBackendPermissionDenied(statusCode int, body []byte) bool {
 }
 
 // ObserveAntigravitySafetySignals performs a read-only check on response
-// metadata.safetySignals (both top-level and response-wrapped) and logs a Warn
-// entry whenever sybillVerdicts or introspectionVerdicts reports VIOLATIVE.
+// metadata.safetySignals / safety_signals (both top-level and response-wrapped)
+// and logs a Warn entry at most once per category whenever sybillVerdicts,
+// introspectionVerdicts, or embeddingVerdicts reports VIOLATIVE.
 // The payload slice is never mutated.
 func ObserveAntigravitySafetySignals(authID string, payload []byte) {
-	if len(payload) == 0 || !bytes.Contains(payload, []byte("safetySignals")) {
+	if len(payload) == 0 || (!bytes.Contains(payload, []byte("safetySignals")) && !bytes.Contains(payload, []byte("safety_signals"))) {
 		return
 	}
 	loggedSybill := false
 	loggedIntrospection := false
+	loggedEmbedding := false
 	id := strings.TrimSpace(authID)
-	for _, basePath := range []string{"metadata.safetySignals", "response.metadata.safetySignals"} {
+	for _, basePath := range []string{
+		"metadata.safetySignals",
+		"response.metadata.safetySignals",
+		"metadata.safety_signals",
+		"response.metadata.safety_signals",
+	} {
 		signals := ojson.GetBytesNoCopy(payload, basePath)
 		if !signals.Exists() || !signals.IsObject() {
 			continue
 		}
-		if !loggedSybill && safetySignalHasViolativeVerdict(signals.Get("sybillVerdicts")) {
-			log.Warnf("antigravity executor: safetySignals sybillVerdicts=VIOLATIVE auth=%s", id)
+		if !loggedSybill && (safetySignalHasViolativeVerdict(signals.Get("sybillVerdicts")) || safetySignalHasViolativeVerdict(signals.Get("sybill_verdicts"))) {
+			log.WithFields(log.Fields{
+				"signal":  "sybillVerdicts",
+				"verdict": "VIOLATIVE",
+				"auth_id": id,
+			}).Warnf("antigravity executor: safetySignals sybillVerdicts=VIOLATIVE auth=%s", id)
 			loggedSybill = true
 		}
-		if !loggedIntrospection && safetySignalHasViolativeVerdict(signals.Get("introspectionVerdicts")) {
-			log.Warnf("antigravity executor: safetySignals introspectionVerdicts=VIOLATIVE auth=%s", id)
+		if !loggedIntrospection && (safetySignalHasViolativeVerdict(signals.Get("introspectionVerdicts")) || safetySignalHasViolativeVerdict(signals.Get("introspection_verdicts"))) {
+			log.WithFields(log.Fields{
+				"signal":  "introspectionVerdicts",
+				"verdict": "VIOLATIVE",
+				"auth_id": id,
+			}).Warnf("antigravity executor: safetySignals introspectionVerdicts=VIOLATIVE auth=%s", id)
 			loggedIntrospection = true
+		}
+		if !loggedEmbedding && (safetySignalHasViolativeVerdict(signals.Get("embeddingVerdicts")) || safetySignalHasViolativeVerdict(signals.Get("embedding_verdicts"))) {
+			log.WithFields(log.Fields{
+				"signal":  "embeddingVerdicts",
+				"verdict": "VIOLATIVE",
+				"auth_id": id,
+			}).Warnf("antigravity executor: safetySignals embeddingVerdicts=VIOLATIVE auth=%s", id)
+			loggedEmbedding = true
 		}
 	}
 }

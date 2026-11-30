@@ -76,9 +76,12 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	_ = doc.Delete("project")
 	_ = doc.Delete("model")
 	_ = doc.Delete("request.safetySettings")
+	_ = doc.Delete("request.safety_settings")
 	_ = doc.Delete("request.toolConfig")
+	_ = doc.Delete("request.tool_config")
 	_ = doc.Delete("request.labels")
 	_ = doc.Delete("request.sessionId")
+	_ = doc.Delete("request.session_id")
 	_ = doc.Delete("request.stream")
 	sanitizeAntigravityRequestSchemasForModelIfNeededDoc(selection.ID, doc)
 

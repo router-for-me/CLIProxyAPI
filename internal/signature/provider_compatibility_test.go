@@ -473,3 +473,39 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_NormalizesValidThinkingAndDrops
 		t.Fatalf("remaining second role = %q, want user", got)
 	}
 }
+
+func TestSignatureProviderFromModelName_AnthropicAliases(t *testing.T) {
+	cases := []struct {
+		model string
+		want  SignatureProvider
+	}{
+		{model: "claude-sonnet-5-5", want: SignatureProviderClaude},
+		{model: "fable-1-high", want: SignatureProviderClaude},
+		{model: "models/fable-5-5", want: SignatureProviderClaude},
+		{model: "opus-4-6", want: SignatureProviderClaude},
+		{model: "sonnet-4-6", want: SignatureProviderClaude},
+		{model: "haiku-4-5", want: SignatureProviderClaude},
+		{model: "anthropic/custom-model", want: SignatureProviderClaude},
+		{model: "publishers/anthropic/models/custom", want: SignatureProviderClaude},
+		{model: "fable", want: SignatureProviderUnknown},
+		{model: "my-opus-model", want: SignatureProviderUnknown},
+		{model: "gemini-4-carbon-high", want: SignatureProviderGemini},
+		{model: "gpt-5", want: SignatureProviderGPT},
+		{model: "gemini-router/opus-4-6:thinking", want: SignatureProviderClaude},
+		{model: "gpt-router/opus-4-6", want: SignatureProviderClaude},
+		{model: "gemini-router/codex-mini", want: SignatureProviderGPT},
+		{model: "gemini-router/codex-mini:high", want: SignatureProviderGPT},
+		{model: "provider:opus-4-6", want: SignatureProviderClaude},
+		{model: "gpt-router:opus-4-6:thinking", want: SignatureProviderClaude},
+		{model: "provider/gemini-3-flash:high", want: SignatureProviderGemini},
+		{model: "claude-router/gemini-3-flash:high", want: SignatureProviderGemini},
+		{model: "openai-compatible/muse-spark-1.3:beta", want: SignatureProviderMeta},
+		{model: "anthropic/custom-model:thinking", want: SignatureProviderClaude},
+		{model: "gpt-router/custom-model:high", want: SignatureProviderGPT},
+	}
+	for _, tc := range cases {
+		if got := SignatureProviderFromModelName(tc.model); got != tc.want {
+			t.Errorf("SignatureProviderFromModelName(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+}

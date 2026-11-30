@@ -24,6 +24,7 @@ import (
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	internalutil "github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -3720,6 +3721,9 @@ func redactRenewalPatterns(in string) string {
 	out = renewalJWTPattern.ReplaceAllString(out, "[redacted-token]")
 	out = renewalBearerPattern.ReplaceAllString(out, "Bearer [redacted]")
 	out = renewalSecretKVPattern.ReplaceAllString(out, "${1}=[redacted]")
+	if strings.Contains(out, "ya29.") || strings.Contains(out, "1//") || strings.Contains(out, "sk-") || strings.Contains(strings.ToLower(out), "plt=") {
+		out = internalutil.RedactCredentialSecretsWith(out, "[redacted-token]", "[redacted]")
+	}
 	out = renewalOAuthParamPatten.ReplaceAllString(out, "${1}=[redacted]")
 	out = renewalEscapedParamPattern.ReplaceAllString(out, "${1}=[redacted]")
 	out = renewalJSONStatePattern.ReplaceAllString(out, `${1}"[redacted]"`)
@@ -3845,12 +3849,14 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 	if errors.As(err, &existingAuthErr) && existingAuthErr != nil && isKnownSafeOAuthErrorCode(existingAuthErr.Code) {
 		code = strings.ToLower(strings.TrimSpace(existingAuthErr.Code))
 	}
-	return &Error{
+	sanitized := &Error{
 		Code:       code,
 		Message:    sanitizeRenewalMessage(raw),
 		HTTPStatus: statusCode,
 		Retryable:  !terminal,
 	}
+	applyTypedRefreshClassification(sanitized, err)
+	return sanitized
 }
 
 func refreshErrorFromError(err error) *Error {
@@ -3866,7 +3872,102 @@ func refreshErrorFromError(err error) *Error {
 		authErr.Code = "unauthorized"
 		authErr.Retryable = false
 	}
+	applyTypedRefreshClassification(authErr, err)
 	return authErr
+}
+
+// isTypedValidationRequiredError reports whether err carries a trusted typed
+// 403 validation_required marker rather than unstructured error text.
+func isTypedValidationRequiredError(err error) bool {
+	if err == nil || statusCodeFromError(err) != http.StatusForbidden {
+		return false
+	}
+	type validationRequiredMarker interface {
+		IsValidationRequired() bool
+	}
+	var marker validationRequiredMarker
+	if errors.As(err, &marker) && marker != nil && marker.IsValidationRequired() {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), "validation_required")
+}
+
+// copyTrustedTOSMetadata copies operator-facing TOS appeal metadata from
+// trusted executor interfaces or typed auth errors onto dst without touching
+// the sanitized public error message.
+func copyTrustedTOSMetadata(dst *Error, src error) {
+	if dst == nil || src == nil {
+		return
+	}
+	type tosMetadataProvider interface {
+		TOSAppealMetadata() map[string]string
+	}
+	var tmp tosMetadataProvider
+	if errors.As(src, &tmp) && tmp != nil {
+		if meta := tmp.TOSAppealMetadata(); len(meta) > 0 {
+			if dst.Metadata == nil {
+				dst.Metadata = make(map[string]string, len(meta))
+			}
+			for key, value := range meta {
+				if trimmed := strings.TrimSpace(value); trimmed != "" {
+					dst.Metadata[key] = trimmed
+				}
+			}
+		}
+	}
+	var sourceErr *Error
+	if errors.As(src, &sourceErr) && sourceErr != nil && len(sourceErr.Metadata) > 0 {
+		for _, key := range []string{antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+			if trimmed := strings.TrimSpace(sourceErr.Metadata[key]); trimmed != "" {
+				if dst.Metadata == nil {
+					dst.Metadata = make(map[string]string, 2)
+				}
+				if _, exists := dst.Metadata[key]; !exists {
+					dst.Metadata[key] = trimmed
+				}
+			}
+		}
+	}
+}
+
+// applyTypedRefreshClassification preserves trusted typed classifications
+// (403 tos_violation + appeal metadata, 403 validation_required, and safe
+// machine-readable ErrorCode values) on refresh LastError / RefreshError
+// without reintroducing raw upstream bodies or secrets into Message.
+func applyTypedRefreshClassification(dst *Error, src error) {
+	if dst == nil || src == nil {
+		return
+	}
+	statusCode := dst.HTTPStatus
+	if statusCode == 0 {
+		statusCode = statusCodeFromError(src)
+	}
+	if statusCode == http.StatusForbidden {
+		if isTypedTOSViolationError(src) {
+			dst.Code = "tos_violation"
+			dst.HTTPStatus = http.StatusForbidden
+			dst.Retryable = false
+			copyTrustedTOSMetadata(dst, src)
+			return
+		}
+		if isTypedValidationRequiredError(src) {
+			dst.Code = "validation_required"
+			dst.HTTPStatus = http.StatusForbidden
+			return
+		}
+	}
+	if dst.Code == "" || dst.Code == "refresh_failed" {
+		if typedCode := strings.ToLower(strings.TrimSpace(errorCodeFromError(src))); typedCode != "" {
+			if isKnownSafeOAuthErrorCode(typedCode) ||
+				typedCode == ErrorCodeTerminalUnauthorized ||
+				typedCode == ErrorCodeAlternateTokenUnauthorized ||
+				typedCode == ErrorCodeUnclassifiedUnauthorized ||
+				typedCode == ErrorCodeAntigravityTOSPoolPaused ||
+				typedCode == ErrorCodeTransientTransport {
+				dst.Code = typedCode
+			}
+		}
+	}
 }
 
 func retryAfterFromError(err error) *time.Duration {

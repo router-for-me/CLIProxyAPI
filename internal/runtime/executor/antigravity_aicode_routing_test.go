@@ -8940,3 +8940,34 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 		}
 	})
 }
+
+func TestResolveAntigravityAICodeTarget_TrafficMigrationFlag(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	cfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto,
+		},
+	}
+	// enable-inference-traffic-migration=true routes auto mode to v1alpha even when use-aicode-jetski-endpoint=false.
+	sel := cliproxyauth.AntigravityModelSelection{
+		AICodeFlagsLoaded:             true,
+		AICodeJetskiEnabled:           false,
+		AICodeTrafficMigrationEnabled: true,
+		AICodeExperimentFlags: map[string]bool{
+			cliproxyauth.AntigravityAICodeFlagUseJetskiEndpoint:               false,
+			cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration: true,
+		},
+	}
+	mode, useAICode, usePreprod := resolveAntigravityAICodeTarget(cfg, nil, sel)
+	if mode != config.AntigravityAICodeEndpointModeAuto || !useAICode || usePreprod {
+		t.Fatalf("resolveAntigravityAICodeTarget(trafficMigration=true) = (%q, %v, %v), want (auto, true, false)", mode, useAICode, usePreprod)
+	}
+
+	// Cold start (AICodeFlagsLoaded=false) stays on v1internal even if flag map is populated.
+	selUnloaded := sel
+	selUnloaded.AICodeFlagsLoaded = false
+	_, useUnloaded, _ := resolveAntigravityAICodeTarget(cfg, nil, selUnloaded)
+	if useUnloaded {
+		t.Fatal("resolveAntigravityAICodeTarget(FlagsLoaded=false) = true, want false")
+	}
+}

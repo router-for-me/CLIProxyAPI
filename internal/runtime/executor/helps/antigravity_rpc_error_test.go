@@ -1,12 +1,17 @@
 package helps
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 func TestUnwrapGoogleRPCErrorObjectBytes(t *testing.T) {
@@ -1053,6 +1058,251 @@ func TestIsAntigravityBackendPermissionDenied(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsAntigravityBackendPermissionDenied(tc.status, []byte(tc.body)); got != tc.want {
 				t.Fatalf("IsAntigravityBackendPermissionDenied(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+type safetySignalTestLogRecord struct {
+	message string
+	data    log.Fields
+}
+
+type safetySignalTestWarnHook struct {
+	mu      sync.Mutex
+	records []safetySignalTestLogRecord
+}
+
+func (h *safetySignalTestWarnHook) Levels() []log.Level {
+	return []log.Level{log.WarnLevel}
+}
+
+func (h *safetySignalTestWarnHook) Fire(entry *log.Entry) error {
+	dataCopy := make(log.Fields, len(entry.Data))
+	for k, v := range entry.Data {
+		dataCopy[k] = v
+	}
+	h.mu.Lock()
+	h.records = append(h.records, safetySignalTestLogRecord{
+		message: entry.Message,
+		data:    dataCopy,
+	})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *safetySignalTestWarnHook) snapshot() []safetySignalTestLogRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]safetySignalTestLogRecord, len(h.records))
+	copy(out, h.records)
+	return out
+}
+
+func newTestLogrusWarnHook(t *testing.T) *safetySignalTestWarnHook {
+	t.Helper()
+	hook := &safetySignalTestWarnHook{}
+	logger := log.StandardLogger()
+	orig := logger.ReplaceHooks(log.LevelHooks{log.WarnLevel: []log.Hook{hook}})
+	t.Cleanup(func() {
+		logger.ReplaceHooks(orig)
+	})
+	return hook
+}
+
+func TestObserveAntigravitySafetySignalsProtoWireShapes(t *testing.T) {
+	cases := []struct {
+		name        string
+		authID      string
+		wantAuthID  string
+		payload     string
+		wantLogSubs []string
+		wantSignals []string
+		wantNoWarn  bool
+		wantCount   int
+	}{
+		{
+			name:        "real_introspection_results_array",
+			payload:     `{"metadata":{"safetySignals":{"introspectionVerdicts":{"results":[{"name":"c1","label":"l1","verdict":"VIOLATIVE"}]}}}}`,
+			wantLogSubs: []string{"introspectionVerdicts=VIOLATIVE"},
+			wantSignals: []string{"introspectionVerdicts"},
+			wantCount:   1,
+		},
+		{
+			name:        "real_embedding_results_array_nested",
+			payload:     `{"response":{"metadata":{"safetySignals":{"embeddingVerdicts":{"results":[{"name":"e1","corpus":"c1","verdict":"VIOLATIVE"}]}}}}}`,
+			wantLogSubs: []string{"embeddingVerdicts=VIOLATIVE"},
+			wantSignals: []string{"embeddingVerdicts"},
+			wantCount:   1,
+		},
+		{
+			name:        "numeric_enum_violative_2",
+			authID:      "  auth-proto-test  ",
+			wantAuthID:  "auth-proto-test",
+			payload:     `{"metadata":{"safetySignals":{"sybillVerdicts":{"verdict":2}}}}`,
+			wantLogSubs: []string{"sybillVerdicts=VIOLATIVE"},
+			wantSignals: []string{"sybillVerdicts"},
+			wantCount:   1,
+		},
+		{
+			name:       "float_2_5_rejected",
+			payload:    `{"metadata":{"safetySignals":{"sybillVerdicts":{"verdict":2.5}}}}`,
+			wantNoWarn: true,
+		},
+		{
+			name:       "non_violative_enum_0_1_3_rejected",
+			payload:    `{"metadata":{"safetySignals":{"sybillVerdicts":{"verdict":1},"introspectionVerdicts":{"results":[{"verdict":3}]},"embeddingVerdicts":{"results":[{"verdict":0}]}}}}`,
+			wantNoWarn: true,
+		},
+		{
+			name:        "snake_case_wire_keys_all_three_categories",
+			payload:     `{"response":{"metadata":{"safety_signals":{"sybill_verdicts":{"verdict":2},"introspection_verdicts":{"results":[{"verdict":2}]},"embedding_verdicts":{"results":[{"verdict":"VIOLATIVE"}]}}}}}`,
+			wantLogSubs: []string{"sybillVerdicts=VIOLATIVE", "introspectionVerdicts=VIOLATIVE", "embeddingVerdicts=VIOLATIVE"},
+			wantSignals: []string{"sybillVerdicts", "introspectionVerdicts", "embeddingVerdicts"},
+			wantCount:   3,
+		},
+		{
+			name:        "logs_at_most_once_per_category_across_both_paths",
+			payload:     `{"metadata":{"safetySignals":{"embeddingVerdicts":{"results":[{"verdict":2}]}}},"response":{"metadata":{"safety_signals":{"embedding_verdicts":{"results":[{"verdict":"VIOLATIVE"}]}}}}}`,
+			wantLogSubs: []string{"embeddingVerdicts=VIOLATIVE"},
+			wantSignals: []string{"embeddingVerdicts"},
+			wantCount:   1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := newTestLogrusWarnHook(t)
+			raw := []byte(tc.payload)
+			orig := bytes.Clone(raw)
+
+			authID := tc.authID
+			if authID == "" {
+				authID = "auth-proto-test"
+			}
+			wantAuthID := tc.wantAuthID
+			if wantAuthID == "" {
+				wantAuthID = "auth-proto-test"
+			}
+
+			ObserveAntigravitySafetySignals(authID, raw)
+			if !bytes.Equal(raw, orig) {
+				t.Fatal("ObserveAntigravitySafetySignals mutated input payload")
+			}
+
+			records := hook.snapshot()
+			msgs := make([]string, len(records))
+			for i, rec := range records {
+				msgs[i] = rec.message
+			}
+			joined := strings.Join(msgs, "\n")
+			if tc.wantNoWarn {
+				if len(records) != 0 {
+					t.Fatalf("expected zero warnings, got: %v", msgs)
+				}
+				return
+			}
+			if tc.wantCount > 0 && len(records) != tc.wantCount {
+				t.Fatalf("warning count = %d, want %d; msgs=%v", len(records), tc.wantCount, msgs)
+			}
+			for _, sub := range tc.wantLogSubs {
+				if !strings.Contains(joined, sub) {
+					t.Fatalf("expected warning containing %q, got: %q", sub, joined)
+				}
+			}
+			if len(tc.wantSignals) > 0 {
+				if len(records) != len(tc.wantSignals) {
+					t.Fatalf("record count = %d, want %d for signals %v; msgs=%v", len(records), len(tc.wantSignals), tc.wantSignals, msgs)
+				}
+				for i, wantSignal := range tc.wantSignals {
+					rec := records[i]
+					if gotSignal, _ := rec.data["signal"].(string); gotSignal != wantSignal {
+						t.Fatalf("record[%d] data[signal] = %#v, want %q", i, rec.data["signal"], wantSignal)
+					}
+					if gotVerdict, _ := rec.data["verdict"].(string); gotVerdict != "VIOLATIVE" {
+						t.Fatalf("record[%d] data[verdict] = %#v, want %q", i, rec.data["verdict"], "VIOLATIVE")
+					}
+					if gotAuthID, _ := rec.data["auth_id"].(string); gotAuthID != wantAuthID {
+						t.Fatalf("record[%d] data[auth_id] = %#v, want %q", i, rec.data["auth_id"], wantAuthID)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestIsAICodeInsufficientScopeErrorTightHTTP400Gate(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{
+			name:   "http_400_invalid_argument_echoing_scope_in_message_is_false",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"prompt text referenced ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			want:   false,
+		},
+		{
+			name:   "http_400_valid_non_rpc_json_echoing_scope_is_false",
+			status: http.StatusBadRequest,
+			body:   `{"detail":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}`,
+			want:   false,
+		},
+		{
+			name:   "http_400_plaintext_echoing_scope_is_false",
+			status: http.StatusBadRequest,
+			body:   "400 Bad Request: ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+			want:   false,
+		},
+		{
+			name:   "http_400_structured_errorinfo_scope_insufficient_is_true",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			want:   true,
+		},
+		{
+			name:   "http_400_oauth_invalid_scope_is_true",
+			status: http.StatusBadRequest,
+			body:   `{"error":"invalid_scope","error_description":"scope not granted"}`,
+			want:   true,
+		},
+		{
+			name:   "http_403_oauth_invalid_scope_string_is_false",
+			status: http.StatusForbidden,
+			body:   `{"error":"invalid_scope"}`,
+			want:   false,
+		},
+		{
+			name:   "http_403_message_scope_insufficient_is_true",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			want:   true,
+		},
+		{
+			name:   "http_403_structured_errorinfo_scope_insufficient_is_true",
+			status: http.StatusForbidden,
+			body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			want:   true,
+		},
+		{
+			name:   "status_0_oauth_invalid_scope_is_true",
+			status: 0,
+			body:   `{"error":"invalid_scope"}`,
+			want:   true,
+		},
+		{
+			name:   "status_0_message_scope_insufficient_is_true",
+			status: 0,
+			body:   `{"error":{"message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			want:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAICodeInsufficientScopeError(tc.status, []byte(tc.body)); got != tc.want {
+				t.Fatalf("IsAICodeInsufficientScopeError(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
 			}
 		})
 	}

@@ -21,7 +21,9 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -8005,5 +8007,999 @@ func TestAntigravityServiceGCPreservesPendingKVClearAndSuppressionAcrossInPlaceL
 				t.Fatal("hasPendingAICodeKVClear(authReplaced) = true after true replacement, want false")
 			}
 		})
+	}
+}
+
+func TestAcquireAntigravityAICodeAccessTokenHardeningAndFetchConfig401Retry(t *testing.T) {
+	t.Run("sets_antigravity_user_agent_and_computes_pre_RTT_expiry_with_1h_cooldown", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		if antigravityAICodeScopeCooldown != time.Hour {
+			t.Fatalf("antigravityAICodeScopeCooldown = %v, want 1h", antigravityAICodeScopeCooldown)
+		}
+		if antigravityAICodeScopeCooldown != antigravity.AICodeScopeMissingCooldown {
+			t.Fatalf("antigravityAICodeScopeCooldown = %v, want %v", antigravityAICodeScopeCooldown, antigravity.AICodeScopeMissingCooldown)
+		}
+
+		baseTime := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		currentNow := baseTime
+		origNow := antigravityNowFunc
+		antigravityNowFunc = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return currentNow
+		}
+		t.Cleanup(func() { antigravityNowFunc = origNow })
+
+		var gotUA atomic.Value
+		var expiresInSec atomic.Int64
+		expiresInSec.Store(3600)
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotUA.Store(r.Header.Get("User-Agent"))
+			clockMu.Lock()
+			currentNow = currentNow.Add(40 * time.Second)
+			clockMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"ua-pre-rtt-tok","expires_in":%d,"scope":"https://www.googleapis.com/auth/aicode"}`, expiresInSec.Load())
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		origEP := antigravityAICodeTokenEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		t.Cleanup(func() { antigravityAICodeTokenEndpoint = origEP })
+
+		auth := antigravityTestAuth("probe-ua-prertt", "https://daily-cloudcode-pa.googleapis.com")
+		auth.Metadata["refresh_token"] = "rt-ua-prertt"
+		credKey := antigravityAICodeProbeCredentialKey(auth, "rt-ua-prertt")
+
+		tok, status, errTok := acquireAntigravityAICodeAccessToken(t.Context(), credKey, "rt-ua-prertt", "direct")
+		if errTok != nil || status != sdkauth.AntigravityProbeStatusSuccess || tok != "ua-pre-rtt-tok" {
+			t.Fatalf("acquireAntigravityAICodeAccessToken() = (%q, %v, %v), want (ua-pre-rtt-tok, Success, nil)", tok, status, errTok)
+		}
+		sawUA, _ := gotUA.Load().(string)
+		wantUA := misc.AntigravityUserAgent()
+		if sawUA != wantUA || sawUA == "" || strings.Contains(sawUA, "Go-http-client") {
+			t.Fatalf("User-Agent = %q, want %q (never Go-http-client/1.1)", sawUA, wantUA)
+		}
+		antigravityAICodeTokenCacheMu.Lock()
+		entry, ok := antigravityAICodeTokenCache.Get(credKey)
+		antigravityAICodeTokenCacheMu.Unlock()
+		if !ok {
+			t.Fatal("expected cached aicode probe token")
+		}
+		wantExpiry := baseTime.Add(time.Hour)
+		if !entry.expiresAt.Equal(wantExpiry) {
+			t.Fatalf("cached expiresAt = %v, want pre-RTT %v", entry.expiresAt, wantExpiry)
+		}
+
+		// Oversized expires_in (>24h) must be capped at 24h from pre-RTT reqStart.
+		expiresInSec.Store(48 * 60 * 60)
+		clockMu.Lock()
+		capReqStart := currentNow
+		clockMu.Unlock()
+		authCap := antigravityTestAuth("probe-ua-24h-cap", "https://daily-cloudcode-pa.googleapis.com")
+		authCap.Metadata["refresh_token"] = "rt-ua-24h-cap"
+		capCredKey := antigravityAICodeProbeCredentialKey(authCap, "rt-ua-24h-cap")
+		tokCap, statusCap, errCap := acquireAntigravityAICodeAccessToken(t.Context(), capCredKey, "rt-ua-24h-cap", "direct")
+		if errCap != nil || statusCap != sdkauth.AntigravityProbeStatusSuccess || tokCap != "ua-pre-rtt-tok" {
+			t.Fatalf("acquireAntigravityAICodeAccessToken(48h) = (%q, %v, %v), want (ua-pre-rtt-tok, Success, nil)", tokCap, statusCap, errCap)
+		}
+		antigravityAICodeTokenCacheMu.Lock()
+		capEntry, okCap := antigravityAICodeTokenCache.Get(capCredKey)
+		antigravityAICodeTokenCacheMu.Unlock()
+		if !okCap {
+			t.Fatal("expected cached aicode probe token for 24h cap test")
+		}
+		wantCapExpiry := capReqStart.Add(24 * time.Hour)
+		if !capEntry.expiresAt.Equal(wantCapExpiry) {
+			t.Fatalf("capped expiresAt = %v, want pre-RTT 24h cap %v", capEntry.expiresAt, wantCapExpiry)
+		}
+	})
+
+	t.Run("classifies_400_terminal_oauth_errors_as_auth_error_without_scope_cooldown", func(t *testing.T) {
+		for _, oauthErr := range []string{"invalid_grant", "invalid_client", "unauthorized_client"} {
+			t.Run(oauthErr, func(t *testing.T) {
+				resetAntigravityAICodeProbeCaches()
+				t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+				tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"revoked or unauthorized"}`, oauthErr)
+				}))
+				t.Cleanup(tokenSrv.Close)
+
+				origEP := antigravityAICodeTokenEndpoint
+				antigravityAICodeTokenEndpoint = tokenSrv.URL
+				t.Cleanup(func() { antigravityAICodeTokenEndpoint = origEP })
+
+				auth := antigravityTestAuth("probe-oauth-err-"+oauthErr, "https://daily-cloudcode-pa.googleapis.com")
+				rt := "rt-oauth-err-" + oauthErr
+				auth.Metadata["refresh_token"] = rt
+				credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+				_, status, errTok := acquireAntigravityAICodeAccessToken(t.Context(), credKey, rt, "direct")
+				if errTok == nil || status != sdkauth.AntigravityProbeStatusAuthError {
+					t.Fatalf("acquireAntigravityAICodeAccessToken(%s) = (%v, %v), want (AuthError, err)", oauthErr, status, errTok)
+				}
+				if helps.IsAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()) {
+					t.Fatalf("%s must NOT activate scope cooldown", oauthErr)
+				}
+			})
+		}
+	})
+
+	t.Run("singleflight_caller_cancel_does_not_abort_waiting_peer", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		origHook := antigravityAICodeTokenFlightRegisteredHook
+		t.Cleanup(func() { antigravityAICodeTokenFlightRegisteredHook = origHook })
+		var regCount atomic.Int32
+		callerBJoined := make(chan struct{})
+		antigravityAICodeTokenFlightRegisteredHook = func(_ string) {
+			if regCount.Add(1) == 2 {
+				close(callerBJoined)
+			}
+		}
+
+		var tokenHits atomic.Int32
+		exchangeStarted := make(chan struct{})
+		releaseExchange := make(chan struct{})
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tokenHits.Add(1)
+			close(exchangeStarted)
+			<-releaseExchange
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"access_token":"sf-shared-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		origEP := antigravityAICodeTokenEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		t.Cleanup(func() { antigravityAICodeTokenEndpoint = origEP })
+
+		auth := antigravityTestAuth("probe-sf-cancel", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-sf-cancel"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		ctxA, cancelA := context.WithCancel(t.Context())
+		defer cancelA()
+
+		type callResult struct {
+			tok    string
+			status sdkauth.AntigravityProbeStatus
+			err    error
+		}
+		resACh := make(chan callResult, 1)
+		resBCh := make(chan callResult, 1)
+
+		go func() {
+			tok, st, errTok := acquireAntigravityAICodeAccessToken(ctxA, credKey, rt, "direct")
+			resACh <- callResult{tok: tok, status: st, err: errTok}
+		}()
+
+		<-exchangeStarted
+
+		// Caller B joins the active singleflight before Caller A cancels.
+		go func() {
+			tok, st, errTok := acquireAntigravityAICodeAccessToken(t.Context(), credKey, rt, "direct")
+			resBCh <- callResult{tok: tok, status: st, err: errTok}
+		}()
+
+		<-callerBJoined
+		cancelA()
+		resA := <-resACh
+		if !errors.Is(resA.err, context.Canceled) {
+			t.Fatalf("Caller A err = %v, want context.Canceled", resA.err)
+		}
+
+		close(releaseExchange)
+		resB := <-resBCh
+		if resB.err != nil || resB.status != sdkauth.AntigravityProbeStatusSuccess || resB.tok != "sf-shared-tok" {
+			t.Fatalf("Caller B = (%q, %v, %v), want (sf-shared-tok, Success, nil)", resB.tok, resB.status, resB.err)
+		}
+		if got := tokenHits.Load(); got != 1 {
+			t.Fatalf("tokenHits = %d, want 1", got)
+		}
+	})
+
+	const validConfigJSON = `{
+		"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-retry-1"]}},
+		"experimentConfig": {"experimentFlags": [{"name": "use-aicode-fetch-licenses", "boolValue": false}]},
+		"availableExperiences": [{"name": "exp-retry-1", "model": {"modelId": "gemini-3-flash"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M18"}}]
+	}`
+
+	t.Run("fetchConfig_401_evicts_stale_token_and_retries_once_success", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var (
+			tokenHits  atomic.Int32
+			configHits atomic.Int32
+			mu         sync.Mutex
+			seenAuth   []string
+		)
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"fresh-fetchcfg-ok-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			call := configHits.Add(1)
+			mu.Lock()
+			seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if call == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, validConfigJSON)
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchcfg-401-ok", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchcfg-401-ok"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-fetchcfg-ok-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		cfgResp, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeSuccess || cfgResp == nil {
+			t.Fatalf("401 retry probe outcome = (%v, %v), want Success with non-nil cfgResp", outcome, cfgResp)
+		}
+		if configHits.Load() != 2 || tokenHits.Load() != 1 {
+			t.Fatalf("hits config=%d token=%d, want 2/1", configHits.Load(), tokenHits.Load())
+		}
+		mu.Lock()
+		gotHeaders := append([]string(nil), seenAuth...)
+		mu.Unlock()
+		if len(gotHeaders) != 2 || gotHeaders[0] != "Bearer stale-fetchcfg-ok-0" || gotHeaders[1] != "Bearer fresh-fetchcfg-ok-1" {
+			t.Fatalf("seenAuth = %v, want [Bearer stale-fetchcfg-ok-0 Bearer fresh-fetchcfg-ok-1]", gotHeaders)
+		}
+	})
+
+	t.Run("fetchConfig_double_401_with_distinct_refreshed_token_bounds_retry_and_returns_auth_error", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var (
+			tokenHits  atomic.Int32
+			configHits atomic.Int32
+			mu         sync.Mutex
+			seenAuth   []string
+		)
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"distinct-double-401-tok-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			configHits.Add(1)
+			mu.Lock()
+			seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchcfg-double-401", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchcfg-double-401"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "seeded-double-401-tok-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeAuthError {
+			t.Fatalf("persistent double 401 outcome = %v, want AuthError", outcome)
+		}
+		if configHits.Load() != 2 || tokenHits.Load() != 1 {
+			t.Fatalf("persistent double 401 hits config=%d token=%d, want 2/1", configHits.Load(), tokenHits.Load())
+		}
+		mu.Lock()
+		gotHeaders := append([]string(nil), seenAuth...)
+		mu.Unlock()
+		if len(gotHeaders) != 2 || gotHeaders[0] != "Bearer seeded-double-401-tok-0" || gotHeaders[1] != "Bearer distinct-double-401-tok-1" {
+			t.Fatalf("seenAuth = %v, want [Bearer seeded-double-401-tok-0 Bearer distinct-double-401-tok-1]", gotHeaders)
+		}
+		if _, stillCached := getFreshAntigravityAICodeToken(credKey, antigravityNowFunc()); stillCached {
+			t.Fatal("persistent double 401 failed to evict rejected token from cache")
+		}
+	})
+
+	t.Run("fetchConfig_401_identical_reminted_token_skips_second_call_and_returns_auth_error", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var tokenHits, configHits atomic.Int32
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"access_token":"identical-rejected-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			configHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchcfg-same-tok", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchcfg-same-tok"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "identical-rejected-tok",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeAuthError {
+			t.Fatalf("unchanged-token 401 outcome = %v, want AuthError", outcome)
+		}
+		if configHits.Load() != 1 || tokenHits.Load() != 1 {
+			t.Fatalf("unchanged-token 401 hits config=%d token=%d, want 1/1", configHits.Load(), tokenHits.Load())
+		}
+		if _, stillCached := getFreshAntigravityAICodeToken(credKey, antigravityNowFunc()); stillCached {
+			t.Fatal("unchanged-token 401 left rejected token cached")
+		}
+	})
+
+	t.Run("control_plane_preserves_auth_error_while_keeping_5xx_transient", func(t *testing.T) {
+		// Subcase 1: Initial /token 400 invalid_grant -> AuthError at both control-plane
+		// and probeAntigravityModelCapabilityHints entry points.
+		t.Run("initial_mint_invalid_grant_returns_auth_error", func(t *testing.T) {
+			resetAntigravityAICodeProbeCaches()
+			t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+			tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
+			}))
+			t.Cleanup(tokenSrv.Close)
+
+			origTokenEP := antigravityAICodeTokenEndpoint
+			antigravityAICodeTokenEndpoint = tokenSrv.URL
+			t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
+
+			svc := &Service{cfg: &config.Config{}}
+			auth := antigravityTestAuth("probe-init-auth-err", "https://daily-cloudcode-pa.googleapis.com")
+			auth.Metadata["refresh_token"] = "rt-init-auth-err"
+
+			_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+				t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "direct", misc.AntigravityUserAgent(),
+			)
+			if outcome != antigravityAICodeProbeAuthError {
+				t.Fatalf("initial invalid_grant outcome = %v, want AuthError", outcome)
+			}
+
+			v1internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `{"error":{"code":503,"status":"UNAVAILABLE"}}`)
+			}))
+			t.Cleanup(v1internalSrv.Close)
+
+			probeRes := svc.probeAntigravityModelCapabilityHints(
+				t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha,
+				[]string{v1internalSrv.URL}, "direct", "broad-tok", misc.AntigravityUserAgent(), "ck-init-auth", "rf-1", "srf-1",
+			)
+			if probeRes.status != antigravityProbeStatusAuthError {
+				t.Fatalf("probeAntigravityModelCapabilityHints status = %v, want AuthError", probeRes.status)
+			}
+			if probeRes.broadBearerAuthError {
+				t.Fatal("probeAntigravityModelCapabilityHints broadBearerAuthError = true for v1internal 503 + AICode invalid_grant, want false")
+			}
+			if !probeRes.aicodeAuthError {
+				t.Fatal("probeAntigravityModelCapabilityHints aicodeAuthError = false, want true")
+			}
+			if !probeRes.hints.suppressAICodeMetadata {
+				t.Fatal("probeAntigravityModelCapabilityHints hints.suppressAICodeMetadata = false, want true")
+			}
+		})
+
+		// Subcase 2: Post-401 re-mint returning 400 invalid_grant preserves AuthError
+		// without retrying fetchConfig a second time.
+		t.Run("post_401_remint_invalid_grant_returns_auth_error", func(t *testing.T) {
+			resetAntigravityAICodeProbeCaches()
+			t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+			var tokenHits, configHits atomic.Int32
+			tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tokenHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
+			}))
+			t.Cleanup(tokenSrv.Close)
+
+			aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				configHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+			}))
+			t.Cleanup(aicodeSrv.Close)
+
+			origTokenEP := antigravityAICodeTokenEndpoint
+			origProdEP := antigravityAICodeProdEndpoint
+			antigravityAICodeTokenEndpoint = tokenSrv.URL
+			antigravityAICodeProdEndpoint = aicodeSrv.URL
+			t.Cleanup(func() {
+				antigravityAICodeTokenEndpoint = origTokenEP
+				antigravityAICodeProdEndpoint = origProdEP
+			})
+
+			svc := &Service{cfg: &config.Config{}}
+			auth := antigravityTestAuth("probe-remint-auth-err", "https://daily-cloudcode-pa.googleapis.com")
+			rt := "rt-remint-auth-err"
+			auth.Metadata["refresh_token"] = rt
+			credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+			antigravityAICodeTokenCacheMu.Lock()
+			antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+				accessToken: "seeded-remint-stale",
+				expiresAt:   antigravityNowFunc().Add(time.Hour),
+			})
+			antigravityAICodeTokenCacheMu.Unlock()
+
+			_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+				t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+			)
+			if outcome != antigravityAICodeProbeAuthError {
+				t.Fatalf("post-401 invalid_grant outcome = %v, want AuthError", outcome)
+			}
+			if configHits.Load() != 1 || tokenHits.Load() != 1 {
+				t.Fatalf("hits config=%d token=%d, want 1/1", configHits.Load(), tokenHits.Load())
+			}
+		})
+
+		// Subcase 3: Real 5xx on initial mint or post-401 re-mint stays TransientError.
+		t.Run("5xx_token_errors_remain_transient", func(t *testing.T) {
+			resetAntigravityAICodeProbeCaches()
+			t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+			tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `{"error":"temporarily_unavailable"}`)
+			}))
+			t.Cleanup(tokenSrv.Close)
+
+			aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+			}))
+			t.Cleanup(aicodeSrv.Close)
+
+			origTokenEP := antigravityAICodeTokenEndpoint
+			origProdEP := antigravityAICodeProdEndpoint
+			antigravityAICodeTokenEndpoint = tokenSrv.URL
+			antigravityAICodeProdEndpoint = aicodeSrv.URL
+			t.Cleanup(func() {
+				antigravityAICodeTokenEndpoint = origTokenEP
+				antigravityAICodeProdEndpoint = origProdEP
+			})
+
+			svc := &Service{cfg: &config.Config{}}
+			authInit := antigravityTestAuth("probe-init-503", "https://daily-cloudcode-pa.googleapis.com")
+			authInit.Metadata["refresh_token"] = "rt-init-503"
+			_, _, _, outInit, _ := svc.probeAntigravityAICodeControlPlane(
+				t.Context(), authInit, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+			)
+			if outInit != antigravityAICodeProbeTransientError {
+				t.Fatalf("initial 503 outcome = %v, want TransientError", outInit)
+			}
+
+			authRemint := antigravityTestAuth("probe-remint-503", "https://daily-cloudcode-pa.googleapis.com")
+			rtRemint := "rt-remint-503"
+			authRemint.Metadata["refresh_token"] = rtRemint
+			credKey := antigravityAICodeProbeCredentialKey(authRemint, rtRemint)
+			antigravityAICodeTokenCacheMu.Lock()
+			antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+				accessToken: "seeded-503-stale",
+				expiresAt:   antigravityNowFunc().Add(time.Hour),
+			})
+			antigravityAICodeTokenCacheMu.Unlock()
+			_, _, _, outRemint, _ := svc.probeAntigravityAICodeControlPlane(
+				t.Context(), authRemint, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+			)
+			if outRemint != antigravityAICodeProbeTransientError {
+				t.Fatalf("post-401 503 re-mint outcome = %v, want TransientError", outRemint)
+			}
+		})
+	})
+
+	t.Run("sdk_new06_tight_status_gating_prevents_spurious_1h_cooldown", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			status       int
+			body         string
+			wantCooldown bool
+		}{
+			{
+				name:         "http_400_invalid_argument_unstructured_scope_text_no_cooldown",
+				status:       http.StatusBadRequest,
+				body:         `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"request mentioned ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				wantCooldown: false,
+			},
+			{
+				name:         "http_403_oauth_invalid_scope_no_cooldown",
+				status:       http.StatusForbidden,
+				body:         `{"error":"invalid_scope"}`,
+				wantCooldown: false,
+			},
+			{
+				name:         "http_400_structured_errorinfo_scope_sets_cooldown",
+				status:       http.StatusBadRequest,
+				body:         `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				wantCooldown: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run("token_exchange_"+tc.name, func(t *testing.T) {
+				resetAntigravityAICodeProbeCaches()
+				t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+				tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.body)
+				}))
+				t.Cleanup(tokenSrv.Close)
+
+				origTokenEP := antigravityAICodeTokenEndpoint
+				antigravityAICodeTokenEndpoint = tokenSrv.URL
+				t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
+
+				auth := antigravityTestAuth("probe-new06-tok-"+tc.name, "https://daily-cloudcode-pa.googleapis.com")
+				rt := "rt-new06-tok-" + tc.name
+				auth.Metadata["refresh_token"] = rt
+				credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+				_, tokStatus, errTok := acquireAntigravityAICodeAccessToken(t.Context(), credKey, rt, "direct")
+				if errTok == nil {
+					t.Fatalf("acquireAntigravityAICodeAccessToken(%s) error = nil", tc.name)
+				}
+				gotScope := tokStatus == sdkauth.AntigravityProbeStatusScopeInsufficient
+				if gotScope != tc.wantCooldown {
+					t.Fatalf("token exchange status=%v (scope=%v), want scope=%v", tokStatus, gotScope, tc.wantCooldown)
+				}
+				if gotCD := helps.IsAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()); gotCD != tc.wantCooldown {
+					t.Fatalf("token exchange shared cooldown = %v, want %v", gotCD, tc.wantCooldown)
+				}
+			})
+
+			t.Run("fetchConfig_"+tc.name, func(t *testing.T) {
+				resetAntigravityAICodeProbeCaches()
+				t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+				tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, `{"access_token":"tok-new06-cfg","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+				}))
+				t.Cleanup(tokenSrv.Close)
+
+				aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.body)
+				}))
+				t.Cleanup(aicodeSrv.Close)
+
+				origTokenEP := antigravityAICodeTokenEndpoint
+				origProdEP := antigravityAICodeProdEndpoint
+				antigravityAICodeTokenEndpoint = tokenSrv.URL
+				antigravityAICodeProdEndpoint = aicodeSrv.URL
+				t.Cleanup(func() {
+					antigravityAICodeTokenEndpoint = origTokenEP
+					antigravityAICodeProdEndpoint = origProdEP
+				})
+
+				svc := &Service{cfg: &config.Config{}}
+				auth := antigravityTestAuth("probe-new06-cfg-"+tc.name, "https://daily-cloudcode-pa.googleapis.com")
+				rt := "rt-new06-cfg-" + tc.name
+				auth.Metadata["refresh_token"] = rt
+				credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+				_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+					t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", misc.AntigravityUserAgent(),
+				)
+				gotScopeOutcome := outcome == antigravityAICodeProbeScopeCooldown
+				if gotScopeOutcome != tc.wantCooldown {
+					t.Fatalf("fetchConfig outcome=%v (scopeCooldown=%v), want %v", outcome, gotScopeOutcome, tc.wantCooldown)
+				}
+				if gotCD := helps.IsAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()); gotCD != tc.wantCooldown {
+					t.Fatalf("fetchConfig shared cooldown = %v, want %v", gotCD, tc.wantCooldown)
+				}
+			})
+		}
+	})
+}
+
+func TestAntigravityAICodeAuthErrorClearsStaleMetadataOnPartialV1InternalHints(t *testing.T) {
+	cases := []struct {
+		name           string
+		repeated401Cfg bool
+	}{
+		{name: "token_invalid_grant", repeated401Cfg: false},
+		{name: "repeated_401_fetch_config", repeated401Cfg: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAntigravityCapabilityCache()
+			resetAntigravityAICodeProbeCaches()
+			t.Cleanup(func() {
+				resetAntigravityCapabilityCache()
+				resetAntigravityAICodeProbeCaches()
+			})
+			t.Setenv("USE_AICODE", "")
+			t.Setenv("AICODE_ENDPOINT_URL", "")
+
+			baseNow := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
+			origNow := antigravityNowFunc
+			antigravityNowFunc = func() time.Time { return baseNow }
+			t.Cleanup(func() { antigravityNowFunc = origNow })
+
+			var tokenSeq atomic.Int32
+			tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if !tc.repeated401Cfg {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
+					return
+				}
+				n := tokenSeq.Add(1)
+				_, _ = fmt.Fprintf(w, `{"access_token":"aicode-401-tok-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+			}))
+			t.Cleanup(tokenSrv.Close)
+
+			aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+			}))
+			t.Cleanup(aicodeSrv.Close)
+
+			// Partial v1internal response: webSearchModelIds present, models absent (ModelIDs == nil).
+			v1internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"webSearchModelIds":["gemini-3-flash"]}`)
+			}))
+			t.Cleanup(v1internalSrv.Close)
+
+			origTokenEP := antigravityAICodeTokenEndpoint
+			origProdEP := antigravityAICodeProdEndpoint
+			antigravityAICodeTokenEndpoint = tokenSrv.URL
+			antigravityAICodeProdEndpoint = aicodeSrv.URL
+			t.Cleanup(func() {
+				antigravityAICodeTokenEndpoint = origTokenEP
+				antigravityAICodeProdEndpoint = origProdEP
+			})
+
+			cfg := &config.Config{}
+			cfg.Antigravity.AICodeEndpointMode = internalconfig.AntigravityAICodeEndpointModeAuto
+			svc := &Service{cfg: cfg}
+			auth := antigravityTestAuth("partial-auth-err-"+tc.name, v1internalSrv.URL)
+			auth.Metadata["refresh_token"] = "rt-partial-auth-err-" + tc.name
+			auth.Metadata["expired"] = baseNow.Add(time.Hour).Format(time.RFC3339)
+
+			cacheKey := svc.antigravityCapabilityKey(auth)
+			snapRouteFP := svc.antigravitySnapshotRouteFingerprint(auth)
+			routeFP := antigravityCapabilityRouteFingerprintWithAICode(auth, antigravityModelFetchProxyURLWithConfig(auth, cfg), resolveAntigravityModelUserAgent(auth), internalconfig.AntigravityAICodeEndpointModeAuto)
+			seededHints := antigravityModelCapabilityHints{
+				ModelIDs:                map[string]struct{}{"gemini-3-flash": {}, "gemini-2.5-pro": {}},
+				WebSearchModelIDs:       map[string]struct{}{"gemini-stale-ws": {}},
+				deprecatedModelReroutes: map[string]string{"gemini-legacy": "gemini-3-flash"},
+				modelThinkingLevels:     map[string]string{"gemini-3-flash": "high"},
+				aicodeExperiences:       map[string]string{"gemini-3-flash": "exp-stale"},
+				aicodeSurfaceConfig: &sdkauth.AICodeSurfaceConfig{
+					AgentExperiences: &sdkauth.AICodeExperienceGroup{
+						ExperienceNames: []string{"exp-stale"},
+					},
+				},
+				aicodeUserTier:         "g1-pro-tier",
+				aicodeUserTierEndpoint: coreauth.AntigravityAICodeEndpointFingerprint(aicodeSrv.URL),
+				aicodeExperimentFlags:  map[string]bool{coreauth.AntigravityAICodeFlagUseJetskiEndpoint: true},
+				aicodeFlagsLoaded:      true,
+				routeFingerprint:       routeFP,
+				grantFingerprint:       coreauth.AntigravityAuthGrantFingerprint(auth),
+			}
+			antigravityCapabilityMu.Lock()
+			antigravityCapabilityCache[cacheKey] = antigravityCapabilityCacheEntry{
+				hints:                    seededHints.clone(),
+				snapshotAICodeMeta:       buildCoreAICodeCatalogMetadata(seededHints, snapRouteFP),
+				snapshotAICodeFresh:      true,
+				snapshotRouteFingerprint: snapRouteFP,
+				expiresAt:                time.Time{},
+				lastUsed:                 baseNow,
+			}
+			antigravityCapabilityMu.Unlock()
+
+			got := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
+
+			// Broad v1internal catalog fields and fresh partial webSearchModelIds must be preserved.
+			if _, okFlash := got.ModelIDs["gemini-3-flash"]; !okFlash {
+				t.Fatalf("returned ModelIDs missing cached gemini-3-flash: %+v", got.ModelIDs)
+			}
+			if _, okPro := got.ModelIDs["gemini-2.5-pro"]; !okPro {
+				t.Fatalf("returned ModelIDs missing cached gemini-2.5-pro: %+v", got.ModelIDs)
+			}
+			if _, okWS := got.WebSearchModelIDs["gemini-3-flash"]; !okWS {
+				t.Fatalf("returned WebSearchModelIDs missing partial v1internal gemini-3-flash: %+v", got.WebSearchModelIDs)
+			}
+			if got.deprecatedModelReroutes["gemini-legacy"] != "gemini-3-flash" {
+				t.Fatalf("returned deprecatedModelReroutes = %+v, want gemini-legacy->gemini-3-flash", got.deprecatedModelReroutes)
+			}
+			if got.modelThinkingLevels["gemini-3-flash"] != "high" {
+				t.Fatalf("returned modelThinkingLevels = %+v, want gemini-3-flash=high", got.modelThinkingLevels)
+			}
+
+			// Stale AICode metadata must be stripped and suppressed on returned hints.
+			if got.hasAICodeMetadata() || !got.suppressAICodeMetadata || got.aicodeUserTierEndpoint != "" {
+				t.Fatalf("returned hints leaked stale AICode metadata or missed suppression: %+v", got)
+			}
+
+			// Cached snapshot on the same route must also have stale AICode metadata cleared while keeping broad ModelIDs.
+			antigravityCapabilityMu.RLock()
+			cachedEntry := antigravityCapabilityCache[cacheKey]
+			antigravityCapabilityMu.RUnlock()
+			if cachedEntry.hints.hasAICodeMetadata() || !cachedEntry.hints.suppressAICodeMetadata || cachedEntry.hints.aicodeUserTierEndpoint != "" {
+				t.Fatalf("cached hints leaked stale AICode metadata: %+v", cachedEntry.hints)
+			}
+			if cachedEntry.snapshotAICodeMeta != nil && !cachedEntry.snapshotAICodeMeta.IsEmpty() {
+				t.Fatalf("cached snapshotAICodeMeta not cleared: %+v", cachedEntry.snapshotAICodeMeta)
+			}
+			if cachedEntry.snapshotAICodeFresh {
+				t.Fatal("cached snapshotAICodeFresh = true, want false")
+			}
+			if _, okFlash := cachedEntry.hints.ModelIDs["gemini-3-flash"]; !okFlash {
+				t.Fatalf("cached ModelIDs lost broad v1internal catalog: %+v", cachedEntry.hints.ModelIDs)
+			}
+		})
+	}
+}
+
+func TestAntigravityAICodeAuthErrorDoesNotTerminallySuppressBroadBearer(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	resetAntigravityAICodeProbeCaches()
+	t.Cleanup(func() {
+		resetAntigravityCapabilityCache()
+		resetAntigravityAICodeProbeCaches()
+	})
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+
+	var clockMu sync.Mutex
+	currentNow := time.Date(2026, 11, 29, 17, 0, 0, 0, time.UTC)
+	origNow := antigravityNowFunc
+	antigravityNowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentNow
+	}
+	t.Cleanup(func() { antigravityNowFunc = origNow })
+
+	var tokenHits, v1internalHits atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	var v1internalStatus atomic.Int32
+	v1internalStatus.Store(http.StatusServiceUnavailable)
+	v1internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v1internalHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		code := int(v1internalStatus.Load())
+		if code != http.StatusOK {
+			rpcStatus := "UNAVAILABLE"
+			if code == http.StatusUnauthorized {
+				rpcStatus = "UNAUTHENTICATED"
+			}
+			w.WriteHeader(code)
+			_, _ = fmt.Fprintf(w, `{"error":{"code":%d,"status":%q}}`, code, rpcStatus)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"models":{"gemini-3-flash":{"model":"MODEL_PLACEHOLDER_M18"}},"webSearchModelIds":["gemini-3-flash"]}`)
+	}))
+	t.Cleanup(v1internalSrv.Close)
+
+	origTokenEP := antigravityAICodeTokenEndpoint
+	antigravityAICodeTokenEndpoint = tokenSrv.URL
+	t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	cfg := &config.Config{}
+	cfg.Antigravity.AICodeEndpointMode = internalconfig.AntigravityAICodeEndpointModeAuto
+	svc := &Service{cfg: cfg, coreManager: manager}
+
+	cred := antigravityTestAuth("broad-valid-aicode-invalid-grant", v1internalSrv.URL)
+	cred.Status = coreauth.StatusActive
+	cred.RequiresSignIn = true
+	cred.RejectedRefreshToken = "dead-rt-only"
+	cred.Metadata["refresh_token"] = "dead-rt-only"
+	cred.Metadata["expired"] = currentNow.Add(2 * time.Hour).Format(time.RFC3339)
+
+	registered, errReg := manager.Register(t.Context(), cred)
+	if errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	t.Cleanup(func() {
+		svc.shutdownAntigravitySnapshotTracking()
+		GlobalModelRegistry().UnregisterClient(registered.ID)
+	})
+
+	// Seed a cached snapshot with stale AICode metadata on the same route.
+	cacheKey := svc.antigravityCapabilityKey(registered)
+	snapRouteFP := svc.antigravitySnapshotRouteFingerprint(registered)
+	routeFP := antigravityCapabilityRouteFingerprintWithAICode(registered, antigravityModelFetchProxyURLWithConfig(registered, cfg), resolveAntigravityModelUserAgent(registered), internalconfig.AntigravityAICodeEndpointModeAuto)
+	seededHints := antigravityModelCapabilityHints{
+		ModelIDs:              map[string]struct{}{"gemini-cached-broad": {}},
+		aicodeUserTier:        "g1-pro-tier",
+		aicodeExperiences:     map[string]string{"gemini-cached-broad": "exp-stale"},
+		aicodeExperimentFlags: map[string]bool{coreauth.AntigravityAICodeFlagUseJetskiEndpoint: true},
+		aicodeFlagsLoaded:     true,
+		routeFingerprint:      routeFP,
+		grantFingerprint:      coreauth.AntigravityAuthGrantFingerprint(registered),
+	}
+	antigravityCapabilityMu.Lock()
+	antigravityCapabilityCache[cacheKey] = antigravityCapabilityCacheEntry{
+		hints:                    seededHints.clone(),
+		snapshotAICodeMeta:       buildCoreAICodeCatalogMetadata(seededHints, snapRouteFP),
+		snapshotAICodeFresh:      true,
+		snapshotRouteFingerprint: snapRouteFP,
+		expiresAt:                time.Time{},
+		lastUsed:                 currentNow,
+	}
+	antigravityCapabilityMu.Unlock()
+
+	// Phase 1: v1internal returns 503 while AICode /token returns 400 invalid_grant.
+	got1 := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), registered)
+	if v1internalHits.Load() != 1 || tokenHits.Load() != 1 {
+		t.Fatalf("Phase 1 hits v1internal=%d token=%d, want 1/1", v1internalHits.Load(), tokenHits.Load())
+	}
+	if got1.hasAICodeMetadata() || !got1.suppressAICodeMetadata {
+		t.Fatalf("Phase 1 did not strip/suppress stale AICode metadata: %+v", got1)
+	}
+	if _, okBroad := got1.ModelIDs["gemini-cached-broad"]; !okBroad {
+		t.Fatalf("Phase 1 dropped retained broad v1internal catalog: %+v", got1.ModelIDs)
+	}
+	if isAntigravityTokenTerminallySuppressed(registered) {
+		t.Fatal("Phase 1 terminally suppressed valid broad bearer on AICode-only invalid_grant + v1internal 503")
+	}
+	if shouldSkipAntigravityModelProbe(registered, currentNow) {
+		t.Fatal("Phase 1 caused shouldSkipAntigravityModelProbe=true for valid broad bearer")
+	}
+
+	broadToken, _ := registered.Metadata["access_token"].(string)
+	termKey := antigravityTerminalAuthFailureKey(registered, broadToken)
+	flightKey := antigravityTokenFailureKey(cacheKey, broadToken)
+	antigravityCapabilityMu.RLock()
+	_, hasTerminal := antigravityAuthFailureCache[termKey]
+	flightState, hasFlight := antigravityAuthFailureCache[flightKey]
+	antigravityCapabilityMu.RUnlock()
+	if hasTerminal {
+		t.Fatalf("Phase 1 wrote cross-route terminal suppression entry %q for valid broad bearer", termKey)
+	}
+	if !hasFlight || flightState.terminal {
+		t.Fatalf("Phase 1 flightKey failure state = (%+v, %v), want non-terminal transient backoff", flightState, hasFlight)
+	}
+	delay := flightState.nextRetry.Sub(currentNow)
+	if delay < time.Minute || delay > 2*time.Minute {
+		t.Fatalf("Phase 1 backoff delay = %s, want transient [1m, 2m] (not 5m-10m auth-error backoff)", delay)
+	}
+
+	// Phase 2: v1internal recovers to 200; advancing past transient backoff (3m) must probe and succeed.
+	v1internalStatus.Store(http.StatusOK)
+	clockMu.Lock()
+	currentNow = currentNow.Add(3 * time.Minute)
+	clockMu.Unlock()
+
+	got2 := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), registered)
+	if v1internalHits.Load() != 2 {
+		t.Fatalf("Phase 2 v1internal hits = %d, want 2 (broad bearer must recover once 503 clears)", v1internalHits.Load())
+	}
+	if _, okFlash := got2.ModelIDs["gemini-3-flash"]; !okFlash {
+		t.Fatalf("Phase 2 ModelIDs = %+v, want recovered gemini-3-flash", got2.ModelIDs)
+	}
+	if _, okWS := got2.WebSearchModelIDs["gemini-3-flash"]; !okWS {
+		t.Fatalf("Phase 2 WebSearchModelIDs = %+v, want recovered gemini-3-flash", got2.WebSearchModelIDs)
+	}
+	if got2.hasAICodeMetadata() || !got2.suppressAICodeMetadata {
+		t.Fatalf("Phase 2 leaked stale AICode metadata or lost suppression: %+v", got2)
+	}
+	if isAntigravityTokenTerminallySuppressed(registered) {
+		t.Fatal("Phase 2 unexpectedly marked broad bearer terminally suppressed")
+	}
+
+	// Phase 3 (control): genuine v1internal 401 on the broad bearer with rejected refresh grant
+	// must STILL write cross-route terminal suppression.
+	v1internalStatus.Store(http.StatusUnauthorized)
+	broad401Cred := antigravityTestAuth("broad-401-terminal-control", v1internalSrv.URL)
+	broad401Cred.Status = coreauth.StatusActive
+	broad401Cred.RequiresSignIn = true
+	broad401Cred.RejectedRefreshToken = "dead-rt-broad-401"
+	broad401Cred.Metadata["refresh_token"] = "dead-rt-broad-401"
+	broad401Cred.Metadata["expired"] = currentNow.Add(2 * time.Hour).Format(time.RFC3339)
+
+	registered401, errReg401 := manager.Register(t.Context(), broad401Cred)
+	if errReg401 != nil {
+		t.Fatalf("Register(broad401) error = %v", errReg401)
+	}
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(registered401.ID) })
+
+	svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), registered401)
+	if !isAntigravityTokenTerminallySuppressed(registered401) {
+		t.Fatal("Phase 3 control: genuine v1internal 401 with rejected refresh grant was NOT terminally suppressed")
 	}
 }

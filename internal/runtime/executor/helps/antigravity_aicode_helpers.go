@@ -49,9 +49,24 @@ func IsAntigravityAICodeHost(rawURL string) bool {
 		strings.HasSuffix(host, ".businessaicode.googleapis.com")
 }
 
-// AntigravityAICodeFlagDarkLaunchQuotaStatus is the Mendel experiment flag
-// enabling dark-launch GET /v1alpha:fetchQuotaStatus refreshes in auto mode.
-const AntigravityAICodeFlagDarkLaunchQuotaStatus = "dark-launch-aicode-quota-status"
+const (
+	// AntigravityAICodeFlagDarkLaunchQuotaStatus is the Mendel experiment flag
+	// enabling dark-launch GET /v1alpha:fetchQuotaStatus refreshes in auto mode.
+	AntigravityAICodeFlagDarkLaunchQuotaStatus = cliproxyauth.AntigravityAICodeFlagDarkLaunchQuotaStatus
+	// AntigravityAuthModeBusinessAgentPlatformPaygo is the Hub 2.36.0 PayGo auth_mode
+	// that always omits X-Goog-User-Project on all outbound hosts.
+	AntigravityAuthModeBusinessAgentPlatformPaygo = "business_agent_platform_paygo"
+	// AntigravityAuthModeBusinessLicensedEnterprise is the Hub 2.36.0 enterprise auth_mode
+	// that keeps X-Goog-User-Project on businessaicode hosts and omits it on cloudcode-pa.
+	AntigravityAuthModeBusinessLicensedEnterprise = "business_licensed_enterprise"
+)
+
+// ShouldOmitAntigravityUserProjectHeader reports whether X-Goog-User-Project
+// must be omitted for auth and targetURL per Hub 2.36.0 rules (always omitted
+// for business_agent_platform_paygo and non-AICode Google hosts).
+func ShouldOmitAntigravityUserProjectHeader(auth *cliproxyauth.Auth, targetURL string) bool {
+	return antigravity.ShouldOmitAntigravityUserProjectHeader(AntigravityAuthMode(auth), targetURL)
+}
 
 // IsAntigravityBusinessAICodeHost reports whether rawURL targets a Business
 // AICode host where request metadata labels move into X-Aicode-* headers and
