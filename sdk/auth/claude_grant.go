@@ -25,7 +25,11 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 	if exchange != nil {
 		td, err = exchange(ctx, auth, refreshToken)
 	} else {
-		td, err = NewClaudeGrantClient(cfg, auth.ProxyURL, client).RefreshTokensWithRetry(ctx, refreshToken, 3)
+		accessToken := strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "access_token"))
+		if accessToken == "" {
+			accessToken = strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "accessToken"))
+		}
+		td, err = NewClaudeGrantClient(cfg, auth.ProxyURL, client).RefreshTokensForCredential(ctx, refreshToken, accessToken, 3)
 	}
 	if err != nil {
 		return nil, err

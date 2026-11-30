@@ -2,11 +2,14 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -157,5 +160,47 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if auth == nil {
 		return nil, fmt.Errorf("claude executor: auth is nil")
 	}
-	return sdkauth.RefreshClaude(ctx, e.cfg, auth, nil, e.oauthTokenRefresher)
+	return sdkauth.RefreshClaude(ctx, e.cfg, auth, nil, e.exchangeClaudeRefresh)
+}
+
+// exchangeClaudeRefresh is the exchange step of sdkauth.RefreshClaude. It spends the refresh grant
+// through the refresh journal and turns a refresh that another instance holds into a deferral.
+func (e *ClaudeExecutor) exchangeClaudeRefresh(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*claudeauth.ClaudeTokenData, error) {
+	td, err := e.refreshClaudeTokens(ctx, auth, refreshToken)
+	if err != nil {
+		// Another instance holds the claim for this grant. While the current access
+		// token still works, wait for its receipt instead of reporting a recovery
+		// state; once the token has expired, a stuck claim must become visible.
+		var outcome *codexauth.RefreshOutcomeUnknownError
+		if errors.As(err, &outcome) && outcome.Stage == "pending" && auth.HasValidAccessToken(time.Now()) {
+			return nil, fmt.Errorf("%w: refresh in progress on another instance", claudeauth.ErrClaudeRefreshDeferred)
+		}
+		return nil, err
+	}
+	return td, nil
+}
+
+func (e *ClaudeExecutor) refreshClaudeTokens(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*claudeauth.ClaudeTokenData, error) {
+	if e != nil && e.oauthTokenRefresher != nil {
+		return e.oauthTokenRefresher(ctx, auth, refreshToken)
+	}
+	// The refresh coordinates through the refresh journal, keyed by the refresh and access tokens, so every instance holding this credential spends its grant at most once.
+	accessToken := claudeauth.ReadMetadataString(&auth.Metadata, "access_token")
+	if accessToken == "" {
+		accessToken = claudeauth.ReadMetadataString(&auth.Metadata, "accessToken")
+	}
+	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
+	if e.cfg == nil || strings.TrimSpace(e.cfg.AuthDir) == "" {
+		if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+			svc.SetRefreshJournal(&codexauth.FileRefreshJournal{Dir: filepath.Dir(path)})
+		}
+	}
+	if store := sdkauth.GetTokenStore(); store != nil {
+		if _, isFileStore := store.(*sdkauth.FileTokenStore); !isFileStore {
+			if journal, okJournal := store.(codexauth.RefreshJournal); okJournal {
+				svc.SetRefreshJournal(journal)
+			}
+		}
+	}
+	return svc.RefreshTokensForCredential(ctx, refreshToken, accessToken, 3)
 }
