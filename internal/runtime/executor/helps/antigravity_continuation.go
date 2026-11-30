@@ -4,10 +4,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -20,22 +26,136 @@ const (
 	// errors during a continuation leg.
 	AntigravityMaxContinuationRetriesPerLeg = 3
 	// AntigravityContinuationInitialBackoff is the initial exponential backoff delay
-	// (100ms, 200ms, 400ms) for continuation leg retries.
+	// (100ms, 200ms, 400ms, ..., capped at 5s) for continuation leg retries.
 	AntigravityContinuationInitialBackoff = 100 * time.Millisecond
+	// AntigravityContinuationMaxRetryBackoff caps continuation exponential backoff
+	// matching native Hub 2.36.0 (0x14255c580).
+	AntigravityContinuationMaxRetryBackoff = 5 * time.Second
+	// AntigravityContinuationMaxErrorResumeDelay caps mid-continuation error resume
+	// delay matching native Hub 2.36.0 canResumeOnError (0x14255bca0).
+	AntigravityContinuationMaxErrorResumeDelay = 60 * time.Second
 )
 
+var antigravityContinuationRequestSeq atomic.Uint64
+var antigravityContinuationJitterFactorFn atomic.Pointer[func() float64]
+
+// SetAntigravityContinuationJitterFactorForTest overrides the [0, 1] jitter
+// factor source used by AntigravityContinuationRetryBackoff and returns a
+// restore function. Passing nil restores the default math/rand/v2 source.
+func SetAntigravityContinuationJitterFactorForTest(fn func() float64) func() {
+	var next *func() float64
+	if fn != nil {
+		next = &fn
+	}
+	prev := antigravityContinuationJitterFactorFn.Swap(next)
+	return func() {
+		antigravityContinuationJitterFactorFn.Store(prev)
+	}
+}
+
 // AntigravityContinuationRetryBackoff computes the exponential backoff delay
-// (100ms, 200ms, 400ms) for a 0-indexed continuation leg retry attempt, honoring
-// a smaller non-negative upstream retryAfter hint when present.
+// (100ms, 200ms, 400ms, ..., capped at 5s) with half-interval [0.5x, 1.0x]
+// jitter for a 0-indexed continuation leg retry attempt, honoring an upstream
+// non-429 retryAfter floor when <= 60s.
 func AntigravityContinuationRetryBackoff(attempt int, retryAfter *time.Duration) time.Duration {
 	if attempt < 0 {
 		attempt = 0
 	}
-	backoff := AntigravityContinuationInitialBackoff << attempt
-	if retryAfter != nil && *retryAfter >= 0 && *retryAfter < backoff {
+	backoff := AntigravityContinuationInitialBackoff
+	for i := 0; i < attempt && backoff < AntigravityContinuationMaxRetryBackoff; i++ {
+		if backoff > AntigravityContinuationMaxRetryBackoff/2 {
+			backoff = AntigravityContinuationMaxRetryBackoff
+			break
+		}
+		backoff *= 2
+	}
+	factor := rand.Float64()
+	if fnPtr := antigravityContinuationJitterFactorFn.Load(); fnPtr != nil && *fnPtr != nil {
+		factor = (*fnPtr)()
+	}
+	if factor < 0 {
+		factor = 0
+	} else if factor > 1 {
+		factor = 1
+	}
+	half := backoff / 2
+	jittered := half + time.Duration(float64(backoff-half)*factor)
+	if retryAfter != nil && *retryAfter > jittered && *retryAfter <= AntigravityContinuationMaxErrorResumeDelay {
 		return *retryAfter
 	}
-	return backoff
+	return jittered
+}
+
+// IsAntigravityContinuationBudgetExhaustedError reports whether an error on a
+// continuation leg (leg >= 2) indicates output/input token budget exhaustion
+// matching Hub 2.36.0 isContinuationBudgetExhaustedError (0x14255c800) so the
+// executor can convert it into a clean synthetic MAX_TOKENS completion.
+func IsAntigravityContinuationBudgetExhaustedError(statusCode int, body []byte) bool {
+	if statusCode != 0 && statusCode != http.StatusBadRequest && statusCode != 3 && statusCode != 11 {
+		return false
+	}
+	if len(body) == 0 {
+		return false
+	}
+	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
+	var (
+		hasCode bool
+		code    int64
+		status  string
+		msg     string
+	)
+	if ojson.ValidBytes(unwrapped) {
+		root := util.ParseGJSONBytesNoCopy(unwrapped)
+		errObj := root.Get("error")
+		if !errObj.IsObject() {
+			errObj = root.Get("response.error")
+		}
+		if errObj.IsObject() {
+			codeRes := errObj.Get("code")
+			if codeRes.Exists() {
+				parsedCode, okCode := antigravity.ParseExactJSONInt64(codeRes)
+				if !okCode {
+					return false
+				}
+				if parsedCode != 3 && parsedCode != 11 && parsedCode != http.StatusBadRequest {
+					return false
+				}
+				hasCode = true
+				code = parsedCode
+			}
+			status = strings.ToUpper(strings.TrimSpace(errObj.Get("status").String()))
+			msg = errObj.Get("message").String()
+		}
+	}
+	if status != "" && status != "INVALID_ARGUMENT" && status != "OUT_OF_RANGE" {
+		return false
+	}
+	// Reject explicit non-INVALID_ARGUMENT/non-OUT_OF_RANGE numeric error codes
+	// (such as gRPC code 9 FAILED_PRECONDITION) even when mapped to HTTP 400.
+	if hasCode && code != 3 && code != 11 && code != http.StatusBadRequest {
+		return false
+	}
+	codeEligible := status == "INVALID_ARGUMENT" ||
+		status == "OUT_OF_RANGE" ||
+		(hasCode && (code == 3 || code == 11)) ||
+		(statusCode == http.StatusBadRequest && (!hasCode || code == http.StatusBadRequest))
+	if !codeEligible {
+		return false
+	}
+	if strings.TrimSpace(msg) == "" {
+		msg = string(unwrapped)
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "max_output_tokens") && strings.Contains(lower, "has already been exhausted") {
+		return true
+	}
+	if strings.Contains(lower, "the input token count exceeds the maximum number of tokens allowed") {
+		return true
+	}
+	if strings.Contains(lower, "more than the max tokens limit allowed") {
+		return true
+	}
+	return false
 }
 
 // IsNonTerminalAntigravityFinishReason reports whether reason indicates a
@@ -45,44 +165,71 @@ func IsNonTerminalAntigravityFinishReason(reason string) bool {
 	return strings.EqualFold(strings.TrimSpace(reason), "CONTINUATION")
 }
 
+func extractAntigravityRequestContinuationTokenResult(root ojson.Result) string {
+	if !root.IsObject() {
+		return ""
+	}
+	for _, path := range [][]string{
+		{"request", "continuationToken"},
+		{"request", "continuation_token"},
+		{"continuationToken"},
+		{"continuation_token"},
+	} {
+		if tok := getFirstWinsAntigravityJSONPath(root, path...); tok.Exists() && tok.Type == ojson.String {
+			if trimmed := strings.TrimSpace(tok.String()); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
 // HasAntigravityContinuationTokenDoc reports whether doc carries a non-empty
-// continuationToken in either nested v1internal or flat request form.
+// continuationToken in either nested v1internal or flat request form using
+// strict level-by-level first-wins lookup.
 func HasAntigravityContinuationTokenDoc(doc *ojson.Doc) bool {
-	if doc == nil {
+	return ExtractAntigravityRequestContinuationTokenDoc(doc) != ""
+}
+
+// HasAntigravityWireContinuationTokenDoc reports whether doc retains a non-empty
+// continuationToken at the actual wire location sent to CCPA: request.continuationToken
+// (or request.continuation_token) when a request container object exists, else top-level.
+func HasAntigravityWireContinuationTokenDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
 		return false
 	}
-	for _, path := range []string{
-		"request.continuationToken",
-		"request.continuation_token",
-		"continuationToken",
-		"continuation_token",
-	} {
-		val := doc.Get(path)
-		if val.Type == ojson.String && strings.TrimSpace(val.String()) != "" {
-			return true
+	root := util.ParseGJSONBytesNoCopy(doc.Bytes())
+	if !root.IsObject() {
+		return false
+	}
+	if reqObj := getFirstWinsAntigravityJSONPath(root, "request"); reqObj.Exists() && reqObj.IsObject() {
+		for _, key := range []string{"continuationToken", "continuation_token"} {
+			if tok := getFirstWinsAntigravityJSONPath(reqObj, key); tok.Exists() && tok.Type == ojson.String {
+				if strings.TrimSpace(tok.String()) != "" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, key := range []string{"continuationToken", "continuation_token"} {
+		if tok := getFirstWinsAntigravityJSONPath(root, key); tok.Exists() && tok.Type == ojson.String {
+			if strings.TrimSpace(tok.String()) != "" {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // HasAntigravityContinuationTokenBytes reports whether raw JSON carries a
-// non-empty continuationToken in either nested v1internal or flat request form.
+// non-empty continuationToken in either nested v1internal or flat request form
+// using strict level-by-level first-wins lookup.
 func HasAntigravityContinuationTokenBytes(raw []byte) bool {
-	if len(raw) == 0 || !bytes.Contains(raw, []byte("continuation")) {
+	if len(raw) == 0 || (!bytes.Contains(raw, []byte("continuation")) && !bytes.Contains(raw, []byte("\\u"))) {
 		return false
 	}
-	for _, path := range []string{
-		"request.continuationToken",
-		"request.continuation_token",
-		"continuationToken",
-		"continuation_token",
-	} {
-		val := ojson.GetBytesNoCopy(raw, path)
-		if val.Type == ojson.String && strings.TrimSpace(val.String()) != "" {
-			return true
-		}
-	}
-	return false
+	return extractAntigravityRequestContinuationTokenResult(util.ParseGJSONBytesNoCopy(raw)) != ""
 }
 
 // ExtractAntigravityContinuationToken inspects both top-level candidates.0 and
@@ -141,11 +288,11 @@ func ExtractAntigravityContinuationToken(payload []byte) (token string, isContin
 }
 
 // BuildAntigravityContinuationDoc clones baseDoc via *ojson.Doc, preserves
-// envelope fields (project, model, requestId, userAgent, requestType,
-// enabledCreditTypes, request.labels, request.sessionId, request.toolConfig,
-// etc.), explicitly deletes the exact 5 fields omitted by native Hub on leg 2+
-// (contents, tools, systemInstruction, generationConfig, continuationToken,
-// including snake_case variants), and sets continuationToken to token.
+// envelope and conversation fields (contents, tools, systemInstruction,
+// generationConfig, labels, sessionId, toolConfig) matching Hub 2.36.0
+// cloneCCPARequestWithContinuationToken (0x14256fd80), deletes snake_case
+// continuation_token, writes continuationToken, and refreshes the outer
+// requestId when present.
 func BuildAntigravityContinuationDoc(baseDoc *ojson.Doc, token string) *ojson.Doc {
 	var raw []byte
 	if baseDoc != nil {
@@ -155,29 +302,44 @@ func BuildAntigravityContinuationDoc(baseDoc *ojson.Doc, token string) *ojson.Do
 		raw = []byte(`{}`)
 	}
 	doc := ojson.NewDoc(raw)
+	DeduplicateAntigravityPayloadObjectKeysDoc(doc)
 
 	prefix := ""
-	if doc.Get("request").IsObject() {
+	root := doc.Get("@this")
+	if getFirstWinsAntigravityObjectField(root, "request").IsObject() {
 		prefix = "request."
 	}
 
-	// Explicitly delete the exact 5 fields (and snake_case spellings) omitted on continuation legs.
-	for _, field := range []string{
-		"contents",
-		"tools",
-		"systemInstruction",
-		"system_instruction",
-		"generationConfig",
-		"generation_config",
-		"continuationToken",
-		"continuation_token",
-	} {
-		_ = doc.Delete(prefix + field)
-	}
+	_ = doc.Delete(prefix + "continuationToken")
+	_ = doc.Delete(prefix + "continuation_token")
 	if trimmed := strings.TrimSpace(token); trimmed != "" {
 		_ = doc.Set(prefix+"continuationToken", trimmed)
 	}
+	if reqIDNode := getFirstWinsAntigravityObjectField(root, "requestId"); reqIDNode.Exists() && reqIDNode.Type == ojson.String {
+		if refreshed := nextAntigravityContinuationRequestID(reqIDNode.String()); refreshed != "" {
+			_ = doc.Set("requestId", refreshed)
+		}
+	}
 	return doc
+}
+
+func nextAntigravityContinuationRequestID(current string) string {
+	trimmed := strings.TrimSpace(current)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) == 5 || len(parts) == 4 {
+		if step, errParse := strconv.ParseInt(parts[len(parts)-1], 10, 64); errParse == nil {
+			delta := int64(antigravityContinuationRequestSeq.Add(1))
+			parts[len(parts)-1] = strconv.FormatInt(step+delta, 10)
+			return strings.Join(parts, "/")
+		}
+	}
+	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
+		return parts[0] + "/" + uuid.NewString()
+	}
+	return uuid.NewString()
 }
 
 // StripAntigravityIntermediateContinuationPayload removes non-terminal
@@ -292,23 +454,44 @@ func SynthesizeAntigravityMaxTokensPayload(lastPayload []byte) []byte {
 	return doc.Bytes()
 }
 
-// SynthesizeAntigravityTerminalMaxTokensFrame builds a content-free terminal
-// MAX_TOKENS frame carrying response metadata from lastPayload and optional
-// accumulated usageMetadata, preventing already-emitted leg-32 parts from being
-// duplicated downstream.
+// SynthesizeAntigravityTerminalMaxTokensFrame builds a fresh single-candidate
+// terminal MAX_TOKENS frame with content {"role":"model"} (no duplicate parts
+// and no carried-over candidates[1:]), copying only modelVersion, responseId,
+// and optional accumulated usageMetadata while preserving wrapped vs flat shape,
+// matching Hub 2.36.0 newSyntheticMaxTokens (0x1425712a0).
 func SynthesizeAntigravityTerminalMaxTokensFrame(lastPayload, usageRaw []byte) []byte {
-	synth := SynthesizeAntigravityMaxTokensPayload(lastPayload)
-	doc := ojson.NewDoc(synth)
-	if doc.Get("response.candidates.0").IsObject() {
-		_ = doc.Delete("response.candidates.0.content")
-	} else if doc.Get("candidates.0").IsObject() {
-		_ = doc.Delete("candidates.0.content")
+	wrapped := true
+	var modelVersion, responseID string
+	if len(lastPayload) > 0 && ojson.ValidBytes(lastPayload) {
+		root := util.ParseGJSONBytesNoCopy(lastPayload)
+		if respObj := root.Get("response"); respObj.IsObject() {
+			wrapped = true
+			modelVersion = strings.TrimSpace(respObj.Get("modelVersion").String())
+			responseID = strings.TrimSpace(respObj.Get("responseId").String())
+		} else {
+			wrapped = false
+			modelVersion = strings.TrimSpace(root.Get("modelVersion").String())
+			responseID = strings.TrimSpace(root.Get("responseId").String())
+		}
 	}
-	out := doc.Bytes()
-	if len(usageRaw) > 0 {
-		out = InjectAntigravityUsageMetadata(out, usageRaw)
+	var doc *ojson.Doc
+	prefix := ""
+	if wrapped {
+		doc = ojson.NewDocString(`{"response":{"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}]}}`)
+		prefix = "response."
+	} else {
+		doc = ojson.NewDocString(`{"candidates":[{"content":{"role":"model"},"finishReason":"MAX_TOKENS"}]}`)
 	}
-	return out
+	if modelVersion != "" {
+		_ = doc.Set(prefix+"modelVersion", modelVersion)
+	}
+	if responseID != "" {
+		_ = doc.Set(prefix+"responseId", responseID)
+	}
+	if len(usageRaw) > 0 && ojson.ValidBytes(usageRaw) {
+		_ = doc.SetRawBytes(prefix+"usageMetadata", usageRaw)
+	}
+	return doc.Bytes()
 }
 
 // ExtractAntigravityUsageMetadataRaw extracts the raw JSON object bytes of
@@ -337,7 +520,11 @@ func ExtractAntigravityUsageMetadataRaw(payload []byte) []byte {
 }
 
 // AccumulateAntigravityUsageMetadata merges two per-leg usageMetadata JSON
-// objects by summing token counters across continuation legs using *ojson.Doc.
+// objects matching Hub 2.36.0 applyUsageOutcome (0x1425707a0): latest present
+// promptTokenCount/cachedContentTokenCount/toolUsePromptTokenCount (explicit 0
+// overwrites while omitted preserves prior), summed
+// candidatesTokenCount/thoughtsTokenCount, merged modality detail arrays, and
+// recomputed totalTokenCount.
 func AccumulateAntigravityUsageMetadata(prevRaw, currentRaw []byte) []byte {
 	prevValid := len(prevRaw) > 0 && ojson.ValidBytes(prevRaw)
 	currValid := len(currentRaw) > 0 && ojson.ValidBytes(currentRaw)
@@ -354,42 +541,123 @@ func AccumulateAntigravityUsageMetadata(prevRaw, currentRaw []byte) []byte {
 	curr := util.ParseGJSONBytesNoCopy(currentRaw)
 	doc := ojson.NewDoc(currentRaw)
 
-	tokenFields := []string{
-		"promptTokenCount",
-		"candidatesTokenCount",
-		"thoughtsTokenCount",
-		"cachedContentTokenCount",
-		"toolUsePromptTokenCount",
-	}
-	for _, field := range tokenFields {
+	resolveLatestPresent := func(field string) (int64, bool) {
 		pVal := prev.Get(field)
 		cVal := curr.Get(field)
-		if pVal.Exists() || cVal.Exists() {
-			_ = doc.Set(field, pVal.Int()+cVal.Int())
+		if cVal.Exists() && cVal.Type != ojson.Null {
+			val := cVal.Int()
+			_ = doc.Set(field, val)
+			return val, true
 		}
+		if pVal.Exists() && pVal.Type != ojson.Null {
+			val := pVal.Int()
+			_ = doc.Set(field, val)
+			return val, true
+		}
+		return 0, false
+	}
+
+	resolveSum := func(field string) (int64, bool) {
+		pVal := prev.Get(field)
+		cVal := curr.Get(field)
+		if !pVal.Exists() && !cVal.Exists() {
+			return 0, false
+		}
+		val := pVal.Int() + cVal.Int()
+		_ = doc.Set(field, val)
+		return val, true
+	}
+
+	promptCount, hasPrompt := resolveLatestPresent("promptTokenCount")
+	_, _ = resolveLatestPresent("cachedContentTokenCount")
+	toolUsePromptCount, hasToolUsePrompt := resolveLatestPresent("toolUsePromptTokenCount")
+	candidatesCount, hasCandidates := resolveSum("candidatesTokenCount")
+	thoughtsCount, hasThoughts := resolveSum("thoughtsTokenCount")
+
+	for _, field := range []string{
+		"promptTokensDetails",
+		"cacheTokensDetails",
+		"cachedContentTokenDetails",
+		"toolUsePromptTokensDetails",
+	} {
+		if mergedRaw, ok := mergeAntigravityModalityDetails(prev.Get(field), curr.Get(field), false); ok {
+			_ = doc.SetRawBytes(field, mergedRaw)
+		}
+	}
+	if mergedRaw, ok := mergeAntigravityModalityDetails(prev.Get("candidatesTokensDetails"), curr.Get("candidatesTokensDetails"), true); ok {
+		_ = doc.SetRawBytes("candidatesTokensDetails", mergedRaw)
 	}
 
 	pTotal := prev.Get("totalTokenCount")
 	cTotal := curr.Get("totalTokenCount")
-	if pTotal.Exists() || cTotal.Exists() {
-		prevLegTotal := pTotal.Int()
-		if !pTotal.Exists() {
-			prevLegTotal = prev.Get("promptTokenCount").Int() +
-				prev.Get("candidatesTokenCount").Int() +
-				prev.Get("thoughtsTokenCount").Int() +
-				prev.Get("toolUsePromptTokenCount").Int()
+	if hasPrompt || hasCandidates || hasThoughts || hasToolUsePrompt || pTotal.Exists() || cTotal.Exists() {
+		recomputed := promptCount + candidatesCount + thoughtsCount + toolUsePromptCount
+		if recomputed > 0 || hasPrompt || hasCandidates || hasThoughts || hasToolUsePrompt {
+			_ = doc.Set("totalTokenCount", recomputed)
+		} else if cTotal.Exists() && cTotal.Int() > 0 {
+			_ = doc.Set("totalTokenCount", cTotal.Int())
+		} else if pTotal.Exists() {
+			_ = doc.Set("totalTokenCount", pTotal.Int())
 		}
-		currLegTotal := cTotal.Int()
-		if !cTotal.Exists() {
-			currLegTotal = curr.Get("promptTokenCount").Int() +
-				curr.Get("candidatesTokenCount").Int() +
-				curr.Get("thoughtsTokenCount").Int() +
-				curr.Get("toolUsePromptTokenCount").Int()
-		}
-		_ = doc.Set("totalTokenCount", prevLegTotal+currLegTotal)
 	}
 
 	return doc.Bytes()
+}
+
+func mergeAntigravityModalityDetails(prevArr, currArr ojson.Result, sum bool) ([]byte, bool) {
+	hasPrev := prevArr.IsArray() && len(prevArr.Array()) > 0
+	hasCurr := currArr.IsArray() && len(currArr.Array()) > 0
+	if !hasPrev && !hasCurr {
+		return nil, false
+	}
+	type modalityEntry struct {
+		modality   string
+		tokenCount int64
+	}
+	var order []string
+	entries := make(map[string]*modalityEntry)
+
+	ingest := func(arr ojson.Result, isCurr bool) {
+		if !arr.IsArray() {
+			return
+		}
+		for _, item := range arr.Array() {
+			if !item.IsObject() {
+				continue
+			}
+			mod := strings.TrimSpace(item.Get("modality").String())
+			if mod == "" {
+				continue
+			}
+			countRes := item.Get("tokenCount")
+			hasCount := countRes.Exists() && countRes.Type != ojson.Null
+			count := countRes.Int()
+			if existing, exists := entries[mod]; exists {
+				if sum {
+					existing.tokenCount += count
+				} else if !isCurr || hasCount {
+					existing.tokenCount = count
+				}
+			} else {
+				entries[mod] = &modalityEntry{modality: mod, tokenCount: count}
+				order = append(order, mod)
+			}
+		}
+	}
+
+	ingest(prevArr, false)
+	ingest(currArr, true)
+	if len(order) == 0 {
+		return nil, false
+	}
+	arrDoc := ojson.NewDocString("[]")
+	for i, mod := range order {
+		entry := entries[mod]
+		idx := strconv.Itoa(i)
+		_ = arrDoc.Set(idx+".modality", entry.modality)
+		_ = arrDoc.Set(idx+".tokenCount", entry.tokenCount)
+	}
+	return arrDoc.Bytes(), true
 }
 
 // InjectAntigravityUsageMetadata writes usageRaw onto payload's usageMetadata
@@ -438,36 +706,30 @@ func AntigravityPayloadIsAgentOrder(doc *ojson.Doc, modelName string) bool {
 
 // ExtractAntigravityRequestContinuationTokenDoc returns the non-empty
 // continuationToken present on request.continuationToken, request.continuation_token,
-// continuationToken, or continuation_token.
+// continuationToken, or continuation_token using strict level-by-level first-wins
+// lookup matching session.ExtractAntigravityContinuationTokenFromRequest.
 func ExtractAntigravityRequestContinuationTokenDoc(doc *ojson.Doc) string {
 	if doc == nil || doc.Len() == 0 {
 		return ""
 	}
-	for _, path := range []string{
-		"request.continuationToken",
-		"request.continuation_token",
-		"continuationToken",
-		"continuation_token",
-	} {
-		if tok := doc.Get(path); tok.Exists() && tok.Type == ojson.String {
-			if trimmed := strings.TrimSpace(tok.String()); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	return ""
+	return extractAntigravityRequestContinuationTokenResult(doc.Get("@this"))
 }
 
 // AntigravityDocHasContents reports whether doc carries a non-empty contents
-// array under either request.contents or top-level contents.
+// array under either request.contents or top-level contents using strict
+// level-by-level first-wins lookup.
 func AntigravityDocHasContents(doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
-	if reqContents := doc.Get("request.contents"); reqContents.IsArray() && len(reqContents.Array()) > 0 {
+	root := doc.Get("@this")
+	if !root.IsObject() {
+		return false
+	}
+	if reqContents := getFirstWinsAntigravityJSONPath(root, "request", "contents"); reqContents.IsArray() && len(reqContents.Array()) > 0 {
 		return true
 	}
-	if topContents := doc.Get("contents"); topContents.IsArray() && len(topContents.Array()) > 0 {
+	if topContents := getFirstWinsAntigravityJSONPath(root, "contents"); topContents.IsArray() && len(topContents.Array()) > 0 {
 		return true
 	}
 	return false
@@ -500,34 +762,38 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	if AntigravityDocHasContents(srcDoc) {
 		return nil, false
 	}
+	// Collapse duplicate keys strictly first-wins before building the compact
+	// continuation payload so trailing duplicate containers never survive or
+	// overwrite first-wins fields.
+	DeduplicateAntigravityPayloadObjectKeysDoc(srcDoc)
+	root := srcDoc.Get("@this")
 
 	trimmedModel := strings.TrimSpace(modelID)
-	if srcDoc.Get("request").IsObject() {
-		outDoc := ojson.NewDoc(source)
-		_ = outDoc.Delete("request.contents")
-		_ = outDoc.Delete("request.continuation_token")
-		_ = outDoc.Set("request.continuationToken", token)
+	if getFirstWinsAntigravityObjectField(root, "request").IsObject() {
+		_ = srcDoc.Delete("request.contents")
+		_ = srcDoc.Delete("request.continuation_token")
+		_ = srcDoc.Set("request.continuationToken", token)
 		if trimmedModel != "" {
-			_ = outDoc.Set("model", trimmedModel)
+			_ = srcDoc.Set("model", trimmedModel)
 		}
-		return outDoc.Bytes(), true
+		return srcDoc.Bytes(), true
 	}
 
 	outDoc := ojson.NewDocString("{}")
 	for _, field := range []string{"project", "userAgent", "requestType", "requestId"} {
-		if v := srcDoc.Get(field); v.Exists() && v.Type != ojson.Null {
+		if v := getFirstWinsAntigravityObjectField(root, field); v.Exists() && v.Type != ojson.Null {
 			_ = outDoc.SetRaw(field, v.Raw)
 		}
 	}
 	if trimmedModel != "" {
 		_ = outDoc.Set("model", trimmedModel)
-	} else if v := srcDoc.Get("model"); v.Exists() && v.Type == ojson.String {
+	} else if v := getFirstWinsAntigravityObjectField(root, "model"); v.Exists() && v.Type == ojson.String {
 		_ = outDoc.Set("model", v.String())
 	}
-	if v := srcDoc.Get("enabledCreditTypes"); v.Exists() && v.IsArray() {
+	if v := getFirstWinsAntigravityObjectField(root, "enabledCreditTypes"); v.Exists() && v.IsArray() {
 		_ = outDoc.SetRaw("enabledCreditTypes", v.Raw)
 	}
-	ojson.ParseBytes(source).ForEach(func(key, value ojson.Result) bool {
+	root.ForEach(func(key, value ojson.Result) bool {
 		switch key.Str {
 		case "project", "userAgent", "requestType", "requestId", "model", "enabledCreditTypes",
 			"contents", "tools", "systemInstruction", "system_instruction",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -169,6 +170,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 	baseMetadata := opts.Metadata
 	tried := make(map[string]struct{})
 	for authID := range requestRefusedAuthsFromContext(ctx) {
+		tried[authID] = struct{}{}
+	}
+	for authID := range requestRetryRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 	}
 	attempted := make(map[string]struct{})
@@ -481,6 +485,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if isCredentialScopedError(errExecute) {
 				result.CredentialScope = true
 			}
+			if statusCodeFromError(errExecute) == http.StatusPaymentRequired && auth != nil {
+				recordRequestRefusedAuth(ctx, auth.ID)
+			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
+				recordRequestRetryRefusedAuth(ctx, auth.ID)
+			}
 			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
 			if errCtx := execCtx.Err(); errCtx != nil {
@@ -529,7 +538,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("request_invalid")
 				return cliproxyexecutor.Response{}, errExecute
 			}
-			if result.CredentialScope {
+			if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				break
 			}
 		}

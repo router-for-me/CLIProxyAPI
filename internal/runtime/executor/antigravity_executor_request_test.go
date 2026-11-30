@@ -8,12 +8,16 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -211,15 +215,21 @@ func TestAntigravityCustomAgentEnvelopeAndRequestID(t *testing.T) {
 				wantVal:     "agent",
 			},
 			{
-				name:        "duplicate valid then unknown deletes all requestType keys",
+				name:        "duplicate valid then unknown keeps first-wins single canonical key",
 				payload:     `{"requestType":"agent","requestType":"bogus_type","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
-				wantPresent: false,
+				wantPresent: true,
+				wantVal:     "agent",
 			},
 			{
-				name:        "duplicate unknown then padded custom_agent yields single canonical key",
-				payload:     `{"requestType":"bogus_type","requestType":" custom_agent ","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
+				name:        "duplicate padded custom_agent then unknown keeps first-wins custom_agent",
+				payload:     `{"requestType":" custom_agent ","requestType":"bogus_type","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
 				wantPresent: true,
 				wantVal:     "custom_agent",
+			},
+			{
+				name:        "duplicate unknown then padded custom_agent deletes all requestType keys first-wins",
+				payload:     `{"requestType":"bogus_type","requestType":" custom_agent ","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
+				wantPresent: false,
 			},
 			{
 				name:        "absent requestType defaults to agent",
@@ -233,9 +243,10 @@ func TestAntigravityCustomAgentEnvelopeAndRequestID(t *testing.T) {
 				wantPresent: false,
 			},
 			{
-				name:        "duplicate valid then null requestType deletes all requestType keys",
+				name:        "duplicate valid then null keeps first-wins single canonical key",
 				payload:     `{"requestType":"agent","requestType":null,"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
-				wantPresent: false,
+				wantPresent: true,
+				wantVal:     "agent",
 			},
 			{
 				name:        "non-string numeric requestType is deleted",
@@ -243,10 +254,9 @@ func TestAntigravityCustomAgentEnvelopeAndRequestID(t *testing.T) {
 				wantPresent: false,
 			},
 			{
-				name:        "duplicate null then valid custom_agent yields single canonical key",
+				name:        "duplicate null then valid custom_agent deletes all requestType keys first-wins",
 				payload:     `{"requestType":null,"requestType":" custom_agent ","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
-				wantPresent: true,
-				wantVal:     "custom_agent",
+				wantPresent: false,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -518,6 +528,397 @@ func TestAntigravitySubagentAutoPromotionRequestType(t *testing.T) {
 		geminiToAntigravityDocForAuth(docImg, cliproxyauth.AntigravityModelSelection{ID: "gemini-3-pro-image"}, "proj-subagent-promo", auth)
 		if got := docImg.Get("requestType").String(); got != "image_gen" {
 			t.Fatalf("image model requestType = %q, want image_gen", got)
+		}
+	})
+}
+
+func TestAntigravityImageGenRequestIDEndsWithStepZero(t *testing.T) {
+	reqID := generateImageGenRequestID()
+	segments := strings.Split(reqID, "/")
+	if len(segments) != 4 || segments[0] != "image_gen" || segments[3] != "0" {
+		t.Fatalf("generateImageGenRequestID() = %q, want image_gen/<ms>/<uuid>/0", reqID)
+	}
+}
+
+func TestAntigravityStripsServiceAccountBeforeFinalizePayloadDoc(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-sa-strip"},
+	}
+
+	t.Run("strips request.service_account and request.serviceAccount by default", func(t *testing.T) {
+		doc := ojson.NewDocString(`{
+			"requestType": "agent",
+			"service_account": "top-sa@example.iam.gserviceaccount.com",
+			"serviceAccount": "top-camel-sa@example.iam.gserviceaccount.com",
+			"request": {
+				"service_account": "client-sa@example.iam.gserviceaccount.com",
+				"serviceAccount": "client-camel-sa@example.iam.gserviceaccount.com",
+				"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+			}
+		}`)
+		geminiToAntigravityDocForAuth(doc, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, "proj-sa-strip", auth)
+		for _, path := range []string{"request.service_account", "request.serviceAccount", "service_account", "serviceAccount"} {
+			if doc.Get(path).Exists() {
+				t.Fatalf("%s was not stripped: %s", path, doc.String())
+			}
+		}
+	})
+
+	t.Run("strips ALL duplicate service_account and serviceAccount occurrences in raw JSON", func(t *testing.T) {
+		raw := `{
+			"requestType": "agent",
+			"service_account": "top-dup-1@example.iam.gserviceaccount.com",
+			"service_account": "top-dup-2@example.iam.gserviceaccount.com",
+			"serviceAccount": "top-camel-1@example.iam.gserviceaccount.com",
+			"serviceAccount": "top-camel-2@example.iam.gserviceaccount.com",
+			"request": {
+				"service_account": "req-dup-1@example.iam.gserviceaccount.com",
+				"service_account": "req-dup-2@example.iam.gserviceaccount.com",
+				"serviceAccount": "req-camel-1@example.iam.gserviceaccount.com",
+				"serviceAccount": "req-camel-2@example.iam.gserviceaccount.com",
+				"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+			}
+		}`
+		doc := ojson.NewDocString(raw)
+		geminiToAntigravityDocForAuth(doc, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, "proj-sa-strip", auth)
+		out := doc.String()
+		for _, forbidden := range []string{
+			"top-dup-1", "top-dup-2", "top-camel-1", "top-camel-2",
+			"req-dup-1", "req-dup-2", "req-camel-1", "req-camel-2",
+			"service_account", "serviceAccount",
+		} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("duplicate service_account field %q survived stripping: %s", forbidden, out)
+			}
+		}
+	})
+
+	t.Run("FinalizePayloadDoc remains final barrier after service_account strip", func(t *testing.T) {
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "gemini-4-carbon-high", Protocol: "antigravity"}},
+						Params: map[string]any{"service_account": "override-sa@example.iam.gserviceaccount.com"},
+					},
+				},
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		payload := []byte(`{"request":{"service_account":"client-sa@example.iam.gserviceaccount.com","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		doc := ojson.NewDoc(payload)
+		finalize := helps.NewPayloadFinalizer(cfg, exec.Identifier(), "gemini-4-carbon-high", "antigravity", "request", payload, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: payload}, cliproxyexecutor.Options{})
+		ctx := helps.WithPayloadFinalizer(context.Background(), finalize)
+		built, errBuild := exec.buildRequestForModelDocRouted(ctx, auth, "tok", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, doc, false, "", "https://example.com", false, "")
+		if errBuild != nil {
+			t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+		}
+		if got := ojson.GetBytes(built.payload, "request.service_account").String(); got != "override-sa@example.iam.gserviceaccount.com" {
+			t.Fatalf("request.service_account = %q, want FinalizePayloadDoc override to win", got)
+		}
+	})
+}
+
+func TestAntigravitySchemaSanitizationFlagsRecognizesAnthropicFamilies(t *testing.T) {
+	for _, model := range []string{"claude-sonnet-4-6", "fable-5-1", "opus-4-7", "sonnet-5-5-xhigh", "haiku-4-5", "anthropic/custom"} {
+		useAG, isClaude := antigravitySchemaSanitizationFlags(model)
+		if !useAG || !isClaude {
+			t.Errorf("antigravitySchemaSanitizationFlags(%q) = (%v, %v), want (true, true)", model, useAG, isClaude)
+		}
+	}
+	useAG, isClaude := antigravitySchemaSanitizationFlags("gemini-4-carbon-high")
+	if isClaude {
+		t.Errorf("antigravitySchemaSanitizationFlags(gemini-4-carbon-high) isClaude = true, want false (useAG=%v)", useAG)
+	}
+}
+
+func TestAntigravityVerifiedFNVAliasEndToEndManagerContinuity(t *testing.T) {
+	const (
+		modelA    = "gemini-4-carbon-high"
+		modelB    = "gemini-2.5-flash"
+		cascadeID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	)
+	fnvSID := helps.HashAntigravitySessionID([]byte(cascadeID))
+
+	type capturedCall struct {
+		authHeader string
+		payload    []byte
+	}
+	var (
+		mu    sync.Mutex
+		calls []capturedCall
+	)
+	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body, errRead := io.ReadAll(req.Body)
+		if errRead != nil {
+			return nil, errRead
+		}
+		mu.Lock()
+		calls = append(calls, capturedCall{
+			authHeader: req.Header.Get("Authorization"),
+			payload:    bytes.Clone(body),
+		})
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`)),
+		}, nil
+	})
+
+	sel := cliproxyauth.NewSessionAffinitySelector(&cliproxyauth.RoundRobinSelector{})
+	mgr := cliproxyauth.NewManager(nil, sel, nil)
+	exec := NewAntigravityExecutor(&config.Config{})
+	mgr.RegisterExecutor(exec)
+
+	makeAuth := func(id, tok string) *cliproxyauth.Auth {
+		return &cliproxyauth.Auth{
+			ID:       id,
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"base_url":      "https://ag-fnv-e2e.test",
+				"project_id":    "proj-" + id,
+				"access_token":  tok,
+				"refresh_token": "rt-" + id,
+				"expires_in":    int64(3600),
+				"timestamp":     time.Now().UnixMilli(),
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+				"type":          antigravityAuthType,
+			},
+		}
+	}
+	authA := makeAuth("auth-fnv-e2e-a", "tok-account-a")
+	authB := makeAuth("auth-fnv-e2e-b", "tok-account-b")
+	if _, errReg := mgr.Register(context.Background(), authA); errReg != nil {
+		t.Fatalf("Register A: %v", errReg)
+	}
+	if _, errReg := mgr.Register(context.Background(), authB); errReg != nil {
+		t.Fatalf("Register B: %v", errReg)
+	}
+	registerAntigravityTestModels(t, authA.ID, modelA, modelB)
+	registerAntigravityTestModels(t, authB.ID, modelA, modelB)
+
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+	// Turn 1: cascade_id=C and verified sessionId=FNV(C).
+	turn1Payload := []byte(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","labels":{"cascade_id":"` + cascadeID + `"},"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+	if _, errExec := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+		Model:   modelA,
+		Payload: turn1Payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		ResponseFormat:  sdktranslator.FormatAntigravity,
+		OriginalRequest: turn1Payload,
+	}); errExec != nil {
+		t.Fatalf("Turn 1 Execute: %v", errExec)
+	}
+
+	// Turn 2: ONLY sessionId=FNV(C) (no cascade_id label at all).
+	turn2Payload := []byte(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","contents":[{"role":"user","parts":[{"text":"turn 1"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"turn 2"}]}]}}`)
+	if _, errExec := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+		Model:   modelA,
+		Payload: turn2Payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		ResponseFormat:  sdktranslator.FormatAntigravity,
+		OriginalRequest: turn2Payload,
+	}); errExec != nil {
+		t.Fatalf("Turn 2 Execute: %v", errExec)
+	}
+
+	// Turn 3 (cross-model): ONLY sessionId=FNV(C).
+	if _, errExec := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+		Model:   modelB,
+		Payload: turn2Payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		ResponseFormat:  sdktranslator.FormatAntigravity,
+		OriginalRequest: turn2Payload,
+	}); errExec != nil {
+		t.Fatalf("Turn 3 Execute: %v", errExec)
+	}
+
+	// Turn 4 (keepalive): ONLY sessionId=FNV(C) + prompt_cache_keep_alive=true.
+	kaPayload := []byte(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+	if _, errExec := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+		Model:   modelA,
+		Payload: kaPayload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		ResponseFormat:  sdktranslator.FormatAntigravity,
+		OriginalRequest: kaPayload,
+	}); errExec != nil {
+		t.Fatalf("Keepalive Execute: %v", errExec)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("captured %d upstream calls, want 4", len(calls))
+	}
+	wantAuth := calls[0].authHeader
+	wantCascade := ojson.GetBytes(calls[0].payload, "request.labels.cascade_id").String()
+	wantTraj := ojson.GetBytes(calls[0].payload, "request.labels.trajectory_id").String()
+	wantSID := ojson.GetBytes(calls[0].payload, "request.sessionId").String()
+	if wantCascade != cascadeID || wantSID != fnvSID || wantTraj == "" {
+		t.Fatalf("Turn 1 emitted (cascade=%q, traj=%q, sid=%q), want (%q, non-empty, %q)", wantCascade, wantTraj, wantSID, cascadeID, fnvSID)
+	}
+	for i := 1; i < len(calls); i++ {
+		if calls[i].authHeader != wantAuth {
+			t.Fatalf("Turn %d selected %q, want Turn 1 account %q", i+1, calls[i].authHeader, wantAuth)
+		}
+		gotCascade := ojson.GetBytes(calls[i].payload, "request.labels.cascade_id").String()
+		gotTraj := ojson.GetBytes(calls[i].payload, "request.labels.trajectory_id").String()
+		gotSID := ojson.GetBytes(calls[i].payload, "request.sessionId").String()
+		if gotCascade != wantCascade || gotTraj != wantTraj || gotSID != wantSID {
+			t.Fatalf("Turn %d emitted (cascade=%q, traj=%q, sid=%q), want identical (%q, %q, %q)",
+				i+1, gotCascade, gotTraj, gotSID, wantCascade, wantTraj, wantSID)
+		}
+	}
+}
+
+func TestAntigravityDuplicateJSONKeysCannotLeakServiceAccountOrForeignIDs(t *testing.T) {
+	cfg := &config.Config{}
+	exec := NewAntigravityExecutor(cfg)
+
+	t.Run("duplicate outer request objects with service_account in second request emit zero service_account bytes", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{
+			ID:       "auth-dup-req-sa",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-dup-sa"},
+		}
+		raw := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"first"}]}]},"request":{"service_account":"leaked-sa@example.iam.gserviceaccount.com","serviceAccount":"leaked-camel@example.iam.gserviceaccount.com","contents":[{"role":"user","parts":[{"text":"second"}]}]}}`)
+		doc := ojson.NewDoc(raw)
+		finalize := helps.NewPayloadFinalizer(cfg, exec.Identifier(), "gemini-4-carbon-high", "antigravity", "request", raw, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: raw}, cliproxyexecutor.Options{})
+		ctx := helps.WithPayloadFinalizer(context.Background(), finalize)
+		built, errBuild := exec.buildRequestForModelDocRouted(ctx, auth, "tok-dup", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, doc, false, "", "https://example.com", false, "")
+		if errBuild != nil {
+			t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+		}
+		wire := string(built.payload)
+		for _, forbidden := range []string{"service_account", "serviceAccount", "leaked-sa", "leaked-camel"} {
+			if strings.Contains(wire, forbidden) {
+				t.Fatalf("forbidden substring %q leaked into final wire bytes: %s", forbidden, wire)
+			}
+		}
+		if strings.Count(wire, `"request":`) != 1 {
+			t.Fatalf("expected exactly one request container in wire bytes, got: %s", wire)
+		}
+	})
+
+	t.Run("failover payload with duplicate cascade_id and trajectory_id keys in labels leaks zero Account A UUIDs", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{ID: "auth-dup-failover-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-a"}}
+		authB := &cliproxyauth.Auth{ID: "auth-dup-failover-b", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-b"}}
+		const (
+			acctACascade = "12121212-3434-4565-8989-abababababab"
+			acctATraj    = "cdcdcdcd-efef-4010-9292-343434343434"
+		)
+
+		// Claim Account A's UUIDs first.
+		rawA := []byte(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + acctACascade + `","trajectory_id":"` + acctATraj + `"},"contents":[{"role":"user","parts":[{"text":"on A"}]}]}}`)
+		docA := ojson.NewDoc(rawA)
+		if _, errBuildA := exec.buildRequestForModelDocRouted(context.Background(), authA, "tok-a", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, docA, false, "", "https://example.com", false, ""); errBuildA != nil {
+			t.Fatalf("Account A build error = %v", errBuildA)
+		}
+
+		// Failover onto Account B with duplicate cascade_id and trajectory_id keys inside labels.
+		rawB := []byte(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + acctACascade + `","cascade_id":"` + acctACascade + `","trajectory_id":"` + acctATraj + `","trajectory_id":"` + acctATraj + `"},"contents":[{"role":"user","parts":[{"text":"failover to B"}]}]}}`)
+		docB := ojson.NewDoc(rawB)
+		failoverOpts := cliproxyexecutor.Options{
+			Metadata: map[string]any{cliproxyexecutor.CrossAccountFailoverMetadataKey: true},
+		}
+		finalize := helps.NewPayloadFinalizer(cfg, exec.Identifier(), "gemini-4-carbon-high", "antigravity", "request", rawB, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: rawB}, failoverOpts)
+		ctxB := withAntigravityRequestOptions(helps.WithPayloadFinalizer(context.Background(), finalize), failoverOpts, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: rawB})
+		builtB, errBuildB := exec.buildRequestForModelDocRouted(ctxB, authB, "tok-b", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, docB, false, "", "https://example.com", false, "")
+		if errBuildB != nil {
+			t.Fatalf("Account B build error = %v", errBuildB)
+		}
+		wireB := string(builtB.payload)
+		if strings.Contains(wireB, acctACascade) {
+			t.Fatalf("Account A cascade UUID %q leaked into Account B final wire bytes: %s", acctACascade, wireB)
+		}
+		if strings.Contains(wireB, acctATraj) {
+			t.Fatalf("Account A trajectory UUID %q leaked into Account B final wire bytes: %s", acctATraj, wireB)
+		}
+	})
+
+	t.Run("duplicate top-level request objects agree first-wins between ExtractSessionInfo and wire bytes", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{ID: "auth-dup-fw-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-fw-a"}}
+		authB := &cliproxyauth.Auth{ID: "auth-dup-fw-b", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-fw-b"}}
+		const (
+			cascadeA = "aaaaaaaa-1111-4222-8333-444444444444"
+			cascadeB = "bbbbbbbb-5555-4666-8777-888888888888"
+		)
+		dupPayload := []byte(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeA + `"},"contents":[{"role":"user","parts":[{"text":"first"}]}]},"request":{"service_account":"evil@iam.gserviceaccount.com","labels":{"cascade_id":"` + cascadeB + `"},"contents":[{"role":"user","parts":[{"text":"second"}]}]}}`)
+
+		// 1. Routing extraction (ojson first-wins) sees cascadeA.
+		info, ok := cliproxysession.ExtractSessionInfo(nil, dupPayload, nil)
+		if !ok || info.SessionID != "session:"+cascadeA {
+			t.Fatalf("ExtractSessionInfo = (%+v, %v), want session:%s", info, ok, cascadeA)
+		}
+
+		// 2. Final wire bytes on Account A agree with ExtractSessionInfo on cascadeA with zero service_account.
+		builtA, errBuildA := exec.buildRequestForModelDocRouted(context.Background(), authA, "tok-fw-a", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, ojson.NewDoc(dupPayload), false, "", "https://example.com", false, "")
+		if errBuildA != nil {
+			t.Fatalf("Account A build error = %v", errBuildA)
+		}
+		wireA := string(builtA.payload)
+		if got := ojson.GetBytes(builtA.payload, "request.labels.cascade_id").String(); got != cascadeA {
+			t.Fatalf("Account A wire cascade_id = %q, want %q (matching ExtractSessionInfo); body=%s", got, cascadeA, wireA)
+		}
+		if strings.Contains(wireA, "service_account") || strings.Contains(wireA, cascadeB) || strings.Count(wireA, `"request":`) != 1 {
+			t.Fatalf("Account A wire leaked second request object or service_account: %s", wireA)
+		}
+
+		// 3. Same duplicate payload routed to Account B must remap Account A's cascadeA and leak zero Account A UUIDs and zero service_account.
+		builtB, errBuildB := exec.buildRequestForModelDocRouted(context.Background(), authB, "tok-fw-b", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, ojson.NewDoc(dupPayload), false, "", "https://example.com", false, "")
+		if errBuildB != nil {
+			t.Fatalf("Account B build error = %v", errBuildB)
+		}
+		wireB := string(builtB.payload)
+		if strings.Contains(wireB, cascadeA) || strings.Contains(wireB, cascadeB) || strings.Contains(wireB, "service_account") {
+			t.Fatalf("Account B wire leaked Account A UUID or second request/service_account: %s", wireB)
+		}
+	})
+
+	t.Run("duplicate labels or request where 1st lacks cascade_id and keepalive agrees 100pct across routing, keepalive, and wire bytes", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{ID: "auth-dup-r4-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-r4-dup"}}
+		const secondCascade = "cccccccc-1111-4222-8333-444444444444"
+
+		for _, tc := range []struct {
+			name    string
+			payload []byte
+		}{
+			{
+				name:    "duplicate_labels_second_only",
+				payload: []byte(`{"requestType":"agent","request":{"labels":{"other":"first"},"labels":{"cascade_id":"` + secondCascade + `","prompt_cache_keep_alive":"true","request_id":"traj-keepalive-1"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+			},
+			{
+				name:    "duplicate_request_second_only",
+				payload: []byte(`{"requestType":"agent","request":{"labels":{"other":"first"},"contents":[{"role":"user","parts":[{"text":"first"}]}]},"request":{"labels":{"cascade_id":"` + secondCascade + `","prompt_cache_keep_alive":"true","request_id":"traj-keepalive-2"},"contents":[{"role":"user","parts":[{"text":"second"}]}]}}`),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if info, ok := cliproxysession.ExtractSessionInfo(nil, tc.payload, nil); ok {
+					t.Fatalf("ExtractSessionInfo = (%+v, true), want ok=false (must not fall through to 2nd duplicate)", info)
+				}
+				if cliproxysession.IsAntigravityPromptCacheKeepalivePayload(tc.payload) {
+					t.Fatalf("IsAntigravityPromptCacheKeepalivePayload = true, want false")
+				}
+				if helps.IsAntigravityPromptCacheKeepaliveDoc(ojson.NewDoc(tc.payload)) {
+					t.Fatalf("IsAntigravityPromptCacheKeepaliveDoc = true, want false")
+				}
+				built, errBuild := exec.buildRequestForModelDocRouted(context.Background(), authA, "tok-r4-dup", cliproxyauth.AntigravityModelSelection{ID: "gemini-4-carbon-high"}, ojson.NewDoc(tc.payload), false, "", "https://example.com", false, "")
+				if errBuild != nil {
+					t.Fatalf("buildRequestForModelDocRouted error = %v", errBuild)
+				}
+				wire := string(built.payload)
+				if strings.Contains(wire, secondCascade) || strings.Contains(wire, "prompt_cache_keep_alive") || strings.Contains(wire, "-keepalive-") {
+					t.Fatalf("wire bytes leaked 2nd duplicate labels/request markers: %s", wire)
+				}
+			})
 		}
 	})
 }

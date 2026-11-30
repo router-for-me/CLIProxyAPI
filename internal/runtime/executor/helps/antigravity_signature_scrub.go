@@ -186,7 +186,7 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 		return
 	}
 	scope = strings.TrimSpace(scope)
-	isClaude := strings.Contains(strings.ToLower(modelName), "claude")
+	isClaude := IsAntigravityAnthropicModel(modelName)
 
 	root := doc.Get("@this")
 	if !root.IsObject() {

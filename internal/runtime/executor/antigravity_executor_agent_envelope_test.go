@@ -49,7 +49,7 @@ func TestAntigravityAgentEnvelope(t *testing.T) {
 			t.Fatalf("invalid identifiers in %q", id)
 		}
 		labels := body.Get("request.labels")
-		for key, want := range map[string]string{"model_enum": modelEnum, "cascade_id": cascade, "root_cascade_id": cascade, "trajectory_id": trajectory, "request_id": trajectory + "-3", "last_step_index": "10", "used_claude": "false", "used_claude_conservative": "false", "used_non_gemini_model": "false", "custom": "keep"} {
+		for key, want := range map[string]string{"model_enum": modelEnum, "cascade_id": cascade, "root_cascade_id": cascade, "trajectory_id": trajectory, "request_id": trajectory + "-3", "last_step_index": "10", "used_claude": "false", "used_claude_conservative": "true", "used_non_gemini_model": "false", "custom": "keep"} {
 			if value := labels.Get(key); value.Type != ojson.String || value.Str != want {
 				t.Errorf("label %s = %s, want %q", key, value.Raw, want)
 			}

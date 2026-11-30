@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 )
 
 // AntigravityAICodeFallbackCreditExperience is the fallback AICode experience ID
@@ -1202,7 +1204,11 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		if parentVal != "" {
 			_ = out.Set("parent", parentVal)
 		}
-		applyBusinessAICodeLabelsDoc(out, extraHeaders)
+		fallbackReqID := strings.TrimSpace(v1InternalDoc.Get("requestId").String())
+		if fallbackReqID == "" {
+			fallbackReqID = strings.TrimSpace(v1InternalDoc.Get("request.requestId").String())
+		}
+		applyBusinessAICodeLabelsDoc(out, fallbackReqID, extraHeaders)
 	}
 
 	// Belt-and-suspenders guard against protojson oneof inference collision.
@@ -1233,49 +1239,392 @@ func validateAICodeThinkingConfigDoc(out *ojson.Doc) error {
 	return nil
 }
 
-func applyBusinessAICodeLabelsDoc(out *ojson.Doc, extraHeaders http.Header) {
+func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extraHeaders http.Header) {
 	if out == nil {
 		return
 	}
-	labelsRes := out.Get("labels")
-	if !labelsRes.Exists() || !labelsRes.IsObject() {
+	if labelsRes := out.Get("labels"); labelsRes.Exists() && labelsRes.IsObject() {
+		newLabels := ojson.NewDocString("{}")
+		kept := 0
+		labelsRes.ForEach(func(k, v ojson.Result) bool {
+			key := k.String()
+			switch key {
+			case "prompt_id":
+				if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+					extraHeaders.Set("X-Aicode-Prompt-Id", val)
+				}
+				return true
+			case "request_id":
+				if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+					extraHeaders.Set("X-Aicode-Request-Id", val)
+				}
+				return true
+			case "trajectory_id":
+				if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+					extraHeaders.Set("X-Aicode-Trajectory-Id", val)
+				}
+				return true
+			default:
+				escaped := escapeAICodeOJSONKey(key)
+				if v.Type == ojson.String {
+					_ = newLabels.Set(escaped, strings.ToLower(v.String()))
+				} else if v.Raw != "" {
+					_ = newLabels.SetRawBytes(escaped, []byte(v.Raw))
+				}
+				kept++
+				return true
+			}
+		})
+		if kept > 0 {
+			_ = out.SetRawBytes("labels", newLabels.Bytes())
+		} else {
+			_ = out.Delete("labels")
+		}
+	}
+	if extraHeaders != nil && extraHeaders.Get("X-Aicode-Request-Id") == "" {
+		if reqID := strings.TrimSpace(fallbackRequestID); reqID != "" && !strings.ContainsAny(reqID, "\r\n") {
+			extraHeaders.Set("X-Aicode-Request-Id", reqID)
+		}
+	}
+}
+
+// NormalizeAntigravityAICodeSafetySettingsDoc validates and normalizes
+// request.safetySettings enum values into canonical ProtoJSON names BEFORE
+// FinalizePayloadDoc so Vertex vs AICode HarmCategory enum number collisions
+// (e.g. Vertex 2 vs AICode 10 for HARM_CATEGORY_DANGEROUS_CONTENT) cannot
+// corrupt safety filters and user Payload.Override rules applied later remain
+// the final semantic barrier.
+//
+// Vertex HarmCategory values that have no equivalent in the AICode proto schema
+// (5..10: CIVIC_INTEGRITY, IMAGE_HATE, IMAGE_DANGEROUS_CONTENT, IMAGE_HARASSMENT,
+// IMAGE_SEXUALLY_EXPLICIT, JAILBREAK) or unknown categories return an explicit
+// error instead of silently remapping.
+func NormalizeAntigravityAICodeSafetySettingsDoc(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	settings := doc.Get("request.safetySettings")
+	if !settings.Exists() || settings.Type == ojson.Null || !settings.IsArray() {
+		return nil
+	}
+	for idx, item := range settings.Array() {
+		if !item.IsObject() {
+			continue
+		}
+		prefix := fmt.Sprintf("request.safetySettings.%d.", idx)
+		if cat := item.Get("category"); cat.Exists() && cat.Type != ojson.Null {
+			canonical, errCat := normalizeAICodeSafetyCategory(cat)
+			if errCat != nil {
+				return fmt.Errorf("aicode safetySettings[%d].category: %w", idx, errCat)
+			}
+			_ = doc.Set(prefix+"category", canonical)
+		}
+		if thr := item.Get("threshold"); thr.Exists() && thr.Type != ojson.Null {
+			canonical, changed, errThr := normalizeAICodeSafetyThreshold(thr)
+			if errThr != nil {
+				return fmt.Errorf("aicode safetySettings[%d].threshold: %w", idx, errThr)
+			}
+			if changed {
+				_ = doc.Set(prefix+"threshold", canonical)
+			}
+		}
+		if mtd := item.Get("method"); mtd.Exists() && mtd.Type != ojson.Null {
+			canonical, changed, errMtd := normalizeAICodeSafetyMethod(mtd)
+			if errMtd != nil {
+				return fmt.Errorf("aicode safetySettings[%d].method: %w", idx, errMtd)
+			}
+			if changed {
+				_ = doc.Set(prefix+"method", canonical)
+			}
+		}
+	}
+	return nil
+}
+
+func isPureASCIIInteger(s string) bool {
+	if s == "" {
+		return false
+	}
+	start := 0
+	if s[0] == '-' || s[0] == '+' {
+		if len(s) == 1 {
+			return false
+		}
+		start = 1
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// VertexHarmCategoryEnumName maps a numeric Vertex aiplatform_master_content.proto
+// HarmCategory enum value (0..10) to its exact ProtoJSON name.
+func VertexHarmCategoryEnumName(code int64) (string, bool) {
+	switch code {
+	case 0:
+		return "HARM_CATEGORY_UNSPECIFIED", true
+	case 1:
+		return "HARM_CATEGORY_HATE_SPEECH", true
+	case 2:
+		return "HARM_CATEGORY_DANGEROUS_CONTENT", true
+	case 3:
+		return "HARM_CATEGORY_HARASSMENT", true
+	case 4:
+		return "HARM_CATEGORY_SEXUALLY_EXPLICIT", true
+	case 5:
+		return "HARM_CATEGORY_CIVIC_INTEGRITY", true
+	case 6:
+		return "HARM_CATEGORY_IMAGE_HATE", true
+	case 7:
+		return "HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT", true
+	case 8:
+		return "HARM_CATEGORY_IMAGE_HARASSMENT", true
+	case 9:
+		return "HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT", true
+	case 10:
+		return "HARM_CATEGORY_JAILBREAK", true
+	default:
+		return "", false
+	}
+}
+
+func isAICodeRepresentableHarmCategory(name string) bool {
+	switch name {
+	case "HARM_CATEGORY_UNSPECIFIED",
+		"HARM_CATEGORY_HARASSMENT",
+		"HARM_CATEGORY_HATE_SPEECH",
+		"HARM_CATEGORY_SEXUALLY_EXPLICIT",
+		"HARM_CATEGORY_DANGEROUS_CONTENT":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeAICodeSafetyCategory(cat ojson.Result) (string, error) {
+	switch cat.Type {
+	case ojson.Number:
+		v, ok := antigravity.ParseExactJSONInt64(cat)
+		if !ok {
+			return "", fmt.Errorf("invalid numeric HarmCategory %q", strings.TrimSpace(cat.Raw))
+		}
+		vertexName, okVertex := VertexHarmCategoryEnumName(v)
+		if !okVertex {
+			return "", fmt.Errorf("unknown Vertex HarmCategory enum value %d", v)
+		}
+		if !isAICodeRepresentableHarmCategory(vertexName) {
+			return "", fmt.Errorf("Vertex HarmCategory %s (%d) is not representable in aicode schema", vertexName, v)
+		}
+		return vertexName, nil
+	case ojson.String:
+		trimmed := strings.TrimSpace(cat.Str)
+		if trimmed == "" {
+			return "", fmt.Errorf("empty HarmCategory")
+		}
+		if isPureASCIIInteger(trimmed) {
+			v, errParse := strconv.ParseInt(trimmed, 10, 64)
+			if errParse != nil {
+				return "", fmt.Errorf("invalid numeric HarmCategory %q", trimmed)
+			}
+			vertexName, okVertex := VertexHarmCategoryEnumName(v)
+			if !okVertex {
+				return "", fmt.Errorf("unknown Vertex HarmCategory enum value %d", v)
+			}
+			if !isAICodeRepresentableHarmCategory(vertexName) {
+				return "", fmt.Errorf("Vertex HarmCategory %s (%d) is not representable in aicode schema", vertexName, v)
+			}
+			return vertexName, nil
+		}
+		upper := strings.ToUpper(trimmed)
+		if !isAICodeRepresentableHarmCategory(upper) {
+			return "", fmt.Errorf("HarmCategory %q is not representable in aicode schema", trimmed)
+		}
+		return upper, nil
+	default:
+		return "", fmt.Errorf("unsupported HarmCategory JSON value %q", strings.TrimSpace(cat.Raw))
+	}
+}
+
+func normalizeAICodeSafetyThreshold(thr ojson.Result) (string, bool, error) {
+	switch thr.Type {
+	case ojson.Number:
+		v, ok := antigravity.ParseExactJSONInt64(thr)
+		if !ok {
+			return "", false, fmt.Errorf("invalid numeric HarmBlockThreshold %q", strings.TrimSpace(thr.Raw))
+		}
+		name, okEnum := vertexHarmBlockThresholdEnumName(v)
+		if !okEnum {
+			return "", false, fmt.Errorf("unknown HarmBlockThreshold enum value %d", v)
+		}
+		return name, true, nil
+	case ojson.String:
+		trimmed := strings.TrimSpace(thr.Str)
+		if isPureASCIIInteger(trimmed) {
+			v, errParse := strconv.ParseInt(trimmed, 10, 64)
+			if errParse != nil {
+				return "", false, fmt.Errorf("invalid numeric HarmBlockThreshold %q", trimmed)
+			}
+			name, okEnum := vertexHarmBlockThresholdEnumName(v)
+			if !okEnum {
+				return "", false, fmt.Errorf("unknown HarmBlockThreshold enum value %d", v)
+			}
+			return name, true, nil
+		}
+		return trimmed, false, nil
+	default:
+		return "", false, fmt.Errorf("unsupported HarmBlockThreshold JSON value %q", strings.TrimSpace(thr.Raw))
+	}
+}
+
+func normalizeAICodeSafetyMethod(mtd ojson.Result) (string, bool, error) {
+	switch mtd.Type {
+	case ojson.Number:
+		v, ok := antigravity.ParseExactJSONInt64(mtd)
+		if !ok {
+			return "", false, fmt.Errorf("invalid numeric HarmBlockMethod %q", strings.TrimSpace(mtd.Raw))
+		}
+		name, okEnum := vertexHarmBlockMethodEnumName(v)
+		if !okEnum {
+			return "", false, fmt.Errorf("unknown HarmBlockMethod enum value %d", v)
+		}
+		return name, true, nil
+	case ojson.String:
+		trimmed := strings.TrimSpace(mtd.Str)
+		if isPureASCIIInteger(trimmed) {
+			v, errParse := strconv.ParseInt(trimmed, 10, 64)
+			if errParse != nil {
+				return "", false, fmt.Errorf("invalid numeric HarmBlockMethod %q", trimmed)
+			}
+			name, okEnum := vertexHarmBlockMethodEnumName(v)
+			if !okEnum {
+				return "", false, fmt.Errorf("unknown HarmBlockMethod enum value %d", v)
+			}
+			return name, true, nil
+		}
+		return trimmed, false, nil
+	default:
+		return "", false, fmt.Errorf("unsupported HarmBlockMethod JSON value %q", strings.TrimSpace(mtd.Raw))
+	}
+}
+
+func vertexHarmBlockThresholdEnumName(code int64) (string, bool) {
+	switch code {
+	case 0:
+		return "HARM_BLOCK_THRESHOLD_UNSPECIFIED", true
+	case 1:
+		return "BLOCK_LOW_AND_ABOVE", true
+	case 2:
+		return "BLOCK_MEDIUM_AND_ABOVE", true
+	case 3:
+		return "BLOCK_ONLY_HIGH", true
+	case 4:
+		return "BLOCK_NONE", true
+	case 5:
+		return "OFF", true
+	default:
+		return "", false
+	}
+}
+
+func vertexHarmBlockMethodEnumName(code int64) (string, bool) {
+	switch code {
+	case 0:
+		return "HARM_BLOCK_METHOD_UNSPECIFIED", true
+	case 1:
+		return "SEVERITY", true
+	case 2:
+		return "PROBABILITY", true
+	default:
+		return "", false
+	}
+}
+
+// MapAICodeFinishReasonToVertex maps a numeric google.internal.cloud.aicode.v1main
+// Candidate.FinishReason enum value to the corresponding Vertex AI
+// aiplatform_master_content.proto FinishReason number, applying the Hub 2.36.0
+// +1 shift for values 10..15 (skipping Vertex 10 = MODEL_ARMOR).
+func MapAICodeFinishReasonToVertex(code int64) int64 {
+	if code >= 0 && code <= 9 {
+		return code
+	}
+	if code >= 10 && code <= 15 {
+		return code + 1
+	}
+	return 0
+}
+
+// NormalizeAICodeFinishReason converts a numeric aicode Candidate.FinishReason
+// enum value into its canonical ProtoJSON FinishReason name.
+func NormalizeAICodeFinishReason(code int64) string {
+	switch code {
+	case 1:
+		return "STOP"
+	case 2:
+		return "MAX_TOKENS"
+	case 3:
+		return "SAFETY"
+	case 4:
+		return "RECITATION"
+	case 5:
+		return "OTHER"
+	case 6:
+		return "BLOCKLIST"
+	case 7:
+		return "PROHIBITED_CONTENT"
+	case 8:
+		return "SPII"
+	case 9:
+		return "MALFORMED_FUNCTION_CALL"
+	case 10:
+		return "IMAGE_SAFETY"
+	case 11:
+		return "IMAGE_PROHIBITED_CONTENT"
+	case 12:
+		return "IMAGE_RECITATION"
+	case 13:
+		return "IMAGE_OTHER"
+	case 14:
+		return "UNEXPECTED_TOOL_CALL"
+	case 15:
+		return "NO_IMAGE"
+	default:
+		return "FINISH_REASON_UNSPECIFIED"
+	}
+}
+
+func normalizeAICodeCandidateFinishReasonsDoc(respDoc *ojson.Doc) {
+	if respDoc == nil {
 		return
 	}
-	newLabels := ojson.NewDocString("{}")
-	kept := 0
-	labelsRes.ForEach(func(k, v ojson.Result) bool {
-		key := k.String()
-		switch key {
-		case "prompt_id":
-			if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
-				extraHeaders.Set("X-Aicode-Prompt-Id", val)
-			}
-			return true
-		case "request_id":
-			if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
-				extraHeaders.Set("X-Aicode-Request-Id", val)
-			}
-			return true
-		case "trajectory_id":
-			if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
-				extraHeaders.Set("X-Aicode-Trajectory-Id", val)
-			}
-			return true
-		default:
-			escaped := escapeAICodeOJSONKey(key)
-			if v.Type == ojson.String {
-				_ = newLabels.Set(escaped, strings.ToLower(v.String()))
-			} else if v.Raw != "" {
-				_ = newLabels.SetRawBytes(escaped, []byte(v.Raw))
-			}
-			kept++
-			return true
+	candidates := respDoc.Get("candidates")
+	if !candidates.Exists() || !candidates.IsArray() {
+		return
+	}
+	for idx, cand := range candidates.Array() {
+		if !cand.IsObject() {
+			continue
 		}
-	})
-	if kept > 0 {
-		_ = out.SetRawBytes("labels", newLabels.Bytes())
-	} else {
-		_ = out.Delete("labels")
+		fr := cand.Get("finishReason")
+		switch fr.Type {
+		case ojson.Number:
+			name := "FINISH_REASON_UNSPECIFIED"
+			if code, ok := antigravity.ParseExactJSONInt64(fr); ok {
+				name = NormalizeAICodeFinishReason(code)
+			}
+			_ = respDoc.Set(fmt.Sprintf("candidates.%d.finishReason", idx), name)
+		case ojson.String:
+			trimmed := strings.TrimSpace(fr.Str)
+			if isPureASCIIInteger(trimmed) {
+				name := "FINISH_REASON_UNSPECIFIED"
+				if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
+					name = NormalizeAICodeFinishReason(code)
+				}
+				_ = respDoc.Set(fmt.Sprintf("candidates.%d.finishReason", idx), name)
+			}
+		}
 	}
 }
 
@@ -1325,6 +1674,7 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 			_ = respDoc.SetRawBytes(field, []byte(val.Raw))
 		}
 	}
+	normalizeAICodeCandidateFinishReasonsDoc(respDoc)
 
 	outDoc := ojson.NewDocString("{}")
 	_ = outDoc.SetRawBytes("response", respDoc.Bytes())

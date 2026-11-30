@@ -248,18 +248,18 @@ func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, reqHeaders http.Head
 	return antigravity.NormalizeQuotaProjectID(projectID)
 }
 
-// AntigravityAICodeUserTier selects an optional entitlement.userTier value from
-// credential attributes or metadata.
-func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
+// AntigravityAuthMode returns the optional auth_mode / authMode attribute or
+// metadata value (e.g. business_agent_platform_paygo, business_licensed_enterprise).
+func AntigravityAuthMode(auth *cliproxyauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	for _, key := range []string{"aicode_user_tier", "user_tier"} {
+	for _, key := range []string{"auth_mode", "authMode"} {
 		if v := antigravityAuthAttrString(auth, key); v != "" {
 			return v
 		}
 	}
-	for _, key := range []string{"aicode_user_tier", "user_tier", "paid_tier", "current_tier"} {
+	for _, key := range []string{"auth_mode", "authMode"} {
 		if v := antigravityAuthMetaString(auth, key); v != "" {
 			return v
 		}
@@ -267,12 +267,35 @@ func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
 	return ""
 }
 
-// AntigravityAICodeUserTierWithSelection resolves entitlement.userTier with
-// priority: explicit auth attributes / aicode_user_tier metadata > live
-// FetchLicenses/FetchConfig selection.AICodeUserTier > legacy metadata tiers.
+// AntigravityAICodeUserTier selects a verified paid entitlement.userTier value
+// strictly from aicode_user_tier or paid_tier credential attributes/metadata.
+// Per Hub 2.36.0's paidTier.id hard gate, neither generic user_tier nor
+// current_tier (free-tier) is accepted.
+func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	for _, key := range []string{"aicode_user_tier", "paid_tier"} {
+		if v := antigravityAuthAttrString(auth, key); v != "" {
+			return v
+		}
+	}
+	for _, key := range []string{"aicode_user_tier", "paid_tier"} {
+		if v := antigravityAuthMetaString(auth, key); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// AntigravityAICodeUserTierWithSelection resolves verified paid
+// entitlement.userTier with priority: explicit aicode_user_tier/paid_tier auth
+// attributes > aicode_user_tier metadata > live verified FetchLicenses
+// selection.AICodeUserTier > paid_tier metadata. Neither generic user_tier nor
+// current_tier is accepted.
 func AntigravityAICodeUserTierWithSelection(auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) string {
 	if auth != nil {
-		for _, key := range []string{"aicode_user_tier", "user_tier"} {
+		for _, key := range []string{"aicode_user_tier", "paid_tier"} {
 			if v := antigravityAuthAttrString(auth, key); v != "" {
 				return v
 			}
@@ -371,7 +394,11 @@ func AntigravityAICodeCacheKey(auth *cliproxyauth.Auth, sigGrantIdentity string)
 		return ""
 	}
 	bindingScope := ""
-	if refresh := antigravityMetaStringOrBytes(auth, "refresh_token"); refresh != "" {
+	refresh := antigravityMetaStringOrBytes(auth, "refresh_token")
+	if refresh == "" {
+		refresh = antigravityMetaStringOrBytes(auth, "refreshToken")
+	}
+	if refresh != "" {
 		bindingScope = AntigravityCredentialScopeDigest("refresh:", refresh)
 	} else if sigGrant := strings.TrimSpace(sigGrantIdentity); sigGrant != "" {
 		bindingScope = "grant:" + sigGrant

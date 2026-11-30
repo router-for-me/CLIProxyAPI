@@ -349,7 +349,8 @@ func TestHomePluginDispatchUsesSelectedAntigravityCredential(t *testing.T) {
 			if result.AuthID != homePluginAuth || result.Provider != "antigravity" || result.Model != homePluginModel || result.RouteModel != homePluginAlias || !result.Success {
 				t.Errorf("incorrect Home result attribution: auth=%q provider=%q model=%q route=%q success=%v", result.AuthID, result.Provider, result.Model, result.RouteModel, result.Success)
 			}
-			wantRefreshes, wantDiscoveries := int32(0), int32(1)
+			// Hub 2.36.0 FetchProjectID runs 2-pass loadCodeAssist when pass 1 omits paidTier.
+			wantRefreshes, wantDiscoveries := int32(0), int32(2)
 			if tt.refresh {
 				wantRefreshes, wantDiscoveries = 1, 0
 			}

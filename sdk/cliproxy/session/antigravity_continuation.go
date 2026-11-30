@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -55,13 +56,17 @@ func ExtractAntigravityContinuationTokenFromRequest(payload []byte) string {
 	if len(payload) == 0 {
 		return ""
 	}
-	for _, path := range []string{
-		"request.continuationToken",
-		"request.continuation_token",
-		"continuationToken",
-		"continuation_token",
+	root := util.ParseGJSONBytesNoCopy(payload)
+	if !root.IsObject() {
+		return ""
+	}
+	for _, path := range [][]string{
+		{"request", "continuationToken"},
+		{"request", "continuation_token"},
+		{"continuationToken"},
+		{"continuation_token"},
 	} {
-		if tok := ojson.GetBytesNoCopy(payload, path); tok.Exists() && tok.Type == ojson.String {
+		if tok := getFirstWinsJSONPath(root, path...); tok.Exists() && tok.Type == ojson.String {
 			if trimmed := strings.TrimSpace(tok.String()); trimmed != "" {
 				return trimmed
 			}

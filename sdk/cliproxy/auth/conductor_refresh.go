@@ -1565,6 +1565,38 @@ func (m *Manager) RefreshAfterUnauthorized(ctx context.Context, auth *Auth, exec
 	return m.tryRefreshAfterUnauthorized(ctx, auth, execErr, alreadyTried, clientHeaders...)
 }
 
+func isUnauthorizedRefreshAttemptedError(err error) bool {
+	var attempted interface{ IsUnauthorizedRefreshAttempted() bool }
+	return errors.As(err, &attempted) && attempted.IsUnauthorizedRefreshAttempted()
+}
+
+func isAlternateTokenUnauthorizedError(err error) bool {
+	var alt interface{ IsAlternateTokenUnauthorized() bool }
+	if errors.As(err, &alt) && alt.IsAlternateTokenUnauthorized() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAlternateTokenUnauthorized
+}
+
+func isUnclassifiedUnauthorizedError(err error) bool {
+	var unclassified interface{ IsUnclassifiedUnauthorized() bool }
+	if errors.As(err, &unclassified) && unclassified.IsUnclassifiedUnauthorized() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeUnclassifiedUnauthorized
+}
+
+func isTerminalUnauthorizedError(err error) bool {
+	var terminal interface{ IsTerminalUnauthorized() bool }
+	if errors.As(err, &terminal) && terminal.IsTerminalUnauthorized() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeTerminalUnauthorized
+}
+
 // tryRefreshAfterUnauthorized refreshes local OAuth credentials once after a
 // 401 so the current auth can be retried before fallback/suspend.
 func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
@@ -1578,6 +1610,17 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	}
 	// A 401 matched by a configured request-scoped rule is the rule's to handle: no rejection, no refresh.
 	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.requestScopedErrorConfig(ctx)); ruleMatched {
+		return auth, false
+	}
+	// An alternate/downscoped token 401 (e.g. Antigravity v1alpha aicode) or an
+	// unclassified/unsafe 401 (e.g. truncated >4096B body or malformed JSON) must
+	// never condemn the standard OAuth access token or trigger a standard OAuth refresh.
+	if isAlternateTokenUnauthorizedError(execErr) || isUnclassifiedUnauthorizedError(execErr) || isTerminalUnauthorizedError(execErr) {
+		return auth, false
+	}
+	// If the executor already performed an in-session 401 refresh attempt, do not
+	// mark stale pre-refresh tokens here or trigger a duplicate Manager refresh.
+	if isUnauthorizedRefreshAttemptedError(execErr) {
 		return auth, false
 	}
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders...)

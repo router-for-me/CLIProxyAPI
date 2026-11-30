@@ -2671,3 +2671,31 @@ func TestQueueAntigravityCreditsRefresh_HomeModeScopeOrdering(t *testing.T) {
 		}
 	})
 }
+
+func TestDecideAntigravity429_Hub2360CeilingAndHardBilling(t *testing.T) {
+	t.Run("retryDelay exceeding 240s never returns InstantRetrySameAuth", func(t *testing.T) {
+		for _, reason := range []string{"RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED"} {
+			body := []byte(fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"241s"}]}}`, reason))
+			decision := decideAntigravity429WithHeaders(body, nil)
+			if decision.kind == antigravity429DecisionInstantRetrySameAuth {
+				t.Fatalf("%s with 241s returned InstantRetrySameAuth, must refuse same-auth retry above 240s ceiling", reason)
+			}
+		}
+	})
+
+	t.Run("hard-billing reason without RESOURCE_EXHAUSTED status still returns FullQuotaExhausted", func(t *testing.T) {
+		body := []byte(`[{"error":{"code":429,"status":"FAILED_PRECONDITION","message":"Spend limit reached","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED"}]}}]`)
+		decision := decideAntigravity429WithHeaders(body, nil)
+		if decision.kind != antigravity429DecisionFullQuotaExhausted {
+			t.Fatalf("kind = %q, want %q", decision.kind, antigravity429DecisionFullQuotaExhausted)
+		}
+	})
+
+	t.Run("soft RATE_LIMIT_EXCEEDED with daily-cloudcode-pa domain stays InstantRetrySameAuth", func(t *testing.T) {
+		body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Capacity reset after 0s.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`)
+		decision := decideAntigravity429WithHeaders(body, nil)
+		if decision.kind != antigravity429DecisionInstantRetrySameAuth {
+			t.Fatalf("kind = %q, want %q (daily-cloudcode-pa domain must not false-positive)", decision.kind, antigravity429DecisionInstantRetrySameAuth)
+		}
+	})
+}

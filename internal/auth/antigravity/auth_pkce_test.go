@@ -185,3 +185,86 @@ func TestAntigravityAuthURLAndExchangePKCES256(t *testing.T) {
 		t.Fatalf("legacy ExchangeCodeForTokens unexpectedly sent code_verifier: %v", capturedForm)
 	}
 }
+
+func TestClaimAICodeBankedQuotaResetAuthModeAndStrictDenialPrecedence(t *testing.T) {
+	t.Run("ClaimAICodeBankedQuotaReset honors configured authMode for X-Goog-User-Project omission", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			authMode string
+			baseURL  string
+			wantHdr  string
+		}{
+			{name: "paygo_omits_on_aicode", authMode: "business_agent_platform_paygo", baseURL: AICodeAPIEndpoint, wantHdr: ""},
+			{name: "enterprise_omits_on_cloudcode_pa", authMode: "business_licensed_enterprise", baseURL: "https://daily-cloudcode-pa.googleapis.com", wantHdr: ""},
+			{name: "enterprise_keeps_on_businessaicode", authMode: "business_licensed_enterprise", baseURL: BusinessAICodeAPIEndpoint, wantHdr: "proj-quota-1"},
+			{name: "personal_keeps_on_aicode", authMode: "personal_consumer", baseURL: AICodeAPIEndpoint, wantHdr: "proj-quota-1"},
+			{name: "non_aicode_google_host_omits", authMode: "personal_consumer", baseURL: "https://us-central1-aiplatform.googleapis.com", wantHdr: ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var seenHeader string
+				client := &http.Client{
+					Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						seenHeader = req.Header.Get("X-Goog-User-Project")
+						return jsonResponse(`{"ok":true}`), nil
+					}),
+				}
+				authSvc := NewAntigravityAuth(nil, client)
+				authSvc.SetAuthMode(tc.authMode)
+				if _, errClaim := authSvc.ClaimAICodeBankedQuotaReset(context.Background(), "tok", tc.baseURL, "projects/proj-quota-1", "reset-1", "req-1"); errClaim != nil {
+					t.Fatalf("ClaimAICodeBankedQuotaReset(%s) error: %v", tc.name, errClaim)
+				}
+				if seenHeader != tc.wantHdr {
+					t.Fatalf("X-Goog-User-Project = %q, want %q", seenHeader, tc.wantHdr)
+				}
+			})
+		}
+	})
+
+	t.Run("ParseGoogleInBandRPCError strict structured ErrorInfo denials override scope and location markers", func(t *testing.T) {
+		body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied: ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`)
+		parsed, ok := ParseGoogleInBandRPCError(body)
+		if !ok {
+			t.Fatal("ParseGoogleInBandRPCError() = false, want true")
+		}
+		if !parsed.HasStrictDenial || parsed.StrictDenialReason != "AI_POLICY_REQUIRED" {
+			t.Fatalf("strict denial = (%v, %q), want (true, AI_POLICY_REQUIRED)", parsed.HasStrictDenial, parsed.StrictDenialReason)
+		}
+		if parsed.IsScopeInsufficient || parsed.IsLocationNotEligible {
+			t.Fatalf("strict denial must suppress scope/location flags: %+v", parsed)
+		}
+	})
+
+	t.Run("IsStrictAICodeDenialReason covers all 7 hard-billing codes and overrides LOCATION_NOT_ELIGIBLE in both orderings", func(t *testing.T) {
+		hardBillingCodes := []string{
+			"MONETIZATION_DENIED",
+			"USER_SPEND_CAP_EXCEEDED",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+		}
+		for _, code := range hardBillingCodes {
+			if !IsStrictAICodeDenialReason(code) {
+				t.Fatalf("IsStrictAICodeDenialReason(%q) = false, want true", code)
+			}
+			for _, billingFirst := range []bool{true, false} {
+				var detailsJSON string
+				if billingFirst {
+					detailsJSON = `[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + code + `"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]`
+				} else {
+					detailsJSON = `[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + code + `"}]`
+				}
+				body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied","details":` + detailsJSON + `}}`)
+				parsed, ok := ParseGoogleInBandRPCError(body)
+				if !ok || !parsed.HasStrictDenial || parsed.StrictDenialReason != code {
+					t.Fatalf("code=%s billingFirst=%v parsed=%+v, want HasStrictDenial=true reason=%s", code, billingFirst, parsed, code)
+				}
+				if parsed.IsLocationNotEligible || parsed.IsScopeInsufficient {
+					t.Fatalf("code=%s billingFirst=%v must suppress location/scope flags: %+v", code, billingFirst, parsed)
+				}
+			}
+		}
+	})
+}

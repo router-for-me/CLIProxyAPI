@@ -1,15 +1,20 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,32 +35,54 @@ import (
 const (
 	antigravityCredentialAcquisitionTimeout = 30 * time.Second
 	antigravityAICodeCacheCapacity          = 8192
-	antigravityAICodeScopeCooldownDuration  = 15 * time.Minute
-	antigravityAICodeTokenMaxResponseBytes  = 1 << 20
+	antigravityAICodeScopeCooldownDuration  = antigravity.AICodeScopeMissingCooldown
+	antigravityAICodeLocationBlockTTL       = time.Hour
+	antigravityAICodeTokenMaxResponseBytes  = 64 << 10
 	antigravityAICodeMaxExpiresInSeconds    = 24 * 60 * 60
+	antigravity401MaxErrorBodyBytes         = 4096
 )
 
 var (
-	errAICodeScopeMissing = errors.New("antigravity: credential missing auth/aicode scope")
+	errAICodeScopeMissing           = errors.New("antigravity: credential missing auth/aicode scope")
+	errAICodeLocationNotEligible    = errors.New("antigravity: aicode location not eligible")
+	errAntigravity401UnchangedToken = errors.New("antigravity: 401 refresh returned unchanged access token")
 
 	antigravityInitialBaseTransport = antigravityBaseTransport
 	antigravityNow                  = time.Now
 
 	// antigravityHomeAICodeTokenFetcher overrides the Home RESP aicode-token
-	// lookup in tests. When nil, the executor queries home.Current().GetAntigravityAICodeToken
+	// lookup in tests. When nil, the executor queries home.Current().GetAntigravityAICodeTokenWithForceRefresh
 	// whenever an enabled Home client is active.
 	antigravityHomeAICodeTokenFetcher func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (string, int, error)
+	// antigravityHomeAICodeForceRefreshFetcher optionally overrides force-refresh
+	// Home RESP aicode-token lookups in tests (receiving rejectedAICodeTokenSHA256).
+	antigravityHomeAICodeForceRefreshFetcher func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (string, int, error)
+	// antigravityAICodeFlightRegisteredHook is a test-only callback invoked right
+	// after a caller has synchronously registered onto aicodeRefreshGroup via DoChan.
+	antigravityAICodeFlightRegisteredHook func(cacheKey string)
 
+	aicodeTokenCacheMu          sync.Mutex
 	aicodeAccessTokenCache      = helps.NewBoundedLRU[string, antigravityAICodeTokenEntry](antigravityAICodeCacheCapacity)
-	aicodeScopeCooldownCache    = helps.NewBoundedLRU[string, time.Time](antigravityAICodeCacheCapacity)
-	aicodeLazyProjectIDCache    = helps.NewBoundedLRU[string, string](antigravityAICodeCacheCapacity)
+	aicodeLocationBlockedMu     sync.Mutex
+	aicodeLocationBlockedSeq    atomic.Uint64
+	aicodeLocationBlockedCache  = helps.NewBoundedLRU[string, antigravityAICodeLocationBlockEntry](antigravityAICodeCacheCapacity)
+	aicodeLazyProjectIDCache    = helps.NewBoundedLRU[string, antigravityLazyProjectEntry](antigravityAICodeCacheCapacity)
 	aicodeRefreshGroup          atomic.Pointer[singleflight.Group]
 	aicodeProjectDiscoveryGroup atomic.Pointer[singleflight.Group]
 )
 
+type antigravityAICodeLocationBlockEntry struct {
+	detectedLocation string
+	blockedUntil     time.Time
+	generation       uint64
+}
+
 func init() {
 	aicodeRefreshGroup.Store(&singleflight.Group{})
 	aicodeProjectDiscoveryGroup.Store(&singleflight.Group{})
+	helps.RegisterAntigravityAICodeScopeEvictionHook(func(key string) {
+		deleteAICodeCachedToken(key)
+	})
 }
 
 type antigravityAICodeTokenEntry struct {
@@ -63,12 +90,99 @@ type antigravityAICodeTokenEntry struct {
 	expiresAt   time.Time
 }
 
+type antigravityLazyProjectEntry struct {
+	projectID  string
+	paidTierID string
+}
+
+type antigravityAICodeFlightResult struct {
+	token               string
+	mintedFresh         bool
+	forced              bool
+	rejectedTokenSHA256 string
+	rejectedFresh       bool
+}
+
 func resetAntigravityAICodeCaches() {
+	aicodeTokenCacheMu.Lock()
 	aicodeAccessTokenCache.Purge()
-	aicodeScopeCooldownCache.Purge()
+	aicodeTokenCacheMu.Unlock()
+	helps.ResetAntigravityAICodeScopeCooldown()
+	aicodeLocationBlockedMu.Lock()
+	aicodeLocationBlockedCache.Purge()
+	aicodeLocationBlockedMu.Unlock()
 	aicodeLazyProjectIDCache.Purge()
 	aicodeRefreshGroup.Store(&singleflight.Group{})
 	aicodeProjectDiscoveryGroup.Store(&singleflight.Group{})
+}
+
+func getFreshAICodeCachedToken(cacheKey, rejectedToken string, now time.Time) (string, bool) {
+	aicodeTokenCacheMu.Lock()
+	defer aicodeTokenCacheMu.Unlock()
+	entry, ok := aicodeAccessTokenCache.Get(cacheKey)
+	if !ok || entry.accessToken == "" {
+		return "", false
+	}
+	if rejectedToken != "" && subtle.ConstantTimeCompare([]byte(entry.accessToken), []byte(rejectedToken)) == 1 {
+		// Atomic compare-and-delete: evict ONLY if the cached entry still holds
+		// the rejected token so a concurrently minted newer token is never deleted.
+		aicodeAccessTokenCache.Delete(cacheKey)
+		return "", false
+	}
+	if entry.expiresAt.After(now.Add(antigravityRequestTokenSafetyWindow)) {
+		return entry.accessToken, true
+	}
+	return "", false
+}
+
+func setAICodeCachedToken(cacheKey, token string, expiresAt time.Time) {
+	aicodeTokenCacheMu.Lock()
+	aicodeAccessTokenCache.Set(cacheKey, antigravityAICodeTokenEntry{
+		accessToken: token,
+		expiresAt:   expiresAt,
+	})
+	aicodeTokenCacheMu.Unlock()
+}
+
+func deleteAICodeCachedToken(cacheKey string) {
+	aicodeTokenCacheMu.Lock()
+	aicodeAccessTokenCache.Delete(cacheKey)
+	aicodeTokenCacheMu.Unlock()
+}
+
+// evictRejectedAICodeAccessToken atomically removes rejectedToken from
+// aicodeAccessTokenCache if it is still the cached entry for auth, without
+// issuing any /token exchange.
+func (e *AntigravityExecutor) evictRejectedAICodeAccessToken(auth *cliproxyauth.Auth, rejectedToken string) {
+	if auth == nil {
+		return
+	}
+	rejectedToken = strings.TrimSpace(rejectedToken)
+	if rejectedToken == "" {
+		return
+	}
+	cacheKey := antigravityAICodeCacheKey(auth)
+	if cacheKey == "" {
+		return
+	}
+	aicodeTokenCacheMu.Lock()
+	defer aicodeTokenCacheMu.Unlock()
+	entry, ok := aicodeAccessTokenCache.Get(cacheKey)
+	if !ok || entry.accessToken == "" {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.accessToken), []byte(rejectedToken)) == 1 {
+		aicodeAccessTokenCache.Delete(cacheKey)
+	}
+}
+
+func sha256HexTokenFingerprint(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
 
 func antigravityAICodeCacheKey(auth *cliproxyauth.Auth) string {
@@ -83,15 +197,10 @@ func (e *AntigravityExecutor) isInAICodeScopeCooldownKey(cacheKey string, now ti
 	if cacheKey == "" {
 		return false
 	}
-	cooldownUntil, ok := aicodeScopeCooldownCache.Get(cacheKey)
-	if !ok {
-		return false
+	if now.IsZero() {
+		now = antigravityNow()
 	}
-	if now.Before(cooldownUntil) {
-		return true
-	}
-	aicodeScopeCooldownCache.Delete(cacheKey)
-	return false
+	return helps.IsAntigravityAICodeScopeCooldown(cacheKey, now)
 }
 
 func (e *AntigravityExecutor) isInAICodeScopeCooldown(auth *cliproxyauth.Auth, now time.Time) bool {
@@ -105,23 +214,161 @@ func (e *AntigravityExecutor) markAICodeScopeMissingKey(cacheKey string, now tim
 	if now.IsZero() {
 		now = antigravityNow()
 	}
-	aicodeAccessTokenCache.Delete(cacheKey)
-	aicodeScopeCooldownCache.Set(cacheKey, now.Add(antigravityAICodeScopeCooldownDuration))
+	helps.MarkAntigravityAICodeScopeMissing(cacheKey, now, antigravityAICodeScopeCooldownDuration)
 }
 
 func (e *AntigravityExecutor) markAICodeScopeMissing(auth *cliproxyauth.Auth, now time.Time) {
 	e.markAICodeScopeMissingKey(antigravityAICodeCacheKey(auth), now)
 }
 
-func (e *AntigravityExecutor) resolveHomeAICodeTokenFetcher() func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (string, int, error) {
+func (e *AntigravityExecutor) isAICodeLocationBlockedKey(cacheKey string) bool {
+	if cacheKey == "" {
+		return false
+	}
+	aicodeLocationBlockedMu.Lock()
+	defer aicodeLocationBlockedMu.Unlock()
+	entry, ok := aicodeLocationBlockedCache.Get(cacheKey)
+	if !ok {
+		return false
+	}
+	if antigravityNow().Before(entry.blockedUntil) {
+		return true
+	}
+	aicodeLocationBlockedCache.Delete(cacheKey)
+	return false
+}
+
+func (e *AntigravityExecutor) isAICodeLocationBlocked(auth *cliproxyauth.Auth) bool {
+	return e.isAICodeLocationBlockedKey(antigravityAICodeCacheKey(auth))
+}
+
+func (e *AntigravityExecutor) aicodeLocationBlockedGenerationKey(cacheKey string) uint64 {
+	if cacheKey == "" {
+		return 0
+	}
+	aicodeLocationBlockedMu.Lock()
+	defer aicodeLocationBlockedMu.Unlock()
+	entry, ok := aicodeLocationBlockedCache.Get(cacheKey)
+	if !ok {
+		return 0
+	}
+	return entry.generation
+}
+
+func (e *AntigravityExecutor) aicodeLocationBlockedGeneration(auth *cliproxyauth.Auth) uint64 {
+	return e.aicodeLocationBlockedGenerationKey(antigravityAICodeCacheKey(auth))
+}
+
+func (e *AntigravityExecutor) markAICodeLocationBlockedKey(cacheKey, detectedLocation string) {
+	if cacheKey == "" {
+		return
+	}
+	aicodeLocationBlockedMu.Lock()
+	defer aicodeLocationBlockedMu.Unlock()
+	gen := aicodeLocationBlockedSeq.Add(1)
+	aicodeLocationBlockedCache.Set(cacheKey, antigravityAICodeLocationBlockEntry{
+		detectedLocation: strings.TrimSpace(detectedLocation),
+		blockedUntil:     antigravityNow().Add(antigravityAICodeLocationBlockTTL),
+		generation:       gen,
+	})
+}
+
+func (e *AntigravityExecutor) markAICodeLocationBlocked(auth *cliproxyauth.Auth, detectedLocation string) {
+	e.markAICodeLocationBlockedKey(antigravityAICodeCacheKey(auth), detectedLocation)
+}
+
+func (e *AntigravityExecutor) clearAICodeLocationBlockedKey(cacheKey string) {
+	if cacheKey == "" {
+		return
+	}
+	aicodeLocationBlockedMu.Lock()
+	defer aicodeLocationBlockedMu.Unlock()
+	aicodeLocationBlockedCache.Delete(cacheKey)
+}
+
+func (e *AntigravityExecutor) clearAICodeLocationBlocked(auth *cliproxyauth.Auth) {
+	e.clearAICodeLocationBlockedKey(antigravityAICodeCacheKey(auth))
+}
+
+// clearAICodeLocationBlockedIfGeneration clears the location-block entry only
+// if no newer LOCATION_NOT_ELIGIBLE mark was recorded after expectedGen was
+// captured before the request started.
+func (e *AntigravityExecutor) clearAICodeLocationBlockedKeyIfGeneration(cacheKey string, expectedGen uint64) {
+	if cacheKey == "" {
+		return
+	}
+	aicodeLocationBlockedMu.Lock()
+	defer aicodeLocationBlockedMu.Unlock()
+	entry, ok := aicodeLocationBlockedCache.Get(cacheKey)
+	if !ok || entry.generation != expectedGen {
+		return
+	}
+	aicodeLocationBlockedCache.Delete(cacheKey)
+}
+
+func (e *AntigravityExecutor) clearAICodeLocationBlockedIfGeneration(auth *cliproxyauth.Auth, expectedGen uint64) {
+	e.clearAICodeLocationBlockedKeyIfGeneration(antigravityAICodeCacheKey(auth), expectedGen)
+}
+
+// shouldFallbackAICodeToV1Internal classifies an AICode error response and
+// determines whether the executor should seamlessly fall back to v1internal
+// within the same request without banning or disabling the credential.
+//
+// Strict precedence:
+//  1. Strict structured ErrorInfo denials (ACCOUNT_SUSPENDED, USER_DISABLED,
+//     TOS_VIOLATION, AI_POLICY_REQUIRED, VALIDATION_REQUIRED, hard-billing
+//     reasons, and terminal account/policy denials) NEVER fall back.
+//  2. Pure ACCESS_TOKEN_SCOPE_INSUFFICIENT -> shared 1h scope cooldown + fallback.
+//  3. LOCATION_NOT_ELIGIBLE -> bounded-TTL location block + fallback.
+//  4. Strict 06 §19.3 zero-ErrorInfo wire HTTP 403 exact PERMISSION_DENIED -> fallback.
+//
+// wireHTTPStatus carries the actual HTTP response status for non-2xx responses
+// and 0 for HTTP 200 in-band RPC frames. rpcStatusCode carries the derived HTTP
+// status mapped from the RPC error code/status (or equals wireHTTPStatus for
+// non-2xx responses) so non-403/non-400 in-band errors (e.g. 500 INTERNAL
+// mentioning ACCESS_TOKEN_SCOPE_INSUFFICIENT) never trigger cooldown or fallback.
+func (e *AntigravityExecutor) shouldFallbackAICodeToV1Internal(auth *cliproxyauth.Auth, wireHTTPStatus, rpcStatusCode int, body []byte) (string, bool) {
+	if _, isStrict := helps.HasAntigravityStrictDenialErrorInfo(body); isStrict {
+		return "", false
+	}
+	effectiveStatus := wireHTTPStatus
+	if effectiveStatus == 0 {
+		effectiveStatus = rpcStatusCode
+	}
+	if effectiveStatus != 0 && isAICodeInsufficientScopeError(effectiveStatus, body) {
+		e.markAICodeScopeMissing(auth, antigravityNow())
+		return "ACCESS_TOKEN_SCOPE_INSUFFICIENT", true
+	}
+	if effectiveStatus == http.StatusForbidden {
+		if detectedLoc, okLoc := helps.ParseAntigravityLocationNotEligible(wireHTTPStatus, body); okLoc {
+			e.markAICodeLocationBlocked(auth, detectedLoc)
+			if detectedLoc != "" {
+				return "LOCATION_NOT_ELIGIBLE(" + detectedLoc + ")", true
+			}
+			return "LOCATION_NOT_ELIGIBLE", true
+		}
+	}
+	if helps.IsAntigravityBackendPermissionDenied(wireHTTPStatus, body) {
+		return "PERMISSION_DENIED(no_error_info)", true
+	}
+	return "", false
+}
+
+func (e *AntigravityExecutor) resolveHomeAICodeTokenFetcher() func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (string, int, error) {
+	if antigravityHomeAICodeForceRefreshFetcher != nil {
+		return antigravityHomeAICodeForceRefreshFetcher
+	}
 	if antigravityHomeAICodeTokenFetcher != nil {
-		return antigravityHomeAICodeTokenFetcher
+		base := antigravityHomeAICodeTokenFetcher
+		return func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, _ string) (string, int, error) {
+			return base(ctx, authIndex, grantScope, observedAccessTokenSHA256)
+		}
 	}
 	client := home.Current()
 	if client == nil || !client.Enabled() {
 		return nil
 	}
-	return client.GetAntigravityAICodeToken
+	return client.GetAntigravityAICodeTokenWithForceRefresh
 }
 
 func antigravityAuthIndex(auth *cliproxyauth.Auth) string {
@@ -146,15 +393,20 @@ func antigravityHomeGrantScope(auth *cliproxyauth.Auth) string {
 }
 
 func (e *AntigravityExecutor) ensureAICodeAccessToken(ctx context.Context, auth *cliproxyauth.Auth) (string, error) {
+	return e.ensureAICodeAccessTokenWithRejected(ctx, auth, "")
+}
+
+func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejected(ctx context.Context, auth *cliproxyauth.Auth, rejectedToken string) (string, error) {
 	if auth == nil {
 		return "", statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
+	rejectedToken = strings.TrimSpace(rejectedToken)
 	// Compute and validate the active credential binding BEFORE checking
 	// cooldown or token caches so unbound or non-mintable credentials never hit
 	// warm cache entries and cache/singleflight keys always incorporate the
 	// exact verified binding.
 	refreshToken := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token"))
-	var homeFetcher func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (string, int, error)
+	var homeFetcher func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (string, int, error)
 	var authIndex, grantScope, observedAccessTokenSHA256 string
 	if refreshToken == "" {
 		homeFetcher = e.resolveHomeAICodeTokenFetcher()
@@ -182,91 +434,148 @@ func (e *AntigravityExecutor) ensureAICodeAccessToken(ctx context.Context, auth 
 			credentialScoped: true,
 		}
 	}
-	now := antigravityNow()
-	if e.isInAICodeScopeCooldownKey(cacheKey, now) {
-		return "", errAICodeScopeMissing
-	}
-	if entry, ok := aicodeAccessTokenCache.Get(cacheKey); ok && entry.accessToken != "" {
-		if entry.expiresAt.After(now.Add(antigravityRequestTokenSafetyWindow)) {
-			return entry.accessToken, nil
-		}
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	flightKey := cacheKey
+	rejectedTokenSHA256 := sha256HexTokenFingerprint(rejectedToken)
 
-	result, errDo, _ := aicodeRefreshGroup.Load().Do(flightKey, func() (any, error) {
-		flightNow := antigravityNow()
-		if e.isInAICodeScopeCooldownKey(cacheKey, flightNow) {
-			return nil, errAICodeScopeMissing
+	for attempt := 0; attempt < 2; attempt++ {
+		now := antigravityNow()
+		if e.isInAICodeScopeCooldownKey(cacheKey, now) {
+			return "", errAICodeScopeMissing
 		}
-		if entry, ok := aicodeAccessTokenCache.Get(cacheKey); ok && entry.accessToken != "" {
-			if entry.expiresAt.After(flightNow.Add(antigravityRequestTokenSafetyWindow)) {
-				return entry.accessToken, nil
-			}
+		if cached, ok := getFreshAICodeCachedToken(cacheKey, rejectedToken, now); ok {
+			return cached, nil
 		}
 
-		refreshCtx, cancelRefresh := context.WithTimeout(detachedAntigravityCredentialContext(ctx), antigravityCredentialAcquisitionTimeout)
-		defer cancelRefresh()
-
-		var token string
-		var expiresIn int64
-		if refreshToken != "" {
-			tokenResp, errExchange := e.exchangeAICodeAccessToken(refreshCtx, auth, refreshToken)
-			if errExchange != nil {
-				return nil, errExchange
+		// Normal mint and 401 force-refresh share the exact same singleflight key
+		// (cacheKey) so concurrent callers coalesce onto one /token exchange and
+		// atomic compare-and-delete never evicts a freshly minted newer token.
+		flightCh := aicodeRefreshGroup.Load().DoChan(cacheKey, func() (any, error) {
+			flightNow := antigravityNow()
+			exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(cacheKey, flightNow)
+			if cooldownActive {
+				return nil, errAICodeScopeMissing
 			}
-			token = strings.TrimSpace(tokenResp.AccessToken)
-			expiresIn = tokenResp.ExpiresIn
-		} else {
-			homeToken, homeExpiresIn, errHome := homeFetcher(refreshCtx, authIndex, grantScope, observedAccessTokenSHA256)
-			if errHome != nil {
-				if errors.Is(errHome, home.ErrAntigravityAICodeScopeInsufficient) {
-					e.markAICodeScopeMissingKey(cacheKey, antigravityNow())
-					return nil, errAICodeScopeMissing
+			defer exchangeGuard.Finish()
+			if cached, ok := getFreshAICodeCachedToken(cacheKey, rejectedToken, flightNow); ok {
+				return antigravityAICodeFlightResult{
+					token:               cached,
+					mintedFresh:         false,
+					forced:              rejectedToken != "",
+					rejectedTokenSHA256: rejectedTokenSHA256,
+				}, nil
+			}
+
+			refreshCtx, cancelRefresh := context.WithTimeout(detachedAntigravityCredentialContext(ctx), antigravityCredentialAcquisitionTimeout)
+			defer cancelRefresh()
+
+			var token string
+			var expiresIn int64
+			if refreshToken != "" {
+				tokenResp, errExchange := e.exchangeAICodeAccessToken(refreshCtx, auth, refreshToken)
+				if errExchange != nil {
+					return nil, errExchange
 				}
-				if errors.Is(errHome, home.ErrDisabled) {
-					return nil, errAICodeScopeMissing
-				}
-				if errors.Is(errHome, home.ErrAuthNotFound) {
-					return nil, statusErr{
-						code:             http.StatusUnauthorized,
-						msg:              "antigravity home aicode-token credential mismatch or not found",
-						credentialScoped: true,
+				token = strings.TrimSpace(tokenResp.AccessToken)
+				expiresIn = tokenResp.ExpiresIn
+			} else {
+				homeToken, homeExpiresIn, errHome := homeFetcher(refreshCtx, authIndex, grantScope, observedAccessTokenSHA256, rejectedTokenSHA256)
+				if errHome != nil {
+					if errors.Is(errHome, home.ErrAntigravityAICodeScopeInsufficient) {
+						e.markAICodeScopeMissingKey(cacheKey, antigravityNow())
+						return nil, errAICodeScopeMissing
 					}
+					if errors.Is(errHome, home.ErrDisabled) {
+						return nil, errAICodeScopeMissing
+					}
+					if errors.Is(errHome, home.ErrAuthNotFound) {
+						return nil, statusErr{
+							code:             http.StatusUnauthorized,
+							msg:              "antigravity home aicode-token credential mismatch or not found",
+							credentialScoped: true,
+						}
+					}
+					return nil, errHome
 				}
-				return nil, errHome
+				token = strings.TrimSpace(homeToken)
+				expiresIn = int64(homeExpiresIn)
 			}
-			token = strings.TrimSpace(homeToken)
-			expiresIn = int64(homeExpiresIn)
-		}
-		if token == "" {
-			return nil, statusErr{code: http.StatusUnauthorized, msg: "empty aicode access token", credentialScoped: true}
-		}
-		if cacheKey != "" && expiresIn > 0 {
+			if token == "" || expiresIn <= 0 {
+				e.markAICodeScopeMissingKey(cacheKey, antigravityNow())
+				return nil, errAICodeScopeMissing
+			}
+			rejectedFresh := rejectedToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(rejectedToken)) == 1
 			if expiresIn > antigravityAICodeMaxExpiresInSeconds {
 				expiresIn = antigravityAICodeMaxExpiresInSeconds
 			}
 			mintedAt := antigravityNow()
-			aicodeAccessTokenCache.Set(cacheKey, antigravityAICodeTokenEntry{
-				accessToken: token,
-				expiresAt:   mintedAt.Add(time.Duration(expiresIn) * time.Second),
-			})
+			var commitFn func()
+			if cacheKey != "" && expiresIn > 0 && !rejectedFresh {
+				commitFn = func() {
+					setAICodeCachedToken(cacheKey, token, mintedAt.Add(time.Duration(expiresIn)*time.Second))
+				}
+			}
+			// Atomically verify under the shared cooldown lock that no concurrent
+			// scope cooldown was activated while this exchange was in flight.
+			if !helps.CommitAntigravityAICodeTokenIfUnchanged(exchangeGuard, mintedAt, commitFn) {
+				return nil, errAICodeScopeMissing
+			}
+			return antigravityAICodeFlightResult{
+				token:               token,
+				mintedFresh:         true,
+				forced:              rejectedToken != "",
+				rejectedTokenSHA256: rejectedTokenSHA256,
+				rejectedFresh:       rejectedFresh,
+			}, nil
+		})
+		if hook := antigravityAICodeFlightRegisteredHook; hook != nil {
+			hook(cacheKey)
 		}
-		return token, nil
-	})
-	if errDo != nil {
-		if !errors.Is(errDo, errAICodeScopeMissing) {
-			cliproxyexecutor.MarkUpstreamAttempt(ctx)
+		sfRes := <-flightCh
+		result, errDo, shared := sfRes.Val, sfRes.Err, sfRes.Shared
+		if errDo != nil {
+			if !errors.Is(errDo, errAICodeScopeMissing) && !errors.Is(errDo, errAntigravity401UnchangedToken) {
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
+			}
+			return "", errDo
 		}
-		return "", errDo
+		flightRes, ok := result.(antigravityAICodeFlightResult)
+		if !ok || strings.TrimSpace(flightRes.token) == "" {
+			return "", fmt.Errorf("antigravity aicode token mint failed: invalid single-flight result")
+		}
+		if flightRes.rejectedFresh {
+			// A forced refresh minted a token identical to an upstream-rejected
+			// bearer. Never return that known-rejected token to any waiter
+			// (including normal callers joining the flight) and do not fire a
+			// duplicate /token exchange. Preserve AlternateTokenUnauthorized so
+			// Manager.MarkResult never penalizes standard v1internal OAuth.
+			return "", newAntigravityAICodeUnchangedTokenError()
+		}
+		if rejectedToken != "" && subtle.ConstantTimeCompare([]byte(flightRes.token), []byte(rejectedToken)) == 1 {
+			// Only retry once when we joined a non-forced or cached-hit flight
+			// (or a forced flight targeting a different rejected token). Two
+			// concurrent 401 callers sharing a fresh forced mint for the same
+			// rejected token must not trigger a duplicate /token request.
+			alreadyForcedForRejected := flightRes.mintedFresh && flightRes.forced && flightRes.rejectedTokenSHA256 == rejectedTokenSHA256
+			if shared && attempt == 0 && !alreadyForcedForRejected {
+				continue
+			}
+			return "", newAntigravityAICodeUnchangedTokenError()
+		}
+		return flightRes.token, nil
 	}
-	token, ok := result.(string)
-	if !ok || strings.TrimSpace(token) == "" {
-		return "", fmt.Errorf("antigravity aicode token mint failed: invalid single-flight result")
+	return "", newAntigravityAICodeUnchangedTokenError()
+}
+
+func newAntigravityAICodeUnchangedTokenError() error {
+	return statusErr{
+		code:                         http.StatusUnauthorized,
+		msg:                          errAntigravity401UnchangedToken.Error(),
+		cause:                        errAntigravity401UnchangedToken,
+		unauthorizedRefreshAttempted: true,
+		alternateTokenUnauthorized:   true,
 	}
-	return token, nil
 }
 
 func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*antigravityTokenRefreshData, error) {
@@ -295,9 +604,12 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 		}
 	}()
 
-	bodyBytes, errRead := io.ReadAll(io.LimitReader(httpResp.Body, antigravityAICodeTokenMaxResponseBytes))
+	bodyBytes, errRead := io.ReadAll(io.LimitReader(httpResp.Body, antigravityAICodeTokenMaxResponseBytes+1))
 	if errRead != nil {
 		return nil, errRead
+	}
+	if len(bodyBytes) > antigravityAICodeTokenMaxResponseBytes {
+		return nil, statusErr{code: http.StatusBadGateway, msg: "antigravity aicode token response exceeded size limit", credentialScoped: true}
 	}
 
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
@@ -306,17 +618,50 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 			return nil, errAICodeScopeMissing
 		}
 		sErr := statusErr{code: httpResp.StatusCode, msg: string(bodyBytes), credentialScoped: true}
-		if httpResp.StatusCode == http.StatusTooManyRequests {
-			if retryAfter, parseErr := helps.ParseRetryDelay(bodyBytes); parseErr == nil && retryAfter != nil {
+		if httpResp.StatusCode == http.StatusTooManyRequests || httpResp.StatusCode == http.StatusRequestTimeout {
+			if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(httpResp.Header, bodyBytes, antigravityNow()); parseErr == nil && retryAfter != nil {
 				sErr.retryAfter = retryAfter
 			}
 		}
 		return nil, sErr
 	}
 
+	if rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasRPC {
+		mappedCode := antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
+		if rpcErr.IsScopeInsufficient && (mappedCode == http.StatusBadRequest || mappedCode == http.StatusForbidden) {
+			e.markAICodeScopeMissing(auth, antigravityNow())
+			return nil, errAICodeScopeMissing
+		}
+		sErr := statusErr{code: mappedCode, msg: string(bodyBytes), credentialScoped: true}
+		if mappedCode == http.StatusTooManyRequests || mappedCode == http.StatusRequestTimeout {
+			if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(httpResp.Header, bodyBytes, antigravityNow()); parseErr == nil && retryAfter != nil {
+				sErr.retryAfter = retryAfter
+			}
+		}
+		return nil, sErr
+	}
+	if ojson.ValidBytes(bodyBytes) {
+		if errNode := ojson.GetBytesNoCopy(bodyBytes, "error"); errNode.Exists() && errNode.Type != ojson.Null &&
+			strings.TrimSpace(ojson.GetBytesNoCopy(bodyBytes, "access_token").String()) == "" {
+			return nil, statusErr{code: http.StatusBadGateway, msg: string(bodyBytes), credentialScoped: true}
+		}
+	}
+
 	var tokenResp antigravityTokenRefreshData
 	if errUnmarshal := json.Unmarshal(bodyBytes, &tokenResp); errUnmarshal != nil {
 		return nil, errUnmarshal
+	}
+	// Hub 2.36.0 strict single-scope gate: the /token response must grant
+	// solely https://www.googleapis.com/auth/aicode (no missing, wrong, or
+	// multi-scope tokens).
+	grantedScopes := strings.Fields(strings.TrimSpace(tokenResp.Scope))
+	if len(grantedScopes) != 1 || grantedScopes[0] != antigravity.AICodeScope {
+		e.markAICodeScopeMissing(auth, antigravityNow())
+		return nil, errAICodeScopeMissing
+	}
+	if strings.TrimSpace(tokenResp.AccessToken) == "" || tokenResp.ExpiresIn <= 0 {
+		e.markAICodeScopeMissing(auth, antigravityNow())
+		return nil, errAICodeScopeMissing
 	}
 	return &tokenResp, nil
 }
@@ -388,8 +733,10 @@ func (e *AntigravityExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) 
 	// loadCodeAssist until a request actually executes on or falls back to v1internal.
 	if e != nil {
 		selection := e.resolveAntigravityAICodeSnapshotSelection(context.Background(), auth)
-		if _, wantAICode, _ := resolveAntigravityAICodeTarget(e.cfg, auth, selection); wantAICode &&
+		if _, wantAICode, usePreprod := resolveAntigravityAICodeTarget(e.cfg, auth, selection); wantAICode &&
+			antigravityHasAICodeInferenceEntitlement(auth, selection, usePreprod) &&
 			!e.isInAICodeScopeCooldown(auth, antigravityNow()) &&
+			!e.isAICodeLocationBlocked(auth) &&
 			(strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")) != "" ||
 				(e.resolveHomeAICodeTokenFetcher() != nil && antigravityAuthIndex(auth) != "" &&
 					(antigravityHomeGrantScope(auth) != "" || strings.TrimSpace(cliproxyauth.AccessTokenSHA256(auth)) != ""))) {
@@ -450,7 +797,7 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 		return updated, nil
 	}
 
-	projectID, errProject := e.fetchAntigravityProjectID(ctx, updated, token)
+	projectID, paidTierID, errProject := e.fetchAntigravityProjectIDWithTier(ctx, updated, token)
 	if errProject != nil {
 		var upstreamErr *antigravity.HTTPStatusError
 		if errors.As(errProject, &upstreamErr) {
@@ -475,6 +822,9 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 		updated.Metadata = make(map[string]any)
 	}
 	updated.Metadata["project_id"] = projectID
+	if paidTierID != "" {
+		updated.Metadata["paid_tier"] = paidTierID
+	}
 	if refreshedLocal {
 		e.queueAntigravityCreditsRefresh(detachedAntigravityCredentialContext(ctx), updated, token, 0)
 	} else {
@@ -563,6 +913,210 @@ func (e *AntigravityExecutor) ensureAccessTokenWithOptions(ctx context.Context, 
 		e.maybeRefreshAntigravityCreditsHint(ctx, updated, token)
 	}
 	return token, updated, refreshedLocal, nil
+}
+
+func antigravityBearerTokenFromRequest(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	authHeader := strings.TrimSpace(req.Header.Get("Authorization"))
+	if len(authHeader) >= len("Bearer ") && strings.EqualFold(authHeader[:len("Bearer ")], "Bearer ") {
+		return strings.TrimSpace(authHeader[len("Bearer "):])
+	}
+	return ""
+}
+
+// readAntigravityErrorResponseBody drains and closes an upstream error response
+// body. Every HTTP 401 response (both initial and final) reads strictly at most
+// antigravity401MaxErrorBodyBytes (4096 bytes) so oversized bodies cannot
+// exhaust memory. Hitting the 4096-byte cap conservatively reports
+// truncated=true unless resp.ContentLength positively confirms exact 4096B.
+func readAntigravityErrorResponseBody(resp *http.Response) (bodyBytes []byte, truncated bool, errRead error) {
+	if resp == nil || resp.Body == nil {
+		return nil, false, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		bodyBytes, errRead = io.ReadAll(io.LimitReader(resp.Body, antigravity401MaxErrorBodyBytes))
+		if len(bodyBytes) == antigravity401MaxErrorBodyBytes &&
+			resp.ContentLength != antigravity401MaxErrorBodyBytes {
+			truncated = true
+		}
+	} else {
+		bodyBytes, errRead = io.ReadAll(resp.Body)
+	}
+	if errClose := resp.Body.Close(); errClose != nil {
+		log.Errorf("antigravity executor: close response body error: %v", errClose)
+	}
+	return bodyBytes, truncated, errRead
+}
+
+func isJSONMediaType(contentType string) bool {
+	contentType = strings.TrimSpace(contentType)
+	if contentType == "" {
+		return false
+	}
+	mediaType, _, errParse := mime.ParseMediaType(contentType)
+	if errParse != nil {
+		mediaType, _, _ = strings.Cut(contentType, ";")
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	return mediaType == "application/json" ||
+		mediaType == "text/json" ||
+		strings.HasSuffix(mediaType, "+json")
+}
+
+// isAntigravity401UnsafeUnclassified reports whether a 401 error body cannot be
+// safely inspected or confirmed as a refreshable auth-token failure (either it
+// hit/exceeded the 4096-byte read budget or is malformed JSON).
+func isAntigravity401UnsafeUnclassified(contentType string, body []byte, truncated bool) bool {
+	if truncated {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	if isJSONMediaType(contentType) {
+		return !ojson.ValidBytes(body)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return !ojson.ValidBytes(body)
+	}
+	return false
+}
+
+func (e *AntigravityExecutor) shouldAttemptAntigravity401RefreshRetry(ctx context.Context, auth *cliproxyauth.Auth, contentType string, body []byte, truncated bool) bool {
+	if auth == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	if isAntigravity401UnsafeUnclassified(contentType, body, truncated) {
+		return false
+	}
+	// Match Manager's rule semantics: any configured request-scoped error rule
+	// (stop, stop-and-cooldown, continue, continue-and-cooldown) owns the 401.
+	if e.matchesAnyRequestScopedErrorRule(ctx, auth, http.StatusUnauthorized, body) {
+		return false
+	}
+	if reason, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(http.StatusUnauthorized, body); (policyCredTerm || policyReqTerm) && reason != "ACCESS_TOKEN_EXPIRED" {
+		return false
+	}
+	return true
+}
+
+func annotateAntigravityUnauthorizedError(err error, statusCode int, retried401, usingAICode bool, contentType string, body []byte, bodyTruncated bool) error {
+	if err == nil || statusCode != http.StatusUnauthorized {
+		return err
+	}
+	var sErr statusErr
+	if errors.As(err, &sErr) {
+		if retried401 {
+			sErr.unauthorizedRefreshAttempted = true
+		}
+		if usingAICode {
+			sErr.alternateTokenUnauthorized = true
+		}
+		if isAntigravity401UnsafeUnclassified(contentType, body, bodyTruncated) {
+			sErr.unclassifiedUnauthorized = true
+			sErr.credentialScoped = false
+		}
+		return sErr
+	}
+	return err
+}
+
+func transientAntigravity401RefreshError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	code := antigravityStatusCodeFromError(err)
+	if code != http.StatusRequestTimeout && code != http.StatusTooManyRequests {
+		return nil, false
+	}
+	return err, true
+}
+
+// forceRefreshAntigravityTokenOn401 invalidates the failed access token and
+// performs a singleflight force-refresh on the same credential (matching Hub
+// 2.36.0 (*oauthTransport).RoundTrip @ 0x142d54bc0) across both v1internal
+// and v1alpha (aicode) paths. It commits any rotated refresh_token before
+// rejecting identical access tokens via constant-time comparison so callers
+// never lose a rotated refresh token and never replay with the rejected bearer.
+func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Context, auth *cliproxyauth.Auth, usingAICode bool, rejectedToken string) (string, *cliproxyauth.Auth, error) {
+	if auth == nil {
+		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
+	}
+	rejectedToken = strings.TrimSpace(rejectedToken)
+	if usingAICode {
+		tok, errAI := e.ensureAICodeAccessTokenWithRejected(ctx, auth, rejectedToken)
+		return tok, nil, errAI
+	}
+	expectedGrant := antigravityHomeGrantScope(auth)
+	expectedAccessTokenSHA256 := strings.TrimSpace(cliproxyauth.AccessTokenSHA256(auth))
+	var reusedAuth *cliproxyauth.Auth
+	updated, errRefresh := cliproxyauth.RefreshExecutionAuth(ctx, auth, func(callCtx context.Context, latest *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+		latestToken := strings.TrimSpace(metaStringValue(latest.Metadata, "access_token"))
+		if latestToken != "" && rejectedToken != "" && subtle.ConstantTimeCompare([]byte(latestToken), []byte(rejectedToken)) != 1 && !antigravityNeedsAccessTokenRefresh(latest) {
+			if e.cfg != nil && e.cfg.Home.Enabled {
+				if errContinuity := verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSHA256, latest); errContinuity != nil {
+					return nil, errContinuity
+				}
+			}
+			reusedAuth = latest.Clone()
+			return nil, nil
+		}
+		refreshCtx := detachedAntigravityCredentialContext(callCtx)
+		if refreshed, handled, errHome := helps.RefreshAuthViaHome(refreshCtx, e.cfg, latest); handled {
+			if errHome != nil {
+				return nil, errHome
+			}
+			if errContinuity := verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSHA256, refreshed); errContinuity != nil {
+				return nil, errContinuity
+			}
+			if expectedGrant != "" {
+				rebindAntigravitySignatureGrantAfterHomeRefresh(latest, refreshed)
+			}
+			if strings.TrimSpace(metaStringValue(refreshed.Metadata, "access_token")) == "" {
+				return nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token", credentialScoped: true}
+			}
+			// Return refreshed Auth even if access_token is unchanged so any
+			// rotated refresh_token/metadata is persisted before rejecting replay.
+			return refreshed, nil
+		}
+		refreshed, errToken := e.refreshTokenWithOptions(refreshCtx, latest.Clone(), callCtx, false)
+		if errToken != nil {
+			return nil, errToken
+		}
+		if strings.TrimSpace(metaStringValue(refreshed.Metadata, "access_token")) == "" {
+			return nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token", credentialScoped: true}
+		}
+		// Commit any rotated refresh_token before checking access_token equality.
+		return refreshed, nil
+	})
+	if errRefresh != nil {
+		return "", nil, errRefresh
+	}
+	if updated == nil {
+		updated = reusedAuth
+	}
+	if updated == nil {
+		return "", nil, errAntigravity401UnchangedToken
+	}
+	if e.cfg != nil && e.cfg.Home.Enabled {
+		if errContinuity := verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSHA256, updated); errContinuity != nil {
+			return "", nil, errContinuity
+		}
+	}
+	newToken := strings.TrimSpace(metaStringValue(updated.Metadata, "access_token"))
+	if newToken == "" {
+		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token", credentialScoped: true}
+	}
+	if rejectedToken != "" && subtle.ConstantTimeCompare([]byte(newToken), []byte(rejectedToken)) == 1 {
+		return "", updated, errAntigravity401UnchangedToken
+	}
+	return newToken, updated, nil
 }
 
 func (e *AntigravityExecutor) refreshToken(ctx context.Context, auth *cliproxyauth.Auth, requestCtx context.Context) (*cliproxyauth.Auth, error) {
@@ -836,8 +1390,8 @@ func (e *AntigravityExecutor) refreshTokenSingleFlight(ctx context.Context, auth
 		// Token refresh failures are credential-scoped: the credential cannot be
 		// used for any model until it recovers.
 		sErr := statusErr{code: httpResp.StatusCode, msg: string(bodyBytes), credentialScoped: true}
-		if httpResp.StatusCode == http.StatusTooManyRequests {
-			if retryAfter, parseErr := helps.ParseRetryDelay(bodyBytes); parseErr == nil && retryAfter != nil {
+		if httpResp.StatusCode == http.StatusTooManyRequests || httpResp.StatusCode == http.StatusRequestTimeout {
+			if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(httpResp.Header, bodyBytes, antigravityNow()); parseErr == nil && retryAfter != nil {
 				sErr.retryAfter = retryAfter
 			}
 		}
@@ -937,7 +1491,7 @@ func (e *AntigravityExecutor) ensureAntigravityProjectID(ctx context.Context, au
 		return nil
 	}
 
-	projectID, errFetch := e.fetchAntigravityProjectID(ctx, auth, accessToken)
+	projectID, paidTierID, errFetch := e.fetchAntigravityProjectIDWithTier(ctx, auth, accessToken)
 	if errFetch != nil {
 		return errFetch
 	}
@@ -948,17 +1502,25 @@ func (e *AntigravityExecutor) ensureAntigravityProjectID(ctx context.Context, au
 		auth.Metadata = make(map[string]any)
 	}
 	auth.Metadata["project_id"] = projectID
+	if paidTierID != "" {
+		auth.Metadata["paid_tier"] = paidTierID
+	}
 
 	return nil
 }
 
 func (e *AntigravityExecutor) fetchAntigravityProjectID(ctx context.Context, auth *cliproxyauth.Auth, accessToken string) (string, error) {
+	projectID, _, errFetch := e.fetchAntigravityProjectIDWithTier(ctx, auth, accessToken)
+	return projectID, errFetch
+}
+
+func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Context, auth *cliproxyauth.Auth, accessToken string) (string, string, error) {
 	token := strings.TrimSpace(accessToken)
 	if token == "" {
 		token = metaStringValue(auth.Metadata, "access_token")
 	}
 	if token == "" {
-		return "", nil
+		return "", "", nil
 	}
 
 	if ctx == nil {
@@ -971,12 +1533,12 @@ func (e *AntigravityExecutor) fetchAntigravityProjectID(ctx context.Context, aut
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, errFetch := sdkAuth.FetchAntigravityProjectID(acquisitionCtx, token, tracedClient)
+	projectID, paidTierID, errFetch := sdkAuth.FetchAntigravityProjectIDWithTier(acquisitionCtx, token, tracedClient)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
-		return "", errFetch
+		return "", "", errFetch
 	}
-	return strings.TrimSpace(projectID), nil
+	return strings.TrimSpace(projectID), strings.TrimSpace(paidTierID), nil
 }
 
 func (e *AntigravityExecutor) projectIDForRequest(ctx context.Context, auth *cliproxyauth.Auth, accessToken string, allowLazyDiscovery bool) (string, error) {
@@ -990,19 +1552,20 @@ func (e *AntigravityExecutor) projectIDForRequest(ctx context.Context, auth *cli
 }
 
 // discoverProjectIDForV1Internal lazily discovers a credential's legacy CCPA
-// project_id on demand when a v1alpha-configured request falls back or routes
-// to v1internal without project_id in metadata. Results are cached per
-// credential identity+grant+epoch in a thread-safe LRU so pure v1alpha traffic
-// triggers zero loadCodeAssist calls while fallback and multi-leg continuations
-// succeed end-to-end without mutating shared auth metadata.
+// project_id and resolved paidTier on demand when a v1alpha-configured request
+// falls back or routes to v1internal without project_id in metadata. Results
+// are cached per credential identity+grant+epoch in a thread-safe LRU so pure
+// v1alpha traffic triggers zero loadCodeAssist calls while fallback, multi-leg
+// continuations, and subsequent tier resolution succeed end-to-end without
+// mutating shared auth metadata.
 func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context, auth *cliproxyauth.Auth, accessToken string) (string, error) {
 	if projectID := antigravityProjectIDFromAuth(auth); projectID != "" {
 		return projectID, nil
 	}
 	cacheKey := antigravityAICodeCacheKey(auth)
 	if cacheKey != "" {
-		if cached, ok := aicodeLazyProjectIDCache.Get(cacheKey); ok && strings.TrimSpace(cached) != "" {
-			return strings.TrimSpace(cached), nil
+		if cached, ok := aicodeLazyProjectIDCache.Get(cacheKey); ok && strings.TrimSpace(cached.projectID) != "" {
+			return strings.TrimSpace(cached.projectID), nil
 		}
 	}
 	if ctx != nil {
@@ -1013,11 +1576,11 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 
 	runDiscovery := func(callCtx context.Context) (string, error) {
 		if cacheKey != "" {
-			if cached, ok := aicodeLazyProjectIDCache.Get(cacheKey); ok && strings.TrimSpace(cached) != "" {
-				return strings.TrimSpace(cached), nil
+			if cached, ok := aicodeLazyProjectIDCache.Get(cacheKey); ok && strings.TrimSpace(cached.projectID) != "" {
+				return strings.TrimSpace(cached.projectID), nil
 			}
 		}
-		projectID, errProject := e.fetchAntigravityProjectID(callCtx, auth, accessToken)
+		projectID, paidTierID, errProject := e.fetchAntigravityProjectIDWithTier(callCtx, auth, accessToken)
 		if errProject != nil {
 			var upstreamErr *antigravity.HTTPStatusError
 			if errors.As(errProject, &upstreamErr) {
@@ -1039,7 +1602,10 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 			return "", prepareAntigravityProjectIDError(nil)
 		}
 		if cacheKey != "" {
-			aicodeLazyProjectIDCache.Set(cacheKey, projectID)
+			aicodeLazyProjectIDCache.Set(cacheKey, antigravityLazyProjectEntry{
+				projectID:  projectID,
+				paidTierID: paidTierID,
+			})
 		}
 		return projectID, nil
 	}
@@ -1068,6 +1634,69 @@ func antigravityProjectIDFromAuth(auth *cliproxyauth.Auth) string {
 		return strings.TrimSpace(pid)
 	}
 	return ""
+}
+
+func antigravityCachedLazyPaidTier(auth *cliproxyauth.Auth) string {
+	cacheKey := antigravityAICodeCacheKey(auth)
+	if cacheKey == "" {
+		return ""
+	}
+	if cached, ok := aicodeLazyProjectIDCache.Get(cacheKey); ok {
+		if currentProjectID := antigravityProjectIDFromAuth(auth); currentProjectID != "" && currentProjectID != strings.TrimSpace(cached.projectID) {
+			return ""
+		}
+		return strings.TrimSpace(cached.paidTierID)
+	}
+	return ""
+}
+
+func isAntigravityVerifiedPaidTier(tier string) bool {
+	t := strings.TrimSpace(tier)
+	return t != "" && !strings.EqualFold(t, "free-tier")
+}
+
+// resolveAntigravityUserTierWithSelection resolves the verified paid tier for
+// AICode entitlement.userTier (Hub 2.36.0 aicodeEntitlement @ 0x142d3bee0).
+// It inspects ONLY explicit paid-tier / AICode-license sources and never falls
+// back to generic user_tier or current_tier.
+func resolveAntigravityUserTierWithSelection(auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) string {
+	if auth != nil {
+		if v := strings.TrimSpace(auth.Attributes["aicode_user_tier"]); isAntigravityVerifiedPaidTier(v) {
+			return v
+		}
+		if v := metaStringValue(auth.Metadata, "aicode_user_tier"); isAntigravityVerifiedPaidTier(v) {
+			return v
+		}
+	}
+	if tier := strings.TrimSpace(selection.AICodeUserTier); isAntigravityVerifiedPaidTier(tier) {
+		return tier
+	}
+	if auth != nil {
+		if v := metaStringValue(auth.Metadata, "paid_tier"); isAntigravityVerifiedPaidTier(v) {
+			return v
+		}
+		if cachedTier := antigravityCachedLazyPaidTier(auth); isAntigravityVerifiedPaidTier(cachedTier) {
+			return cachedTier
+		}
+	}
+	if helperTier := helps.AntigravityAICodeUserTierWithSelection(auth, selection); isAntigravityVerifiedPaidTier(helperTier) {
+		return helperTier
+	}
+	return ""
+}
+
+// antigravityHasAICodeInferenceEntitlement enforces Hub 2.36.0's paidTier.id
+// hard gate before routing consumer inference to aicode v1alpha. Business /
+// enterprise auth modes and businessaicode hosts bypass consumer paidTier.
+func antigravityHasAICodeInferenceEntitlement(auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection, usePreprod bool) bool {
+	switch strings.ToLower(strings.TrimSpace(helps.AntigravityAuthMode(auth))) {
+	case "business_licensed_enterprise", "business_agent_platform_paygo":
+		return true
+	}
+	if aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod); helps.IsAntigravityBusinessAICodeHost(aicodeBaseURL) {
+		return true
+	}
+	return isAntigravityVerifiedPaidTier(resolveAntigravityUserTierWithSelection(auth, selection))
 }
 
 func missingAntigravityProjectIDError(cause error) statusErr {

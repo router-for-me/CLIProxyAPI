@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
@@ -1605,6 +1606,14 @@ func matchHomeAICodeVerifiedBinding(top ojson.Result, field, expected string) bo
 // GetAntigravityAICodeToken requests an on-demand downscoped auth/aicode access
 // token for authIndex over the authenticated Home RESP command channel.
 func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (accessToken string, expiresIn int, err error) {
+	return c.GetAntigravityAICodeTokenWithForceRefresh(ctx, authIndex, grantScope, observedAccessTokenSHA256, "")
+}
+
+// GetAntigravityAICodeTokenWithForceRefresh requests an on-demand downscoped
+// auth/aicode access token and optionally passes the SHA-256 fingerprint of a
+// rejected aicode token with force_refresh=true so updated Home servers evict
+// the matching cached token and re-mint (older servers ignore the extra fields).
+func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (accessToken string, expiresIn int, err error) {
 	cmd, errClient := c.commandClient()
 	if errClient != nil {
 		return "", 0, errClient
@@ -1615,6 +1624,7 @@ func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grant
 	}
 	grantScope = strings.TrimSpace(grantScope)
 	observedAccessTokenSHA256 = strings.TrimSpace(observedAccessTokenSHA256)
+	rejectedAICodeTokenSHA256 = strings.TrimSpace(rejectedAICodeTokenSHA256)
 	if grantScope == "" && observedAccessTokenSHA256 == "" {
 		return "", 0, ErrAuthNotFound
 	}
@@ -1623,6 +1633,8 @@ func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grant
 		AuthIndex:                 authIndex,
 		GrantScope:                grantScope,
 		ObservedAccessTokenSHA256: observedAccessTokenSHA256,
+		RejectedAICodeTokenSHA256: rejectedAICodeTokenSHA256,
+		ForceRefresh:              rejectedAICodeTokenSHA256 != "",
 	}
 	keyBytes, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
@@ -1684,24 +1696,37 @@ func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grant
 		return "", 0, fmt.Errorf("home aicode-token error")
 	}
 
-	tokenNode := top.Get("access_token")
-	if !tokenNode.Exists() || tokenNode.Type != ojson.String {
-		return "", 0, ErrEmptyResponse
-	}
-	token := strings.TrimSpace(tokenNode.String())
-	if token == "" {
-		return "", 0, ErrEmptyResponse
-	}
-	parsedExpires, okExpires := parseHomeAICodeTokenExpiresIn(top.Get("expires_in"))
-	if !okExpires {
-		return "", 0, fmt.Errorf("home: invalid aicode-token expires_in")
-	}
+	// Verify credential binding BEFORE validating scope/token fields so an
+	// unverified or mismatched response for another credential returns
+	// ErrAuthNotFound without poisoning the caller's 1h scope cooldown.
 	if grantScope != "" {
 		if !matchHomeAICodeVerifiedBinding(top, "verified_grant_scope", grantScope) {
 			return "", 0, ErrAuthNotFound
 		}
 	} else if !matchHomeAICodeVerifiedBinding(top, "verified_access_token_sha256", observedAccessTokenSHA256) {
 		return "", 0, ErrAuthNotFound
+	}
+	// Strictly require a single exact https://www.googleapis.com/auth/aicode
+	// scope string, matching Hub 2.36.0 exchangeAICodeAccessToken (0x142d5c040).
+	scopeNode := top.Get("scope")
+	if !scopeNode.Exists() || scopeNode.Type != ojson.String {
+		return "", 0, fmt.Errorf("%w: missing or non-string scope in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
+	}
+	grantedScopes := strings.Fields(strings.TrimSpace(scopeNode.String()))
+	if len(grantedScopes) != 1 || grantedScopes[0] != antigravity.AICodeScope {
+		return "", 0, fmt.Errorf("%w: unexpected scope in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
+	}
+	tokenNode := top.Get("access_token")
+	if !tokenNode.Exists() || tokenNode.Type != ojson.String {
+		return "", 0, fmt.Errorf("%w: missing access_token in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
+	}
+	token := strings.TrimSpace(tokenNode.String())
+	if token == "" {
+		return "", 0, fmt.Errorf("%w: empty access_token in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
+	}
+	parsedExpires, okExpires := parseHomeAICodeTokenExpiresIn(top.Get("expires_in"))
+	if !okExpires || parsedExpires <= 0 {
+		return "", 0, fmt.Errorf("%w: invalid expires_in in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
 	}
 	return token, parsedExpires, nil
 }

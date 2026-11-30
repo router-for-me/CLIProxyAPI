@@ -19,6 +19,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -628,14 +629,14 @@ func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.
 // after every contents rewrite, including reasoning replay. Claude targets are
 // left unchanged because the adapter rejects empty text parts.
 func ensureAntigravityGeminiLeadingUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if helps.IsAntigravityAnthropicModel(modelName) {
 		return payload
 	}
 	return helps.EnsureGeminiLeadingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiLeadingUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") {
+	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) {
 		return false
 	}
 	return helps.EnsureGeminiLeadingUserContentDoc(doc, "request.contents")
@@ -645,14 +646,14 @@ func ensureAntigravityGeminiLeadingUserContentDoc(modelName string, doc *ojson.D
 // if the final turn is a model turn. Claude targets are left unchanged because
 // the adapter rejects empty text parts.
 func ensureAntigravityGeminiTrailingUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if helps.IsAntigravityAnthropicModel(modelName) {
 		return payload
 	}
 	return helps.EnsureGeminiTrailingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") {
+	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) {
 		return false
 	}
 	return helps.EnsureGeminiTrailingUserContentDoc(doc, "request.contents")
@@ -663,7 +664,7 @@ func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.
 // so the request does not rely only on a synthetic empty user turn (#6530).
 // Claude targets are left unchanged.
 func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") || helps.HasAntigravityContinuationTokenBytes(payload) {
+	if helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenBytes(payload) {
 		return payload
 	}
 	payload = helps.DropGeminiTrailingThoughtOnlyContent(payload, "request.contents")
@@ -671,7 +672,7 @@ func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte
 }
 
 func ensureAntigravityGeminiBoundaryUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") || helps.HasAntigravityContinuationTokenDoc(doc) {
+	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenDoc(doc) {
 		return false
 	}
 	changed := helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "request.contents")
@@ -1178,9 +1179,13 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	if httpReq.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), httpReq.URL.String()) {
+		httpReq.Header.Del("X-Goog-User-Project")
+	}
 
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
+	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 	return httpClient.Do(httpReq)
 }
 

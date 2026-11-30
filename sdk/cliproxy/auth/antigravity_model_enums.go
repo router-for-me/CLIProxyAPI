@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -304,24 +305,309 @@ func normalizeAntigravityAICodeCatalogMetadata(meta *AntigravityAICodeCatalogMet
 	}
 }
 
+// AntigravityModelCatalogCapabilities holds optional per-model capability
+// hints persisted alongside credential-scoped model enums in KV snapshots.
+type AntigravityModelCatalogCapabilities struct {
+	MidConversationDeveloperInstructionsModelIDs map[string]struct{}
+	ModelThinkingLevels                          map[string]string
+}
+
+// IsEmpty reports whether no model capability hints are populated.
+func (c AntigravityModelCatalogCapabilities) IsEmpty() bool {
+	return len(c.MidConversationDeveloperInstructionsModelIDs) == 0 &&
+		len(c.ModelThinkingLevels) == 0
+}
+
+// Clone returns a deep copy of the catalog capabilities.
+func (c AntigravityModelCatalogCapabilities) Clone() AntigravityModelCatalogCapabilities {
+	return AntigravityModelCatalogCapabilities{
+		MidConversationDeveloperInstructionsModelIDs: maps.Clone(c.MidConversationDeveloperInstructionsModelIDs),
+		ModelThinkingLevels:                          maps.Clone(c.ModelThinkingLevels),
+	}
+}
+
+func normalizeAntigravityModelCatalogCapabilities(caps *AntigravityModelCatalogCapabilities) ([]string, map[string]string) {
+	if caps == nil || caps.IsEmpty() {
+		return nil, nil
+	}
+	var midConvIDs []string
+	if len(caps.MidConversationDeveloperInstructionsModelIDs) > 0 {
+		seen := make(map[string]struct{}, len(caps.MidConversationDeveloperInstructionsModelIDs))
+		for rawID := range caps.MidConversationDeveloperInstructionsModelIDs {
+			normID := strings.ToLower(strings.TrimSpace(rawID))
+			if normID == "" || len(normID) > antigravityModelEnumMaxBytes {
+				continue
+			}
+			if _, dup := seen[normID]; dup {
+				continue
+			}
+			seen[normID] = struct{}{}
+			midConvIDs = append(midConvIDs, strings.Clone(normID))
+		}
+		slices.Sort(midConvIDs)
+	}
+	var thinkingLevels map[string]string
+	if len(caps.ModelThinkingLevels) > 0 {
+		for rawID, rawLevel := range caps.ModelThinkingLevels {
+			normID := strings.ToLower(strings.TrimSpace(rawID))
+			if normID == "" || len(normID) > antigravityModelEnumMaxBytes {
+				continue
+			}
+			level := antigravitycatalog.NormalizeThinkingLevelString(rawLevel)
+			if level == "" {
+				continue
+			}
+			if thinkingLevels == nil {
+				thinkingLevels = make(map[string]string, len(caps.ModelThinkingLevels))
+			}
+			thinkingLevels[strings.Clone(normID)] = level
+		}
+	}
+	return midConvIDs, thinkingLevels
+}
+
 type antigravityModelEnumSnapshot struct {
-	Scope                  string                          `json:"scope"`
-	Registration           string                          `json:"registration"`
-	RouteFingerprint       string                          `json:"routeFingerprint,omitempty"`
-	Models                 map[string]string               `json:"models"`
-	ThinkingGroups         map[string]map[string]int       `json:"thinkingGroups,omitempty"`
-	ThinkingWebSearch      map[string]bool                 `json:"thinkingWebSearch,omitempty"`
-	DeprecatedReroutes     map[string]string               `json:"deprecatedReroutes,omitempty"`
-	DeprecatedEnums        map[string]string               `json:"deprecatedEnums,omitempty"`
-	AICodeExperiences      map[string]string               `json:"aicodeExperiences,omitempty"`
-	AICodeSurfaceConfig    *AntigravityAICodeSurfaceConfig `json:"aicodeSurfaceConfig,omitempty"`
-	AICodeUserTier         string                          `json:"aicodeUserTier,omitempty"`
-	AICodeUserTierEndpoint string                          `json:"aicodeUserTierEndpoint,omitempty"`
-	AICodeExperimentFlags  map[string]bool                 `json:"aicodeExperimentFlags,omitempty"`
-	AICodeFlagsLoaded      bool                            `json:"aicodeFlagsLoaded,omitempty"`
+	Scope                                        string                          `json:"scope"`
+	Registration                                 string                          `json:"registration"`
+	RouteFingerprint                             string                          `json:"routeFingerprint,omitempty"`
+	Models                                       map[string]string               `json:"models"`
+	ThinkingGroups                               map[string]map[string]int       `json:"thinkingGroups,omitempty"`
+	ThinkingWebSearch                            map[string]bool                 `json:"thinkingWebSearch,omitempty"`
+	DeprecatedReroutes                           map[string]string               `json:"deprecatedReroutes,omitempty"`
+	DeprecatedEnums                              map[string]string               `json:"deprecatedEnums,omitempty"`
+	MidConversationDeveloperInstructionsModelIDs []string                        `json:"midConversationDeveloperInstructionsModelIds,omitempty"`
+	ModelThinkingLevels                          map[string]string               `json:"modelThinkingLevels,omitempty"`
+	AICodeExperiences                            map[string]string               `json:"aicodeExperiences,omitempty"`
+	AICodeSurfaceConfig                          *AntigravityAICodeSurfaceConfig `json:"aicodeSurfaceConfig,omitempty"`
+	AICodeUserTier                               string                          `json:"aicodeUserTier,omitempty"`
+	AICodeUserTierEndpoint                       string                          `json:"aicodeUserTierEndpoint,omitempty"`
+	AICodeExperimentFlags                        map[string]bool                 `json:"aicodeExperimentFlags,omitempty"`
+	AICodeFlagsLoaded                            bool                            `json:"aicodeFlagsLoaded,omitempty"`
 }
 
 var antigravityModelEnums = cache.NewBoundedLRU[string, *atomic.Pointer[antigravityModelEnumSnapshot]](1024, nil)
+
+type antigravitySuppressionToken struct {
+	ownerID   uint64
+	managerID uint64
+	epoch     uint64
+}
+
+var (
+	nextAntigravitySuppressionOwnerID atomic.Uint64
+	nextAntigravityEnumRegistrationID atomic.Uint64
+	antigravityAICodeSuppressedMu     sync.RWMutex
+	antigravityAICodeSuppressedKeys   = make(map[string]map[antigravitySuppressionToken]uint64)
+)
+
+// NextAntigravitySuppressionOwnerID allocates a unique non-zero owner ID for
+// scoping in-memory Antigravity AICode metadata suppression entries.
+func NextAntigravitySuppressionOwnerID() uint64 {
+	return nextAntigravitySuppressionOwnerID.Add(1)
+}
+
+// SetAntigravityAICodeMetadataSuppressed marks or clears unscoped in-memory
+// AICode metadata suppression for a local credential key (owner 0, epoch 0)
+// while a forced AICode KV clear or clean snapshot write is still pending.
+func SetAntigravityAICodeMetadataSuppressed(key string, suppressed bool) {
+	SetAntigravityAICodeMetadataSuppressedScoped(0, 0, key, suppressed)
+}
+
+// SetAntigravityAICodeMetadataSuppressedScoped marks or clears in-memory AICode
+// metadata suppression for a local credential key scoped to (ownerID, epoch).
+func SetAntigravityAICodeMetadataSuppressedScoped(ownerID, epoch uint64, key string, suppressed bool) {
+	SetAntigravityAICodeMetadataSuppressedForManager(ownerID, 0, epoch, key, suppressed)
+}
+
+// SetAntigravityAICodeMetadataSuppressedForManager marks or clears in-memory
+// AICode metadata suppression for a local credential key scoped to
+// (ownerID, managerID, epoch).
+func SetAntigravityAICodeMetadataSuppressedForManager(ownerID, managerID, epoch uint64, key string, suppressed bool) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	tok := antigravitySuppressionToken{ownerID: ownerID, managerID: managerID, epoch: epoch}
+	antigravityAICodeSuppressedMu.Lock()
+	if suppressed {
+		tokens := antigravityAICodeSuppressedKeys[key]
+		if tokens == nil {
+			tokens = make(map[antigravitySuppressionToken]uint64, 1)
+			antigravityAICodeSuppressedKeys[key] = tokens
+		}
+		activeEpoch := epoch
+		if epoch != 0 {
+			for existingTok, existingActive := range tokens {
+				if existingTok.ownerID == ownerID && existingTok.managerID == managerID &&
+					existingTok.epoch != 0 && existingTok.epoch <= epoch && existingActive > activeEpoch {
+					activeEpoch = existingActive
+				}
+			}
+		}
+		if existing, exists := tokens[tok]; !exists || activeEpoch > existing {
+			tokens[tok] = activeEpoch
+		}
+	} else if tokens := antigravityAICodeSuppressedKeys[key]; len(tokens) > 0 {
+		if epoch == 0 {
+			delete(tokens, tok)
+		} else {
+			for existingTok, activeEpoch := range tokens {
+				if existingTok.ownerID == ownerID && existingTok.managerID == managerID &&
+					((existingTok.epoch != 0 && existingTok.epoch <= epoch) || (activeEpoch != 0 && activeEpoch <= epoch)) {
+					delete(tokens, existingTok)
+				}
+			}
+		}
+		if len(tokens) == 0 {
+			delete(antigravityAICodeSuppressedKeys, key)
+		}
+	}
+	antigravityAICodeSuppressedMu.Unlock()
+}
+
+// AdvanceAntigravityAICodeMetadataSuppressedForManager widens any existing
+// active suppression token for (ownerID, managerID, key) with origin epoch <=
+// newEpoch up to newEpoch while keeping its origin epoch intact so in-flight
+// Auth pointers across in-place reloads remain suppressed. If no matching
+// prior token exists, it inserts a token at newEpoch.
+func AdvanceAntigravityAICodeMetadataSuppressedForManager(ownerID, managerID, newEpoch uint64, key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	if newEpoch == 0 {
+		SetAntigravityAICodeMetadataSuppressedForManager(ownerID, managerID, 0, key, true)
+		return
+	}
+	antigravityAICodeSuppressedMu.Lock()
+	tokens := antigravityAICodeSuppressedKeys[key]
+	if tokens == nil {
+		tokens = make(map[antigravitySuppressionToken]uint64, 1)
+		antigravityAICodeSuppressedKeys[key] = tokens
+	}
+	widened := false
+	for existingTok, existingActive := range tokens {
+		if existingTok.ownerID == ownerID && existingTok.managerID == managerID &&
+			existingTok.epoch != 0 && existingTok.epoch <= newEpoch {
+			if newEpoch > existingActive {
+				tokens[existingTok] = newEpoch
+			}
+			widened = true
+		}
+	}
+	if !widened {
+		tok := antigravitySuppressionToken{ownerID: ownerID, managerID: managerID, epoch: newEpoch}
+		tokens[tok] = newEpoch
+	}
+	antigravityAICodeSuppressedMu.Unlock()
+}
+
+// carryForwardAntigravityAICodeMetadataSuppression advances any active
+// suppression token matching (managerID, key, oldEpoch) to newEpoch while
+// preserving its ownerID and origin epoch so in-place Manager.Load reloads
+// keep suppression active and subsequent cleanup clears cleanly.
+func carryForwardAntigravityAICodeMetadataSuppression(managerID uint64, key string, oldEpoch, newEpoch uint64) {
+	key = strings.TrimSpace(key)
+	if key == "" || managerID == 0 || oldEpoch == 0 || newEpoch == 0 || newEpoch <= oldEpoch {
+		return
+	}
+	antigravityAICodeSuppressedMu.Lock()
+	if tokens := antigravityAICodeSuppressedKeys[key]; len(tokens) > 0 {
+		for tok, activeEpoch := range tokens {
+			matchesManager := tok.managerID == managerID || (tok.managerID == 0 && tok.ownerID == managerID)
+			if matchesManager && (activeEpoch == oldEpoch || tok.epoch == oldEpoch) && newEpoch > activeEpoch {
+				tokens[tok] = newEpoch
+			}
+		}
+	}
+	antigravityAICodeSuppressedMu.Unlock()
+}
+
+// ClearAntigravityAICodeMetadataSuppressedOwner removes all in-memory AICode
+// metadata suppression entries owned by ownerID without affecting other owners.
+func ClearAntigravityAICodeMetadataSuppressedOwner(ownerID uint64) {
+	if ownerID == 0 {
+		return
+	}
+	antigravityAICodeSuppressedMu.Lock()
+	for key, tokens := range antigravityAICodeSuppressedKeys {
+		for tok := range tokens {
+			if tok.ownerID == ownerID {
+				delete(tokens, tok)
+			}
+		}
+		if len(tokens) == 0 {
+			delete(antigravityAICodeSuppressedKeys, key)
+		}
+	}
+	antigravityAICodeSuppressedMu.Unlock()
+}
+
+// clearAntigravityAICodeMetadataSuppressedForManagerEpoch removes suppression
+// entries for key belonging to managerID at registration epochs <= maxEpoch
+// (plus any legacy unscoped entry), without touching entries owned by other
+// managers or strictly newer registration epochs.
+func clearAntigravityAICodeMetadataSuppressedForManagerEpoch(managerID uint64, key string, maxEpoch uint64) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	antigravityAICodeSuppressedMu.Lock()
+	if tokens := antigravityAICodeSuppressedKeys[key]; len(tokens) > 0 {
+		for tok, activeEpoch := range tokens {
+			if tok.ownerID == 0 && tok.managerID == 0 && tok.epoch == 0 {
+				delete(tokens, tok)
+				continue
+			}
+			matchesManager := managerID != 0 && (tok.managerID == managerID || (tok.managerID == 0 && tok.ownerID == managerID))
+			matchesEpoch := activeEpoch == 0 || maxEpoch == 0 || activeEpoch <= maxEpoch
+			if matchesManager && matchesEpoch {
+				delete(tokens, tok)
+			}
+		}
+		if len(tokens) == 0 {
+			delete(antigravityAICodeSuppressedKeys, key)
+		}
+	}
+	antigravityAICodeSuppressedMu.Unlock()
+}
+
+// IsAntigravityAICodeMetadataSuppressed reports whether any stale KV AICode
+// metadata suppression entry is active for the given local credential key.
+func IsAntigravityAICodeMetadataSuppressed(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	antigravityAICodeSuppressedMu.RLock()
+	suppressed := len(antigravityAICodeSuppressedKeys[key]) > 0
+	antigravityAICodeSuppressedMu.RUnlock()
+	return suppressed
+}
+
+func isAntigravityAICodeMetadataSuppressedForAuth(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	key := strings.TrimSpace(auth.ID)
+	if key == "" {
+		return false
+	}
+	antigravityAICodeSuppressedMu.RLock()
+	defer antigravityAICodeSuppressedMu.RUnlock()
+	tokens := antigravityAICodeSuppressedKeys[key]
+	if len(tokens) == 0 {
+		return false
+	}
+	for tok, activeEpoch := range tokens {
+		managerMatches := tok.managerID == 0 || auth.antigravitySuppressionOwner == 0 || tok.managerID == auth.antigravitySuppressionOwner
+		epochMatches := activeEpoch == 0 || auth.RegistrationEpoch == 0 || (tok.epoch <= auth.RegistrationEpoch && auth.RegistrationEpoch <= activeEpoch)
+		if managerMatches && epochMatches {
+			return true
+		}
+	}
+	return false
+}
 
 var antigravityModelEnumKeyLocks [antigravityModelEnumKeyLockStripes]sync.Mutex
 
@@ -401,6 +687,21 @@ func AntigravityAICodeEndpointFingerprint(rawURL string) string {
 }
 
 func newAntigravityEnumRegistration() string { return rand.Text() }
+
+func newAntigravityEnumRegistrationID() uint64 {
+	return nextAntigravityEnumRegistrationID.Add(1)
+}
+
+// AntigravityEnumRegistrationID returns the monotonic in-memory snapshot
+// registration identity for a managed Antigravity credential. It stays
+// unchanged across in-place Manager.Update and Manager.Load reloads that
+// preserve the existing snapshot, and changes on replacement or re-registration.
+func (a *Auth) AntigravityEnumRegistrationID() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.antigravityEnumRegistrationID
+}
 
 // HasAntigravityTOSViolation reports whether an Antigravity credential is
 // currently suspended or in error due to 403 TOS_VIOLATION.
@@ -614,14 +915,21 @@ func antigravityModelEnumSnapshotLocation(auth *Auth) (key, scope, legacyScope, 
 	return antigravityModelEnumLocalKey + id, antigravityLocalModelEnumScope(auth), antigravityLegacyLocalModelEnumScope(auth), auth.antigravityEnumRegistration, "", true
 }
 
-func invalidateLocalAntigravityModelEnums(ctx context.Context, auths ...*Auth) error {
-	if len(auths) == 0 || home.Current() != nil {
+type antigravityEnumInvalidation struct {
+	auth     *Auth
+	maxEpoch uint64
+}
+
+func invalidateLocalAntigravityModelEnums(ctx context.Context, managerID uint64, targets ...antigravityEnumInvalidation) error {
+	if len(targets) == 0 || home.Current() != nil {
 		return nil
 	}
 	var keys []string
-	for _, auth := range auths {
-		if auth.Attributes[AntigravityModelEnumHomeScopeAttribute] == "" {
-			keys = append(keys, antigravityModelEnumLocalKey+kvstore.HashKeyPart(auth.ID))
+	var cleared []antigravityEnumInvalidation
+	for _, target := range targets {
+		if target.auth != nil && target.auth.Attributes[AntigravityModelEnumHomeScopeAttribute] == "" {
+			keys = append(keys, antigravityModelEnumLocalKey+kvstore.HashKeyPart(target.auth.ID))
+			cleared = append(cleared, target)
 		}
 	}
 	if len(keys) == 0 {
@@ -633,6 +941,11 @@ func invalidateLocalAntigravityModelEnums(ctx context.Context, auths ...*Auth) e
 	unlockKeys := lockAntigravityModelEnumKeys(keys)
 	defer unlockKeys()
 	_, _, errDelete := kvstore.KVDelRequired(ctx, keys...)
+	if errDelete == nil {
+		for _, target := range cleared {
+			clearAntigravityAICodeMetadataSuppressedForManagerEpoch(managerID, target.auth.ID, target.maxEpoch)
+		}
+	}
 	return errDelete
 }
 
@@ -656,6 +969,13 @@ func (m *Manager) StoreAntigravityModelCatalogWithDeprecations(ctx context.Conte
 // StoreAntigravityModelCatalogFull publishes enums, thinking groups, deprecation reroutes,
 // and v1alpha AICode metadata for the same managed registration.
 func (m *Manager) StoreAntigravityModelCatalogFull(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool, deprecatedReroutes, deprecatedEnums map[string]string, aicodeMeta *AntigravityAICodeCatalogMetadata) bool {
+	return m.StoreAntigravityModelCatalogWithCapabilities(ctx, auth, models, groups, webSearch, deprecatedReroutes, deprecatedEnums, aicodeMeta, nil)
+}
+
+// StoreAntigravityModelCatalogWithCapabilities publishes enums, thinking groups,
+// deprecation reroutes, v1alpha AICode metadata, and per-model capability hints
+// for the same managed registration.
+func (m *Manager) StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool, deprecatedReroutes, deprecatedEnums map[string]string, aicodeMeta *AntigravityAICodeCatalogMetadata, capabilities *AntigravityModelCatalogCapabilities) bool {
 	if !validAntigravityModelEnumAuth(auth) || home.Current() != nil || auth.Attributes[AntigravityModelEnumHomeScopeAttribute] != "" {
 		return false
 	}
@@ -669,7 +989,7 @@ func (m *Manager) StoreAntigravityModelCatalogFull(ctx context.Context, auth *Au
 		antigravityLocalModelEnumScope(current) != antigravityLocalModelEnumScope(auth) {
 		return false
 	}
-	return StoreAntigravityModelCatalogFull(ctx, current, models, groups, webSearch, deprecatedReroutes, deprecatedEnums, aicodeMeta)
+	return StoreAntigravityModelCatalogWithCapabilities(ctx, current, models, groups, webSearch, deprecatedReroutes, deprecatedEnums, aicodeMeta, capabilities)
 }
 
 // StoreAntigravityModelEnums replaces the local snapshot after a successful
@@ -695,6 +1015,14 @@ func StoreAntigravityModelCatalogWithDeprecations(ctx context.Context, auth *Aut
 // reroutes, and v1alpha AICode control-plane metadata as one local snapshot.
 // A nil enum map only renews an existing matching snapshot.
 func StoreAntigravityModelCatalogFull(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool, deprecatedReroutes, deprecatedEnums map[string]string, aicodeMeta *AntigravityAICodeCatalogMetadata) bool {
+	return StoreAntigravityModelCatalogWithCapabilities(ctx, auth, models, groups, webSearch, deprecatedReroutes, deprecatedEnums, aicodeMeta, nil)
+}
+
+// StoreAntigravityModelCatalogWithCapabilities stores immutable enums, grouped capabilities,
+// deprecated model reroutes, v1alpha AICode control-plane metadata, and per-model capability
+// hints (midConversationDeveloperInstructionsModelIds, modelThinkingLevels) as one local snapshot.
+// A nil enum map only renews an existing matching snapshot.
+func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool, deprecatedReroutes, deprecatedEnums map[string]string, aicodeMeta *AntigravityAICodeCatalogMetadata, capabilities *AntigravityModelCatalogCapabilities) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -720,6 +1048,7 @@ func StoreAntigravityModelCatalogFull(ctx context.Context, auth *Auth, models ma
 			return kept && errExpire == nil
 		}
 		aicode := normalizeAntigravityAICodeCatalogMetadata(aicodeMeta)
+		midConvIDs, modelThinkingLevels := normalizeAntigravityModelCatalogCapabilities(capabilities)
 		doc := ojson.NewDocString("{}")
 		if errSet := doc.Set("scope", scope); errSet != nil {
 			return false
@@ -747,6 +1076,16 @@ func StoreAntigravityModelCatalogFull(ctx context.Context, auth *Auth, models ma
 		}
 		if len(deprecatedEnums) > 0 {
 			if errSet := doc.Set("deprecatedEnums", deprecatedEnums); errSet != nil {
+				return false
+			}
+		}
+		if len(midConvIDs) > 0 {
+			if errSet := doc.Set("midConversationDeveloperInstructionsModelIds", midConvIDs); errSet != nil {
+				return false
+			}
+		}
+		if len(modelThinkingLevels) > 0 {
+			if errSet := doc.Set("modelThinkingLevels", modelThinkingLevels); errSet != nil {
 				return false
 			}
 		}
@@ -795,25 +1134,28 @@ func StoreAntigravityModelCatalogFull(ctx context.Context, auth *Auth, models ma
 	}
 	if models != nil {
 		aicode := normalizeAntigravityAICodeCatalogMetadata(aicodeMeta)
+		midConvIDs, modelThinkingLevels := normalizeAntigravityModelCatalogCapabilities(capabilities)
 		clonedGroups := cloneAntigravityThinkingGroups(groups)
 		entry := antigravityModelEnums.GetOrAdd(key, func() *atomic.Pointer[antigravityModelEnumSnapshot] {
 			return new(atomic.Pointer[antigravityModelEnumSnapshot])
 		})
 		entry.Store(&antigravityModelEnumSnapshot{
-			Scope:                  scope,
-			Registration:           auth.antigravityEnumRegistration,
-			RouteFingerprint:       aicode.RouteFingerprint,
-			Models:                 maps.Clone(models),
-			ThinkingGroups:         clonedGroups,
-			ThinkingWebSearch:      maps.Clone(webSearch),
-			DeprecatedReroutes:     maps.Clone(deprecatedReroutes),
-			DeprecatedEnums:        maps.Clone(deprecatedEnums),
-			AICodeExperiences:      aicode.Experiences,
-			AICodeSurfaceConfig:    aicode.SurfaceConfig,
-			AICodeUserTier:         aicode.UserTier,
-			AICodeUserTierEndpoint: aicode.UserTierEndpoint,
-			AICodeExperimentFlags:  aicode.ExperimentFlags,
-			AICodeFlagsLoaded:      aicode.FlagsLoaded,
+			Scope:              scope,
+			Registration:       auth.antigravityEnumRegistration,
+			RouteFingerprint:   aicode.RouteFingerprint,
+			Models:             maps.Clone(models),
+			ThinkingGroups:     clonedGroups,
+			ThinkingWebSearch:  maps.Clone(webSearch),
+			DeprecatedReroutes: maps.Clone(deprecatedReroutes),
+			DeprecatedEnums:    maps.Clone(deprecatedEnums),
+			MidConversationDeveloperInstructionsModelIDs: midConvIDs,
+			ModelThinkingLevels:                          modelThinkingLevels,
+			AICodeExperiences:                            aicode.Experiences,
+			AICodeSurfaceConfig:                          aicode.SurfaceConfig,
+			AICodeUserTier:                               aicode.UserTier,
+			AICodeUserTierEndpoint:                       aicode.UserTierEndpoint,
+			AICodeExperimentFlags:                        aicode.ExperimentFlags,
+			AICodeFlagsLoaded:                            aicode.FlagsLoaded,
 		})
 	}
 	return true
@@ -1105,6 +1447,66 @@ func LookupAntigravityAICodeSnapshot(ctx context.Context, auth *Auth) (Antigravi
 	return snapshot.aicodeMetadata(), true
 }
 
+// LookupAntigravityModelCapabilities returns the persisted per-model capability
+// hints (midConversationDeveloperInstructionsModelIds and modelThinkingLevels)
+// for a managed credential while its registration and scope match.
+func (m *Manager) LookupAntigravityModelCapabilities(ctx context.Context, auth *Auth) (AntigravityModelCatalogCapabilities, bool) {
+	if auth == nil {
+		return AntigravityModelCatalogCapabilities{}, false
+	}
+	target := auth
+	if m != nil && auth.ID != "" && auth.Attributes[AntigravityModelEnumHomeScopeAttribute] == "" {
+		current, exists := m.GetByID(auth.ID)
+		if !exists || !validAntigravityModelEnumAuth(current) {
+			return AntigravityModelCatalogCapabilities{}, false
+		}
+		if auth.RegistrationEpoch != 0 && current.RegistrationEpoch != auth.RegistrationEpoch {
+			return AntigravityModelCatalogCapabilities{}, false
+		}
+		if antigravityLocalModelEnumScope(current) != antigravityLocalModelEnumScope(auth) {
+			return AntigravityModelCatalogCapabilities{}, false
+		}
+		target = current
+	}
+	return LookupAntigravityModelCapabilities(ctx, target)
+}
+
+// LookupAntigravityModelCapabilities reads per-model capability hints
+// (midConversationDeveloperInstructionsModelIds and modelThinkingLevels) from
+// the current Home/local KV or standalone in-memory snapshot.
+func LookupAntigravityModelCapabilities(ctx context.Context, auth *Auth) (AntigravityModelCatalogCapabilities, bool) {
+	key, scope, legacyScope, registration, homeScope, ok := antigravityModelEnumSnapshotLocation(auth)
+	if !ok {
+		return AntigravityModelCatalogCapabilities{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client, active, errClient := kvstore.CurrentKVClient()
+	if active {
+		if errClient != nil {
+			return AntigravityModelCatalogCapabilities{}, false
+		}
+		snapshot, errRead := readAntigravityModelEnumDoc(ctx, client, key)
+		if errRead != nil || !antigravityModelEnumDocMatches(snapshot, scope, legacyScope, registration) {
+			return AntigravityModelCatalogCapabilities{}, false
+		}
+		return parseAntigravityModelCatalogCapabilitiesFromResult(snapshot), true
+	}
+	if homeScope != "" {
+		return AntigravityModelCatalogCapabilities{}, false
+	}
+	entry, found := antigravityModelEnums.Get(key)
+	if !found {
+		return AntigravityModelCatalogCapabilities{}, false
+	}
+	snapshot := entry.Load()
+	if !snapshot.matches(scope, registration) {
+		return AntigravityModelCatalogCapabilities{}, false
+	}
+	return snapshot.catalogCapabilities(), true
+}
+
 // AntigravityModelEnumSnapshotMissing reports a confirmed local snapshot miss.
 // It is used when a persisted model catalog would otherwise suppress discovery.
 func AntigravityModelEnumSnapshotMissing(ctx context.Context, auth *Auth) (bool, error) {
@@ -1140,17 +1542,58 @@ func LookupAntigravityModelEnum(ctx context.Context, auth *Auth, upstreamModelID
 // AntigravityModelSelection holds an upstream model and its metadata for one attempt.
 // A positive MaxOutputTokens indicates a match in the account's thinking groups.
 type AntigravityModelSelection struct {
-	ID                    string
-	Enum                  string
-	MaxOutputTokens       int
-	WebSearch             bool
-	AICodeExperience      string
-	AICodeSurfaceConfig   *AntigravityAICodeSurfaceConfig
-	AICodeUserTier        string
-	AICodeExperimentFlags map[string]bool
-	AICodeJetskiEnabled   bool
-	AICodePreprodEnabled  bool
-	AICodeFlagsLoaded     bool
+	ID                                           string
+	Enum                                         string
+	MaxOutputTokens                              int
+	WebSearch                                    bool
+	MidConversationDeveloperInstructions         bool
+	ModelThinkingLevel                           string
+	MidConversationDeveloperInstructionsModelIDs map[string]struct{}
+	ModelThinkingLevels                          map[string]string
+	AICodeExperience                             string
+	AICodeSurfaceConfig                          *AntigravityAICodeSurfaceConfig
+	AICodeUserTier                               string
+	AICodeExperimentFlags                        map[string]bool
+	AICodeJetskiEnabled                          bool
+	AICodePreprodEnabled                         bool
+	AICodeFlagsLoaded                            bool
+}
+
+func (selection *AntigravityModelSelection) applyCatalogCapabilities(caps AntigravityModelCatalogCapabilities) {
+	if selection == nil {
+		return
+	}
+	selection.MidConversationDeveloperInstructionsModelIDs = maps.Clone(caps.MidConversationDeveloperInstructionsModelIDs)
+	selection.ModelThinkingLevels = maps.Clone(caps.ModelThinkingLevels)
+	selection.MidConversationDeveloperInstructions = false
+	selection.ModelThinkingLevel = ""
+	if caps.IsEmpty() {
+		return
+	}
+	candidates := make([]string, 0, 4)
+	if normID := strings.ToLower(strings.TrimSpace(selection.ID)); normID != "" {
+		candidates = append(candidates, normID)
+		if stripped := strings.TrimPrefix(normID, "models/"); stripped != normID && stripped != "" {
+			candidates = append(candidates, stripped)
+		} else {
+			candidates = append(candidates, "models/"+normID)
+		}
+	}
+	if normEnum := strings.ToLower(strings.TrimSpace(selection.Enum)); normEnum != "" {
+		candidates = append(candidates, normEnum)
+	}
+	for _, candidate := range candidates {
+		if !selection.MidConversationDeveloperInstructions {
+			if _, ok := caps.MidConversationDeveloperInstructionsModelIDs[candidate]; ok {
+				selection.MidConversationDeveloperInstructions = true
+			}
+		}
+		if selection.ModelThinkingLevel == "" {
+			if level := strings.TrimSpace(caps.ModelThinkingLevels[candidate]); level != "" {
+				selection.ModelThinkingLevel = strings.Clone(level)
+			}
+		}
+	}
 }
 
 func (selection *AntigravityModelSelection) applyAICodeMetadata(meta AntigravityAICodeCatalogMetadata) {
@@ -1213,15 +1656,19 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 		expectedRouteFP = AntigravitySnapshotRouteFingerprint(auth, cfg)
 	}
 	matchedSnapshot := false
+	suppressedBefore := homeScope == "" && isAntigravityAICodeMetadataSuppressedForAuth(auth)
 	client, active, errClient := kvstore.CurrentKVClient()
 	if active {
 		if errClient == nil {
 			snapshot, errRead := readAntigravityModelEnumDoc(ctx, client, key)
 			if errRead == nil && antigravityModelEnumDocMatches(snapshot, scope, legacyScope, registration) {
 				matchedSnapshot = true
-				aicodeMeta := parseAntigravityAICodeMetadataFromResult(snapshot)
-				if expectedRouteFP != "" && aicodeMeta.RouteFingerprint != "" && aicodeMeta.RouteFingerprint != expectedRouteFP {
-					aicodeMeta = AntigravityAICodeCatalogMetadata{}
+				var aicodeMeta AntigravityAICodeCatalogMetadata
+				if !suppressedBefore && (homeScope != "" || !isAntigravityAICodeMetadataSuppressedForAuth(auth)) {
+					aicodeMeta = parseAntigravityAICodeMetadataFromResult(snapshot)
+					if expectedRouteFP != "" && aicodeMeta.RouteFingerprint != "" && aicodeMeta.RouteFingerprint != expectedRouteFP {
+						aicodeMeta = AntigravityAICodeCatalogMetadata{}
+					}
 				}
 				selection.applyAICodeMetadata(aicodeMeta)
 				models := snapshot.Get("models")
@@ -1254,15 +1701,19 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
+				selection.applyCatalogCapabilities(parseAntigravityModelCatalogCapabilitiesFromResult(snapshot))
 			}
 		}
 	} else if homeScope == "" {
 		if entry, found := antigravityModelEnums.Get(key); found {
 			if snapshot := entry.Load(); snapshot.matches(scope, registration) {
 				matchedSnapshot = true
-				aicodeMeta := snapshot.aicodeMetadata()
-				if expectedRouteFP != "" && aicodeMeta.RouteFingerprint != "" && aicodeMeta.RouteFingerprint != expectedRouteFP {
-					aicodeMeta = AntigravityAICodeCatalogMetadata{}
+				var aicodeMeta AntigravityAICodeCatalogMetadata
+				if !suppressedBefore && !isAntigravityAICodeMetadataSuppressedForAuth(auth) {
+					aicodeMeta = snapshot.aicodeMetadata()
+					if expectedRouteFP != "" && aicodeMeta.RouteFingerprint != "" && aicodeMeta.RouteFingerprint != expectedRouteFP {
+						aicodeMeta = AntigravityAICodeCatalogMetadata{}
+					}
 				}
 				selection.applyAICodeMetadata(aicodeMeta)
 				lookupEnum := func(id string) string {
@@ -1288,6 +1739,7 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
+				selection.applyCatalogCapabilities(snapshot.catalogCapabilities())
 			}
 		}
 	}
@@ -1297,6 +1749,96 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 		}
 	}
 	return selection
+}
+
+func (snapshot *antigravityModelEnumSnapshot) catalogCapabilities() AntigravityModelCatalogCapabilities {
+	if snapshot == nil {
+		return AntigravityModelCatalogCapabilities{}
+	}
+	var midConv map[string]struct{}
+	if len(snapshot.MidConversationDeveloperInstructionsModelIDs) > 0 {
+		midConv = make(map[string]struct{}, len(snapshot.MidConversationDeveloperInstructionsModelIDs))
+		for _, rawID := range snapshot.MidConversationDeveloperInstructionsModelIDs {
+			normID := strings.ToLower(strings.TrimSpace(rawID))
+			if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
+				midConv[strings.Clone(normID)] = struct{}{}
+			}
+		}
+	}
+	return AntigravityModelCatalogCapabilities{
+		MidConversationDeveloperInstructionsModelIDs: midConv,
+		ModelThinkingLevels:                          maps.Clone(snapshot.ModelThinkingLevels),
+	}
+}
+
+func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) AntigravityModelCatalogCapabilities {
+	var midConv map[string]struct{}
+	midRes := snapshot.Get("midConversationDeveloperInstructionsModelIds")
+	if !midRes.Exists() {
+		midRes = snapshot.Get("mid_conversation_developer_instructions_model_ids")
+	}
+	if midRes.IsArray() {
+		midRes.ForEach(func(_, v ojson.Result) bool {
+			if v.Type == ojson.String {
+				normID := strings.ToLower(strings.TrimSpace(v.Str))
+				if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
+					if midConv == nil {
+						midConv = make(map[string]struct{})
+					}
+					midConv[strings.Clone(normID)] = struct{}{}
+				}
+			}
+			return true
+		})
+	} else if midRes.IsObject() {
+		midRes.ForEach(func(k, v ojson.Result) bool {
+			if v.Type == ojson.True {
+				normID := strings.ToLower(strings.TrimSpace(k.Str))
+				if normID != "" && len(normID) <= antigravityModelEnumMaxBytes {
+					if midConv == nil {
+						midConv = make(map[string]struct{})
+					}
+					midConv[strings.Clone(normID)] = struct{}{}
+				}
+			}
+			return true
+		})
+	}
+
+	var thinkingLevels map[string]string
+	levelsRes := snapshot.Get("modelThinkingLevels")
+	if !levelsRes.Exists() {
+		levelsRes = snapshot.Get("model_thinking_levels")
+	}
+	if levelsRes.IsObject() {
+		levelsRes.ForEach(func(k, v ojson.Result) bool {
+			normID := strings.ToLower(strings.TrimSpace(k.Str))
+			if normID == "" || len(normID) > antigravityModelEnumMaxBytes {
+				return true
+			}
+			var level string
+			switch v.Type {
+			case ojson.String:
+				level = antigravitycatalog.NormalizeThinkingLevelString(v.Str)
+			case ojson.Number:
+				if num, okInt := antigravity.ParseExactJSONInt64(v); okInt {
+					level = antigravitycatalog.NormalizeThinkingLevelInt(num)
+				}
+			}
+			if level != "" {
+				if thinkingLevels == nil {
+					thinkingLevels = make(map[string]string)
+				}
+				thinkingLevels[strings.Clone(normID)] = level
+			}
+			return true
+		})
+	}
+
+	return AntigravityModelCatalogCapabilities{
+		MidConversationDeveloperInstructionsModelIDs: midConv,
+		ModelThinkingLevels:                          thinkingLevels,
+	}
 }
 
 func (snapshot *antigravityModelEnumSnapshot) aicodeMetadata() AntigravityAICodeCatalogMetadata {
