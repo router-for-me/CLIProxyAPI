@@ -118,8 +118,16 @@ func refreshGrantKey(clientID, token string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(clientID+"\x00"+token)))
 }
 
-func (o *CodexAuth) journal(ctx context.Context) RefreshJournal {
+// RefreshJournalFromContext returns the journal bound by WithRefreshJournal, or nil.
+func RefreshJournalFromContext(ctx context.Context) RefreshJournal {
 	if journal, ok := ctx.Value(refreshJournalContextKey{}).(RefreshJournal); ok && journal != nil {
+		return journal
+	}
+	return nil
+}
+
+func (o *CodexAuth) journal(ctx context.Context) RefreshJournal {
+	if journal := RefreshJournalFromContext(ctx); journal != nil {
 		return journal
 	}
 	if o.refreshJournal != nil {
@@ -128,11 +136,58 @@ func (o *CodexAuth) journal(ctx context.Context) RefreshJournal {
 	return &processRefreshJournal
 }
 
+// RefreshGrant describes one journaled refresh exchange for JournalRefresh.
+type RefreshGrant[T any] struct {
+	// Key identifies the grant being consumed: 64 lowercase hexadecimal characters.
+	Key string
+	// NextKey returns the key of the grant issued in a receipt value. An empty
+	// result, or the current key, ends the receipt chain.
+	NextKey func(ojson.Result) string
+	// Run performs the exchange. It is called only by the claimant.
+	Run func() (T, error)
+	// Decode converts a receipt value back into T.
+	Decode func(ojson.Result) (T, error)
+	// Reject maps a rejected exchange to the code stored in the receipt. Nil
+	// uses the Codex rejection codes.
+	Reject func(error) string
+	// AcceptExpired returns the value at the end of the chain even when its
+	// access token has expired, so the caller can claim the next grant itself.
+	// False reports an expired receipt as an unknown outcome.
+	AcceptExpired bool
+}
+
 // journalRefresh returns a saved successful receipt to late callers. An incomplete
 // claim is deliberately not reclaimed, even after a crash or a storage timeout.
 func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID, grant string, run func() (T, error), decode func(ojson.Result) (T, error)) (T, error) {
+	return JournalRefresh(ctx, journal, RefreshGrant[T]{
+		Key: refreshGrantKey(clientID, grant),
+		NextKey: func(value ojson.Result) string {
+			nextGrant := value.Get("refresh_token").String()
+			if nextGrant == "" {
+				return ""
+			}
+			return refreshGrantKey(clientID, nextGrant)
+		},
+		Run:    run,
+		Decode: decode,
+	})
+}
+
+// JournalRefresh claims g.Key in journal before running the exchange, records the
+// outcome as a receipt, and returns a saved successful receipt to late callers by
+// following the receipt chain. An incomplete claim is deliberately not reclaimed,
+// even after a crash or a storage timeout. A pre-send failure releases the claim.
+func JournalRefresh[T any](ctx context.Context, journal RefreshJournal, g RefreshGrant[T]) (T, error) {
 	var zero T
-	key := refreshGrantKey(clientID, grant)
+	key := g.Key
+	reject := g.Reject
+	if reject == nil {
+		reject = refreshRejectionCode
+	}
+	usable := usableRefreshReceipt[T]
+	if g.AcceptExpired {
+		usable = func(value T, _ string) (T, error) { return value, nil }
+	}
 	claimed, errClaim := journal.RefreshClaim(ctx, key)
 	if errClaim != nil {
 		return zero, &RefreshOutcomeUnknownError{Stage: "claim", Cause: errClaim}
@@ -152,7 +207,7 @@ func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 			}
 			if len(receipt) == 0 {
 				if len(seen) > 1 {
-					return usableRefreshReceipt(value, expires)
+					return usable(value, expires)
 				}
 				return zero, &RefreshPreSendError{Stage: "claim-released"}
 			}
@@ -167,21 +222,21 @@ func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 				return zero, fmt.Errorf("token refresh rejected: %s", code)
 			}
 			var errDecode error
-			value, errDecode = decode(doc.Get("value"))
+			value, errDecode = g.Decode(doc.Get("value"))
 			if errDecode != nil {
 				return zero, &RefreshOutcomeUnknownError{Stage: "receipt-decode", Cause: errDecode}
 			}
 			expires = doc.Get("value.expired").String()
-			nextGrant := doc.Get("value.refresh_token").String()
-			if nextGrant == "" || refreshGrantKey(clientID, nextGrant) == key {
-				return usableRefreshReceipt(value, expires)
+			nextKey := g.NextKey(doc.Get("value"))
+			if nextKey == "" || nextKey == key {
+				return usable(value, expires)
 			}
-			key = refreshGrantKey(clientID, nextGrant)
+			key = nextKey
 		}
 		return zero, &RefreshOutcomeUnknownError{Stage: "receipt-chain-limit"}
 	}
 
-	value, errRun := run()
+	value, errRun := g.Run()
 	completeCtx, cancelComplete := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
 	defer cancelComplete()
 	if errRun != nil && IsRefreshPreSendError(errRun) {
@@ -199,7 +254,7 @@ func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 		if errors.As(errRun, &outcome) {
 			errSet = doc.Set("stage", outcome.Stage)
 		} else {
-			errSet = doc.Set("rejected", refreshRejectionCode(errRun))
+			errSet = doc.Set("rejected", reject(errRun))
 		}
 	}
 	if errSet != nil {
@@ -275,6 +330,9 @@ type memoryRefreshJournal struct {
 }
 
 var processRefreshJournal memoryRefreshJournal
+
+// NewMemoryRefreshJournal returns an empty journal that lives only in this process.
+func NewMemoryRefreshJournal() RefreshJournal { return &memoryRefreshJournal{} }
 
 func (j *memoryRefreshJournal) RefreshClaim(_ context.Context, key string) (bool, error) {
 	j.mu.Lock()
