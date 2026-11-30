@@ -214,4 +214,153 @@ func TestClaudeAccountGrouping(t *testing.T) {
 			})
 		}
 	}
+
+	for _, path := range accountGroupPickPaths {
+		t.Run("quota 429 cools the whole account/"+path.name, func(t *testing.T) {
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{})
+			markAccountGroupQuota(manager, pool.aPrimary, true, accountGroupTestModel, time.Hour)
+
+			primary := mustAccountGroupAuth(t, manager, pool.aPrimary)
+			standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+			if primary.Quota.Reason != "credential_quota" || !primary.Quota.NextRecoverAt.After(time.Now()) {
+				t.Fatalf("reporting login quota = %+v, want an active credential_quota cooldown", primary.Quota)
+			}
+			if standby.Quota.Reason != "credential_quota" || !standby.Quota.NextRecoverAt.Equal(primary.Quota.NextRecoverAt) {
+				t.Fatalf("standby quota = %+v, want credential_quota until %v like its sibling", standby.Quota, primary.Quota.NextRecoverAt)
+			}
+			for _, id := range []string{pool.aPrimary, pool.aStandby} {
+				assertAccountGroupBlocked(t, manager, id, accountGroupTestModel, true)
+			}
+			for _, id := range []string{pool.bPrimary, pool.bStandby, pool.single} {
+				assertAccountGroupBlocked(t, manager, id, accountGroupTestModel, false)
+			}
+			assertPickedExactly(t, pickedSet(t, manager, path, accountGroupTestModel, 6), pool.bPrimary, pool.single)
+
+			// A single login cools only itself, exactly as before grouping.
+			markAccountGroupQuota(manager, pool.single, true, accountGroupTestModel, time.Hour)
+			assertAccountGroupBlocked(t, manager, pool.bPrimary, accountGroupTestModel, false)
+			assertAccountGroupBlocked(t, manager, pool.bStandby, accountGroupTestModel, false)
+			assertPickedExactly(t, pickedSet(t, manager, path, accountGroupTestModel, 4), pool.bPrimary)
+		})
+	}
+}
+
+func mustAccountGroupAuth(t *testing.T, manager *Manager, id string) *Auth {
+	t.Helper()
+	auth, ok := manager.GetByID(id)
+	if !ok || auth == nil {
+		t.Fatalf("auth %q not found", id)
+	}
+	return auth
+}
+
+func assertAccountGroupBlocked(t *testing.T, manager *Manager, id, model string, wantBlocked bool) {
+	t.Helper()
+	blocked, reason, next := isAuthBlockedForModel(mustAccountGroupAuth(t, manager, id), model, time.Now())
+	if blocked != wantBlocked {
+		t.Fatalf("auth %q on %q: blocked=%v reason=%v next=%v, want blocked=%v", id, model, blocked, reason, next, wantBlocked)
+	}
+}
+
+func markAccountGroupQuota(manager *Manager, authID string, credentialScope bool, model string, retryAfter time.Duration) {
+	manager.MarkResult(context.Background(), Result{
+		AuthID:          authID,
+		Provider:        "claude",
+		Model:           model,
+		Success:         false,
+		CredentialScope: credentialScope,
+		RetryAfter:      &retryAfter,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"},
+	})
+}
+
+func TestClaudeAccountGroupingAuthFailureDoesNotCoolSiblings(t *testing.T) {
+	for _, failure := range []struct {
+		name string
+		fail func(*Manager, accountGroupPool)
+	}{
+		{name: "unauthorized", fail: func(manager *Manager, pool accountGroupPool) {
+			markAccountGroupFailure(manager, pool.aPrimary, http.StatusUnauthorized, true, accountGroupTestModel)
+		}},
+		{name: "invalid_grant", fail: func(manager *Manager, pool accountGroupPool) {
+			manager.MarkResult(context.Background(), Result{
+				AuthID:          pool.aPrimary,
+				Provider:        "claude",
+				Model:           accountGroupTestModel,
+				CredentialScope: true,
+				Error:           &Error{HTTPStatus: http.StatusBadRequest, Code: "invalid_grant", Message: "invalid_grant: refresh token revoked"},
+			})
+		}},
+		{name: "refresh failure", fail: func(manager *Manager, pool accountGroupPool) {
+			manager.RegisterExecutor(unauthorizedRefreshTestExecutor{
+				schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "claude"},
+			})
+			manager.refreshAuth(context.Background(), pool.aPrimary)
+		}},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{})
+			failure.fail(manager, pool)
+			refreshAccountGroupScheduler(manager, pool)
+
+			assertAccountGroupBlocked(t, manager, pool.aPrimary, accountGroupTestModel, true)
+			standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+			if standby.Quota.Exceeded || standby.Unavailable || standby.LastError != nil {
+				t.Fatalf("standby state changed by its sibling's auth failure: quota=%+v unavailable=%v lastErr=%v", standby.Quota, standby.Unavailable, standby.LastError)
+			}
+			assertAccountGroupBlocked(t, manager, pool.aStandby, accountGroupTestModel, false)
+			for _, path := range accountGroupPickPaths[:2] {
+				assertPickedExactly(t, pickedSet(t, manager, path, accountGroupTestModel, 6), pool.aStandby, pool.bPrimary, pool.single)
+			}
+		})
+	}
+}
+
+func TestClaudeAccountGroupingModelLevelCooling(t *testing.T) {
+	const otherModel = "claude-account-group-other-model"
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "model scoped", credentialScope: false},
+		{name: "credential scoped", credentialScope: true},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, accountGroupTestModel, otherModel)
+			markAccountGroupQuota(manager, pool.aPrimary, scope.credentialScope, accountGroupTestModel, time.Hour)
+
+			primary := mustAccountGroupAuth(t, manager, pool.aPrimary)
+			standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+			for _, id := range []string{pool.aPrimary, pool.aStandby} {
+				assertAccountGroupBlocked(t, manager, id, accountGroupTestModel, true)
+				// Model-level cooling leaves the account's other models available; a
+				// credential-scoped quota cools every model of every login.
+				assertAccountGroupBlocked(t, manager, id, otherModel, scope.credentialScope)
+			}
+			if !scope.credentialScope {
+				primaryState := existingModelState(primary, accountGroupTestModel)
+				standbyState := existingModelState(standby, accountGroupTestModel)
+				if primaryState == nil || standbyState == nil {
+					t.Fatalf("model states: reporter=%v standby=%v, want both", primaryState, standbyState)
+				}
+				if standbyState.Quota.Reason != "quota" || !standbyState.Quota.NextRecoverAt.Equal(primaryState.Quota.NextRecoverAt) {
+					t.Fatalf("standby model quota = %+v, want quota until %v like its sibling", standbyState.Quota, primaryState.Quota.NextRecoverAt)
+				}
+				if standby.Quota.Reason == "credential_quota" {
+					t.Fatalf("model-level cooling escalated the standby to a credential cooldown: %+v", standby.Quota)
+				}
+			}
+			for _, id := range []string{pool.bPrimary, pool.bStandby, pool.single} {
+				assertAccountGroupBlocked(t, manager, id, accountGroupTestModel, false)
+			}
+			for _, path := range accountGroupPickPaths[:2] {
+				assertPickedExactly(t, pickedSet(t, manager, path, accountGroupTestModel, 6), pool.bPrimary, pool.single)
+				if scope.credentialScope {
+					assertPickedExactly(t, pickedSet(t, manager, path, otherModel, 6), pool.bPrimary, pool.single)
+				} else {
+					assertPickedExactly(t, pickedSet(t, manager, path, otherModel, 6), pool.aPrimary, pool.bPrimary, pool.single)
+				}
+			}
+		})
+	}
 }
