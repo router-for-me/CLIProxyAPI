@@ -377,3 +377,21 @@ func (s *SessionAffinitySelector) pickFailoverBinding(
 	}
 	return s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, reservation, preserveBinding)
 }
+
+// hasScheduledAccountGroup reports whether two entries share an account group.
+func hasScheduledAccountGroup(entries []*scheduledAuth) bool {
+	var seen map[string]struct{}
+	for _, entry := range entries {
+		if entry == nil || entry.meta == nil || entry.meta.accountGroup == "" {
+			continue
+		}
+		if _, ok := seen[entry.meta.accountGroup]; ok {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		seen[entry.meta.accountGroup] = struct{}{}
+	}
+	return false
+}
