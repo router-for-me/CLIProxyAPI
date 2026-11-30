@@ -430,6 +430,7 @@ func copilotOutputIDs(format translator.Format, root ojson.Result, bind func(str
 		switch root.Get("type").String() {
 		case "response.output_item.added", "response.output_item.done":
 			bind("call:", root.Get("item.call_id").String())
+			bind("item:", root.Get("item.id").String())
 			return
 		case "response.completed", "response.incomplete":
 			root = root.Get("response")
@@ -440,6 +441,7 @@ func copilotOutputIDs(format translator.Format, root ojson.Result, bind func(str
 		bind("response:", root.Get("id").String())
 		for _, item := range root.Get("output").Array() {
 			bind("call:", item.Get("call_id").String())
+			bind("item:", item.Get("id").String())
 		}
 	}
 }

@@ -1140,6 +1140,13 @@ func isRequestTerminatedError(err error) bool {
 	return (errors.As(err, &terminated) && terminated != nil) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err)
 }
 
+// requestRouteError translates account-scoped route failures into the normal
+// credential failure pipeline, without treating request validation as failover.
+type requestRouteError struct{ error }
+
+func (e *requestRouteError) Unwrap() error          { return e.error }
+func (*requestRouteError) IsCredentialScoped() bool { return true }
+
 // prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
 func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
 	if _, fromHome := opts.ExecutionLifecycle.(*HomeDispatchSelection); fromHome && provider == copilot.Provider {
@@ -1152,6 +1159,10 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 		var err error
 		opts, err = planner.PlanRequestRoute(ctx, auth, req, opts, countOnly)
 		if err != nil {
+			var upstream copilot.HTTPError
+			if errors.As(err, &upstream) && copilot.IsCredentialStatus(upstream.StatusCode()) {
+				err = markUpstreamExecutionAttemptWithProvider(&requestRouteError{err}, provider)
+			}
 			return req, opts, err
 		}
 	} else if planner, ok := executor.(interface {
@@ -1634,7 +1645,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 			var errIntercept error
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-			if errIntercept != nil {
+			var routeErr *requestRouteError
+			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
 					authErr = errIntercept
@@ -1663,7 +1675,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			var preRefreshExecErr error
-			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
+			var resp cliproxyexecutor.Response
+			errExec := errIntercept
+			if errExec == nil {
+				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			errExec = markAttemptProvider(errExec, provider)
@@ -1674,7 +1690,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); okRefresh {
 					preRefreshExecErr = errExec
 					auth = refreshed
 					activeAuth.Store(auth)
@@ -1965,7 +1981,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 			var errIntercept error
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-			if errIntercept != nil {
+			var routeErr *requestRouteError
+			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
 					authErr = errIntercept
@@ -1994,7 +2011,11 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			var preRefreshExecErr error
-			resp, errExec := executor.CountTokens(execCtx, auth, execReq, execOpts)
+			var resp cliproxyexecutor.Response
+			errExec := errIntercept
+			if errExec == nil {
+				resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			durationExec := time.Since(startExec)
@@ -2004,7 +2025,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); okRefresh {
 					preRefreshExecErr = errExec
 					auth = refreshed
 					activeAuth.Store(auth)

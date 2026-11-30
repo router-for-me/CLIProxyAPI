@@ -167,14 +167,21 @@ func TestCopilotAutoStoredItemReferences(t *testing.T) {
 			}
 			<-wire
 			doc := ojson.NewDocString(`{"model":"copilot/fusion-standard","input":[{"role":"user","content":"FIRST"},{"type":"item_reference"},{"role":"user","content":"SECOND"}]}`)
-			for _, tc := range []struct{ acct, caller, session, id string }{
-				{account, "other", "session", issued}, {account, "caller", "other", issued},
-				{other, "caller", "session", issued}, {account, "caller", "session", "msg_unknown"},
+			for _, tc := range []struct {
+				acct, caller, session, id string
+				status                    int
+				want                      string
+			}{
+				{account, "other", "session", issued, 400, "resend the full conversation history"},
+				{account, "caller", "other", issued, 400, "resend the full conversation history"},
+				// Owner pinning excludes the selector's explicitly requested other account.
+				{other, "caller", "session", issued, 503, "requested test account is unavailable"},
+				{account, "caller", "session", "msg_unknown", 400, "resend the full conversation history"},
 			} {
 				_ = doc.Set("input.1.id", tc.id)
 				out := h.request(path, tc.acct, tc.caller, tc.session, "", doc.Bytes())
-				if out.Code != 400 || !strings.Contains(out.Body.String(), "resend the full conversation history") || len(wire) != 0 || selections.Load() != 1 {
-					t.Fatalf("unrecoverable reference: HTTP %d, selections=%d inferences=%d", out.Code, selections.Load(), len(wire))
+				if out.Code != tc.status || !strings.Contains(out.Body.String(), tc.want) || len(wire) != 0 || selections.Load() != 1 {
+					t.Fatalf("unrecoverable reference: HTTP %d %s, selections=%d inferences=%d", out.Code, out.Body, selections.Load(), len(wire))
 				}
 			}
 			_ = doc.Set("input.1.id", issued)
