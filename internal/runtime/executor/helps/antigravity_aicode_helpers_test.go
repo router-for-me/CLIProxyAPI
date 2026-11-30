@@ -268,16 +268,16 @@ func TestResolveAntigravityAICodeBaseURLWithPreprod(t *testing.T) {
 		}
 	}
 
-	// ResolveAntigravityAICodeBaseURLForAuth / WithPreprodForAuth scan all raw candidates and skip invalid HTTP/CRLF entries.
+	// Invalid administrator endpoints and URL metadata are not accepted.
 	skipAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 	}
-	if base, biz := ResolveAntigravityAICodeBaseURLForAuth("", skipAuth); base != "https://businessaicode.googleapis.com" || !biz {
-		t.Fatalf("ResolveAntigravityAICodeBaseURLForAuth(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, true)", base, biz)
+	if base, biz := ResolveAntigravityAICodeBaseURLForAuth("", skipAuth); base != antigravity.AICodeAPIEndpoint || biz {
+		t.Fatalf("metadata overrode the default endpoint: (%q, %v)", base, biz)
 	}
-	if base, preprod := ResolveAntigravityAICodeBaseURLWithPreprodForAuth("", skipAuth, true); base != "https://businessaicode.googleapis.com" || preprod {
-		t.Fatalf("ResolveAntigravityAICodeBaseURLWithPreprodForAuth(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, false)", base, preprod)
+	if base, preprod := ResolveAntigravityAICodeBaseURLWithPreprodForAuth("", skipAuth, true); base != antigravity.AICodePreprodAPIEndpoint || !preprod {
+		t.Fatalf("metadata overrode the preprod endpoint: (%q, %v)", base, preprod)
 	}
 	crlfAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"base_url": "https://businessaicode.googleapis.com\r\n"},

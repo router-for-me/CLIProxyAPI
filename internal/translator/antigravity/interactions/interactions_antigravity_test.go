@@ -2138,6 +2138,16 @@ func TestConvertAntigravityResponseToInteractionsStream_VertexPartialArgs(t *tes
 		if got := countAntigravityInteractionsEvents(allEvents, "step.start"); got != 1 {
 			t.Fatalf("step.start count = %d, want 1. Events: %q", got, allEvents)
 		}
+		start := findAntigravityInteractionsEventPayloads(events1, "step.start")[0]
+		initialID := ojson.GetBytesNoCopy(start, "step.id").String()
+		if !strings.HasPrefix(initialID, "step_") || !strings.HasSuffix(initialID, "_0") ||
+			ojson.GetBytesNoCopy(start, "step.call_id").String() != initialID || param.(*antigravityToInteractionsStreamState).StepID != initialID {
+			t.Fatalf("late upstream ID changed the tool identity: %q", allEvents)
+		}
+		stops := findAntigravityInteractionsEventPayloads(allEvents, "step.stop")
+		if len(stops) != 1 || ojson.GetBytesNoCopy(stops[0], "index").Raw != "0" {
+			t.Fatalf("continuation did not stop the same step: %q", allEvents)
+		}
 		var argsBuilder strings.Builder
 		for _, delta := range findAntigravityInteractionsEventPayloads(allEvents, "step.delta") {
 			if ojson.GetBytesNoCopy(delta, "delta.type").String() == "arguments_delta" {

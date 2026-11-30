@@ -106,6 +106,9 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	helps.StripAntigravityAICodeOnlyFieldsDoc(doc)
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), selection.ID, to.String(), "request", prepared.originalTranslated, req, opts, baseModel))
 	helps.FinalizePayloadDoc(ctx, doc)
+	if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
+		return cliproxyexecutor.Response{}, errLabels
+	}
 	wireDoc := helps.FrameAntigravityV1InternalCountTokensDoc(doc)
 	payload := helps.SerializeAntigravityPayload(wireDoc, false)
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), bytes.NewReader(payload))

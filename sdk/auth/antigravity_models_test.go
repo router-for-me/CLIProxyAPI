@@ -1137,9 +1137,9 @@ func TestParseAntigravityModelCapabilityHints_TieredModelIDsAndDisabledFiltering
 		if _, leaked := hints.WebSearchModelIDs[AntigravityOrchestratorProModelID]; leaked {
 			t.Fatalf("disabled %s leaked into WebSearchModelIDs: %#v", AntigravityOrchestratorProModelID, hints.WebSearchModelIDs)
 		}
-		// Non-disabled sibling orchestrator model is still synthesized normally.
-		if _, okG1 := hints.ModelIDs[AntigravityOrchestratorProG1ModelID]; !okG1 {
-			t.Fatalf("expected non-disabled %s synthesized in ModelIDs: %#v", AntigravityOrchestratorProG1ModelID, hints.ModelIDs)
+		// An unlisted sibling orchestrator must not gain authorization.
+		if _, okG1 := hints.ModelIDs[AntigravityOrchestratorProG1ModelID]; okG1 {
+			t.Fatalf("unexpected unlisted %s in ModelIDs: %#v", AntigravityOrchestratorProG1ModelID, hints.ModelIDs)
 		}
 		if hints.TieredModelIDs == nil {
 			t.Fatal("TieredModelIDs = nil, want populated")

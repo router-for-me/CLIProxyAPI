@@ -667,6 +667,7 @@ type MerklePrefixMatcher struct {
 	maxPrefixes   int
 	nowFunc       func() time.Time
 	groups        map[string]*lcpNamespace
+	sessionGroups map[string]map[*lcpGroup]struct{}
 	lru           *list.List
 	lruElements   map[*lcpGroup]*list.Element
 	groupCount    int
@@ -727,14 +728,15 @@ func NewMerklePrefixMatcherWithConfig(cfg MerklePrefixMatcherConfig) *MerklePref
 		nowFunc = time.Now
 	}
 	return &MerklePrefixMatcher{
-		ttl:         cfg.TTL,
-		maxTurns:    cfg.MaxTurns,
-		maxGroups:   cfg.MaxGroups,
-		maxPrefixes: cfg.MaxPrefixes,
-		nowFunc:     nowFunc,
-		groups:      make(map[string]*lcpNamespace),
-		lru:         list.New(),
-		lruElements: make(map[*lcpGroup]*list.Element),
+		ttl:           cfg.TTL,
+		maxTurns:      cfg.MaxTurns,
+		maxGroups:     cfg.MaxGroups,
+		maxPrefixes:   cfg.MaxPrefixes,
+		nowFunc:       nowFunc,
+		groups:        make(map[string]*lcpNamespace),
+		sessionGroups: make(map[string]map[*lcpGroup]struct{}),
+		lru:           list.New(),
+		lruElements:   make(map[*lcpGroup]*list.Element),
 	}
 }
 
@@ -937,13 +939,7 @@ func (m *MerklePrefixMatcher) MarkCrossAccountFingerprints(namespace string, fin
 		return false
 	}
 	group.crossAccount = true
-	if group.sessionID != "" {
-		for _, peer := range ns.groups {
-			if peer != nil && peer.sessionID == group.sessionID {
-				peer.crossAccount = true
-			}
-		}
-	}
+	m.markSessionCrossAccountLocked(namespace, group.sessionID)
 	return true
 }
 
@@ -955,13 +951,13 @@ func (m *MerklePrefixMatcher) MarkCrossAccountSession(namespace, sessionID strin
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ns := m.groups[namespace]
-	if ns == nil {
-		return false
-	}
+	return m.markSessionCrossAccountLocked(namespace, sessionID)
+}
+
+func (m *MerklePrefixMatcher) markSessionCrossAccountLocked(namespace, sessionID string) bool {
 	marked := false
-	for _, group := range ns.groups {
-		if group != nil && group.sessionID == sessionID {
+	for group := range m.sessionGroups[sessionID] {
+		if group.namespace == namespace {
 			group.crossAccount = true
 			marked = true
 		}
@@ -1123,24 +1119,18 @@ func (m *MerklePrefixMatcher) RemoveSessionBefore(namespace, sessionID, authID s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prepareLocked()
-	ns := m.groups[namespace]
-	if ns == nil {
-		return false
-	}
-	var toRemove []*lcpGroup
-	for _, group := range ns.groups {
-		if group == nil || group.sessionID != sessionID || group.authID != authID {
+	removed := false
+	for group := range m.sessionGroups[sessionID] {
+		if group.namespace != namespace || group.authID != authID {
 			continue
 		}
 		if maxGeneration > 0 && group.lastAccessNumber > maxGeneration {
 			continue
 		}
-		toRemove = append(toRemove, group)
-	}
-	for _, group := range toRemove {
 		m.removeGroupLocked(group)
+		removed = true
 	}
-	return len(toRemove) > 0
+	return removed
 }
 
 // InvalidateAuth removes every LCP binding owned by authID.
@@ -1166,6 +1156,7 @@ func (m *MerklePrefixMatcher) Clear() {
 	}
 	m.mu.Lock()
 	m.groups = make(map[string]*lcpNamespace)
+	m.sessionGroups = make(map[string]map[*lcpGroup]struct{})
 	m.lru = list.New()
 	m.lruElements = make(map[*lcpGroup]*list.Element)
 	m.groupCount = 0
@@ -1252,23 +1243,18 @@ func (m *MerklePrefixMatcher) PeekSession(sessionID string) (authIDs []string, n
 		expiresAt    time.Time
 	}
 	byAuth := make(map[string]authRecency)
-	for _, ns := range m.groups {
-		if ns == nil {
+	for group := range m.sessionGroups[sessionID] {
+		if !now.Before(group.expiresAt) || group.authID == "" {
 			continue
 		}
-		for _, group := range ns.groups {
-			if group == nil || group.sessionID != sessionID || !now.Before(group.expiresAt) || group.authID == "" {
-				continue
-			}
-			prev, exists := byAuth[group.authID]
-			if !exists || group.lastAccessNumber > prev.accessNumber ||
-				(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
-				byAuth[group.authID] = authRecency{
-					authID:       group.authID,
-					namespace:    group.namespace,
-					accessNumber: group.lastAccessNumber,
-					expiresAt:    group.expiresAt,
-				}
+		prev, exists := byAuth[group.authID]
+		if !exists || group.lastAccessNumber > prev.accessNumber ||
+			(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
+			byAuth[group.authID] = authRecency{
+				authID:       group.authID,
+				namespace:    group.namespace,
+				accessNumber: group.lastAccessNumber,
+				expiresAt:    group.expiresAt,
 			}
 		}
 	}
@@ -1316,29 +1302,24 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	}
 	byAuth := make(map[string]authRecency)
 	crossAccount := false
-	for _, ns := range m.groups {
-		if ns == nil {
+	for group := range m.sessionGroups[sessionID] {
+		if !now.Before(group.expiresAt) {
 			continue
 		}
-		for _, group := range ns.groups {
-			if group == nil || group.sessionID != sessionID || !now.Before(group.expiresAt) {
-				continue
-			}
-			if group.crossAccount {
-				crossAccount = true
-			}
-			authID := strings.TrimSpace(group.authID)
-			if authID == "" || authID == "home-pending" {
-				continue
-			}
-			prev, exists := byAuth[authID]
-			if !exists || group.lastAccessNumber > prev.accessNumber ||
-				(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
-				byAuth[authID] = authRecency{
-					namespace:    group.namespace,
-					accessNumber: group.lastAccessNumber,
-					expiresAt:    group.expiresAt,
-				}
+		if group.crossAccount {
+			crossAccount = true
+		}
+		authID := strings.TrimSpace(group.authID)
+		if authID == "" || authID == "home-pending" {
+			continue
+		}
+		prev, exists := byAuth[authID]
+		if !exists || group.lastAccessNumber > prev.accessNumber ||
+			(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
+			byAuth[authID] = authRecency{
+				namespace:    group.namespace,
+				accessNumber: group.lastAccessNumber,
+				expiresAt:    group.expiresAt,
 			}
 		}
 	}
@@ -1398,6 +1379,9 @@ func (m *MerklePrefixMatcher) prepareLocked() {
 	if m.groups == nil {
 		m.groups = make(map[string]*lcpNamespace)
 	}
+	if m.sessionGroups == nil {
+		m.sessionGroups = make(map[string]map[*lcpGroup]struct{})
+	}
 	if m.lru == nil {
 		m.lru = list.New()
 	}
@@ -1448,6 +1432,7 @@ func (m *MerklePrefixMatcher) touchLockedWithSessionID(namespace string, fingerp
 		}
 		if preferredSessionID != "" && existing.sessionID == "" {
 			existing.sessionID = preferredSessionID
+			m.indexSessionGroupLocked(existing)
 		}
 		existing.expiresAt = now.Add(m.ttl)
 		existing.lastAccessNumber = m.nextAccessNumberLocked()
@@ -1510,12 +1495,8 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 				lastAccessNumber:  m.nextAccessNumberLocked(),
 			}
 			m.addGroupLocked(reboundGroup)
-			if crossAccount && sessionID != "" {
-				for _, peer := range ns.groups {
-					if peer != nil && peer.sessionID == sessionID {
-						peer.crossAccount = true
-					}
-				}
+			if crossAccount {
+				m.markSessionCrossAccountLocked(namespace, sessionID)
 			}
 			return MerklePrefixBindResult{
 				SessionID:       sessionID,
@@ -1581,12 +1562,8 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 		lastAccessNumber:  m.nextAccessNumberLocked(),
 	}
 	m.addGroupLocked(createdGroup)
-	if crossAccount && sessionID != "" {
-		for _, peer := range ns.groups {
-			if peer != nil && peer.sessionID == sessionID {
-				peer.crossAccount = true
-			}
-		}
+	if crossAccount {
+		m.markSessionCrossAccountLocked(namespace, sessionID)
 	}
 	return MerklePrefixBindResult{
 		SessionID:       sessionID,
@@ -1599,12 +1576,27 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 	}
 }
 
+// indexSessionGroupLocked indexes existing identities without adding aliases or
+// changing the namespace of a group.
+func (m *MerklePrefixMatcher) indexSessionGroupLocked(group *lcpGroup) {
+	if group.sessionID == "" {
+		return
+	}
+	bucket := m.sessionGroups[group.sessionID]
+	if bucket == nil {
+		bucket = make(map[*lcpGroup]struct{})
+		m.sessionGroups[group.sessionID] = bucket
+	}
+	bucket[group] = struct{}{}
+}
+
 func (m *MerklePrefixMatcher) addGroupLocked(group *lcpGroup) {
 	ns := m.namespaceLocked(group.namespace)
 	if len(group.prefixKeys) == 0 {
 		group.prefixKeys = rollingPrefixKeys(group.fingerprints)
 	}
 	ns.groups[group.key] = group
+	m.indexSessionGroupLocked(group)
 	for _, prefix := range group.prefixKeys {
 		bucket := ns.prefixes[prefix]
 		if bucket == nil {
@@ -1681,6 +1673,12 @@ func (m *MerklePrefixMatcher) removeGroupLocked(group *lcpGroup) {
 		}
 		if len(ns.groups) == 0 {
 			delete(m.groups, group.namespace)
+		}
+	}
+	if bucket := m.sessionGroups[group.sessionID]; bucket != nil {
+		delete(bucket, group)
+		if len(bucket) == 0 {
+			delete(m.sessionGroups, group.sessionID)
 		}
 	}
 	if element := m.lruElements[group]; element != nil {

@@ -2062,9 +2062,13 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 	defer cancelToken()
 	aicodeToken, errMint := e.ensureAICodeAccessTokenWithFlags(tokenCtx, auth, selection.AICodeExperimentFlags)
 	if errMint != nil {
-		if !errors.Is(errMint, errAICodeScopeMissing) {
-			log.Debugf("antigravity executor: aicode token mint for fetchQuotaStatus failed: %v", errMint)
+		if errors.Is(errMint, errAICodeScopeMissing) {
+			return nil, "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errMint
 		}
+		if _, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](errMint); terminal {
+			return nil, "", sdkAuth.AntigravityProbeStatusAuthError, errMint
+		}
+		log.Debugf("antigravity executor: aicode token mint for fetchQuotaStatus failed: %v", errMint)
 		return nil, "", sdkAuth.AntigravityProbeStatusTransientError, errMint
 	}
 	if strings.TrimSpace(aicodeToken) == "" {
@@ -2255,41 +2259,23 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceViaAICode(
 	aicodeLocGen := e.aicodeLocationBlockedGeneration(auth)
 	quotaResp, userTier, status, errFetch := e.fetchAntigravityAICodeQuotaStatus(probeCtx, auth, selection, usePreprod)
 	if errFetch != nil {
-		if errors.Is(errFetch, errAICodeScopeMissing) || errors.Is(errFetch, errAICodeLocationNotEligible) {
-			return !isCurrentTask()
-		}
-		if status == sdkAuth.AntigravityProbeStatusForbidden {
+		switch status {
+		case sdkAuth.AntigravityProbeStatusForbidden:
 			var httpErr *antigravity.HTTPStatusError
 			if errors.As(errFetch, &httpErr) && parseAntigravityTOSViolation(httpErr.Body) != nil {
 				runIfCurrentTask(func() {
 					e.applyAntigravityTOSState(e.cfg, auth, httpErr.Body)
 				})
 			}
-			// Strict structured ErrorInfo denials (TOS_VIOLATION, AI_POLICY_REQUIRED,
-			// VALIDATION_REQUIRED, etc.) stop immediately and never fall back to loadCodeAssist.
-			log.Warnf("antigravity executor: fetchQuotaStatus returned strict forbidden denial; stopping without loadCodeAssist fallback: %v", errFetch)
+			return true
+		case sdkAuth.AntigravityProbeStatusAuthError, sdkAuth.AntigravityProbeStatusScopeInsufficient,
+			sdkAuth.AntigravityProbeStatusLocationNotEligible, sdkAuth.AntigravityProbeStatusBackendPermissionDenied,
+			sdkAuth.AntigravityProbeStatusRateLimited:
 			return true
 		}
-		if status == sdkAuth.AntigravityProbeStatusScopeInsufficient {
-			runIfCurrentTask(func() {
-				e.markAICodeScopeMissingWithContext(probeCtx, auth, antigravityAICodeCacheKey(auth), selection.AICodeExperimentFlags, antigravityNow())
-			})
-			return !isCurrentTask()
-		}
-		if status == sdkAuth.AntigravityProbeStatusLocationNotEligible {
-			detectedLoc := ""
-			var httpErr *antigravity.HTTPStatusError
-			if errors.As(errFetch, &httpErr) {
-				detectedLoc, _ = helps.ParseAntigravityLocationNotEligible(httpErr.StatusCode(), httpErr.Body)
-			}
-			runIfCurrentTask(func() {
-				e.markAICodeLocationBlocked(auth, detectedLoc)
-			})
-			return !isCurrentTask()
-		}
-		if status == sdkAuth.AntigravityProbeStatusBackendPermissionDenied {
-			log.Debugf("antigravity executor: fetchQuotaStatus returned zero-ErrorInfo 403 PERMISSION_DENIED, falling back to loadCodeAssist: %v", errFetch)
-			return !isCurrentTask()
+		var httpErr *antigravity.HTTPStatusError
+		if errors.As(errFetch, &httpErr) && httpErr.StatusCode() == http.StatusPaymentRequired {
+			return true
 		}
 		log.Debugf("antigravity executor: fetchQuotaStatus failed (status=%d): %v", status, errFetch)
 		return !isCurrentTask()
@@ -2704,24 +2690,26 @@ func lockAntigravityCreditsScope(auth *cliproxyauth.Auth) (any, func(), bool) {
 		state.registrationEpoch = auth.RegistrationEpoch
 		state.createdAt = auth.CreatedAt
 		state.updatedAt = auth.UpdatedAt
-		state.scope = scope
-		for _, cache := range []*sync.Map{&antigravityCreditsFailureByAuth, &antigravityCreditsBalanceByAuth} {
-			cache.Range(func(key, _ any) bool {
-				if scoped, ok := key.(antigravityCreditsCacheScope); ok && scoped.authID == authID && scoped.scope != scope {
-					cache.Delete(key)
-				}
-				if legacy, ok := key.(string); ok && legacy == authID {
-					cache.Delete(key)
+		if prevScope := state.scope; prevScope != "" {
+			for _, cache := range []*sync.Map{&antigravityCreditsFailureByAuth, &antigravityCreditsBalanceByAuth} {
+				cache.Range(func(key, _ any) bool {
+					if scoped, ok := key.(antigravityCreditsCacheScope); ok && scoped.authID == authID && scoped.scope != scope {
+						cache.Delete(key)
+					}
+					if legacy, ok := key.(string); ok && legacy == authID {
+						cache.Delete(key)
+					}
+					return true
+				})
+			}
+			antigravityShortCooldownByAuth.Range(func(key, _ any) bool {
+				if text, ok := key.(string); ok && strings.HasPrefix(text, authID+"|") {
+					antigravityShortCooldownByAuth.Delete(key)
 				}
 				return true
 			})
 		}
-		antigravityShortCooldownByAuth.Range(func(key, _ any) bool {
-			if text, ok := key.(string); ok && strings.HasPrefix(text, authID+"|") {
-				antigravityShortCooldownByAuth.Delete(key)
-			}
-			return true
-		})
+		state.scope = scope
 	}
 	return newAntigravityCreditsCacheKey(authID, scope), state.mu.Unlock, true
 }

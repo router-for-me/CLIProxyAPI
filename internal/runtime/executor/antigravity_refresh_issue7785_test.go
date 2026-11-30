@@ -440,8 +440,8 @@ func TestAntigravityRefreshTokenSingleFlightValidationAndProxyScoping(t *testing
 					t.Fatalf("refreshTokenWithOptions() error = nil, want error for %s", tc.name)
 				}
 				var se statusErr
-				if !errors.As(errRefresh, &se) || se.code != http.StatusUnauthorized || !se.credentialScoped {
-					t.Fatalf("refreshTokenWithOptions() error = %#v, want 401 credentialScoped statusErr", errRefresh)
+				if !errors.As(errRefresh, &se) || se.code != http.StatusBadGateway || !se.credentialScoped {
+					t.Fatalf("refreshTokenWithOptions() error = %#v, want 502 credentialScoped statusErr", errRefresh)
 				}
 				if got := metaStringValue(auth.Metadata, "access_token"); got != "stale-access-token" {
 					t.Fatalf("auth access_token mutated to %q, want stale-access-token", got)

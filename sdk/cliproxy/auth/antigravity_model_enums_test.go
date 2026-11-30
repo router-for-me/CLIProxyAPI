@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -721,6 +722,9 @@ func TestPersistedAntigravityDeprecatedReroutesRejectsMissingOrMismatchedGrantFi
 				Provider: "antigravity",
 				Metadata: meta,
 			}
+			persisted := meta["antigravity_capability_hints"].(map[string]any)
+			persisted["route_fingerprint"], _ = antigravityPersistedCatalogRoute(auth, nil)
+			persisted["expires_at"] = antigravityCatalogNow().Add(time.Hour).Format(time.RFC3339)
 			sel := SelectAntigravityModel(t.Context(), auth, "claude-legacy", "", nil)
 			if sel.ID != tc.wantReroutedID {
 				t.Fatalf("SelectAntigravityModel() ID = %q, want %q (sel=%+v)", sel.ID, tc.wantReroutedID, sel)
@@ -1595,32 +1599,31 @@ func TestAntigravityAICodeSnapshotQuotaProjectSkippingAndCleartextBaseURL(t *tes
 		}
 	}
 
-	// Invalid Attributes["base_url"] (cleartext HTTP or trailing CRLF) must be skipped so a valid
-	// HTTPS Metadata["base_url"] or base_urls candidate is selected instead of falling back to prod.
+	// Invalid administrator candidates are skipped, and credential metadata never becomes a route.
 	for _, tc := range []struct {
 		name string
 		auth *Auth
 		want string
 	}{
 		{
-			name: "http_attr_skips_to_https_metadata",
+			name: "http_attr_does_not_trust_https_metadata",
 			auth: &Auth{
 				ID:         "skip-http-to-meta",
 				Provider:   "antigravity",
 				Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 				Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 			},
-			want: "https://businessaicode.googleapis.com",
+			want: "",
 		},
 		{
-			name: "crlf_attr_rejected_and_skips_to_https_metadata",
+			name: "crlf_attr_and_metadata_both_rejected",
 			auth: &Auth{
 				ID:         "skip-crlf-to-meta",
 				Provider:   "antigravity",
 				Attributes: map[string]string{"base_url": "https://businessaicode.googleapis.com\r\n"},
 				Metadata:   map[string]any{"base_url": "https://preprod-aicode.sandbox.googleapis.com"},
 			},
-			want: "https://preprod-aicode.sandbox.googleapis.com",
+			want: "",
 		},
 		{
 			name: "base_urls_skips_http_to_https_business",
@@ -1634,11 +1637,11 @@ func TestAntigravityAICodeSnapshotQuotaProjectSkippingAndCleartextBaseURL(t *tes
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := ResolveAntigravityCustomAICodeBaseURL(tc.auth)
-			if !ok || got != tc.want {
+			if ok != (tc.want != "") || got != tc.want {
 				t.Fatalf("ResolveAntigravityCustomAICodeBaseURL() = (%q, %v), want (%q, true)", got, ok, tc.want)
 			}
 			gotExplicit, explicit := resolveAntigravityExplicitAICodeBaseURL(tc.auth)
-			if !explicit || gotExplicit != tc.want {
+			if explicit != (tc.want != "") || gotExplicit != tc.want {
 				t.Fatalf("resolveAntigravityExplicitAICodeBaseURL() = (%q, %v), want (%q, true)", gotExplicit, explicit, tc.want)
 			}
 		})

@@ -1670,6 +1670,13 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 }
 
 type forceRefreshContextKey struct{}
+type bulkForceRefreshContextKey struct{}
+
+var errBulkRefreshAntigravityPaused = errors.New("antigravity: bulk refresh skipped for a suspended or rejected credential")
+
+func (m *Manager) shouldSkipAntigravityBulkRefresh(auth *Auth) bool {
+	return m.shouldSkipAntigravityTOSRefresh(auth) || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && authHasUnchangedRejectedRefreshToken(auth))
+}
 
 // WithForceRefresh marks ctx as an explicit forced credential refresh.
 func WithForceRefresh(ctx context.Context) context.Context {
@@ -1767,6 +1774,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			return nil, errVerifyCredentialRemoved
 		}
 		return nil, errors.New("auth or executor not found")
+	}
+	if bulk, _ := ctx.Value(bulkForceRefreshContextKey{}).(bool); bulk && m.shouldSkipAntigravityBulkRefresh(auth) {
+		return nil, errBulkRefreshAntigravityPaused
 	}
 	if exec == nil {
 		return nil, errors.New("auth or executor not found")
@@ -1980,6 +1990,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			unauthorized = statusCodeFromError(err) == http.StatusUnauthorized
+			invalidGrant = invalidGrant && isTerminalRefreshError(auth, err)
+		}
 		shouldReschedule := false
 		isDisabled := false
 		shouldUnschedule := false
@@ -2027,7 +2041,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 						shouldReschedule = true
 					}
 				} else {
-					if terminalRefresh || isInvalidGrantError(err) {
+					if terminalRefresh || invalidGrant {
 						current.RequiresSignIn = true
 						recordRejectedRefreshTokens(current, err)
 						if current.RenewalEventAt.IsZero() {
@@ -2229,6 +2243,13 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 					log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
 				}
 			}
+			if shouldReschedule && !terminalRefresh && !tosViolationRefresh {
+				if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
+					if retryAt := now.Add(*retryAfter); retryAt.After(current.NextRefreshAfter) {
+						current.NextRefreshAfter = retryAt
+					}
+				}
+			}
 			m.auths[id] = current
 			if shouldUnschedule || tosViolationRefresh || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
 				m.notifyAuthChangeLocked(id)
@@ -2409,7 +2430,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
 			ids = append(ids, id)
 		}
 	}
@@ -2454,7 +2475,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 					continue
 				}
 
-				_, err := m.ForceRefreshAuth(ctx, job.authID)
+				_, err := m.ForceRefreshAuth(context.WithValue(ctx, bulkForceRefreshContextKey{}, true), job.authID)
 				res := ForceRefreshResult{ID: job.authID, Success: err == nil}
 				if err != nil {
 					res.Error = err.Error()

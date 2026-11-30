@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -1147,6 +1148,17 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		return nil, errRetained
 	}
 	if retainedOK {
+		if _, guarded := ctx.Value(homeAntigravityContinuationKey{}).(homeAntigravityContinuation); guarded {
+			retainedAuth := retained.CloneAuth()
+			if retainedAuth == nil {
+				retained.End("continuation_auth_invalid")
+				return nil, &Error{Code: "invalid_auth", Message: "retained Home selection has no credential", HTTPStatus: http.StatusBadGateway}
+			}
+			if errContinuation := checkHomeAntigravityContinuation(ctx, retainedAuth.Provider, retainedAuth.ID); errContinuation != nil {
+				retained.End("continuation_auth_invalid")
+				return nil, errContinuation
+			}
+		}
 		if isAntigravityKeepalive {
 			retainedAuth := retained.CloneAuth()
 			if retainedAuth == nil || strings.TrimSpace(retainedAuth.ID) != pinnedAuthID {
@@ -1398,6 +1410,10 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		endScope()
 		return nil, &Error{Code: "invalid_auth", Message: "home returned auth without id", HTTPStatus: http.StatusBadGateway}
 	}
+	if errContinuation := checkHomeAntigravityContinuation(ctx, auth.Provider, auth.ID); errContinuation != nil {
+		endScope()
+		return nil, errContinuation
+	}
 	if pinnedAuthID != "" && strings.TrimSpace(auth.ID) != pinnedAuthID {
 		endScope()
 		if isAntigravityKeepalive {
@@ -1578,16 +1594,30 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	registryRef := registry.GetGlobalRegistry()
 	now := time.Now()
-	var candidates []creditsCandidateEntry
-	m.mu.RLock()
-	if affinity, ok := m.selector.(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindOnNever {
-		if boundAuthID, okBound := affinity.boundAuthForRequest([]string{"antigravity"}, selectionModel, opts); okBound {
-			if pinnedAuthID != "" && pinnedAuthID != boundAuthID {
-				m.mu.RUnlock()
+	// A post-failure credits attempt may only reuse the sole credential already
+	// attempted by this request. Never choose another account after rejection.
+	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
+		attemptedID := attempts.soleID()
+		_, refused := requestRefusedAuthsFromContext(ctx)[attemptedID]
+		if attemptedID == "" || refused || (pinnedAuthID != "" && pinnedAuthID != attemptedID) {
+			return nil, nil
+		}
+		pinnedAuthID = attemptedID
+	}
+	affinity, _ := m.Selector().(*SessionAffinitySelector)
+	if affinity != nil && affinity.rebindOnNever {
+		if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
+			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
 				return nil, nil
 			}
 			pinnedAuthID = boundAuthID
 		}
+	}
+	var candidates []creditsCandidateEntry
+	m.mu.RLock()
+	if currentAffinity, _ := m.selector.(*SessionAffinitySelector); currentAffinity != affinity {
+		m.mu.RUnlock()
+		return nil, nil
 	}
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
@@ -1924,7 +1954,48 @@ func isAntigravityRequestTerminalPolicyErrorForProvider(provider string, err err
 }
 
 func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
-	return classifyAntigravityPolicyStopForProvider(provider, err) != antigravityPolicyStopNone
+	if classifyAntigravityPolicyStopForProvider(provider, err) != antigravityPolicyStopNone {
+		return true
+	}
+	if strings.TrimSpace(provider) == "" {
+		provider = attemptProviderFromError(err)
+	}
+	if !isAntigravityProvider(provider) || err == nil || isCloudflareChallengeError(err) {
+		return false
+	}
+	// Keep explicit upstream denials terminal without classifying an ordinary
+	// timeout, capacity error, or short rate limit as an account refusal.
+	status := statusCodeFromError(err)
+	switch status {
+	case http.StatusPaymentRequired, http.StatusForbidden:
+		return true
+	case http.StatusUnauthorized:
+		return isTerminalUnauthorizedError(err) || isInvalidGrantError(err)
+	case http.StatusBadRequest:
+		rpcErr, ok := antigravity.ParseGoogleInBandRPCError([]byte(antigravityGoogleRPCErrorBodyFromError(err)))
+		return ok && (rpcErr.HasStrictDenial || rpcErr.IsScopeInsufficientForHTTPStatus(status))
+	case http.StatusTooManyRequests:
+		body := antigravityGoogleRPCErrorBodyFromError(err)
+		if rpcErr, ok := antigravity.ParseGoogleInBandRPCError([]byte(body)); ok {
+			if rpcErr.HasStrictDenial {
+				return true
+			}
+			for _, reason := range rpcErr.ErrorInfoReasons {
+				switch reason {
+				case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
+					return true
+				}
+			}
+			body = rpcErr.Message
+		} else if body == "" {
+			body = extractErrorBody(err)
+		}
+		lower := strings.ToLower(body)
+		return hasAntigravityHardQuotaMessageText(body) ||
+			!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
+	default:
+		return false
+	}
 }
 
 // IsAntigravityValidationRequiredError reports whether err is a 403 VALIDATION_REQUIRED challenge.
@@ -2571,9 +2642,7 @@ func shouldAttemptAntigravityCreditsFallbackForProvider(m *Manager, provider str
 		}
 		return isAntigravityCreditsQuota429(lastErr, retryAfter)
 	case http.StatusPaymentRequired:
-		// A rejected 402 credential is excluded via refusedAuths and credential
-		// cooldown so it is never retried or attempted with credits, while other
-		// eligible credentials in an exhausted pool may still serve via credits.
+		// A credential already refused for this request remains ineligible for credits.
 		return isAntigravityCreditsQuota429(lastErr, nil)
 	case http.StatusServiceUnavailable:
 		return isAntigravityCreditsCapacity503(lastErr)

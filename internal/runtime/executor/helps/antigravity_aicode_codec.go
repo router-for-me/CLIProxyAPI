@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"golang.org/x/net/http/httpguts"
 )
 
 // AntigravityAICodeFallbackCreditExperience is the fallback AICode experience ID
@@ -948,7 +949,7 @@ func SuppressAntigravityV1InternalPaidCreditsDoc(doc *ojson.Doc) *ojson.Doc {
 	if !needsEdit {
 		return doc
 	}
-	out := ojson.NewDoc(bytes.Clone(doc.Bytes()))
+	out := ojson.NewDoc(doc.Bytes())
 	for _, path := range v1InternalCreditFieldPaths {
 		filteredDoc, changed, hasRemaining := stripGoogleOneAICreditsFromArray(out.Get(path))
 		if !changed {
@@ -985,7 +986,7 @@ func frameAntigravityV1InternalDoc(ctx context.Context, doc *ojson.Doc, omitCred
 	if !needsFrame {
 		return doc
 	}
-	framed := ojson.NewDoc(bytes.Clone(doc.Bytes()))
+	framed := ojson.NewDoc(doc.Bytes())
 	effectiveCredits, hasCredits := resolveV1InternalEffectiveCredits(ctx, framed, omitCredits, staged)
 	StripAntigravityAICodeOnlyFieldsDoc(framed)
 	_ = framed.Delete("request.enabledCreditTypes")
@@ -1170,10 +1171,10 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		if trimmedExp != "" {
 			_ = out.Set("aicode.experience", trimmedExp)
 		}
-		if trimmedTier != "" {
+		if opts.Staged == nil && trimmedTier != "" {
 			_ = out.Set("entitlement.userTier", trimmedTier)
 		}
-		if opts.BusinessMode {
+		if opts.Staged == nil && opts.BusinessMode {
 			if formattedParent := FormatAntigravityBusinessParent(opts.Parent); formattedParent != "" {
 				_ = out.Set("parent", formattedParent)
 			}
@@ -1181,6 +1182,9 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		return out, extraHeaders, nil
 	}
 
+	if errLabels := ValidateAntigravityRequestLabelsDoc(v1InternalDoc); errLabels != nil {
+		return nil, nil, errLabels
+	}
 	if !opts.CreditsFiltered {
 		if errCredits := ValidateAntigravityFinalCreditTypesDoc(v1InternalDoc); errCredits != nil {
 			return nil, nil, errCredits
@@ -1315,19 +1319,22 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 	if errValidate := validateAICodeThinkingConfigDoc(out); errValidate != nil {
 		return nil, nil, errValidate
 	}
+	if errEnums := applyAICodeRequestEnumsDoc(out, "", false); errEnums != nil {
+		return nil, nil, errEnums
+	}
 	if errCredits := ValidateAntigravityFinalCreditTypesDoc(out); errCredits != nil {
 		return nil, nil, errCredits
 	}
 
 	// Attach entitlement.userTier without overwriting a user-configured tier.
 	existingEnt := v1InternalDoc.Get("request.entitlement")
-	if !existingEnt.Exists() || !existingEnt.IsObject() {
+	if opts.Staged == nil && !existingEnt.IsObject() {
 		existingEnt = v1InternalDoc.Get("entitlement")
 	}
 	if existingEnt.Exists() && existingEnt.IsObject() {
 		_ = out.SetRawBytes("entitlement", []byte(existingEnt.Raw))
 	}
-	if trimmedTier != "" {
+	if opts.Staged == nil && trimmedTier != "" {
 		if existingTier := out.Get("entitlement.userTier"); !existingTier.Exists() || strings.TrimSpace(existingTier.String()) == "" {
 			_ = out.Set("entitlement.userTier", trimmedTier)
 		}
@@ -1339,17 +1346,19 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		parentVal := ""
 		if reqParent := v1InternalDoc.Get("request.parent"); reqParent.Type == ojson.String && strings.TrimSpace(reqParent.String()) != "" {
 			parentVal = FormatAntigravityBusinessParent(reqParent.String())
-		} else if topParent := v1InternalDoc.Get("parent"); topParent.Type == ojson.String && strings.TrimSpace(topParent.String()) != "" {
-			parentVal = FormatAntigravityBusinessParent(topParent.String())
-		} else if strings.TrimSpace(opts.Parent) != "" {
-			parentVal = FormatAntigravityBusinessParent(opts.Parent)
+		} else if opts.Staged == nil {
+			if topParent := v1InternalDoc.Get("parent"); topParent.Type == ojson.String && strings.TrimSpace(topParent.String()) != "" {
+				parentVal = FormatAntigravityBusinessParent(topParent.String())
+			} else {
+				parentVal = FormatAntigravityBusinessParent(opts.Parent)
+			}
 		}
 		if parentVal != "" {
 			_ = out.Set("parent", parentVal)
 		}
-		fallbackReqID := strings.TrimSpace(v1InternalDoc.Get("requestId").String())
+		fallbackReqID := aicodeCorrelationID(v1InternalDoc.Get("requestId"))
 		if fallbackReqID == "" {
-			fallbackReqID = strings.TrimSpace(v1InternalDoc.Get("request.requestId").String())
+			fallbackReqID = aicodeCorrelationID(v1InternalDoc.Get("request.requestId"))
 		}
 		applyBusinessAICodeLabelsDoc(out, fallbackReqID, extraHeaders)
 	}
@@ -1360,6 +1369,76 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 	}
 
 	return out, extraHeaders, nil
+}
+
+var aicodeRequestEnums = []struct {
+	paths []string
+	names []string
+}{
+	{
+		[]string{"toolConfig.functionCallingConfig.mode", "toolConfig.function_calling_config.mode"},
+		[]string{"MODE_UNSPECIFIED", "AUTO", "ANY", "NONE"},
+	},
+	{
+		[]string{
+			"generationConfig.thinkingConfig.thinkingLevel", "generationConfig.thinkingConfig.thinking_level",
+			"generationConfig.thinking_config.thinkingLevel", "generationConfig.thinking_config.thinking_level",
+		},
+		[]string{"THINKING_LEVEL_UNSPECIFIED", "LOW", "MEDIUM", "HIGH", "MINIMAL"},
+	},
+}
+
+// NormalizeAntigravityAICodeRequestEnumsDoc converts supported enum inputs to
+// ProtoJSON names before user payload rules. Unsupported values are rejected
+// instead of being silently replaced with another mode or level.
+func NormalizeAntigravityAICodeRequestEnumsDoc(doc *ojson.Doc) error {
+	return applyAICodeRequestEnumsDoc(doc, "request.", true)
+}
+
+func applyAICodeRequestEnumsDoc(doc *ojson.Doc, prefix string, normalize bool) error {
+	if doc == nil {
+		return nil
+	}
+	for _, enum := range aicodeRequestEnums {
+		for _, path := range enum.paths {
+			value := doc.Get(prefix + path)
+			if !value.Exists() || value.Type == ojson.Null {
+				continue
+			}
+			name := ""
+			if code, ok := aicodeNumberedEnum(value); ok && code >= 0 && code < int64(len(enum.names)) {
+				name = enum.names[code]
+			} else if value.Type == ojson.String {
+				for _, candidate := range enum.names {
+					if strings.EqualFold(strings.TrimSpace(value.Str), candidate) {
+						name = candidate
+						break
+					}
+				}
+			}
+			if name == "" {
+				return fmt.Errorf("unsupported aicode enum at %s", path)
+			}
+			if normalize && value.String() != name {
+				_ = doc.Set(prefix+path, name)
+			}
+		}
+	}
+	return nil
+}
+
+func aicodeNumberedEnum(value ojson.Result) (int64, bool) {
+	switch value.Type {
+	case ojson.Number:
+		return antigravity.ParseExactJSONInt64(value)
+	case ojson.String:
+		trimmed := strings.TrimSpace(value.Str)
+		if isPureASCIIInteger(trimmed) {
+			code, errParse := strconv.ParseInt(trimmed, 10, 64)
+			return code, errParse == nil
+		}
+	}
+	return 0, false
 }
 
 func hasAICodeThinkingBudget(res ojson.Result) bool {
@@ -1382,6 +1461,13 @@ func validateAICodeThinkingConfigDoc(out *ojson.Doc) error {
 	return nil
 }
 
+func aicodeCorrelationID(value ojson.Result) string {
+	if value.Type != ojson.String || !httpguts.ValidHeaderFieldValue(value.Str) {
+		return ""
+	}
+	return strings.TrimSpace(value.Str)
+}
+
 func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extraHeaders http.Header) {
 	if out == nil {
 		return
@@ -1401,7 +1487,7 @@ func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extr
 				return true
 			case "request_id":
 				if extraHeaders != nil {
-					if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+					if val := aicodeCorrelationID(v); val != "" {
 						extraHeaders.Set("X-Aicode-Request-Id", val)
 					}
 				}
@@ -1431,7 +1517,7 @@ func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extr
 		}
 	}
 	if extraHeaders != nil && extraHeaders.Get("X-Aicode-Request-Id") == "" {
-		if reqID := strings.TrimSpace(fallbackRequestID); reqID != "" && !strings.ContainsAny(reqID, "\r\n") {
+		if reqID := strings.TrimSpace(fallbackRequestID); reqID != "" && httpguts.ValidHeaderFieldValue(fallbackRequestID) {
 			extraHeaders.Set("X-Aicode-Request-Id", reqID)
 		}
 	}
@@ -1756,14 +1842,17 @@ func normalizeAICodeCandidateFinishReasonsDoc(respDoc *ojson.Doc) {
 		if !cand.IsObject() {
 			continue
 		}
-		fr := cand.Get("finishReason")
+		prefix := fmt.Sprintf("candidates.%d.", idx)
+		canonicalizeAICodeFieldAliasesDoc(respDoc, prefix+"finishReason", prefix+"finish_reason")
+		normalizeAICodeSafetyRatingsDoc(respDoc, prefix)
+		fr := respDoc.Get(prefix + "finishReason")
 		switch fr.Type {
 		case ojson.Number:
 			name := "FINISH_REASON_UNSPECIFIED"
 			if code, ok := antigravity.ParseExactJSONInt64(fr); ok {
 				name = NormalizeAICodeFinishReason(code)
 			}
-			_ = respDoc.Set(fmt.Sprintf("candidates.%d.finishReason", idx), name)
+			_ = respDoc.Set(prefix+"finishReason", name)
 		case ojson.String:
 			trimmed := strings.TrimSpace(fr.Str)
 			if isPureASCIIInteger(trimmed) {
@@ -1771,7 +1860,7 @@ func normalizeAICodeCandidateFinishReasonsDoc(respDoc *ojson.Doc) {
 				if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
 					name = NormalizeAICodeFinishReason(code)
 				}
-				_ = respDoc.Set(fmt.Sprintf("candidates.%d.finishReason", idx), name)
+				_ = respDoc.Set(prefix+"finishReason", name)
 			}
 		}
 	}
@@ -1818,7 +1907,9 @@ func normalizeAICodePromptFeedbackBlockReasonDoc(respDoc *ojson.Doc) {
 	if !pf.Exists() || !pf.IsObject() {
 		return
 	}
-	br := pf.Get("blockReason")
+	canonicalizeAICodeFieldAliasesDoc(respDoc, "promptFeedback.blockReason", "promptFeedback.block_reason")
+	normalizeAICodeSafetyRatingsDoc(respDoc, "promptFeedback.")
+	br := respDoc.Get("promptFeedback.blockReason")
 	switch br.Type {
 	case ojson.Number:
 		name := "BLOCKED_REASON_UNSPECIFIED"
@@ -1838,12 +1929,47 @@ func normalizeAICodePromptFeedbackBlockReasonDoc(respDoc *ojson.Doc) {
 	}
 }
 
-var aicodeFlatResponseFields = []string{
-	"candidates",
-	"promptFeedback",
-	"usageMetadata",
-	"modelVersion",
-	"responseId",
+func normalizeAICodeSafetyRatingsDoc(doc *ojson.Doc, prefix string) {
+	path := prefix + "safetyRatings"
+	canonicalizeAICodeFieldAliasesDoc(doc, path, prefix+"safety_ratings")
+	values := doc.Get(path)
+	if !values.IsArray() {
+		return
+	}
+	for idx, rating := range values.Array() {
+		code, ok := aicodeNumberedEnum(rating.Get("category"))
+		if !ok {
+			continue
+		}
+		// AICode 7..10 overlap unrelated Vertex numbers. Translate only
+		// recognized categories and preserve unknown values without guessing.
+		var vertexCode int64
+		switch code {
+		case 0:
+			vertexCode = 0
+		case 7:
+			vertexCode = 3
+		case 8:
+			vertexCode = 1
+		case 9:
+			vertexCode = 4
+		case 10:
+			vertexCode = 2
+		default:
+			continue
+		}
+		if name, found := VertexHarmCategoryEnumName(vertexCode); found {
+			_ = doc.Set(fmt.Sprintf("%s.%d.category", path, idx), name)
+		}
+	}
+}
+
+var aicodeFlatResponseFields = [][2]string{
+	{"candidates", "candidates"},
+	{"promptFeedback", "prompt_feedback"},
+	{"usageMetadata", "usage_metadata"},
+	{"modelVersion", "model_version"},
+	{"responseId", "response_id"},
 }
 
 // FromAICodeGenerateContentPayload converts a flat v1alpha GenerateContentResponse
@@ -1868,7 +1994,7 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 
 	hasFlatField := false
 	for _, field := range aicodeFlatResponseFields {
-		if root.Get(field).Exists() {
+		if antigravityFieldAlias(root, field[0], field[1]).Exists() {
 			hasFlatField = true
 			break
 		}
@@ -1880,8 +2006,8 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 
 	respDoc := ojson.NewDocString("{}")
 	for _, field := range aicodeFlatResponseFields {
-		if val := root.Get(field); val.Exists() && val.Raw != "" {
-			_ = respDoc.SetRawBytes(field, []byte(val.Raw))
+		if val := antigravityFieldAlias(root, field[0], field[1]); val.Exists() && val.Raw != "" {
+			_ = respDoc.SetRaw(field[0], val.Raw)
 		}
 	}
 	normalizeAICodeCandidateFinishReasonsDoc(respDoc)

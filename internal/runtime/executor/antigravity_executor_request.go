@@ -156,6 +156,15 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			return errValidate
 		}
 		prepared.model, prepared.originalPayload = model, original
+		if from == sdktranslator.FormatAntigravity {
+			root := util.ParseGJSONBytesNoCopy(original)
+			if request := root.Get("request"); request.IsObject() {
+				root = request
+			}
+			if errMedia := antigravitygemini.ValidateAntigravityGeminiMedia(root); errMedia != nil {
+				return errMedia
+			}
+		}
 		if !countTokens && (from == sdktranslator.FormatGemini || from == sdktranslator.FormatAntigravity) {
 			if compact, ok := helps.BuildCompactAntigravityContinuationPayload(original, model.ID); ok {
 				prepared.translated = compact
@@ -422,11 +431,14 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	return httpReq, nil
 }
 
-// validateAntigravityPostFinalizeCredits performs read-only post-finalization
-// credit validation so user payload overrides that re-inject non-CreditType
-// upgrade enum GOOGLE_ONE_HELIUM (4) are rejected locally with a non-retryable
-// HTTP 400 error instead of mutating user rules or transmitting invalid credits.
-func validateAntigravityPostFinalizeCredits(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc) error {
+// validateAntigravityPostFinalizeRequest rejects invalid labels and credits in
+// the configured payload without mutating it.
+func validateAntigravityPostFinalizeRequest(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc) error {
+	for _, doc := range []*ojson.Doc{finalizedDoc, wireDoc} {
+		if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
+			return errLabels
+		}
+	}
 	if finalizedDoc != nil && !helps.AntigravityPayloadFiltersCredits(ctx) {
 		if errCredits := helps.ValidateAntigravityFinalCreditTypesDoc(finalizedDoc); errCredits != nil {
 			return statusErr{
@@ -450,6 +462,13 @@ func validateAntigravityPostFinalizeCredits(ctx context.Context, finalizedDoc, w
 	return nil
 }
 
+func validateAntigravityRequestLabels(doc *ojson.Doc) error {
+	if errLabels := helps.ValidateAntigravityRequestLabelsDoc(doc); errLabels != nil {
+		return statusErr{code: http.StatusBadRequest, msg: errLabels.Error(), requestScoped: true, requestStop: true}
+	}
+	return nil
+}
+
 func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context, auth *cliproxyauth.Auth, built antigravityBuiltRequest) (*http.Request, []byte, []byte, error) {
 	projectID, errProject := e.projectIDForRequest(ctx, auth, built.fallbackToken, true)
 	if errProject != nil {
@@ -467,7 +486,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 	if built.fallbackSuppressPaidCredits {
 		fbDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbDoc)
 	}
-	fbUnfinalizedBase := bytes.Clone(fbDoc.Bytes())
+	fbUnfinalizedBase := fbDoc.Bytes()
 	fbStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(fbDoc, built.stagedExperienceForV1InternalDoc(fbDoc))
 	fbStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
 	helps.FinalizePayloadDoc(ctx, fbDoc)
@@ -477,7 +496,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 		fbIsAgent = !requestType.Exists() || isAntigravityAgentRequestType(requestType.String())
 	}
 	fbWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, fbDoc, fbStagedCredits)
-	if errCredits := validateAntigravityPostFinalizeCredits(ctx, fbDoc, fbWireDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, fbDoc, fbWireDoc); errCredits != nil {
 		return nil, nil, nil, errCredits
 	}
 	fbPayload := helps.SerializeAntigravityPayload(fbWireDoc, fbIsAgent)
@@ -546,7 +565,7 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 	}
 	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
 	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-	if errCredits := validateAntigravityPostFinalizeCredits(ctx, contDoc, contWireDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
 		return nil, nil, nil, errCredits
 	}
 	contPayload := helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
@@ -654,6 +673,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		// rules operate on a single canonical container and v1alpha framing cannot
 		// resurrect deleted fields.
 		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
+		if errEnums := helps.NormalizeAntigravityAICodeRequestEnumsDoc(doc); errEnums != nil {
+			return out, statusErr{code: http.StatusBadRequest, msg: errEnums.Error(), requestScoped: true, requestStop: true}
+		}
 	}
 	if !isContinuationReq {
 		isContinuationReq = helps.HasAntigravityContinuationTokenDoc(doc)
@@ -711,10 +733,10 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		// and BEFORE FinalizePayloadDoc so continuation leg 2+ and same-request
 		// v1internal fallback never leak v1alpha fields (parent, entitlement,
 		// aicode) and apply user payload rules exactly once as their final barrier.
-		baseDoc := ojson.NewDoc(bytes.Clone(doc.Bytes()))
+		baseDoc := ojson.NewDoc(doc.Bytes())
 		helps.HoistAntigravityAICodeInitialCreditsDoc(baseDoc)
 		helps.StripAntigravityAICodeOnlyFieldsDoc(baseDoc)
-		unfinalizedBase = bytes.Clone(baseDoc.Bytes())
+		unfinalizedBase = baseDoc.Bytes()
 	}
 
 	var (
@@ -793,7 +815,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 
 	if !useAICode {
 		v1InternalWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, doc, stagedV1Credits)
-		if errCredits := validateAntigravityPostFinalizeCredits(ctx, doc, v1InternalWireDoc); errCredits != nil {
+		if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, v1InternalWireDoc); errCredits != nil {
 			return out, errCredits
 		}
 		v1InternalWirePayload := helps.SerializeAntigravityPayload(v1InternalWireDoc, isAgent)
@@ -817,7 +839,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		}, nil
 	}
 
-	v1InternalPayload := helps.SerializeAntigravityPayload(doc, isAgent)
+	// The AICode wire payload is framed separately; readers of the canonical
+	// payload do not require the v1internal transport key order.
+	v1InternalPayload := helps.SerializeAntigravityPayload(doc, false)
 
 	// Structural transport framing AFTER FinalizePayloadDoc preserves the final
 	// semantic barrier: all v1alpha defaults were staged pre-finalization so
@@ -825,7 +849,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	aicodeFiltered := helps.PayloadFiltersPath(ctx, "aicode") || helps.PayloadFiltersPath(ctx, "aicode.experience")
 	creditsFiltered := helps.AntigravityPayloadFiltersCredits(ctx)
 	experienceOverridden := helps.PayloadOverridesPath(ctx, "aicode.experience") || helps.PayloadOverridesPath(ctx, "aicode")
-	if errCredits := validateAntigravityPostFinalizeCredits(ctx, doc, nil); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, nil); errCredits != nil {
 		return out, errCredits
 	}
 	aicodeDoc, extraHeaders, errFrame := helps.ToAICodeGenerateContentDocWithOptions(doc, helps.AICodeFramingOptions{
@@ -839,7 +863,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if errFrame != nil {
 		return out, statusErr{code: http.StatusBadRequest, msg: errFrame.Error()}
 	}
-	if errCredits := validateAntigravityPostFinalizeCredits(ctx, nil, aicodeDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, nil, aicodeDoc); errCredits != nil {
 		return out, errCredits
 	}
 	v1alphaAllowedPaidCredits := helps.AntigravityAICodeDocHasPaidCredits(aicodeDoc)
@@ -1594,23 +1618,7 @@ func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
 }
 
 func resolveCustomAntigravityBaseURL(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
-			return strings.TrimSuffix(v, "/")
-		}
-	}
-	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["base_url"].(string); ok {
-			v = strings.TrimSpace(v)
-			if v != "" {
-				return strings.TrimSuffix(v, "/")
-			}
-		}
-	}
-	return ""
+	return cliproxyauth.AntigravityAdminModelBaseURL(auth)
 }
 
 func antigravityAuthID(auth *cliproxyauth.Auth) string {

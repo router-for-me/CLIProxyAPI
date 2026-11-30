@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -34,6 +35,10 @@ import (
 // sync.Map, because credits hint refreshes run on background goroutines that
 // may still be writing these maps when a test's cleanup runs. Replacing the
 // variable is an unsynchronized write and races with them; Clear is not.
+func antigravityCreditsTestCacheKey(auth *cliproxyauth.Auth) any {
+	return newAntigravityCreditsCacheKey(auth.ID, cliproxyauth.AntigravityCreditsScope(auth))
+}
+
 func resetAntigravityCreditsRetryState() {
 	antigravityTOSPauseUntil.Clear()
 	antigravityCreditsFailureByAuth.Clear()
@@ -391,7 +396,7 @@ func TestAntigravityExecute_CreditsInjectedWhenConductorRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	stateValue, ok := antigravityCreditsHintRefreshByID.Load(auth.ID)
+	stateValue, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth))
 	if !ok {
 		t.Fatal("expected credits refresh state")
 	}
@@ -699,11 +704,8 @@ func TestEnsureAccessToken_WarmTokenLoadsCreditsHint(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for background credits refresh")
 	}
-	if !cliproxyauth.HasKnownAntigravityCreditsHint(auth.ID) {
-		t.Fatal("expected credits hint to be populated for warm token auth")
-	}
-	hint, ok := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
-	if !ok {
+	hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
+	if !ok || !hint.Known {
 		t.Fatal("expected credits hint lookup to succeed")
 	}
 	if !hint.Available {
@@ -729,11 +731,11 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 		},
 	}
 	t.Cleanup(func() {
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 	})
 
 	markAntigravityCreditsPermanentlyDisabled(auth)
-	if _, failed := antigravityCreditsFailureByAuth.Load(auth.ID); !failed {
+	if _, failed := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !failed {
 		t.Fatal("expected auth to be marked permanently disabled for credits")
 	}
 
@@ -758,7 +760,7 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 
 	// Once hint.UpdatedAt is older than antigravityCreditsHintRefreshInterval,
 	// maybeRefreshAntigravityCreditsHint must re-query loadCodeAssist and recover credits.
-	cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{
+	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
 		Known:           true,
 		Available:       false,
 		CreditAmount:    0,
@@ -767,7 +769,7 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 	})
 
 	exec.maybeRefreshAntigravityCreditsHint(ctx, auth, "token")
-	if value, ok := antigravityCreditsHintRefreshByID.Load(auth.ID); ok {
+	if value, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth)); ok {
 		if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
 			waitForAntigravityCreditsRefresh(t, state)
 		}
@@ -776,19 +778,19 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 	if loadCodeAssistCalls != 1 {
 		t.Fatalf("loadCodeAssist calls for expired hint = %d, want 1", loadCodeAssistCalls)
 	}
-	hint, ok := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
+	hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
 	if !ok || !hint.Known || !hint.Available {
 		t.Fatalf("credits hint after refresh = %#v (ok=%v), want Known=true Available=true", hint, ok)
 	}
 	if hint.CreditAmount != 2516 || hint.MinCreditAmount != 50 {
 		t.Fatalf("hint amounts = (%v, %v), want (2516, 50)", hint.CreditAmount, hint.MinCreditAmount)
 	}
-	if _, failed := antigravityCreditsFailureByAuth.Load(auth.ID); failed {
+	if _, failed := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); failed {
 		t.Fatal("expected permanently disabled credits state to be cleared after recovery")
 	}
 }
 
-func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCooldown(t *testing.T) {
+func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsDoNotBypassQuotaCooldown(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		mode := "execute"
 		if stream {
@@ -800,7 +802,7 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 
 			const model = "claude-sonnet-4-6"
 			var toppedUp atomic.Bool
-			var loadCodeAssistCalls atomic.Int32
+			var loadCodeAssistCalls, generateCalls atomic.Int32
 
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
@@ -819,6 +821,7 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 					return
 				}
 
+				generateCalls.Add(1)
 				hasCreditsFlag := strings.Contains(string(body), `"enabledCreditTypes":["GOOGLE_ONE_AI"]`)
 				if !hasCreditsFlag {
 					w.Header().Set("Content-Type", "application/json")
@@ -901,22 +904,26 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 				ResponseFormat: sdktranslator.FormatAntigravity,
 			}
 
-			// Step 1: Exhaust weekly quota (QUOTA_EXHAUSTED) and credits (INSUFFICIENT_G1_CREDITS_BALANCE).
+			// The caller authorizes paid usage up front. The first request is refused for insufficient balance.
 			cliproxyauth.SetAntigravityCreditsHint(authID, cliproxyauth.AntigravityCreditsHint{
-				Known:           true,
-				Available:       true,
-				CreditAmount:    100,
-				MinCreditAmount: 50,
-				UpdatedAt:       time.Now(),
+				Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 50, UpdatedAt: time.Now(),
 			}, registered.RegistrationEpoch)
-			if stream {
-				if _, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, req, opts); errStream == nil {
-					t.Fatal("initial ExecuteStream() succeeded, want 429 after quota and credits exhaustion")
+			run := func(ctx context.Context) error {
+				if stream {
+					_, errStream := manager.ExecuteStream(ctx, []string{"antigravity"}, req, opts)
+					return errStream
 				}
-			} else {
-				if _, errExec := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); errExec == nil {
-					t.Fatal("initial Execute() succeeded, want 429 after quota and credits exhaustion")
-				}
+				_, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts)
+				return errExec
+			}
+			errDenied := run(cliproxyauth.WithAntigravityCredits(context.Background()))
+			var refusal interface{ StatusCode() int }
+			if !errors.As(errDenied, &refusal) || refusal.StatusCode() != http.StatusTooManyRequests ||
+				ojson.Get(errDenied.Error(), "error.details.0.reason").String() != "INSUFFICIENT_G1_CREDITS_BALANCE" {
+				t.Fatalf("first request error = %v, want original insufficient balance denial", errDenied)
+			}
+			if got := generateCalls.Load(); got != 1 {
+				t.Fatalf("inference requests = %d, want 1", got)
 			}
 			if value, ok := antigravityCreditsHintRefreshByID.Load(refreshKey); ok {
 				if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
@@ -931,61 +938,19 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 				t.Fatalf("hint after exhaustion = %#v (ok=%v), want Known=true Available=false", hint, ok)
 			}
 
-			// Step 2: Top up credits and expire the cached hint/throttle window while model remains in 1h quota cooldown.
+			// Refresh balance independently. It may change the billing hint, not the model cooldown.
 			toppedUp.Store(true)
 			callsBeforeTopUp := loadCodeAssistCalls.Load()
-			if value, ok := antigravityCreditsHintRefreshByID.Load(refreshKey); ok {
-				if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
-					state.mu.Lock()
-					state.lastAttempt = time.Now().Add(-antigravityCreditsHintRefreshInterval - time.Second)
-					state.mu.Unlock()
-				}
+			exec.updateAntigravityCreditsBalance(context.Background(), registered, "token")
+			if loadCodeAssistCalls.Load() != callsBeforeTopUp+1 {
+				t.Fatalf("balance refresh calls = %d, want exactly one", loadCodeAssistCalls.Load()-callsBeforeTopUp)
 			}
-			cliproxyauth.SetAntigravityCreditsHint(authID, cliproxyauth.AntigravityCreditsHint{
-				Known:           true,
-				Available:       false,
-				CreditAmount:    0,
-				MinCreditAmount: 1,
-				UpdatedAt:       time.Now().Add(-antigravityCreditsHintRefreshInterval - time.Second),
-			}, registered.RegistrationEpoch)
-
-			// Step 3: Request recovers via credits fallback while model cooldown is active and triggers loadCodeAssist refresh.
-			if stream {
-				streamResult, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, req, opts)
-				if errStream != nil {
-					t.Fatalf("ExecuteStream() after top-up error = %v", errStream)
-				}
-				var streamed strings.Builder
-				for chunk := range streamResult.Chunks {
-					if chunk.Err != nil {
-						t.Fatalf("unexpected stream chunk error: %v", chunk.Err)
-					}
-					streamed.Write(chunk.Payload)
-				}
-				if !strings.Contains(streamed.String(), "recovered") {
-					t.Fatalf("ExecuteStream() payload = %s, want recovered", streamed.String())
-				}
-			} else {
-				resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, req, opts)
-				if errExec != nil {
-					t.Fatalf("Execute() after top-up error = %v", errExec)
-				}
-				if !strings.Contains(string(resp.Payload), "recovered") {
-					t.Fatalf("Execute() payload = %s, want recovered", string(resp.Payload))
-				}
+			if errRun := run(context.Background()); errRun == nil ||
+				!strings.Contains(errRun.Error(), "model_cooldown") || !strings.Contains(errRun.Error(), "Insufficient Google One AI credits balance.") {
+				t.Errorf("request during model cooldown = %v, want cooldown with original denial", errRun)
 			}
-
-			refreshValue, okRefresh := antigravityCreditsHintRefreshByID.Load(refreshKey)
-			if !okRefresh {
-				t.Fatalf("expected credits refresh state under key %q after top-up recovery", refreshKey)
-			}
-			refreshState, okState := refreshValue.(*antigravityCreditsHintRefreshState)
-			if !okState || refreshState == nil {
-				t.Fatalf("unexpected credits refresh state type %T under key %q", refreshValue, refreshKey)
-			}
-			waitForAntigravityCreditsRefresh(t, refreshState)
-			if loadCodeAssistCalls.Load() <= callsBeforeTopUp {
-				t.Fatalf("loadCodeAssist calls after top-up = %d, want > %d", loadCodeAssistCalls.Load(), callsBeforeTopUp)
+			if got := generateCalls.Load(); got != 1 {
+				t.Errorf("inference requests after top-up = %d, want no additional calls", got)
 			}
 			hint, ok = cliproxyauth.GetAntigravityCreditsHint(authID, registered.RegistrationEpoch)
 			if !ok || !hint.Known || !hint.Available || hint.CreditAmount != 2516 {

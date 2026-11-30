@@ -1279,7 +1279,7 @@ func TestAntigravityHub2360ReviewRemediationRetriesAndReadErrors(t *testing.T) {
 				if attempts.Load() != 1 || len(*sleeps) != 0 {
 					t.Fatalf("%s 402+TPU read attempts=%d sleeps=%v, want 1 attempt and 0 sleeps", mode, attempts.Load(), *sleeps)
 				}
-				if _, disabled := antigravityCreditsFailureByAuth.Load(auth.ID); !disabled {
+				if _, disabled := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !disabled {
 					t.Fatalf("%s 402+TPU read error did not permanently disable credits", mode)
 				}
 			})
@@ -1333,7 +1333,7 @@ func TestAntigravityHub2360ReviewRemediationRetriesAndReadErrors(t *testing.T) {
 				if attempts.Load() != 1 || len(*sleeps) != 0 {
 					t.Fatalf("%s 402+EOF read attempts=%d sleeps=%v, want 1 attempt and 0 sleeps", mode, attempts.Load(), *sleeps)
 				}
-				if _, disabled := antigravityCreditsFailureByAuth.Load(auth.ID); !disabled {
+				if _, disabled := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !disabled {
 					t.Fatalf("%s 402+EOF read error did not permanently disable credits", mode)
 				}
 			})
@@ -1810,7 +1810,7 @@ func TestAntigravityHub2360Round2Findings(t *testing.T) {
 			if attempts.Load() != 1 {
 				t.Fatalf("CountTokens(402+EOF) attempts = %d, want 1", attempts.Load())
 			}
-			if _, disabled := antigravityCreditsFailureByAuth.Load(auth.ID); !disabled {
+			if _, disabled := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !disabled {
 				t.Fatal("CountTokens(402+EOF) did not permanently disable credits")
 			}
 		})
@@ -1842,7 +1842,7 @@ func TestAntigravityHub2360Round2Findings(t *testing.T) {
 			if !errors.As(gotErr, &sErr) || sErr.StatusCode() != http.StatusPaymentRequired || !sErr.IsCredentialScoped() {
 				t.Fatalf("CountTokens(402) err = %#v, want statusErr 402 credentialScoped=true", gotErr)
 			}
-			if _, disabled := antigravityCreditsFailureByAuth.Load(auth.ID); !disabled {
+			if _, disabled := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !disabled {
 				t.Fatal("CountTokens(402) did not permanently disable credits")
 			}
 		})

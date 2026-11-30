@@ -56,7 +56,7 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 			},
 			Metadata: map[string]any{"refresh_token": "rt-home-svc-caps-1"},
 		}
-		targetModelID := sdkauth.AntigravityOrchestratorProModelID
+		const targetModelID = "fixture-authorized-catalog-model"
 		key := "antigravity:model-enums:v1:" + kvstore.HashKeyPart(auth.ID) + ":" + homeScope
 		payload := `{
 			"scope": "` + homeScope + `",
@@ -88,12 +88,28 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 			t.Fatalf("hydrated modelThinkingLevels[%s] = %q, want max", targetModelID, got)
 		}
 
+		for _, model := range svc.antigravityModelsForHintsWithConfig(auth, hints, &config.Config{}) {
+			if model != nil && model.ID == targetModelID {
+				t.Fatal("Home KV capability hints authorized a model without a verified descriptor")
+			}
+		}
+
+		hints.ModelIDs[sdkauth.AntigravityOrchestratorProModelID] = struct{}{}
+		hints.catalogModels = map[string]sdkauth.AntigravityCatalogModel{
+			targetModelID: {DisplayName: "Verified catalog model"},
+			sdkauth.AntigravityOrchestratorProModelID: {DisplayName: "Business catalog model"},
+		}
 		models := svc.antigravityModelsForHintsWithConfig(auth, hints, &config.Config{})
 		var dynamicModel *ModelInfo
 		for _, m := range models {
-			if m != nil && m.ID == targetModelID {
+			if m == nil {
+				continue
+			}
+			switch m.ID {
+			case targetModelID:
 				dynamicModel = m
-				break
+			case sdkauth.AntigravityOrchestratorProModelID:
+				t.Fatal("consumer credential published a business-only model")
 			}
 		}
 		if dynamicModel == nil {
@@ -303,10 +319,10 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 				wantOutcome: antigravityAICodeProbeStrictDenial,
 			},
 			{
-				name:        "http_429_plain_rate_limit_remains_transient",
+				name:        "http_429_plain_rate_limit_is_not_a_policy_denial",
 				wireStatus:  http.StatusTooManyRequests,
 				body:        `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota temporarily exhausted"}}`,
-				wantOutcome: antigravityAICodeProbeTransientError,
+				wantOutcome: antigravityAICodeProbeRateLimited,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
