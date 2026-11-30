@@ -2,10 +2,12 @@ package codex
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -112,6 +114,43 @@ func TestFileRefreshClaimSyncsDeepestExistingAncestor(t *testing.T) {
 	}
 	if _, errStat := os.Stat(filepath.Join(outer, "new")); !os.IsNotExist(errStat) {
 		t.Fatalf("failed claim left an unsynced directory behind: %v", errStat)
+	}
+}
+
+func TestFileRefreshClaimSyncsDeepestExistingAncestorConcurrently(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory fsync is unavailable on Windows")
+	}
+	outer := filepath.Join(t.TempDir(), "outer")
+	if errMkdir := os.Mkdir(outer, 0o700); errMkdir != nil {
+		t.Fatal(errMkdir)
+	}
+	lockRefreshTestDirectory(t, outer, 0o300)
+	journal := &FileRefreshJournal{Dir: filepath.Join(outer, "new", "auths")}
+	// A claim must not use another claim's unsynced directories as its boundary.
+	const claims = 8
+	for round := 0; round < 50; round++ {
+		var wg sync.WaitGroup
+		errs := make(chan error, claims)
+		for i := 0; i < claims; i++ {
+			key := strings.Repeat(string("0123456789abcdef"[i]), 64)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				claimed, errClaim := journal.RefreshClaim(context.Background(), key)
+				if claimed || errClaim == nil {
+					errs <- fmt.Errorf("concurrent claim allowed OAuth without synchronizing the directory that gained an entry: claimed=%v, error=%v", claimed, errClaim)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for errClaim := range errs {
+			t.Fatalf("round %d: %v", round, errClaim)
+		}
+		if _, errStat := os.Stat(filepath.Join(outer, "new")); !os.IsNotExist(errStat) {
+			t.Fatalf("round %d: failed claims left an unsynced directory behind: %v", round, errStat)
+		}
 	}
 }
 

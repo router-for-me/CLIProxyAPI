@@ -7,9 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 )
+
+// refreshClaimMu serializes claims. A claim treats existing directories as
+// durable, so it must not observe directories that a concurrent claim created
+// and has not yet synced or rolled back. Once Dir exists, every claim syncs Dir
+// itself, so a .codex-refresh directory created by another process is covered
+// as well.
+var refreshClaimMu sync.Mutex
 
 // FileRefreshJournal stores immutable claims outside credential JSON files so
 // watcher reloads and credential replacement cannot erase unresolved outcomes.
@@ -39,6 +47,8 @@ func (j *FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool
 	if errParent != nil {
 		return false, errParent
 	}
+	refreshClaimMu.Lock()
+	defer refreshClaimMu.Unlock()
 	existing, errExisting := existingRefreshAncestor(parent)
 	if errExisting != nil {
 		return false, errExisting
