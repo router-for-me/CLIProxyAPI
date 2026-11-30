@@ -2478,7 +2478,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		m.persistCooldownStates(context.Background())
 	}
 	if authSnapshot != nil && !result.Success && isQuotaCooldownResultError(result.Error) {
-		m.coolAccountGroupSiblings(ctx, authSnapshot, modelKey, result.CredentialScope)
+		m.coolAccountGroupSiblings(ctx, authSnapshot, modelKey, result.RouteModel, result.CredentialScope)
 	}
 	// A newly exhausted Devin credential must join the refresh schedule so
 	// quota revalidation can detect early restoration (issue #6690).
