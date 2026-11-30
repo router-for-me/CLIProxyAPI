@@ -222,3 +222,16 @@ func TestOpenAICompatKeyUsesModelNameWhenAliasEmpty(t *testing.T) {
 		t.Fatalf("expected model-name fallback, got %s/%s", key, label)
 	}
 }
+
+func TestOpenAICompatSignatureIncludesUnlistedFlag(t *testing.T) {
+	base := config.OpenAICompatibility{
+		Name:    "p",
+		BaseURL: "http://base",
+		Models:  []config.OpenAICompatibilityModel{{Name: "m", Alias: "a"}},
+	}
+	flipped := base
+	flipped.Models = []config.OpenAICompatibilityModel{{Name: "m", Alias: "a", Unlisted: true}}
+	if openAICompatSignature(base) == openAICompatSignature(flipped) {
+		t.Fatal("signature should change when unlisted flag flips")
+	}
+}
