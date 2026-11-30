@@ -857,3 +857,32 @@ func TestAntigravityCreditsClearFailureStateHomeKVConcurrentRefreshDoesNotWipeFr
 		}
 	})
 }
+
+func TestAntigravityCreditsColdScopeDoesNotSweepOtherEntries(t *testing.T) {
+	authID := t.Name()
+	previous := &cliproxyauth.Auth{ID: authID, RegistrationEpoch: 1}
+	initial := &cliproxyauth.Auth{ID: authID, RegistrationEpoch: 2}
+	replacement := &cliproxyauth.Auth{ID: authID, RegistrationEpoch: 3}
+	oldKey := newAntigravityCreditsCacheKey(authID, cliproxyauth.AntigravityCreditsScope(previous))
+	antigravityCreditsBalanceByAuth.Store(oldKey, struct{}{})
+	t.Cleanup(func() {
+		antigravityCreditsBalanceByAuth.Delete(oldKey)
+		antigravityCreditsCurrentScope.Delete(authID)
+	})
+	key, unlock, current := lockAntigravityCreditsScope(initial)
+	unlock()
+	if !current || key == oldKey {
+		t.Fatal("cold scope did not isolate differently registered credentials")
+	}
+	if _, exists := antigravityCreditsBalanceByAuth.Load(oldKey); !exists {
+		t.Fatal("initial scope performed a global sweep")
+	}
+	_, unlock, current = lockAntigravityCreditsScope(replacement)
+	unlock()
+	if !current {
+		t.Fatal("replacement scope was not accepted")
+	}
+	if _, exists := antigravityCreditsBalanceByAuth.Load(oldKey); exists {
+		t.Fatal("replacement scope did not invalidate old entries")
+	}
+}

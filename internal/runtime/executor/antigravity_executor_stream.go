@@ -27,19 +27,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
-	if helps.HasResponsesCompactionItem(req.Payload) {
-		expanded, errExpand := helps.ExpandAntigravityCompactionCapsules(req.Payload)
-		if errExpand != nil {
+	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
+		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
 			return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
-		}
-		req.Payload = expanded
-		if len(opts.OriginalRequest) > 0 {
-			expandedOrig, errOrig := helps.ExpandAntigravityCompactionCapsules(opts.OriginalRequest)
-			if errOrig == nil {
-				opts.OriginalRequest = expandedOrig
-			} else {
-				opts.OriginalRequest = expanded
-			}
 		}
 	}
 	if helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
@@ -369,6 +359,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		var translatedErrorStopped bool
 		var replayCommitted bool
 		var terminalDelivered bool
+		var nativeContinuationDelivered bool
 		var keepaliveUsageDelivered bool
 		var emittedToClient bool
 		var param any
@@ -410,7 +401,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 			}
 			if streamErr != nil {
-				if (terminalDelivered || (isKeepalive && keepaliveUsageDelivered)) && errors.Is(streamErr, context.Canceled) {
+				if (terminalDelivered || nativeContinuationDelivered || (isKeepalive && keepaliveUsageDelivered)) && errors.Is(streamErr, context.Canceled) {
 					streamUsage.Publish(ctx, reporter)
 					reporter.EnsurePublished(ctx)
 					return
@@ -795,6 +786,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					}
 					emittedToClient = true
 					legEmittedToClient = true
+					if isNativePassthrough && currentLeg == 1 && legSawContinuation && legContinuationToken != "" && !nativeContinuationDelivered {
+						// A delivered nonterminal boundary counts for usage, not replay.
+						tok, boundary := helps.ExtractAntigravityContinuationToken(chunks[i])
+						nativeContinuationDelivered = boundary && tok == legContinuationToken
+					}
 					zeroOutputGuard.MarkEmitted()
 					if chunkHasUsage {
 						keepaliveUsageDelivered = true
@@ -1144,7 +1140,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
 						contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-						if errCredits := validateAntigravityPostFinalizeCredits(ctx, contDoc, contWireDoc); errCredits != nil {
+						if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
 							streamErr = errCredits
 							stopDeliverySupport()
 							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -1209,7 +1205,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			if errScan := scanner.Err(); errScan != nil {
 				streamErr = errScan
 				if errors.Is(errScan, context.Canceled) && ctx.Err() != nil {
-					if terminalDelivered || (isKeepalive && keepaliveUsageDelivered) {
+					if terminalDelivered || nativeContinuationDelivered || (isKeepalive && keepaliveUsageDelivered) {
 						return
 					}
 					if deliveryErr, tracked := usage.WaitStreamDelivery(ctx); tracked && deliveryErr == nil {
@@ -1306,11 +1302,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 
 func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	payload := req.Payload
-	if len(payload) == 0 && len(opts.OriginalRequest) > 0 {
-		payload = opts.OriginalRequest
-	}
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(payload, baseModel)
+	payload := helps.ResponsesCompactionSourcePayload(req, opts)
+	summaryPayload := helps.PrepareAntigravityPublicCompactionSummaryPayload(payload, baseModel)
 
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,

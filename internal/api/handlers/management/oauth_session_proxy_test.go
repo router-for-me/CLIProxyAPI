@@ -599,6 +599,16 @@ func (s *proxyTestAntigravityOAuthService) FetchProjectID(ctx context.Context, a
 	return proj.ProjectID, nil
 }
 
+func (s *proxyTestAntigravityOAuthService) FetchLoginIdentity(ctx context.Context, accessToken string) (string, string, error) {
+	email, errInfo := s.FetchUserInfo(ctx, accessToken)
+	return email, "10001", errInfo
+}
+
+func (s *proxyTestAntigravityOAuthService) FetchLoginProject(ctx context.Context, accessToken string) (antigravity.LoginProject, error) {
+	id, errProject := s.FetchProjectID(ctx, accessToken)
+	return antigravity.LoginProject{ID: id}, errProject
+}
+
 func TestStartOAuthV8AntigravityAndPluginSessionProxyAndRestartPersistence(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -715,7 +725,7 @@ func TestStartOAuthV8AntigravityAndPluginSessionProxyAndRestartPersistence(t *te
 	}
 
 	// Simulate restart by synthesizing the saved Antigravity credential from disk and routing traffic
-	agPath := filepath.Join(authDir, antigravity.CredentialFileName("ag-user@example.test"))
+	agPath := filepath.Join(authDir, "antigravity-"+antigravity.LoginAccountBinding("10001")+".json")
 	agRaw, errReadAg := os.ReadFile(agPath)
 	if errReadAg != nil {
 		t.Fatalf("read saved antigravity credential: %v", errReadAg)

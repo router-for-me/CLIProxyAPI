@@ -37,10 +37,11 @@ func TestResolveAntigravityRequestBaseURL(t *testing.T) {
 		}
 	})
 
-	t.Run("custom auth file endpoint remains supported", func(t *testing.T) {
+	t.Run("credential metadata cannot override endpoint", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", "http://127.0.0.1:12345")
 		auth := &cliproxyauth.Auth{Metadata: map[string]any{"base_url": "https://enterprise.example.com/"}}
-		if got := resolveAntigravityRequestBaseURL(auth); got != "https://enterprise.example.com" {
-			t.Fatalf("base URL = %q, want custom auth file endpoint", got)
+		if got := resolveAntigravityRequestBaseURL(auth); got != "http://127.0.0.1:12345" {
+			t.Fatalf("base URL = %q, want administrator endpoint", got)
 		}
 	})
 }
@@ -53,7 +54,7 @@ func TestAntigravityLoadCodeAssistBaseURL(t *testing.T) {
 	}{
 		{"default daily", &cliproxyauth.Auth{}, antigravityBaseURLDaily},
 		{"custom attribute", &cliproxyauth.Auth{Attributes: map[string]string{"base_url": antigravityBaseURLProd + "/"}}, antigravityBaseURLProd},
-		{"custom metadata", &cliproxyauth.Auth{Metadata: map[string]any{"base_url": "https://enterprise.example.com/"}}, "https://enterprise.example.com"},
+		{"untrusted metadata", &cliproxyauth.Auth{Metadata: map[string]any{"base_url": "https://enterprise.example.com/"}}, antigravityBaseURLDaily},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := antigravityLoadCodeAssistBaseURL(tc.auth); got != tc.want {

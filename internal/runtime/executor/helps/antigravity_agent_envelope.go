@@ -971,6 +971,32 @@ func ScrubAntigravityForbiddenLabelsDoc(doc *ojson.Doc) {
 	}
 }
 
+// ValidateAntigravityRequestLabelsDoc checks the proto map<string,string> type
+// without removing, coercing, or logging any label values.
+func ValidateAntigravityRequestLabelsDoc(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	for _, path := range []string{"request.labels", "labels"} {
+		labels := doc.Get(path)
+		if !labels.Exists() || labels.Type == ojson.Null {
+			continue
+		}
+		if !labels.IsObject() {
+			return fmt.Errorf("antigravity %s must be an object of string values", path)
+		}
+		allStrings := true
+		labels.ForEach(func(_, value ojson.Result) bool {
+			allStrings = value.Type == ojson.String
+			return allStrings
+		})
+		if !allStrings {
+			return fmt.Errorf("antigravity %s values must be strings", path)
+		}
+	}
+	return nil
+}
+
 func sanitizeAntigravityAgentLabelsDoc(doc *ojson.Doc) {
 	if doc == nil {
 		return

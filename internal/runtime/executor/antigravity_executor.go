@@ -496,11 +496,15 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 	// The refresh token is preferred over the access token because it stays stable
 	// across access-token rotation. Refresh requests also run before any access token
 	// exists, so this keeps their connection in the same credential pool.
-	if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")); refresh != "" {
-		return antigravityCredentialScope("refresh:", refresh)
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, key)); refresh != "" {
+			return antigravityCredentialScope("refresh:", refresh)
+		}
 	}
-	if access := strings.TrimSpace(metaStringValue(auth.Metadata, "access_token")); access != "" {
-		return antigravityCredentialScope("token:", access)
+	for _, key := range []string{"access_token", "accessToken"} {
+		if access := strings.TrimSpace(metaStringValue(auth.Metadata, key)); access != "" {
+			return antigravityCredentialScope("token:", access)
+		}
 	}
 	return ""
 }

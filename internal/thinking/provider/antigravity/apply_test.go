@@ -335,26 +335,42 @@ func TestApplier_ClaudeEffectiveMaxTokensSnakeCase(t *testing.T) {
 		tests := []struct {
 			name string
 			body string
+			want int64
 		}{
 			{
 				name: "generationConfig_max_output_tokens_1024",
 				body: `{"request":{"generationConfig":{"max_output_tokens":1024,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":2048}}}}`,
+				want: 1024,
 			},
 			{
 				name: "generationConfig_max_output_tokens_512",
 				body: `{"request":{"generationConfig":{"max_output_tokens":512,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":2048}}}}`,
+				want: 512,
 			},
 			{
 				name: "generation_config_max_output_tokens_512",
 				body: `{"request":{"generation_config":{"max_output_tokens":512,"thinking_config":{"include_thoughts":true,"thinking_budget":2048}}}}`,
+				want: 512,
 			},
 			{
 				name: "non_numeric_maxOutputTokens_falls_back_to_numeric_max_output_tokens",
 				body: `{"request":{"generationConfig":{"maxOutputTokens":"4096","max_output_tokens":512,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":2048}}}}`,
+				want: 512,
 			},
 			{
 				name: "both_camel_and_snake_uses_smaller_limit",
 				body: `{"request":{"generationConfig":{"maxOutputTokens":4096,"max_output_tokens":1024,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":2048}}}}`,
+				want: 1024,
+			},
+			{
+				name: "snake_container_has_lower_limit",
+				body: `{"request":{"generationConfig":{"maxOutputTokens":4096,"max_output_tokens":2048},"generation_config":{"max_output_tokens":1024,"thinking_config":{"include_thoughts":true}}}}`,
+				want: 1024,
+			},
+			{
+				name: "canonical_container_has_lower_limit",
+				body: `{"request":{"generationConfig":{"max_output_tokens":512},"generation_config":{"maxOutputTokens":4096,"thinkingConfig":{"includeThoughts":true}}}}`,
+				want: 512,
 			},
 		}
 
@@ -370,8 +386,13 @@ func TestApplier_ClaudeEffectiveMaxTokensSnakeCase(t *testing.T) {
 				if tcSnake := ojson.GetBytes(out, "request.generationConfig.thinking_config"); tcSnake.Exists() {
 					t.Fatalf("expected thinking_config to be stripped, got %s; body=%s", tcSnake.Raw, out)
 				}
-				if got := ojson.GetBytes(out, "request.generationConfig.maxOutputTokens"); got.Exists() && got.Type == ojson.Number && got.Int() == int64(modelInfo.MaxCompletionTokens) {
-					t.Fatalf("unexpected default maxOutputTokens=%d injected when caller provided max_output_tokens; body=%s", got.Int(), out)
+				canonical := ojson.GetBytes(out, "request.generationConfig.maxOutputTokens")
+				alias := ojson.GetBytes(out, "request.generationConfig.max_output_tokens")
+				if canonical.Exists() == alias.Exists() || ojson.GetBytes(out, "request.generation_config").Exists() {
+					t.Fatalf("expected exactly one caller limit in the canonical container; body=%s", out)
+				}
+				if canonical.Int()+alias.Int() != tc.want {
+					t.Fatalf("expected caller limit %d rather than the fallback; body=%s", tc.want, out)
 				}
 			})
 		}
@@ -508,5 +529,25 @@ func TestApplier_AnthropicAliasModelsUseClaudeBudgetNormalization(t *testing.T) 
 				t.Fatalf("compatible model %q thinkingBudget = %d, want 2047; body=%s", modelID, got, out)
 			}
 		})
+	}
+}
+
+func TestApplierMergesGenerationConfigAliasWithoutLosingFields(t *testing.T) {
+	applier := thinking.GetProviderApplier("antigravity")
+	body := []byte(`{"request":{"generationConfig":{"temperature":0.2,"responseMimeType":"application/json"},"generation_config":{"temperature":0.8,"response_mime_type":"text/plain","max_output_tokens":500,"thinking_config":{"include_thoughts":true}}}}`)
+	out, errApply := applier.Apply(body, thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh}, gemini4NeonAntigravityModel())
+	if errApply != nil {
+		t.Fatal(errApply)
+	}
+	for path, want := range map[string]string{
+		"temperature": "0.2", "responseMimeType": "application/json", "max_output_tokens": "500",
+		"thinkingConfig.thinkingLevel": "HIGH", "thinkingConfig.includeThoughts": "true",
+	} {
+		if got := ojson.GetBytes(out, "request.generationConfig."+path).String(); got != want {
+			t.Errorf("%s = %q, want %q, payload = %s", path, got, want, out)
+		}
+	}
+	if ojson.GetBytes(out, "request.generation_config").Exists() || ojson.GetBytes(out, "request.generationConfig.response_mime_type").Exists() {
+		t.Fatalf("duplicate generation config or field alias remained: %s", out)
 	}
 }

@@ -178,9 +178,9 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 			if v.IsArray() {
 				a.appendUniqueArray(key, v, &a.citationsSeen)
 			}
-		case "citationSources":
+		case "citationSources", "citation_sources":
 			if v.IsArray() {
-				a.appendUniqueArray(key, v, &a.citationSourcesSeen)
+				a.appendUniqueArray("citationSources", v, &a.citationSourcesSeen)
 			}
 		default:
 			if v.Raw != "" && v.Type != ojson.Null {
@@ -193,19 +193,9 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	if helps.HasResponsesCompactionItem(req.Payload) {
-		expanded, errExpand := helps.ExpandAntigravityCompactionCapsules(req.Payload)
-		if errExpand != nil {
+	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
+		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
 			return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
-		}
-		req.Payload = expanded
-		if len(opts.OriginalRequest) > 0 {
-			expandedOrig, errOrig := helps.ExpandAntigravityCompactionCapsules(opts.OriginalRequest)
-			if errOrig == nil {
-				opts.OriginalRequest = expandedOrig
-			} else {
-				opts.OriginalRequest = expanded
-			}
 		}
 	}
 	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
@@ -361,7 +351,7 @@ unaryLegLoop:
 				}
 				legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
 				contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-				if errCredits := validateAntigravityPostFinalizeCredits(ctx, contDoc, contWireDoc); errCredits != nil {
+				if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
 					err = errCredits
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					return resp, err
@@ -825,11 +815,8 @@ unaryLegLoop:
 
 func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	payload := req.Payload
-	if len(payload) == 0 && len(opts.OriginalRequest) > 0 {
-		payload = opts.OriginalRequest
-	}
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(payload, baseModel)
+	payload := helps.ResponsesCompactionSourcePayload(req, opts)
+	summaryPayload := helps.PrepareAntigravityPublicCompactionSummaryPayload(payload, baseModel)
 
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,
@@ -961,6 +948,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		pendingFilterMsg  string
 		sseJSON           *helps.SSEJSONAssembler
 		accumulatedUsage  []byte
+		usedMultipleLegs  bool
 		lastValidPayload  []byte
 		currentLegPayload = requestPayload
 		nextToken         string
@@ -968,6 +956,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 claudeLegLoop:
 	for leg := 1; leg <= helps.AntigravityMaxContinuationLegs; leg++ {
 		isContinuationLeg := leg > 1
+		usedMultipleLegs = isContinuationLeg
 		if isContinuationLeg {
 			if usingAICode {
 				// ContinuationToken is supported on v1internal CCPA only; route leg 2+ to v1internal.
@@ -1001,7 +990,7 @@ claudeLegLoop:
 				}
 				legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
 				contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-				if errCredits := validateAntigravityPostFinalizeCredits(ctx, contDoc, contWireDoc); errCredits != nil {
+				if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
 					err = errCredits
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					reporter.PublishFailure(ctx, err)
@@ -1368,12 +1357,12 @@ claudeLegLoop:
 						legPendingFilterMsg = ""
 					}
 					if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(payload); blocked {
-						legPendingPayload = bytes.Clone(payload)
+						legPendingPayload = legLastPayload
 						legPendingFilterMsg = filterMsg
 						continue
 					}
 					reporter.ObserveResponseModel(payload)
-					legRawPayloads = append(legRawPayloads, bytes.Clone(payload))
+					legRawPayloads = append(legRawPayloads, legLastPayload)
 				}
 			}
 			scanErr := scanner.Err()
@@ -1463,7 +1452,7 @@ claudeLegLoop:
 		return cliproxyexecutor.Response{}, err
 	}
 	aggregatedPayload := e.convertStreamChunksToNonStream(rawPayloads)
-	if len(accumulatedUsage) > 0 {
+	if usedMultipleLegs && len(accumulatedUsage) > 0 {
 		aggregatedPayload = helps.InjectAntigravityUsageMetadata(aggregatedPayload, accumulatedUsage)
 	}
 	if !isKeepalive {
@@ -1564,6 +1553,9 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		logprobsResultRaw         string
 		logprobsResultNonEmpty    bool
 		safetyRatingsRaw          string
+		promptFeedbackRaw         string
+		candidateIndexRaw         string
+		avgLogprobsRaw            string
 		parts                     []string
 		pendingKind               string
 		pendingText               strings.Builder
@@ -1640,99 +1632,112 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 
 		root := util.GetGJSONBytesNoCopy(trimmed, "@this")
 		responseNode := root.Get("response")
-		if !responseNode.Exists() {
-			if root.Get("candidates").Exists() {
-				responseNode = root
-			} else {
-				if usageMetadataResult := root.Get("usageMetadata"); usageMetadataResult.Exists() {
-					usageRaw = usageMetadataResult.Raw
-				}
-				continue
-			}
+		if !responseNode.IsObject() {
+			responseNode = root
 		}
-		responseNodeRaw = responseNode.Raw
-		responsePartsRaw = ""
-		responsePartsIndex = -1
-
-		if traceResult := root.Get("traceId"); traceResult.Exists() && traceResult.String() != "" {
-			traceID = traceResult.String()
+		if trace := root.Get("traceId"); trace.String() != "" {
+			traceID = trace.String()
+		} else if trace := root.Get("trace_id"); trace.String() != "" {
+			traceID = trace.String()
 		}
-
 		var partsResult ojson.Result
+		var frameUsage, frameSnakeUsage, frameFallbackUsage ojson.Result
 		responseNode.ForEach(func(rk, rv ojson.Result) bool {
 			switch rk.String() {
-			case "modelVersion":
+			case "modelVersion", "model_version":
 				if rv.String() != "" {
 					modelVersion = rv.String()
 				}
-			case "responseId":
+			case "responseId", "response_id":
 				if rv.String() != "" {
 					responseID = rv.String()
 				}
-			case "usageMetadata", "cpaUsageMetadata":
-				if rk.String() == "usageMetadata" || usageRaw == "" {
-					usageRaw = rv.Raw
+			case "promptFeedback", "prompt_feedback":
+				if rv.IsObject() && (promptFeedbackRaw == "" || isNonEmptyCandidateMetadataObject(rv)) {
+					promptFeedbackRaw = rv.Raw
 				}
+			case "usageMetadata":
+				frameUsage = rv
+			case "usage_metadata":
+				frameSnakeUsage = rv
+			case "cpaUsageMetadata":
+				frameFallbackUsage = rv
 			case "candidates":
-				if rv.IsArray() {
-					cand0 := rv.Get("0")
-					if cand0.IsObject() {
-						cand0.ForEach(func(ck, cv ojson.Result) bool {
-							switch ck.String() {
-							case "finishReason":
-								if cv.String() != "" {
-									finishReason = cv.String()
-								}
-							case "safetyRatings":
-								if isNonEmptyJSONArray(cv) && cv.Raw != "" {
-									safetyRatingsRaw = cv.Raw
-								}
-							case "groundingMetadata":
-								if cv.IsObject() && cv.Raw != "" {
-									if isNonEmptyCandidateMetadataObject(cv) {
-										groundingMetadataRaw = cv.Raw
-										groundingMetadataNonEmpty = true
-									} else if !groundingMetadataNonEmpty {
-										groundingMetadataRaw = cv.Raw
-									}
-								}
-							case "citationMetadata":
-								citationMetadata.merge(cv)
-							case "logprobsResult":
-								if cv.IsObject() && cv.Raw != "" {
-									if isNonEmptyCandidateMetadataObject(cv) {
-										logprobsResultRaw = cv.Raw
-										logprobsResultNonEmpty = true
-									} else if !logprobsResultNonEmpty {
-										logprobsResultRaw = cv.Raw
-									}
-								}
-							case "content":
-								if cv.IsObject() {
-									cv.ForEach(func(ctk, ctv ojson.Result) bool {
-										switch ctk.String() {
-										case "role":
-											role = ctv.String()
-										case "parts":
-											partsResult = ctv
-											responsePartsRaw = ctv.Raw
-											responsePartsIndex = ctv.Index - responseNode.Index
-										}
-										return true
-									})
+				if cand0 := rv.Get("0"); rv.IsArray() && cand0.IsObject() {
+					// Candidate-less usage frames cannot replace the response template.
+					responseNodeRaw = responseNode.Raw
+					responsePartsRaw = ""
+					responsePartsIndex = -1
+					cand0.ForEach(func(ck, cv ojson.Result) bool {
+						switch ck.String() {
+						case "finishReason", "finish_reason":
+							if cv.String() != "" {
+								finishReason = cv.String()
+							}
+						case "index":
+							if cv.Type == ojson.Number {
+								candidateIndexRaw = cv.Raw
+							}
+						case "avgLogprobs", "avg_logprobs":
+							if cv.Type == ojson.Number {
+								avgLogprobsRaw = cv.Raw
+							}
+						case "safetyRatings", "safety_ratings":
+							if isNonEmptyJSONArray(cv) && cv.Raw != "" {
+								safetyRatingsRaw = cv.Raw
+							}
+						case "groundingMetadata", "grounding_metadata":
+							if cv.IsObject() && cv.Raw != "" {
+								if isNonEmptyCandidateMetadataObject(cv) {
+									groundingMetadataRaw = cv.Raw
+									groundingMetadataNonEmpty = true
+								} else if !groundingMetadataNonEmpty {
+									groundingMetadataRaw = cv.Raw
 								}
 							}
-							return true
-						})
-					}
+						case "citationMetadata", "citation_metadata":
+							citationMetadata.merge(cv)
+						case "logprobsResult", "logprobs_result":
+							if cv.IsObject() && cv.Raw != "" {
+								if isNonEmptyCandidateMetadataObject(cv) {
+									logprobsResultRaw = cv.Raw
+									logprobsResultNonEmpty = true
+								} else if !logprobsResultNonEmpty {
+									logprobsResultRaw = cv.Raw
+								}
+							}
+						case "content":
+							if cv.IsObject() {
+								cv.ForEach(func(ctk, ctv ojson.Result) bool {
+									switch ctk.String() {
+									case "role":
+										role = ctv.String()
+									case "parts":
+										partsResult = ctv
+										responsePartsRaw = ctv.Raw
+										responsePartsIndex = ctv.Index - responseNode.Index
+									}
+									return true
+								})
+							}
+						}
+						return true
+					})
 				}
 			}
 			return true
 		})
-		if usageRaw == "" {
-			if usageMetadataResult := root.Get("usageMetadata"); usageMetadataResult.Exists() {
-				usageRaw = usageMetadataResult.Raw
-			}
+		if !frameUsage.IsObject() && !frameSnakeUsage.IsObject() && responseNode.Index != root.Index {
+			frameUsage = root.Get("usageMetadata")
+			frameSnakeUsage = root.Get("usage_metadata")
+		}
+		switch {
+		case frameUsage.IsObject():
+			usageRaw = frameUsage.Raw
+		case frameSnakeUsage.IsObject():
+			usageRaw = frameSnakeUsage.Raw
+		case usageRaw == "" && frameFallbackUsage.IsObject():
+			usageRaw = frameFallbackUsage.Raw
 		}
 
 		if partsResult.IsArray() {
@@ -1837,6 +1842,22 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 
 	if role != "" {
 		_ = templateDoc.Set("candidates.0.content.role", role)
+	}
+	if candidateIndexRaw != "" {
+		_ = templateDoc.SetRaw("candidates.0.index", candidateIndexRaw)
+	}
+	if avgLogprobsRaw != "" {
+		_ = templateDoc.SetRaw("candidates.0.avgLogprobs", avgLogprobsRaw)
+	}
+	if promptFeedbackRaw != "" {
+		_ = templateDoc.SetRaw("promptFeedback", promptFeedbackRaw)
+	}
+	for _, alias := range []string{
+		"model_version", "response_id", "prompt_feedback", "usage_metadata",
+		"candidates.0.finish_reason", "candidates.0.avg_logprobs", "candidates.0.safety_ratings",
+		"candidates.0.grounding_metadata", "candidates.0.citation_metadata", "candidates.0.logprobs_result",
+	} {
+		_ = templateDoc.Delete(alias)
 	}
 	if finishReason != "" {
 		_ = templateDoc.Set("candidates.0.finishReason", finishReason)

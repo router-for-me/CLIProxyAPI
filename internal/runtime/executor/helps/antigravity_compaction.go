@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -233,6 +234,29 @@ func PrepareAntigravityCompactionSummaryPayload(payload []byte, modelName string
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
+	PrepareAntigravityCompactionSummaryPayloadDoc(doc, modelName)
+	return doc.Bytes()
+}
+
+// PrepareAntigravityPublicCompactionSummaryPayload excludes private reasoning
+// items from the transcript used to generate portable summary text.
+func PrepareAntigravityPublicCompactionSummaryPayload(payload []byte, modelName string) []byte {
+	doc := ojson.NewDoc(payload)
+	input := doc.Get("input")
+	if input.IsArray() {
+		items := input.Array()
+		retained := make([]string, 0, len(items))
+		for _, item := range items {
+			switch strings.TrimSpace(item.Get("type").String()) {
+			case "reasoning", "compaction":
+				continue
+			}
+			retained = append(retained, item.Raw)
+		}
+		if len(retained) != len(items) {
+			_ = doc.SetRaw("input", "["+strings.Join(retained, ",")+"]")
+		}
+	}
 	PrepareAntigravityCompactionSummaryPayloadDoc(doc, modelName)
 	return doc.Bytes()
 }
@@ -557,8 +581,8 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 // BuildAntigravityCompactionStreamChunks creates SSE frames for compaction stream response.
 func BuildAntigravityCompactionStreamChunks(modelName, capsule string, inputTokens, outputTokens, totalTokens int) [][]byte {
 	now := time.Now().Unix()
-	responseID := fmt.Sprintf("resp_ag_compact_%d", time.Now().UnixNano())
-	itemID := fmt.Sprintf("cmp_ag_compact_%d", time.Now().UnixNano())
+	responseID := antigravityCompactionResponseIDPrefix + uuid.NewString()
+	itemID := antigravityCompactionItemIDPrefix + uuid.NewString()
 
 	itemInProgressDoc := ojson.NewDocString(`{"type":"compaction","status":"in_progress"}`)
 	_ = itemInProgressDoc.Set("id", itemID)
@@ -626,8 +650,8 @@ func BuildAntigravityCompactionStreamChunks(modelName, capsule string, inputToke
 // BuildAntigravityCompactionResponse creates JSON response for non-stream response.compaction.
 func BuildAntigravityCompactionResponse(modelName, capsule string, inputTokens, outputTokens, totalTokens int) []byte {
 	now := time.Now().Unix()
-	responseID := fmt.Sprintf("resp_ag_compact_%d", time.Now().UnixNano())
-	itemID := fmt.Sprintf("cmp_ag_compact_%d", time.Now().UnixNano())
+	responseID := antigravityCompactionResponseIDPrefix + uuid.NewString()
+	itemID := antigravityCompactionItemIDPrefix + uuid.NewString()
 
 	itemDoc := ojson.NewDocString(`{"type":"compaction","status":"completed"}`)
 	_ = itemDoc.Set("id", itemID)

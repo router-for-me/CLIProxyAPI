@@ -113,7 +113,7 @@ func TestAntigravityArrayWrappedRPCErrorsParsed(t *testing.T) {
 		if sErr.RetryAfter() == nil || *sErr.RetryAfter() != 120*time.Second {
 			t.Fatalf("RetryAfter() = %v, want 120s", sErr.RetryAfter())
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 			t.Fatal("expected INSUFFICIENT_G1_CREDITS_BALANCE in array-wrapped HTTP 200 in-band 429 to mark credits permanently disabled")
 		}
 	})

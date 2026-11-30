@@ -261,11 +261,11 @@ func TestAntigravityApplyDoc_GenerationConfigSnakeCaseContainers(t *testing.T) {
 		if include := ojson.GetBytes(out, "request.generationConfig.thinkingConfig.includeThoughts"); !include.Exists() || include.Bool() {
 			t.Fatalf("includeThoughts = %s, want false; body=%s", include.Raw, out)
 		}
-		if ojson.GetBytes(out, "request.generation_config.thinkingConfig").Exists() {
-			t.Fatalf("expected request.generation_config.thinkingConfig to be deleted; body=%s", out)
+		if ojson.GetBytes(out, "request.generation_config").Exists() {
+			t.Fatalf("expected duplicate generation config container to be removed; body=%s", out)
 		}
-		if !ojson.GetBytes(out, "request.generation_config.temperature").Exists() {
-			t.Fatalf("expected request.generation_config.temperature to be preserved; body=%s", out)
+		if temperature := ojson.GetBytes(out, "request.generationConfig.temperature"); temperature.Type != ojson.Number || temperature.Float() != 0.5 {
+			t.Fatalf("expected temperature to be preserved in the canonical container; body=%s", out)
 		}
 	})
 

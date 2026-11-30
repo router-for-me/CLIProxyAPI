@@ -1168,15 +1168,15 @@ func TestParseAICodeConfigAndLicensesRejectMalformedContainers(t *testing.T) {
 		})
 	}
 
-	// Null, absent, empty, and all-disabled catalogs remain valid.
-	if cfg, ok := ParseAICodeConfig([]byte(`{"experimentConfig":null,"availableModels":null,"availableExperiences":[],"agySurfaceConfig":null}`)); !ok || cfg == nil {
-		t.Fatalf("ParseAICodeConfig(nulls/empty) = (%+v, %v), want valid", cfg, ok)
+	// Empty successful responses do not replace a verified catalog.
+	if cfg, ok := ParseAICodeConfig([]byte(`{"experimentConfig":null,"availableModels":null,"availableExperiences":[],"agySurfaceConfig":null}`)); ok || cfg != nil {
+		t.Fatalf("ParseAICodeConfig(nulls/empty) = (%+v, %v), want invalid", cfg, ok)
 	}
 	if cfg, ok := ParseAICodeConfig([]byte(`{"availableExperiences":[{"name":"x","model":null,"disabled":true,"surfaceConfig":null}],"availableModels":[{"modelId":"m","disabled":true}]}`)); !ok || cfg == nil {
 		t.Fatalf("ParseAICodeConfig(all-disabled/null fields) = (%+v, %v), want valid", cfg, ok)
 	}
-	if lic, ok := ParseAICodeLicenses([]byte(`{"licenses":null}`)); !ok || lic == nil {
-		t.Fatalf("ParseAICodeLicenses(null) = (%+v, %v), want valid", lic, ok)
+	if lic, ok := ParseAICodeLicenses([]byte(`{"licenses":null}`)); ok || lic != nil {
+		t.Fatalf("ParseAICodeLicenses(null) = (%+v, %v), want invalid", lic, ok)
 	}
 }
 

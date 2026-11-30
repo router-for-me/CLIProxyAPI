@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -104,6 +105,7 @@ func TestAntigravityModelSelectionAppliesDeprecatedReroute(t *testing.T) {
 	}
 
 	t.Run("persisted_metadata_fallback_reroutes_before_live_probe", func(t *testing.T) {
+		t.Setenv("USE_AICODE", "")
 		auth := newIssue7882Auth("dep-persisted-fallback", sdkauth.AntigravityModelBaseURLDaily)
 		auth.Metadata[sdkauth.AntigravityPersistedHintsMetaKey] = sdkauth.BuildPersistedAntigravityCapabilityHints(
 			"project-1",
@@ -119,6 +121,8 @@ func TestAntigravityModelSelectionAppliesDeprecatedReroute(t *testing.T) {
 					"claude-4.6": "MODEL_PLACEHOLDER_M660",
 				},
 				GrantFingerprint: cliproxyauth.AntigravityAuthGrantFingerprint(auth),
+				RouteFingerprint: sdkauth.AntigravityCapabilityRouteFingerprint("", sdkauth.AntigravityUserAgent()),
+				ExpiresAt:        time.Now().Add(time.Hour),
 			},
 		)
 

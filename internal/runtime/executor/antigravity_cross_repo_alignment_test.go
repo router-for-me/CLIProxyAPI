@@ -235,11 +235,12 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 				wantCooldown: false,
 			},
 			{
-				name:         "http_200_rpc_400_scope_insufficient_sets_scope_cooldown",
+				name:         "http_200_rpc_400_scope_message_does_not_prove_a_scope_error",
 				wireStatus:   http.StatusOK,
 				body:         `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
-				wantScopeErr: true,
-				wantCooldown: true,
+				wantHTTPCode: http.StatusBadRequest,
+				wantScopeErr: false,
+				wantCooldown: false,
 			},
 			{
 				name:         "http_200_rpc_scope_insufficient_sets_scope_cooldown",

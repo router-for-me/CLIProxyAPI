@@ -206,3 +206,30 @@ func TestAntigravityBuildRequestPreservesNewV1InternalSchemaFields(t *testing.T)
 		t.Fatalf("preambleConfig stripped from outbound payload: %s", payload)
 	}
 }
+
+func TestAntigravityAggregatePreservesCandidateWithTrailingUsage(t *testing.T) {
+	executor := NewAntigravityExecutor(nil)
+	result := executor.convertStreamChunksToNonStream([][]byte{
+		[]byte(`{"response":{"candidates":[{"index":3,"content":{"role":"model","parts":[{"text":"answer"}]},"safety_ratings":[{"category":"HARM_CATEGORY_HARASSMENT"}],"citation_metadata":{"citation_sources":[{"uri":"https://example.org"}]},"grounding_metadata":{"webSearchQueries":["example"]},"logprobs_result":{"chosenCandidates":[{"token":"answer"}]},"avg_logprobs":-0.5}],"prompt_feedback":{"blockReasonMessage":"feedback"}}}`),
+		[]byte(`{"response":{"candidates":[{"finish_reason":"STOP"}]}}`),
+		[]byte(`{"response":{"candidates":[],"usage_metadata":{"total_token_count":19}},"trace_id":"trailing-trace"}`),
+		[]byte(`{"usage_metadata":{"total_token_count":20}}`),
+	})
+	for path, want := range map[string]string{
+		"response.candidates.0.index":                                   "3",
+		"response.candidates.0.finishReason":                            "STOP",
+		"response.candidates.0.content.parts.0.text":                    "answer",
+		"response.candidates.0.safetyRatings.0.category":                "HARM_CATEGORY_HARASSMENT",
+		"response.candidates.0.citationMetadata.citationSources.0.uri":  "https://example.org",
+		"response.candidates.0.groundingMetadata.webSearchQueries.0":    "example",
+		"response.candidates.0.logprobsResult.chosenCandidates.0.token": "answer",
+		"response.candidates.0.avgLogprobs":                             "-0.5",
+		"response.promptFeedback.blockReasonMessage":                    "feedback",
+		"response.usageMetadata.total_token_count":                      "20",
+		"traceId": "trailing-trace",
+	} {
+		if got := ojson.GetBytes(result, path).String(); got != want {
+			t.Errorf("%s = %q, want %q; response = %s", path, got, want, result)
+		}
+	}
+}

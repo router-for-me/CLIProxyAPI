@@ -3175,9 +3175,20 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	}
 }
 
-// peekBoundAuthForRequest returns the currently bound auth ID without refreshing
-// TTL or altering LRU recency.
+// peekBoundAuthForRequest observes only real credential bindings.
 func (s *SessionAffinitySelector) peekBoundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
+	authID, _ := s.peekRequestBinding(providers, model, opts)
+	return authID, authID != ""
+}
+
+func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
+	return s.peekBoundAuthForRequest(providers, model, opts)
+}
+
+// peekRequestBinding does not mutate caches or request metadata. A pending
+// binding is present but has no credential; strict callers must not treat it as
+// permission to fall back to an unbound pool.
+func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -3190,27 +3201,25 @@ func (s *SessionAffinitySelector) peekBoundAuthForRequest(providers []string, mo
 			candidateProviders = append(candidateProviders, p)
 		}
 	}
+	credential := func(authID string) string {
+		if isRealHomeBoundAuthID(authID) {
+			return authID
+		}
+		return ""
+	}
 
-	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	if explicitID == "" && s.matcher != nil {
+	info, _ := cliproxysession.ExtractSessionInfo(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, opts.OriginalRequest)
+	if primaryID == "" && s.matcher != nil {
 		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
-		if len(turns) > 0 {
-			fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
-			if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
-				var bestMatch cliproxysession.MerklePrefixMatch
-				var hasBest bool
-				for _, candProvider := range candidateProviders {
-					if namespace := lcpAffinityNamespace(candProvider, model, opts.Metadata); namespace != "" {
-						if match, ok := s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); ok && !match.IsFork && match.AuthID != "" && match.AuthID != "home-pending" {
-							if !hasBest || preferAntigravityLCPMatch(bestMatch, match) {
-								bestMatch = match
-								hasBest = true
-							}
-						}
+		fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
+		if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
+			for _, provider := range candidateProviders {
+				if namespace := lcpAffinityNamespace(provider, model, opts.Metadata); namespace != "" {
+					match, ok := s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+					if ok && !match.IsFork && match.AuthID != "" {
+						return credential(match.AuthID), true
 					}
-				}
-				if hasBest {
-					return bestMatch.AuthID, true
 				}
 			}
 		}
@@ -3219,132 +3228,44 @@ func (s *SessionAffinitySelector) peekBoundAuthForRequest(providers []string, mo
 	if s.cache == nil {
 		return "", false
 	}
-	primaryID, fallbackID := explicitID, explicitFallbackID
 	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		primaryID, fallbackID = extractImplicitSessionIDs(opts.OriginalRequest, opts.Metadata)
 	}
-	if primaryID != "" {
-		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
-	}
-	if fallbackID != "" {
-		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	}
-	if primaryID == "" && fallbackID == "" && len(explicitAliasIDs) == 0 {
-		return "", false
-	}
-	providerSet := make(map[string]struct{}, len(providers))
-	for _, p := range providers {
-		if cp := canonicalSchedulingProvider(p); cp != "" && cp != "mixed" {
-			providerSet[cp] = struct{}{}
-		}
+	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+	var agProviders map[string]struct{}
+	if hasAntigravityProvider(providers) {
+		agProviders = map[string]struct{}{"antigravity": {}}
 	}
 	checkID := func(id string) (string, bool) {
 		if id == "" {
 			return "", false
 		}
-		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + id + "::" + modelKey); ok && authID != "" {
-				return authID, true
+		for _, provider := range candidateProviders {
+			if _, _, authID, _, ok := s.cache.PeekWithBinding(provider + "::" + id + "::" + modelKey); ok && authID != "" {
+				return credential(authID), true
 			}
 		}
-		if len(providerSet) > 0 {
-			if authID := s.cache.latestSessionAuth(id, providerSet); authID != "" {
-				return authID, true
-			}
+		if authID := s.cache.latestSessionAuth(id, agProviders); authID != "" {
+			return credential(authID), true
 		}
 		return "", false
 	}
-	if authID, ok := checkID(primaryID); ok {
+	if authID, present := checkID(primaryID); present {
 		return authID, true
 	}
-	for _, rawAlias := range explicitAliasIDs {
-		if authID, ok := checkID(cliproxysession.BoundSessionIdentity(rawAlias)); ok {
+	for _, alias := range aliases {
+		alias = cliproxysession.BoundSessionIdentity(alias)
+		if alias == primaryID || alias == fallbackID {
+			continue
+		}
+		if authID, present := checkID(alias); present {
 			return authID, true
 		}
 	}
-	if fallbackID != "" && fallbackID != primaryID {
-		if authID, ok := checkID(fallbackID); ok {
-			return authID, true
-		}
-	}
-	return "", false
-}
-
-func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
-	if s == nil {
-		return "", false
-	}
-	modelKey := canonicalModelKey(model)
-	candidateProviders := make([]string, 0, len(providers)+1)
-	candidateProviders = append(candidateProviders, "mixed")
-	for _, p := range providers {
-		p = strings.TrimSpace(p)
-		if p != "" && p != "mixed" {
-			candidateProviders = append(candidateProviders, p)
-		}
-	}
-
-	explicitID, explicitFallbackID := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	if explicitID == "" && s.matcher != nil {
-		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
-		if len(turns) > 0 {
-			fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
-			if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
-				for _, candProvider := range candidateProviders {
-					if namespace := lcpAffinityNamespace(candProvider, model, opts.Metadata); namespace != "" {
-						if match, ok := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); ok && !match.IsFork && match.AuthID != "" {
-							return match.AuthID, true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if s.cache == nil {
-		return "", false
-	}
-	primaryID, fallbackID := explicitID, explicitFallbackID
-	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	}
-	if primaryID != "" {
-		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
-	}
-	if fallbackID != "" {
-		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	}
-	isFork := false
-	if opts.Metadata != nil {
-		if forkFlag, ok := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); ok && forkFlag {
-			isFork = true
-		}
-	}
-	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
-
-	if primaryID != "" {
-		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + primaryID + "::" + modelKey); ok && authID != "" {
-				return authID, true
-			}
-		}
-		if hasAntigravityProvider(providers) {
-			if authID := s.cache.latestSessionAuth(primaryID, map[string]struct{}{"antigravity": {}}); authID != "" {
-				return authID, true
-			}
-		}
-	}
-	if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
-		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + fallbackID + "::" + modelKey); ok && authID != "" {
-				return authID, true
-			}
-		}
-		if hasAntigravityProvider(providers) {
-			if authID := s.cache.latestSessionAuth(fallbackID, map[string]struct{}{"antigravity": {}}); authID != "" {
-				return authID, true
-			}
-		}
+	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+	if !isFork && !info.IsFork && fallbackID != primaryID && (!isSubagentSession(primaryID, fallbackID) || s.subagentAffinity) {
+		return checkID(fallbackID)
 	}
 	return "", false
 }
@@ -3454,6 +3375,13 @@ func extractExplicitSessionIDsWithAliases(headers http.Header, payload []byte, m
 			metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = info.ParentSessionID
 		}
 	}
+	return explicitSessionIDsFromInfo(info, payload)
+}
+
+func explicitSessionIDsFromInfo(info cliproxysession.SessionInfo, payload []byte) (string, string, []string) {
+	if info.SessionID == "" || info.ClientType == "lcp" {
+		return "", "", nil
+	}
 	fallback := info.ParentSessionID
 	if fallback == "" && strings.HasPrefix(info.SessionID, "pck:") && len(payload) > 0 {
 		fallback = extractConversationAlias(payload)
@@ -3468,6 +3396,10 @@ func extractSessionIDs(headers http.Header, payload []byte, metadata map[string]
 	if primaryID, fallbackID := extractExplicitSessionIDs(headers, payload, metadata); primaryID != "" {
 		return primaryID, fallbackID
 	}
+	return extractImplicitSessionIDs(payload, metadata)
+}
+
+func extractImplicitSessionIDs(payload []byte, metadata map[string]any) (string, string) {
 	if derivedID := normalizedSessionCandidate(cliproxysession.DerivedID(metadata)); derivedID != "" {
 		return "derived:" + derivedID, ""
 	}

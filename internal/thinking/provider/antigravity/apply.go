@@ -196,20 +196,58 @@ func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingC
 
 func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
-	deletedSnakeGenConfig := false
-	for _, path := range []string{
-		"request.generation_config.thinkingConfig",
-		"request.generation_config.thinking_config",
-	} {
-		if doc.Get(path).Exists() && util.DeleteJSONDocIfExists(doc, path) == nil {
-			deletedSnakeGenConfig = true
+	const canonical = "request.generationConfig"
+	const alias = "request.generation_config"
+	const maxOutputTokens = canonical + ".maxOutputTokens"
+	const snakeMaxOutputTokens = canonical + ".max_output_tokens"
+	if current, alternate := doc.Get(maxOutputTokens), doc.Get(snakeMaxOutputTokens); current.Exists() && alternate.Exists() {
+		if stricterAntigravityMaxTokens(alternate, current) {
+			_ = doc.SetRaw(maxOutputTokens, alternate.Raw)
 		}
+		_ = util.DeleteJSONDocIfExists(doc, snakeMaxOutputTokens)
 	}
-	if deletedSnakeGenConfig {
-		if gc := doc.Get("request.generation_config"); gc.Exists() && gc.IsObject() && len(gc.Map()) == 0 {
-			_ = util.DeleteJSONDocIfExists(doc, "request.generation_config")
+	snake := doc.Get(alias)
+	if !snake.Exists() {
+		return
+	}
+	if snake.IsObject() {
+		// Keep non-thinking siblings and prefer the canonical container when
+		// both spellings supply the same proto field.
+		protoKey := func(key string) string {
+			return strings.ReplaceAll(strings.ToLower(key), "_", "")
 		}
+		seen := make(map[string]string)
+		if current := doc.Get(canonical); current.IsObject() {
+			current.ForEach(func(key, _ ojson.Result) bool {
+				seen[protoKey(key.String())] = key.String()
+				return true
+			})
+		}
+		snake.ForEach(func(key, value ojson.Result) bool {
+			normalized := protoKey(key.String())
+			if normalized == "thinkingconfig" {
+				return true
+			}
+			existing, duplicate := seen[normalized]
+			if !duplicate {
+				_ = doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw)
+				seen[normalized] = key.String()
+			} else if normalized == "maxoutputtokens" {
+				path := canonical + "." + ojson.Escape(existing)
+				if stricterAntigravityMaxTokens(value, doc.Get(path)) {
+					_ = doc.SetRaw(path, value.Raw)
+				}
+			}
+			return true
+		})
 	}
+	_ = util.DeleteJSONDocIfExists(doc, alias)
+}
+
+// stricterAntigravityMaxTokens prefers the lower positive caller limit.
+func stricterAntigravityMaxTokens(candidate, current ojson.Result) bool {
+	return candidate.Type == ojson.Number && candidate.Int() > 0 &&
+		(current.Type != ojson.Number || current.Int() <= 0 || candidate.Int() < current.Int())
 }
 
 func extractAntigravityIncludeThoughtsDoc(doc *ojson.Doc) (bool, bool) {

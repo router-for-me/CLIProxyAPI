@@ -199,3 +199,52 @@ func TestFindAllAntigravityCreditsCandidateAuths_HomeKVUnavailableReturnsError(t
 		t.Fatalf("error = %v, want home kv store unavailable", errCandidates)
 	}
 }
+
+func TestCreditsCandidatesDoNotSwitchFromAttemptedCredential(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	const original, other = "credits-test-original", "credits-test-other"
+	reg := registry.GetGlobalRegistry()
+	for _, id := range []string{original, other} {
+		reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	m := &Manager{
+		auths: map[string]*Auth{
+			original: {ID: original, Provider: "antigravity"},
+			other:    {ID: other, Provider: "antigravity"},
+		},
+		executors: map[string]ProviderExecutor{"antigravity": schedulerTestExecutor{}},
+	}
+	for _, tc := range []struct {
+		name     string
+		attempts []string
+		refused  bool
+		want     string
+	}{
+		{name: "no original"},
+		{name: "one original", attempts: []string{original}, want: original},
+		{name: "original refused", attempts: []string{original}, refused: true},
+		{name: "ambiguous original", attempts: []string{original, other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withRequestAttemptedAuths(withRequestRefusedAuths(t.Context()))
+			for _, id := range tc.attempts {
+				recordRequestAttemptedAuth(ctx, id)
+			}
+			if tc.refused {
+				recordRequestRefusedAuth(ctx, original)
+			}
+			got, errCandidates := m.findAllAntigravityCreditsCandidateAuths(ctx, model, cliproxyexecutor.Options{})
+			if errCandidates != nil {
+				t.Fatal(errCandidates)
+			}
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("got %d candidates, want none", len(got))
+				}
+			} else if len(got) != 1 || got[0].auth.ID != tc.want {
+				t.Fatalf("candidates = %+v, want only %s", got, tc.want)
+			}
+		})
+	}
+}

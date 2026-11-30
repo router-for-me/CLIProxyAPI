@@ -18,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -1704,12 +1705,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	var authSnapshot *Auth
 	cooldownStateChanged := false
 	scheduleUnauthorizedRefresh := false
+	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
-	rejectsToken := !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
+	rejectsToken := !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized && result.Error.Code != antigravityTerminalOAuthGrantCode)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
 
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
@@ -2417,6 +2419,21 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 
+		if !result.Success && result.Error != nil && result.Error.Code == antigravityTerminalOAuthGrantCode &&
+			strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && authHasRefreshCredential(auth) {
+			terminalAntigravityGrant = true
+			auth.RequiresSignIn = true
+			auth.RenewalVerified = false
+			auth.LastRenewalVerifiedAt = time.Time{}
+			auth.RefreshError = cloneError(result.Error)
+			auth.NextRefreshAfter = time.Time{}
+			recordRejectedRefreshTokens(auth, result.Error)
+			if auth.RenewalEventAt.IsZero() {
+				auth.RenewalEventAt = now
+			}
+			m.notifyAuthChangeLocked(auth.ID)
+		}
+
 		if rejectsToken {
 			tokenToReject := result.AccessToken
 			if tokenToReject == "" {
@@ -2464,7 +2481,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	m.mu.Unlock()
 	releaseMutation()
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
@@ -2482,7 +2499,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if authSnapshot != nil {
 		if _, due := devinQuotaRevalidateAt(authSnapshot, now); due {
 			m.queueRefreshReschedule(result.AuthID)
-		} else if scheduleUnauthorizedRefresh {
+		} else if scheduleUnauthorizedRefresh || terminalAntigravityGrant {
 			m.queueRefreshReschedule(result.AuthID)
 		} else if wasTOSSkippedBefore || m.shouldSkipAntigravityTOSRefresh(authSnapshot) {
 			m.queueRefreshReschedule(result.AuthID)
@@ -3332,6 +3349,9 @@ func resultErrorFromError(err error) *Error {
 	if err == nil {
 		return nil
 	}
+	if terminal, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
+		return &Error{Code: antigravityTerminalOAuthGrantCode, Message: terminal.Error(), HTTPStatus: http.StatusUnauthorized}
+	}
 	if _, rejected := errors.AsType[antigravityTargetRejectedError](err); rejected {
 		return &Error{Code: antigravityTargetRejectedCode, Message: err.Error(), HTTPStatus: statusCodeFromError(err)}
 	}
@@ -3428,8 +3448,13 @@ func isUnclassifiedUnauthorizedResultError(err *Error) bool {
 }
 
 func shouldSkipCredentialCooldown(err *Error) bool {
-	if err != nil && err.Code == ErrorCodeForceCooldown {
-		return false
+	if err != nil {
+		switch err.Code {
+		case ErrorCodeForceCooldown:
+			return false
+		case antigravityTerminalOAuthGrantCode:
+			return true
+		}
 	}
 	return isRequestScopedResultError(err) ||
 		isConnectionLifecycleResultError(err) ||
@@ -3766,6 +3791,8 @@ func isTerminalRefreshGrantMessage(message string) bool {
 	return false
 }
 
+const antigravityTerminalOAuthGrantCode = "antigravity_terminal_oauth_grant"
+
 func isTerminalRefreshError(auth *Auth, err error) bool {
 	if err == nil || codex.IsRefreshPreSendError(err) {
 		return false
@@ -3777,6 +3804,10 @@ func isTerminalRefreshError(auth *Auth, err error) bool {
 	if errors.As(err, &partErr) && partErr != nil {
 		return isTerminalRefreshError(auth, partErr.OuterRefreshError()) ||
 			isTerminalRefreshError(auth, partErr.SIWCRefreshError())
+	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		_, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](err)
+		return terminal || statusCodeFromError(err) == http.StatusUnauthorized
 	}
 	var authErr *Error
 	if errors.As(err, &authErr) && authErr != nil && isTerminalRefreshGrantMessage(authErr.Code) {
@@ -3845,6 +3876,9 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 	}
 	terminal := isTerminalRefreshError(auth, err)
 	code := terminalRefreshErrorCode(raw, statusCode)
+	if _, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
+		code = antigravityTerminalOAuthGrantCode
+	}
 	var existingAuthErr *Error
 	if errors.As(err, &existingAuthErr) && existingAuthErr != nil && isKnownSafeOAuthErrorCode(existingAuthErr.Code) {
 		code = strings.ToLower(strings.TrimSpace(existingAuthErr.Code))

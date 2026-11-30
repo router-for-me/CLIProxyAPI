@@ -568,7 +568,7 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				wantPresent: false,
 			},
 			{
-				name:        "consumer_on_custom_non_google_proxy_preserves_X_Goog_User_Project",
+				name:        "consumer_on_configured_proxy_preserves_X_Goog_User_Project",
 				mode:        config.AntigravityAICodeEndpointModeV1Internal,
 				authMode:    "",
 				baseURL:     "https://proxy.example.com",
@@ -604,15 +604,15 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				})
 				auth := makePaidAuth("f11-" + tc.name)
 				auth.Metadata["auth_mode"] = tc.authMode
-				auth.Metadata["base_url"] = tc.baseURL
 				if tc.mode == config.AntigravityAICodeEndpointModeV1Alpha {
 					auth.Attributes = map[string]string{
-						"aicode_base_url":            tc.baseURL,
+						"base_url":                   tc.baseURL,
 						"header:X-Goog-User-Project": "custom-forced-proj",
 						"quota_project":              "quota-proj-1",
 					}
 				} else {
 					auth.Attributes = map[string]string{
+						"base_url":                   tc.baseURL,
 						"header:X-Goog-User-Project": "custom-forced-proj",
 						"quota_project":              "quota-proj-1",
 					}

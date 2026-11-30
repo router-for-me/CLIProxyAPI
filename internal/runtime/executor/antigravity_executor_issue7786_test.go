@@ -162,7 +162,7 @@ func TestAntigravityIssue7786_CountTokensEnforcesShortCooldownAtEntry(t *testing
 		t.Cleanup(resetAntigravityCreditsRetryState)
 
 		auth := newIssue7786TestAuth("issue7786-cooldown-no-credits-bypass")
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
 			Known:           true,
 			Available:       true,
 			CreditAmount:    100,
@@ -170,7 +170,7 @@ func TestAntigravityIssue7786_CountTokensEnforcesShortCooldownAtEntry(t *testing
 			UpdatedAt:       time.Now(),
 		})
 		t.Cleanup(func() {
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 		if errMark := markAntigravityShortCooldownRequired(context.Background(), auth, "claude-sonnet-4-6", time.Now(), 30*time.Second); errMark != nil {
 			t.Fatalf("markAntigravityShortCooldownRequired() error = %v", errMark)
@@ -374,7 +374,7 @@ func TestAntigravityIssue7786_CountTokens429Bookkeeping(t *testing.T) {
 		}
 		exec := NewAntigravityExecutor(cfg)
 		auth := newIssue7786TestAuth("issue7786-429-credits-consistent")
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
 			Known:           true,
 			Available:       true,
 			CreditAmount:    100,
@@ -382,7 +382,7 @@ func TestAntigravityIssue7786_CountTokens429Bookkeeping(t *testing.T) {
 			UpdatedAt:       time.Now(),
 		})
 		t.Cleanup(func() {
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 			closeAntigravityAuthIdleTransports(auth)
 		})
 
@@ -409,10 +409,10 @@ func TestAntigravityIssue7786_CountTokens429Bookkeeping(t *testing.T) {
 		if antigravityTransports.Contains(issue7753TransportKey(cfg, auth)) {
 			t.Fatal("expected idle transports for auth to be evicted on 429")
 		}
-		if _, failed := antigravityCreditsFailureByAuth.Load(auth.ID); failed {
+		if _, failed := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); failed {
 			t.Fatal("expected credits failure state not to be marked when countTokens did not request credits")
 		}
-		hint, okHint := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
+		hint, okHint := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
 		if !okHint || !hint.Known || !hint.Available {
 			t.Fatalf("credits hint = %#v (ok=%v), want Known=true Available=true unchanged", hint, okHint)
 		}

@@ -1962,8 +1962,8 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return 0, false
 		}
-		if boundAuthID, okBound := affinity.boundAuthForRequest(providers, model, opts); okBound {
-			if pinnedAuthID != "" && pinnedAuthID != boundAuthID {
+		if boundAuthID, present := affinity.peekRequestBinding(providers, model, opts); present {
+			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
 				return 0, false
 			}
 			if shouldRebindSessionAffinityOnError(resultErrorFromError(err)) {

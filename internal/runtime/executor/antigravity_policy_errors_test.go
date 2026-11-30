@@ -48,6 +48,65 @@ func (h *safetySignalLogHook) messages() []string {
 	return out
 }
 
+func TestAntigravityStopReasonTextIsNotAPolicyDenial(t *testing.T) {
+	const text = "Describe StopReason == 0xb and finishReason == 11."
+	const requestBody = `{"request":{"contents":[{"role":"user","parts":[{"text":"` + text + `"}]}]}}`
+	const responseBody = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"` + text + `"}]},"finishReason":"STOP"}]}}`
+	for _, mode := range []string{"unary", "stream"} {
+		t.Run(mode, func(t *testing.T) {
+			stream := mode == "stream"
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil || !bytes.Contains(body, []byte(text)) {
+					http.Error(w, "mock did not receive the ordinary user text", http.StatusBadRequest)
+					return
+				}
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: "+responseBody+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, responseBody)
+			}))
+			t.Cleanup(server.Close)
+			auth := newIssue7882Auth(t.Name(), server.URL)
+			t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+			exec := NewAntigravityExecutor(&config.Config{})
+			req := cliproxyexecutor.Request{Model: "gemini-4-argon", Payload: []byte(requestBody)}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatAntigravity,
+				ResponseFormat: sdktranslator.FormatAntigravity,
+				Stream:         stream,
+			}
+			var out strings.Builder
+			if stream {
+				res, errStream := exec.ExecuteStream(t.Context(), auth, req, opts)
+				if errStream != nil {
+					t.Fatalf("ordinary text caused a stream error: %v", errStream)
+				}
+				for chunk := range res.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("ordinary text caused a chunk error: %v", chunk.Err)
+					}
+					out.Write(chunk.Payload)
+				}
+			} else {
+				res, errExec := exec.Execute(t.Context(), auth, req, opts)
+				if errExec != nil {
+					t.Fatalf("ordinary text caused a unary error: %v", errExec)
+				}
+				out.Write(res.Payload)
+			}
+			if calls.Load() != 1 || !strings.Contains(out.String(), text) {
+				t.Fatalf("got %d upstream calls and payload %q, want one call preserving ordinary text", calls.Load(), out.String())
+			}
+		})
+	}
+}
+
 func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 	t.Run("decideAntigravity429WithHeaders classifies all 4 new quota codes in object and array forms", func(t *testing.T) {
 		quotaReasons := []string{
@@ -1332,7 +1391,7 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		auth := newIssue7882Auth("prepaid-exhausted-credits", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 
 		_, errExec := exec.Execute(cliproxyauth.WithAntigravityCredits(context.Background()), auth, cliproxyexecutor.Request{
@@ -1346,7 +1405,7 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests || !sErr.IsCredentialScoped() {
 			t.Fatalf("Execute(PREPAID_BALANCE_EXHAUSTED) err = %#v, want 429 credentialScoped=true", errExec)
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 			t.Fatal("expected PREPAID_BALANCE_EXHAUSTED under credits mode to permanently disable credits")
 		}
 	})
@@ -1383,7 +1442,7 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		authDirect := newIssue7882Auth("pay402-a-direct", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(authDirect)
-			cliproxyauth.SetAntigravityCreditsHint(authDirect.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(authDirect, cliproxyauth.AntigravityCreditsHint{})
 		})
 		_, errDirect := exec.Execute(cliproxyauth.WithAntigravityCredits(context.Background()), authDirect, cliproxyexecutor.Request{
 			Model:   "gemini-4-argon",
@@ -1399,7 +1458,7 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		if attemptsA.Load() != 1 || len(*sleeps) != 0 {
 			t.Fatalf("Execute(402) attempts=%d sleeps=%v, want 1 attempt and 0 sleeps", attemptsA.Load(), *sleeps)
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(authDirect.ID); !loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(authDirect)); !loaded {
 			t.Fatal("expected HTTP 402 under credits mode to permanently disable credits")
 		}
 
@@ -1720,4 +1779,21 @@ func TestAntigravityHub2360ReviewRemediationPolicy401AndParity(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestAntigravityPolicyErrorPrefersRequestDenialAcrossDetails(t *testing.T) {
+	const credential = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}`
+	const request = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED"}`
+	const tos = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}`
+	for _, tc := range []struct{ details, reason string }{
+		{credential + "," + request, "AI_POLICY_REQUIRED"},
+		{request + "," + credential, "AI_POLICY_REQUIRED"},
+		{credential + "," + request + "," + tos, "TOS_VIOLATION"},
+	} {
+		body := []byte(`{"error":{"code":403,"details":[` + tc.details + `]}}`)
+		reason, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(body)
+		if reason != tc.reason || !credentialTerminal || !requestTerminal {
+			t.Errorf("ParseAntigravityPolicyError = (%q, %t, %t), want (%q, true, true)", reason, credentialTerminal, requestTerminal, tc.reason)
+		}
+	}
 }

@@ -614,6 +614,12 @@ func buildGeminiOpenAITerminalChunkDoc(p *convertGeminiResponseToOpenAIChatParam
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
 func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+	return ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON, nil)
+}
+
+// ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType allows the upstream
+// adapter to resolve inline media without changing other Gemini callers.
+func ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON []byte, mediaMIMEType func(ojson.Result) string) []byte {
 	sanitizedNameMap := geminiOpenAISanitizedToolNameMap(originalRequestRawJSON)
 	var unixTimestamp int64
 	// Initialize template with an empty choices array to support multiple candidates.
@@ -770,13 +776,24 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 							continue
 						}
 						data := inlineDataResult.Get("data").String()
-						if data != "" {
-							mimeType := inlineDataResult.Get("mimeType").String()
-							if mimeType == "" {
-								mimeType = inlineDataResult.Get("mime_type").String()
+						var mimeType string
+						if mediaMIMEType != nil {
+							data = inlineDataResult.Get("data").Str
+							mimeType = mediaMIMEType(inlineDataResult)
+							if data == "" || mimeType == "" {
+								translatorcommon.SetInlineMediaWarning(templateDoc)
+								continue
 							}
-							if mimeType == "" {
-								mimeType = "image/png"
+						}
+						if data != "" {
+							if mediaMIMEType == nil {
+								mimeType = inlineDataResult.Get("mimeType").String()
+								if mimeType == "" {
+									mimeType = inlineDataResult.Get("mime_type").String()
+								}
+								if mimeType == "" {
+									mimeType = "image/png"
+								}
 							}
 							imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
 							imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)

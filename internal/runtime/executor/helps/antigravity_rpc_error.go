@@ -676,7 +676,7 @@ func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal
 	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
 		return "", false, false
 	}
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
+	for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
 		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
 		if !details.Exists() || !details.IsArray() {
 			continue
@@ -690,9 +690,11 @@ func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal
 				if matchedReason == "TOS_VIOLATION" {
 					return matchedReason, credTerm, reqTerm
 				}
-				if reason == "" {
-					reason, credentialTerminal, requestTerminal = matchedReason, credTerm, reqTerm
+				if reason == "" || (reqTerm && !requestTerminal) {
+					reason = matchedReason
 				}
+				credentialTerminal = credentialTerminal || credTerm
+				requestTerminal = requestTerminal || reqTerm
 			}
 		}
 	}

@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -637,7 +639,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 		}
 		for _, bc := range agNonErrorInfoBodies {
 			rawErr := &Error{HTTPStatus: http.StatusForbidden, Message: bc.body}
-			if isAntigravityRequestTerminalPolicyErrorForProvider("antigravity", rawErr) || isAntigravityTerminalPolicyStopError("antigravity", rawErr) || isTOSViolationErrorForProvider("antigravity", rawErr) {
+			if isAntigravityRequestTerminalPolicyErrorForProvider("antigravity", rawErr) || classifyAntigravityPolicyStopForProvider("antigravity", rawErr) != antigravityPolicyStopNone || isTOSViolationErrorForProvider("antigravity", rawErr) {
 				t.Fatalf("Antigravity non-ErrorInfo body %s unexpectedly matched policy/TOS stop", bc.name)
 			}
 			t.Run("antigravity_rejects/"+bc.name, func(t *testing.T) {
@@ -664,11 +666,11 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 					}
 				}
 
-				if _, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errRun != nil {
-					t.Fatalf("Execute(%s) error = %v, want failover to Auth B", bc.name, errRun)
+				if _, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); !errors.Is(errRun, rawErr) {
+					t.Fatalf("Execute(%s) error = %v, want original 403", bc.name, errRun)
 				}
-				if calls := exec.recordedCalls(); len(calls) != 2 || calls[0] != authAID || calls[1] != authBID {
-					t.Fatalf("Execute(%s) calls = %v, want [%s %s]", bc.name, calls, authAID, authBID)
+				if calls := exec.recordedCalls(); len(calls) != 1 || calls[0] != authAID {
+					t.Fatalf("Execute(%s) calls = %v, want [%s]", bc.name, calls, authAID)
 				}
 			})
 		}
@@ -887,9 +889,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			t.Fatal("shouldAttemptAntigravityCreditsFallback(antigravity modelCooldownError AI_POLICY_REQUIRED, mixed) = true, want false")
 		}
 
-		// End-to-end mixed-provider Execute and ExecuteStream: Antigravity exhausts quota (429),
-		// OpenAI fails with 429 carrying AI_POLICY_REQUIRED ErrorInfo, and conductor falls back
-		// to Antigravity credits and succeeds.
+		// Quota denial must not dispatch to another provider or start a paid attempt.
 		for _, stream := range []bool{false, true} {
 			mode := "execute"
 			if stream {
@@ -943,23 +943,23 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 					t.Fatalf("Register(%s) error = %v", openAIAuthID, errReg)
 				}
 
+				var errRun error
 				if stream {
-					streamRes, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
-					if errRun != nil {
-						t.Fatalf("ExecuteStream() error = %v, want Antigravity credits fallback success", errRun)
-					}
-					for range streamRes.Chunks {
-					}
+					_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 				} else {
-					if _, errRun := manager.Execute(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errRun != nil {
-						t.Fatalf("Execute() error = %v, want Antigravity credits fallback success", errRun)
-					}
+					_, errRun = manager.Execute(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				}
-				if credits := agExec.CreditsCalls(); len(credits) != 1 || credits[0] != agAuthID {
-					t.Fatalf("creditsCalls = %v, want [%s]", credits, agAuthID)
+				if !errors.Is(errRun, quota429) {
+					t.Errorf("error = %v, want original quota denial %v", errRun, quota429)
 				}
-				if openAICalls := openAIExec.recordedCalls(); len(openAICalls) != 1 || openAICalls[0] != openAIAuthID {
-					t.Fatalf("openAICalls = %v, want [%s]", openAICalls, openAIAuthID)
+				if calls := agExec.NormalCalls(); len(calls) != 1 || calls[0] != agAuthID {
+					t.Errorf("Antigravity calls = %v, want [%s]", calls, agAuthID)
+				}
+				if credits := agExec.CreditsCalls(); len(credits) != 0 {
+					t.Errorf("credits calls = %v, want none", credits)
+				}
+				if calls := openAIExec.recordedCalls(); len(calls) != 0 {
+					t.Errorf("OpenAI calls = %v, want none", calls)
 				}
 			})
 		}
@@ -1164,13 +1164,13 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 8: HTTP 402 in Manager never retries or uses credits on rejected 402 auth, fails over to healthy sibling, and allows sibling credits fallback when pool exhausted", func(t *testing.T) {
+	t.Run("Finding 8: HTTP 402 in Manager never retries or uses credits on rejected 402 auth and denies sibling credits fallback", func(t *testing.T) {
 		creditsCfg := &internalconfig.Config{
 			QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
 		}
 
-		// Subcase A: Account A returns 402, Account B is healthy -> A attempted once (no credits), B succeeds without credits.
-		t.Run("402_on_A_fails_over_to_healthy_B_without_retrying_or_credits_on_A", func(t *testing.T) {
+		// A billing refusal must stop even if another account is healthy.
+		t.Run("402_on_A_stops_without_dispatching_to_healthy_B", func(t *testing.T) {
 			const model = "claude-sonnet-4-6-402-healthy-b"
 			var mu sync.Mutex
 			var calls []string
@@ -1205,20 +1205,19 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				}
 			}
 			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			if errExec != nil || string(resp.Payload) != "ok-healthy-b" {
-				t.Fatalf("Execute() = (%q, %v), want ok-healthy-b", string(resp.Payload), errExec)
+			if statusCodeFromError(errExec) != http.StatusPaymentRequired || !strings.Contains(errExec.Error(), "Payment required") || len(resp.Payload) != 0 {
+				t.Fatalf("Execute() = (%q, %v), want original 402 without payload", string(resp.Payload), errExec)
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
 			mu.Unlock()
-			if len(gotCalls) != 2 || gotCalls[0] != "ag-402-a:credits=false" || gotCalls[1] != "ag-402-b:credits=false" {
-				t.Fatalf("calls = %v, want [ag-402-a:credits=false ag-402-b:credits=false]", gotCalls)
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-402-a:credits=false" {
+				t.Fatalf("calls = %v, want [ag-402-a:credits=false]", gotCalls)
 			}
 		})
 
-		// Subcase B: Account A returns 402 while Account B is in 429 QUOTA_EXHAUSTED cooldown ->
-		// A is never retried or attempted with credits; Manager enters credits fallback on eligible sibling B!
-		t.Run("402_on_A_with_B_in_429_quota_cooldown_uses_credits_only_on_B", func(t *testing.T) {
+		// A rejected credential does not authorize credits on a sibling.
+		t.Run("402_on_A_with_B_in_429_quota_cooldown_stops_without_credits", func(t *testing.T) {
 			const model = "claude-sonnet-4-6-402-credits-b"
 			var mu sync.Mutex
 			var calls []string
@@ -1234,9 +1233,6 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 							msg:              `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"Payment required"}}`,
 							credentialScoped: true,
 						}
-					}
-					if AntigravityCreditsRequested(ctx) {
-						return cliproxyexecutor.Response{Payload: []byte("ok-credits-b")}, nil
 					}
 					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`}
 				},
@@ -1274,15 +1270,14 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				}
 			}
 
-			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			if errExec != nil || string(resp.Payload) != "ok-credits-b" {
-				t.Fatalf("Execute() = (%q, %v), want ok-credits-b via sibling credits fallback", string(resp.Payload), errExec)
+			if _, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errExec == nil {
+				t.Fatal("Execute() succeeded without an eligible original credential")
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
 			mu.Unlock()
-			if len(gotCalls) != 2 || gotCalls[0] != "ag-402-pool-a:credits=false" || gotCalls[1] != "ag-402-pool-b:credits=true" {
-				t.Fatalf("calls = %v, want [ag-402-pool-a:credits=false ag-402-pool-b:credits=true]", gotCalls)
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-402-pool-a:credits=false" {
+				t.Fatalf("calls = %v, want [ag-402-pool-a:credits=false]", gotCalls)
 			}
 		})
 

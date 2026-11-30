@@ -179,6 +179,10 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 	if userID == "" && gotReq && !contentsVal.Exists() {
 		userID = strings.TrimSpace(getFirstWinsJSONPath(reqObj, "metadata", "user_id").String())
 	}
+	return parseClaudeMetadataIdentities(userID, metaObj)
+}
+
+func parseClaudeMetadataIdentities(userID string, metaObj ojson.Result) (sessionID, parentSessionID, agentID string) {
 	if userID == "" {
 		return "", "", ""
 	}

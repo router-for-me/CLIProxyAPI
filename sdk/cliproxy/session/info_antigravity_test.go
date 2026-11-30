@@ -22,8 +22,8 @@ func TestExtractSessionInfoAntigravityCascadeSubagentLabels(t *testing.T) {
 		if info.ParentSessionID != "session:c-parent" {
 			t.Fatalf("ParentSessionID = %q, want %q", info.ParentSessionID, "session:c-parent")
 		}
-		if !info.IsSubagent {
-			t.Fatalf("IsSubagent = %v, want true", info.IsSubagent)
+		if info.RootSessionID != "session:c-root" || !info.IsSubagent {
+			t.Fatalf("root=%q subagent=%v, want session:c-root and true", info.RootSessionID, info.IsSubagent)
 		}
 	})
 
@@ -39,8 +39,8 @@ func TestExtractSessionInfoAntigravityCascadeSubagentLabels(t *testing.T) {
 		if info.ParentSessionID != "session:c-root" {
 			t.Fatalf("ParentSessionID = %q, want %q", info.ParentSessionID, "session:c-root")
 		}
-		if !info.IsSubagent {
-			t.Fatalf("IsSubagent = %v, want true", info.IsSubagent)
+		if info.RootSessionID != "session:c-root" || !info.IsSubagent {
+			t.Fatalf("root=%q subagent=%v, want session:c-root and true", info.RootSessionID, info.IsSubagent)
 		}
 	})
 
@@ -58,6 +58,20 @@ func TestExtractSessionInfoAntigravityCascadeSubagentLabels(t *testing.T) {
 		}
 		if info.IsSubagent {
 			t.Fatalf("IsSubagent = %v, want false", info.IsSubagent)
+		}
+	})
+
+	t.Run("header child preserves the body parent and separate root", func(t *testing.T) {
+		headers := http.Header{"X-Http-Session-Id": {"c-child"}}
+		payload := []byte(`{"labels":{"cascade_id":"c-child","parent_cascade_id":"c-parent","root_cascade_id":"c-root"}}`)
+		info, ok := ExtractSessionInfo(headers, payload, nil)
+		if !ok || info.SessionID != "agy:c-child" || info.ParentSessionID != "agy:c-parent" || info.RootSessionID != "session:c-root" || !info.IsSubagent {
+			t.Fatalf("ExtractSessionInfo() = (%+v, %v), want header child with parent, root and subagent flag", info, ok)
+		}
+		for _, alias := range info.AliasSessionIDs {
+			if alias == info.RootSessionID || alias == "agy:c-root" {
+				t.Fatalf("root was added as an affinity alias: %v", info.AliasSessionIDs)
+			}
 		}
 	})
 

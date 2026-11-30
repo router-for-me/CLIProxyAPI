@@ -104,7 +104,7 @@ func FormatAntigravityBusinessParent(projectID string) string {
 // and whether Business AICode framing applies. Credential-supplied customBaseURL
 // is only accepted when it validates as an HTTPS-only trusted Google AICode URL.
 func ResolveAntigravityAICodeBaseURL(envURL, customBaseURL string) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityBusinessAICodeHost(trimmedEnv)
 	}
 	if validated, ok := antigravity.ValidateAntigravityCustomAICodeBaseURL(customBaseURL); ok {
@@ -117,7 +117,7 @@ func ResolveAntigravityAICodeBaseURL(envURL, customBaseURL string) (string, bool
 // endpoint and whether Business AICode framing applies by scanning all raw
 // credential base_url/base_urls candidates in priority order.
 func ResolveAntigravityAICodeBaseURLForAuth(envURL string, auth *cliproxyauth.Auth) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityBusinessAICodeHost(trimmedEnv)
 	}
 	if validated, ok := cliproxyauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok {
@@ -130,7 +130,7 @@ func ResolveAntigravityAICodeBaseURLForAuth(envURL string, auth *cliproxyauth.Au
 // endpoint honoring envURL > validated HTTPS customBaseURL > Mendel preprod >
 // default production endpoint, returning (baseURL, isPreprod).
 func ResolveAntigravityAICodeBaseURLWithPreprod(envURL, customBaseURL string, usePreprod bool) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityPreprodAICodeHost(trimmedEnv)
 	}
 	if validated, ok := antigravity.ValidateAntigravityCustomAICodeBaseURL(customBaseURL); ok {
@@ -146,7 +146,7 @@ func ResolveAntigravityAICodeBaseURLWithPreprod(envURL, customBaseURL string, us
 // AICode endpoint honoring envURL > first valid HTTPS credential base_url/base_urls
 // candidate > Mendel preprod > default production endpoint.
 func ResolveAntigravityAICodeBaseURLWithPreprodForAuth(envURL string, auth *cliproxyauth.Auth, usePreprod bool) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityPreprodAICodeHost(trimmedEnv)
 	}
 	if validated, ok := cliproxyauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok {
@@ -384,20 +384,6 @@ func AntigravityCredentialScopeDigest(prefix, secret string) string {
 	return prefix + hex.EncodeToString(digest[:8])
 }
 
-func antigravityMetaStringOrBytes(auth *cliproxyauth.Auth, key string) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-	switch value := auth.Metadata[key].(type) {
-	case string:
-		return strings.TrimSpace(value)
-	case []byte:
-		return strings.TrimSpace(string(value))
-	default:
-		return ""
-	}
-}
-
 // AntigravityAICodeCacheKey derives a credential-isolated cache key incorporating
 // auth identity, a mandatory verified credential binding (refresh_token digest,
 // signature grant scope, or full access-token SHA-256 including nested
@@ -409,10 +395,7 @@ func AntigravityAICodeCacheKey(auth *cliproxyauth.Auth, sigGrantIdentity string)
 		return ""
 	}
 	bindingScope := ""
-	refresh := antigravityMetaStringOrBytes(auth, "refresh_token")
-	if refresh == "" {
-		refresh = antigravityMetaStringOrBytes(auth, "refreshToken")
-	}
+	refresh := cliproxyauth.AntigravityRefreshGrant(auth)
 	if refresh != "" {
 		bindingScope = AntigravityCredentialScopeDigest("refresh:", refresh)
 	} else if sigGrant := strings.TrimSpace(sigGrantIdentity); sigGrant != "" {

@@ -93,7 +93,7 @@ func TestAntigravityModelEnumLocalKVRestart(t *testing.T) {
 	first := coreauth.NewManager(store, nil, nil)
 	auth := antigravityTestAuth(id, srv.URL)
 	auth.Metadata["type"] = "antigravity"
-	auth.Metadata["base_url"] = srv.URL
+	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", srv.URL)
 	auth.Metadata["refresh_token"] = "refresh-token"
 	auth.Metadata["expired"] = time.Now().Add(time.Hour).Format(time.RFC3339)
 	auth.CreatedAt = time.Unix(1, 0)
@@ -125,8 +125,9 @@ func TestAntigravityModelEnumLocalKVRestart(t *testing.T) {
 	restarted := &Service{cfg: &config.Config{AuthDir: authDir}, coreManager: second}
 	restarted.registerModelsForAuth(t.Context(), loaded)
 	restarted.WaitAntigravityProbes()
-	if calls.Load() != 1 {
-		t.Fatalf("warm KV startup made %d upstream calls, want 1 total", calls.Load())
+	// KV preserves enum selection, but the dynamic descriptors require a fresh catalog.
+	if calls.Load() != 2 {
+		t.Fatalf("warm KV startup made %d upstream calls, want 2 total", calls.Load())
 	}
 	loaded.Metadata["disable_cooling"] = true
 	req := cliproxyexecutor.Request{Model: "gemini-3.8-flash-high", Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
@@ -163,8 +164,8 @@ func TestAntigravityModelEnumLocalKVRestart(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	restarted.registerModelsForAuth(t.Context(), loaded)
 	restarted.WaitAntigravityProbes()
-	if calls.Load() != 2 {
-		t.Fatalf("missing KV under fresh persisted hints made %d upstream calls, want 2 total", calls.Load())
+	if calls.Load() != 3 {
+		t.Fatalf("missing KV under fresh persisted hints made %d upstream calls, want 3 total", calls.Load())
 	}
 }
 

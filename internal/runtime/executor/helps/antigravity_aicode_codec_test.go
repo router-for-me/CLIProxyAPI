@@ -2586,3 +2586,97 @@ func TestAICodeCodecHub2360_M07_M09_M20(t *testing.T) {
 		}
 	})
 }
+
+func TestAICodeStagedParentAndEntitlementAreNotRestored(t *testing.T) {
+	for _, filtered := range []string{"parent", "entitlement", "entitlement.userTier"} {
+		t.Run(filtered, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"model":"gemini","parent":"top-parent","entitlement":{"userTier":"top-tier"},"request":{}}`)
+			opts := AICodeFramingOptions{BusinessMode: true, Parent: "default-parent", UserTier: "default-tier"}
+			staged := StageAntigravityAICodeDefaultsDoc(doc, opts)
+			opts.Staged = &staged
+			if errDelete := doc.Delete("request." + filtered); errDelete != nil {
+				t.Fatal(errDelete)
+			}
+			out, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, opts)
+			if errFrame != nil {
+				t.Fatal(errFrame)
+			}
+			if field := out.Get(filtered); field.Exists() {
+				t.Fatalf("filtered %s restored as %s", filtered, field.Raw)
+			}
+		})
+	}
+}
+
+func TestAICodeCodecNormalizesNumberedEnumsBeforePayloadRules(t *testing.T) {
+	doc := ojson.NewDocString(`{"request":{"tool_config":{"function_calling_config":{"mode":3}},"generation_config":{"thinking_config":{"thinking_level":"3"}}}}`)
+	CanonicalizeAntigravityAICodeRequestDoc(doc)
+	if errNormalize := NormalizeAntigravityAICodeRequestEnumsDoc(doc); errNormalize != nil {
+		t.Fatal(errNormalize)
+	}
+	if got := doc.Get("request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
+		t.Errorf("function calling mode = %q, want NONE", got)
+	}
+	if got := doc.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Errorf("thinking level = %q, want HIGH", got)
+	}
+	if errSet := doc.Set("request.generationConfig.thinkingConfig.thinkingLevel", 4); errSet != nil {
+		t.Fatal(errSet)
+	}
+	out, _, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{})
+	if errFrame != nil {
+		t.Fatal(errFrame)
+	}
+	if got := out.Get("generationConfig.thinkingConfig.thinkingLevel").Raw; got != "4" {
+		t.Errorf("finalized enum rewritten from numeric override to %s", got)
+	}
+	if errSet := doc.Set("request.generationConfig.thinkingConfig.thinkingLevel", "XHIGH"); errSet != nil {
+		t.Fatal(errSet)
+	}
+	if _, _, errInvalid := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{}); errInvalid == nil {
+		t.Fatal("codec accepted a thinking level absent from the AICode protocol")
+	}
+}
+
+func TestAICodeCodecNormalizesSnakeCaseResponseEnums(t *testing.T) {
+	result := FromAICodeGenerateContentPayload([]byte(`{"candidates":[{"finish_reason":10,"safety_ratings":[{"category":7},{"category":"10"}]}],"prompt_feedback":{"block_reason":5},"usage_metadata":{"total_token_count":20}}`))
+	for path, want := range map[string]string{
+		"response.candidates.0.finishReason":             "IMAGE_SAFETY",
+		"response.candidates.0.safetyRatings.0.category": "HARM_CATEGORY_HARASSMENT",
+		"response.candidates.0.safetyRatings.1.category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+		"response.promptFeedback.blockReason":            "IMAGE_SAFETY",
+		"response.usageMetadata.total_token_count":       "20",
+	} {
+		if got := ojson.GetBytes(result, path).String(); got != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestBusinessAICodeCorrelationRequiresAnOrdinaryHeaderValue(t *testing.T) {
+	for _, id := range []string{`123`, `"\r\ninvalid"`, `"invalid\u0000"`} {
+		doc := ojson.NewDocString(`{"requestId":` + id + `,"request":{}}`)
+		_, headers, errFrame := ToAICodeGenerateContentDocWithOptions(doc, AICodeFramingOptions{BusinessMode: true})
+		if errFrame != nil {
+			t.Fatal(errFrame)
+		}
+		if got := headers.Get("X-Aicode-Request-Id"); got != "" {
+			t.Errorf("invalid correlation value %s was forwarded", id)
+		}
+	}
+}
+
+func TestAntigravityLabelValidationDoesNotMutateLabels(t *testing.T) {
+	valid := ojson.NewDocString(`{"request":{"labels":{"risk_policy":"original:value","ordinary":""}}}`)
+	invalid := ojson.NewDocString(`{"request":{"labels":{"risk_policy":true,"ordinary":"original:value"}}}`)
+	beforeValid, beforeInvalid := valid.String(), invalid.String()
+	if errLabels := ValidateAntigravityRequestLabelsDoc(valid); errLabels != nil {
+		t.Fatal(errLabels)
+	}
+	if errLabels := ValidateAntigravityRequestLabelsDoc(invalid); errLabels == nil {
+		t.Fatal("non-string label was accepted")
+	}
+	if valid.String() != beforeValid || invalid.String() != beforeInvalid {
+		t.Fatal("label type validation changed the input document")
+	}
+}

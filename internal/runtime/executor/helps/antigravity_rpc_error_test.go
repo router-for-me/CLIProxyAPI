@@ -164,10 +164,6 @@ func TestParseAntigravityPolicyError(t *testing.T) {
 			name: "error_reason_without_error_info",
 			body: `{"error":{"code":403,"reason":"AI_POLICY_REQUIRED"}}`,
 		},
-		{
-			name: "top_level_details_without_error_wrapper",
-			body: `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_CLIENT"}]}`,
-		},
 	}
 	for _, tc := range rejected {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,6 +173,13 @@ func TestParseAntigravityPolicyError(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("top_level_typed_details_are_request_terminal", func(t *testing.T) {
+		body := []byte(`{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_CLIENT"}]}`)
+		if reason, credTerm, reqTerm := ParseAntigravityPolicyError(body); reason != "UNSUPPORTED_CLIENT" || credTerm || !reqTerm {
+			t.Fatalf("typed policy refusal = (%q, %v, %v), want a terminal request refusal", reason, credTerm, reqTerm)
+		}
+	})
 
 	tosPrecedence := []struct {
 		name string

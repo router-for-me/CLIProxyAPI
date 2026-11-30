@@ -1644,7 +1644,7 @@ func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, 
 		ctx = context.Background()
 	}
 
-	raw, errGet := cmd.WithTimeout(homeRefreshOperationTimeout).Get(ctx, string(keyBytes)).Bytes()
+	raw, errGet := boundedAICodeTokenGET(ctx, cmd.Options(), string(keyBytes))
 	if errors.Is(errGet, redis.Nil) {
 		return "", 0, ErrAuthNotFound
 	}
@@ -1656,6 +1656,9 @@ func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, 
 	}
 	if len(raw) == 0 {
 		return "", 0, ErrEmptyResponse
+	}
+	if len(raw) > maxHomeAICodeTokenResponseBytes {
+		return "", 0, errHomeAICodeTokenResponseLimit
 	}
 	if !ojson.ValidBytes(raw) {
 		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")

@@ -1143,6 +1143,10 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 		clearAntigravityAICodeMetadataSuppressedForManagerEpoch(m.AntigravitySuppressionOwnerID(), id, removedEpoch)
 	}
 	m.mu.Unlock()
+	if strings.EqualFold(provider, "antigravity") {
+		EvictAntigravityCreditsHint(id)
+		evictLocalAntigravityModelEnums(existing)
+	}
 	m.forgetWeightedAuthUpTo(id, tombstoneEpoch, ^uint64(0))
 	releaseMutation()
 

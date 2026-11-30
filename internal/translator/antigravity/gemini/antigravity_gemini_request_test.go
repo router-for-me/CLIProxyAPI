@@ -1087,16 +1087,6 @@ func TestFixCLIToolResponse_AttachesSiblingInlineDataToNearestFunctionResponse(t
 				{id: "call_a", mime: "image/png", data: "LEAD"},
 			},
 		},
-		{
-			name: "missing mimeType defaults to image/png",
-			parts: `{"functionResponse":{"name":"read","response":{"result":"ok"},"id":"call_1"}},` +
-				`{"inlineData":{"data":"QUJD"}}`,
-			want: []struct {
-				id   string
-				mime string
-				data string
-			}{{id: "call_1", mime: "image/png", data: "QUJD"}},
-		},
 	}
 
 	for _, tt := range tests {

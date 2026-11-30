@@ -47,6 +47,16 @@ func (s *stubAntigravityProjectOAuthService) FetchProjectID(_ context.Context, _
 	return s.projectID, s.projectErr
 }
 
+func (s *stubAntigravityProjectOAuthService) FetchLoginIdentity(ctx context.Context, token string) (string, string, error) {
+	email, errInfo := s.FetchUserInfo(ctx, token)
+	return email, "10001", errInfo
+}
+
+func (s *stubAntigravityProjectOAuthService) FetchLoginProject(ctx context.Context, token string) (antigravity.LoginProject, error) {
+	id, errProject := s.FetchProjectID(ctx, token)
+	return antigravity.LoginProject{ID: strings.TrimSpace(id)}, errProject
+}
+
 func TestRequestAntigravityTokenFailsSessionWhenFetchProjectIDErrorsWithoutProxy(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -81,6 +91,16 @@ func TestRequestAntigravityTokenFailsSessionWhenFetchProjectIDErrorsWithoutProxy
 			name:      "empty_project_id",
 			email:     "empty-proj@example.com",
 			projectID: "   ",
+		},
+		{
+			name:      "placeholder_project_id",
+			email:     "placeholder-proj@example.com",
+			projectID: "default-cli-project",
+		},
+		{
+			name:      "malformed_project_id",
+			email:     "malformed-proj@example.com",
+			projectID: "projects/example-project",
 		},
 	}
 
@@ -128,8 +148,8 @@ func TestRequestAntigravityTokenFailsSessionWhenFetchProjectIDErrorsWithoutProxy
 			}
 
 			statusResp := waitForOAuthStatus(t, router, startResp.State)
-			if statusResp.Status != "error" || statusResp.Error != "Failed to fetch project ID" {
-				t.Fatalf("status = %#v, want status=error error=%q", statusResp, "Failed to fetch project ID")
+			if statusResp.Status != "error" || statusResp.Error != "Failed to verify project or account eligibility" {
+				t.Fatalf("status = %#v, want status=error error=%q", statusResp, "Failed to verify project or account eligibility")
 			}
 
 			entries, errReadDir := os.ReadDir(authDir)
@@ -194,7 +214,7 @@ func TestRequestAntigravityTokenSucceedsAndTrimsProjectIDWithoutProxy(t *testing
 		t.Fatalf("status = %#v, want ok", statusResp)
 	}
 
-	expectedFile := antigravity.CredentialFileName("healthy-proj@example.com")
+	expectedFile := "antigravity-" + antigravity.LoginAccountBinding("10001") + ".json"
 	if _, errStat := os.Stat(filepath.Join(authDir, expectedFile)); errStat != nil {
 		t.Fatalf("expected persisted credential file %s: %v", expectedFile, errStat)
 	}
@@ -212,12 +232,14 @@ func TestRequestAntigravityTokenSucceedsAndTrimsProjectIDWithoutProxy(t *testing
 type stubAntigravityPKCEOAuthService struct {
 	stubAntigravityProjectOAuthService
 	mu            sync.Mutex
+	state         string
 	codeChallenge string
 	codeVerifier  string
 }
 
 func (s *stubAntigravityPKCEOAuthService) BuildAuthURLWithPKCE(state, _ string, codeChallenge string) string {
 	s.mu.Lock()
+	s.state = state
 	s.codeChallenge = codeChallenge
 	s.mu.Unlock()
 	return "https://accounts.google.com/o/oauth2/v2/auth?state=" + state + "&code_challenge=" + codeChallenge + "&code_challenge_method=S256"
@@ -358,5 +380,28 @@ func TestRequestAntigravityTokenLegacyV0RetainsNonPKCEBehavior(t *testing.T) {
 	stub.mu.Unlock()
 	if challenge != "" || verifier != "" {
 		t.Fatalf("legacy /v0/management/antigravity-auth-url must not invoke PKCE hooks: challenge=%q verifier=%q", challenge, verifier)
+	}
+}
+
+func TestAntigravityV8AbortsSessionWhenCallbackTargetUnavailable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stub := &stubAntigravityPKCEOAuthService{}
+	original := newAntigravityOAuthService
+	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService { return stub }
+	t.Cleanup(func() { newAntigravityOAuthService = original })
+
+	// No management server port is configured, so no callback target is available.
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	router := gin.New()
+	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url?is_webui=true", strings.NewReader("{\"provider\":\"antigravity\"}"))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	stub.mu.Lock()
+	state := stub.state
+	stub.mu.Unlock()
+	if recorder.Code != http.StatusInternalServerError || state == "" || IsOAuthSessionPending(state, "antigravity") {
+		t.Fatal("failed V8 callback setup left a pending OAuth session")
 	}
 }

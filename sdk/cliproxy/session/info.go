@@ -19,6 +19,7 @@ import (
 type SessionInfo struct {
 	SessionID       string         `json:"session_id"`
 	ParentSessionID string         `json:"parent_session_id,omitempty"`
+	RootSessionID   string         `json:"root_session_id,omitempty"` // Native cascade identity; not an affinity alias.
 	AliasSessionIDs []string       `json:"alias_session_ids,omitempty"`
 	AgentName       string         `json:"agent_name,omitempty"`
 	ClientType      string         `json:"client_type,omitempty"`
@@ -220,24 +221,24 @@ func IsAntigravityPromptCacheKeepalivePayload(raw []byte) bool {
 //  11. conversation_id / chat_id
 //  12. execution_session_id metadata
 func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string]any) (SessionInfo, bool) {
-	info, ok := extractSessionInfo(headers, payload, metadata)
-	if !ok || len(payload) == 0 {
-		return info, ok
+	var root, reqRoot sessionObject
+	var hasNestedReq bool
+	if len(payload) > 0 {
+		root = newSessionObject(util.ParseGJSONBytesNoCopy(payload))
+		req := root.Get("request")
+		hasNestedReq = req.Exists() && !root.Get("contents").Exists()
+		if hasNestedReq {
+			reqRoot = newSessionObject(req)
+		}
 	}
-	root := newSessionObject(util.ParseGJSONBytesNoCopy(payload))
-	if !root.Exists() {
-		return info, ok
+	cascadeID := sessionLabel(root, reqRoot, "cascade_id")
+	rootCascadeID := sessionLabel(root, reqRoot, "root_cascade_id")
+	info, ok := extractSessionInfo(headers, payload, metadata, root, reqRoot, hasNestedReq, cascadeID, rootCascadeID)
+	if !ok {
+		return info, false
 	}
-	reqRoot := root
-	hasNestedReq := false
-	req := root.Get("request")
-	if req.Exists() && !root.Get("contents").Exists() {
-		reqRoot = newSessionObject(req)
-		hasNestedReq = true
-	}
-	cascadeID := normalizedSessionCandidate(root.Get("labels.cascade_id").String())
-	if cascadeID == "" && hasNestedReq {
-		cascadeID = normalizedSessionCandidate(reqRoot.Get("labels.cascade_id").String())
+	if rootCascadeID != "" {
+		info.RootSessionID = strings.Clone(BoundSessionIdentity("session:" + encodeSessionSegment(rootCascadeID)))
 	}
 	if cascadeID != "" {
 		addAlias := func(alias string) {
@@ -326,7 +327,15 @@ func IsVerifiedAntigravityFNVAlias(canonicalSessionID, candidateSessionID string
 	return false
 }
 
-func extractSessionInfo(headers http.Header, payload []byte, metadata map[string]any) (SessionInfo, bool) {
+func sessionLabel(root, reqRoot sessionObject, name string) string {
+	path := "labels." + name
+	if value := normalizedSessionCandidate(root.Get(path).String()); value != "" {
+		return value
+	}
+	return normalizedSessionCandidate(reqRoot.Get(path).String())
+}
+
+func extractSessionInfo(headers http.Header, payload []byte, metadata map[string]any, root, reqRoot sessionObject, hasNestedReq bool, cascadeID, rootCascadeID string) (SessionInfo, bool) {
 	var info SessionInfo
 	if metadata != nil {
 		if scope, ok := metadata[cliproxyexecutor.CallerScopeMetadataKey].(string); ok {
@@ -334,19 +343,13 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		}
 	}
 
-	var root sessionObject
-	var reqRoot sessionObject
-	var hasNestedReq bool
-	var parentCandidate string
-
+	var parentCandidate, claudeSessionID, claudeParentID, claudeAgentID string
 	if len(payload) > 0 {
-		root = newSessionObject(util.ParseGJSONBytesNoCopy(payload))
-		reqRoot = root
-		req := root.Get("request")
-		hasNestedReq = req.Exists() && !root.Get("contents").Exists()
-		if hasNestedReq {
-			reqRoot = newSessionObject(req)
+		userID := strings.TrimSpace(root.Get("metadata.user_id").String())
+		if userID == "" && hasNestedReq {
+			userID = strings.TrimSpace(reqRoot.Get("metadata.user_id").String())
 		}
+		claudeSessionID, claudeParentID, claudeAgentID = parseClaudeMetadataIdentities(userID, root.Get("metadata"))
 		for _, p := range []string{
 			// Standard session / thread parent keys
 			"parent_session_id", "parentSessionId", "parentSessionID",
@@ -399,23 +402,15 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			}
 		}
 		if parentCandidate == "" {
-			cascadeID := normalizedSessionCandidate(root.Get("labels.cascade_id").String())
-			if cascadeID == "" && hasNestedReq {
-				cascadeID = normalizedSessionCandidate(reqRoot.Get("labels.cascade_id").String())
-			}
-			for _, p := range []string{"labels.parent_cascade_id", "labels.root_cascade_id"} {
-				val := normalizedSessionCandidate(root.Get(p).String())
-				if val == "" && hasNestedReq {
-					val = normalizedSessionCandidate(reqRoot.Get(p).String())
-				}
-				if val != "" && (cascadeID == "" || val != cascadeID) {
-					parentCandidate = val
+			for _, value := range []string{sessionLabel(root, reqRoot, "parent_cascade_id"), rootCascadeID} {
+				if value != "" && value != cascadeID {
+					parentCandidate = value
 					break
 				}
 			}
 		}
 		if parentCandidate == "" {
-			parentCandidate = ClaudeMetadataParentSessionID(payload)
+			parentCandidate = claudeParentID
 		}
 	}
 
@@ -436,7 +431,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			}
 		}
 		if agentID == "" {
-			_, _, agentID = ClaudeMetadataIdentities(payload)
+			agentID = claudeAgentID
 		}
 		parentAgentID := sessionHeaderValue(headers, "X-Claude-Code-Parent-Agent-Id")
 		if parentAgentID == "" && root.Exists() {
@@ -473,7 +468,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 
 	// 2. Claude Code metadata.user_id in payload (outranks generic headers)
 	if len(payload) > 0 {
-		if sid, parentSID, agentID := ClaudeMetadataIdentities(payload); sid != "" {
+		if sid, parentSID, agentID := claudeSessionID, claudeParentID, claudeAgentID; sid != "" {
 			info.ClientType = "claude"
 			if agentID == "" {
 				agentID = sessionHeaderValue(headers, "X-Claude-Code-Agent-Id")
@@ -803,6 +798,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 						info.ParentSessionID = "session:" + encodeSessionSegment(parentCandidate)
 					}
 					info.AgentName = agentID
+					info.IsSubagent = true
 				} else {
 					info.SessionID = "session:" + encodedSID
 					if parentCandidate != "" && parentCandidate != sid {
@@ -1128,6 +1124,7 @@ func applyHeaderSessionInfo(
 	if parentCandidate != "" && parentCandidate != sid {
 		info.ParentSessionID = prefix + encodeSessionSegment(parentCandidate)
 		info.AgentName = "subagent"
+		info.IsSubagent = true
 	} else {
 		info.AgentName = defaultAgentName
 	}

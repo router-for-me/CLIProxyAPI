@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -824,12 +825,11 @@ func TestAntigravityHomeLCPThirdRequestScrubsHistoricalForeignSignature(t *testi
 	}
 }
 
-func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *testing.T) {
+func TestAntigravityCreditsFallbackDoesNotSendAcrossAccounts(t *testing.T) {
 	cache.ClearAntigravityCredentialSignatures()
 	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 
 	sigA := signaturetest.AntigravityCAQSWithChannel(29)
-	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
 
 	for _, streamMode := range []bool{false, true} {
 		modeName := "non_stream"
@@ -837,7 +837,7 @@ func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *
 			modeName = "stream"
 		}
 		t.Run(modeName, func(t *testing.T) {
-			var aCalls atomic.Int32
+			var aCalls, bCalls atomic.Int32
 			srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				aCalls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
@@ -849,6 +849,7 @@ func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *
 			var muB sync.Mutex
 			var capturedB []byte
 			srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				bCalls.Add(1)
 				body, errRead := io.ReadAll(r.Body)
 				if errRead != nil {
 					t.Errorf("read body: %v", errRead)
@@ -858,7 +859,7 @@ func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *
 				capturedB = body
 				muB.Unlock()
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok via credits"}]},"finishReason":"STOP"}]}}` + "\n\n"))
+				_, _ = w.Write([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}` + "\n\n"))
 			}))
 			defer srvB.Close()
 
@@ -870,7 +871,7 @@ func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *
 			mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
 
 			// Account A is active and gets attempted first -> exhausts quota (429).
-			// Account B is already in model cooldown for normal routing so only credits fallback selects Account B.
+			// Account B is in quota cooldown and must not receive any part of Account A’s request.
 			authA := newRegisteredAntigravityAuth(srvA.URL, "auth-credits-a-"+modeName, "proj-credits-a", "rt-credits-a")
 			authB := newRegisteredAntigravityAuth(srvB.URL, "auth-credits-b-"+modeName, "proj-credits-b", "rt-credits-b")
 			authB.ModelStates = map[string]*cliproxyauth.ModelState{
@@ -884,24 +885,29 @@ func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *
 					},
 				},
 			}
-			if _, errReg := mgr.Register(context.Background(), authA); errReg != nil {
+			registeredA, errReg := mgr.Register(t.Context(), authA)
+			if errReg != nil {
 				t.Fatalf("register authA: %v", errReg)
 			}
-			if _, errReg := mgr.Register(context.Background(), authB); errReg != nil {
+			registeredB, errReg := mgr.Register(t.Context(), authB)
+			if errReg != nil {
 				t.Fatalf("register authB: %v", errReg)
 			}
 			registerAntigravityTestModels(t, authA.ID, "claude-sonnet-5-5-high")
 			registerAntigravityTestModels(t, authB.ID, "claude-sonnet-5-5-high")
-			// Mark authA credits hint as known-unavailable so credits fallback selects authB.
-			cliproxyauth.SetAntigravityCreditsHintForAuth(authA, cliproxyauth.AntigravityCreditsHint{Known: true, Available: false, UpdatedAt: time.Now()})
-			cliproxyauth.SetAntigravityCreditsHintForAuth(authB, cliproxyauth.AntigravityCreditsHint{Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 1, UpdatedAt: time.Now()})
+			// A known credit balance on B does not authorize sending a request from A.
+			cliproxyauth.SetAntigravityCreditsHintForAuth(registeredA, cliproxyauth.AntigravityCreditsHint{Known: true, Available: false, UpdatedAt: time.Now()})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(registeredB, cliproxyauth.AntigravityCreditsHint{Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 1, UpdatedAt: time.Now()})
 			t.Cleanup(func() {
-				cliproxyauth.SetAntigravityCreditsHint(authA.ID, cliproxyauth.AntigravityCreditsHint{})
-				cliproxyauth.SetAntigravityCreditsHint(authB.ID, cliproxyauth.AntigravityCreditsHint{})
+				cliproxyauth.EvictAntigravityCreditsHint(authA.ID)
+				cliproxyauth.EvictAntigravityCreditsHint(authB.ID)
 			})
 
-			// Deliberately do NOT pre-record sigA in ownership cache: this proves credits fallback
-			// itself propagates CrossAccountFailoverMetadataKey from request-level attempted tracking!
+			if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(registeredB); !ok || !hint.Known || !hint.Available {
+				t.Fatal("fixture did not record credit availability for the cooled-down credential")
+			}
+
+			// Include prior conversation data to check that nothing leaves the selected account.
 			payload := []byte(`{"request":{"sessionId":"sess-credits-` + modeName + `","contents":[
 				{"role":"user","parts":[{"text":"turn 1"}]},
 				{"role":"model","parts":[
@@ -919,39 +925,53 @@ func TestAntigravityCreditsFallbackSetsCrossAccountAndScrubsForeignSignature(t *
 				OriginalRequest: payload,
 			}
 
-			if streamMode {
-				streamRes, errStream := mgr.ExecuteStream(context.Background(), []string{"antigravity"}, req, opts)
-				if errStream != nil {
-					t.Fatalf("ExecuteStream() error = %v", errStream)
+			call := func(m *cliproxyauth.Manager, request cliproxyexecutor.Request, options cliproxyexecutor.Options) error {
+				if !streamMode {
+					_, errExec := m.Execute(t.Context(), []string{"antigravity"}, request, options)
+					return errExec
 				}
-				for chunk := range streamRes.Chunks {
+				result, errStream := m.ExecuteStream(t.Context(), []string{"antigravity"}, request, options)
+				if errStream != nil {
+					return errStream
+				}
+				var chunkErr error
+				for chunk := range result.Chunks {
 					if chunk.Err != nil {
-						t.Fatalf("stream chunk error = %v", chunk.Err)
+						chunkErr = chunk.Err
 					}
 				}
-			} else {
-				if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, req, opts); errExec != nil {
-					t.Fatalf("Execute() error = %v", errExec)
-				}
+				return chunkErr
+			}
+			responseErr := call(mgr, req, opts)
+			var status interface{ StatusCode() int }
+			if !errors.As(responseErr, &status) || status.StatusCode() != http.StatusTooManyRequests || aCalls.Load() != 1 {
+				t.Fatalf("request error = %v, calls to A = %d, want original 429 after one attempt", responseErr, aCalls.Load())
+			}
+			if bCalls.Load() != 0 {
+				t.Fatal("quota-denied request reached a different account")
 			}
 
-			if aCalls.Load() < 1 {
-				t.Fatalf("expected Account A to be attempted before credits fallback, calls=%d", aCalls.Load())
+			// A separate request with one authorized credential still works normally.
+			allowed := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+			allowed.SetConfig(&config.Config{})
+			allowed.RegisterExecutor(NewAntigravityExecutor(&config.Config{}))
+			standalone := authB.Clone()
+			standalone.ID += "-standalone"
+			standalone.ModelStates = nil
+			registerAntigravityTestModels(t, standalone.ID, req.Model)
+			if _, errReg := allowed.Register(t.Context(), standalone); errReg != nil {
+				t.Fatal(errReg)
+			}
+			req.Payload = []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"normal request"}]}]}}`)
+			opts.OriginalRequest = req.Payload
+			if errAllowed := call(allowed, req, opts); errAllowed != nil {
+				t.Fatalf("single-authorized request: %v", errAllowed)
 			}
 			muB.Lock()
 			bodyB := string(capturedB)
 			muB.Unlock()
-			if bodyB == "" {
-				t.Fatal("Account B did not receive credits fallback request")
-			}
-			if !strings.Contains(bodyB, "enabledCreditTypes") {
-				t.Fatalf("expected credits fallback request on Account B to include enabledCreditTypes: %s", bodyB)
-			}
-			if strings.Contains(bodyB, sigA) || strings.Contains(bodyB, "account A thinking") {
-				t.Fatalf("%s credits fallback leaked Account A signature/thinking to Account B: %s", modeName, bodyB)
-			}
-			if strings.Contains(bodyB, sentinel) {
-				t.Fatalf("%s Claude credits fallback must never inject Gemini bypass sentinel: %s", modeName, bodyB)
+			if bCalls.Load() != 1 || !strings.Contains(bodyB, "normal request") || strings.Contains(bodyB, sigA) || strings.Contains(bodyB, "enabledCreditTypes") {
+				t.Fatal("unexpected payload for the independent request")
 			}
 		})
 	}

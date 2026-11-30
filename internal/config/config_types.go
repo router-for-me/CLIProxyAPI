@@ -271,10 +271,10 @@ const (
 	// AntigravityAICodeEndpointModeV1Internal routes Antigravity inference to legacy daily-cloudcode-pa (v1internal).
 	AntigravityAICodeEndpointModeV1Internal = "v1internal"
 	// AntigravityAICodeEndpointModeAuto routes Antigravity inference to aicode.googleapis.com (v1alpha)
-	// when a downscoped auth/aicode token can be minted, falling back cleanly to v1internal otherwise.
+	// only when an upstream migration or endpoint flag selects it and the credential can obtain auth/aicode scope.
 	AntigravityAICodeEndpointModeAuto = "auto"
 	// AntigravityAICodeEndpointModeV1Alpha routes Antigravity inference to aicode.googleapis.com (v1alpha),
-	// falling back to v1internal when the credential enters auth/aicode scope cooldown.
+	// subject to upstream credential eligibility. Discovery prefers v1alpha and does not fall back on denials.
 	AntigravityAICodeEndpointModeV1Alpha = "v1alpha"
 )
 

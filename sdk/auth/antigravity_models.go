@@ -3,8 +3,8 @@ package auth
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -67,6 +67,7 @@ const (
 	AntigravityProbeStatusScopeInsufficient
 	AntigravityProbeStatusLocationNotEligible
 	AntigravityProbeStatusBackendPermissionDenied
+	AntigravityProbeStatusUnsupported
 
 	// Descriptive aliases preserving backward compatibility with existing callers.
 	AntigravityProbeStatusUnauthorized = AntigravityProbeStatusAuthError
@@ -111,9 +112,22 @@ func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
 	}
 }
 
+// AntigravityCatalogModel describes a model explicitly listed by the upstream catalog.
+type AntigravityCatalogModel struct {
+	DisplayName      string
+	Description      string
+	InputTokenLimit  int
+	OutputTokenLimit int
+	InputModalities  []string
+	OutputModalities []string
+	ThinkingLevels   []string
+}
+
 // AntigravityModelCapabilityHints holds normalized per-account model IDs and web-search capability IDs.
 type AntigravityModelCapabilityHints struct {
-	WebSearchModelIDs map[string]struct{}
+	WebSearchModelIDs   map[string]struct{}
+	CatalogModels       map[string]AntigravityCatalogModel
+	UnavailableModelIDs map[string]struct{}
 	// Nil means unknown; an empty non-nil set is an authoritative empty catalog.
 	ModelIDs map[string]struct{}
 	// ModelEnums maps upstream model IDs to their advertised model enum strings.
@@ -150,6 +164,7 @@ type AntigravityModelCapabilityHints struct {
 	// AICodeUserTierEndpoint records the non-reversible SHA-256 provenance fingerprint ("sha256:<hex>")
 	// of the resolved AICode endpoint from which AICodeUserTier originated.
 	AICodeUserTierEndpoint string
+	AICodeCatalogEndpoint  string
 	// AICodeExperimentFlags holds boolean Mendel flags parsed from v1alpha:fetchConfig.
 	AICodeExperimentFlags map[string]bool
 	// AICodeFlagsLoaded indicates whether v1alpha Mendel flags have been loaded.
@@ -164,11 +179,20 @@ type AntigravityModelCapabilityHints struct {
 
 // Clone returns a deep copy of the capability hints.
 func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints {
+	catalog := maps.Clone(h.CatalogModels)
+	for id, model := range catalog {
+		model.InputModalities = slices.Clone(model.InputModalities)
+		model.OutputModalities = slices.Clone(model.OutputModalities)
+		model.ThinkingLevels = slices.Clone(model.ThinkingLevels)
+		catalog[id] = model
+	}
 	groups := maps.Clone(h.ThinkingGroups)
 	for group, levels := range groups {
 		groups[group] = maps.Clone(levels)
 	}
 	return AntigravityModelCapabilityHints{
+		CatalogModels:               catalog,
+		UnavailableModelIDs:         maps.Clone(h.UnavailableModelIDs),
 		WebSearchModelIDs:           maps.Clone(h.WebSearchModelIDs),
 		ModelIDs:                    maps.Clone(h.ModelIDs),
 		ModelEnums:                  maps.Clone(h.ModelEnums),
@@ -186,6 +210,7 @@ func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints
 		AICodeSurfaceConfig:                          h.AICodeSurfaceConfig.Clone(),
 		AICodeUserTier:                               h.AICodeUserTier,
 		AICodeUserTierEndpoint:                       h.AICodeUserTierEndpoint,
+		AICodeCatalogEndpoint:                        h.AICodeCatalogEndpoint,
 		AICodeExperimentFlags:                        maps.Clone(h.AICodeExperimentFlags),
 		AICodeFlagsLoaded:                            h.AICodeFlagsLoaded,
 		UpdatedAt:                                    h.UpdatedAt,
@@ -246,12 +271,7 @@ func (h AntigravityModelCapabilityHints) ResolveDeprecatedModel(modelID string) 
 // fingerprint of the effective proxy URL and client User-Agent used to fetch
 // capability hints.
 func AntigravityCapabilityRouteFingerprint(proxyURL, userAgent string) string {
-	userAgent = strings.TrimSpace(userAgent)
-	if userAgent == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%q/%q", strings.TrimSpace(proxyURL), userAgent)))
-	return fmt.Sprintf("%x", sum)
+	return coreauth.AntigravityCatalogRouteFingerprint(proxyURL, userAgent)
 }
 
 // AntigravityCapabilityGrantFingerprint computes a non-reversible SHA-256
@@ -469,6 +489,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 
 	modelsResult := top.Get("models")
 	var modelIDs map[string]struct{}
+	var catalog map[string]AntigravityCatalogModel
 	var disabledModels map[string]struct{}
 	var modelEnums map[string]string
 	var thinkingGroups map[string]map[string]int
@@ -487,24 +508,26 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		}
 		modelIDs = make(map[string]struct{}, len(modelMap))
 		modelEnums = make(map[string]string)
+		catalog = make(map[string]AntigravityCatalogModel)
+		disabledModels = make(map[string]struct{})
 		for id, entry := range modelMap {
-			// Hub 2.36.0 M-04: skip entries marked disabled: true and record their
-			// normalized IDs so they are excluded from ModelIDs, ModelEnums,
-			// WebSearchModelIDs, synthesized orchestrator models, tieredModelIds,
-			// ThinkingGroups, and capability sets.
-			if entry.IsObject() && entry.Get("disabled").Type == ojson.True {
+			if unavailableAntigravityCatalogModel(entry) {
 				if normalized := NormalizeAntigravityModelID(id); normalized != "" {
-					if disabledModels == nil {
-						disabledModels = make(map[string]struct{})
-					}
 					disabledModels[normalized] = struct{}{}
 					delete(webSearchModels, normalized)
 				}
+			}
+		}
+		for id, entry := range modelMap {
+			if _, denied := disabledModels[NormalizeAntigravityModelID(id)]; denied {
 				continue
 			}
 			if normalized := NormalizeAntigravityModelID(id); normalized != "" {
 				modelIDs[normalized] = struct{}{}
 				if entry.IsObject() {
+					if validAntigravityCatalogID(normalized) {
+						catalog[normalized] = parseAntigravityCatalogModel(entry)
+					}
 					if entry.Get("supportsAdaptiveThinking").Type == ojson.True {
 						if adaptiveThinkingModels == nil {
 							adaptiveThinkingModels = make(map[string]struct{})
@@ -547,7 +570,6 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 			}
 		}
 		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, disabledModels)
-		synthesizeAntigravityOrchestratorModels(modelIDs, modelEnums, webSearchModels, disabledModels)
 	}
 
 	deprecatedReroutes, deprecatedEnums, okDeprecated := parseAntigravityDeprecatedModels(top)
@@ -561,6 +583,8 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 	}
 
 	return AntigravityModelCapabilityHints{
+		CatalogModels:               catalog,
+		UnavailableModelIDs:         disabledModels,
 		WebSearchModelIDs:           webSearchModels,
 		ModelIDs:                    modelIDs,
 		ModelEnums:                  modelEnums,
@@ -841,41 +865,6 @@ func parseAntigravityDeprecatedModels(top ojson.Result) (map[string]string, map[
 	return reroutes, enums, true
 }
 
-func synthesizeAntigravityOrchestratorModels(modelIDs map[string]struct{}, modelEnums map[string]string, webSearchModels map[string]struct{}, disabledModels map[string]struct{}) {
-	if modelIDs == nil {
-		return
-	}
-	type synthSpec struct {
-		baseID      string
-		synthID     string
-		defaultEnum string
-	}
-	specs := []synthSpec{
-		{baseID: AntigravityOrchestratorBaseProModelID, synthID: AntigravityOrchestratorProModelID, defaultEnum: AntigravityOrchestratorProModelEnum},
-		{baseID: AntigravityOrchestratorBaseProModelID, synthID: AntigravityOrchestratorProG1ModelID, defaultEnum: AntigravityOrchestratorProModelEnum},
-		{baseID: AntigravityOrchestratorBaseFlashModelID, synthID: AntigravityOrchestratorWorkerModelID, defaultEnum: AntigravityOrchestratorWorkerModelEnum},
-	}
-	for _, spec := range specs {
-		if _, isDisabled := disabledModels[NormalizeAntigravityModelID(spec.synthID)]; isDisabled {
-			continue
-		}
-		if _, hasBase := modelIDs[spec.baseID]; !hasBase {
-			continue
-		}
-		modelIDs[spec.synthID] = struct{}{}
-		if modelEnums != nil {
-			if existing := strings.TrimSpace(modelEnums[spec.synthID]); existing == "" {
-				modelEnums[spec.synthID] = spec.defaultEnum
-			}
-		}
-		if webSearchModels != nil {
-			if _, hasWebSearch := webSearchModels[spec.baseID]; hasWebSearch {
-				webSearchModels[spec.synthID] = struct{}{}
-			}
-		}
-	}
-}
-
 func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojson.Result, disabledModels map[string]struct{}) map[string]bool {
 	if len(groups) == 0 || len(items) == 0 {
 		return nil
@@ -1098,6 +1087,9 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 			value["aicode_experiment_flags"] = flags
 		}
 	}
+	if endpointFP := coreauth.AntigravityAICodeEndpointFingerprint(hints.AICodeCatalogEndpoint); endpointFP != "" {
+		value["aicode_catalog_endpoint"] = endpointFP
+	}
 	if hints.AICodeFlagsLoaded {
 		value["aicode_flags_loaded"] = true
 	}
@@ -1196,6 +1188,7 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	aicodeFlags := parsePersistedAntigravityBoolMap(rawMap["aicode_experiment_flags"])
 	aicodeFlagsLoaded, _ := rawMap["aicode_flags_loaded"].(bool)
 	aicodeSurfaceConfig := parsePersistedAICodeSurfaceConfig(rawMap["aicode_surface_config"])
+	persistedAICodeCatalogEndpoint, _ := rawMap["aicode_catalog_endpoint"].(string)
 	return AntigravityModelCapabilityHints{
 		ModelIDs:                                     modelIDs,
 		WebSearchModelIDs:                            webSearchModels,
@@ -1211,6 +1204,7 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		AICodeSurfaceConfig:                          aicodeSurfaceConfig,
 		AICodeUserTier:                               strings.TrimSpace(aicodeUserTier),
 		AICodeUserTierEndpoint:                       coreauth.AntigravityAICodeEndpointFingerprint(aicodeUserTierEndpoint),
+		AICodeCatalogEndpoint:                        coreauth.AntigravityAICodeEndpointFingerprint(persistedAICodeCatalogEndpoint),
 		AICodeExperimentFlags:                        aicodeFlags,
 		AICodeFlagsLoaded:                            aicodeFlagsLoaded,
 		UpdatedAt:                                    parsePersistedAntigravityTime(rawMap["updated_at"]),
@@ -1457,133 +1451,11 @@ type AICodeClaimBankedQuotaResetResponse struct {
 
 // AICodeExperienceGroup holds available experience names and the default experience
 // for a surface category in FetchConfigResponse.SurfaceConfig.
-type AICodeExperienceGroup struct {
-	ExperienceNames   []string `json:"experienceNames,omitempty"`
-	DefaultExperience string   `json:"defaultExperience,omitempty"`
-}
+type AICodeExperienceGroup = coreauth.AntigravityAICodeExperienceGroup
 
-// IsEmpty reports whether the experience group carries no experience names or default experience.
-func (g *AICodeExperienceGroup) IsEmpty() bool {
-	if g == nil {
-		return true
-	}
-	if strings.TrimSpace(g.DefaultExperience) != "" {
-		return false
-	}
-	for _, name := range g.ExperienceNames {
-		if strings.TrimSpace(name) != "" {
-			return false
-		}
-	}
-	return true
-}
+// AICodeSurfaceConfig holds the request surface defaults from fetchConfig.
+type AICodeSurfaceConfig = coreauth.AntigravityAICodeSurfaceConfig
 
-// Clone returns a deep copy of the experience group.
-func (g *AICodeExperienceGroup) Clone() *AICodeExperienceGroup {
-	if g == nil {
-		return nil
-	}
-	var names []string
-	if len(g.ExperienceNames) > 0 {
-		names = make([]string, len(g.ExperienceNames))
-		for i, name := range g.ExperienceNames {
-			names[i] = strings.Clone(name)
-		}
-	}
-	return &AICodeExperienceGroup{
-		ExperienceNames:   names,
-		DefaultExperience: strings.Clone(g.DefaultExperience),
-	}
-}
-
-// AICodeSurfaceConfig mirrors FetchConfigResponse.SurfaceConfig (agySurfaceConfig).
-type AICodeSurfaceConfig struct {
-	ImageGenerationExperiences    *AICodeExperienceGroup `json:"imageGenerationExperiences,omitempty"`
-	CommitMessageExperiences      *AICodeExperienceGroup `json:"commitMessageExperiences,omitempty"`
-	WebSearchExperiences          *AICodeExperienceGroup `json:"webSearchExperiences,omitempty"`
-	AgentExperiences              *AICodeExperienceGroup `json:"agentExperiences,omitempty"`
-	TieredFlashLiteExperiences    *AICodeExperienceGroup `json:"tieredFlashLiteExperiences,omitempty"`
-	TieredFlashExperiences        *AICodeExperienceGroup `json:"tieredFlashExperiences,omitempty"`
-	TieredProExperiences          *AICodeExperienceGroup `json:"tieredProExperiences,omitempty"`
-	AudioTranscriptionExperiences *AICodeExperienceGroup `json:"audioTranscriptionExperiences,omitempty"`
-}
-
-// IsEmpty reports whether all experience groups in the surface config are empty.
-func (c *AICodeSurfaceConfig) IsEmpty() bool {
-	if c == nil {
-		return true
-	}
-	return c.ImageGenerationExperiences.IsEmpty() &&
-		c.CommitMessageExperiences.IsEmpty() &&
-		c.WebSearchExperiences.IsEmpty() &&
-		c.AgentExperiences.IsEmpty() &&
-		c.TieredFlashLiteExperiences.IsEmpty() &&
-		c.TieredFlashExperiences.IsEmpty() &&
-		c.TieredProExperiences.IsEmpty() &&
-		c.AudioTranscriptionExperiences.IsEmpty()
-}
-
-// Clone returns a deep copy of the surface config.
-func (c *AICodeSurfaceConfig) Clone() *AICodeSurfaceConfig {
-	if c == nil {
-		return nil
-	}
-	return &AICodeSurfaceConfig{
-		ImageGenerationExperiences:    c.ImageGenerationExperiences.Clone(),
-		CommitMessageExperiences:      c.CommitMessageExperiences.Clone(),
-		WebSearchExperiences:          c.WebSearchExperiences.Clone(),
-		AgentExperiences:              c.AgentExperiences.Clone(),
-		TieredFlashLiteExperiences:    c.TieredFlashLiteExperiences.Clone(),
-		TieredFlashExperiences:        c.TieredFlashExperiences.Clone(),
-		TieredProExperiences:          c.TieredProExperiences.Clone(),
-		AudioTranscriptionExperiences: c.AudioTranscriptionExperiences.Clone(),
-	}
-}
-
-// DefaultExperienceForRequestType resolves the default experience for a request type,
-// falling back to AgentExperiences and then remaining groups in proto field order.
-func (c *AICodeSurfaceConfig) DefaultExperienceForRequestType(reqType string) string {
-	if c == nil {
-		return ""
-	}
-	var target *AICodeExperienceGroup
-	switch strings.ToLower(strings.TrimSpace(reqType)) {
-	case "image_gen":
-		target = c.ImageGenerationExperiences
-	case "generate_commit_message":
-		target = c.CommitMessageExperiences
-	case "web_search":
-		target = c.WebSearchExperiences
-	default:
-		target = c.AgentExperiences
-	}
-	if target != nil {
-		if def := strings.TrimSpace(target.DefaultExperience); def != "" {
-			return def
-		}
-	}
-	fallbacks := []*AICodeExperienceGroup{
-		c.AgentExperiences,
-		c.ImageGenerationExperiences,
-		c.CommitMessageExperiences,
-		c.WebSearchExperiences,
-		c.TieredFlashLiteExperiences,
-		c.TieredFlashExperiences,
-		c.TieredProExperiences,
-		c.AudioTranscriptionExperiences,
-	}
-	for _, group := range fallbacks {
-		if group == nil {
-			continue
-		}
-		if def := strings.TrimSpace(group.DefaultExperience); def != "" {
-			return def
-		}
-	}
-	return ""
-}
-
-// AICodeExperimentFlag represents one typed experiment flag from GET /v1alpha:fetchConfig.
 type AICodeExperimentFlag struct {
 	Name            string
 	BoolValue       *bool
@@ -1596,7 +1468,18 @@ type AICodeExperimentFlag struct {
 }
 
 // AICodeConfigModel represents a model entry in FetchConfigResponse.
+// AICodeCatalogGenerationConfig holds advertised defaults, not request overrides.
+type AICodeCatalogGenerationConfig struct {
+	MaxOutputTokens int
+	ThinkingLevel   string
+	ThinkingBudget  *int32
+	IncludeThoughts *bool
+}
+
 type AICodeConfigModel struct {
+	GenerationConfig                             *AICodeCatalogGenerationConfig
+	ClientModelEnumName                          string
+	Unavailable                                  bool
 	ModelID                                      string
 	Name                                         string
 	DisplayName                                  string
@@ -1823,6 +1706,11 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 			client.Transport = transport
 			defer transport.CloseIdleConnections()
 		}
+	} else {
+		// Copy caller options but never forward a credential to a redirect target.
+		copyClient := *client
+		copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copyClient
 	}
 
 	var bodyReader io.Reader
@@ -1867,7 +1755,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 		const maxErrBytes = 64 << 10
 		errBody, errRead := io.ReadAll(io.LimitReader(resp.Body, maxErrBytes))
 		if errRead != nil {
-			return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: read error response: %w", path, errRead)
+			return nil, classifyGoogleRPCProbeStatus(resp.StatusCode, 0, "", false), fmt.Errorf("aicode probe %s: read error response: %w", path, errRead)
 		}
 		rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(errBody)
 		status := classifyAICodeProbeStatus(resp.StatusCode, rpcErr, hasRPC, errBody)
@@ -1922,7 +1810,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 	out := &AICodeLicensesResponse{
 		RawBody: bytes.Clone(body),
 	}
-	if licenses := top.Get("licenses"); licenses.Exists() && licenses.Type != ojson.Null {
+	if licenses := top.Get("licenses"); licenses.Exists() {
 		if !licenses.IsArray() {
 			return nil, false
 		}
@@ -1930,11 +1818,11 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 			if !item.IsObject() {
 				return nil, false
 			}
-			userTier, okTier := parseOptionalOJSONString(item, "userTier")
+			userTier, _, okTier := parseAICodeProtoFieldPair(item, "userTier", "user_tier", parseOJSONStringValue)
 			if !okTier {
 				return nil, false
 			}
-			tierDisplayName, okDisplay := parseOptionalOJSONString(item, "tierDisplayName")
+			tierDisplayName, _, okDisplay := parseAICodeProtoFieldPair(item, "tierDisplayName", "tier_display_name", parseOJSONStringValue)
 			if !okDisplay {
 				return nil, false
 			}
@@ -1942,11 +1830,11 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 				UserTier:        userTier,
 				TierDisplayName: tierDisplayName,
 			}
-			if up := item.Get("upgradeSubscription"); up.Exists() && up.IsObject() {
+			if up := firstAntigravityField(item, "upgradeSubscription", "upgrade_subscription"); up.Exists() && up.IsObject() {
 				lic.UpgradeSubscription = &AICodeUpgradeSubscription{
 					Text:       strings.TrimSpace(up.Get("text").String()),
 					URL:        strings.TrimSpace(up.Get("url").String()),
-					ButtonText: strings.TrimSpace(up.Get("buttonText").String()),
+					ButtonText: strings.TrimSpace(firstOJSONString(up, "buttonText", "button_text")),
 				}
 			}
 			if out.UserTier == "" && lic.UserTier != "" {
@@ -1955,7 +1843,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 			out.Licenses = append(out.Licenses, lic)
 		}
 	}
-	return out, true
+	return out, out.PrimaryUserTier() != ""
 }
 
 // FetchAICodeQuotaStatus invokes GET /v1alpha:fetchQuotaStatus to retrieve quota summary and credit balances.
@@ -2084,7 +1972,10 @@ func parseAICodeQuotaGroups(groups ojson.Result) []AICodeQuotaGroup {
 				if !bItem.IsObject() {
 					continue
 				}
-				group.Buckets = append(group.Buckets, parseAICodeQuotaBucket(bItem))
+				bucket := parseAICodeQuotaBucket(bItem)
+				if bucket.BucketID != "" || bucket.DisplayName != "" || bucket.ResetTime != "" || bucket.HasRemainingFraction || bucket.RemainingAmount != nil {
+					group.Buckets = append(group.Buckets, bucket)
+				}
 			}
 		}
 		out = append(out, group)
@@ -2119,7 +2010,7 @@ func parseAICodeQuotaSummary(summary ojson.Result) *AICodeQuotaSummary {
 				DisplayLabel:     strings.TrimSpace(firstOJSONString(rItem, "displayLabel", "display_label")),
 				ExpireTime:       strings.TrimSpace(firstOJSONString(rItem, "expireTime", "expire_time")),
 				Claimable:        rItem.Get("claimable").Bool(),
-				IneligibleReason: strings.TrimSpace(firstOJSONString(rItem, "ineligibleReason", "ineligible_reason")),
+				IneligibleReason: parseCatalogEnum(firstAntigravityField(rItem, "ineligibleReason", "ineligible_reason"), "BANKED_QUOTA_RESET_INELIGIBLE_REASON_UNSPECIFIED", "USAGE_BELOW_THRESHOLD"),
 				RemainingCount:   int(remainingCount),
 			}
 			bIDs := rItem.Get("bucketIds")
@@ -2133,10 +2024,15 @@ func parseAICodeQuotaSummary(summary ojson.Result) *AICodeQuotaSummary {
 					}
 				}
 			}
-			qs.BankedResets = append(qs.BankedResets, br)
+			if br.ResetID != "" {
+				qs.BankedResets = append(qs.BankedResets, br)
+			}
 		}
 	}
-	return qs
+	if len(qs.BankedResets) > 0 || slices.ContainsFunc(qs.Groups, func(g AICodeQuotaGroup) bool { return len(g.Buckets) > 0 }) {
+		return qs
+	}
+	return nil
 }
 
 // ParseAICodeQuotaStatus decodes a GET /v1alpha:fetchQuotaStatus JSON payload using ojson,
@@ -2158,12 +2054,17 @@ func ParseAICodeQuotaStatus(body []byte) (*AICodeQuotaStatusResponse, bool) {
 			if !item.IsObject() {
 				continue
 			}
+			remaining, hasRemaining := parseOJSONFloat64(firstAntigravityField(item, "remainingFraction", "remaining_fraction"))
+			model := item.Get("model")
+			if !hasRemaining && !model.IsObject() && firstOJSONString(item, "resetTime", "reset_time") == "" {
+				continue
+			}
 			out.Buckets = append(out.Buckets, AICodeModelBucketInfo{
-				RemainingFraction: item.Get("remainingFraction").Float(),
-				ResetTime:         strings.TrimSpace(item.Get("resetTime").String()),
-				QuotaType:         strings.TrimSpace(item.Get("quotaType").String()),
-				ModelID:           strings.TrimSpace(item.Get("model.modelId").String()),
-				DisplayName:       strings.TrimSpace(item.Get("model.displayName").String()),
+				RemainingFraction: remaining,
+				ResetTime:         strings.TrimSpace(firstOJSONString(item, "resetTime", "reset_time")),
+				QuotaType:         parseCatalogEnum(firstAntigravityField(item, "quotaType", "quota_type"), "QUOTA_TYPE_UNSPECIFIED", "REQUESTS"),
+				ModelID:           strings.TrimSpace(firstOJSONString(model, "modelId", "model_id")),
+				DisplayName:       strings.TrimSpace(firstOJSONString(model, "displayName", "display_name")),
 			})
 		}
 	}
@@ -2191,8 +2092,12 @@ func ParseAICodeQuotaStatus(body []byte) (*AICodeQuotaStatusResponse, bool) {
 			if !okMinUsable {
 				return nil, false
 			}
+			creditType := parseCatalogEnum(firstAntigravityField(cItem, "creditType", "credit_type"), "CREDIT_TYPE_UNSPECIFIED", "GOOGLE_ONE_AI")
+			if creditType == "" {
+				continue
+			}
 			out.AvailableCredits = append(out.AvailableCredits, AICodeCredit{
-				CreditType:             strings.TrimSpace(firstOJSONString(cItem, "creditType", "credit_type")),
+				CreditType:             creditType,
 				CreditAmount:           creditAmt,
 				MinimumUsableCreditAmt: minUsableAmt,
 			})
@@ -2208,10 +2113,18 @@ func ParseAICodeQuotaStatus(body []byte) (*AICodeQuotaStatusResponse, bool) {
 	if !overage.Exists() {
 		overage = top.Get("overage_info")
 	}
-	if overage.Exists() && overage.IsObject() {
+	if enabled := overage.Get("enabled"); enabled.Type == ojson.True || enabled.Type == ojson.False {
 		out.OverageInfo = &AICodeOverageInfo{
-			Enabled: overage.Get("enabled").Bool(),
+			Enabled: enabled.Bool(),
 		}
+	}
+	if len(out.Buckets) == 0 && len(out.AvailableCredits) == 0 && out.QuotaSummary == nil && out.OverageInfo == nil {
+		for _, group := range out.Groups {
+			if len(group.Buckets) > 0 {
+				return out, true
+			}
+		}
+		return nil, false
 	}
 	return out, true
 }
@@ -2248,8 +2161,12 @@ func ParseAICodeClaimBankedQuotaReset(body []byte) (*AICodeClaimBankedQuotaReset
 	if !top.IsObject() {
 		return nil, false
 	}
+	summary := parseAICodeQuotaSummary(firstAntigravityField(top, "quotaSummary", "quota_summary"))
+	if summary == nil {
+		return nil, false
+	}
 	return &AICodeClaimBankedQuotaResetResponse{
-		QuotaSummary: parseAICodeQuotaSummary(top.Get("quotaSummary")),
+		QuotaSummary: summary,
 		RawBody:      bytes.Clone(body),
 	}, true
 }
@@ -2379,7 +2296,11 @@ func parseOJSONEnumValue(node ojson.Result, canonicalize func(int64) string) (st
 	}
 	switch node.Type {
 	case ojson.String:
-		return strings.TrimSpace(node.String()), true
+		name := strings.TrimSpace(node.Str)
+		if v, err := strconv.ParseInt(name, 10, 32); err == nil && canonicalize != nil {
+			return canonicalize(v), true
+		}
+		return name, true
 	case ojson.Number:
 		v, ok := parseOJSONInt64(node)
 		if !ok || v < math.MinInt32 || v > math.MaxInt32 {
@@ -2700,7 +2621,11 @@ func parseAICodeAvailableExperiences(node ojson.Result) ([]AICodeExperience, boo
 		return nil, false
 	}
 	var out []AICodeExperience
-	for _, eItem := range node.Array() {
+	items := node.Array()
+	if len(items) > antigravityMaxCatalogModels {
+		return nil, false
+	}
+	for _, eItem := range items {
 		if !eItem.IsObject() {
 			return nil, false
 		}
@@ -2726,7 +2651,7 @@ func parseAICodeAvailableExperiences(node ojson.Result) ([]AICodeExperience, boo
 			Name:                expName,
 			Model:               parsedModel,
 			ClientModelEnumName: clientEnum,
-			Disabled:            topDisabled || sc.disabled,
+			Disabled:            topDisabled || sc.disabled || unavailableAntigravityCatalogModel(eItem),
 			HasSurfaceConfig:    hasSC,
 		})
 	}
@@ -2738,7 +2663,11 @@ func parseAICodeAvailableModels(node ojson.Result) ([]AICodeConfigModel, bool) {
 		return nil, false
 	}
 	var out []AICodeConfigModel
-	for _, mItem := range node.Array() {
+	items := node.Array()
+	if len(items) > antigravityMaxCatalogModels {
+		return nil, false
+	}
+	for _, mItem := range items {
 		if !mItem.IsObject() {
 			return nil, false
 		}
@@ -2761,7 +2690,7 @@ func parseAICodeConfigModel(node ojson.Result) (AICodeConfigModel, bool) {
 	modelID, _, okModelID := parseAICodeProtoFieldPair(node, "modelId", "model_id", parseOJSONStringValue)
 	name, okName := parseOptionalOJSONString(node, "name")
 	modelName, _, okModelName := parseAICodeProtoFieldPair(node, "modelName", "model_name", parseOJSONStringValue)
-	_, _, okClientEnum := parseAICodeProtoFieldPair(node, "clientModelEnumName", "client_model_enum_name", parseOJSONRawStringValue)
+	clientEnum, _, okClientEnum := parseAICodeProtoFieldPair(node, "clientModelEnumName", "client_model_enum_name", parseOJSONRawStringValue)
 	displayName, _, okDisplayName := parseAICodeProtoFieldPair(node, "displayName", "display_name", parseOJSONStringValue)
 	baseModelID, _, okBaseModelID := parseAICodeProtoFieldPair(node, "baseModelId", "base_model_id", parseOJSONStringValue)
 	version, okVersion := parseOptionalOJSONString(node, "version")
@@ -2800,10 +2729,14 @@ func parseAICodeConfigModel(node ojson.Result) (AICodeConfigModel, bool) {
 	}
 	inputLimit, _, okInputLimit := parseAICodeProtoFieldPair(node, "inputTokenLimit", "input_token_limit", parseOJSONInt32)
 	outputLimit, _, okOutputLimit := parseAICodeProtoFieldPair(node, "outputTokenLimit", "output_token_limit", parseOJSONInt32)
-	if !okInputLimit || !okOutputLimit {
+	generation, _, okGeneration := parseAICodeProtoFieldPair(node, "generationConfig", "generation_config", parseAICodeCatalogGenerationConfig)
+	if !okInputLimit || !okOutputLimit || !okGeneration {
 		return AICodeConfigModel{}, false
 	}
 	return AICodeConfigModel{
+		GenerationConfig:            generation,
+		ClientModelEnumName:         clientEnum,
+		Unavailable:                 unavailableAntigravityCatalogModel(node),
 		ModelID:                     modelID,
 		Name:                        name,
 		DisplayName:                 displayName,
@@ -2852,21 +2785,6 @@ func ParseAICodeConfig(body []byte) (*AICodeConfigResponse, bool) {
 		return nil, false
 	} else if hasExps {
 		out.AvailableExperiences = exps
-		for _, exp := range exps {
-			if !exp.Disabled && !exp.Model.Disabled && exp.Name != "" {
-				for _, key := range []string{
-					NormalizeAntigravityModelID(exp.Model.ModelID),
-					NormalizeAntigravityModelID(exp.Model.BaseModelID),
-					NormalizeAntigravityModelID(exp.ClientModelEnumName),
-				} {
-					if key != "" {
-						if _, exists := out.ModelToExperience[key]; !exists {
-							out.ModelToExperience[key] = exp.Name
-						}
-					}
-				}
-			}
-		}
 	}
 	if models, hasModels, okModels := parseAICodeProtoFieldPair(top, "availableModels", "available_models", parseAICodeAvailableModels); !okModels {
 		return nil, false
@@ -2880,6 +2798,11 @@ func ParseAICodeConfig(body []byte) (*AICodeConfigResponse, bool) {
 	if !sc.IsEmpty() {
 		out.SurfaceConfig = sc
 	}
+	if len(out.AvailableModels) == 0 && len(out.AvailableExperiences) == 0 && len(out.ExperimentFlags) == 0 && len(out.EnabledExperimentIDs) == 0 && out.SurfaceConfig.IsEmpty() {
+		return nil, false
+	}
+	denied, _ := aicodeCatalogDenials(out)
+	out.ModelToExperience = aicodeExperienceIndex(out.AvailableExperiences, denied)
 	return out, true
 }
 
@@ -2953,20 +2876,50 @@ func parseAICodeSurfaceConfig(node ojson.Result) (*AICodeSurfaceConfig, bool) {
 // v1internal metadata unless allowAuthoritativeEmpty revokes stale models.
 func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, cfg *AICodeConfigResponse, licenses *AICodeLicensesResponse, allowAuthoritativeEmpty bool) AntigravityModelCapabilityHints {
 	out := base.Clone()
-	if cfg != nil {
-		var disabledExpNames map[string]struct{}
+	if cfg != nil && (len(cfg.AvailableModels) > 0 || len(cfg.AvailableExperiences) > 0 || len(cfg.ExperimentFlags) > 0 || len(cfg.BoolFlags) > 0 || !cfg.SurfaceConfig.IsEmpty()) {
+		disabledModelKeys, disabledExpNames := aicodeCatalogDenials(cfg)
+		if out.UnavailableModelIDs == nil {
+			out.UnavailableModelIDs = make(map[string]struct{})
+		}
+		maps.Copy(out.UnavailableModelIDs, disabledModelKeys)
+		for id := range out.UnavailableModelIDs {
+			delete(out.ModelIDs, id)
+			delete(out.CatalogModels, id)
+			delete(out.WebSearchModelIDs, id)
+			delete(out.AdaptiveThinkingModelIDs, id)
+			delete(out.ThoughtCirculationModelIDs, id)
+			delete(out.DeferredToolLoadingModelIDs, id)
+			delete(out.MidConversationDeveloperInstructionsModelIDs, id)
+			delete(out.ModelThinkingLevels, id)
+		}
+		for id := range out.ModelEnums {
+			if _, denied := out.UnavailableModelIDs[NormalizeAntigravityModelID(id)]; denied {
+				delete(out.ModelEnums, id)
+			}
+		}
+		if out.CatalogModels == nil {
+			out.CatalogModels = make(map[string]AntigravityCatalogModel)
+		}
+		for group, levels := range out.ThinkingGroups {
+			for level := range levels {
+				if _, denied := out.UnavailableModelIDs[group+"-"+level]; denied {
+					delete(levels, level)
+					delete(out.ThinkingWebSearch, group+"-"+level)
+				}
+			}
+		}
 		enabledModelsAdded := 0
 		mergeModel := func(m AICodeConfigModel, clientEnum string) {
-			if m.Disabled {
+			normID := aicodeCatalogModelID(m)
+			if _, denied := out.UnavailableModelIDs[normID]; denied || m.Disabled || m.Unavailable || !validAntigravityCatalogID(normID) {
 				return
 			}
-			modelID := strings.TrimSpace(m.ModelID)
-			if modelID == "" && strings.TrimSpace(m.Name) != "" {
-				modelID = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.Name), "models/"))
-			}
-			normID := NormalizeAntigravityModelID(modelID)
-			if normID == "" {
-				return
+			out.CatalogModels[normID] = fillCatalogModel(out.CatalogModels[normID], catalogModelFromAICode(m))
+			if m.GenerationConfig != nil && m.GenerationConfig.ThinkingLevel != "" {
+				if out.ModelThinkingLevels == nil {
+					out.ModelThinkingLevels = make(map[string]string)
+				}
+				out.ModelThinkingLevels[normID] = m.GenerationConfig.ThinkingLevel
 			}
 			if out.ModelIDs == nil {
 				out.ModelIDs = make(map[string]struct{})
@@ -2979,8 +2932,8 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 				if out.ModelEnums == nil {
 					out.ModelEnums = make(map[string]string)
 				}
-				if strings.TrimSpace(out.ModelEnums[modelID]) == "" && strings.TrimSpace(out.ModelEnums[normID]) == "" {
-					out.ModelEnums[strings.Clone(modelID)] = strings.Clone(trimmedEnum)
+				if strings.TrimSpace(out.ModelEnums[normID]) == "" {
+					out.ModelEnums[strings.Clone(normID)] = strings.Clone(trimmedEnum)
 				}
 			}
 
@@ -3020,56 +2973,16 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 		}
 
 		hasAvailableExperiences := len(cfg.AvailableExperiences) > 0
-		var freshExperiences map[string]string
-		if hasAvailableExperiences {
-			freshExperiences = make(map[string]string)
+		freshExperiences := aicodeExperienceIndex(cfg.AvailableExperiences, out.UnavailableModelIDs)
+		for _, model := range cfg.AvailableModels {
+			mergeModel(model, model.ClientModelEnumName)
 		}
-		var disabledModelKeys map[string]struct{}
 		for _, exp := range cfg.AvailableExperiences {
-			trimmedName := strings.TrimSpace(exp.Model.Name)
-			strippedName := strings.TrimPrefix(trimmedName, "models/")
-			expKeys := []string{
-				exp.Model.ModelID,
-				strippedName,
-				trimmedName,
-				exp.Model.BaseModelID,
-				exp.ClientModelEnumName,
-			}
-			if exp.Disabled || exp.Model.Disabled {
-				if expName := strings.TrimSpace(exp.Name); expName != "" {
-					if disabledExpNames == nil {
-						disabledExpNames = make(map[string]struct{})
-					}
-					disabledExpNames[expName] = struct{}{}
-				}
-				for _, rawKey := range expKeys {
-					if normKey := NormalizeAntigravityModelID(rawKey); normKey != "" {
-						if disabledModelKeys == nil {
-							disabledModelKeys = make(map[string]struct{})
-						}
-						disabledModelKeys[normKey] = struct{}{}
-					}
-				}
-				continue
-			}
-			mergeModel(exp.Model, exp.ClientModelEnumName)
-			expName := strings.TrimSpace(exp.Name)
-			if expName == "" {
-				continue
-			}
-			for _, rawKey := range expKeys {
-				normKey := NormalizeAntigravityModelID(rawKey)
-				if normKey == "" {
-					continue
-				}
-				if freshExperiences == nil {
-					freshExperiences = make(map[string]string)
-				}
-				if _, exists := freshExperiences[normKey]; !exists {
-					freshExperiences[normKey] = strings.Clone(expName)
-				}
+			if !exp.Disabled {
+				mergeModel(exp.Model, exp.ClientModelEnumName)
 			}
 		}
+		mergeAICodeThinkingGroups(&out, cfg)
 		for rawKey, rawExp := range cfg.ModelToExperience {
 			normKey := NormalizeAntigravityModelID(rawKey)
 			expName := strings.TrimSpace(rawExp)
@@ -3079,7 +2992,7 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 			if _, isDisabledExp := disabledExpNames[expName]; isDisabledExp {
 				continue
 			}
-			if _, isDisabledKey := disabledModelKeys[normKey]; isDisabledKey {
+			if _, isDisabledKey := out.UnavailableModelIDs[normKey]; isDisabledKey {
 				continue
 			}
 			if freshExperiences == nil {
@@ -3094,14 +3007,12 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 		} else if len(freshExperiences) > 0 {
 			out.AICodeExperiences = freshExperiences
 		}
-		for _, m := range cfg.AvailableModels {
-			mergeModel(m, "")
-		}
-		// Authoritative empty catalog (either empty lists or all items disabled) must produce
-		// a non-nil empty ModelIDs map and clear stale model capabilities.
-		if allowAuthoritativeEmpty && enabledModelsAdded == 0 {
+		// A catalog with explicit model entries but no enabled models clears stale capabilities.
+		// A flag-only or missing catalog does not make a negative availability assertion.
+		if allowAuthoritativeEmpty && enabledModelsAdded == 0 && (hasAvailableExperiences || len(cfg.AvailableModels) > 0) {
 			out.ModelIDs = make(map[string]struct{})
 			out.ModelEnums = nil
+			out.CatalogModels = nil
 			out.WebSearchModelIDs = make(map[string]struct{})
 			out.ThinkingGroups = nil
 			out.ThinkingWebSearch = nil
@@ -3118,8 +3029,8 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 		out.AICodeExperimentFlags = cfg.ExperimentBoolFlags()
 		out.AICodeFlagsLoaded = true
 	}
-	if licenses != nil {
-		out.AICodeUserTier = licenses.PrimaryUserTier()
+	if tier := licenses.PrimaryUserTier(); tier != "" {
+		out.AICodeUserTier = tier
 	}
 	return out
 }
@@ -3219,6 +3130,9 @@ func parseGoogleInBandRPCError(body []byte) (code int, status string, isScopeIns
 	return rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient, true
 }
 
+// ErrAICodeCatalogUnavailable reports that every listed AICode model was explicitly disabled or unavailable.
+var ErrAICodeCatalogUnavailable = errors.New("aicode fetchConfig explicitly denied all listed models")
+
 // ValidateAICodeConfigCatalog enforces all 4 Hub 2.36.0 fetchConfig catalog
 // gates (0x142d42d00 convertFetchConfigResponseToModels):
 //  1. Non-empty agySurfaceConfig
@@ -3226,6 +3140,9 @@ func parseGoogleInBandRPCError(body []byte) (code int, status string, isScopeIns
 //  3. At least one experience carrying surfaceConfig
 //  4. At least one enabled agent experience resolving to a known non-unspecified MODEL_* enum
 func ValidateAICodeConfigCatalog(cfg *AICodeConfigResponse) error {
+	if aicodeCatalogExplicitlyUnavailable(cfg) {
+		return ErrAICodeCatalogUnavailable
+	}
 	if cfg == nil || cfg.SurfaceConfig == nil || cfg.SurfaceConfig.IsEmpty() {
 		return fmt.Errorf("aicode fetchConfig response missing agySurfaceConfig")
 	}
@@ -3253,8 +3170,13 @@ func ValidateAICodeConfigCatalog(cfg *AICodeConfigResponse) error {
 			agentNames[def] = struct{}{}
 		}
 	}
+	denied, _ := aicodeCatalogDenials(cfg)
 	for _, exp := range cfg.AvailableExperiences {
-		if exp.Disabled || exp.Model.Disabled || !exp.HasSurfaceConfig {
+		id := aicodeCatalogModelID(exp.Model)
+		if _, blocked := denied[id]; blocked || !validAntigravityCatalogID(id) {
+			continue
+		}
+		if exp.Disabled || exp.Model.Disabled || exp.Model.Unavailable || !exp.HasSurfaceConfig {
 			continue
 		}
 		name := strings.TrimSpace(exp.Name)
@@ -3476,6 +3398,10 @@ func classifyAICodeProbeStatus(httpStatus int, rpcErr antigravity.GoogleInBandRP
 	if httpStatus == http.StatusForbidden && hasRPC && !rpcErr.HasErrorInfo &&
 		rpcErr.RawStatus == "PERMISSION_DENIED" && !isScope {
 		return AntigravityProbeStatusBackendPermissionDenied
+	}
+
+	if !hasRPC && (httpStatus == http.StatusMethodNotAllowed || httpStatus == http.StatusNotImplemented) {
+		return AntigravityProbeStatusUnsupported
 	}
 
 	return classifyGoogleRPCProbeStatus(httpStatus, rpcErr.Code, rpcErr.Status, false)

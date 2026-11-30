@@ -198,7 +198,7 @@ func TestCompleteAntigravityOAuth(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader(respJSON)),
 				}, nil
 			case strings.HasPrefix(req.URL.String(), "https://www.googleapis.com/oauth2/v2/userinfo"):
-				respJSON := `{"email":"complete@example.com"}`
+				respJSON := `{"email":"complete@example.com","id":"10001","verified_email":true}`
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
@@ -225,8 +225,8 @@ func TestCompleteAntigravityOAuth(t *testing.T) {
 	if record == nil {
 		t.Fatal("expected non-nil Auth record")
 	}
-	if record.Label != "complete@example.com" {
-		t.Fatalf("Label = %q, want complete@example.com", record.Label)
+	if record.Label != "antigravity" || strings.Contains(record.FileName, "complete@example.com") || strings.Contains(record.FileName, "10001") {
+		t.Fatalf("unexpected public login label or filename: %q / %q", record.Label, record.FileName)
 	}
 	if record.Metadata["project_id"] != "complete-proj-123" {
 		t.Fatalf("Metadata[project_id] = %v, want complete-proj-123", record.Metadata["project_id"])
@@ -335,13 +335,13 @@ func TestCompleteAntigravityOAuthPersistsPaidTierFromTwoPassLoadCodeAssist(t *te
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"access_token":"mock-token","refresh_token":"mock-refresh","expires_in":3600,"token_type":"Bearer"}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"mock-token","refresh_token":"mock-refresh","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"}`)),
 				}, nil
 			case strings.HasPrefix(req.URL.String(), "https://www.googleapis.com/oauth2/v2/userinfo"):
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"email":"paidtier@example.com"}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"email":"paidtier@example.com","id":"10002","verified_email":true}`)),
 				}, nil
 			case strings.Contains(req.URL.String(), "loadCodeAssist"):
 				bodyBytes, _ := io.ReadAll(req.Body)
@@ -350,7 +350,7 @@ func TestCompleteAntigravityOAuthPersistsPaidTierFromTwoPassLoadCodeAssist(t *te
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     make(http.Header),
-						Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-oauth-2pass","currentTier":{"id":"free-tier"}}`)),
+						Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-oauth-2pass","currentTier":{"id":"free-tier"},"region":"us-central1"}`)),
 					}, nil
 				case 2:
 					if !strings.Contains(string(bodyBytes), `"cloudaicompanionProject":"proj-oauth-2pass"`) {
@@ -381,6 +381,9 @@ func TestCompleteAntigravityOAuthPersistsPaidTierFromTwoPassLoadCodeAssist(t *te
 	}
 	if record.Metadata["project_id"] != "proj-oauth-2pass" {
 		t.Fatalf("Metadata[project_id] = %v, want proj-oauth-2pass", record.Metadata["project_id"])
+	}
+	if record.Metadata["aicode_scope_granted"] != true || record.Metadata["current_tier"] != "free-tier" || record.Metadata["region"] != "us-central1" {
+		t.Fatal("login did not persist the observed scope, current tier and region")
 	}
 	if record.Metadata["paid_tier"] != "g1-pro-tier" {
 		t.Fatalf("Metadata[paid_tier] = %v, want g1-pro-tier", record.Metadata["paid_tier"])

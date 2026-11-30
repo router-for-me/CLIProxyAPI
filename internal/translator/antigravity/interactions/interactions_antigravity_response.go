@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -43,6 +45,30 @@ type antigravityToInteractionsStreamState struct {
 	ToolNameMap      map[string]string
 	ActiveToolCall   *antigravityInteractionsToolCall
 	LastFinishReason string
+	ToolIDs          antigravityInteractionsToolIDs
+	UnsupportedMedia bool
+}
+
+var antigravityInteractionsIDCounter atomic.Uint64
+
+func newAntigravityInteractionsID(prefix string) string {
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), antigravityInteractionsIDCounter.Add(1))
+}
+
+type antigravityInteractionsToolIDs map[string]struct{}
+
+func (ids *antigravityInteractionsToolIDs) claim(upstreamID string, stepIndex int) string {
+	if *ids == nil {
+		*ids = make(antigravityInteractionsToolIDs)
+	}
+	id := strings.Clone(upstreamID)
+	for {
+		if _, used := (*ids)[id]; id != "" && !used {
+			(*ids)[id] = struct{}{}
+			return id
+		}
+		id = fmt.Sprintf("%s_%d", newAntigravityInteractionsID("step"), stepIndex)
+	}
 }
 
 func ConvertAntigravityResponseToInteractions(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
@@ -55,7 +81,7 @@ func ConvertAntigravityResponseToInteractions(ctx context.Context, modelName str
 	}
 	if *param == nil {
 		*param = &antigravityToInteractionsStreamState{
-			ID:          fmt.Sprintf("interaction_%d", time.Now().UnixNano()),
+			ID:          newAntigravityInteractionsID("interaction"),
 			ToolNameMap: util.DisambiguatedToolNameMap(originalRequestRawJSON),
 		}
 	}
@@ -130,14 +156,16 @@ func ConvertAntigravityResponseToInteractionsNonStream(ctx context.Context, mode
 	outDoc := ojson.NewDoc([]byte(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`))
 	id := root.Get("responseId").String()
 	if id == "" {
-		id = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
+		id = newAntigravityInteractionsID("interaction")
 	}
 	_ = outDoc.Set("id", id)
 	_ = outDoc.Set("status", interactionsStatusFromAntigravityFinishReason(antigravityFinishReason(root)))
 	_ = outDoc.Set("model", modelName)
 	var steps [][]byte
+	var toolIDs antigravityInteractionsToolIDs
+	var unsupportedMedia bool
 	root.Get("candidates.0.content.parts").ForEach(func(_, part ojson.Result) bool {
-		for _, step := range antigravityPartToInteractionsStepsAt(part, len(steps)) {
+		for _, step := range antigravityPartToInteractionsSteps(part, len(steps), &toolIDs, &unsupportedMedia) {
 			if len(step) > 0 {
 				steps = append(steps, step)
 			}
@@ -146,6 +174,9 @@ func ConvertAntigravityResponseToInteractionsNonStream(ctx context.Context, mode
 	})
 	if len(steps) > 0 {
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "steps", steps)
+	}
+	if unsupportedMedia {
+		translatorcommon.SetInlineMediaWarning(outDoc)
 	}
 	setInteractionsUsageFromAntigravityDoc(outDoc, "usage", root)
 	return outDoc.Bytes()
@@ -255,6 +286,9 @@ func appendAntigravityInteractionsCompleted(out [][]byte, st *antigravityToInter
 	if root.Exists() {
 		setInteractionsStreamUsageFromAntigravityDoc(completedDoc, "interaction.usage", root)
 	}
+	if st.UnsupportedMedia {
+		translatorcommon.SetInlineMediaWarning(completedDoc)
+	}
 	out = append(out, translatorcommon.SSEEventData("interaction.completed", completedDoc.Bytes()))
 	st.Completed = true
 	return out
@@ -272,19 +306,16 @@ func appendAntigravityInteractionsDone(out [][]byte, st *antigravityToInteractio
 func appendAntigravityInteractionsStepStart(out [][]byte, st *antigravityToInteractionsStreamState, stepType string, part ojson.Result) [][]byte {
 	st.ActiveStepIndex = st.StepIndex
 	st.StepIndex++
-	st.StepID = fmt.Sprintf("step_%d_%d", time.Now().UnixNano(), st.ActiveStepIndex)
+	st.StepID = ""
 	st.ActiveStepType = strings.Clone(stepType)
 	st.ActiveStepOpen = true
 	stepStartDoc := ojson.NewDoc([]byte(`{"index":0,"step":{"type":""},"event_type":"step.start"}`))
 	_ = stepStartDoc.Set("index", st.ActiveStepIndex)
 	_ = stepStartDoc.Set("step.type", stepType)
 	if stepType == "function_call" {
-		id := antigravityFunctionPartID(part)
-		if id == "" {
-			id = st.StepID
-		}
-		_ = stepStartDoc.Set("step.id", id)
-		_ = stepStartDoc.Set("step.call_id", id)
+		st.StepID = st.ToolIDs.claim(antigravityFunctionPartID(part), st.ActiveStepIndex)
+		_ = stepStartDoc.Set("step.id", st.StepID)
+		_ = stepStartDoc.Set("step.call_id", st.StepID)
 		_ = stepStartDoc.Set("step.name", part.Get("name").String())
 		_ = stepStartDoc.SetRaw("step.arguments", `{}`)
 	}
@@ -527,11 +558,7 @@ func appendAntigravityPartToInteractionsStream(out [][]byte, st *antigravityToIn
 					out = appendAntigravityThoughtSignature(out, st, part)
 					out = appendAntigravityInteractionsStepStop(out, st)
 					out = appendAntigravityInteractionsStepStart(out, st, "function_call", fc)
-					id := strings.Clone(antigravityFunctionPartID(fc))
-					if id == "" {
-						id = st.StepID
-					}
-					streamingCall.ID = id
+					streamingCall.ID = st.StepID
 					streamingCall.Index = st.ActiveStepIndex
 					if delta != "" {
 						out = appendAntigravityInteractionsArgumentsDelta(out, st, delta)
@@ -572,11 +599,7 @@ func appendAntigravityPartToInteractionsStream(out [][]byte, st *antigravityToIn
 			}
 			recordAntigravityToolThoughtSignature(active, antigravityThoughtSignature(part))
 			if active.StreamingCall == nil && hasPartialArgs && !active.ArgumentsStarted {
-				id := strings.Clone(antigravityFunctionPartID(fc))
-				if id == "" {
-					id = st.StepID
-				}
-				active.StreamingCall = translatorcommon.NewVertexStreamingToolCall(active.RawName, active.RawName, active.UpstreamID, id, active.StepIndex)
+				active.StreamingCall = translatorcommon.NewVertexStreamingToolCall(active.RawName, active.RawName, active.UpstreamID, st.StepID, active.StepIndex)
 			}
 			if active.StreamingCall != nil {
 				ownedFC := ojson.Parse(strings.Clone(fc.Raw))
@@ -649,13 +672,16 @@ func appendAntigravityPartToInteractionsStream(out [][]byte, st *antigravityToIn
 		out = append(out, translatorcommon.SSEEventData("step.delta", deltaDoc.Bytes()))
 		return appendAntigravityInteractionsStepStop(out, st)
 	}
-	if item := antigravityPartInlineDataContent(part); len(item) > 0 {
-		out = ensureAntigravityInteractionsStep(out, st, "model_output", ojson.Result{})
-		deltaDoc := ojson.NewDoc([]byte(`{"index":0,"delta":{},"event_type":"step.delta"}`))
-		_ = deltaDoc.Set("index", st.ActiveStepIndex)
-		_ = deltaDoc.SetRawBytes("delta", item)
-		out = append(out, translatorcommon.SSEEventData("step.delta", deltaDoc.Bytes()))
-		return appendAntigravityThoughtSignature(out, st, part)
+	if item, hasInline := antigravityPartInlineDataContent(part); hasInline {
+		if len(item) > 0 {
+			out = ensureAntigravityInteractionsStep(out, st, "model_output", ojson.Result{})
+			deltaDoc := ojson.NewDocString(`{"index":0,"delta":{},"event_type":"step.delta"}`)
+			_ = deltaDoc.Set("index", st.ActiveStepIndex)
+			_ = deltaDoc.SetRawBytes("delta", item)
+			out = append(out, translatorcommon.SSEEventData("step.delta", deltaDoc.Bytes()))
+			return appendAntigravityThoughtSignature(out, st, part)
+		}
+		st.UnsupportedMedia = true
 	}
 	if sig := antigravityThoughtSignature(part); sig != "" {
 		return appendAntigravityThoughtSignature(out, st, part)
@@ -671,11 +697,7 @@ func appendAntigravityThoughtSignature(out [][]byte, st *antigravityToInteractio
 	return out
 }
 
-func antigravityPartToInteractionsSteps(part ojson.Result) [][]byte {
-	return antigravityPartToInteractionsStepsAt(part, 0)
-}
-
-func antigravityPartToInteractionsStepsAt(part ojson.Result, stepIndex int) [][]byte {
+func antigravityPartToInteractionsSteps(part ojson.Result, stepIndex int, toolIDs *antigravityInteractionsToolIDs, unsupportedMedia *bool) [][]byte {
 	sig := antigravityThoughtSignature(part)
 	if fc := part.Get("functionCall"); fc.Exists() {
 		var steps [][]byte
@@ -684,10 +706,7 @@ func antigravityPartToInteractionsStepsAt(part ojson.Result, stepIndex int) [][]
 		}
 		stepDoc := ojson.NewDoc([]byte(`{"type":"function_call","name":"","arguments":{}}`))
 		_ = stepDoc.Set("name", fc.Get("name").String())
-		id := antigravityFunctionPartID(fc)
-		if id == "" {
-			id = fmt.Sprintf("step_%d_%d", time.Now().UnixNano(), stepIndex+len(steps))
-		}
+		id := toolIDs.claim(antigravityFunctionPartID(fc), stepIndex+len(steps))
 		_ = stepDoc.Set("id", id)
 		_ = stepDoc.Set("call_id", id)
 		translatorcommon.SetGeminiFunctionCallArgsDoc(stepDoc, "arguments", fc.Get("args"))
@@ -728,25 +747,17 @@ func antigravityPartToInteractionsStepsAt(part ojson.Result, stepIndex int) [][]
 		}
 		return steps
 	}
-	if inline := part.Get("inlineData"); inline.Exists() {
-		if step := antigravityInlineDataToInteractionsStep(inline); len(step) > 0 {
-			var steps [][]byte
-			steps = append(steps, step)
+	if item, hasInline := antigravityPartInlineDataContent(part); hasInline {
+		if len(item) > 0 {
+			stepDoc := ojson.NewDocString(`{"type":"model_output","content":[]}`)
+			translatorcommon.SetRawArrayItemsDoc(stepDoc, "content", [][]byte{item})
+			steps := [][]byte{stepDoc.Bytes()}
 			if sig != "" {
 				steps = append(steps, antigravityThoughtStepJSON(sig, ""))
 			}
 			return steps
 		}
-	}
-	if inline := part.Get("inline_data"); inline.Exists() {
-		if step := antigravityInlineDataToInteractionsStep(inline); len(step) > 0 {
-			var steps [][]byte
-			steps = append(steps, step)
-			if sig != "" {
-				steps = append(steps, antigravityThoughtStepJSON(sig, ""))
-			}
-			return steps
-		}
+		*unsupportedMedia = true
 	}
 	if sig != "" {
 		return [][]byte{antigravityThoughtStepJSON(sig, "")}
@@ -767,38 +778,21 @@ func antigravityThoughtStepJSON(sig, text string) []byte {
 	return stepDoc.Bytes()
 }
 
-func antigravityPartToInteractionsStep(part ojson.Result) []byte {
-	steps := antigravityPartToInteractionsSteps(part)
-	if len(steps) == 0 {
-		return nil
-	}
-	for _, s := range steps {
-		if ojson.GetBytesNoCopy(s, "type").String() == "function_call" {
-			return s
+func antigravityPartInlineDataContent(part ojson.Result) ([]byte, bool) {
+	hasInline := false
+	for _, field := range []string{"inlineData", "inline_data"} {
+		if inline := part.Get(field); inline.Exists() {
+			hasInline = true
+			if item := antigravityInlineDataToInteractionsContent(inline); len(item) > 0 {
+				return item, true
+			}
 		}
 	}
-	return steps[0]
-}
-
-func antigravityPartInlineDataContent(part ojson.Result) []byte {
-	if inline := part.Get("inlineData"); inline.Exists() {
-		if item := antigravityInlineDataToInteractionsContent(inline); len(item) > 0 {
-			return item
-		}
-	}
-	if inline := part.Get("inline_data"); inline.Exists() {
-		if item := antigravityInlineDataToInteractionsContent(inline); len(item) > 0 {
-			return item
-		}
-	}
-	return nil
+	return nil, hasInline
 }
 
 func antigravityInlineDataToInteractionsContent(inline ojson.Result) []byte {
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
-	}
+	mimeType := antigravitygemini.AntigravityResponseMediaMIMEType(inline)
 	data := inline.Get("data").String()
 	if mimeType == "" || data == "" {
 		return nil
@@ -818,16 +812,6 @@ func antigravityInlineDataToInteractionsContent(inline ojson.Result) []byte {
 	_ = itemDoc.Set("mime_type", mimeType)
 	_ = itemDoc.Set("data", data)
 	return itemDoc.Bytes()
-}
-
-func antigravityInlineDataToInteractionsStep(inline ojson.Result) []byte {
-	item := antigravityInlineDataToInteractionsContent(inline)
-	if len(item) == 0 {
-		return nil
-	}
-	stepDoc := ojson.NewDoc([]byte(`{"type":"model_output","content":[]}`))
-	translatorcommon.SetRawArrayItemsDoc(stepDoc, "content", [][]byte{item})
-	return stepDoc.Bytes()
 }
 
 func antigravityFunctionCallArgsString(args ojson.Result) string {

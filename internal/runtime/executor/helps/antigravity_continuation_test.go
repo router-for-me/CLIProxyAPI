@@ -179,3 +179,28 @@ func TestIsAntigravityContinuationBudgetExhaustedErrorExactJSONIntCode(t *testin
 		}
 	}
 }
+
+func TestAntigravityContinuationReadsSnakeCaseUsageAndMetadata(t *testing.T) {
+	prev := []byte(`{"promptTokenCount":12,"candidates_token_count":3,"thoughts_token_count":2,"candidates_tokens_details":[{"modality":"TEXT","token_count":3}]}`)
+	curr := []byte(`{"prompt_token_count":0,"candidatesTokenCount":4,"thoughtsTokenCount":1,"tool_use_prompt_token_count":2,"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":4}]}`)
+	merged := AccumulateAntigravityUsageMetadata(prev, curr)
+	for path, want := range map[string]int64{
+		"promptTokenCount": 0, "candidatesTokenCount": 7, "thoughtsTokenCount": 3,
+		"toolUsePromptTokenCount": 2, "totalTokenCount": 12, "candidatesTokensDetails.0.tokenCount": 7,
+	} {
+		if got := ojson.GetBytes(merged, path); !got.Exists() || got.Int() != want {
+			t.Errorf("%s = %s, want %d; usage = %s", path, got.Raw, want, merged)
+		}
+	}
+	frame := []byte(`{"response":{"candidates":[{"finish_reason":"CONTINUATION","continuation_token":"token","grounding_metadata":{"webSearchQueries":["example"]}}]}}`)
+	if token, boundary := ExtractAntigravityContinuationToken(frame); !boundary || token != "token" {
+		t.Fatalf("expected continuation, got %q, %t", token, boundary)
+	}
+	stripped := StripAntigravityIntermediateContinuationPayload(frame)
+	if ojson.GetBytes(stripped, "response.candidates.0.finish_reason").Exists() || ojson.GetBytes(stripped, "response.candidates.0.continuation_token").Exists() {
+		t.Fatalf("intermediate finish reason or token was not stripped: %s", stripped)
+	}
+	if !AntigravityContinuationFrameHasContent(stripped) {
+		t.Fatal("snake_case grounding metadata was not recognized as content")
+	}
+}

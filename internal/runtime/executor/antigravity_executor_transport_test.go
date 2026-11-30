@@ -1218,3 +1218,18 @@ func TestAntigravityPoolConfigZeroMaxIdleActivatesShortMode(t *testing.T) {
 		t.Fatalf("wide base IdleConnTimeout = %v, want 0 in short mode", wideBase.IdleConnTimeout)
 	}
 }
+
+func TestAntigravityTransportScopeRecognizesCredentialAliases(t *testing.T) {
+	scope := func(metadata map[string]any) string {
+		return antigravityTransportScope(&cliproxyauth.Auth{ID: t.Name(), Metadata: metadata})
+	}
+	if snake, camel := scope(map[string]any{"refresh_token": "refresh-a"}), scope(map[string]any{"refreshToken": "refresh-a", "access_token": "rotated"}); snake != camel {
+		t.Fatal("equivalent refresh token metadata did not share a transport scope")
+	}
+	if a, b := scope(map[string]any{"accessToken": "access-a"}), scope(map[string]any{"accessToken": "access-b"}); a == b {
+		t.Fatal("different credentials with the same auth ID shared a transport scope")
+	}
+	if a, b := scope(map[string]any{"access_token": "access-a"}), scope(map[string]any{"accessToken": "access-a"}); a != b {
+		t.Fatal("equivalent access token metadata did not share a transport scope")
+	}
+}

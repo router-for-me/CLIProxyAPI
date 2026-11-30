@@ -424,3 +424,56 @@ func TestAntigravityContinuationUnknownTokenFailsBeforeSelection(t *testing.T) {
 		}
 	})
 }
+
+func TestHomeContinuationFieldUsesResolvedProvider(t *testing.T) {
+	for _, provider := range []string{"openai", "antigravity"} {
+		t.Run(provider, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			m.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+			disp := &antigravityContHomeDispatcher{auths: []Auth{{ID: "resolved-" + provider, Provider: provider, Status: StatusActive}}}
+			m.PublishHomeDispatch(disp, executionregistry.New(), 1)
+			m.RegisterExecutor(scriptedFailoverExecutor{provider: provider})
+
+			req := cliproxyexecutor.Request{Model: "home-continuation-field", Payload: []byte(`{"continuationToken":"unrecognized-field-value"}`)}
+			opts := cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAI,
+				Metadata:     map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "test-resolved-provider"},
+			}
+			check := func(err error) {
+				t.Helper()
+				if provider == "openai" {
+					if err != nil {
+						t.Fatalf("non-Antigravity provider was blocked: %v", err)
+					}
+					return
+				}
+				var bindingErr *Error
+				if !errors.As(err, &bindingErr) || bindingErr.Code != "continuation_auth_not_found" {
+					t.Fatalf("Antigravity error = %v, want missing binding", err)
+				}
+			}
+			_, errExec := m.Execute(t.Context(), []string{"home"}, req, opts)
+			check(errExec)
+			opts.Stream = true
+			res, errStream := m.ExecuteStream(t.Context(), []string{"home"}, req, opts)
+			check(errStream)
+			if res != nil {
+				for chunk := range res.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk error: %v", chunk.Err)
+					}
+				}
+			}
+			if disp.calls != 2 {
+				t.Fatalf("Home dispatch calls = %d, want 2", disp.calls)
+			}
+		})
+	}
+}
+
+func TestHomeContinuationGuardRejectsMismatchedProvider(t *testing.T) {
+	ctx := context.WithValue(t.Context(), homeAntigravityContinuationKey{}, homeAntigravityContinuation{owner: "issuing-auth"})
+	if err := checkHomeAntigravityContinuation(ctx, "openai", "issuing-auth"); !isRequestStopError(err) {
+		t.Fatalf("guard error = %v, want terminal failure on provider mismatch", err)
+	}
+}
