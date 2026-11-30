@@ -2698,4 +2698,186 @@ func TestDecideAntigravity429_Hub2360CeilingAndHardBilling(t *testing.T) {
 			t.Fatalf("kind = %q, want %q (daily-cloudcode-pa domain must not false-positive)", decision.kind, antigravity429DecisionInstantRetrySameAuth)
 		}
 	})
+
+	t.Run("C-T1-9b four Hub 2.36.0 hard-quota substrings classify as FullQuotaExhausted across JSON and plaintext", func(t *testing.T) {
+		phrases := []string{
+			"Quota exceeded per day for this model.",
+			"Your daily limit has been exceeded.",
+			"No active billing account configured.",
+			"Individual quota reached for user.",
+		}
+		for _, msg := range phrases {
+			for _, variant := range []struct {
+				name string
+				body []byte
+			}{
+				{name: "resource_exhausted_json", body: []byte(fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":%q}}`, msg))},
+				{name: "missing_status_json", body: []byte(fmt.Sprintf(`{"error":{"code":429,"message":%q}}`, msg))},
+				{name: "plaintext", body: []byte(msg)},
+			} {
+				decision := decideAntigravity429WithHeaders(variant.body, nil)
+				if decision.kind != antigravity429DecisionFullQuotaExhausted {
+					t.Fatalf("variant=%s message=%q kind=%q, want %q", variant.name, msg, decision.kind, antigravity429DecisionFullQuotaExhausted)
+				}
+			}
+		}
+
+		// Negative control: daily-cloudcode-pa hostname must NOT false-positive on missing status JSON or plaintext.
+		for _, variant := range []struct {
+			name string
+			body []byte
+		}{
+			{name: "missing_status_json", body: []byte(`{"error":{"code":429,"message":"Rate limited at daily-cloudcode-pa.googleapis.com"}}`)},
+			{name: "plaintext", body: []byte("Too many requests from daily-cloudcode-pa.googleapis.com")},
+		} {
+			decision := decideAntigravity429WithHeaders(variant.body, nil)
+			if decision.kind == antigravity429DecisionFullQuotaExhausted {
+				t.Fatalf("negative control variant=%s daily-cloudcode-pa unexpectedly classified as FullQuotaExhausted", variant.name)
+			}
+		}
+	})
+
+	t.Run("C-T1-9b 240s ceiling boundary", func(t *testing.T) {
+		now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+		atCeiling := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"240s"}]}}`)
+		if delay := antigravityCeilingRetryAfter(nil, atCeiling, now); delay != nil {
+			t.Fatalf("240s retryDelay triggered ceiling: %v", *delay)
+		}
+		aboveCeiling := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"241s"}]}}`)
+		if delay := antigravityCeilingRetryAfter(nil, aboveCeiling, now); delay == nil || *delay != 241*time.Second {
+			t.Fatalf("241s retryDelay ceiling = %v, want 241s", delay)
+		}
+	})
+
+	t.Run("C-T1-9c retry-after-ms precedes Retry-After in 429 decision", func(t *testing.T) {
+		hdr := http.Header{}
+		hdr.Set("Retry-After-Ms", "500")
+		hdr.Set("Retry-After", "60")
+		body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`)
+		decision := decideAntigravity429WithHeaders(body, hdr)
+		if decision.kind != antigravity429DecisionInstantRetrySameAuth {
+			t.Fatalf("kind = %q, want %q", decision.kind, antigravity429DecisionInstantRetrySameAuth)
+		}
+		if decision.retryAfter == nil || *decision.retryAfter != 500*time.Millisecond {
+			t.Fatalf("retryAfter = %v, want 500ms", decision.retryAfter)
+		}
+	})
+
+	t.Run("NEW-07 numeric gRPC code 8 and 14 and missing error.status", func(t *testing.T) {
+		grpc8Quota := []byte(`{"error":{"code":8,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`)
+		if d := decideAntigravity429WithHeaders(grpc8Quota, nil); d.kind != antigravity429DecisionFullQuotaExhausted {
+			t.Fatalf("gRPC 8 QUOTA_EXHAUSTED kind = %q, want %q", d.kind, antigravity429DecisionFullQuotaExhausted)
+		}
+
+		grpc14Cap := []byte(`{"error":{"code":14,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`)
+		if d := decideAntigravity429WithHeaders(grpc14Cap, nil); d.kind != antigravity429DecisionInstantRetrySameAuth {
+			t.Fatalf("gRPC 14 MODEL_CAPACITY_EXHAUSTED kind = %q, want %q", d.kind, antigravity429DecisionInstantRetrySameAuth)
+		}
+
+		missingStatusQuota := []byte(`{"error":{"code":429,"message":"quota_exhausted for project"}}`)
+		if d := decideAntigravity429WithHeaders(missingStatusQuota, nil); d.kind != antigravity429DecisionFullQuotaExhausted {
+			t.Fatalf("missing status quota_exhausted kind = %q, want %q", d.kind, antigravity429DecisionFullQuotaExhausted)
+		}
+
+		plain429 := []byte(`{"error":{"message":"too many requests"}}`)
+		if d := decideAntigravity429WithHeaders(plain429, nil); d.kind != antigravity429DecisionSoftRetry {
+			t.Fatalf("unstructured too many requests kind = %q, want %q", d.kind, antigravity429DecisionSoftRetry)
+		}
+	})
+
+	t.Run("NEW-05 newAntigravityStatusErrWithHeaders redacts plt and inline tokens while preserving tosAppealURL", func(t *testing.T) {
+		const fullAppealURL = "https://accounts.google.com/appeal?plt=SECRET_APPEAL_PLT_999&hl=en"
+		body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Suspended ya29.a0AfB_secretTok 1//0gSecretRef sk-proj-0123456789abcdef9999","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"` + fullAppealURL + `","appeal_url_link_text":"Submit Appeal"}}]}}`)
+		sErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, body)
+		msg := sErr.Error()
+		for _, leaked := range []string{"SECRET_APPEAL_PLT_999", "ya29.a0AfB_secretTok", "1//0gSecretRef", "sk-proj-0123456789abcdef9999"} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("statusErr.Error() leaked %q: %s", leaked, msg)
+			}
+		}
+		meta := sErr.TOSAppealMetadata()
+		if meta["tos_appeal_url"] != fullAppealURL {
+			t.Fatalf("TOSAppealMetadata()[tos_appeal_url] = %q, want %q", meta["tos_appeal_url"], fullAppealURL)
+		}
+	})
+}
+
+func TestSignOutMissingAICodeScopeOperatorWarning(t *testing.T) {
+	resetAntigravityAICodeCaches()
+	t.Cleanup(resetAntigravityAICodeCaches)
+
+	baseNow := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	origNow := antigravityNow
+	antigravityNow = func() time.Time { return curNow }
+	t.Cleanup(func() { antigravityNow = origNow })
+
+	origLevel := log.GetLevel()
+	log.SetLevel(log.WarnLevel)
+	t.Cleanup(func() { log.SetLevel(origLevel) })
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+
+	cfg := &config.Config{}
+	exec := NewAntigravityExecutor(cfg)
+	auth := &cliproxyauth.Auth{
+		ID:                t.Name(),
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+		Metadata: map[string]any{
+			"refresh_token": "1//0gTopSecretRefreshToken_DoNotLog",
+			"access_token":  "ya29.a0AfB_TopSecretAccessToken_DoNotLog",
+		},
+	}
+
+	// Store catalog snapshot with sign-out-missing-aicode-scope enabled.
+	if ok := cliproxyauth.StoreAntigravityModelCatalogFull(
+		context.Background(),
+		auth,
+		map[string]string{"gemini-2.5-flash": "MODEL_GEMINI_25_FLASH"},
+		nil, nil, nil, nil,
+		&cliproxyauth.AntigravityAICodeCatalogMetadata{
+			ExperimentFlags: map[string]bool{
+				cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope: true,
+			},
+			FlagsLoaded:      true,
+			RouteFingerprint: cliproxyauth.AntigravitySnapshotRouteFingerprint(auth, cfg),
+		},
+	); !ok {
+		t.Fatal("StoreAntigravityModelCatalogFull() = false, want true")
+	}
+	t.Cleanup(func() {
+		_, _ = cliproxyauth.ClearStaleRouteAntigravityModelEnumSnapshotWithStatus(context.Background(), auth, "", true)
+	})
+
+	hook.Reset()
+	cacheKey := antigravityAICodeCacheKey(auth)
+	exec.markAICodeScopeMissingWithContext(t.Context(), auth, cacheKey, nil, curNow)
+	exec.markAICodeScopeMissingWithContext(t.Context(), auth, cacheKey, nil, curNow.Add(5*time.Minute))
+
+	countMatching := func() int {
+		n := 0
+		for _, entry := range hook.AllEntries() {
+			if entry.Level == log.WarnLevel && entry.Data["flag"] == cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope {
+				n++
+				if entry.Data["auth_id"] != auth.ID {
+					t.Fatalf("warn entry auth_id = %v, want %q", entry.Data["auth_id"], auth.ID)
+				}
+				if strings.Contains(entry.Message, "TopSecret") {
+					t.Fatalf("warn entry leaked secret token: %s", entry.Message)
+				}
+			}
+		}
+		return n
+	}
+	if got := countMatching(); got != 1 {
+		t.Fatalf("warning count within cooldown window = %d, want 1", got)
+	}
+
+	// After cooldown window expires, a subsequent scope miss may warn again.
+	curNow = baseNow.Add(antigravityAICodeScopeCooldownDuration + time.Minute)
+	exec.markAICodeScopeMissingWithContext(t.Context(), auth, cacheKey, nil, curNow)
+	if got := countMatching(); got != 2 {
+		t.Fatalf("warning count after cooldown expiry = %d, want 2", got)
+	}
 }

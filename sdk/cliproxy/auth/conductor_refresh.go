@@ -15,6 +15,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -1982,6 +1983,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		shouldReschedule := false
 		isDisabled := false
 		shouldUnschedule := false
+		tosViolationRefresh := false
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil {
 			if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
@@ -2006,14 +2008,35 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 				current.NextRefreshAfter = time.Time{}
 				current.NextRetryAfter = time.Time{}
 				current.RefreshError = sanitizedRefreshErr
-				if terminalRefresh || isInvalidGrantError(err) {
-					current.RequiresSignIn = true
-					recordRejectedRefreshTokens(current, err)
-					if current.RenewalEventAt.IsZero() {
-						current.RenewalEventAt = now
+				tosViolationUnauth := isTOSViolationResultError(sanitizedRefreshErr)
+				if tosViolationUnauth {
+					current.StatusMessage = "tos_violation"
+					current.Status = StatusDisabled
+					current.Disabled = true
+					current.RefreshFailures = 0
+					current.RequiresSignIn = false
+					current.RejectedRefreshToken = ""
+					current.RejectedSIWCRefreshToken = ""
+					current.LastError = cloneError(sanitizedRefreshErr)
+					persistTOSViolationMetadata(current, sanitizedRefreshErr)
+					if m.shouldSkipAntigravityTOSRefresh(current) {
+						current.NextRefreshAfter = time.Time{}
+						shouldUnschedule = true
+					} else {
+						current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+						shouldReschedule = true
 					}
-					current.LastError = &Error{Code: "unauthorized", Message: sanitizedRefreshErr.Message, HTTPStatus: http.StatusUnauthorized}
-					current.StatusMessage = "unauthorized (refresh token invalid)"
+				} else {
+					if terminalRefresh || isInvalidGrantError(err) {
+						current.RequiresSignIn = true
+						recordRejectedRefreshTokens(current, err)
+						if current.RenewalEventAt.IsZero() {
+							current.RenewalEventAt = now
+						}
+						current.LastError = &Error{Code: "unauthorized", Message: sanitizedRefreshErr.Message, HTTPStatus: http.StatusUnauthorized}
+						current.StatusMessage = "unauthorized (refresh token invalid)"
+					}
+					shouldUnschedule = true
 				}
 				m.auths[id] = current
 				m.notifyAuthChangeLocked(id)
@@ -2021,7 +2044,14 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 					m.scheduler.upsertAuth(current.Clone())
 				}
 				m.mu.Unlock()
-				m.queueRefreshUnschedule(id)
+				if tosViolationUnauth {
+					m.persistRefreshedTOSViolation(ctx, id, base)
+				}
+				if shouldReschedule {
+					m.queueRefreshReschedule(id)
+				} else if shouldUnschedule {
+					m.queueRefreshUnschedule(id)
+				}
 				return nil, err
 			}
 			current.Generation++
@@ -2053,7 +2083,23 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			// failedAccessToken is set only when upstream rejected this exact access
 			// token. Its expiry time no longer proves it is usable.
 			accessTokenRejected := failedAccessToken != "" && authMatchesTokenPartition(current, failedAccessToken)
-			if isDisabled && invalidGrant {
+			tosViolationRefresh = isTOSViolationResultError(current.LastError)
+			if tosViolationRefresh {
+				current.StatusMessage = "tos_violation"
+				current.Status = StatusDisabled
+				current.Disabled = true
+				current.Unavailable = true
+				current.NextRetryAfter = time.Time{}
+				current.RefreshFailures = 0
+				persistTOSViolationMetadata(current, current.LastError)
+				if m.shouldSkipAntigravityTOSRefresh(current) {
+					current.NextRefreshAfter = time.Time{}
+					shouldUnschedule = true
+				} else {
+					current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+					shouldReschedule = true
+				}
+			} else if isDisabled && invalidGrant {
 				current.Unavailable = true
 				current.Status = StatusDisabled
 				current.NextRefreshAfter = time.Time{}
@@ -2184,7 +2230,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 				}
 			}
 			m.auths[id] = current
-			if shouldUnschedule || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
+			if shouldUnschedule || tosViolationRefresh || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
 				m.notifyAuthChangeLocked(id)
 			}
 			if m.scheduler != nil {
@@ -2192,6 +2238,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			}
 		}
 		m.mu.Unlock()
+		if tosViolationRefresh {
+			m.persistRefreshedTOSViolation(ctx, id, base)
+		}
 		if shouldReschedule {
 			m.queueRefreshReschedule(id)
 		} else if shouldUnschedule {
@@ -2286,6 +2335,38 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		registry.GetGlobalRegistry().ApplyClientModelProjections(id, regEpoch, targetAuth.Generation, projections)
 	}
 	return saved.Clone(), nil
+}
+
+// persistRefreshedTOSViolation durably saves TOS deactivation and appeal
+// metadata recorded during a failed refresh while respecting lock ordering.
+func (m *Manager) persistRefreshedTOSViolation(ctx context.Context, id string, base *Auth) {
+	if m == nil || id == "" {
+		return
+	}
+	releaseMutation := m.lockAuthMutation(id)
+	defer releaseMutation()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.auths[id]
+	if current == nil {
+		return
+	}
+	if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
+		return
+	}
+	if !isTOSViolationResultError(current.LastError) {
+		return
+	}
+	authID := current.ID
+	provider := current.Provider
+	if errPersist := m.persistLocked(context.WithoutCancel(ctx), current); errPersist != nil {
+		diag := internallogging.SafeDiagnosticForLog(errPersist.Error())
+		if diag == "" {
+			diag = internallogging.SafeErrorDiagnostic(errPersist)
+		}
+		// Ordinary persistence failures remain non-fatal, but never silent.
+		log.WithFields(log.Fields{"auth_id": authID, "credential": authID, "provider": provider}).Warnf("failed to persist refreshed TOS violation for auth %s (%s): %s", provider, authID, diag)
+	}
 }
 
 // ForceRefreshAuth triggers an immediate synchronous refresh for the credential.

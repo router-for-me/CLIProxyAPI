@@ -394,6 +394,18 @@ func NormalizeQuotaProjectID(raw string) string {
 const (
 	maxGoogleRPCErrorMessageSnippetBytes = 256
 	maxGoogleRPCErrorStatusSnippetBytes  = 64
+	maxOAuthErrorCodeSnippetBytes        = 128
+	maxOAuthErrorDescriptionSnippetBytes = 512
+	maxOAuthErrorFallbackSnippetBytes    = 256
+)
+
+type googleRPCScopeMatchKind uint8
+
+const (
+	googleRPCScopeMatchNone googleRPCScopeMatchKind = iota
+	googleRPCScopeMatchErrorInfo
+	googleRPCScopeMatchOAuthInvalidScope
+	googleRPCScopeMatchUnstructuredText
 )
 
 // GoogleInBandRPCError represents a Google RPC error envelope extracted from
@@ -410,6 +422,38 @@ type GoogleInBandRPCError struct {
 	HasStrictDenial       bool
 	StrictDenialReason    string
 	ErrorInfoReasons      []string
+	scopeMatchKind        googleRPCScopeMatchKind
+	statusIsNumeric       bool
+}
+
+// IsScopeInsufficientForHTTPStatus reports whether e represents an insufficient
+// OAuth/aicode scope error under the given HTTP status code:
+//   - Strict structured denials always return false.
+//   - Structured google.rpc.ErrorInfo scope reasons match on status 0, 400, or 403.
+//   - OAuth "invalid_scope" string errors match only on status 0 or 400.
+//   - Unstructured message/status "ACCESS_TOKEN_SCOPE_INSUFFICIENT" text matches
+//     only on status 0 or 403.
+func (e GoogleInBandRPCError) IsScopeInsufficientForHTTPStatus(statusCode int) bool {
+	if !e.IsScopeInsufficient || e.HasStrictDenial {
+		return false
+	}
+	switch e.scopeMatchKind {
+	case googleRPCScopeMatchErrorInfo:
+		return statusCode == 0 || statusCode == http.StatusBadRequest || statusCode == http.StatusForbidden
+	case googleRPCScopeMatchOAuthInvalidScope:
+		return statusCode == 0 || statusCode == http.StatusBadRequest
+	case googleRPCScopeMatchUnstructuredText:
+		return statusCode == 0 || statusCode == http.StatusForbidden
+	default:
+		if e.HasErrorInfo {
+			return statusCode == 0 || statusCode == http.StatusBadRequest || statusCode == http.StatusForbidden
+		}
+		if strings.EqualFold(strings.TrimSpace(e.Status), "INVALID_SCOPE") ||
+			strings.EqualFold(strings.TrimSpace(e.Message), "invalid_scope") {
+			return statusCode == 0 || statusCode == http.StatusBadRequest
+		}
+		return statusCode == 0 || statusCode == http.StatusForbidden
+	}
 }
 
 // IsStrictAICodeDenialReason reports whether a google.rpc.ErrorInfo reason is a
@@ -468,16 +512,24 @@ func IsStrictAICodeDenialReason(raw string) bool {
 
 // Summary returns a concise, bounded summary containing code, status, and
 // truncated upstream error message without embedding the raw response body.
+// All free-form outbound fields (status and message) are redacted before
+// truncation while leaving the raw struct fields untouched for classification.
 func (e GoogleInBandRPCError) Summary() string {
 	parts := make([]string, 0, 3)
 	if e.Code != 0 {
 		parts = append(parts, fmt.Sprintf("code=%d", e.Code))
 	}
-	status := truncateUTF8Bytes(strings.TrimSpace(e.Status), maxGoogleRPCErrorStatusSnippetBytes)
-	if status != "" {
-		parts = append(parts, fmt.Sprintf("status=%s", status))
+	status := ""
+	if !e.statusIsNumeric {
+		status = strings.TrimSpace(util.RedactCredentialSecrets(e.Status))
+		if len(status) > maxGoogleRPCErrorStatusSnippetBytes {
+			status = truncateUTF8Bytes(status, maxGoogleRPCErrorStatusSnippetBytes)
+		}
+		if status != "" {
+			parts = append(parts, fmt.Sprintf("status=%s", status))
+		}
 	}
-	msg := strings.TrimSpace(e.Message)
+	msg := strings.TrimSpace(util.RedactCredentialSecrets(e.Message))
 	if msg != "" && !strings.EqualFold(msg, status) {
 		if len(msg) > maxGoogleRPCErrorMessageSnippetBytes {
 			msg = truncateUTF8Bytes(msg, maxGoogleRPCErrorMessageSnippetBytes-3) + "..."
@@ -491,6 +543,76 @@ func (e GoogleInBandRPCError) Summary() string {
 		return "unknown RPC error"
 	}
 	return strings.Join(parts, ", ")
+}
+
+// FormatOAuthErrorBody formats an OAuth2 /token or /userinfo error response
+// body safely for outbound error messages. When body is valid JSON, only
+// allowlisted string-typed error fields (OAuth2 error and error_description,
+// or standard Google RPC error.code/error.status/error.message) are extracted
+// so arbitrary extra fields (such as unprefixed refresh_token) and nested
+// non-string values are never leaked. Malformed or truncated JSON payloads
+// starting with '{' or '[' never fall through to raw plaintext formatting.
+func FormatOAuthErrorBody(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	trimmed = bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if ojson.ValidBytes(trimmed) {
+		top := ojson.ParseBytes(trimmed)
+		if top.IsObject() {
+			if errNode := top.Get("error"); errNode.Exists() && errNode.Type == ojson.String {
+				errCode := strings.TrimSpace(util.RedactCredentialSecrets(errNode.Str))
+				if len(errCode) > maxOAuthErrorCodeSnippetBytes {
+					errCode = truncateUTF8Bytes(errCode, maxOAuthErrorCodeSnippetBytes-3) + "..."
+				}
+				errDesc := ""
+				if descNode := top.Get("error_description"); descNode.Exists() && descNode.Type == ojson.String {
+					errDesc = strings.TrimSpace(util.RedactCredentialSecrets(descNode.Str))
+					if len(errDesc) > maxOAuthErrorDescriptionSnippetBytes {
+						errDesc = truncateUTF8Bytes(errDesc, maxOAuthErrorDescriptionSnippetBytes-3) + "..."
+					}
+				}
+				switch {
+				case errCode != "" && errDesc != "" && !strings.EqualFold(errCode, errDesc):
+					return errCode + ": " + errDesc
+				case errCode != "":
+					return errCode
+				case errDesc != "":
+					return errDesc
+				default:
+					return ""
+				}
+			}
+		}
+		if rpcErr, hasRPC := ParseGoogleInBandRPCError(trimmed); hasRPC {
+			if rpcErr.statusIsNumeric {
+				rpcErr.Status = ""
+			}
+			if rpcErr.Code != 0 || rpcErr.Status != "" || rpcErr.Message != "" || rpcErr.IsScopeInsufficient {
+				return rpcErr.Summary()
+			}
+		}
+		if top.IsObject() {
+			if descNode := top.Get("error_description"); descNode.Exists() && descNode.Type == ojson.String {
+				errDesc := strings.TrimSpace(util.RedactCredentialSecrets(descNode.Str))
+				if len(errDesc) > maxOAuthErrorDescriptionSnippetBytes {
+					errDesc = truncateUTF8Bytes(errDesc, maxOAuthErrorDescriptionSnippetBytes-3) + "..."
+				}
+				return errDesc
+			}
+		}
+		return ""
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return ""
+	}
+
+	fallback := strings.Join(strings.Fields(util.RedactCredentialSecrets(string(trimmed))), " ")
+	if len(fallback) > maxOAuthErrorFallbackSnippetBytes {
+		fallback = truncateUTF8Bytes(fallback, maxOAuthErrorFallbackSnippetBytes-3) + "..."
+	}
+	return fallback
 }
 
 // ParseExactJSONInt64 parses an exact int64 value from a JSON number or a string
@@ -698,7 +820,8 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	if !errNode.Exists() || errNode.Type == ojson.Null {
 		return GoogleInBandRPCError{}, false
 	}
-	if errNode.Type == ojson.String {
+	switch errNode.Type {
+	case ojson.String:
 		errStr := strings.TrimSpace(errNode.Str)
 		if errStr == "" {
 			return GoogleInBandRPCError{}, false
@@ -709,15 +832,38 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 				Status:              "INVALID_SCOPE",
 				Message:             errStr,
 				IsScopeInsufficient: true,
+				scopeMatchKind:      googleRPCScopeMatchOAuthInvalidScope,
 			}, true
 		}
+		isUnstructuredScope := strings.Contains(strings.ToUpper(errStr), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+		matchKind := googleRPCScopeMatchNone
+		if isUnstructuredScope {
+			matchKind = googleRPCScopeMatchUnstructuredText
+		}
 		return GoogleInBandRPCError{
-			Status:              truncateUTF8Bytes(errStr, maxGoogleRPCErrorStatusSnippetBytes),
+			Status:              errStr,
 			Message:             errStr,
-			IsScopeInsufficient: strings.Contains(strings.ToUpper(errStr), "ACCESS_TOKEN_SCOPE_INSUFFICIENT"),
+			IsScopeInsufficient: isUnstructuredScope,
+			scopeMatchKind:      matchKind,
 		}, true
-	}
-	if !errNode.IsObject() {
+	case ojson.True:
+		return GoogleInBandRPCError{}, true
+	case ojson.Number:
+		if n, okNum := ParseExactJSONInt64(errNode); okNum && n == 0 {
+			return GoogleInBandRPCError{}, false
+		}
+		return GoogleInBandRPCError{}, true
+	case ojson.JSON:
+		if errNode.IsArray() {
+			if len(errNode.Array()) > 0 {
+				return GoogleInBandRPCError{}, true
+			}
+			return GoogleInBandRPCError{}, false
+		}
+		if !errNode.IsObject() {
+			return GoogleInBandRPCError{}, false
+		}
+	default:
 		return GoogleInBandRPCError{}, false
 	}
 
@@ -726,24 +872,37 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		out.Code = int(parsedCode)
 	}
 	statusNode := errNode.Get("status")
-	if statusNode.Exists() && statusNode.Type == ojson.String {
+	switch statusNode.Type {
+	case ojson.String:
 		out.RawStatus = strings.Clone(statusNode.Str)
+		out.Status = strings.TrimSpace(statusNode.Str)
+	case ojson.Number:
+		out.Status = strings.TrimSpace(statusNode.Raw)
+		out.statusIsNumeric = true
 	}
-	out.Status = strings.TrimSpace(statusNode.String())
-	out.Message = strings.TrimSpace(errNode.Get("message").String())
+	if msgNode := errNode.Get("message"); msgNode.Exists() && msgNode.Type == ojson.String {
+		out.Message = strings.TrimSpace(msgNode.Str)
+	}
 	details := errNode.Get("details")
 	hasDetails := details.Exists() && details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails {
+	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !hasNonEmptyRPCErrorFields(errNode) {
 		return GoogleInBandRPCError{}, false
 	}
 	if hasDetails {
 		for _, detail := range details.Array() {
-			detailType := strings.TrimSpace(detail.Get("@type").String())
-			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
+			detailTypeNode := detail.Get("@type")
+			if !detailTypeNode.Exists() || detailTypeNode.Type != ojson.String {
+				continue
+			}
+			if strings.TrimSpace(detailTypeNode.Str) != "type.googleapis.com/google.rpc.ErrorInfo" {
 				continue
 			}
 			out.HasErrorInfo = true
-			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
+			reasonNode := detail.Get("reason")
+			if !reasonNode.Exists() || reasonNode.Type != ojson.String {
+				continue
+			}
+			reason := strings.ToUpper(strings.TrimSpace(reasonNode.Str))
 			if reason == "" {
 				continue
 			}
@@ -756,11 +915,14 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 			}
 			if reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || reason == "INVALID_SCOPE" {
 				out.IsScopeInsufficient = true
+				out.scopeMatchKind = googleRPCScopeMatchErrorInfo
 			}
 			if reason == "LOCATION_NOT_ELIGIBLE" {
 				out.IsLocationNotEligible = true
-				if loc := strings.TrimSpace(detail.Get("metadata.detected_location").String()); loc != "" && out.DetectedLocation == "" {
-					out.DetectedLocation = strings.Clone(loc)
+				if locNode := detail.Get("metadata.detected_location"); locNode.Exists() && locNode.Type == ojson.String {
+					if loc := strings.TrimSpace(locNode.Str); loc != "" && out.DetectedLocation == "" {
+						out.DetectedLocation = strings.Clone(loc)
+					}
 				}
 			}
 		}
@@ -773,12 +935,59 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	if out.HasStrictDenial {
 		out.IsScopeInsufficient = false
 		out.IsLocationNotEligible = false
+		out.scopeMatchKind = googleRPCScopeMatchNone
 	} else if !out.IsScopeInsufficient && !out.HasErrorInfo &&
 		(strings.Contains(strings.ToUpper(out.Message), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
 			strings.Contains(strings.ToUpper(out.Status), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
 		out.IsScopeInsufficient = true
+		out.scopeMatchKind = googleRPCScopeMatchUnstructuredText
 	}
 	return out, true
+}
+
+// hasNonEmptyRPCErrorFields reports whether a JSON error object contains at
+// least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
+// error envelopes with only non-string or nested fields are still detected as
+// upstream failures without serializing their contents into public summaries.
+func hasNonEmptyRPCErrorFields(errNode ojson.Result) bool {
+	hasField := false
+	errNode.ForEach(func(k, v ojson.Result) bool {
+		if !v.Exists() || v.Type == ojson.Null {
+			return true
+		}
+		if k.Str == "code" {
+			if n, okNum := ParseExactJSONInt64(v); okNum && n == 0 {
+				return true
+			}
+		}
+		switch v.Type {
+		case ojson.String:
+			if strings.TrimSpace(v.Str) != "" {
+				hasField = true
+				return false
+			}
+		case ojson.Number:
+			if strings.TrimSpace(v.Raw) != "" {
+				hasField = true
+				return false
+			}
+		case ojson.True, ojson.False:
+			hasField = true
+			return false
+		case ojson.JSON:
+			if v.IsArray() {
+				if len(v.Array()) > 0 {
+					hasField = true
+					return false
+				}
+			} else if v.IsObject() {
+				hasField = true
+				return false
+			}
+		}
+		return true
+	})
+	return hasField
 }
 
 // MapGoogleRPCErrorToHTTPCode preserves explicit HTTP 4xx/5xx error codes and
@@ -1068,14 +1277,19 @@ func (o *AntigravityAuth) ExchangeCodeForTokensWithPKCE(ctx context.Context, cod
 	}()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, maxAntigravityAuthErrorMessageBytes+1))
 		if errRead != nil {
 			return nil, fmt.Errorf("antigravity token exchange: read response: %w", errRead)
 		}
-		body := strings.TrimSpace(string(bodyBytes))
+		detail := ""
+		if len(bodyBytes) > maxAntigravityAuthErrorMessageBytes {
+			detail = "truncated response body"
+		} else {
+			detail = FormatOAuthErrorBody(bodyBytes)
+		}
 		msg := fmt.Sprintf("antigravity token exchange: request failed: status %d", resp.StatusCode)
-		if body != "" {
-			msg = fmt.Sprintf("antigravity token exchange: request failed: status %d: %s", resp.StatusCode, body)
+		if detail != "" {
+			msg = fmt.Sprintf("antigravity token exchange: request failed: status %d: %s", resp.StatusCode, detail)
 		}
 		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg}
 	}
@@ -1111,14 +1325,19 @@ func (o *AntigravityAuth) FetchUserInfo(ctx context.Context, accessToken string)
 	}()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, maxAntigravityAuthErrorMessageBytes+1))
 		if errRead != nil {
 			return "", fmt.Errorf("antigravity userinfo: read response: %w", errRead)
 		}
-		body := strings.TrimSpace(string(bodyBytes))
+		detail := ""
+		if len(bodyBytes) > maxAntigravityAuthErrorMessageBytes {
+			detail = "truncated response body"
+		} else {
+			detail = FormatOAuthErrorBody(bodyBytes)
+		}
 		msg := fmt.Sprintf("antigravity userinfo: request failed: status %d", resp.StatusCode)
-		if body != "" {
-			msg = fmt.Sprintf("antigravity userinfo: request failed: status %d: %s", resp.StatusCode, body)
+		if detail != "" {
+			msg = fmt.Sprintf("antigravity userinfo: request failed: status %d: %s", resp.StatusCode, detail)
 		}
 		return "", &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg}
 	}
@@ -1286,7 +1505,7 @@ func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, clo
 		if errRead != nil {
 			return nil, fmt.Errorf("read response: %w", errRead)
 		}
-		responseErr := truncateUTF8Bytes(strings.TrimSpace(string(bodyBytes)), maxAntigravityAuthErrorMessageBytes)
+		responseErr := truncateUTF8Bytes(strings.TrimSpace(util.RedactCredentialSecrets(string(bodyBytes))), maxAntigravityAuthErrorMessageBytes)
 		return nil, &HTTPStatusError{
 			StatusCodeValue: resp.StatusCode,
 			Message:         fmt.Sprintf("request failed with status %d: %s", resp.StatusCode, responseErr),
@@ -1394,7 +1613,7 @@ func (o *AntigravityAuth) ClaimAICodeBankedQuotaResetWithAuthMode(ctx context.Co
 		if errRead != nil {
 			return nil, fmt.Errorf("antigravity aicode claimBankedQuotaReset: read response: %w", errRead)
 		}
-		responseErr := truncateUTF8Bytes(strings.TrimSpace(string(bodyBytes)), maxAntigravityAuthErrorMessageBytes)
+		responseErr := truncateUTF8Bytes(strings.TrimSpace(util.RedactCredentialSecrets(string(bodyBytes))), maxAntigravityAuthErrorMessageBytes)
 		return nil, &HTTPStatusError{
 			StatusCodeValue: resp.StatusCode,
 			Message:         fmt.Sprintf("antigravity aicode claimBankedQuotaReset: request failed with status %d: %s", resp.StatusCode, responseErr),
@@ -1458,7 +1677,7 @@ func (o *AntigravityAuth) ClaimBankedQuotaReset(ctx context.Context, accessToken
 		if errRead != nil {
 			return nil, fmt.Errorf("read response: %w", errRead)
 		}
-		responseErr := truncateUTF8Bytes(strings.TrimSpace(string(bodyBytes)), maxAntigravityAuthErrorMessageBytes)
+		responseErr := truncateUTF8Bytes(strings.TrimSpace(util.RedactCredentialSecrets(string(bodyBytes))), maxAntigravityAuthErrorMessageBytes)
 		return nil, &HTTPStatusError{
 			StatusCodeValue: resp.StatusCode,
 			Message:         fmt.Sprintf("request failed with status %d: %s", resp.StatusCode, responseErr),
@@ -1598,7 +1817,7 @@ func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method,
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		responseErr := truncateUTF8Bytes(strings.TrimSpace(string(bodyBytes)), maxAntigravityAuthErrorMessageBytes)
+		responseErr := truncateUTF8Bytes(strings.TrimSpace(util.RedactCredentialSecrets(string(bodyBytes))), maxAntigravityAuthErrorMessageBytes)
 		fallback := isOnboardEndpointUnsupportedStatus(resp.StatusCode)
 		return nil, nil, fallback, &HTTPStatusError{
 			StatusCodeValue: resp.StatusCode,
@@ -1739,9 +1958,9 @@ func onboardOperationError(raw any, bodyBytes []byte) error {
 		}
 		msg := "onboard user operation error"
 		if len(parts) > 0 {
-			msg = fmt.Sprintf("onboard user operation error (%s)", strings.Join(parts, ": "))
+			msg = util.RedactCredentialSecrets(fmt.Sprintf("onboard user operation error (%s)", strings.Join(parts, ": ")))
 		} else if encoded, errMarshal := json.Marshal(v); errMarshal == nil && len(encoded) > 0 {
-			msg = fmt.Sprintf("onboard user operation error: %s", strings.TrimSpace(string(encoded)))
+			msg = util.RedactCredentialSecrets(fmt.Sprintf("onboard user operation error: %s", strings.TrimSpace(string(encoded))))
 		}
 		if httpStatus := onboardOperationHTTPStatus(code, status); httpStatus > 0 {
 			return &HTTPStatusError{
@@ -1752,7 +1971,7 @@ func onboardOperationError(raw any, bodyBytes []byte) error {
 		}
 		return fmt.Errorf("%s", msg)
 	default:
-		return fmt.Errorf("onboard user operation error: %v", raw)
+		return fmt.Errorf("onboard user operation error: %s", util.RedactCredentialSecrets(fmt.Sprint(raw)))
 	}
 }
 

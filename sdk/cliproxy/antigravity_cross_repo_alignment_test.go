@@ -1,22 +1,29 @@
 package cliproxy
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
@@ -417,4 +424,416 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestAntigravityProbeScopeCooldownThenInferenceWarnsOnce(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	resetAntigravityAICodeProbeCaches()
+	t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+	origLevel := log.GetLevel()
+	log.SetLevel(log.WarnLevel)
+	t.Cleanup(func() { log.SetLevel(origLevel) })
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+
+	var tokenHits atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_scope","error_description":"scope not granted"}`)
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	var ccpaHits atomic.Int32
+	ccpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ccpaHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok-v1internal"}]},"finishReason":"STOP"}]}}`)
+	}))
+	t.Cleanup(ccpaSrv.Close)
+
+	origTokenEP := antigravityAICodeTokenEndpoint
+	antigravityAICodeTokenEndpoint = tokenSrv.URL
+	t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
+
+	cfg := &config.Config{
+		Antigravity: internalconfig.AntigravityConfig{
+			AICodeEndpointMode: internalconfig.AntigravityAICodeEndpointModeAuto,
+		},
+	}
+
+	countSignOutWarns := func(authID string) int {
+		n := 0
+		for _, entry := range hook.AllEntries() {
+			if entry.Level == log.WarnLevel &&
+				entry.Data["flag"] == coreauth.AntigravityAICodeFlagSignOutMissingAICodeScope &&
+				entry.Data["auth_id"] == authID {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("probe triggers scope cooldown first then subsequent inference hits cooldown and warns exactly once", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		hook.Reset()
+		tokenHits.Store(0)
+		ccpaHits.Store(0)
+
+		auth := &coreauth.Auth{
+			ID:                "probe-first-warn-once",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Attributes: map[string]string{
+				"base_url": ccpaSrv.URL,
+			},
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-probe-first",
+				"refresh_token": "rt-probe-first-warn-once",
+				"expired":       time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+				"project_id":    "proj-probe-first",
+				"paid_tier":     "g1-pro-tier",
+			},
+		}
+		if ok := coreauth.StoreAntigravityModelCatalogFull(
+			context.Background(),
+			auth,
+			map[string]string{"gemini-3-flash": "MODEL_GEMINI_3_FLASH"},
+			nil, nil, nil, nil,
+			&coreauth.AntigravityAICodeCatalogMetadata{
+				UserTier: "g1-pro-tier",
+				ExperimentFlags: map[string]bool{
+					coreauth.AntigravityAICodeFlagEnableInferenceTrafficMigration: true,
+					coreauth.AntigravityAICodeFlagSignOutMissingAICodeScope:       true,
+				},
+				FlagsLoaded:      true,
+				RouteFingerprint: coreauth.AntigravitySnapshotRouteFingerprint(auth, cfg),
+			},
+		); !ok {
+			t.Fatal("StoreAntigravityModelCatalogFull() = false, want true")
+		}
+		t.Cleanup(func() {
+			_, _ = coreauth.ClearStaleRouteAntigravityModelEnumSnapshotWithStatus(context.Background(), auth, "", true)
+		})
+
+		svc := &Service{cfg: cfg}
+		_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(),
+			auth,
+			cfg,
+			internalconfig.AntigravityAICodeEndpointModeAuto,
+			"direct",
+			"antigravity/2.36.0",
+		)
+		if outcome != antigravityAICodeProbeScopeCooldown {
+			t.Fatalf("probeAntigravityAICodeControlPlane() outcome = %v, want scope cooldown", outcome)
+		}
+		if got := countSignOutWarns(auth.ID); got != 1 {
+			t.Fatalf("warning count after SDK probe = %d, want 1", got)
+		}
+
+		// Subsequent inference request hits the already-active scope cooldown and falls back
+		// to v1internal without emitting a duplicate warning.
+		exec := runtimeexecutor.NewAntigravityExecutor(cfg)
+		_, errExec := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{
+			Model:   "gemini-3-flash",
+			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatGemini,
+			ResponseFormat: sdktranslator.FormatGemini,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v, want fallback to v1internal success", errExec)
+		}
+		if ccpaHits.Load() == 0 {
+			t.Fatal("expected fallback request to reach v1internal CCPA server")
+		}
+		if got := tokenHits.Load(); got != 1 {
+			t.Fatalf("tokenHits after probe + inference = %d, want 1 (inference must hit cooldown)", got)
+		}
+		if got := countSignOutWarns(auth.ID); got != 1 {
+			t.Fatalf("warning count after probe + inference = %d, want exactly 1", got)
+		}
+	})
+
+	t.Run("probe triggers cooldown before flag is enabled then subsequent inference warns once", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		hook.Reset()
+		tokenHits.Store(0)
+		ccpaHits.Store(0)
+
+		auth := &coreauth.Auth{
+			ID:                "probe-no-flag-then-inference",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Attributes: map[string]string{
+				"base_url": ccpaSrv.URL,
+			},
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-probe-noflag",
+				"refresh_token": "rt-probe-no-flag-then-inference",
+				"expired":       time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+				"project_id":    "proj-probe-noflag",
+				"paid_tier":     "g1-pro-tier",
+			},
+		}
+
+		// Probe triggers scope cooldown before snapshot enables sign-out-missing-aicode-scope.
+		svc := &Service{cfg: cfg}
+		_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(),
+			auth,
+			cfg,
+			internalconfig.AntigravityAICodeEndpointModeAuto,
+			"direct",
+			"antigravity/2.36.0",
+		)
+		if outcome != antigravityAICodeProbeScopeCooldown {
+			t.Fatalf("probeAntigravityAICodeControlPlane() outcome = %v, want scope cooldown", outcome)
+		}
+		if got := countSignOutWarns(auth.ID); got != 0 {
+			t.Fatalf("warning count before flag loaded = %d, want 0", got)
+		}
+
+		// Snapshot now has sign-out-missing-aicode-scope=true; two inference calls hit cooldown -> warn once.
+		if ok := coreauth.StoreAntigravityModelCatalogFull(
+			context.Background(),
+			auth,
+			map[string]string{"gemini-3-flash": "MODEL_GEMINI_3_FLASH"},
+			nil, nil, nil, nil,
+			&coreauth.AntigravityAICodeCatalogMetadata{
+				UserTier: "g1-pro-tier",
+				ExperimentFlags: map[string]bool{
+					coreauth.AntigravityAICodeFlagEnableInferenceTrafficMigration: true,
+					coreauth.AntigravityAICodeFlagSignOutMissingAICodeScope:       true,
+				},
+				FlagsLoaded:      true,
+				RouteFingerprint: coreauth.AntigravitySnapshotRouteFingerprint(auth, cfg),
+			},
+		); !ok {
+			t.Fatal("StoreAntigravityModelCatalogFull() = false, want true")
+		}
+		t.Cleanup(func() {
+			_, _ = coreauth.ClearStaleRouteAntigravityModelEnumSnapshotWithStatus(context.Background(), auth, "", true)
+		})
+
+		exec := runtimeexecutor.NewAntigravityExecutor(cfg)
+		for i := 0; i < 2; i++ {
+			if _, errExec := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{
+				Model:   "gemini-3-flash",
+				Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatGemini,
+				ResponseFormat: sdktranslator.FormatGemini,
+			}); errExec != nil {
+				t.Fatalf("Execute() #%d error = %v", i+1, errExec)
+			}
+		}
+		if got := tokenHits.Load(); got != 1 {
+			t.Fatalf("tokenHits after probe + two inferences = %d, want 1", got)
+		}
+		if got := countSignOutWarns(auth.ID); got != 1 {
+			t.Fatalf("warning count after two inference calls on active cooldown = %d, want exactly 1", got)
+		}
+	})
+
+	t.Run("cold-start prod fetchConfig enables preprod and sign-out flag then preprod scope failure emits operator warning", func(t *testing.T) {
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+		resetAntigravityAICodeProbeCaches()
+		hook.Reset()
+
+		var prodHits atomic.Int32
+		var preprodHits atomic.Int32
+
+		okTokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"aicode-coldstart-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+		}))
+		t.Cleanup(okTokenSrv.Close)
+
+		prodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			prodHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-prod"]}},
+				"experimentConfig": {
+					"experimentFlags": [
+						{"name": "use-aicode-preprod-endpoint", "boolValue": true},
+						{"name": "sign-out-missing-aicode-scope", "boolValue": true}
+					]
+				},
+				"availableExperiences": [
+					{"name": "exp-prod", "model": {"modelId": "gemini-3-flash"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M18"}}
+				]
+			}`)
+		}))
+		t.Cleanup(prodSrv.Close)
+
+		preprodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			preprodHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Request had insufficient authentication scopes.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
+		}))
+		t.Cleanup(preprodSrv.Close)
+
+		origTok := antigravityAICodeTokenEndpoint
+		origProd := antigravityAICodeProdEndpoint
+		origPreprod := antigravityAICodePreprodEndpoint
+		antigravityAICodeTokenEndpoint = okTokenSrv.URL
+		antigravityAICodeProdEndpoint = prodSrv.URL
+		antigravityAICodePreprodEndpoint = preprodSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTok
+			antigravityAICodeProdEndpoint = origProd
+			antigravityAICodePreprodEndpoint = origPreprod
+		})
+
+		// Cold-start credential with NO prior snapshot in KV/registry.
+		auth := &coreauth.Auth{
+			ID:                "cold-start-prod-preprod-scope-warn",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-coldstart",
+				"refresh_token": "rt-cold-start-prod-preprod-scope-warn",
+				"expired":       time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+				"project_id":    "proj-coldstart",
+			},
+		}
+
+		svc := &Service{cfg: cfg}
+		_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(),
+			auth,
+			cfg,
+			internalconfig.AntigravityAICodeEndpointModeAuto,
+			"direct",
+			"antigravity/2.36.0",
+		)
+		if outcome != antigravityAICodeProbeScopeCooldown {
+			t.Fatalf("probeAntigravityAICodeControlPlane() outcome = %v, want scope cooldown", outcome)
+		}
+		if prodHits.Load() != 1 || preprodHits.Load() != 1 {
+			t.Fatalf("hits prod=%d preprod=%d, want 1/1", prodHits.Load(), preprodHits.Load())
+		}
+		if got := countSignOutWarns(auth.ID); got != 1 {
+			t.Fatalf("cold-start prod->preprod scope failure warning count = %d, want 1", got)
+		}
+	})
+}
+
+func TestAntigravityCapabilityHintsRoundTripAllCatalogFields(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatal(errShutdown)
+	}
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "svc-full-caps.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+
+	sdkHints := sdkauth.AntigravityModelCapabilityHints{
+		ModelIDs:                    map[string]struct{}{"gemini-3.1-pro-high": {}},
+		AdaptiveThinkingModelIDs:    map[string]struct{}{"gemini-3.1-pro-high": {}},
+		ThoughtCirculationModelIDs:  map[string]struct{}{"gemini-3.1-pro-high": {}},
+		DeferredToolLoadingModelIDs: map[string]struct{}{"gemini-3.1-pro-high": {}},
+		ModelThinkingLevels:         map[string]string{"gemini-3.1-pro-high": "max"},
+		TieredModelIDs: &sdkauth.AntigravityTieredModelConfig{
+			FlashLite: []string{"gemini-3.1-flash-lite"},
+			Flash:     []string{"gemini-3-flash"},
+			Pro:       []string{"gemini-3.1-pro-high"},
+		},
+	}
+
+	converted := convertSDKCapabilityHints(sdkHints)
+	cloned := converted.clone()
+	if _, ok := cloned.adaptiveThinkingModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("clone lost adaptiveThinkingModelIDs: %v", cloned.adaptiveThinkingModelIDs)
+	}
+	if _, ok := cloned.thoughtCirculationModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("clone lost thoughtCirculationModelIDs: %v", cloned.thoughtCirculationModelIDs)
+	}
+	if _, ok := cloned.deferredToolLoadingModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("clone lost deferredToolLoadingModelIDs: %v", cloned.deferredToolLoadingModelIDs)
+	}
+	if cloned.tieredModelIDs == nil || !slices.Equal(cloned.tieredModelIDs.Pro, []string{"gemini-3.1-pro-high"}) {
+		t.Fatalf("clone lost tieredModelIDs: %#v", cloned.tieredModelIDs)
+	}
+
+	// Verify persisted metadata round-trip preserves all 4 fields.
+	metaVal := buildPersistedAntigravityCapabilityHintsValue("proj-caps", "https://daily-cloudcode-pa.googleapis.com", converted)
+	parsed, okParsed := parsePersistedAntigravityCapabilityHints(map[string]any{
+		antigravityPersistedHintsMetaKey: metaVal,
+	}, "proj-caps", "https://daily-cloudcode-pa.googleapis.com")
+	if !okParsed {
+		t.Fatal("parsePersistedAntigravityCapabilityHints() ok = false, want true")
+	}
+	if _, ok := parsed.adaptiveThinkingModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("persisted adaptiveThinkingModelIDs = %v", parsed.adaptiveThinkingModelIDs)
+	}
+	if _, ok := parsed.thoughtCirculationModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("persisted thoughtCirculationModelIDs = %v", parsed.thoughtCirculationModelIDs)
+	}
+	if _, ok := parsed.deferredToolLoadingModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("persisted deferredToolLoadingModelIDs = %v", parsed.deferredToolLoadingModelIDs)
+	}
+	if parsed.tieredModelIDs == nil ||
+		!slices.Equal(parsed.tieredModelIDs.FlashLite, []string{"gemini-3.1-flash-lite"}) ||
+		!slices.Equal(parsed.tieredModelIDs.Flash, []string{"gemini-3-flash"}) ||
+		!slices.Equal(parsed.tieredModelIDs.Pro, []string{"gemini-3.1-pro-high"}) {
+		t.Fatalf("persisted tieredModelIDs = %#v", parsed.tieredModelIDs)
+	}
+
+	// Verify core KV store -> hydrateAntigravityCapabilityHintsFromKV round-trip.
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth, errReg := manager.Register(t.Context(), &coreauth.Auth{
+		ID:       "svc-full-caps-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"refresh_token": "rt-svc-full-caps"},
+	})
+	if errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	coreCaps := buildCoreModelCatalogCapabilities(converted)
+	if coreCaps == nil {
+		t.Fatal("buildCoreModelCatalogCapabilities() = nil, want non-nil")
+	}
+	if !manager.StoreAntigravityModelCatalogWithCapabilities(
+		t.Context(),
+		auth,
+		map[string]string{"gemini-3.1-pro-high": "MODEL_PLACEHOLDER_M37"},
+		nil, nil, nil, nil, nil,
+		coreCaps,
+	) {
+		t.Fatal("StoreAntigravityModelCatalogWithCapabilities() = false, want true")
+	}
+
+	svc := &Service{cfg: &config.Config{}, coreManager: manager}
+	hydrated := antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-3.1-pro-high": {}}}
+	if !svc.hydrateAntigravityCapabilityHintsFromKV(t.Context(), auth, &hydrated) {
+		t.Fatal("hydrateAntigravityCapabilityHintsFromKV() = false, want true")
+	}
+	if _, ok := hydrated.adaptiveThinkingModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("hydrated adaptiveThinkingModelIDs = %v", hydrated.adaptiveThinkingModelIDs)
+	}
+	if _, ok := hydrated.thoughtCirculationModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("hydrated thoughtCirculationModelIDs = %v", hydrated.thoughtCirculationModelIDs)
+	}
+	if _, ok := hydrated.deferredToolLoadingModelIDs["gemini-3.1-pro-high"]; !ok {
+		t.Fatalf("hydrated deferredToolLoadingModelIDs = %v", hydrated.deferredToolLoadingModelIDs)
+	}
+	if hydrated.tieredModelIDs == nil ||
+		!slices.Equal(hydrated.tieredModelIDs.FlashLite, []string{"gemini-3.1-flash-lite"}) ||
+		!slices.Equal(hydrated.tieredModelIDs.Flash, []string{"gemini-3-flash"}) ||
+		!slices.Equal(hydrated.tieredModelIDs.Pro, []string{"gemini-3.1-pro-high"}) {
+		t.Fatalf("hydrated tieredModelIDs = %#v", hydrated.tieredModelIDs)
+	}
 }

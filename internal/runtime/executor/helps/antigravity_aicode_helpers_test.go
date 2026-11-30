@@ -422,3 +422,33 @@ func TestAntigravityAICodeCacheKeyBindingIsolation(t *testing.T) {
 		t.Fatalf("refresh_token key = %q, want refresh: binding distinct from grant key %q", keyRefresh, keyGrant1)
 	}
 }
+
+func TestShouldOmitAntigravityUserProjectHeader_PaygoAndEnterprise(t *testing.T) {
+	paygoAuth := &cliproxyauth.Auth{
+		ID:       "paygo-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"auth_mode": AntigravityAuthModeBusinessAgentPlatformPaygo},
+	}
+	for _, target := range []string{
+		"https://businessaicode.googleapis.com/v1alpha:generateContent",
+		"https://aicode.googleapis.com/v1alpha:generateContent",
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+		"https://proxy.example.com/v1alpha:generateContent",
+	} {
+		if !ShouldOmitAntigravityUserProjectHeader(paygoAuth, target) {
+			t.Fatalf("ShouldOmitAntigravityUserProjectHeader(paygo, %q) = false, want true", target)
+		}
+	}
+
+	enterpriseAuth := &cliproxyauth.Auth{
+		ID:       "enterprise-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"auth_mode": AntigravityAuthModeBusinessLicensedEnterprise},
+	}
+	if ShouldOmitAntigravityUserProjectHeader(enterpriseAuth, "https://businessaicode.googleapis.com/v1alpha:generateContent") {
+		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, businessaicode) = true, want false")
+	}
+	if !ShouldOmitAntigravityUserProjectHeader(enterpriseAuth, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent") {
+		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, cloudcode-pa) = false, want true")
+	}
+}

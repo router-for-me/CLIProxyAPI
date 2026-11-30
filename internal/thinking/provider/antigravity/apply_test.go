@@ -173,7 +173,7 @@ func gemini4NeonAntigravityModel() *registry.ModelInfo {
 			Min:            1,
 			Max:            65535,
 			DynamicAllowed: true,
-			Levels:         []string{"minimal", "low", "medium", "high", "xhigh"},
+			Levels:         []string{"minimal", "low", "medium", "high", "xhigh", "max"},
 		},
 	}
 }
@@ -240,6 +240,14 @@ func TestApplier_EmitsUppercaseThinkingLevelEnumNames(t *testing.T) {
 			wantEffort: "xhigh",
 		},
 		{
+			name:       "mode_level_max_thinking_level_max",
+			modelInfo:  levelModel,
+			body:       `{"request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"max"}}}}`,
+			config:     thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelMax},
+			wantLevel:  "MAX",
+			wantEffort: "max",
+		},
+		{
 			name:       "mode_none_fallback_level_low",
 			modelInfo:  levelModel,
 			body:       `{"request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"none"}}}}`,
@@ -254,6 +262,14 @@ func TestApplier_EmitsUppercaseThinkingLevelEnumNames(t *testing.T) {
 			config:     thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelXHigh},
 			wantLevel:  "XHIGH",
 			wantEffort: "xhigh",
+		},
+		{
+			name:       "user_defined_model_mode_level_max",
+			modelInfo:  userDefinedModel,
+			body:       `{"request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"max"}}}}`,
+			config:     thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelMax},
+			wantLevel:  "MAX",
+			wantEffort: "max",
 		},
 		{
 			name:       "already_uppercase_and_trimmed_idempotent",
@@ -435,4 +451,62 @@ func TestApplier_PreservesIncludeRawThoughtsAndEnableThinking(t *testing.T) {
 			t.Fatalf("enableThinking not preserved in budget mode: %s", out)
 		}
 	})
+}
+
+func TestApplier_AnthropicAliasModelsUseClaudeBudgetNormalization(t *testing.T) {
+	applier := thinking.GetProviderApplier("antigravity")
+	if applier == nil {
+		t.Fatal("antigravity provider applier is not registered")
+	}
+
+	for _, modelID := range []string{"fable-5-1", "opus-4-6", "sonnet-4-6", "haiku-4-5", "anthropic/custom-1"} {
+		t.Run("catalog_"+modelID, func(t *testing.T) {
+			modelInfo := &registry.ModelInfo{
+				ID:                  modelID,
+				Type:                "antigravity",
+				MaxCompletionTokens: 64000,
+				Thinking: &registry.ThinkingSupport{
+					Min:            1024,
+					Max:            64000,
+					ZeroAllowed:    true,
+					DynamicAllowed: true,
+				},
+			}
+			body := []byte(`{"request":{"generationConfig":{"maxOutputTokens":2048,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":4096}}}}`)
+			out, errApply := applier.Apply(body, thinking.ThinkingConfig{Mode: thinking.ModeBudget, Budget: 4096}, modelInfo)
+			if errApply != nil {
+				t.Fatalf("Apply(%q) error = %v", modelID, errApply)
+			}
+			if got := ojson.GetBytes(out, "request.generationConfig.thinkingConfig.thinkingBudget").Int(); got != 2047 {
+				t.Fatalf("model %q thinkingBudget = %d, want 2047 (Claude maxOutputTokens-1 clamp); body=%s", modelID, got, out)
+			}
+
+			belowMinBody := []byte(`{"request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":512}}}}`)
+			outBelow, errBelow := applier.Apply(belowMinBody, thinking.ThinkingConfig{Mode: thinking.ModeBudget, Budget: 512}, modelInfo)
+			if errBelow != nil {
+				t.Fatalf("Apply(%q below min) error = %v", modelID, errBelow)
+			}
+			if ojson.GetBytes(outBelow, "request.generationConfig.thinkingConfig").Exists() {
+				t.Fatalf("model %q expected thinkingConfig stripped below min budget; body=%s", modelID, outBelow)
+			}
+		})
+
+		t.Run("compatible_"+modelID, func(t *testing.T) {
+			// User-defined model routes through applyCompatibleDoc.
+			modelInfo := &registry.ModelInfo{
+				ID:                  modelID,
+				Type:                "antigravity",
+				UserDefined:         true,
+				MaxCompletionTokens: 8192,
+			}
+			body := []byte(`{"request":{"generationConfig":{"maxOutputTokens":2048}}}`)
+			out, errApply := applier.Apply(body, thinking.ThinkingConfig{Mode: thinking.ModeBudget, Budget: 4096}, modelInfo)
+			if errApply != nil {
+				t.Fatalf("Apply compatible(%q) error = %v", modelID, errApply)
+			}
+			if got := ojson.GetBytes(out, "request.generationConfig.thinkingConfig.thinkingBudget").Int(); got != 2047 {
+				t.Fatalf("compatible model %q thinkingBudget = %d, want 2047; body=%s", modelID, got, out)
+			}
+		})
+	}
 }

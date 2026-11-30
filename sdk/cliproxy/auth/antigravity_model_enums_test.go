@@ -2182,3 +2182,48 @@ func TestAdvanceAntigravityAICodeMetadataSuppressedForManager(t *testing.T) {
 		t.Fatal("suppression leaked after clearing widened token")
 	}
 }
+
+func TestAntigravityAICodeMendelCutoverFlagConstantsAndSelection(t *testing.T) {
+	wantFlags := map[string]string{
+		"jetski":            AntigravityAICodeFlagUseJetskiEndpoint,
+		"preprod":           AntigravityAICodeFlagUsePreprodEndpoint,
+		"traffic_migration": AntigravityAICodeFlagEnableInferenceTrafficMigration,
+		"sign_out":          AntigravityAICodeFlagSignOutMissingAICodeScope,
+		"mendel":            AntigravityAICodeFlagUseAICodeMendel,
+		"fetch_licenses":    AntigravityAICodeFlagUseFetchLicenses,
+		"shadow_models":     AntigravityAICodeFlagShadowCallAICodeModels,
+		"shadow_licenses":   AntigravityAICodeFlagShadowCallAICodeFetchLicenses,
+		"dark_launch_quota": AntigravityAICodeFlagDarkLaunchQuotaStatus,
+	}
+	expected := map[string]string{
+		"jetski":            "use-aicode-jetski-endpoint",
+		"preprod":           "use-aicode-preprod-endpoint",
+		"traffic_migration": "enable-inference-traffic-migration",
+		"sign_out":          "sign-out-missing-aicode-scope",
+		"mendel":            "use-aicode-mendel",
+		"fetch_licenses":    "use-aicode-fetch-licenses",
+		"shadow_models":     "shadow-call-aicode-models",
+		"shadow_licenses":   "shadow-call-aicode-fetch-licenses",
+		"dark_launch_quota": "dark-launch-aicode-quota-status",
+	}
+	for k, want := range expected {
+		if got := wantFlags[k]; got != want {
+			t.Fatalf("flag %s = %q, want %q", k, got, want)
+		}
+	}
+
+	var sel AntigravityModelSelection
+	sel.applyAICodeMetadata(AntigravityAICodeCatalogMetadata{
+		ExperimentFlags: map[string]bool{
+			AntigravityAICodeFlagEnableInferenceTrafficMigration: true,
+			AntigravityAICodeFlagSignOutMissingAICodeScope:       true,
+		},
+		FlagsLoaded: true,
+	})
+	if !sel.AICodeTrafficMigrationEnabled || !sel.AICodeFlagsLoaded {
+		t.Fatalf("applyAICodeMetadata() TrafficMigration=%v FlagsLoaded=%v, want true/true", sel.AICodeTrafficMigrationEnabled, sel.AICodeFlagsLoaded)
+	}
+	if !sel.AICodeExperimentFlags[AntigravityAICodeFlagSignOutMissingAICodeScope] {
+		t.Fatal("expected sign-out-missing-aicode-scope flag preserved in AICodeExperimentFlags")
+	}
+}
