@@ -123,11 +123,49 @@ func TestCollectAntigravityEgressProbesEachCredentialTarget(t *testing.T) {
 	}
 	auths := []*coreauth.Auth{
 		{ID: "default", Provider: "antigravity"},
-		{ID: "custom", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://aicode.googleapis.com"}},
+		{ID: "custom", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-ccpa.example.com"}},
 	}
 	collectAntigravityEgress(auths, "")
 	if len(probed) != 2 {
 		t.Fatalf("expected a separate probe per distinct target set, got %v", probed)
+	}
+	found := false
+	for _, p := range probed {
+		for _, target := range p {
+			if strings.Contains(target, "custom-ccpa.example.com") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("a non-AICode custom base_url must be probed as the effective target, got %v", probed)
+	}
+}
+
+func TestCollectAntigravityEgressSkipsStatusDisabled(t *testing.T) {
+	stubAntigravityEnvProxy(t, false)
+	auths := []*coreauth.Auth{
+		{ID: "off", Provider: "antigravity", Status: coreauth.StatusDisabled},
+		{ID: "on", Provider: "antigravity"},
+	}
+	bareIDs, _ := collectAntigravityEgress(auths, "")
+	if len(bareIDs) != 1 || bareIDs[0] != "on" {
+		t.Fatalf("status-disabled credential must be ignored, got %v", bareIDs)
+	}
+}
+
+func TestWarnAntigravityProxyHygieneForgetsResolvedWarnings(t *testing.T) {
+	stubAntigravityEnvProxy(t, false)
+	s := &Service{}
+	s.warnAntigravityProxyHygiene([]*coreauth.Auth{{ID: "x", Provider: "antigravity"}}, "")
+	if !s.hasAntigravityHygieneWarnings() {
+		t.Fatal("bare credential must be remembered as warned")
+	}
+	// The credential is removed: the resolved warning must be forgotten so a
+	// recreated bare credential warns again.
+	s.warnAntigravityProxyHygiene(nil, "")
+	if s.hasAntigravityHygieneWarnings() {
+		t.Fatal("resolved warning must be forgotten")
 	}
 }
 

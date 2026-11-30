@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -29,14 +30,6 @@ const (
 	antigravityEgressBare = "\x00bare"
 )
 
-// antigravityDefaultEgressTargets are the upstream hosts a credential without a
-// custom base_url may reach (generation routes to either depending on the
-// endpoint mode), so the inherited environment proxy is evaluated for each.
-var antigravityDefaultEgressTargets = []string{
-	"https://daily-cloudcode-pa.googleapis.com/",
-	"https://aicode.googleapis.com/",
-}
-
 // antigravityEnvProxyActive reports whether the inherited process environment
 // would proxy every one of the given target URLs (HTTPS_PROXY / NO_PROXY
 // evaluated exactly as net/http would). It is a variable so tests can stub it.
@@ -58,12 +51,11 @@ var antigravityEnvProxyActive = func(targets []string) bool {
 }
 
 // antigravityEgressTargets returns the upstream URLs a credential's requests
-// effectively target: its custom base URL when valid, else the default hosts.
-func antigravityEgressTargets(auth *coreauth.Auth) []string {
-	if custom, ok := coreauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok && custom != "" {
-		return []string{custom}
-	}
-	return antigravityDefaultEgressTargets
+// effectively target, using the executor's own routing resolution (custom
+// base_url, AICODE_ENDPOINT_URL, default hosts). It is a variable so tests can
+// stub it.
+var antigravityEgressTargets = func(auth *coreauth.Auth) []string {
+	return executor.AntigravityEgressTargets(auth)
 }
 
 // collectAntigravityEgress classifies each enabled Antigravity credential by its
@@ -91,7 +83,7 @@ func collectAntigravityEgress(auths []*coreauth.Auth, globalProxyURL string) (ba
 	}
 
 	for _, auth := range auths {
-		if auth == nil || auth.Disabled || !strings.EqualFold(auth.Provider, "antigravity") {
+		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || !strings.EqualFold(auth.Provider, "antigravity") {
 			continue
 		}
 		setting, _ := proxyutil.Parse(auth.ProxyURL)
@@ -169,4 +161,15 @@ func (s *Service) warnAntigravityProxyHygiene(auths []*coreauth.Auth, globalProx
 		}
 	}
 	s.antigravityHygieneWarned = current
+}
+
+// hasAntigravityHygieneWarnings reports whether any hygiene warning is currently
+// remembered, so a provider change away from Antigravity can still be re-checked.
+func (s *Service) hasAntigravityHygieneWarnings() bool {
+	if s == nil {
+		return false
+	}
+	s.antigravityHygieneMu.Lock()
+	defer s.antigravityHygieneMu.Unlock()
+	return len(s.antigravityHygieneWarned) > 0
 }

@@ -1930,3 +1930,19 @@ func antigravityRequestedMaxOutputTokensDoc(doc *ojson.Doc) (int, bool) {
 	}
 	return maxOut, found
 }
+
+// AntigravityEgressTargets returns the upstream base URLs a credential's
+// generation requests can reach: the v1internal (CCPA) target and the AICode
+// target, resolved with the same routing helpers the executor uses (custom
+// base_url, AICODE_ENDPOINT_URL precedence, AICode-host exclusion). Egress
+// diagnostics evaluate the environment proxy against each of them.
+func AntigravityEgressTargets(auth *cliproxyauth.Auth) []string {
+	targets := make([]string, 0, 2)
+	if ccpa := resolveAntigravityCCPAFallbackBaseURL(auth, ""); ccpa != "" {
+		targets = append(targets, ccpa)
+	}
+	if aicode, _ := resolveAntigravityAICodeBaseURL(auth); aicode != "" && (len(targets) == 0 || targets[0] != aicode) {
+		targets = append(targets, aicode)
+	}
+	return targets
+}

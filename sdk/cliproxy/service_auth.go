@@ -244,10 +244,16 @@ func (s *Service) handleAuthUpdates(ctx context.Context, updates []watcher.AuthU
 		s.coreManager.RefreshAPIKeyModelAlias()
 	}
 	// Credential-only updates do not pass through applyConfigRuntime; re-check
-	// egress hygiene when an Antigravity credential changed (already-logged
-	// warnings are not repeated).
+	// egress hygiene when an Antigravity credential was added, changed or removed
+	// (delete updates usually carry only an ID), or when a credential moved away
+	// from Antigravity while warnings are outstanding. Already-logged warnings are
+	// not repeated, and warnings whose condition resolved are forgotten.
 	for _, update := range updates {
-		if update.Auth != nil && strings.EqualFold(update.Auth.Provider, "antigravity") {
+		recheck := update.Action == watcher.AuthUpdateActionDelete
+		if update.Auth != nil {
+			recheck = strings.EqualFold(update.Auth.Provider, "antigravity") || s.hasAntigravityHygieneWarnings()
+		}
+		if recheck {
 			s.warnAntigravityProxyHygiene(s.coreManager.List(), cfg.ProxyURL)
 			break
 		}
