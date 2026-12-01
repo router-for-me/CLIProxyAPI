@@ -624,6 +624,7 @@ type homeDispatchSessionResult struct {
 	parentSessionID   string
 	sessionAliases    []string
 	matchedLCPAuthID  string
+	previousLCPAuthID string
 	crossAccount      bool
 	keepaliveBound    bool
 }
@@ -674,6 +675,7 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 
 	var (
 		matchedLCPAuthID  string
+		previousLCPAuthID string
 		lcpBoundSessionID string
 		crossAccount      bool
 	)
@@ -773,6 +775,7 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 					if match, okMatch := affinity.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okMatch {
 						primary = match.SessionID
 						matchedLCPAuthID = match.AuthID
+						previousLCPAuthID = match.PreviousAuthID
 						lcpBoundSessionID = match.BoundSessionID
 						crossAccount = match.CrossAccount
 						if match.ParentSessionID != "" {
@@ -871,6 +874,7 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 			sessionID:         primary,
 			sessionAliases:    sessionAliases,
 			matchedLCPAuthID:  matchedLCPAuthID,
+			previousLCPAuthID: previousLCPAuthID,
 			lcpBoundSessionID: lcpBoundSessionID,
 			crossAccount:      crossAccount,
 		}
@@ -1040,6 +1044,7 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 		parentSessionID:   parentSessionID,
 		sessionAliases:    sessionAliases,
 		matchedLCPAuthID:  matchedLCPAuthID,
+		previousLCPAuthID: previousLCPAuthID,
 		lcpBoundSessionID: lcpBoundSessionID,
 		crossAccount:      crossAccount,
 	}
