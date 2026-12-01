@@ -42,10 +42,12 @@ const (
 	// scheduler.pick.cancel (capabilities.scheduler_pick_cancel), attaches
 	// host_callback_id to scheduler.pick requests, and exposes host.context.done
 	// and host.context.wait host callbacks for observing request cancellation.
-	// Version 12 adds plugin compaction takeover via capabilities.compaction_provider
-	// and compaction.compact / compaction.seal / compaction.expand, and includes
-	// Alt on model.route requests.
-	SchemaVersion uint32 = 12
+	// Version 13 adds plugin-owned public data-plane routes
+	// (capabilities.data_plane_api) with a declared upstream target.
+	SchemaVersion uint32 = 13
+	// SchemaVersionDataPlaneAPI is the first schema version that supports
+	// plugin-owned public data-plane routes (capability data_plane_api).
+	SchemaVersionDataPlaneAPI uint32 = 13
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
