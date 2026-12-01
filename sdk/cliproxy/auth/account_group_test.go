@@ -491,3 +491,32 @@ func TestClaudeAccountGroupingSessionFailover(t *testing.T) {
 		})
 	}
 }
+
+// TestClaudeAccountGroupingProjectsSiblingCooldowns checks that a cooldown copied to the siblings of a quota-exhausted login also reaches the model registry, so a model whose only clients are those logins stops counting them as available.
+func TestClaudeAccountGroupingProjectsSiblingCooldowns(t *testing.T) {
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "model scoped", credentialScope: false},
+		{name: "credential scoped", credentialScope: true},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			model := "claude-account-group-projection-" + uuid.NewString()
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+			reg := registry.GetGlobalRegistry()
+			if got := reg.GetModelCount(model); got != len(pool.all()) {
+				t.Fatalf("available clients before the 429 = %d, want %d", got, len(pool.all()))
+			}
+
+			markAccountGroupQuota(manager, pool.aPrimary, scope.credentialScope, model, time.Hour)
+
+			if !reg.IsModelQuotaExceededForClient(pool.aStandby, model) && !reg.IsModelSuspendedForClient(pool.aStandby, model) {
+				t.Fatalf("registry still counts the cooled standby %q as available for %q", pool.aStandby, model)
+			}
+			if got, want := reg.GetModelCount(model), len(pool.all())-2; got != want {
+				t.Fatalf("available clients after account A's 429 = %d, want %d", got, want)
+			}
+		})
+	}
+}
