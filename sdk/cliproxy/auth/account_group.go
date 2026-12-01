@@ -149,13 +149,13 @@ func scheduledAccountLeaderPredicate(entries []*scheduledAuth, predicate func(*s
 // a model-scoped report (model-level cooling) cools only modelKey on each sibling. Siblings keep
 // the reporter's reset time and backoff level, and a longer cooldown a sibling already holds is
 // kept. Disabled, terminally unauthorised and cooling-exempt siblings are left untouched. Like
-// the reporter, each sibling's scheduler shards for modelKey and routeModel are refreshed.
+// the reporter, each sibling's scheduler shards for modelKey and routeModel are refreshed and its
+// model registry projections are reapplied.
 //
 // It must be called without the manager or any auth mutation lock held: it takes one sibling's
 // mutation lock at a time, so concurrent reports from two siblings cannot deadlock.
 func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, modelKey, routeModel string, credentialScope bool) {
-	group := accountGroupKey(reporter)
-	if m == nil || group == "" {
+	if m == nil || accountGroupKey(reporter) == "" {
 		return
 	}
 	now := time.Now()
@@ -179,6 +179,32 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		statusMessage = state.StatusMessage
 	}
 
+	var targetModels []string
+	if !credentialScope {
+		targetModels = []string{modelKey}
+		if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
+			targetModels = append(targetModels, routeKey)
+		}
+	}
+	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
+		if credentialScope {
+			return applySiblingCredentialQuota(sibling, cooldown, lastErr, statusMessage, seq, now)
+		}
+		return applySiblingModelQuota(sibling, modelKey, cooldown, lastErr, statusMessage, seq, now)
+	})
+}
+
+// updateAccountGroupSiblings applies apply to every other login of reporter's account group that
+// is not disabled, terminally unauthorised or exempt from cooling, holding that sibling's mutation
+// lock and the manager lock; seq is the current execution sequence. For each sibling apply
+// changed, it persists the sibling and, after releasing the locks, refreshes the sibling's
+// scheduler shards (targetModels, or the whole credential when credentialScope is true), persists
+// changed cooldown state and reapplies the sibling's model registry projections.
+//
+// It must be called without the manager or any auth mutation lock held: it takes one sibling's
+// mutation lock at a time, so concurrent reports from two siblings cannot deadlock.
+func (m *Manager) updateAccountGroupSiblings(ctx context.Context, reporter *Auth, now time.Time, targetModels []string, credentialScope bool, apply func(sibling *Auth, seq uint64) bool) {
+	group := accountGroupKey(reporter)
 	m.mu.RLock()
 	siblingIDs := make([]string, 0)
 	for id, auth := range m.auths {
@@ -202,14 +228,7 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		if m.cooldownStore != nil {
 			recordsBefore = m.cooldownStateRecordsForAuthLocked(sibling, now)
 		}
-		seq := m.currentExecutionSeq()
-		var applied bool
-		if credentialScope {
-			applied = applySiblingCredentialQuota(sibling, cooldown, lastErr, statusMessage, seq, now)
-		} else {
-			applied = applySiblingModelQuota(sibling, modelKey, cooldown, lastErr, statusMessage, seq, now)
-		}
-		if !applied {
+		if !apply(sibling, m.currentExecutionSeq()) {
 			m.mu.Unlock()
 			release()
 			continue
@@ -223,18 +242,12 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		release()
 
 		if m.scheduler != nil {
-			var targetModels []string
-			if !credentialScope {
-				targetModels = []string{modelKey}
-				if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
-					targetModels = append(targetModels, routeKey)
-				}
-			}
 			m.scheduler.upsertAuthResult(snapshot, targetModels, credentialScope)
 		}
 		if cooldownChanged {
 			m.persistCooldownStates(context.Background())
 		}
+		m.applyClientModelProjectionsForAuth(snapshot, now)
 	}
 }
 
