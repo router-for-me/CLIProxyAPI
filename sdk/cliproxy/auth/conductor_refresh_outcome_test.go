@@ -4,11 +4,16 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestUnknownRefreshOutcomeRequiresRecoveryWithoutDiscardingAccess(t *testing.T) {
@@ -527,4 +532,96 @@ func (s *reregisteringJournalStore) RefreshJournalFor(*Auth) (codex.RefreshJourn
 		s.onResolve()
 	}
 	return nil, nil
+}
+
+type realCodexJournalRefreshExecutor struct {
+	journal codex.RefreshJournal
+}
+
+func (e *realCodexJournalRefreshExecutor) Identifier() string { return "codex" }
+
+func (e *realCodexJournalRefreshExecutor) Execute(context.Context, *Auth, executor.Request, executor.Options) (executor.Response, error) {
+	return executor.Response{}, nil
+}
+
+func (e *realCodexJournalRefreshExecutor) ExecuteStream(context.Context, *Auth, executor.Request, executor.Options) (*executor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *realCodexJournalRefreshExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	svc := codex.NewCodexAuth(&config.Config{})
+	svc.SetRefreshJournal(e.journal)
+	_, errRefresh := svc.RefreshTokens(ctx, authRefreshToken(auth))
+	if errRefresh != nil {
+		return nil, errRefresh
+	}
+	return auth.Clone(), nil
+}
+
+func (e *realCodexJournalRefreshExecutor) CountTokens(context.Context, *Auth, executor.Request, executor.Options) (executor.Response, error) {
+	return executor.Response{}, nil
+}
+
+func (e *realCodexJournalRefreshExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestFileClaimFailureDoesNotRequireSignIn(t *testing.T) {
+	blockingFile := filepath.Join(t.TempDir(), "not-a-directory")
+	if errWrite := os.WriteFile(blockingFile, []byte("x"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&realCodexJournalRefreshExecutor{
+		journal: &codex.FileRefreshJournal{Dir: blockingFile},
+	})
+
+	expiry := time.Now().Add(time.Hour).Truncate(time.Second)
+	auth := &Auth{
+		ID:       "codex-claim-presend",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "valid-refresh-grant",
+			"expired":       expiry.Format(time.RFC3339),
+		},
+	}
+	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+
+	manager.refreshAuth(ctx, auth.ID)
+	updated, _ := manager.GetByID(auth.ID)
+	if updated == nil {
+		t.Fatal("credential disappeared after refresh failure")
+	}
+	if updated.RequiresSignIn {
+		t.Fatalf("pre-send file claim failure must not set RequiresSignIn: RefreshError=%+v LastError=%+v", updated.RefreshError, updated.LastError)
+	}
+	if updated.RejectedRefreshToken != "" {
+		t.Fatalf("pre-send file claim failure must not reject refresh token: %q", updated.RejectedRefreshToken)
+	}
+	if updated.RefreshError == nil || updated.RefreshError.Code == "refresh_outcome_unknown" || !updated.RefreshError.Retryable {
+		t.Fatalf("RefreshError = %+v, want retryable non-unknown error", updated.RefreshError)
+	}
+	if strings.Contains(updated.RefreshError.Message, "sign in again") || strings.Contains(updated.StatusMessage, "sign in again") {
+		t.Fatalf("pre-send file claim failure showed sign-in prompt: RefreshError=%q StatusMessage=%q", updated.RefreshError.Message, updated.StatusMessage)
+	}
+	if updated.Unavailable || updated.Status != StatusActive {
+		t.Fatalf("valid access token must stay active: Unavailable=%v Status=%s", updated.Unavailable, updated.Status)
+	}
+
+	_, errForce := manager.ForceRefreshAuth(ctx, auth.ID)
+	if errForce == nil {
+		t.Fatal("expected ForceRefreshAuth to return claim error")
+	}
+	if !codex.IsRefreshPreSendError(errForce) || codex.IsRefreshOutcomeUnknown(errForce) {
+		t.Fatalf("ForceRefreshAuth error = %v, want RefreshPreSendError without RefreshOutcomeUnknownError", errForce)
+	}
+	if strings.Contains(errForce.Error(), "sign in again") {
+		t.Fatalf("ForceRefreshAuth error unexpectedly asks to sign in again: %v", errForce)
+	}
 }
