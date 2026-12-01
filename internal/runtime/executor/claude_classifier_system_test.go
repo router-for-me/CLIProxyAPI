@@ -387,3 +387,30 @@ func TestClaudeExecutor_ClassifierWithSystemPromptPrefixKeepsPrefix(t *testing.T
 		})
 	}
 }
+
+// count_tokens must count the classifier in the layout the Messages path
+// sends. With a system-prompt prefix set, the Messages path takes the normal
+// cloaking path and relocates the classifier prompt, so count_tokens must
+// relocate it too.
+func TestClaudeExecutor_CountTokensRelocatesClassifierWithSystemPromptPrefix(t *testing.T) {
+	upstream := &midSystemUpstream{}
+	auth, cfg := classifierOAuth()
+	cfg.Claude.Cloak.SystemPromptPrefix = "Operator classifier prefix."
+	ex := NewClaudeExecutor(cfg)
+	ctx := upstream.context(t, nil)
+	if _, err := ex.CountTokens(ctx, auth, cliproxyexecutor.Request{
+		Model: "claude-sonnet-5", Payload: classifierPayload(classifierSystemPrompt),
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}); err != nil {
+		t.Fatalf("CountTokens() error = %v", err)
+	}
+	if !upstream.called {
+		t.Fatal("expected the request to reach the upstream")
+	}
+	system := ojson.GetBytes(upstream.body, "system")
+	if strings.Contains(system.Raw, classifierSystemPrompt) {
+		t.Fatalf("system = %s, want the classifier prompt relocated out of the top-level system", system.Raw)
+	}
+	if messages := ojson.GetBytes(upstream.body, "messages").Raw; !strings.Contains(messages, classifierSystemPrompt) {
+		t.Fatalf("messages = %s, want the relocated classifier prompt", messages)
+	}
+}
