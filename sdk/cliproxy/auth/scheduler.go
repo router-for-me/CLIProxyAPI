@@ -67,6 +67,7 @@ type scheduledAuthMeta struct {
 	priority          int
 	weight            int64
 	websocketEnabled  bool
+	accountGroup      string
 	supportedModelSet map[string]struct{}
 	registryEpoch     uint64
 }
@@ -99,6 +100,9 @@ type readyView struct {
 	flat          []*scheduledAuth
 	lastPicked    string
 	weightedState smoothWeightedState
+	// accountGrouped reports whether two entries of flat share an account group, so picks
+	// over a view without one skip the account-group scan.
+	accountGrouped bool
 }
 
 // cooldownQueue is the blocked auth collection ordered by next retry time during rebuilds.
@@ -1197,6 +1201,7 @@ func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}
 		priority:          authPriority(auth),
 		weight:            authWeight(auth),
 		websocketEnabled:  authWebsocketsEnabled(auth),
+		accountGroup:      accountGroupKey(auth),
 		supportedModelSet: modelSet,
 		registryEpoch:     regEpoch,
 	}
@@ -1518,6 +1523,9 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
 	if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
 		view = &bucket.ws
 	}
+	if view.accountGrouped {
+		predicate = scheduledAccountLeaderPredicate(view.flat, predicate)
+	}
 	var picked *scheduledAuth
 	switch strategy {
 	case schedulerStrategyFillFirst:
@@ -1544,6 +1552,9 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 	view := &bucket.all
 	if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
 		view = &bucket.ws
+	}
+	if view.accountGrouped {
+		predicate = scheduledAccountLeaderPredicate(view.flat, predicate)
 	}
 	count := 0
 	for _, entry := range view.flat {
@@ -1819,7 +1830,7 @@ func buildReadyBucket(entries []*scheduledAuth) *readyBucket {
 
 // buildReadyView creates a flat view for rotation.
 func buildReadyView(entries []*scheduledAuth) readyView {
-	return readyView{flat: append([]*scheduledAuth(nil), entries...)}
+	return readyView{flat: append([]*scheduledAuth(nil), entries...), accountGrouped: hasScheduledAccountGroup(entries)}
 }
 
 // pickFirst returns the first ready entry that satisfies predicate without advancing cursors.

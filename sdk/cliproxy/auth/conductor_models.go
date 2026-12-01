@@ -318,6 +318,28 @@ func (m *Manager) selectionModelKeyForAuth(auth *Auth, routeModel string) string
 	return canonicalModelKey(m.selectionModelForAuth(auth, routeModel))
 }
 
+// applyClientModelProjectionsForAuth projects snapshot's cooldown and availability state onto
+// every model the global registry lists for its client, at the registry epoch it reads and
+// snapshot's generation, so the registry rejects the projection if a newer one already landed.
+// A nil snapshot or a client with no registered models is left as it is.
+func (m *Manager) applyClientModelProjectionsForAuth(snapshot *Auth, now time.Time) {
+	if snapshot == nil {
+		return
+	}
+	reg := registry.GetGlobalRegistry()
+	supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
+	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+	for _, sm := range supportedModels {
+		if sm == nil || strings.TrimSpace(sm.ID) == "" {
+			continue
+		}
+		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+	}
+	if len(projections) > 0 {
+		reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+	}
+}
+
 func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, now time.Time) registry.ClientModelProjection {
 	targetModel := strings.TrimSpace(routeModel)
 	if targetModel == "" {

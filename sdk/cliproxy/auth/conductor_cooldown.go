@@ -2494,6 +2494,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if authSnapshot != nil && cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
 	}
+	if authSnapshot != nil && !result.Success && isQuotaCooldownResultError(result.Error) {
+		m.coolAccountGroupSiblings(ctx, authSnapshot, modelKey, result.RouteModel, result.CredentialScope)
+	}
+	if authSnapshot != nil && releasedCredentialQuota {
+		m.releaseAccountGroupSiblingQuota(ctx, authSnapshot, result.ExecutionSeq)
+	}
 	// A newly exhausted Devin credential must join the refresh schedule so
 	// quota revalidation can detect early restoration (issue #6690).
 	if authSnapshot != nil {
@@ -2506,18 +2512,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 	}
 
-	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(result.AuthID)
-	reg := registry.GetGlobalRegistry()
-	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
-	for _, sm := range supportedModels {
-		if sm == nil || strings.TrimSpace(sm.ID) == "" {
-			continue
-		}
-		projections = append(projections, m.clientModelProjectionForAuth(authSnapshot, sm.ID, now))
-	}
-	if authSnapshot != nil && len(projections) > 0 {
-		reg.ApplyClientModelProjections(result.AuthID, regEpoch, authSnapshot.Generation, projections)
-	}
+	m.applyClientModelProjectionsForAuth(authSnapshot, now)
 
 	m.hook.OnResult(ctx, result)
 	m.publishErrorEvent(result, authSnapshot)
