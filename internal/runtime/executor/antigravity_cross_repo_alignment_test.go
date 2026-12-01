@@ -204,11 +204,12 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 				wantCooldown: false,
 			},
 			{
-				name:         "http_200_null_error_without_scope_sets_scope_cooldown",
+				name:         "http_200_null_error_without_access_token_returns_401",
 				wireStatus:   http.StatusOK,
 				body:         `{"error":null}`,
-				wantScopeErr: true,
-				wantCooldown: true,
+				wantHTTPCode: http.StatusUnauthorized,
+				wantScopeErr: false,
+				wantCooldown: false,
 			},
 			{
 				name:         "http_200_rpc_500_with_scope_message_is_transient_without_cooldown",
