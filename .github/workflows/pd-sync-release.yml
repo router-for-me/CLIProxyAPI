@@ -35,8 +35,43 @@ jobs:
       - name: Verify
         run: bash .github/scripts/pd-verify.sh
 
+  # A scheduled run with nothing new skips the full job. Pushes and manual runs
+  # always go ahead, and a failed check also lets the full job run.
+  idle-check:
+    if: github.repository == 'PDiTO/CLIProxyAPI' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      work: ${{ steps.check.outputs.work }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Look for a new upstream tag or unreleased commits
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/router-for-me/CLIProxyAPI.git
+          git fetch --quiet --filter=blob:none --tags upstream main
+          # The same tag the sync job would merge.
+          tag=$(git tag --merged upstream/main --sort=-v:refname --list 'v[0-9]*' | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found {print; found=1}')
+          released=$(gh release view --json targetCommitish --jq .targetCommitish 2>/dev/null || true)
+          if [[ -n "$tag" ]] && git merge-base --is-ancestor "$tag^{commit}" HEAD && [[ "$released" == "$(git rev-parse HEAD)" ]]; then
+            echo "Nothing new: main already has upstream $tag and is released." >> "$GITHUB_STEP_SUMMARY"
+            echo 'work=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'work=true' >> "$GITHUB_OUTPUT"
+          fi
+
   sync-release:
-    if: github.repository == 'PDiTO/CLIProxyAPI' && github.event_name != 'pull_request'
+    needs: idle-check
+    if: >-
+      !cancelled() && github.repository == 'PDiTO/CLIProxyAPI' && github.event_name != 'pull_request' &&
+      (github.event_name != 'schedule' || needs.idle-check.result != 'success' || needs.idle-check.outputs.work == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
