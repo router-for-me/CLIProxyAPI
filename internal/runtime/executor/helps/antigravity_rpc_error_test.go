@@ -1367,3 +1367,47 @@ func TestAntigravityAICodeErrorInfoDomainPriority(t *testing.T) {
 		t.Fatal("continuation budget text hid a structured safety refusal")
 	}
 }
+
+func TestExtractAntigravityValidationRequiredKeepsEveryMetadataValue(t *testing.T) {
+	link := "https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=" + strings.Repeat("A", 900)
+	body := []byte(`{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_error_message":"Verify your account to continue.","validation_learn_more_link_text":"Learn more","validation_url":"` + link + `"}}]}}`)
+
+	got := ExtractAntigravityValidationRequired(body)
+
+	want := map[string]string{
+		"validation_error_message":        "Verify your account to continue.",
+		"validation_learn_more_link_text": "Learn more",
+		"validation_url":                  link,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ExtractAntigravityValidationRequired() = %v, want %v", got, want)
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Fatalf("ExtractAntigravityValidationRequired()[%q] = %q, want %q", key, got[key], value)
+		}
+	}
+}
+
+func TestExtractAntigravityValidationRequiredBoundsEachValue(t *testing.T) {
+	long := strings.Repeat("x", antigravityValidationValueRuneLimit+50)
+	body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"` + long + `"}}]}}`)
+
+	got := ExtractAntigravityValidationRequired(body)["validation_url"]
+
+	if want := strings.Repeat("x", antigravityValidationValueRuneLimit) + "..."; got != want {
+		t.Fatalf("bounded validation_url has %d runes, want %d", len([]rune(got)), len([]rune(want)))
+	}
+}
+
+func TestExtractAntigravityValidationRequiredIgnoresOtherReasons(t *testing.T) {
+	for name, body := range map[string]string{
+		"another reason": `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"pa-1"}}]}}`,
+		"untyped detail": `{"error":{"code":403,"reason":"VALIDATION_REQUIRED"}}`,
+		"no metadata":    `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`,
+	} {
+		if got := ExtractAntigravityValidationRequired([]byte(body)); got != nil {
+			t.Fatalf("%s: ExtractAntigravityValidationRequired() = %v, want nil", name, got)
+		}
+	}
+}

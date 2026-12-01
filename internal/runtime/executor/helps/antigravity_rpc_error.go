@@ -586,6 +586,41 @@ func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 	return paID
 }
 
+// antigravityValidationValueRuneLimit bounds each logged VALIDATION_REQUIRED
+// metadata value; Google's verification links fit well within it.
+const antigravityValidationValueRuneLimit = 2048
+
+// ExtractAntigravityValidationRequired returns the trimmed string metadata of a
+// typed google.rpc.ErrorInfo detail with reason == "VALIDATION_REQUIRED",
+// keyed by metadata name. The account owner needs every value (message, link
+// text and verification link) to clear the denial, so no key is dropped; each
+// value is bounded instead. Returns nil when no such detail exists.
+func ExtractAntigravityValidationRequired(body []byte) map[string]string {
+	var values map[string]string
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Untyped || info.Reason != "VALIDATION_REQUIRED" || values != nil || !info.Metadata.IsObject() {
+			return
+		}
+		found := map[string]string{}
+		info.Metadata.ForEach(func(key, value ojson.Result) bool {
+			name := strings.TrimSpace(key.Str)
+			text := strings.TrimSpace(value.Str)
+			if name == "" || value.Type != ojson.String || text == "" {
+				return true
+			}
+			if runes := []rune(text); len(runes) > antigravityValidationValueRuneLimit {
+				text = string(runes[:antigravityValidationValueRuneLimit]) + "..."
+			}
+			found[strings.Clone(name)] = strings.Clone(text)
+			return true
+		})
+		if len(found) > 0 {
+			values = found
+		}
+	})
+	return values
+}
+
 func classifyAntigravityPolicyReason(raw string) (reason string, credentialTerminal bool, requestTerminal bool) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
 	if IsAntigravityHardBillingReason(upper) {
