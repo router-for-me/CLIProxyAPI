@@ -1701,7 +1701,9 @@ func TestMixedProviderStreamBootstrapRetriesDoNotShareNonCodexAttemptCount(t *te
 func TestExecuteModelPluginUpstreamPathMetadata(t *testing.T) {
 	model := "embed-model"
 	executor := &modelExecutionCaptureExecutor{
-		provider: "openai",
+		// A declared upstream path is only served by the OpenAI-compatible
+		// executor, so the provider name must be a compatibility provider.
+		provider: "openai-compatible-test",
 		execute: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 			return coreexecutor.Response{Payload: []byte(`{}`)}, nil
 		},
