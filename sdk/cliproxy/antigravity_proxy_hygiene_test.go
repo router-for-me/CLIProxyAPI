@@ -1,6 +1,8 @@
 package cliproxy
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -67,8 +69,8 @@ func TestCollectAntigravityEgressMalformedAuthProxy(t *testing.T) {
 		t.Fatalf("a malformed per-account value wins over the global proxy and is reported as invalid only: %+v", report)
 	}
 	for _, w := range antigravityHygieneWarnings(auths, hygieneCfg("socks5://9.9.9.9:1080")) {
-		if strings.Contains(w, "has no proxy configured") {
-			t.Fatalf("a credential with a malformed proxy_url must not be called unconfigured: %q", w)
+		if w.kind == "unconfigured" {
+			t.Fatalf("a credential with a malformed proxy_url must not be called unconfigured: %+v", w)
 		}
 	}
 	if report.proxyCounts["socks5://9.9.9.9:1080"] != 0 {
@@ -92,21 +94,29 @@ func TestCollectAntigravityEgressMergesGlobalAndExplicitSameProxy(t *testing.T) 
 	}
 }
 
-func TestAntigravityHygieneWarningsWording(t *testing.T) {
+func hygieneKinds(warnings []antigravityHygieneWarning) map[string]bool {
+	kinds := map[string]bool{}
+	for _, w := range warnings {
+		kinds[w.kind+":"+w.authID+w.endpoint] = true
+	}
+	return kinds
+}
+
+func TestAntigravityHygieneWarningsKindsAndWording(t *testing.T) {
 	warnings := antigravityHygieneWarnings(hygieneFixture(), hygieneCfg(""))
-	joined := strings.Join(warnings, "\n")
-	for _, want := range []string{
-		"credential a has no proxy configured",
-		"actual egress is not verified",
-		"credential d is configured to connect directly",
-		"2 credentials share proxy endpoint socks5://1.2.3.4:1080",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("missing %q in warnings:\n%s", want, joined)
+	kinds := hygieneKinds(warnings)
+	for _, want := range []string{"unconfigured:a", "direct:d", "shared:socks5://1.2.3.4:1080"} {
+		if !kinds[want] {
+			t.Fatalf("missing finding %q in %v", want, kinds)
 		}
 	}
-	if strings.Contains(joined, "same IP") || strings.Contains(joined, "real IP") {
-		t.Fatalf("warnings must not claim a verified IP:\n%s", joined)
+	for _, w := range warnings {
+		if strings.Contains(w.message, "same IP") || strings.Contains(w.message, "real IP") {
+			t.Fatalf("warnings must not claim a verified IP: %q", w.message)
+		}
+		if w.kind == "unconfigured" && !strings.Contains(w.message, "actual egress is not verified") {
+			t.Fatalf("unconfigured wording must say egress is not verified: %q", w.message)
+		}
 	}
 }
 
@@ -117,9 +127,79 @@ func TestAntigravityHygieneWarningsRedactCommaPasswords(t *testing.T) {
 		{ID: "b", Provider: "antigravity", ProxyURL: proxy},
 	}
 	for _, w := range antigravityHygieneWarnings(auths, hygieneCfg("")) {
-		if strings.Contains(w, "1234") || strings.Contains(w, "alice") || strings.Contains(w, "rest@") {
-			t.Fatalf("warning leaks proxy credentials: %q", w)
+		rendered := w.message + fmt.Sprint(w.fields())
+		if strings.Contains(rendered, "1234") || strings.Contains(rendered, "alice") || strings.Contains(rendered, "rest@") {
+			t.Fatalf("warning leaks proxy credentials: %q", rendered)
 		}
+	}
+}
+
+func TestCanonicalAntigravityProxyEndpointFillsDefaultPorts(t *testing.T) {
+	cases := map[string]string{
+		"http://Proxy.Example":         "http://proxy.example:80",
+		"http://proxy.example:80/":     "http://proxy.example:80",
+		"https://proxy.example":        "https://proxy.example:443",
+		"socks5://u:p@proxy.example":   "socks5://proxy.example:1080",
+		"socks5h://proxy.example:1080": "socks5h://proxy.example:1080",
+		"http://[::1]":                 "http://[::1]:80",
+	}
+	for in, want := range cases {
+		if got := canonicalAntigravityProxyEndpoint(in); got != want {
+			t.Errorf("canonicalAntigravityProxyEndpoint(%q) = %q, want %q", in, got, want)
+		}
+	}
+	auths := []*coreauth.Auth{
+		{ID: "a", Provider: "antigravity", ProxyURL: "http://proxy.example"},
+		{ID: "b", Provider: "antigravity", ProxyURL: "http://proxy.example:80"},
+	}
+	if n := collectAntigravityEgress(auths, hygieneCfg("")).proxyCounts["http://proxy.example:80"]; n != 2 {
+		t.Fatalf("explicit and default ports of one proxy must share a bucket, got %d", n)
+	}
+}
+
+func TestAntigravityHygieneLogsStructuredFields(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	s := &Service{}
+	s.warnAntigravityProxyHygiene([]*coreauth.Auth{
+		{ID: "x", Provider: "antigravity", ProxyURL: "socks5://1.2.3.4:1080"},
+		{ID: "y", Provider: "antigravity", ProxyURL: "socks5://1.2.3.4:1080"},
+		{ID: "z", Provider: "antigravity", ProxyURL: "direct"},
+	}, hygieneCfg(""))
+	var sawShared, sawDirect bool
+	for _, e := range hook.AllEntries() {
+		if e.Data["component"] != "antigravity_egress_hygiene" {
+			continue
+		}
+		switch e.Data["kind"] {
+		case "shared":
+			sawShared = e.Data["proxy_endpoint"] == "socks5://1.2.3.4:1080" && e.Data["credentials"] == 2
+		case "direct":
+			sawDirect = e.Data["auth_id"] == "z"
+		}
+	}
+	if !sawShared || !sawDirect {
+		t.Fatalf("expected structured shared and direct entries, got %v", hook.AllEntries())
+	}
+}
+
+func TestRecheckAntigravityProxyHygieneUsesCurrentSnapshot(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	manager := coreauth.NewManager(nil, nil, nil)
+	s := &Service{cfg: hygieneCfg("direct"), coreManager: manager}
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: "snap", Provider: "antigravity"}); errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+	// An older caller's snapshot is irrelevant: the recheck always reads the
+	// service's current config and credentials under the hygiene lock.
+	s.recheckAntigravityProxyHygiene()
+	s.cfgMu.Lock()
+	s.cfg = hygieneCfg("socks5://9.9.9.9:1080")
+	s.cfgMu.Unlock()
+	s.recheckAntigravityProxyHygiene()
+	if s.hasAntigravityHygieneWarnings() {
+		t.Fatal("after the newer config routes the credential through a proxy, no finding may remain")
 	}
 }
 
