@@ -55,7 +55,12 @@ const (
 	// capabilities.session_binding_advisor, reusing the scheduler.pick RPC transport
 	// with minimal cross-priority candidate context while keeping host.affinity.lookup
 	// enabled when no full scheduler is active.
-	SchemaVersion uint32 = 14
+	// Version 15 adds plugin-owned public data-plane routes
+	// (capabilities.data_plane_api) with a declared upstream target.
+	SchemaVersion uint32 = 15
+	// SchemaVersionDataPlaneAPI is the first schema version that supports
+	// plugin-owned public data-plane routes (capability data_plane_api).
+	SchemaVersionDataPlaneAPI uint32 = 15
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
