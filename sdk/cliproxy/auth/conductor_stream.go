@@ -800,9 +800,13 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, errStream, ephemeralResult, executionSeq)
 				return nil, errCtx
 			}
+			lockAntigravityRequestAfterUnauthorized(execCtx, provider, errStream)
 			if allowRetry && !ephemeralResult && errIntercept == nil {
 				alreadyTried := didRefreshOnUnauthorized
-				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, errStream, alreadyTried, execOpts.Headers)
+				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(newUpstreamAttemptContext(execCtx), auth, errStream, alreadyTried, execOpts.Headers)
+				if errRefresh != nil {
+					return nil, errRefresh
+				}
 				if okRefresh {
 					preRefreshStreamErr = errStream
 					auth = refreshed
@@ -902,9 +906,13 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, bootstrapErr, ephemeralResult, executionSeq)
 				return nil, errCtx
 			}
+			lockAntigravityRequestAfterUnauthorized(execCtx, provider, bootstrapErr)
 			if allowRetry && !ephemeralResult {
 				alreadyTried := didRefreshOnUnauthorized
-				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, bootstrapErr, alreadyTried, execOpts.Headers)
+				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(newUpstreamAttemptContext(execCtx), auth, bootstrapErr, alreadyTried, execOpts.Headers)
+				if errRefresh != nil {
+					return nil, errRefresh
+				}
 				if okRefresh {
 					preRefreshBootstrapErr = bootstrapErr
 					preRefreshBootstrapHeaders = streamResult.Headers

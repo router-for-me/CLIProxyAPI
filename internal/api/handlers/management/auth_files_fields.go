@@ -405,6 +405,24 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 				}
 			}
 		}
+		if rootAuthFileField(fieldPath) == "model_aliases" {
+			if fieldPath != "model_aliases" {
+				return &authFileFieldPatchError{message: "model_aliases does not support nested fields"}
+			}
+			if value != nil {
+				items, okItems := value.([]any)
+				validItems := okItems
+				for _, item := range items {
+					if _, okObject := item.(map[string]any); !okObject {
+						validItems = false
+						break
+					}
+				}
+				if !validItems {
+					return &authFileFieldPatchError{message: "model_aliases must be an object array or null"}
+				}
+			}
+		}
 		if targetAuth.Metadata == nil {
 			targetAuth.Metadata = make(map[string]any)
 		}
@@ -691,6 +709,22 @@ func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]str
 	} else if _, ok := touchedRoots["id_token"]; ok {
 		syncAuthFilePlanTypeAttribute(auth)
 	}
+	if _, ok := touchedRoots["model_aliases"]; ok {
+		syncAuthFileModelAliasesAttribute(auth)
+	} else if _, ok := touchedRoots["models"]; ok {
+		syncAuthFileModelAliasesAttribute(auth)
+	}
+}
+
+func syncAuthFileModelAliasesAttribute(auth *coreauth.Auth) {
+	if auth == nil {
+		return
+	}
+	aliases := synthesizer.ExtractOAuthModelAliasesFromMetadata(auth.Metadata)
+	if len(aliases) == 0 {
+		aliases = coreauth.PluginOAuthModelAliasesFromAttributes(auth.Attributes)
+	}
+	coreauth.SetOAuthModelAliasesAttribute(auth, aliases)
 }
 
 func syncAuthFilePlanTypeAttribute(auth *coreauth.Auth) {

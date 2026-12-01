@@ -1205,8 +1205,9 @@ func TestResolveHomeDispatchSessionFormatAntigravityUsesWildcardLCPNamespace(t *
 		SourceFormat:    sdktranslator.FormatGemini,
 		OriginalRequest: []byte(`{"contents":[{"role":"user","parts":[{"text":"gemini-only turn"}]}]}`),
 		Metadata: map[string]any{
-			cliproxyexecutor.CallerScopeMetadataKey:    "caller-home-gemini-only",
-			cliproxyexecutor.RequestedModelMetadataKey: "gemini-2.5-pro",
+			cliproxyexecutor.CallerScopeMetadataKey:             "caller-home-gemini-only",
+			cliproxyexecutor.SessionAffinityProviderMetadataKey: "gemini",
+			cliproxyexecutor.RequestedModelMetadataKey:          "gemini-2.5-pro",
 		},
 	}
 	gemRes := manager.resolveHomeDispatchSession(gemOpts)

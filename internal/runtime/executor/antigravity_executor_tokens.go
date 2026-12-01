@@ -110,6 +110,12 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		return cliproxyexecutor.Response{}, errLabels
 	}
 	wireDoc := helps.FrameAntigravityV1InternalCountTokensDoc(doc)
+	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, wireDoc); errOwnership != nil {
+		return cliproxyexecutor.Response{}, errOwnership
+	}
+	if errProject := validateAntigravityUpstreamProjectDoc(wireDoc); errProject != nil {
+		return cliproxyexecutor.Response{}, errProject
+	}
 	payload := helps.SerializeAntigravityPayload(wireDoc, false)
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), bytes.NewReader(payload))
 	if errReq != nil {
@@ -131,6 +137,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), requestURL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
+	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       requestURL.String(),
