@@ -303,6 +303,11 @@ func prepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 	retained = append(retained, summaryPrompt)
 	_ = doc.SetRaw("input", "["+strings.Join(retained, ",")+"]")
 
+	preservedAllowedTools, hasPreservedAllowedTools := "", false
+	if keepToolDeclarations {
+		preservedAllowedTools, hasPreservedAllowedTools = preserveCompactionAllowedToolsChoice(doc.Get("tool_choice"))
+	}
+
 	// Remove fields not needed or incompatible with summary generation
 	for _, field := range []string{
 		"type",
@@ -319,12 +324,42 @@ func prepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 	}
 
 	if keepToolDeclarations {
-		_ = doc.SetRaw("tool_choice", `{"type":"none"}`)
+		_ = util.DeleteJSONDocIfExists(doc, "additional_tools")
+		if hasPreservedAllowedTools {
+			_ = doc.SetRaw("tool_choice", preservedAllowedTools)
+		} else {
+			_ = doc.SetRaw("tool_choice", `{"type":"none"}`)
+		}
 	} else {
 		_ = doc.Delete("tools")
 		_ = doc.Delete("additional_tools")
 	}
 	_ = doc.Set("stream", false)
+}
+
+func preserveCompactionAllowedToolsChoice(toolChoice ojson.Result) (string, bool) {
+	if !toolChoice.Exists() || !toolChoice.IsObject() {
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(toolChoice.Get("type").String()), "allowed_tools") {
+		return "", false
+	}
+	tcDoc := ojson.NewDocString(toolChoice.Raw)
+	if toolsArr := tcDoc.Get("tools"); toolsArr.IsArray() {
+		items := toolsArr.Array()
+		filtered := make([]string, 0, len(items))
+		for _, entry := range items {
+			switch strings.ToLower(strings.TrimSpace(entry.Get("type").String())) {
+			case "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+				continue
+			}
+			filtered = append(filtered, entry.Raw)
+		}
+		if len(filtered) != len(items) {
+			_ = tcDoc.SetRaw("tools", "["+strings.Join(filtered, ",")+"]")
+		}
+	}
+	return tcDoc.String(), true
 }
 
 // deriveAntigravityCompactionKey derives an AES-256 key from the fixed CLIProxyAPI secret.

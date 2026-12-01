@@ -98,12 +98,19 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if !isAntigravityPublicCompaction(ctx) && !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
-		var errReplay error
-		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
-		if errReplay != nil {
-			err = errReplay
-			return nil, err
+	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
+		if isAntigravityPublicCompaction(ctx) {
+			if _, errReplay := prepareAntigravityGeminiCompactionReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc); errReplay != nil {
+				err = errReplay
+				return nil, err
+			}
+		} else {
+			var errReplay error
+			replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
+			if errReplay != nil {
+				err = errReplay
+				return nil, err
+			}
 		}
 	}
 	ensureAntigravityGeminiBoundaryUserContentDoc(selection.ID, doc)
@@ -1308,6 +1315,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 
 func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
 	payload := helps.ResponsesCompactionSourcePayload(req, opts)
 	summaryPayload := helps.PrepareAntigravityPublicCompactionSummaryPayload(payload, baseModel)
 
@@ -1323,7 +1331,7 @@ func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth 
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 
-	summaryResp, errSummary := e.Execute(context.WithValue(ctx, antigravityPublicCompactionKey{}, true), auth, summaryReq, summaryOpts)
+	summaryResp, errSummary := e.Execute(withAntigravityPublicCompaction(ctx, replaySessionKey), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return nil, errSummary
 	}
