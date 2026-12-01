@@ -92,10 +92,12 @@ func TestClaudeExecutor_AuthManager_429PassesRatelimitHeaders(t *testing.T) {
 			}))
 			defer server.Close()
 
-			// Cooling disabled with retries off.
+			// Retries off; cooling is disabled on the auth itself (metadata
+			// disable_cooling) so the manager does not route the 429 through the
+			// pool-cooldown path, without touching global cooldown state.
 			manager := cliproxyauth.NewManager(nil, nil, nil)
 			manager.SetRetryConfig(0, 0, 0)
-			manager.RegisterExecutor(NewClaudeExecutor(&config.Config{DisableCooling: true}))
+			manager.RegisterExecutor(NewClaudeExecutor(&config.Config{}))
 
 			auth := &cliproxyauth.Auth{
 				ID:       uuid.NewString() + "-ratelimit-headers",
@@ -104,6 +106,7 @@ func TestClaudeExecutor_AuthManager_429PassesRatelimitHeaders(t *testing.T) {
 					"api_key":  "sanitized-test-key",
 					"base_url": server.URL,
 				},
+				Metadata: map[string]any{"disable_cooling": true},
 			}
 			reg := registry.GetGlobalRegistry()
 			reg.RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5"}})
@@ -125,6 +128,11 @@ func TestClaudeExecutor_AuthManager_429PassesRatelimitHeaders(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("expected a rate limit error")
+			}
+
+			var cooldown interface{ IsModelCooldown() bool }
+			if errors.As(err, &cooldown) && cooldown.IsModelCooldown() {
+				t.Fatalf("error %T came through the pool-cooldown path; this test must exercise the non-pool path", err)
 			}
 
 			var carrier interface{ Headers() http.Header }
