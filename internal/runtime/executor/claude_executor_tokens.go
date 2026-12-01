@@ -227,8 +227,9 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 		normalizeCacheControlTTLDoc(doc)
 	}
 
-	if fp.MCPAlias && cloaked {
+	if fp.ProfileClaudeCodeCLI && cloaked {
 		mcpAliases := resolveClaudeMCPAliasOptions(ctx, opts.Metadata, req.Metadata)
+		mcpAliases.noNewAliases = !fp.MCPAlias
 		prepareClaudeOAuthToolNamesForUpstreamDoc(doc, mcpAliases)
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
