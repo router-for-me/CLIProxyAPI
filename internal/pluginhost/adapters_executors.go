@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -25,6 +26,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1152,6 +1154,20 @@ func sendExecutorPluginStreamChunk(ctx context.Context, out chan<- pluginapi.Exe
 	}
 }
 
+// debugLogStaticSelection covers plugin routes that bypass credential selection.
+func (a *executorAdapter) debugLogStaticSelection(ctx context.Context, auth *coreauth.Auth, model string) {
+	if auth != nil || !log.IsLevelEnabled(log.DebugLevel) {
+		return
+	}
+	entry := log.NewEntry(log.StandardLogger())
+	if ctx != nil {
+		if requestID := logging.GetRequestID(ctx); requestID != "" {
+			entry = entry.WithField("request_id", requestID)
+		}
+	}
+	entry.Debugf("Use plugin executor plugin=%s provider=%s for model %s", a.pluginID, a.Identifier(), model)
+}
+
 func (a *executorAdapter) Execute(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	resp, _, err := a.executeWithAttribution(ctx, auth, req, opts)
 	return resp, err
@@ -1191,6 +1207,7 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
@@ -1271,6 +1288,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return nil, nil, errPrepare
@@ -1664,6 +1682,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
