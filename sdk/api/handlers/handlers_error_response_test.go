@@ -946,3 +946,29 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
 	}
 }
+
+type headerCarrierTestError struct {
+	status  int
+	headers http.Header
+}
+
+func (e headerCarrierTestError) Error() string        { return "rate limited" }
+func (e headerCarrierTestError) StatusCode() int      { return e.status }
+func (e headerCarrierTestError) Headers() http.Header { return e.headers }
+
+func TestExecutionErrorMessage_PopulatesAddonFromHeadersCarrier(t *testing.T) {
+	src := http.Header{"Anthropic-Ratelimit-Unified-Status": {"rejected"}}
+
+	msg := executionErrorMessage(headerCarrierTestError{status: http.StatusTooManyRequests, headers: src})
+
+	if msg.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("StatusCode = %d, want 429", msg.StatusCode)
+	}
+	if got := msg.Addon.Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+		t.Fatalf("Addon Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
+	}
+	src.Set("Anthropic-Ratelimit-Unified-Status", "mutated")
+	if got := msg.Addon.Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+		t.Fatalf("Addon aliases carrier headers, got %q", got)
+	}
+}

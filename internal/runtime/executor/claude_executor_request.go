@@ -872,6 +872,30 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 type claudeRateLimitError struct {
 	statusErr
 	credentialScoped bool
+	headers          http.Header
+}
+
+// Headers returns the upstream anthropic-ratelimit-* response headers so that
+// header passthrough can forward them on a 429. Other upstream headers are
+// intentionally omitted; Retry-After is handled by the trusted-deadline logic.
+func (e claudeRateLimitError) Headers() http.Header {
+	return e.headers.Clone()
+}
+
+// claudeRateLimitHeaders returns a copy of the headers whose name
+// starts, case-insensitively, with `anthropic-ratelimit-`, or nil when there are none.
+func claudeRateLimitHeaders(headers http.Header) http.Header {
+	var out http.Header
+	for name, values := range headers {
+		if !strings.HasPrefix(strings.ToLower(name), "anthropic-ratelimit-") {
+			continue
+		}
+		if out == nil {
+			out = make(http.Header)
+		}
+		out[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+	}
+	return out
 }
 
 func (e claudeRateLimitError) IsCredentialScoped() bool {
@@ -904,13 +928,13 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
-			return claudeRateLimitError{statusErr: err, credentialScoped: true}
+			return claudeRateLimitError{statusErr: err, credentialScoped: true, headers: claudeRateLimitHeaders(headers)}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
 			return claudeEntitlementError{err}
 		}
 		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
-		return claudeRateLimitError{statusErr: err, credentialScoped: false}
+		return claudeRateLimitError{statusErr: err, credentialScoped: false, headers: claudeRateLimitHeaders(headers)}
 	}
 	return err
 }
