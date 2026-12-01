@@ -427,7 +427,11 @@ func (s *ObjectTokenStore) writeConfigVersion(ctx context.Context, previous *rem
 		// Request errors may include the presigned URL, which must not be logged.
 		return nil, errors.Join(errors.New("config upload outcome unknown"), ctx.Err())
 	}
-	defer func() { err = errors.Join(err, resp.Body.Close()) }()
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			err = errors.Join(err, errClose)
+		}
+	}()
 	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
 		return nil, nil
 	}
@@ -547,7 +551,11 @@ func (s *ObjectTokenStore) putAuthIfUnrotated(ctx context.Context, key, path str
 		// Request errors may include the presigned URL, which must not be logged.
 		return errors.Join(fmt.Errorf("object store: auth upload outcome unknown for %s", fullKey), ctx.Err())
 	}
-	defer func() { err = errors.Join(err, resp.Body.Close()) }()
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			err = errors.Join(err, errClose)
+		}
+	}()
 	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
 		latest, errLatest := s.readAuthVersion(ctx, fullKey)
 		if errLatest != nil || latest == nil {

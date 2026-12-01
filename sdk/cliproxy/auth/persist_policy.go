@@ -86,7 +86,9 @@ type persistExpectationContextKey struct{}
 // ErrStaleCredentialWrite reports that a store skipped a credential write because
 // the stored tokens are no longer the ones the writer expected. Another instance
 // has updated the credential, so the writer's copy is older than the store's and
-// must not replace it. The manager logs this and does not treat it as a failure.
+// must not replace it. The manager logs this and does not treat it as a failure,
+// unless the store joined it with another error, such as a failure to restore its
+// local mirror, which the manager returns.
 var ErrStaleCredentialWrite = errors.New("stale credential write: the stored tokens have changed")
 
 // CredentialTokens is the refresh and access token pair a conditional save
@@ -166,4 +168,31 @@ func IsStaleRefreshWrite(ctx context.Context, stored []byte) bool {
 		return false
 	}
 	return credentialTokensFromJSON(stored) != expected
+}
+
+// isStaleCredentialWriteOnly reports whether err is ErrStaleCredentialWrite with
+// no other failure: the sentinel itself, the sentinel wrapped, or a join whose
+// every member is. A store joins the sentinel with any failure to restore its
+// local mirror, and such an error must reach the caller.
+func isStaleCredentialWriteOnly(err error) bool {
+	switch unwrapped := err.(type) {
+	case nil:
+		return false
+	case interface{ Unwrap() []error }:
+		members := unwrapped.Unwrap()
+		if len(members) == 0 {
+			return false
+		}
+		for _, member := range members {
+			if !isStaleCredentialWriteOnly(member) {
+				return false
+			}
+		}
+		return true
+	default:
+		if err == ErrStaleCredentialWrite {
+			return true
+		}
+		return isStaleCredentialWriteOnly(errors.Unwrap(err))
+	}
 }
