@@ -361,6 +361,96 @@ func validateHostAuthSaveRequest(req pluginapi.HostAuthSaveRequest) (string, []b
 	return filepath.Base(name), rawJSON, nil
 }
 
+// hostOwnedAuthMetadataKeys are the auth-file keys CPA maintains for routing and
+// bookkeeping, all read back by the file synthesizer when CPA loads a credential.
+// A plugin rewrites its own credential after a token refresh and only carries its own
+// fields, so without preserving these the account silently loses the order an operator
+// chose, its note, and any per-account tuning the management API had stored.
+//
+// Ported from CLIProxyAPI PR #6032 (not merged upstream as of v8.0.78), together with
+// the matching call sites in saveAuthFile and pluginTokenStorage.SaveTokenToFile.
+var hostOwnedAuthMetadataKeys = []string{
+	"priority", "weight", "note", "disabled", "prefix", "proxy_url", "headers",
+	"model_aliases", "excluded_models", "disable_cooling", "request_retry",
+	"request_scoped_errors", "fingerprint_profile",
+}
+
+// preserveHostOwnedAuthKeys keeps the CPA-owned keys already on disk that the plugin's
+// document does not mention. Anything the plugin does write wins, so a plugin can
+// still change or clear its own fields and an operator's settings survive the rewrite.
+func preserveHostOwnedAuthKeys(path string, data []byte) []byte {
+	onDisk, errRead := os.ReadFile(path)
+	if errRead != nil {
+		return data
+	}
+	existing, incoming := map[string]any{}, map[string]any{}
+	if errUnmarshal := json.Unmarshal(onDisk, &existing); errUnmarshal != nil {
+		return data
+	}
+	if errUnmarshal := json.Unmarshal(data, &incoming); errUnmarshal != nil {
+		return data
+	}
+	// Compare canonical names: a plugin may write either spelling of an aliased key.
+	coreauth.NormalizeCredentialMetadata(existing)
+	declared := make(map[string]any, len(incoming))
+	for key, value := range incoming {
+		declared[key] = value
+	}
+	coreauth.NormalizeCredentialMetadata(declared)
+	carried := false
+	for _, key := range hostOwnedAuthMetadataKeys {
+		if _, written := declared[key]; written {
+			continue
+		}
+		value, present := existing[key]
+		if !present {
+			continue
+		}
+		incoming[key] = value
+		carried = true
+	}
+	if !carried {
+		return data
+	}
+	merged, errMarshal := json.MarshalIndent(incoming, "", "  ")
+	if errMarshal != nil {
+		return data
+	}
+	return merged
+}
+
+// applyHostOwnedAuthFields copies the CPA-owned routing fields out of an auth
+// document into the record that will be published. The file synthesizer
+// (internal/watcher/synthesizer/file.go) does the same when CPA loads a
+// credential from disk, so a record built any other way — a plugin's
+// ParseAuth response, a host.auth.save rebuild — must not end up bare.
+//
+// prefix is the load-bearing one: it decides the model names this credential
+// publishes (applyModelPrefixes), and losing it republishes every model under
+// its bare name while force-model-prefix closes the prefixed route.
+// (Ported from CLIProxyAPI PR #6032.)
+func applyHostOwnedAuthFields(auth *coreauth.Auth, metadata map[string]any) {
+	if auth == nil || len(metadata) == 0 {
+		return
+	}
+	if p, isString := metadata["proxy_url"].(string); isString && auth.ProxyURL == "" {
+		auth.ProxyURL = strings.TrimSpace(p)
+	}
+	if pref, isString := metadata["prefix"].(string); isString && auth.Prefix == "" {
+		auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
+	}
+	if rawNote, ok := metadata["note"]; ok {
+		if note, isStr := rawNote.(string); isStr {
+			if trimmed := strings.TrimSpace(note); trimmed != "" {
+				if auth.Attributes == nil {
+					auth.Attributes = make(map[string]string)
+				}
+				auth.Attributes["note"] = trimmed
+			}
+		}
+	}
+}
+
 func (h *Host) saveAuthFile(ctx context.Context, name string, data []byte) (string, error) {
 	authDir := h.resolvedAuthDir()
 	if authDir == "" {
@@ -372,6 +462,8 @@ func (h *Host) saveAuthFile(ctx context.Context, name string, data []byte) (stri
 			dst = abs
 		}
 	}
+	// Keep the CPA-owned keys a plugin's payload does not mention (PR #6032).
+	data = preserveHostOwnedAuthKeys(dst, data)
 	auths, errBuild := h.buildAuthsFromFileData(ctx, dst, data)
 	if errBuild != nil {
 		return "", errBuild
@@ -540,6 +632,8 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	// The synthesizer reads these out of the same document (PR #6032).
+	applyHostOwnedAuthFields(auth, metadata)
 	if existing != nil {
 		preserveExistingAuthState(auth, existing)
 	}
