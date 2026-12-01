@@ -108,6 +108,23 @@ type AutoScores struct {
 	ToolUse   float64 `json:"tool_use"`
 }
 
+func parseAutoScores(raw json.RawMessage, lookup *PlanLookup) *AutoScores {
+	if scores := ojson.ParseBytes(raw); scores.IsObject() {
+		var score AutoScores
+		if scores.Get("reasoning").Type == ojson.Number && scores.Get("code_gen").Type == ojson.Number &&
+			scores.Get("debugging").Type == ojson.Number && scores.Get("tool_use").Type == ojson.Number && json.Unmarshal(raw, &score) == nil {
+			return &score
+		}
+	}
+	if lookup != nil {
+		lookup.ScoresStatus = "invalid"
+		if len(raw) == 0 {
+			lookup.ScoresStatus = "missing"
+		}
+	}
+	return nil
+}
+
 type AutoPolicy struct {
 	Enabled            bool       `json:"enabled"`
 	AnchorSkip         int        `json:"anchor_skip"`
@@ -119,7 +136,7 @@ type AutoPolicy struct {
 	ContextWindow      int        `json:"context_window"`
 }
 
-func (p AutoPolicy) Escalates(old, candidate AutoScores) bool {
+func (p AutoPolicy) DriftDistance(old, candidate AutoScores) float64 {
 	var distance float64
 	for _, dim := range [4][3]float64{
 		{old.Reasoning, candidate.Reasoning, p.Sigma.Reasoning},
@@ -130,7 +147,7 @@ func (p AutoPolicy) Escalates(old, candidate AutoScores) bool {
 		delta := max(0, dim[1]-dim[0]) / dim[2]
 		distance += delta * delta
 	}
-	return math.Sqrt(distance) >= p.EscalateThreshold
+	return math.Sqrt(distance)
 }
 
 var defaultAutoPolicy = AutoPolicy{
@@ -148,6 +165,39 @@ type AutoSelection struct {
 	RL           AutoRL
 }
 
+// PlanLookup describes the routing service calls made for a single selection.
+type PlanLookup struct {
+	Attempts     int
+	RetryReason  string
+	Reason       string
+	HTTPStatus   int
+	ScoresStatus string
+}
+
+func (l *PlanLookup) recordAttempt(err error, invalidReason string) {
+	if l == nil {
+		return
+	}
+	l.Attempts++
+	l.RetryReason = l.Reason
+	if l.HTTPStatus != 0 {
+		l.RetryReason = fmt.Sprintf("upstream_%d", l.HTTPStatus)
+	}
+	l.Reason, l.HTTPStatus = "", 0
+	var status HTTPError
+	switch {
+	case err == nil:
+	case errors.As(err, &status):
+		l.Reason, l.HTTPStatus = "upstream_http", status.Code
+	case errors.Is(err, errInvalidJSON):
+		l.Reason = invalidReason
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		l.Reason = "context_done"
+	default:
+		l.Reason = "transport_error"
+	}
+}
+
 // AutoSelectionError covers route discovery only. It is request-scoped so a
 // failed selection cannot trigger inference retries or cool down the model.
 type AutoSelectionError struct {
@@ -159,7 +209,7 @@ func (e AutoSelectionError) Error() string       { return "copilot: Fusion routi
 func (e AutoSelectionError) StatusCode() int     { return e.Status }
 func (e AutoSelectionError) IsRequestStop() bool { return true }
 
-func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc)) (AutoSelection, error) {
+func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc), lookup *PlanLookup) (AutoSelection, error) {
 	if token == "" || !TrustedAPI(base) {
 		return AutoSelection{}, AutoSelectionError{http.StatusUnauthorized, "requires a usable Copilot credential"}
 	}
@@ -181,14 +231,17 @@ func SelectAuto(ctx context.Context, client *http.Client, base, token string, ca
 		var raw json.RawMessage
 		err = doJSON(client, req, &raw)
 		if err == nil {
-			if selection, valid := parseAutoSelection(raw, catalog, now()); valid {
+			if selection, valid := parseAutoSelection(raw, catalog, now(), lookup); valid {
+				lookup.recordAttempt(nil, "")
 				return selection, nil
 			}
 			err = errInvalidJSON
 		}
 		if errCtx := ctx.Err(); errCtx != nil {
+			lookup.recordAttempt(errCtx, "")
 			return AutoSelection{}, errCtx
 		}
+		lookup.recordAttempt(err, "invalid_selection")
 		var status HTTPError
 		if errors.As(err, &status) {
 			if IsCredentialStatus(status.Code) {
@@ -206,7 +259,7 @@ func SelectAuto(ctx context.Context, client *http.Client, base, token string, ca
 	return AutoSelection{}, AutoSelectionError{http.StatusBadGateway, "returned an invalid selection response"}
 }
 
-func parseAutoSelection(raw []byte, catalog *Catalog, now time.Time) (AutoSelection, bool) {
+func parseAutoSelection(raw []byte, catalog *Catalog, now time.Time, lookup *PlanLookup) (AutoSelection, bool) {
 	var wire struct {
 		Model        Model           `json:"selected_model"`
 		SessionToken string          `json:"session_token"`
@@ -230,19 +283,14 @@ func parseAutoSelection(raw []byte, catalog *Catalog, now time.Time) (AutoSelect
 	if len(wire.RL) != 0 && (json.Unmarshal(wire.RL, &sel.RL) != nil || strings.TrimSpace(sel.RL.StateToken) == "" || sel.RL.SkipTurns < 0 || sel.RL.SkipTurns > autoRLMaxSkip) {
 		return AutoSelection{}, false
 	}
-	if scores := ojson.ParseBytes(wire.Scores); scores.IsObject() {
-		var score AutoScores
-		if scores.Get("reasoning").Type == ojson.Number && scores.Get("code_gen").Type == ojson.Number &&
-			scores.Get("debugging").Type == ojson.Number && scores.Get("tool_use").Type == ojson.Number && json.Unmarshal(wire.Scores, &score) == nil {
-			sel.Scores = &score
-		}
-	}
 	sel.Policy = defaultAutoPolicy
 	if len(wire.Policy) != 0 && (!ojson.ParseBytes(wire.Policy).IsObject() || json.Unmarshal(wire.Policy, &sel.Policy) != nil) {
 		return AutoSelection{}, false
 	}
-	if !sel.Policy.Enabled {
-		sel.Scores = nil
+	if sel.Policy.Enabled {
+		sel.Scores = parseAutoScores(wire.Scores, lookup)
+	} else if lookup != nil {
+		lookup.ScoresStatus = "policy_disabled"
 	}
 	sel.Policy.normalize()
 	return sel, true
