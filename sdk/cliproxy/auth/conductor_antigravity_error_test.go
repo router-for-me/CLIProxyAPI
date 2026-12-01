@@ -1433,7 +1433,7 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 			}
 		})
 
-		t.Run("429_QUOTA_EXHAUSTED_3600s_refuses_normal_retry_but_still_allows_credits_lane", func(t *testing.T) {
+		t.Run("429_QUOTA_EXHAUSTED_3600s_stops_request_without_retry_or_credits_lane", func(t *testing.T) {
 			const model = "claude-sonnet-4-6-r2-credits-3600"
 			var mu sync.Mutex
 			var calls []string
@@ -1465,15 +1465,15 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 			if _, errReg := manager.Register(context.Background(), &Auth{ID: "ag-r2-cred-only", Provider: "antigravity", Status: StatusActive}); errReg != nil {
 				t.Fatalf("Register error = %v", errReg)
 			}
-			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			if errExec != nil || string(resp.Payload) != "ok-via-credits" {
-				t.Fatalf("Execute() = (%q, %v), want ok-via-credits", string(resp.Payload), errExec)
+			_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if errExec == nil || statusCodeFromError(errExec) != http.StatusTooManyRequests {
+				t.Fatalf("Execute() error = %v, want HTTP 429 terminal stop", errExec)
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
 			mu.Unlock()
-			if len(gotCalls) != 2 || gotCalls[0] != "ag-r2-cred-only:credits=false" || gotCalls[1] != "ag-r2-cred-only:credits=true" {
-				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false ag-r2-cred-only:credits=true]", gotCalls)
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-r2-cred-only:credits=false" {
+				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false]", gotCalls)
 			}
 		})
 
@@ -1552,9 +1552,9 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 				t.Fatalf("Register(%s) error = %v", id, errReg)
 			}
 		}
-		resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-		if errExec != nil || string(resp.Payload) != "ok-sibling" {
-			t.Fatalf("Execute() = (%q, %v), want ok-sibling", string(resp.Payload), errExec)
+		_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if errExec == nil || statusCodeFromError(errExec) != http.StatusUnauthorized {
+			t.Fatalf("Execute() error = %v, want HTTP 401 terminal stop without sibling failover", errExec)
 		}
 		if refreshCount.Load() != 0 {
 			t.Fatalf("refreshCount = %d, want 0", refreshCount.Load())

@@ -8110,7 +8110,7 @@ func TestAcquireAntigravityAICodeAccessTokenHardeningAndFetchConfig401Retry(t *t
 		expiredAuth := antigravityTestAuth("probe-already-expired", "https://daily-cloudcode-pa.googleapis.com")
 		expiredAuth.Metadata["refresh_token"] = "rt-already-expired"
 		expiredKey := antigravityAICodeProbeCredentialKey(expiredAuth, "rt-already-expired")
-		if token, status, errExpired := acquireAntigravityAICodeAccessToken(t.Context(), expiredKey, "rt-already-expired", "direct"); token != "" || status != sdkauth.AntigravityProbeStatusTransientError || errExpired == nil {
+		if token, status, errExpired := acquireAntigravityAICodeAccessToken(t.Context(), expiredKey, "rt-already-expired", "direct"); token != "" || status != sdkauth.AntigravityProbeStatusAuthError || errExpired == nil {
 			t.Fatalf("expired exchange returned token=%v, status=%v, error=%v", token != "", status, errExpired)
 		}
 		antigravityAICodeTokenCacheMu.Lock()

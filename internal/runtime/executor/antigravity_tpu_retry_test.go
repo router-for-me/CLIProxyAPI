@@ -1672,18 +1672,18 @@ func TestAntigravityHub2360Round2Findings(t *testing.T) {
 				}
 			}
 
-			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+			_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
 				Model:   model,
 				Payload: reqPayload,
 			}, cliproxyexecutor.Options{
 				SourceFormat:   sdktranslator.FormatAntigravity,
 				ResponseFormat: sdktranslator.FormatAntigravity,
 			})
-			if errExec != nil || !strings.Contains(string(resp.Payload), "ok-round2") {
-				t.Fatalf("Execute() = (%q, %v), want ok-round2 via authB", string(resp.Payload), errExec)
+			if errExec == nil || antigravityStatusCodeFromError(errExec) != http.StatusUnauthorized {
+				t.Fatalf("Execute() error = %v, want HTTP 401 terminal stop without sibling failover", errExec)
 			}
-			if callsA.Load() != 1 || callsB.Load() != 1 {
-				t.Fatalf("callsA=%d callsB=%d, want 1, 1", callsA.Load(), callsB.Load())
+			if callsA.Load() != 1 || callsB.Load() != 0 {
+				t.Fatalf("callsA=%d callsB=%d, want 1, 0", callsA.Load(), callsB.Load())
 			}
 			if countedExec.refreshCalls.Load() != 0 {
 				t.Fatalf("refreshCalls = %d, want 0 for 401 BILLING_DISABLED", countedExec.refreshCalls.Load())
