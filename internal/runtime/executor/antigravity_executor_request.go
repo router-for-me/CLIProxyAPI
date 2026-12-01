@@ -3,17 +3,21 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -21,9 +25,90 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
+
+type antigravityRequestOptionsContextKey struct{}
+
+type antigravityRequestOptions struct {
+	headers                http.Header
+	preserveSafetySettings bool
+	crossAccountFailover   bool
+	isNativeContinuation   bool
+}
+
+func withAntigravityRequestOptions(ctx context.Context, opts cliproxyexecutor.Options, req cliproxyexecutor.Request) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	source := opts.OriginalRequest
+	if len(source) == 0 {
+		source = req.Payload
+	}
+	preserveSafety := opts.SourceFormat == sdktranslator.FormatAntigravity
+	if !preserveSafety && opts.SourceFormat == sdktranslator.FormatGemini {
+		preserveSafety = ojson.GetBytesNoCopy(source, "safetySettings").Exists() ||
+			ojson.GetBytesNoCopy(source, "request.safetySettings").Exists()
+	}
+	isNativeContinuation := (opts.SourceFormat == sdktranslator.FormatGemini || opts.SourceFormat == sdktranslator.FormatAntigravity) &&
+		helps.HasAntigravityContinuationTokenBytes(source)
+	return context.WithValue(ctx, antigravityRequestOptionsContextKey{}, antigravityRequestOptions{
+		headers:                opts.Headers,
+		preserveSafetySettings: preserveSafety,
+		crossAccountFailover:   isAntigravityCrossAccountFailover(opts, req),
+		isNativeContinuation:   isNativeContinuation,
+	})
+}
+
+func antigravityRequestOptionsFromContext(ctx context.Context) antigravityRequestOptions {
+	if ctx == nil {
+		return antigravityRequestOptions{}
+	}
+	v, _ := ctx.Value(antigravityRequestOptionsContextKey{}).(antigravityRequestOptions)
+	return v
+}
+
+func isAntigravityAgentRequestType(reqType string) bool {
+	switch strings.TrimSpace(reqType) {
+	case "agent", "custom_agent":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidAntigravityRequestType(reqType string) bool {
+	switch strings.TrimSpace(reqType) {
+	case "chat", "eval", "plan", "agent", "mquery", "command", "fastapply", "checkpoint",
+		"custom_agent", "context_check", "agent_monitoring", "antigravity_review", "generate_commit_message":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAntigravityPromptCacheKeepaliveDoc(doc *ojson.Doc) bool {
+	return helps.IsAntigravityPromptCacheKeepaliveDoc(doc)
+}
+
+func isAntigravityPromptCacheKeepalivePayload(raw []byte) bool {
+	return cliproxysession.IsAntigravityPromptCacheKeepalivePayload(raw)
+}
+
+func antigravityPayloadHasUsageMetadata(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if u := ojson.GetBytesNoCopy(raw, "response.usageMetadata"); u.Exists() && u.Type != ojson.Null {
+		return true
+	}
+	if u := ojson.GetBytesNoCopy(raw, "usageMetadata"); u.Exists() && u.Type != ojson.Null {
+		return true
+	}
+	return false
+}
 
 type antigravityPreparedRequest struct {
 	model              helps.AntigravityRequestModel
@@ -71,6 +156,22 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			return errValidate
 		}
 		prepared.model, prepared.originalPayload = model, original
+		if from == sdktranslator.FormatAntigravity {
+			root := util.ParseGJSONBytesNoCopy(original)
+			if request := root.Get("request"); request.IsObject() {
+				root = request
+			}
+			if errMedia := antigravitygemini.ValidateAntigravityGeminiMedia(root); errMedia != nil {
+				return errMedia
+			}
+		}
+		if !countTokens && (from == sdktranslator.FormatGemini || from == sdktranslator.FormatAntigravity) {
+			if compact, ok := helps.BuildCompactAntigravityContinuationPayload(original, model.ID); ok {
+				prepared.translated = compact
+				prepared.originalTranslated = append([]byte(nil), compact...)
+				return nil
+			}
+		}
 		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
 		if countTokens {
 			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
@@ -146,92 +247,138 @@ func (e *AntigravityExecutor) buildRequestDoc(ctx context.Context, auth *cliprox
 }
 
 func (e *AntigravityExecutor) buildRequestForModelDoc(ctx context.Context, auth *cliproxyauth.Auth, token string, selection cliproxyauth.AntigravityModelSelection, doc *ojson.Doc, stream bool, alt, baseURL string, derivedSessionIDs ...string) (*http.Request, []byte, error) {
-	if token == "" {
-		return nil, nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
-	}
-	if doc == nil {
-		doc = ojson.NewDoc(nil)
-	}
+	httpReq, finalPayload, _, errBuild := e.buildRequestForModelDocInternal(ctx, auth, token, selection, doc, stream, alt, baseURL, false, derivedSessionIDs...)
+	return httpReq, finalPayload, errBuild
+}
 
-	base := strings.TrimSuffix(baseURL, "/")
-	if base == "" {
-		base = resolveAntigravityRequestBaseURL(auth)
+func (e *AntigravityExecutor) buildRequestForModelDocWithBase(ctx context.Context, auth *cliproxyauth.Auth, token string, selection cliproxyauth.AntigravityModelSelection, doc *ojson.Doc, stream bool, alt, baseURL string, derivedSessionIDs ...string) (*http.Request, []byte, []byte, error) {
+	return e.buildRequestForModelDocInternal(ctx, auth, token, selection, doc, stream, alt, baseURL, true, derivedSessionIDs...)
+}
+
+const (
+	antigravityAICodeStreamPath   = "/v1alpha:streamGenerateContent"
+	antigravityAICodeGeneratePath = "/v1alpha:generateContent"
+)
+
+type antigravityBuiltRequest struct {
+	httpReq             *http.Request
+	payload             []byte
+	unfinalizedBase     []byte
+	canonicalReqPayload []byte
+
+	usingAICode           bool
+	aicodeExperimentFlags map[string]bool
+
+	// Pre-finalized v1internal fallback context (populated when usingAICode == true)
+	// so same-request fallback on 403/400 ACCESS_TOKEN_SCOPE_INSUFFICIENT applies
+	// v1internal project_id + Claude VALIDATED mode and runs FinalizePayloadDoc
+	// cleanly once on the unconfigured base document.
+	fallbackBaseURL             string
+	fallbackToken               string
+	fallbackUnfinalizedBase     []byte
+	fallbackApplyValidated      bool
+	fallbackIsAgent             bool
+	fallbackStream              bool
+	fallbackAlt                 string
+	fallbackStagedExperience    string
+	fallbackDefaultExperience   string
+	fallbackSuppressPaidCredits bool
+}
+
+// stagedExperienceForV1InternalDoc returns the experience to stage onto
+// request.aicode.experience before FinalizePayloadDoc on v1internal fallback
+// and continuation paths so Exist: ["aicode.experience"] rules match
+// identically to v1alpha without leaking aicode onto the wire.
+func (b antigravityBuiltRequest) stagedExperienceForV1InternalDoc(doc *ojson.Doc) string {
+	if exp := strings.TrimSpace(b.fallbackStagedExperience); exp != "" {
+		return exp
 	}
-	path := antigravityGeneratePath
-	if stream {
-		path = antigravityStreamPath
-	}
-	var requestURL strings.Builder
-	requestURL.WriteString(base)
-	requestURL.WriteString(path)
-	if stream {
-		if alt != "" {
-			requestURL.WriteString("?$alt=")
-			requestURL.WriteString(url.QueryEscape(alt))
-		} else {
-			requestURL.WriteString("?alt=sse")
+	if helps.AntigravityDocHasInitialPaidCredits(doc) {
+		if defExp := strings.TrimSpace(b.fallbackDefaultExperience); defExp != "" {
+			return defExp
 		}
-	} else if alt != "" {
-		requestURL.WriteString("?$alt=")
-		requestURL.WriteString(url.QueryEscape(alt))
+		return helps.AntigravityAICodeFallbackCreditExperience
 	}
+	return ""
+}
 
-	projectID, errProject := e.projectIDForRequest(ctx, auth, token)
-	if errProject != nil {
-		return nil, nil, errProject
+func (b antigravityBuiltRequest) canonicalPayload() []byte {
+	if len(b.canonicalReqPayload) > 0 {
+		return b.canonicalReqPayload
 	}
-	modelName := selection.ID
-	isAgent := geminiToAntigravityDocForAuth(doc, selection, projectID, auth, derivedSessionIDs...)
-	promptStructuredOutput := helps.PrepareAntigravityClaudeStructuredOutputDoc(modelName, doc)
-	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
+	return b.payload
+}
 
-	lowerModel := strings.ToLower(modelName)
-	useAntigravitySchema, isClaudeModel := antigravitySchemaSanitizationFlags(modelName)
-
-	// A matched variant limits output using the same catalog as its ID and enum.
-	if selection.MaxOutputTokens > 0 {
-		helps.CapAntigravityMaxOutputTokensDoc(doc, selection.MaxOutputTokens, isClaudeModel)
-	} else if maxOut, ok := antigravityRequestedMaxOutputTokensDoc(doc); ok {
-		modelInfo := registry.LookupModelInfo(modelName, "antigravity")
-		if modelInfo == nil && lowerModel != modelName {
-			modelInfo = registry.LookupModelInfo(lowerModel, "antigravity")
-		}
-		if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 && maxOut > modelInfo.MaxCompletionTokens {
-			helps.CapAntigravityMaxOutputTokensDoc(doc, modelInfo.MaxCompletionTokens, isClaudeModel)
+// resolveAntigravityAICodeTarget resolves the effective AICode endpoint mode,
+// whether v1alpha inference should be attempted, and whether Mendel preprod
+// routing applies. USE_AICODE env overrides antigravity.aicode-endpoint-mode;
+// "auto" mode is gated by Mendel flags (use-aicode-jetski-endpoint,
+// enable-inference-traffic-migration, and use-aicode-preprod-endpoint) loaded
+// into selection.
+func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
+	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
+		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
+			if b {
+				return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
+			}
+			return config.AntigravityAICodeEndpointModeV1Internal, false, false
 		}
 	}
-	if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
-		sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
-	}
-	if isClaudeModel {
-		if !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {
-			canonicalizeAntigravityToolConfigForValidatedDoc(doc)
-			_ = doc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
+	if cfg != nil {
+		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
+			switch norm {
+			case config.AntigravityAICodeEndpointModeV1Alpha:
+				return norm, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
+			case config.AntigravityAICodeEndpointModeAuto:
+				usePreprod = selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
+				trafficMigration := selection.AICodeTrafficMigrationEnabled ||
+					selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
+				useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
+				return norm, useAICode, usePreprod
+			}
 		}
-	} else if selection.MaxOutputTokens == 0 {
-		stripAntigravityMaxOutputTokensDoc(doc)
 	}
+	return config.AntigravityAICodeEndpointModeV1Internal, false, false
+}
 
-	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
-	helps.FinalizePayloadDoc(ctx, doc)
-	if isAgent {
-		// A filtered requestType is not reinserted. If a rule explicitly selected
-		// another request type, keep that protocol's serialization unchanged.
-		requestType := doc.Get("requestType")
-		isAgent = !requestType.Exists() || strings.TrimSpace(requestType.String()) == "agent"
-	}
-	finalPayload := helps.SerializeAntigravityPayload(doc, isAgent)
+func resolveAntigravityAICodeBaseURL(auth *cliproxyauth.Auth) (string, bool) {
+	return helps.ResolveAntigravityAICodeBaseURLForAuth(os.Getenv("AICODE_ENDPOINT_URL"), auth)
+}
+
+func resolveAntigravityAICodeBaseURLWithPreprod(auth *cliproxyauth.Auth, usePreprod bool) (string, bool) {
+	return helps.ResolveAntigravityAICodeBaseURLWithPreprodForAuth(os.Getenv("AICODE_ENDPOINT_URL"), auth, usePreprod)
+}
+
+func resolveAntigravityCCPAFallbackBaseURL(auth *cliproxyauth.Auth, explicitBaseURL string) string {
+	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURL(auth)
+	return helps.ResolveAntigravityCCPAFallbackBaseURL(explicitBaseURL, resolveCustomAntigravityBaseURL(auth), aicodeBaseURL, antigravityBaseURLDaily)
+}
+
+func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	base string,
+	path string,
+	stream bool,
+	alt string,
+	token string,
+	payload []byte,
+	reqOpts antigravityRequestOptions,
+	quotaProject string,
+	extraHeaders http.Header,
+) (*http.Request, error) {
+	fullURL := helps.FormatAntigravityRequestURL(base, path, stream, alt)
 	var (
-		bodyReader io.Reader = bytes.NewReader(finalPayload)
+		bodyReader io.Reader = bytes.NewReader(payload)
 		payloadLog []byte
 	)
 	if e.cfg != nil && e.cfg.RequestLog {
-		payloadLog = append([]byte(nil), finalPayload...)
+		payloadLog = append([]byte(nil), payload...)
 	}
 
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), bodyReader)
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bodyReader)
 	if errReq != nil {
-		return nil, nil, errReq
+		return nil, errReq
 	}
 	// Deliberately no httpReq.Close: the native Antigravity client omits the
 	// Connection header and keeps its HTTP/1.1 connections alive, so forcing
@@ -243,11 +390,26 @@ func (e *AntigravityExecutor) buildRequestForModelDoc(ctx context.Context, auth 
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
+	if qp := strings.TrimSpace(quotaProject); qp != "" && !strings.ContainsAny(qp, "\r\n") &&
+		!helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
+		httpReq.Header.Set("X-Goog-User-Project", qp)
+	}
+	helps.ForwardAntigravityNativeHeaders(httpReq.Header, reqOpts.headers)
+	for name, values := range extraHeaders {
+		for _, value := range values {
+			if trimmed := strings.TrimSpace(value); trimmed != "" && !strings.ContainsAny(trimmed, "\r\n") {
+				httpReq.Header.Set(name, trimmed)
+			}
+		}
+	}
 	var attrs map[string]string
 	if auth != nil {
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
+		httpReq.Header.Del("X-Goog-User-Project")
+	}
 
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -256,7 +418,7 @@ func (e *AntigravityExecutor) buildRequestForModelDoc(ctx context.Context, auth 
 		authType, authValue = auth.AccountInfo()
 	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       requestURL.String(),
+		URL:       fullURL,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
 		Body:      payloadLog,
@@ -266,8 +428,507 @@ func (e *AntigravityExecutor) buildRequestForModelDoc(ctx context.Context, auth 
 		AuthType:  authType,
 		AuthValue: authValue,
 	})
+	return httpReq, nil
+}
 
-	return httpReq, finalPayload, nil
+// validateAntigravityPostFinalizeRequest rejects invalid labels and credits in
+// the configured payload without mutating it.
+func validateAntigravityPostFinalizeRequest(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc) error {
+	for _, doc := range []*ojson.Doc{finalizedDoc, wireDoc} {
+		if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
+			return errLabels
+		}
+	}
+	if finalizedDoc != nil && !helps.AntigravityPayloadFiltersCredits(ctx) {
+		if errCredits := helps.ValidateAntigravityFinalCreditTypesDoc(finalizedDoc); errCredits != nil {
+			return statusErr{
+				code:          http.StatusBadRequest,
+				msg:           errCredits.Error(),
+				requestScoped: true,
+				requestStop:   true,
+			}
+		}
+	}
+	if wireDoc != nil {
+		if errWire := helps.ValidateAntigravityFinalCreditTypesDoc(wireDoc); errWire != nil {
+			return statusErr{
+				code:          http.StatusBadRequest,
+				msg:           errWire.Error(),
+				requestScoped: true,
+				requestStop:   true,
+			}
+		}
+	}
+	return nil
+}
+
+func validateAntigravityRequestLabels(doc *ojson.Doc) error {
+	if errLabels := helps.ValidateAntigravityRequestLabelsDoc(doc); errLabels != nil {
+		return statusErr{code: http.StatusBadRequest, msg: errLabels.Error(), requestScoped: true, requestStop: true}
+	}
+	return nil
+}
+
+func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context, auth *cliproxyauth.Auth, built antigravityBuiltRequest) (*http.Request, []byte, []byte, error) {
+	projectID, errProject := e.projectIDForRequest(ctx, auth, built.fallbackToken, true)
+	if errProject != nil {
+		return nil, nil, nil, errProject
+	}
+	fbDoc := ojson.NewDoc(built.fallbackUnfinalizedBase)
+	helps.HoistAntigravityAICodeInitialCreditsDoc(fbDoc)
+	helps.StripAntigravityAICodeOnlyFieldsDoc(fbDoc)
+	helps.SetStringIfDifferentDoc(fbDoc, "project", projectID)
+	if built.fallbackApplyValidated {
+		canonicalizeAntigravityToolConfigForValidatedDoc(fbDoc)
+		_ = fbDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
+	}
+	hadInitialPaidCredits := helps.AntigravityDocHasInitialPaidCredits(fbDoc)
+	if built.fallbackSuppressPaidCredits {
+		fbDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbDoc)
+	}
+	fbUnfinalizedBase := fbDoc.Bytes()
+	fbStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(fbDoc, built.stagedExperienceForV1InternalDoc(fbDoc))
+	fbStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
+	helps.FinalizePayloadDoc(ctx, fbDoc)
+	fbIsAgent := built.fallbackIsAgent
+	if fbIsAgent {
+		requestType := fbDoc.Get("requestType")
+		fbIsAgent = !requestType.Exists() || isAntigravityAgentRequestType(requestType.String())
+	}
+	fbWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, fbDoc, fbStagedCredits)
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, fbDoc, fbWireDoc); errCredits != nil {
+		return nil, nil, nil, errCredits
+	}
+	fbPayload := helps.SerializeAntigravityPayload(fbWireDoc, fbIsAgent)
+
+	path := antigravityGeneratePath
+	if built.fallbackStream {
+		path = antigravityStreamPath
+	}
+	reqOpts := antigravityRequestOptionsFromContext(ctx)
+	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, built.fallbackBaseURL)
+	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
+		ctx,
+		auth,
+		ccpaBase,
+		path,
+		built.fallbackStream,
+		built.fallbackAlt,
+		built.fallbackToken,
+		fbPayload,
+		reqOpts,
+		"",
+		nil,
+	)
+	if errReq != nil {
+		return nil, nil, nil, errReq
+	}
+	return httpReq, fbPayload, fbUnfinalizedBase, nil
+}
+
+func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	built antigravityBuiltRequest,
+	leg1BaseDoc *ojson.Doc,
+	continuationToken string,
+	modelID string,
+) (*http.Request, []byte, *ojson.Doc, error) {
+	projectID, errProject := e.projectIDForRequest(ctx, auth, built.fallbackToken, true)
+	if errProject != nil {
+		return nil, nil, nil, errProject
+	}
+	// Build an updated unfinalized CCPA base doc so leg 3+ retains project_id,
+	// Claude VALIDATED mode, and CCPA envelope fields after switching from v1alpha.
+	var baseRaw []byte
+	if leg1BaseDoc != nil && leg1BaseDoc.Len() > 0 {
+		baseRaw = leg1BaseDoc.Bytes()
+	} else {
+		baseRaw = built.fallbackUnfinalizedBase
+	}
+	ccpaBaseDoc := ojson.NewDoc(baseRaw)
+	helps.HoistAntigravityAICodeInitialCreditsDoc(ccpaBaseDoc)
+	helps.StripAntigravityAICodeOnlyFieldsDoc(ccpaBaseDoc)
+	helps.SetStringIfDifferentDoc(ccpaBaseDoc, "project", projectID)
+	if built.fallbackApplyValidated {
+		canonicalizeAntigravityToolConfigForValidatedDoc(ccpaBaseDoc)
+		_ = ccpaBaseDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
+	}
+	if built.fallbackSuppressPaidCredits {
+		ccpaBaseDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(ccpaBaseDoc)
+	}
+	contDoc := helps.BuildAntigravityContinuationDoc(ccpaBaseDoc, continuationToken)
+	contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
+	helps.FinalizePayloadDoc(ctx, contDoc)
+	if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
+		return nil, nil, nil, statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+	}
+	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
+	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
+		return nil, nil, nil, errCredits
+	}
+	contPayload := helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+	reqOpts := antigravityRequestOptionsFromContext(ctx)
+	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, built.fallbackBaseURL)
+	path := antigravityGeneratePath
+	if built.fallbackStream {
+		path = antigravityStreamPath
+	}
+	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
+		ctx,
+		auth,
+		ccpaBase,
+		path,
+		built.fallbackStream,
+		built.fallbackAlt,
+		built.fallbackToken,
+		contPayload,
+		reqOpts,
+		"",
+		nil,
+	)
+	if errReq != nil {
+		return nil, nil, nil, errReq
+	}
+	return httpReq, contPayload, ccpaBaseDoc, nil
+}
+
+func (e *AntigravityExecutor) buildRequestForModelDocRouted(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	token string,
+	selection cliproxyauth.AntigravityModelSelection,
+	doc *ojson.Doc,
+	stream bool,
+	alt, baseURL string,
+	captureUnfinalizedBase bool,
+	derivedSessionIDs ...string,
+) (antigravityBuiltRequest, error) {
+	var out antigravityBuiltRequest
+	if token == "" {
+		return out, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
+	}
+	if doc == nil {
+		doc = ojson.NewDoc(nil)
+	}
+	// Structurally deduplicate duplicate object keys (first-wins) across payload
+	// containers before reading fields, applying the agent envelope, stripping
+	// service_account, or invoking FinalizePayloadDoc.
+	helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+	_ = doc.Delete("request.stream")
+
+	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, baseURL)
+
+	reqOpts := antigravityRequestOptionsFromContext(ctx)
+	// Continuation leg 2+ requests carry continuationToken and explicit VALIDATED
+	// function-calling requests rely on FunctionCallingConfig.Mode=VALIDATED;
+	// both are supported on v1internal CCPA only (absent from aicode v1alpha protos).
+	isContinuationReq := helps.HasAntigravityContinuationTokenDoc(doc) || reqOpts.isNativeContinuation
+	hasExplicitValidatedMode := antigravityToolChoiceModeIsValidatedDoc(doc)
+	_, wantAICode, usePreprod := resolveAntigravityAICodeTarget(e.cfg, auth, selection)
+	useAICode := false
+	aicodeToken := ""
+	if !isContinuationReq && !hasExplicitValidatedMode && wantAICode {
+		if !antigravityHasAICodeInferenceEntitlement(auth, selection, usePreprod) {
+			log.Debugf("antigravity executor: missing verified paidTier for %s, routing via v1internal", antigravityAuthID(auth))
+		} else if e.isAICodeLocationBlocked(auth) {
+			log.Debugf("antigravity executor: aicode location-blocked for %s, routing via v1internal", antigravityAuthID(auth))
+		} else if mintedToken, errMint := e.ensureAICodeAccessTokenWithFlags(ctx, auth, selection.AICodeExperimentFlags); errMint == nil && strings.TrimSpace(mintedToken) != "" {
+			useAICode = true
+			aicodeToken = mintedToken
+		} else if errors.Is(errMint, errAICodeScopeMissing) {
+			log.Debugf("antigravity executor: auth/aicode scope unavailable for %s, falling back to v1internal", antigravityAuthID(auth))
+		} else if errMint != nil {
+			return out, errMint
+		}
+	}
+
+	var projectID string
+	if useAICode {
+		projectID = antigravityProjectIDFromAuth(auth)
+	} else {
+		var errProject error
+		projectID, errProject = e.projectIDForRequest(ctx, auth, token, wantAICode)
+		if errProject != nil {
+			return out, errProject
+		}
+	}
+	modelName := selection.ID
+	// Normalize session_id / top-level sessionId and flat top-level labels
+	// aliases BEFORE envelope construction so incoming session IDs and caller
+	// labels (cascade_id, root_cascade_id, parent_cascade_id) are preserved
+	// rather than overwritten by freshly generated defaults.
+	helps.CanonicalizeAntigravitySessionIDDoc(doc)
+	helps.CanonicalizeAntigravityLabelsDoc(doc)
+	isAgent := geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, derivedSessionIDs...)
+	if useAICode {
+		if !reqOpts.preserveSafetySettings {
+			_ = doc.Delete("request.safety_settings")
+			_ = doc.Delete("safetySettings")
+			_ = doc.Delete("safety_settings")
+		}
+		// Fold snake_case and top-level duplicate aliases into canonical request.*
+		// paths BEFORE built-in transforms and FinalizePayloadDoc so user payload
+		// rules operate on a single canonical container and v1alpha framing cannot
+		// resurrect deleted fields.
+		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
+		if errEnums := helps.NormalizeAntigravityAICodeRequestEnumsDoc(doc); errEnums != nil {
+			return out, statusErr{code: http.StatusBadRequest, msg: errEnums.Error(), requestScoped: true, requestStop: true}
+		}
+	}
+	if !isContinuationReq {
+		isContinuationReq = helps.HasAntigravityContinuationTokenDoc(doc)
+	}
+	promptStructuredOutput := false
+	if !isContinuationReq {
+		promptStructuredOutput = helps.PrepareAntigravityClaudeStructuredOutputDoc(modelName, doc)
+	}
+	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
+
+	lowerModel := strings.ToLower(modelName)
+	useAntigravitySchema, isClaudeModel := antigravitySchemaSanitizationFlags(modelName)
+	shouldApplyClaudeValidated := false
+
+	// Continuation leg 2+ requests intentionally omit generationConfig, tools,
+	// contents, and systemInstruction; avoid re-synthesizing them.
+	if !isContinuationReq {
+		// A matched variant limits output using the same catalog as its ID and enum.
+		if selection.MaxOutputTokens > 0 {
+			helps.CapAntigravityMaxOutputTokensDoc(doc, selection.MaxOutputTokens, isClaudeModel)
+		} else if maxOut, ok := antigravityRequestedMaxOutputTokensDoc(doc); ok {
+			modelInfo := registry.LookupModelInfo(modelName, "antigravity")
+			if modelInfo == nil && lowerModel != modelName {
+				modelInfo = registry.LookupModelInfo(lowerModel, "antigravity")
+			}
+			if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 && maxOut > modelInfo.MaxCompletionTokens {
+				helps.CapAntigravityMaxOutputTokensDoc(doc, modelInfo.MaxCompletionTokens, isClaudeModel)
+			}
+		}
+		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
+			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
+		}
+		if isClaudeModel {
+			if !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {
+				shouldApplyClaudeValidated = true
+				// VALIDATED mode is supported on v1internal CCPA only; aicode v1alpha
+				// FunctionCallingConfig.Mode enum does not include VALIDATED.
+				if !useAICode {
+					canonicalizeAntigravityToolConfigForValidatedDoc(doc)
+					_ = doc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
+				}
+			}
+		} else if selection.MaxOutputTokens == 0 {
+			stripAntigravityMaxOutputTokensDoc(doc)
+		}
+	}
+
+	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
+	if useAICode {
+		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
+	}
+	var unfinalizedBase []byte
+	if captureUnfinalizedBase || useAICode {
+		// Snapshot the pure v1internal payload BEFORE staging v1alpha-only fields
+		// and BEFORE FinalizePayloadDoc so continuation leg 2+ and same-request
+		// v1internal fallback never leak v1alpha fields (parent, entitlement,
+		// aicode) and apply user payload rules exactly once as their final barrier.
+		baseDoc := ojson.NewDoc(doc.Bytes())
+		helps.HoistAntigravityAICodeInitialCreditsDoc(baseDoc)
+		helps.StripAntigravityAICodeOnlyFieldsDoc(baseDoc)
+		unfinalizedBase = baseDoc.Bytes()
+	}
+
+	var (
+		aicodeBaseURL   string
+		businessMode    bool
+		quotaProject    string
+		defaultExp      = strings.TrimSpace(helps.AntigravityAICodeDefaultExperience(selection, doc.Get("requestType").String()))
+		resolvedV1Exp   string
+		stagedAICode    helps.AICodeStagedState
+		stagedV1Credits helps.V1InternalCreditsStagedState
+	)
+	if useAICode {
+		if errSafety := helps.NormalizeAntigravityAICodeSafetySettingsDoc(doc); errSafety != nil {
+			return out, statusErr{
+				code:          http.StatusBadRequest,
+				msg:           errSafety.Error(),
+				requestScoped: true,
+				requestStop:   true,
+			}
+		}
+		aicodeBaseURL, _ = resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
+		businessMode = helps.IsAntigravityBusinessAICodeHost(aicodeBaseURL)
+		experience := helps.AntigravityAICodeExperienceWithSelection(auth, selection)
+		userTier := resolveAntigravityUserTierWithSelection(auth, selection)
+		quotaProject = helps.AntigravityAICodeQuotaProject(auth, reqOpts.headers, projectID)
+		businessParent := ""
+		if businessMode {
+			businessParent = helps.FormatAntigravityBusinessParent(quotaProject)
+		}
+		stagedAICode = helps.StageAntigravityAICodeDefaultsDoc(doc, helps.AICodeFramingOptions{
+			Experience:        experience,
+			DefaultExperience: defaultExp,
+			UserTier:          userTier,
+			BusinessMode:      businessMode,
+			Parent:            businessParent,
+		})
+	} else {
+		resolvedV1Exp = helps.ExtractAntigravityAICodeExperienceDoc(doc)
+		if resolvedV1Exp == "" {
+			resolvedV1Exp = helps.AntigravityAICodeExperienceWithSelection(auth, selection)
+		}
+		// Direct v1internal paths (including compact continuations, explicit
+		// VALIDATED tool mode, and non-AICode mode) strip incoming v1alpha-only
+		// fields before FinalizePayloadDoc, then stage enabledCreditTypes (and
+		// resolved aicode.experience when present, including the credit-fallback
+		// experience for unmapped models with initial GOOGLE_ONE_AI credits)
+		// under request.* so Payload.Filter/Override rules (including
+		// Exist: ["aicode.experience"]) apply uniformly across v1alpha and
+		// v1internal before FrameAntigravityV1InternalDocForContext strips
+		// request.aicode.
+		helps.HoistAntigravityAICodeInitialCreditsDoc(doc)
+		helps.StripAntigravityAICodeOnlyFieldsDoc(doc)
+		if resolvedV1Exp == "" && helps.AntigravityDocHasInitialPaidCredits(doc) {
+			if defaultExp != "" {
+				resolvedV1Exp = defaultExp
+			} else {
+				resolvedV1Exp = helps.AntigravityAICodeFallbackCreditExperience
+			}
+		}
+		stagedV1Credits = helps.StageAntigravityV1InternalCreditsDoc(doc, resolvedV1Exp)
+	}
+
+	helps.FinalizePayloadDoc(ctx, doc)
+	if isContinuationReq && !helps.HasAntigravityWireContinuationTokenDoc(doc) {
+		return out, statusErr{
+			code: http.StatusBadRequest,
+			msg:  "antigravity continuation aborted: continuationToken removed by payload configuration",
+		}
+	}
+	if isAgent {
+		// A filtered requestType is not reinserted. If a rule explicitly selected
+		// another request type, keep that protocol's serialization unchanged.
+		requestType := doc.Get("requestType")
+		isAgent = !requestType.Exists() || isAntigravityAgentRequestType(requestType.String())
+	}
+
+	if !useAICode {
+		v1InternalWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, doc, stagedV1Credits)
+		if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, v1InternalWireDoc); errCredits != nil {
+			return out, errCredits
+		}
+		v1InternalWirePayload := helps.SerializeAntigravityPayload(v1InternalWireDoc, isAgent)
+		path := antigravityGeneratePath
+		if stream {
+			path = antigravityStreamPath
+		}
+		httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
+			ctx, auth, ccpaBase, path, stream, alt, token, v1InternalWirePayload, reqOpts, "", nil,
+		)
+		if errReq != nil {
+			return out, errReq
+		}
+		return antigravityBuiltRequest{
+			httpReq:                   httpReq,
+			payload:                   v1InternalWirePayload,
+			unfinalizedBase:           unfinalizedBase,
+			canonicalReqPayload:       v1InternalWirePayload,
+			fallbackStagedExperience:  resolvedV1Exp,
+			fallbackDefaultExperience: defaultExp,
+		}, nil
+	}
+
+	// The AICode wire payload is framed separately; readers of the canonical
+	// payload do not require the v1internal transport key order.
+	v1InternalPayload := helps.SerializeAntigravityPayload(doc, false)
+
+	// Structural transport framing AFTER FinalizePayloadDoc preserves the final
+	// semantic barrier: all v1alpha defaults were staged pre-finalization so
+	// framing honors Payload.Override and Payload.Filter in both directions.
+	aicodeFiltered := helps.PayloadFiltersPath(ctx, "aicode") || helps.PayloadFiltersPath(ctx, "aicode.experience")
+	creditsFiltered := helps.AntigravityPayloadFiltersCredits(ctx)
+	experienceOverridden := helps.PayloadOverridesPath(ctx, "aicode.experience") || helps.PayloadOverridesPath(ctx, "aicode")
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, nil); errCredits != nil {
+		return out, errCredits
+	}
+	aicodeDoc, extraHeaders, errFrame := helps.ToAICodeGenerateContentDocWithOptions(doc, helps.AICodeFramingOptions{
+		DefaultExperience:    defaultExp,
+		BusinessMode:         businessMode,
+		Staged:               &stagedAICode,
+		AICodeFiltered:       aicodeFiltered,
+		CreditsFiltered:      creditsFiltered,
+		ExperienceOverridden: experienceOverridden,
+	})
+	if errFrame != nil {
+		return out, statusErr{code: http.StatusBadRequest, msg: errFrame.Error()}
+	}
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, nil, aicodeDoc); errCredits != nil {
+		return out, errCredits
+	}
+	v1alphaAllowedPaidCredits := helps.AntigravityAICodeDocHasPaidCredits(aicodeDoc)
+	aicodePayload := helps.SerializeAntigravityPayload(aicodeDoc, false)
+
+	aicodePath := antigravityAICodeGeneratePath
+	if stream {
+		aicodePath = antigravityAICodeStreamPath
+	}
+	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
+		ctx, auth, aicodeBaseURL, aicodePath, stream, alt, aicodeToken, aicodePayload, reqOpts, quotaProject, extraHeaders,
+	)
+	if errReq != nil {
+		return out, errReq
+	}
+	var capturedBase []byte
+	if captureUnfinalizedBase {
+		capturedBase = unfinalizedBase
+	}
+	return antigravityBuiltRequest{
+		httpReq:                     httpReq,
+		payload:                     aicodePayload,
+		unfinalizedBase:             capturedBase,
+		canonicalReqPayload:         v1InternalPayload,
+		usingAICode:                 true,
+		aicodeExperimentFlags:       selection.AICodeExperimentFlags,
+		fallbackBaseURL:             ccpaBase,
+		fallbackToken:               token,
+		fallbackUnfinalizedBase:     unfinalizedBase,
+		fallbackApplyValidated:      shouldApplyClaudeValidated,
+		fallbackIsAgent:             isAgent,
+		fallbackStream:              stream,
+		fallbackAlt:                 alt,
+		fallbackStagedExperience:    stagedAICode.StagedExperience,
+		fallbackDefaultExperience:   defaultExp,
+		fallbackSuppressPaidCredits: !v1alphaAllowedPaidCredits,
+	}, nil
+}
+
+func (e *AntigravityExecutor) buildRequestForModelDocInternal(ctx context.Context, auth *cliproxyauth.Auth, token string, selection cliproxyauth.AntigravityModelSelection, doc *ojson.Doc, stream bool, alt, baseURL string, captureUnfinalizedBase bool, derivedSessionIDs ...string) (*http.Request, []byte, []byte, error) {
+	built, errBuild := e.buildRequestForModelDocRouted(ctx, auth, token, selection, doc, stream, alt, baseURL, captureUnfinalizedBase, derivedSessionIDs...)
+	if errBuild != nil {
+		return nil, nil, nil, errBuild
+	}
+	return built.httpReq, built.payload, built.unfinalizedBase, nil
+}
+
+// antigravityToolChoiceModeIsValidatedDoc reports whether the request already
+// sets function calling mode to VALIDATED under either camelCase or snake_case,
+// nested or top-level proto-JSON paths. VALIDATED is supported on v1internal
+// CCPA only and absent from the aicode v1alpha proto enum.
+func antigravityToolChoiceModeIsValidatedDoc(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	for _, container := range []string{"request.toolConfig", "request.tool_config", "toolConfig", "tool_config"} {
+		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
+			mode := doc.Get(container + "." + key + ".mode")
+			if (mode.Type == ojson.String && strings.EqualFold(strings.TrimSpace(mode.String()), "VALIDATED")) ||
+				(mode.Type == ojson.Number && mode.Int() == 4) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // antigravityToolChoiceModeIsNoneDoc reports whether the request already sets
@@ -388,7 +1049,7 @@ func sanitizeAntigravityRequestSchemasForModel(payloadStr string, useAntigravity
 
 func antigravitySchemaSanitizationFlags(modelName string) (useAntigravitySchema, isClaudeModel bool) {
 	lowerModel := strings.ToLower(modelName)
-	isClaudeModel = strings.Contains(lowerModel, "claude")
+	isClaudeModel = helps.IsAntigravityAnthropicModel(modelName)
 	useAntigravitySchema = isClaudeModel || strings.Contains(lowerModel, "gemini-3-pro") || strings.Contains(lowerModel, "gemini-3.1-pro")
 	return useAntigravitySchema, isClaudeModel
 }
@@ -887,14 +1548,37 @@ func antigravityRequestNeedsSchemaSanitizationDoc(doc *ojson.Doc) bool {
 // resolveAntigravityRequestBaseURL selects one request endpoint without cross-tier fallback.
 // Consumer credentials default to daily; enterprise/GCP credentials can set base_url explicitly.
 func resolveAntigravityRequestBaseURL(auth *cliproxyauth.Auth) string {
-	if base := resolveCustomAntigravityBaseURL(auth); base != "" {
-		return base
-	}
-	return antigravityBaseURLDaily
+	return resolveAntigravityCCPAFallbackBaseURL(auth, "")
 }
 
 func antigravityLoadCodeAssistBaseURL(auth *cliproxyauth.Auth) string {
 	return resolveAntigravityRequestBaseURL(auth)
+}
+
+// withAntigravityUserProjectRedirectGuard returns a shallow copy of client
+// whose CheckRedirect hook re-evaluates Hub 2.36.0 X-Goog-User-Project omission
+// rules on every redirect hop while preserving any previously installed
+// CheckRedirect policy.
+func withAntigravityUserProjectRedirectGuard(client *http.Client, auth *cliproxyauth.Auth) *http.Client {
+	if client == nil {
+		return nil
+	}
+	authMode := helps.AntigravityAuthMode(auth)
+	copied := *client
+	previous := copied.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req != nil && req.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
+			req.Header.Del("X-Goog-User-Project")
+		}
+		if previous != nil {
+			return previous(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &copied
 }
 
 func resolveHost(base string) string {
@@ -934,23 +1618,7 @@ func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
 }
 
 func resolveCustomAntigravityBaseURL(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
-			return strings.TrimSuffix(v, "/")
-		}
-	}
-	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["base_url"].(string); ok {
-			v = strings.TrimSpace(v)
-			if v != "" {
-				return strings.TrimSuffix(v, "/")
-			}
-		}
-	}
-	return ""
+	return cliproxyauth.AntigravityAdminModelBaseURL(auth)
 }
 
 func antigravityAuthID(auth *cliproxyauth.Auth) string {
@@ -1065,21 +1733,66 @@ func antigravitySignatureCacheScope(auth *cliproxyauth.Auth) string {
 // geminiToAntigravityDocForAuth builds the upstream envelope and reports whether
 // it used the agent protocol.
 func geminiToAntigravityDocForAuth(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, derivedSessionIDs ...string) bool {
+	return geminiToAntigravityDocForAuthWithOptions(doc, selection, projectID, auth, false, derivedSessionIDs...)
+}
+
+func geminiToAntigravityDocForAuthWithOptions(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings bool, derivedSessionIDs ...string) bool {
+	return geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, preserveSafetySettings, false, derivedSessionIDs...)
+}
+
+func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover bool, derivedSessionIDs ...string) bool {
 	if doc == nil {
 		return false
 	}
+	helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
 	modelName := selection.ID
 	helps.SetStringIfDifferentDoc(doc, "model", modelName)
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
 	isImageModel := strings.Contains(strings.ToLower(modelName), "image")
-	reqType := strings.TrimSpace(doc.Get("requestType").String())
-	if reqType == "" {
+	reqTypeRes := doc.Get("requestType")
+	deleteAllRequestTypes := func() {
+		for doc.Get("requestType").Exists() {
+			beforeLen := doc.Len()
+			if errDel := doc.Delete("requestType"); errDel != nil || doc.Len() >= beforeLen {
+				break
+			}
+		}
+	}
+	reqType := ""
+	switch {
+	case !reqTypeRes.Exists() || (reqTypeRes.Type == ojson.String && strings.TrimSpace(reqTypeRes.Str) == ""):
 		if isImageModel {
 			reqType = "image_gen"
 		} else {
 			reqType = "agent"
 		}
+		if reqTypeRes.Exists() {
+			deleteAllRequestTypes()
+		}
+		_ = doc.Set("requestType", reqType)
+	case reqTypeRes.Type != ojson.String:
+		log.Warnf("antigravity executor: invalid non-string requestType type=%s", reqTypeRes.Type.String())
+		deleteAllRequestTypes()
+		reqType = ""
+	default:
+		reqType = strings.TrimSpace(reqTypeRes.Str)
+		validReqType := reqType == "image_gen" || reqType == "web_search" || isValidAntigravityRequestType(reqType)
+		if validReqType {
+			if reqTypeRes.Str != reqType {
+				deleteAllRequestTypes()
+				_ = doc.Set("requestType", reqType)
+			}
+		} else {
+			log.Warnf("antigravity executor: unknown requestType: %q", reqType)
+			deleteAllRequestTypes()
+			reqType = ""
+		}
+	}
+	helps.CanonicalizeAntigravityLabelsDoc(doc)
+	helps.ScrubAntigravityForbiddenLabelsDoc(doc)
+	if !isImageModel && reqType == "agent" && helps.ShouldPromoteAntigravitySubagentRequestTypeDoc(doc) {
+		reqType = "custom_agent"
 		_ = doc.Set("requestType", reqType)
 	}
 
@@ -1089,6 +1802,7 @@ func geminiToAntigravityDocForAuth(doc *ojson.Doc, selection cliproxyauth.Antigr
 		_ = doc.Delete("project")
 	}
 
+	helps.CanonicalizeAntigravitySessionIDDoc(doc)
 	authID := antigravityAuthID(auth)
 	incomingSessionID := strings.TrimSpace(doc.Get("request.sessionId").String())
 	derivedSessionID := ""
@@ -1109,34 +1823,78 @@ func geminiToAntigravityDocForAuth(doc *ojson.Doc, selection cliproxyauth.Antigr
 			_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
 		}
 	default:
+		incomingCascadeID := strings.TrimSpace(doc.Get("request.labels.cascade_id").String())
 		var sessionID string
 		if authID != "" {
 			if derivedSessionID != "" || incomingSessionID != "" {
 				sessionID = scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID)
+			} else if incomingCascadeID != "" {
+				sessionID = helps.ScopeAntigravitySessionIDForAuth(authID, incomingCascadeID)
 			}
 		} else {
 			sessionID = incomingSessionID
 			if sessionID == "" {
 				sessionID = derivedSessionID
 			}
+			if sessionID == "" {
+				sessionID = incomingCascadeID
+			}
 		}
 		if sessionID == "" {
 			sessionID = generateStableSessionIDDocForAuth(doc, authID)
 		}
 		_ = doc.Set("request.sessionId", sessionID)
-		if reqType == "agent" {
-			helps.ApplyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, selection.Enum)
-		} else if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-			_ = doc.Set("requestId", reqType+"/"+uuid.NewString())
+		if isAntigravityAgentRequestType(reqType) {
+			helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover)
+			if authID != "" {
+				if effectiveCascade := strings.TrimSpace(doc.Get("request.labels.cascade_id").String()); effectiveCascade != "" {
+					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
+				}
+			}
+		} else {
+			if strings.TrimSpace(doc.Get("request.labels.request_id").String()) == "" {
+				if aicodeReqID := strings.TrimSpace(doc.Get("request.labels." + ojson.Escape("X-Aicode-Request-Id")).String()); aicodeReqID != "" {
+					_ = doc.Set("request.labels.request_id", aicodeReqID)
+				}
+			}
+			if strings.TrimSpace(doc.Get("requestId").String()) == "" {
+				prefix := reqType
+				if prefix == "" {
+					prefix = "agent"
+				}
+				_ = doc.Set("requestId", prefix+"/"+uuid.NewString())
+			}
 		}
 	}
 
-	_ = doc.Delete("request.safetySettings")
-	if toolConfig := doc.Get("toolConfig"); toolConfig.Exists() && !doc.Get("request.toolConfig").Exists() {
-		_ = doc.SetRawBytes("request.toolConfig", []byte(toolConfig.Raw))
+	// Strip ALL client-supplied service_account occurrences (including
+	// duplicate raw JSON keys) unconditionally before FinalizePayloadDoc
+	// (matching Hub 2.36.0 ccpahttp.shallowCloneAndStamp).
+	for _, saPath := range []string{"request.service_account", "request.serviceAccount", "service_account", "serviceAccount"} {
+		for doc.Get(saPath).Exists() {
+			beforeLen := doc.Len()
+			if errDel := doc.Delete(saPath); errDel != nil || doc.Len() >= beforeLen {
+				break
+			}
+		}
+	}
+	if !preserveSafetySettings {
+		_ = doc.Delete("request.safetySettings")
+		_ = doc.Delete("request.safety_settings")
+	}
+	if toolConfig := doc.Get("toolConfig"); toolConfig.Exists() {
+		if !doc.Get("request.toolConfig").Exists() && !doc.Get("request.tool_config").Exists() {
+			_ = doc.SetRawBytes("request.toolConfig", []byte(toolConfig.Raw))
+		}
 		_ = doc.Delete("toolConfig")
 	}
-	return !isImageModel && reqType == "agent"
+	if toolConfigSnake := doc.Get("tool_config"); toolConfigSnake.Exists() {
+		if !doc.Get("request.toolConfig").Exists() && !doc.Get("request.tool_config").Exists() {
+			_ = doc.SetRawBytes("request.toolConfig", []byte(toolConfigSnake.Raw))
+		}
+		_ = doc.Delete("tool_config")
+	}
+	return !isImageModel && isAntigravityAgentRequestType(reqType)
 }
 
 func scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID string) string {
@@ -1147,7 +1905,7 @@ func scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSession
 }
 
 func generateImageGenRequestID() string {
-	return fmt.Sprintf("image_gen/%d/%s/12", time.Now().UnixMilli(), uuid.NewString())
+	return fmt.Sprintf("image_gen/%d/%s/0", time.Now().UnixMilli(), uuid.NewString())
 }
 
 func generateSessionID() string {

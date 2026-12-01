@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -102,6 +103,12 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if binding, _ := auth.Metadata[antigravity.LoginAccountBindingKey].(string); binding != "" && cliproxyauth.HasAuthCreationIntent(ctx) {
+		if errOwner := checkAntigravityFileLoginSave(ctx, path, binding, auth); errOwner != nil {
+			return "", errOwner
+		}
+	}
+
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)
 	}
@@ -161,6 +168,36 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	}
 
 	return path, nil
+}
+
+// checkAntigravityFileLoginSave runs under the store's save lock to recheck any
+// legacy identity proof against the credential being replaced.
+func checkAntigravityFileLoginSave(ctx context.Context, path, binding string, auth *cliproxyauth.Auth) error {
+	if proof, ok := ctx.Value(antigravityLegacyProofKey{}).(antigravityLegacyProof); ok {
+		existing, errRead := antigravity.ReadLoginCredentialFile(path)
+		existingBinding, hasBinding := existing[antigravity.LoginAccountBindingKey]
+		if errRead != nil || proof.id != auth.ID || proof.accessToken == "" ||
+			!strings.EqualFold(metadataStringValue(existing, "type"), "antigravity") ||
+			cliproxyauth.AntigravityAccessToken(&cliproxyauth.Auth{Metadata: existing}) != proof.accessToken ||
+			(hasBinding && existingBinding != "") {
+			return errAntigravityLoginRecovery
+		}
+		return nil
+	}
+	isCanonical := filepath.Base(path) == "antigravity-"+binding+".json"
+	if isCanonical {
+		// Ordinary login paths that save directly must not fork an email-named
+		// credential. Targeted recovery saves to the selected file instead.
+		if legacy := antigravity.CredentialFileName(metadataStringValue(auth.Metadata, "email")); legacy != "" {
+			if _, errStat := os.Lstat(filepath.Join(filepath.Dir(path), legacy)); !os.IsNotExist(errStat) {
+				return errAntigravityLoginRecovery
+			}
+		}
+	}
+	// Keep targeted recovery compatibility on the direct store path. Managed
+	// ordinary logins must have a matching binding or independently proven bearer.
+	managed, _ := ctx.Value(antigravityManagedSaveKey{}).(bool)
+	return antigravity.CheckLoginCredentialFile(path, auth.Metadata, !managed && !isCanonical)
 }
 
 // List enumerates all auth JSON files under the configured directory.

@@ -1383,18 +1383,25 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 }
 
 type statusErr struct {
-	code               int
-	msg                string
-	cause              error
-	retryAfter         *time.Duration
-	requestScoped      bool
-	credentialScoped   bool
-	streamTruncated    bool
-	transientRateLimit bool
-	transientTransport bool
-	tosViolation       bool
-	tosAppealURL       string
-	tosAppealURLText   string
+	code                         int
+	msg                          string
+	cause                        error
+	retryAfter                   *time.Duration
+	requestScoped                bool
+	requestStop                  bool
+	credentialScoped             bool
+	unauthorizedRefreshAttempted bool
+	alternateTokenUnauthorized   bool
+	unclassifiedUnauthorized     bool
+	terminalUnauthorized         bool
+	streamTruncated              bool
+	transientRateLimit           bool
+	transientTransport           bool
+	tosViolation                 bool
+	validationRequired           bool
+	tosPoolPaused                bool
+	tosAppealURL                 string
+	tosAppealURLText             string
 	// diagnostic is a content-free detail for logs only; it never reaches clients.
 	diagnostic string
 }
@@ -1405,11 +1412,16 @@ func (e statusErr) Error() string {
 	}
 	return fmt.Sprintf("status %d", e.code)
 }
-func (e statusErr) Unwrap() error              { return e.cause }
-func (e statusErr) StatusCode() int            { return e.code }
-func (e statusErr) RetryAfter() *time.Duration { return e.retryAfter }
-func (e statusErr) IsRequestScoped() bool      { return e.requestScoped }
-func (e statusErr) IsCredentialScoped() bool   { return e.credentialScoped }
+func (e statusErr) Unwrap() error                        { return e.cause }
+func (e statusErr) StatusCode() int                      { return e.code }
+func (e statusErr) RetryAfter() *time.Duration           { return e.retryAfter }
+func (e statusErr) IsRequestScoped() bool                { return e.requestScoped }
+func (e statusErr) IsRequestStop() bool                  { return e.requestStop }
+func (e statusErr) IsCredentialScoped() bool             { return e.credentialScoped }
+func (e statusErr) IsUnauthorizedRefreshAttempted() bool { return e.unauthorizedRefreshAttempted }
+func (e statusErr) IsAlternateTokenUnauthorized() bool   { return e.alternateTokenUnauthorized }
+func (e statusErr) IsUnclassifiedUnauthorized() bool     { return e.unclassifiedUnauthorized }
+func (e statusErr) IsTerminalUnauthorized() bool         { return e.terminalUnauthorized }
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.
 func (e statusErr) LogDiagnostic() string { return e.diagnostic }
@@ -1426,6 +1438,10 @@ func (e statusErr) IsTransientRateLimit() bool { return e.transientRateLimit }
 // reason=TOS_VIOLATION. The conductor must deactivate the credential rather
 // than cool it, so sibling credentials are not hammered during a sweep.
 func (e statusErr) IsTerminalTOSViolation() bool { return e.tosViolation }
+
+// IsAntigravityTOSPoolPaused marks the local protective 503 error returned
+// while the Antigravity pool is paused after a TOS_VIOLATION.
+func (e statusErr) IsAntigravityTOSPoolPaused() bool { return e.tosPoolPaused }
 
 // TOSAppealMetadata exposes the operator-facing appeal detail extracted from
 // the ErrorInfo metadata so the conductor can persist it on the auth record.
@@ -1446,6 +1462,12 @@ func (e statusErr) TOSAppealMetadata() map[string]string {
 func (e statusErr) ErrorCode() string {
 	if e.tosViolation {
 		return "tos_violation"
+	}
+	if e.validationRequired {
+		return "validation_required"
+	}
+	if e.tosPoolPaused {
+		return cliproxyauth.ErrorCodeAntigravityTOSPoolPaused
 	}
 	if e.transientTransport {
 		return cliproxyauth.ErrorCodeTransientTransport
