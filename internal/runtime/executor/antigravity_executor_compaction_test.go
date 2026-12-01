@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -589,5 +590,58 @@ func TestAntigravityCompactionSequentialCompactionPreservesContext(t *testing.T)
 	})
 	if errCorruptedTrigger == nil {
 		t.Fatal("expected error on corrupted capsule with compaction trigger, got nil")
+	}
+}
+
+func TestAntigravityCompactionUsesOriginalPublicTranscript(t *testing.T) {
+	capsule, errSeal := helps.SealAntigravityCompaction("portable summary", "gpt-example")
+	if errSeal != nil {
+		t.Fatal(errSeal)
+	}
+	req := cliproxyexecutor.Request{Model: "gemini-3.7-flash", Payload: []byte(`{"input":"unused-transformed-history"}`)}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: []byte(`{"input":[{"type":"compaction","encrypted_content":"` + capsule + `"},{"type":"compaction","encrypted_content":"provider-opaque-content"},{"type":"reasoning","encrypted_content":"private-signature","summary":[{"type":"summary_text","text":"private-reasoning"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"public user context"}]},{"type":"compaction_trigger"}]}`),
+	}
+	received := make(chan []byte, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		received <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"next summary"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1,"totalTokenCount":6}}}`)
+	}))
+	defer server.Close()
+	executor := NewAntigravityExecutor(&config.Config{})
+	auth := newIssue7882Auth(t.Name(), server.URL)
+	for _, stream := range []bool{false, true} {
+		opts.Stream = stream
+		if stream {
+			result, errExecute := executor.ExecuteStream(context.Background(), auth, req, opts)
+			if errExecute != nil {
+				t.Fatal(errExecute)
+			}
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatal(chunk.Err)
+				}
+			}
+		} else if _, errExecute := executor.Execute(context.Background(), auth, req, opts); errExecute != nil {
+			t.Fatal(errExecute)
+		}
+		select {
+		case body := <-received:
+			for _, want := range []string{"portable summary", "public user context"} {
+				if !bytes.Contains(body, []byte(want)) {
+					t.Errorf("summary input does not contain %q: %s", want, body)
+				}
+			}
+			for _, forbidden := range []string{capsule, "provider-opaque-content", "private-signature", "private-reasoning", "unused-transformed-history"} {
+				if bytes.Contains(body, []byte(forbidden)) {
+					t.Errorf("summary input contains excluded content %q: %s", forbidden, body)
+				}
+			}
+		default:
+			t.Fatal("summary request did not reach upstream")
+		}
 	}
 }

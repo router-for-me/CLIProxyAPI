@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -162,16 +161,16 @@ func startLocalHTTPConnectProxy(t *testing.T, forwardAddr string) (*httptest.Ser
 	return proxyServer, &targets, &mu
 }
 
-func TestAntigravityRefreshTokenSingleFlightNegotiatesHTTP2WithMatchingUserAgent(t *testing.T) {
+func TestAntigravityRefreshTokenSingleFlightUsesHTTP11NoALPNWithMatchingUserAgent(t *testing.T) {
 	server, captured, mu, _ := startAntigravityOAuthRefreshTLSServer(t, true)
 	baseTransport := newLocalDialTransport(server.Listener.Addr().String())
 	defer baseTransport.CloseIdleConnections()
 
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(baseTransport))
 	exec := NewAntigravityExecutor(&config.Config{})
-	auth := &cliproxyauth.Auth{ID: "oauth-refresh-h2"}
+	auth := &cliproxyauth.Auth{ID: "oauth-refresh-h1-no-alpn"}
 
-	tokenResp, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-token-h2")
+	tokenResp, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-token-h1")
 	if errRefresh != nil {
 		t.Fatalf("refreshTokenSingleFlight() error = %v", errRefresh)
 	}
@@ -185,17 +184,17 @@ func TestAntigravityRefreshTokenSingleFlightNegotiatesHTTP2WithMatchingUserAgent
 		t.Fatalf("captured requests = %d, want 1", len(*captured))
 	}
 	got := (*captured)[0]
-	if !slices.Contains(got.clientHelloProtos, "h2") {
-		t.Fatalf("ClientHello ALPN = %v, want h2 advertised", got.clientHelloProtos)
+	if len(got.clientHelloProtos) != 0 {
+		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", got.clientHelloProtos)
 	}
-	if got.proto != "HTTP/2.0" {
-		t.Fatalf("request proto = %q, want HTTP/2.0", got.proto)
+	if got.proto != "HTTP/1.1" {
+		t.Fatalf("request proto = %q, want HTTP/1.1", got.proto)
 	}
-	if got.negotiatedProtocol != "h2" {
-		t.Fatalf("negotiated ALPN = %q, want h2", got.negotiatedProtocol)
+	if got.negotiatedProtocol != "" {
+		t.Fatalf("negotiated ALPN = %q, want empty", got.negotiatedProtocol)
 	}
-	if got.userAgent != "Go-http-client/2.0" {
-		t.Fatalf("User-Agent = %q, want Go-http-client/2.0", got.userAgent)
+	if got.userAgent != "Go-http-client/1.1" {
+		t.Fatalf("User-Agent = %q, want Go-http-client/1.1", got.userAgent)
 	}
 	if got.host != "oauth2.googleapis.com" {
 		t.Fatalf("Host = %q, want oauth2.googleapis.com", got.host)
@@ -203,16 +202,59 @@ func TestAntigravityRefreshTokenSingleFlightNegotiatesHTTP2WithMatchingUserAgent
 	if got.contentType != "application/x-www-form-urlencoded" {
 		t.Fatalf("Content-Type = %q, want application/x-www-form-urlencoded", got.contentType)
 	}
+	if got.connectionHeader != "" {
+		t.Fatalf("Connection header = %q, want empty (no synthetic Connection: close)", got.connectionHeader)
+	}
 }
 
-func TestAntigravityRefreshTokenSingleFlightAlignsUserAgentOnHTTP11Fallback(t *testing.T) {
+func TestAntigravityRefreshTokenSingleFlightOverridesBaseTransportHTTP2Protocols(t *testing.T) {
+	server, captured, mu, _ := startAntigravityOAuthRefreshTLSServer(t, true)
+	baseTransport := newLocalDialTransport(server.Listener.Addr().String())
+	var h2Protocols http.Protocols
+	h2Protocols.SetHTTP1(true)
+	h2Protocols.SetHTTP2(true)
+	baseTransport.Protocols = &h2Protocols
+	baseTransport.ForceAttemptHTTP2 = true
+	baseTransport.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+	defer baseTransport.CloseIdleConnections()
+
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(baseTransport))
+	exec := NewAntigravityExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{ID: "oauth-refresh-h2-protocols-override"}
+
+	tokenResp, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-token-h2-override")
+	if errRefresh != nil {
+		t.Fatalf("refreshTokenSingleFlight() error = %v", errRefresh)
+	}
+	if tokenResp == nil || tokenResp.AccessToken != "refreshed-token" {
+		t.Fatalf("tokenResp = %#v, want AccessToken=refreshed-token", tokenResp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*captured) != 1 {
+		t.Fatalf("captured requests = %d, want 1", len(*captured))
+	}
+	got := (*captured)[0]
+	if len(got.clientHelloProtos) != 0 {
+		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", got.clientHelloProtos)
+	}
+	if got.proto != "HTTP/1.1" {
+		t.Fatalf("request proto = %q, want HTTP/1.1", got.proto)
+	}
+	if got.negotiatedProtocol != "" {
+		t.Fatalf("negotiated ALPN = %q, want empty", got.negotiatedProtocol)
+	}
+}
+
+func TestAntigravityRefreshTokenSingleFlightAlignsUserAgentOnHTTP11Server(t *testing.T) {
 	server, captured, mu, _ := startAntigravityOAuthRefreshTLSServer(t, false)
 	baseTransport := newLocalDialTransport(server.Listener.Addr().String())
 	defer baseTransport.CloseIdleConnections()
 
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(baseTransport))
 	exec := NewAntigravityExecutor(&config.Config{})
-	auth := &cliproxyauth.Auth{ID: "oauth-refresh-h1-fallback"}
+	auth := &cliproxyauth.Auth{ID: "oauth-refresh-h1-server"}
 
 	if _, errRefresh := exec.refreshTokenSingleFlight(ctx, auth, "refresh-token-h1"); errRefresh != nil {
 		t.Fatalf("refreshTokenSingleFlight() error = %v", errRefresh)
@@ -224,18 +266,21 @@ func TestAntigravityRefreshTokenSingleFlightAlignsUserAgentOnHTTP11Fallback(t *t
 		t.Fatalf("captured requests = %d, want 1", len(*captured))
 	}
 	got := (*captured)[0]
+	if len(got.clientHelloProtos) != 0 {
+		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", got.clientHelloProtos)
+	}
 	if got.proto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", got.proto)
 	}
 	if got.userAgent != "Go-http-client/1.1" {
-		t.Fatalf("User-Agent = %q, want Go-http-client/1.1 on HTTP/1.1 fallback", got.userAgent)
+		t.Fatalf("User-Agent = %q, want Go-http-client/1.1", got.userAgent)
 	}
 	if got.connectionHeader != "" {
 		t.Fatalf("Connection header = %q, want empty (no synthetic Connection: close)", got.connectionHeader)
 	}
 }
 
-func TestAntigravityRefreshTokenSingleFlightHTTP2ViaCONNECTProxy(t *testing.T) {
+func TestAntigravityRefreshTokenSingleFlightHTTP11NoALPNViaCONNECTProxy(t *testing.T) {
 	server, captured, mu, _ := startAntigravityOAuthRefreshTLSServer(t, true)
 	proxySrv, targets, targetsMu := startLocalHTTPConnectProxy(t, server.Listener.Addr().String())
 
@@ -272,17 +317,17 @@ func TestAntigravityRefreshTokenSingleFlightHTTP2ViaCONNECTProxy(t *testing.T) {
 		t.Fatalf("captured requests = %d, want 1", len(*captured))
 	}
 	got := (*captured)[0]
-	if !slices.Contains(got.clientHelloProtos, "h2") {
-		t.Fatalf("ClientHello ALPN = %v, want h2 advertised through proxy", got.clientHelloProtos)
+	if len(got.clientHelloProtos) != 0 {
+		t.Fatalf("ClientHello ALPN = %v, want empty through proxy", got.clientHelloProtos)
 	}
-	if got.proto != "HTTP/2.0" {
-		t.Fatalf("request proto = %q, want HTTP/2.0", got.proto)
+	if got.proto != "HTTP/1.1" {
+		t.Fatalf("request proto = %q, want HTTP/1.1", got.proto)
 	}
-	if got.negotiatedProtocol != "h2" {
-		t.Fatalf("negotiated ALPN = %q, want h2", got.negotiatedProtocol)
+	if got.negotiatedProtocol != "" {
+		t.Fatalf("negotiated ALPN = %q, want empty", got.negotiatedProtocol)
 	}
-	if got.userAgent != "Go-http-client/2.0" {
-		t.Fatalf("User-Agent = %q, want Go-http-client/2.0", got.userAgent)
+	if got.userAgent != "Go-http-client/1.1" {
+		t.Fatalf("User-Agent = %q, want Go-http-client/1.1", got.userAgent)
 	}
 }
 
@@ -322,11 +367,14 @@ func TestAntigravityRefreshTokenSingleFlightIsolatesDirectCredentialsAndClosesId
 	mu.Unlock()
 
 	for idx, rec := range []capturedOAuthRefreshRequest{recA, recB} {
-		if rec.proto != "HTTP/2.0" {
-			t.Fatalf("request %d proto = %q, want HTTP/2.0", idx, rec.proto)
+		if len(rec.clientHelloProtos) != 0 {
+			t.Fatalf("request %d ClientHello ALPN = %v, want empty", idx, rec.clientHelloProtos)
 		}
-		if rec.userAgent != "Go-http-client/2.0" {
-			t.Fatalf("request %d User-Agent = %q, want Go-http-client/2.0", idx, rec.userAgent)
+		if rec.proto != "HTTP/1.1" {
+			t.Fatalf("request %d proto = %q, want HTTP/1.1", idx, rec.proto)
+		}
+		if rec.userAgent != "Go-http-client/1.1" {
+			t.Fatalf("request %d User-Agent = %q, want Go-http-client/1.1", idx, rec.userAgent)
 		}
 	}
 	if recA.remoteAddr == recB.remoteAddr {
@@ -345,22 +393,26 @@ func TestAntigravityRefreshTokenSingleFlightIsolatesDirectCredentialsAndClosesId
 	}
 }
 
-func TestAntigravityRefreshTokenSingleFlightDecoratorSeesHTTP2AndCloudCodeStaysHTTP11(t *testing.T) {
+func TestAntigravityRefreshTokenSingleFlightDecoratorSeesHTTP11NoALPNAndCloudCodeStaysHTTP11(t *testing.T) {
 	server, captured, mu, _ := startAntigravityOAuthRefreshTLSServer(t, true)
 	baseTransport := newLocalDialTransport(server.Listener.Addr().String())
 	defer baseTransport.CloseIdleConnections()
 
 	decoratorCalls := 0
 	sawTransport := false
-	forceAttemptHTTP2 := false
-	tlsNextProtoWasNil := false
+	forceAttemptHTTP2 := true
+	tlsNextProtoEmptyNonNil := false
+	nextProtosEmpty := false
+	maxIdlePerHost := 0
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(baseTransport))
 	ctx = httptransport.WithDecorator(ctx, func(next http.RoundTripper) http.RoundTripper {
 		decoratorCalls++
 		if tr, ok := next.(*http.Transport); ok && tr != nil {
 			sawTransport = true
 			forceAttemptHTTP2 = tr.ForceAttemptHTTP2
-			tlsNextProtoWasNil = tr.TLSNextProto == nil
+			tlsNextProtoEmptyNonNil = tr.TLSNextProto != nil && len(tr.TLSNextProto) == 0
+			nextProtosEmpty = tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) == 0
+			maxIdlePerHost = tr.MaxIdleConnsPerHost
 		}
 		return &auditTestTransport{RoundTripper: next}
 	})
@@ -377,15 +429,15 @@ func TestAntigravityRefreshTokenSingleFlightDecoratorSeesHTTP2AndCloudCodeStaysH
 	if !sawTransport {
 		t.Fatal("decorator did not receive an *http.Transport")
 	}
-	if !forceAttemptHTTP2 || !tlsNextProtoWasNil {
-		t.Fatalf("OAuth refresh transport disabled HTTP/2: ForceAttemptHTTP2=%v TLSNextProto==nil:%v", forceAttemptHTTP2, tlsNextProtoWasNil)
+	if forceAttemptHTTP2 || !tlsNextProtoEmptyNonNil || !nextProtosEmpty || maxIdlePerHost != -1 {
+		t.Fatalf("OAuth refresh transport must be isolated HTTP/1.1 no-ALPN: ForceAttemptHTTP2=%v TLSNextProtoEmptyNonNil=%v NextProtosEmpty=%v MaxIdleConnsPerHost=%d", forceAttemptHTTP2, tlsNextProtoEmptyNonNil, nextProtosEmpty, maxIdlePerHost)
 	}
 
 	mu.Lock()
-	if len(*captured) != 1 || (*captured)[0].proto != "HTTP/2.0" || (*captured)[0].userAgent != "Go-http-client/2.0" {
+	if len(*captured) != 1 || (*captured)[0].proto != "HTTP/1.1" || (*captured)[0].userAgent != "Go-http-client/1.1" || len((*captured)[0].clientHelloProtos) != 0 {
 		got := append([]capturedOAuthRefreshRequest(nil), (*captured)...)
 		mu.Unlock()
-		t.Fatalf("captured = %+v, want HTTP/2.0 with Go-http-client/2.0", got)
+		t.Fatalf("captured = %+v, want HTTP/1.1 no-ALPN with Go-http-client/1.1", got)
 	}
 	mu.Unlock()
 
@@ -404,7 +456,7 @@ func TestAntigravityRefreshTokenSingleFlightDecoratorSeesHTTP2AndCloudCodeStaysH
 }
 
 func TestNewAntigravityOAuthHTTPClientFallbackAndCustomRoundTripper(t *testing.T) {
-	t.Run("typed nil context transport falls back to isolated default clone", func(t *testing.T) {
+	t.Run("typed nil context transport falls back to isolated HTTP/1.1 no-ALPN clone", func(t *testing.T) {
 		var typedNil *http.Transport
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(typedNil))
 		client, cleanup := newAntigravityOAuthHTTPClient(ctx, &config.Config{}, &cliproxyauth.Auth{ID: "typed-nil"}, 0)
@@ -417,8 +469,14 @@ func TestNewAntigravityOAuthHTTPClientFallbackAndCustomRoundTripper(t *testing.T
 		if tr == http.DefaultTransport {
 			t.Fatal("Transport must be an isolated clone, not http.DefaultTransport")
 		}
-		if !tr.ForceAttemptHTTP2 {
-			t.Fatal("fallback OAuth transport must attempt HTTP/2")
+		if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+			t.Fatalf("fallback OAuth transport must use HTTP/1.1 no-ALPN: ForceAttemptHTTP2=%v TLSNextProto=%#v", tr.ForceAttemptHTTP2, tr.TLSNextProto)
+		}
+		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
+			t.Fatalf("fallback OAuth transport must omit ALPN NextProtos, got %#v", tr.TLSClientConfig)
+		}
+		if tr.MaxIdleConnsPerHost != -1 {
+			t.Fatalf("fallback OAuth transport MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)
 		}
 	})
 
@@ -490,15 +548,18 @@ func TestAntigravityRefreshTokenSingleFlightIsolatesConfiguredHTTP2BaseTransport
 	mu.Unlock()
 
 	for idx, rec := range []capturedOAuthRefreshRequest{recA, recB} {
-		if rec.proto != "HTTP/2.0" {
-			t.Fatalf("request %d proto = %q, want HTTP/2.0", idx, rec.proto)
+		if len(rec.clientHelloProtos) != 0 {
+			t.Fatalf("request %d ClientHello ALPN = %v, want empty (h2 stripped)", idx, rec.clientHelloProtos)
 		}
-		if rec.userAgent != "Go-http-client/2.0" {
-			t.Fatalf("request %d User-Agent = %q, want Go-http-client/2.0", idx, rec.userAgent)
+		if rec.proto != "HTTP/1.1" {
+			t.Fatalf("request %d proto = %q, want HTTP/1.1", idx, rec.proto)
+		}
+		if rec.userAgent != "Go-http-client/1.1" {
+			t.Fatalf("request %d User-Agent = %q, want Go-http-client/1.1", idx, rec.userAgent)
 		}
 	}
 	if recA.remoteAddr == recB.remoteAddr {
-		t.Fatalf("distinct credentials shared x/net/http2 connection %q across cloned transports", recA.remoteAddr)
+		t.Fatalf("distinct credentials shared connection %q across cloned transports", recA.remoteAddr)
 	}
 
 	closedAddrs := map[string]bool{}
@@ -508,7 +569,7 @@ func TestAntigravityRefreshTokenSingleFlightIsolatesConfiguredHTTP2BaseTransport
 		case addr := <-closedCh:
 			closedAddrs[addr] = true
 		case <-deadline:
-			t.Fatalf("timed out waiting for isolated HTTP/2 connections to close; closed=%v want %q and %q", closedAddrs, recA.remoteAddr, recB.remoteAddr)
+			t.Fatalf("timed out waiting for isolated HTTP/1.1 connections to close; closed=%v want %q and %q", closedAddrs, recA.remoteAddr, recB.remoteAddr)
 		}
 	}
 }
