@@ -48,6 +48,9 @@ type Server struct {
 	// server is the underlying HTTP server.
 	server *http.Server
 
+	// draining makes /healthz report 503 so load balancers withdraw this instance.
+	draining atomic.Bool
+
 	// muxBaseListener is the shared TCP listener used to serve both HTTP and Redis protocol traffic.
 	listenerMu      sync.Mutex
 	muxBaseListener net.Listener
@@ -440,6 +443,47 @@ func (s *Server) Start() error {
 		}
 		return nil
 	}
+}
+
+// BeginDrain makes /healthz report 503 so load balancers stop routing new requests here.
+// Requests keep being served until Drain or Stop.
+func (s *Server) BeginDrain() {
+	if s != nil {
+		s.draining.Store(true)
+	}
+}
+
+// Draining reports whether BeginDrain was called.
+func (s *Server) Draining() bool {
+	return s != nil && s.draining.Load()
+}
+
+// Drain stops accepting connections and waits up to timeout for in-flight HTTP requests,
+// including streams, to finish. Established Redis-protocol connections, which Home uses to
+// collect usage, stay open until Stop. Drain does not force-close anything; Stop does.
+func (s *Server) Drain(ctx context.Context, timeout time.Duration) error {
+	if s == nil || s.server == nil || timeout <= 0 {
+		return nil
+	}
+	s.BeginDrain()
+	s.listenerMu.Lock()
+	muxHTTP := s.muxHTTPListener
+	muxBase := s.muxBaseListener
+	s.listenerMu.Unlock()
+	// Closing the listeners rejects new connections. Stop still closes them again.
+	if muxBase != nil {
+		_ = muxBase.Close()
+	}
+	if muxHTTP != nil {
+		_ = muxHTTP.Close()
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	errShutdown := s.server.Shutdown(drainCtx)
+	if errShutdown != nil && !errors.Is(errShutdown, http.ErrServerClosed) {
+		return errShutdown
+	}
+	return nil
 }
 
 // Stop closes listeners and shuts down the API server.

@@ -103,6 +103,22 @@ func SubscribeErrors() (<-chan []byte, func()) {
 	return errorGlobal.subscribe(errorSubscriberBuffer, nil)
 }
 
+// PendingUsageDeliveries returns usage payloads buffered for connected subscribers that
+// they have not read yet.
+func PendingUsageDeliveries() int {
+	return global.pendingSubscriberPayloads()
+}
+
+func (q *queue) pendingSubscriberPayloads() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	pending := 0
+	for _, subscriber := range q.subscribers {
+		pending += len(subscriber)
+	}
+	return pending
+}
+
 func NotifyUsageRefresh() {
 	global.publishToSubscribers([]byte(usageRefreshPayload))
 }

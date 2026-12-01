@@ -689,6 +689,16 @@ func (m *Manager) Stop() {
 	})
 }
 
+// Pending returns the number of records waiting for dispatch.
+func (m *Manager) Pending() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.queue)
+}
+
 // Register appends a plugin to the delivery list.
 func (m *Manager) Register(plugin Plugin) {
 	if m == nil || plugin == nil {

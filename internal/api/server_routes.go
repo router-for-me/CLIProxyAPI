@@ -45,12 +45,16 @@ const codexAlphaSearchSourceFormat = "codex-alpha-search"
 // It defines the endpoints and associates them with their respective handlers.
 func (s *Server) setupRoutes() {
 	healthzHandler := func(c *gin.Context) {
+		status, body := http.StatusOK, "ok"
+		if s.Draining() {
+			status, body = http.StatusServiceUnavailable, "draining"
+		}
 		if c.Request.Method == http.MethodHead {
-			c.Status(http.StatusOK)
+			c.Status(status)
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		c.JSON(status, gin.H{"status": body})
 	}
 	s.engine.GET("/healthz", healthzHandler)
 	s.engine.HEAD("/healthz", healthzHandler)
