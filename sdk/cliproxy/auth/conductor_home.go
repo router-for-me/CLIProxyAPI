@@ -1580,7 +1580,11 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		selection.lcpNodeKind = sessionMetadataString(opts.Metadata, cliproxyexecutor.NodeKindMetadataKey)
 	}
 	crossAccount := sessionRes.crossAccount || isCrossAccountFailoverMetadata(opts.Metadata)
-	if !crossAccount && sessionRes.matchedLCPAuthID != "" && sessionRes.matchedLCPAuthID != "home-pending" && strings.TrimSpace(auth.ID) != sessionRes.matchedLCPAuthID {
+	priorLCPAuthID := sessionRes.matchedLCPAuthID
+	if priorLCPAuthID == "" {
+		priorLCPAuthID = sessionRes.previousLCPAuthID
+	}
+	if !crossAccount && priorLCPAuthID != "" && priorLCPAuthID != "home-pending" && strings.TrimSpace(auth.ID) != priorLCPAuthID {
 		crossAccount = true
 	}
 	if crossAccount {
