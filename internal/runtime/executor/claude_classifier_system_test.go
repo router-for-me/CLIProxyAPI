@@ -365,3 +365,25 @@ func TestClaudeExecutor_CountTokensStripsClassifierCacheControlScope(t *testing.
 		t.Fatalf("count_tokens body carries a cache scope without the prompt-caching-scope beta: %s", body)
 	}
 }
+
+// An operator system-prompt prefix must reach Anthropic. When one is set, the
+// classifier takes the normal cloaking path, so the prefix follows the billing
+// and identity blocks instead of being dropped by the classifier shape.
+func TestClaudeExecutor_ClassifierWithSystemPromptPrefixKeepsPrefix(t *testing.T) {
+	const prefix = "Operator classifier prefix."
+	for _, mode := range classifierModes() {
+		t.Run(mode.name, func(t *testing.T) {
+			auth, cfg := classifierOAuth()
+			cfg.Claude.Cloak.SystemPromptPrefix = prefix
+			body := sendClassifierRequestWithAuth(t, mode.stream, classifierPayload(classifierSystemPrompt), auth, cfg)
+
+			system := ojson.GetBytes(body, "system")
+			if got := system.Get("1.text").String(); got != claudeCodeCLIIdentity {
+				t.Fatalf("system.1 = %q, want the CLI identity block; system=%s", got, system.Raw)
+			}
+			if got := system.Get("2.text").String(); got != prefix {
+				t.Fatalf("system.2 = %q, want the operator prefix; system=%s", got, system.Raw)
+			}
+		})
+	}
+}
