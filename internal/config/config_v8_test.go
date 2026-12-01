@@ -1025,3 +1025,21 @@ func TestV8ExampleDocumentsSessionAffinityCompactionGuidance(t *testing.T) {
 		}
 	}
 }
+
+func TestV8RoutingSessionAffinityRebindOnModelsRoundTrip(t *testing.T) {
+	raw := []byte(`routing:
+  session-affinity: true
+  session-affinity-rebind-on: "any"
+  session-affinity-rebind-on-models:
+    - "claude-fable-5-2"
+    - "claude-sonnet-5-5"
+`)
+	var cfg Config
+	if errUnmarshal := yaml.Unmarshal(raw, &cfg); errUnmarshal != nil {
+		t.Fatalf("yaml.Unmarshal: %v", errUnmarshal)
+	}
+	want := []string{"claude-fable-5-2", "claude-sonnet-5-5"}
+	if !reflect.DeepEqual(cfg.Routing.SessionAffinityRebindOnModels, want) {
+		t.Fatalf("SessionAffinityRebindOnModels = %#v, want %#v", cfg.Routing.SessionAffinityRebindOnModels, want)
+	}
+}

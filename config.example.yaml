@@ -237,6 +237,12 @@ routing:
   #     keep the binding and return the error (or retry the same credential) instead.
   # Ignored when routing.session-affinity is false.
   session-affinity-rebind-on: "any"
+  # Models that always use the "never" rebind policy regardless of session-affinity-rebind-on.
+  # Unlisted models keep the global session-affinity-rebind-on policy. Matching ignores case
+  # and thinking suffixes (e.g. "claude-fable-5-2(high)" matches "claude-fable-5-2").
+  # Empty by default. Ignored when routing.session-affinity is false.
+  # session-affinity-rebind-on-models:
+  #   - "claude-fable-5-2"
 
   # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
   force-model-prefix: false

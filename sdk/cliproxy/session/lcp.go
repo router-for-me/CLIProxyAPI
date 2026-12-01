@@ -1665,6 +1665,20 @@ func (m *MerklePrefixMatcher) PeekSession(sessionID string) (authIDs []string, n
 // or deleting expired entries. If multiple distinct non-pending auth IDs tie on both
 // lastAccessNumber and expiresAt, Ambiguous is set and ok is false.
 func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (MerkleSessionBinding, bool) {
+	return m.peekLatestSessionBinding("", sessionID)
+}
+
+// PeekLatestSessionBindingInNamespace returns the most recently accessed non-expired,
+// non-pending credential bound to sessionID within the specified namespace without
+// mutating state.
+func (m *MerklePrefixMatcher) PeekLatestSessionBindingInNamespace(namespace, sessionID string) (MerkleSessionBinding, bool) {
+	if strings.TrimSpace(namespace) == "" {
+		return MerkleSessionBinding{}, false
+	}
+	return m.peekLatestSessionBinding(namespace, sessionID)
+}
+
+func (m *MerklePrefixMatcher) peekLatestSessionBinding(namespace, sessionID string) (MerkleSessionBinding, bool) {
 	if m == nil || sessionID == "" {
 		return MerkleSessionBinding{}, false
 	}
@@ -1681,6 +1695,9 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	crossAccount := false
 	var latestUnboundAccess uint64
 	for group := range m.sessionGroups[sessionID] {
+		if namespace != "" && group.namespace != namespace {
+			continue
+		}
 		if !now.Before(group.expiresAt) {
 			continue
 		}

@@ -1661,7 +1661,7 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		pinnedAuthID = attemptedID
 	}
 	affinity, _ := m.Selector().(*SessionAffinitySelector)
-	if affinity != nil && affinity.rebindOnNever {
+	if affinity != nil && affinity.rebindNeverForModel(selectionModel) {
 		if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
 			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
 				return nil, nil
