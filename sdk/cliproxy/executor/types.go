@@ -232,6 +232,10 @@ type Options struct {
 	OriginalRequest []byte
 	// SourceFormat identifies the inbound schema.
 	SourceFormat sdktranslator.Format
+	// AntigravityNativeSafetyEnums identifies native AICode numeric safety categories
+	// for SDK callers providing FormatAntigravity. Set it only when the producer
+	// is known to use the AICode schema, not for Vertex or mixed-format input.
+	AntigravityNativeSafetyEnums bool
 	// ResponseFormat identifies the downstream response schema.
 	// Empty means responses should use SourceFormat for backward compatibility.
 	ResponseFormat sdktranslator.Format

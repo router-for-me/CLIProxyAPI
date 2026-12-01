@@ -455,7 +455,11 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	record.Metadata["scope"] = token.Scope
 	record.Metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(token.Scope)
 	// Empty values clear stale discovery metadata on re-login.
-	record.Metadata["paid_tier"] = project.PaidTier
+	if paidTier := strings.TrimSpace(project.PaidTier); strings.EqualFold(paidTier, "free-tier") {
+		record.Metadata["paid_tier"] = ""
+	} else {
+		record.Metadata["paid_tier"] = paidTier
+	}
 	record.Metadata["current_tier"] = project.CurrentTier
 	record.Metadata["region"] = project.Region
 	return record

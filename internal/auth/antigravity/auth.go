@@ -373,7 +373,7 @@ func noRedirectHTTPClient(client *http.Client) *http.Client {
 
 // NormalizeQuotaProjectID extracts the bare Google Cloud project ID from raw,
 // stripping at most one leading case-insensitive "projects/" prefix and
-// rejecting control characters, whitespace, or path separators.
+// rejecting local placeholders, control characters, whitespace, or path separators.
 func NormalizeQuotaProjectID(raw string) string {
 	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return ""
@@ -386,7 +386,7 @@ func NormalizeQuotaProjectID(raw string) string {
 	if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
 		trimmed = trimmed[len(prefix):]
 	}
-	if trimmed == "" {
+	if trimmed == "" || IsLocalAntigravityProjectID(trimmed) {
 		return ""
 	}
 	for _, r := range trimmed {
@@ -395,6 +395,27 @@ func NormalizeQuotaProjectID(raw string) string {
 		}
 	}
 	return trimmed
+}
+
+// IsLocalAntigravityProjectID identifies workspace placeholders that are not upstream project IDs.
+func IsLocalAntigravityProjectID(raw string) bool {
+	switch strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "projects/") {
+	case "outside-of-project", "default-cli-project", "agy-sobi-project":
+		return true
+	default:
+		return false
+	}
+}
+
+// StripLocalAntigravityProjectHeader prevents a local workspace ID from becoming a quota project.
+func StripLocalAntigravityProjectHeader(headers http.Header) {
+	const header = "X-Goog-User-Project"
+	for _, value := range headers.Values(header) {
+		if IsLocalAntigravityProjectID(value) {
+			headers.Del(header)
+			return
+		}
+	}
 }
 
 const (
@@ -468,6 +489,9 @@ func (e GoogleInBandRPCError) IsScopeInsufficientForHTTPStatus(statusCode int) b
 func IsStrictAICodeDenialReason(raw string) bool {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "ACCOUNT_SUSPENDED",
+		"SERVICE_SUSPENDED",
+		"USER_SUSPENDED",
+		"ACCOUNT_DISABLED",
 		"USER_DISABLED",
 		"TOS_VIOLATION",
 		"AI_POLICY_REQUIRED",
@@ -817,6 +841,7 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		return GoogleInBandRPCError{}, false
 	}
 
+	info := SummarizeGoogleRPCErrorInfo(trimmed)
 	errNode := obj.Get("error")
 	if !errNode.Exists() || errNode.Type == ojson.Null {
 		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
@@ -824,7 +849,14 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		}
 	}
 	if !errNode.Exists() || errNode.Type == ojson.Null {
-		return GoogleInBandRPCError{}, false
+		if !obj.Get("details").IsArray() && info.StrictDenialReason == "" {
+			return GoogleInBandRPCError{}, false
+		}
+		errNode = obj
+	}
+	// A structured denial also takes precedence over an OAuth string envelope.
+	if !errNode.IsObject() && info.StrictDenialReason != "" {
+		return GoogleInBandRPCError{HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
 	}
 	switch errNode.Type {
 	case ojson.String:
@@ -890,61 +922,21 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		out.Message = strings.TrimSpace(msgNode.Str)
 	}
 	details := errNode.Get("details")
-	hasDetails := details.Exists() && details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !hasNonEmptyRPCErrorFields(errNode) {
+	hasDetails := details.IsArray() && len(details.Array()) > 0
+	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !info.HasErrorInfo && !hasNonEmptyRPCErrorFields(errNode) {
 		return GoogleInBandRPCError{}, false
 	}
-	if hasDetails {
-		for _, detail := range details.Array() {
-			detailTypeNode := detail.Get("@type")
-			if !detailTypeNode.Exists() || detailTypeNode.Type != ojson.String {
-				continue
-			}
-			if strings.TrimSpace(detailTypeNode.Str) != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			out.HasErrorInfo = true
-			reasonNode := detail.Get("reason")
-			if !reasonNode.Exists() || reasonNode.Type != ojson.String {
-				continue
-			}
-			reason := strings.ToUpper(strings.TrimSpace(reasonNode.Str))
-			if reason == "" {
-				continue
-			}
-			out.ErrorInfoReasons = append(out.ErrorInfoReasons, strings.Clone(reason))
-			if IsStrictAICodeDenialReason(reason) {
-				out.HasStrictDenial = true
-				if out.StrictDenialReason == "" || reason == "TOS_VIOLATION" {
-					out.StrictDenialReason = strings.Clone(reason)
-				}
-			}
-			if reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || reason == "INVALID_SCOPE" {
-				out.IsScopeInsufficient = true
-				out.scopeMatchKind = googleRPCScopeMatchErrorInfo
-			}
-			if reason == "LOCATION_NOT_ELIGIBLE" {
-				out.IsLocationNotEligible = true
-				if locNode := detail.Get("metadata.detected_location"); locNode.Exists() && locNode.Type == ojson.String {
-					if loc := strings.TrimSpace(locNode.Str); loc != "" && out.DetectedLocation == "" {
-						out.DetectedLocation = strings.Clone(loc)
-					}
-				}
-			}
-		}
-	}
-	// Structured strict denials always take precedence over scope/location markers
-	// (for example, TOS_VIOLATION whose message quotes ACCESS_TOKEN_SCOPE_INSUFFICIENT).
-	// When zero google.rpc.ErrorInfo details exist, check only message and status
-	// (never typeless details or raw errNode.Raw so non-ErrorInfo details such as
-	// DebugInfo.detail cannot false-positive as insufficient scope).
-	if out.HasStrictDenial {
-		out.IsScopeInsufficient = false
-		out.IsLocationNotEligible = false
-		out.scopeMatchKind = googleRPCScopeMatchNone
-	} else if !out.IsScopeInsufficient && !out.HasErrorInfo &&
-		(strings.Contains(strings.ToUpper(out.Message), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
-			strings.Contains(strings.ToUpper(out.Status), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
+	out.HasErrorInfo = info.HasErrorInfo
+	out.ErrorInfoReasons = info.Reasons
+	out.HasStrictDenial = info.StrictDenialReason != ""
+	out.StrictDenialReason = info.StrictDenialReason
+	out.IsScopeInsufficient = info.ScopeInsufficient
+	out.IsLocationNotEligible = info.LocationNotEligible
+	out.DetectedLocation = info.DetectedLocation
+	if info.ScopeInsufficient {
+		out.scopeMatchKind = googleRPCScopeMatchErrorInfo
+	} else if !out.HasStrictDenial && !out.HasErrorInfo && (strings.Contains(strings.ToUpper(out.Message), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
+		strings.Contains(strings.ToUpper(out.Status), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
 		out.IsScopeInsufficient = true
 		out.scopeMatchKind = googleRPCScopeMatchUnstructuredText
 	}
@@ -1159,13 +1151,13 @@ func extractCloudaicompanionProject(data map[string]any) string {
 	for _, key := range []string{"cloudaicompanionProject", "cloudaicompanion_project", "projectId", "project"} {
 		switch value := data[key].(type) {
 		case string:
-			if trimmed := strings.TrimSpace(value); trimmed != "" {
-				return trimmed
+			if id := NormalizeQuotaProjectID(value); id != "" {
+				return id
 			}
 		case map[string]any:
-			if id, ok := value["id"].(string); ok {
-				if trimmed := strings.TrimSpace(id); trimmed != "" {
-					return trimmed
+			if rawID, ok := value["id"].(string); ok {
+				if id := NormalizeQuotaProjectID(rawID); id != "" {
+					return id
 				}
 			}
 		}
@@ -1571,7 +1563,7 @@ func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, clo
 	doc := ojson.NewDocString("{}")
 	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
 	_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
-	if trimmedProject := strings.TrimSpace(cloudaicompanionProject); trimmedProject != "" {
+	if trimmedProject := NormalizeQuotaProjectID(cloudaicompanionProject); trimmedProject != "" {
 		_ = doc.Set("cloudaicompanionProject", trimmedProject)
 	}
 

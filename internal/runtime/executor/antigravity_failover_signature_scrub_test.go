@@ -103,6 +103,11 @@ func TestAntigravityFailoverScrubsForeignThoughtSignatures(t *testing.T) {
 				auth := testAntigravityAuth(server.URL)
 				auth.ID = tc.authID
 				auth.Metadata["project_id"] = tc.projectID
+				if !tc.failover {
+					cache.ClearAntigravityCredentialSignatures()
+					t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+					cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), foreignSig)
+				}
 				meta := map[string]any{}
 				if tc.failover {
 					meta[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
@@ -318,9 +323,6 @@ func TestAntigravityFailoverScrubsAliasesNestedAndDuplicateKeys(t *testing.T) {
 }
 
 func TestAntigravityFailoverScrubsClaudeThinkingSignaturesStreamAndNonStream(t *testing.T) {
-	cache.ClearAntigravityCredentialSignatures()
-	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
-
 	sigA := signaturetest.AntigravityCAQSWithChannel(18)
 	sigB := signaturetest.AntigravityCAQSWithChannel(19)
 	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
@@ -353,6 +355,8 @@ func TestAntigravityFailoverScrubsClaudeThinkingSignaturesStreamAndNonStream(t *
 
 	for _, mode := range []string{"stream", "non_stream", "count_tokens"} {
 		t.Run(mode, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 			var capturedBody []byte
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, errRead := io.ReadAll(r.Body)
