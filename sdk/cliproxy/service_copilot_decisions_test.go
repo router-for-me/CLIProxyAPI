@@ -22,8 +22,9 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 	const native = "gpt-6-luna-decisions"
 	const chat = "gpt-6-luna"
 	const alias = "ticket-router"
-	const questions = `[{"type":"choice","name":"route","instructions":"Choose a team","choices":["support","sales"]},{"type":"predicate","name":"urgent","instructions":"Is it urgent?"},{"type":"score","name":"priority","instructions":"Rate priority","levels":[{"label":"low","value":0},{"label":"high","value":1}]},{"type":"predicate","name":"unknown","instructions":"Is there enough information?"}]`
-	const response = `{"model":"gpt-6-luna","answers":[{"type":"choice","name":"route","choice":"support","confidence":0.9,"probabilities":[{"value":"support","probability":0.9},{"value":"sales","probability":0.1}]},{"type":"predicate","name":"urgent","probability":0.96},{"type":"score","name":"priority","score":0.8,"confidence":0.8,"probabilities":[{"label":"low","value":0,"probability":0.2},{"label":"high","value":1,"probability":0.8}]},{"type":"refusal","name":"unknown"}],"usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15}}`
+	const questions = `[{"type":"choice","name":"route","instructions":"Choose a team x","choices":[{"value":"support"},{"value":"sales"}]},{"type":"predicate","name":"urgent","instructions":"Is it urgent?"},{"type":"score","name":"priority","instructions":"Rate priority","levels":[{"label":"low"},{"label":"high"}]},{"type":"predicate","name":"unknown","instructions":"Is there enough information?"}]`
+	const upstreamQuestions = `[{"type":"choice","name":"route","instructions":"Choose a team xx","choices":[{"value":"support"},{"value":"sales"}]},{"type":"predicate","name":"urgent","instructions":"Is this urgent?"},{"type":"score","name":"priority","instructions":"Rate priority","levels":[{"label":"low"},{"label":"high"}]},{"type":"predicate","name":"unknown","instructions":"Is there enough information?"}]`
+	const response = `{"model":"gpt-6-luna","answers":[{"type":"choice","name":"route","choice":"support","probabilities":[{"value":"support","probability":1.0},{"value":"sales","probability":0.0}],"confidence":1.0},{"type":"predicate","name":"urgent","probability":0.96},{"type":"score","name":"priority","score":0.99,"probabilities":[{"value":0,"label":"low","probability":0.01},{"value":1,"label":"high","probability":0.99}],"confidence":0.98},{"type":"refusal","name":"unknown"}],"usage":{"input_tokens":366,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":366}}`
 	cfg := &config.Config{OAuthModelAlias: map[string][]config.OAuthModelAlias{"copilot": {
 		{Name: "copilot/" + native, Alias: alias, Fork: true},
 		{Name: "copilot/" + chat, Alias: alias, Fork: true},
@@ -31,9 +32,9 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 	cfg.APIKeys = []string{"cpa-test-key"}
 	cfg.AuthDir = t.TempDir()
 	rules := []config.PayloadModelRule{{Name: "copilot/" + native, Protocol: "openai-decisions", Match: []map[string]any{{"model": native}}}}
-	cfg.Payload.Override = []config.PayloadRule{{Models: rules, Params: map[string]any{"priority": "high"}}}
+	cfg.Payload.Override = []config.PayloadRule{{Models: rules, Params: map[string]any{"questions.1.instructions": "Is this urgent?"}}}
 	cfg.Payload.Filter = []config.PayloadFilterRule{{Models: rules, Params: []string{"private"}}}
-	cfg.Payload.Replace = []config.PayloadReplaceRule{{Models: rules, Target: config.PayloadReplaceTarget{Paths: []string{"tag"}}, Replacements: []config.PayloadReplacement{{"x": "xx"}}}}
+	cfg.Payload.Replace = []config.PayloadReplaceRule{{Models: rules, Target: config.PayloadReplaceTarget{Paths: []string{"questions.0.instructions"}}, Replacements: []config.PayloadReplacement{{"x": "xx"}}}}
 	m := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
 	m.SetConfig(cfg)
 	m.SetOAuthModelAlias(cfg.OAuthModelAlias)
@@ -75,8 +76,8 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"resp_fixture","object":"response","model":"gpt-6-luna","output":[]}`)), Request: req}, nil
 			}
 			calls[a.ID]++
-			if req.URL.Path != copilot.Decisions || a.ID == "C" || wire.Get("model").String() != native || wire.Get("questions").Raw != questions ||
-				wire.Get("tag").String() != "xx" || wire.Get("priority").String() != "high" || wire.Get("private").Exists() || wire.Get("instructions").Exists() {
+			if req.URL.Path != copilot.Decisions || a.ID == "C" || wire.Get("model").String() != native || wire.Get("questions").Raw != upstreamQuestions ||
+				wire.Get("private").Exists() || wire.Get("instructions").Exists() {
 				t.Fatalf("unexpected request for %s at %s: %s", a.ID, req.URL.Path, raw)
 			}
 			if in := wire.Get("input"); in.String() != "urgent ticket" && in.Get("0.content").String() != "urgent ticket" {
@@ -104,7 +105,7 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 		return w
 	}
 	request := func(model, input string) *httptest.ResponseRecorder {
-		return post(copilot.Decisions, fmt.Sprintf(`{"model":%q,"questions":%s,"input":%s,"tag":"x","priority":"low","private":true}`, model, questions, input), "cpa-test-key")
+		return post(copilot.Decisions, fmt.Sprintf(`{"model":%q,"questions":%s,"input":%s,"private":true}`, model, questions, input), "cpa-test-key")
 	}
 	if w := post(copilot.Decisions, "{}", ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("missing key: %d %s", w.Code, w.Body.String())
