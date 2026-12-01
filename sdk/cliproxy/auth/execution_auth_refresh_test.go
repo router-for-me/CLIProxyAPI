@@ -46,6 +46,7 @@ func (e *issue7749HomeRefreshExecutor) refreshIfExpiring(ctx context.Context, au
 			out.Metadata = map[string]any{}
 		}
 		out.Metadata["access_token"] = "home-refreshed-token"
+		RecordAntigravityOAuthRefresh(latest, out)
 		return out, nil
 	})
 	if err != nil {
