@@ -359,7 +359,7 @@ func TestAntigravityExecutorDirectModelCredits_Capacity503DoesNotMaskPrior404Coo
 func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceModelCooldown_Issue8182(t *testing.T) {
 	const group = "claude-credits-v8182"
 	const high, low = group + "-high", group + "-low"
-	const quotaError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
+	const rateLimitError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
 	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
 
 	for _, stream := range []bool{false, true} {
@@ -401,8 +401,9 @@ func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceM
 						CredentialVersion: registered.CredentialVersion,
 						RegistrationEpoch: registered.RegistrationEpoch,
 					})
+					w.Header().Set("Retry-After", "600")
 					w.WriteHeader(http.StatusTooManyRequests)
-					_, _ = io.WriteString(w, quotaError)
+					_, _ = io.WriteString(w, rateLimitError)
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")

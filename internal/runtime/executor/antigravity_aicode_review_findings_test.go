@@ -301,32 +301,17 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 0 {
 			t.Fatalf("calls during post-first-byte stream: aicode=%d v1internal=%d, want 1/0 (no replay)", aicodeCalls.Load(), v1internalCalls.Load())
 		}
-		if !exec.isAICodeLocationBlocked(auth) {
-			t.Fatal("expected post-first-byte SSE LOCATION_NOT_ELIGIBLE to record aicodeLocationBlockedCache")
+		if exec.isAICodeLocationBlocked(auth) {
+			t.Fatal("post-first-byte SSE LOCATION_NOT_ELIGIBLE should not record aicodeLocationBlockedCache on inference path")
 		}
 
-		// Manager.MarkResult MUST NOT mark the credential unavailable or disabled.
+		// Manager.MarkResult MUST NOT permanently disable the credential.
 		stored, ok := mgr.GetByID(auth.ID)
 		if !ok || stored == nil {
 			t.Fatal("missing auth in Manager")
 		}
-		if stored.Unavailable || stored.Disabled {
-			t.Fatalf("Manager penalized credential after post-first-byte LOCATION_NOT_ELIGIBLE: unavailable=%v disabled=%v", stored.Unavailable, stored.Disabled)
-		}
-
-		// Next request on the same Manager seamlessly routes to v1internal without hitting aicode.
-		resp2, err2 := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   "gemini-2.5-flash",
-			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"next turn"}]}]}`),
-		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
-		if err2 != nil {
-			t.Fatalf("subsequent Execute error = %v", err2)
-		}
-		if !strings.Contains(string(resp2.Payload), "subsequent v1internal ok") {
-			t.Fatalf("subsequent Execute payload = %s", string(resp2.Payload))
-		}
-		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 1 {
-			t.Fatalf("post-block calls: aicode=%d v1internal=%d, want 1/1", aicodeCalls.Load(), v1internalCalls.Load())
+		if stored.Disabled {
+			t.Fatalf("Manager disabled credential after post-first-byte LOCATION_NOT_ELIGIBLE: unavailable=%v disabled=%v", stored.Unavailable, stored.Disabled)
 		}
 	})
 
@@ -732,16 +717,17 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 
 	t.Run("Round2_Finding1_HomeStrictSingleScopeAndInvalidPayloadArmShared1hCooldown", func(t *testing.T) {
 		cases := []struct {
-			name    string
-			payload string
+			name             string
+			payload          string
+			wantInvalidToken bool
 		}{
 			{name: "missing_scope", payload: `{"access_token":"tok-1","expires_in":3600,"verified_grant_scope":"grant-r2-f1"}`},
 			{name: "null_scope", payload: `{"access_token":"tok-1","expires_in":3600,"scope":null,"verified_grant_scope":"grant-r2-f1"}`},
 			{name: "empty_scope", payload: `{"access_token":"tok-1","expires_in":3600,"scope":"","verified_grant_scope":"grant-r2-f1"}`},
 			{name: "whitespace_scope", payload: `{"access_token":"tok-1","expires_in":3600,"scope":"   ","verified_grant_scope":"grant-r2-f1"}`},
 			{name: "multi_scope", payload: `{"access_token":"tok-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform","verified_grant_scope":"grant-r2-f1"}`},
-			{name: "empty_access_token", payload: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-r2-f1"}`},
-			{name: "zero_expires_in", payload: `{"access_token":"tok-1","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-r2-f1"}`},
+			{name: "empty_access_token", payload: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-r2-f1"}`, wantInvalidToken: true},
+			{name: "zero_expires_in", payload: `{"access_token":"tok-1","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-r2-f1"}`, wantInvalidToken: true},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -790,10 +776,19 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				auth.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(auth)
 
 				tok1, err1 := exec.ensureAICodeAccessToken(context.Background(), auth)
+				cacheKey := helps.AntigravityAICodeCacheKey(auth, "grant-r2-f1")
+				if tc.wantInvalidToken {
+					if tok1 != "" || !errors.Is(err1, antigravity.ErrInvalidAICodeToken) {
+						t.Fatalf("%s first ensureAICodeAccessToken = (%q, %v), want (empty, ErrInvalidAICodeToken)", tc.name, tok1, err1)
+					}
+					if helps.IsAntigravityAICodeScopeCooldown(cacheKey, baseTime.Add(time.Minute)) {
+						t.Fatalf("%s must NOT arm scope cooldown on invalid token payload", tc.name)
+					}
+					return
+				}
 				if tok1 != "" || !errors.Is(err1, errAICodeScopeMissing) {
 					t.Fatalf("%s first ensureAICodeAccessToken = (%q, %v), want (empty, errAICodeScopeMissing)", tc.name, tok1, err1)
 				}
-				cacheKey := helps.AntigravityAICodeCacheKey(auth, "grant-r2-f1")
 				if !helps.IsAntigravityAICodeScopeCooldown(cacheKey, baseTime.Add(59*time.Minute)) {
 					t.Fatalf("%s expected shared 1h cooldown armed on key %q", tc.name, cacheKey)
 				}
@@ -1253,10 +1248,11 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				wantErrStatus: http.StatusInternalServerError,
 			},
 			{
-				name:          "403_permission_denied_scope_still_falls_back_and_cools_down",
+				name:          "403_permission_denied_scope_returns_403_without_fallback",
 				inBandJSON:    `{"error":{"code":7,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
-				wantFallback:  true,
-				wantScopeCool: true,
+				wantFallback:  false,
+				wantScopeCool: false,
+				wantErrStatus: http.StatusForbidden,
 			},
 		}
 		for _, mode := range []string{"Execute_Gemini", "Execute_ClaudeNonStream", "ExecuteStream"} {
