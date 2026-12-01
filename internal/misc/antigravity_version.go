@@ -22,12 +22,10 @@ const (
 	// manifest has not been fetched yet or cannot be reached. Cloud Code rejects
 	// newer models for clients below 2.23.0, so this floor must stay at or above
 	// that version.
-	antigravityFallbackVersion = "2.35.2"
+	antigravityFallbackVersion = "2.36.0"
 	antigravityHubPlatform     = "os_type=darwin; arch=arm64"
 	antigravityVersionCacheTTL = 6 * time.Hour
 	antigravityFetchTimeout    = 10 * time.Second
-	AntigravityNodeAPIClientUA = "google-api-nodejs-client/10.3.0"
-	AntigravityGoogAPIClientUA = "gl-node/22.21.1"
 )
 
 var (
@@ -50,6 +48,7 @@ var antigravityHubChangelists = map[string]string{
 	"2.35.0": "1028447422",
 	"2.35.1": "1029194470",
 	"2.35.2": "1029311855",
+	"2.36.0": "1031268331",
 }
 
 type antigravityHubUpdaterManifest struct {
@@ -157,10 +156,11 @@ func refreshAntigravityVersion(ctx context.Context) {
 
 	switch {
 	case errFetch == nil:
-		cachedAntigravityVersion = version
+		effectiveVersion := clampAntigravityVersionFloor(version)
+		cachedAntigravityVersion = effectiveVersion
 		antigravityVersionExpiry = now.Add(antigravityVersionCacheTTL)
 		antigravityVersionMu.Unlock()
-		log.WithField("version", version).Info("fetched latest antigravity version")
+		log.WithField("version", effectiveVersion).Info("fetched latest antigravity version")
 	case cachedAntigravityVersion == "" || now.After(antigravityVersionExpiry):
 		cachedAntigravityVersion = antigravityFallbackVersion
 		antigravityVersionExpiry = now.Add(antigravityVersionCacheTTL)
@@ -174,12 +174,28 @@ func refreshAntigravityVersion(ctx context.Context) {
 	notifyAntigravityVersionRefreshed()
 }
 
+// clampAntigravityVersionFloor enforces antigravityFallbackVersion (2.36.0) as
+// the minimum Hub version floor so stale remote manifests or older cached
+// versions never downgrade below 2.36.0 / CL 1031268331 while newer releases
+// continue to upgrade normally.
+func clampAntigravityVersionFloor(version string) string {
+	parsed, ok := parseAntigravitySemVersion(version)
+	if !ok {
+		return antigravityFallbackVersion
+	}
+	floor, okFloor := parseAntigravitySemVersion(antigravityFallbackVersion)
+	if okFloor && compareAntigravitySemVersion(parsed, floor) < 0 {
+		return antigravityFallbackVersion
+	}
+	return version
+}
+
 // AntigravityLatestVersion returns the cached antigravity version refreshed by StartAntigravityVersionUpdater.
-// It falls back to antigravityFallbackVersion if the cache is empty or stale.
+// It falls back to antigravityFallbackVersion if the cache is empty or stale, and never returns below the minimum floor.
 func AntigravityLatestVersion() string {
 	antigravityVersionMu.RLock()
 	if cachedAntigravityVersion != "" && time.Now().Before(antigravityVersionExpiry) {
-		v := cachedAntigravityVersion
+		v := clampAntigravityVersionFloor(cachedAntigravityVersion)
 		antigravityVersionMu.RUnlock()
 		return v
 	}
@@ -189,6 +205,7 @@ func AntigravityLatestVersion() string {
 }
 
 func resolveAntigravityHubVersionAndChangelist(version string) (string, string) {
+	version = clampAntigravityVersionFloor(version)
 	if changelist := antigravityHubChangelists[version]; changelist != "" {
 		return version, changelist
 	}
@@ -268,21 +285,10 @@ func AntigravityLoadCodeAssistUserAgent(userAgent string) string {
 	return AntigravityRequestUserAgent(userAgent)
 }
 
-// AntigravityOnboardUserUserAgent returns the long Antigravity control-plane UA
-// used by onboardUser requests.
+// AntigravityOnboardUserUserAgent returns the pure-Go Antigravity Hub UA used
+// by onboardUser requests, stripping any legacy google-api-nodejs-client suffix.
 func AntigravityOnboardUserUserAgent(userAgent string) string {
-	userAgent = strings.TrimSpace(userAgent)
-	if userAgent == "" {
-		return AntigravityUserAgent() + " " + AntigravityNodeAPIClientUA
-	}
-	lower := strings.ToLower(userAgent)
-	if !isAntigravityFamilyUserAgent(lower) {
-		return userAgent
-	}
-	if strings.Contains(lower, "google-api-nodejs-client/") {
-		return userAgent
-	}
-	return antigravityBaseUserAgent(userAgent) + " " + AntigravityNodeAPIClientUA
+	return AntigravityRequestUserAgent(userAgent)
 }
 
 // AntigravityVersionFromUserAgent extracts the Antigravity version prefix from

@@ -447,7 +447,7 @@ func TestAntigravityStreamCleanEOFWithoutFinishReasonCommitsReasoningReplay(t *t
 		t.Fatal("expected Turn 1 clean-EOF stream to deliver synthetic message_stop")
 	}
 
-	items, ok := internalcache.GetAntigravityReasoningReplayItems(model, "responses:"+sessionID)
+	items, ok := internalcache.GetAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID))
 	if !ok || len(items) == 0 {
 		t.Fatalf("clean-EOF tool stream committed 0 reasoning replay items (ok=%v)", ok)
 	}
@@ -544,7 +544,7 @@ func TestAntigravityExecuteClaudeNonStreamCleanEOFWithoutFinishReasonCommitsReas
 		t.Fatal("expected non-empty response payload")
 	}
 
-	items, ok := internalcache.GetAntigravityReasoningReplayItems(model, "responses:"+sessionID)
+	items, ok := internalcache.GetAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID))
 	if !ok || len(items) == 0 {
 		t.Fatalf("clean-EOF executeClaudeNonStream committed 0 reasoning replay items (ok=%v)", ok)
 	}
@@ -602,7 +602,7 @@ func TestAntigravityStreamCleanEOFIncompleteStreamingFunctionCallDoesNotCommitRe
 		}
 	}
 
-	if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, "responses:"+sessionID); ok || len(items) != 0 {
+	if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID)); ok || len(items) != 0 {
 		t.Fatalf("incomplete streaming functionCall on clean EOF must not commit replay items, got ok=%v items=%d", ok, len(items))
 	}
 }
@@ -634,11 +634,11 @@ func TestAntigravityExecuteClaudeNonStreamEmptyCandidatePreservesExistingReplayC
 		model     = "gemini-3-pro"
 		sessionID = "clean-eof-empty-candidate"
 	)
-	existing := []byte(`{"type":"thought_signature","contentIndex":1,"partIndex":0,"thoughtSignature":"existing-signature-123456789"}`)
-	internalcache.CacheAntigravityReasoningReplayItems(model, "responses:"+sessionID, [][]byte{existing})
-
 	exec := NewAntigravityExecutor(&config.Config{})
 	auth := newIssue7881TestAuth("auth-empty-candidate")
+	existingSig := issue4959GeminiThoughtSignature()
+	existing := []byte(`{"type":"thought_signature","contentIndex":1,"partIndex":0,"thoughtSignature":"` + existingSig + `"}`)
+	internalcache.CacheAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID), [][]byte{existing})
 
 	reqCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -663,8 +663,8 @@ func TestAntigravityExecuteClaudeNonStreamEmptyCandidatePreservesExistingReplayC
 		t.Fatalf("Execute() error = %v", errExec)
 	}
 
-	items, ok := internalcache.GetAntigravityReasoningReplayItems(model, "responses:"+sessionID)
-	if !ok || len(items) != 1 || ojson.GetBytesNoCopy(items[0], "thoughtSignature").String() != "existing-signature-123456789" {
+	items, ok := internalcache.GetAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID))
+	if !ok || len(items) != 1 || ojson.GetBytesNoCopy(items[0], "thoughtSignature").String() != existingSig {
 		t.Fatalf("empty candidate without finishReason must not wipe existing replay cache, got ok=%v items=%q", ok, items)
 	}
 }
@@ -712,7 +712,7 @@ func TestAntigravityStreamCleanEOFWithTrailingIncompleteSSEFrameDoesNotCommitRep
 		}
 	}
 
-	if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, "responses:"+sessionID); ok || len(items) != 0 {
+	if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID)); ok || len(items) != 0 {
 		t.Fatalf("stream with trailing incomplete SSE JSON frame must not commit replay items, got ok=%v items=%d", ok, len(items))
 	}
 }
@@ -755,7 +755,7 @@ func TestAntigravityExecuteClaudeNonStreamCleanEOFWithTrailingIncompleteSSEFrame
 		t.Fatalf("Execute() error = %v", errExec)
 	}
 
-	if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, "responses:"+sessionID); ok || len(items) != 0 {
+	if items, ok := internalcache.GetAntigravityReasoningReplayItems(model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID)); ok || len(items) != 0 {
 		t.Fatalf("executeClaudeNonStream with trailing incomplete SSE JSON frame must not commit replay items, got ok=%v items=%d", ok, len(items))
 	}
 }

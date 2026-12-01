@@ -24,7 +24,7 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	defer restoreCache()
 
 	var published atomic.Value
-	published.Store("2.35.0")
+	published.Store("2.35.2")
 	manifestServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
 		version, _ := published.Load().(string)
@@ -110,8 +110,9 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	if manifestProxied.Load() {
 		t.Fatal("expected initial direct startup to bypass proxy server")
 	}
-	if got := misc.AntigravityLatestVersion(); got != "2.35.0" {
-		t.Fatalf("AntigravityLatestVersion() = %q, want %q", got, "2.35.0")
+	// Stale manifests below 2.36.0 must clamp to the 2.36.0 minimum floor.
+	if got := misc.AntigravityLatestVersion(); got != "2.36.0" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want %q", got, "2.36.0")
 	}
 
 	// Hot-reload ProxyURL from "direct" to proxyServer without restarting the service.

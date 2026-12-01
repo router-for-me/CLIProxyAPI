@@ -2,10 +2,15 @@ package executor
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -351,8 +356,10 @@ func TestIssue7785DirectCreditsAndPreparePathsRespectConfigAndDisabled(t *testin
 			if got := tokenCalls.Load(); got != 1 {
 				t.Fatalf("oauth2 token calls = %d, want 1", got)
 			}
-			if got := loadCodeAssistCalls.Load(); got != 1 {
-				t.Fatalf("loadCodeAssist calls = %d, want 1 (project discovery only, no credits query)", got)
+			// Hub 2.36.0 FetchProjectID runs 2-pass loadCodeAssist when pass 1 omits paidTier
+			// (no 3rd call for credits query).
+			if got := loadCodeAssistCalls.Load(); got != 2 {
+				t.Fatalf("loadCodeAssist calls = %d, want 2 (2-pass project discovery only, no credits query)", got)
 			}
 		})
 	})
@@ -394,5 +401,280 @@ func TestIssue7785DirectCreditsAndPreparePathsRespectConfigAndDisabled(t *testin
 				t.Fatalf("loadCodeAssist calls = %d, want 0 for disabled auth", got)
 			}
 		})
+	})
+}
+
+func TestAntigravityRefreshTokenSingleFlightValidationAndProxyScoping(t *testing.T) {
+	t.Run("rejects_empty_and_whitespace_access_token_without_persisting", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "empty_object", body: `{}`},
+			{name: "empty_access_token", body: `{"access_token":"","expires_in":3600}`},
+			{name: "whitespace_access_token", body: `{"access_token":"  \t  ","expires_in":3600}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				initialExpired := time.Now().Add(-time.Hour).Format(time.RFC3339)
+				auth := &cliproxyauth.Auth{
+					ID:       "aud-new-2-" + tc.name,
+					Provider: "antigravity",
+					Status:   cliproxyauth.StatusActive,
+					Metadata: map[string]any{
+						"access_token":  "stale-access-token",
+						"refresh_token": "rt-" + tc.name,
+						"project_id":    "proj-1",
+						"expired":       initialExpired,
+					},
+				}
+				transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					return issue7785JSONResponse(req, tc.body), nil
+				})
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", transport)
+				exec := NewAntigravityExecutor(&config.Config{})
+
+				// Exercise refreshTokenWithOptions directly on auth so any in-place mutation
+				// before rejection is immediately caught.
+				_, errRefresh := exec.refreshTokenWithOptions(ctx, auth, ctx, false)
+				if errRefresh == nil {
+					t.Fatalf("refreshTokenWithOptions() error = nil, want error for %s", tc.name)
+				}
+				var se statusErr
+				if !errors.As(errRefresh, &se) || se.code != http.StatusBadGateway || !se.credentialScoped {
+					t.Fatalf("refreshTokenWithOptions() error = %#v, want 502 credentialScoped statusErr", errRefresh)
+				}
+				if got := metaStringValue(auth.Metadata, "access_token"); got != "stale-access-token" {
+					t.Fatalf("auth access_token mutated to %q, want stale-access-token", got)
+				}
+				if got := metaStringValue(auth.Metadata, "expired"); got != initialExpired {
+					t.Fatalf("auth expired mutated to %q, want %q", got, initialExpired)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_non_positive_expires_in", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "zero_expires_in", body: `{"access_token":"valid-tok","expires_in":0}`},
+			{name: "negative_expires_in", body: `{"access_token":"valid-tok","expires_in":-60}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				initialExpired := time.Now().Add(-time.Hour).Format(time.RFC3339)
+				auth := &cliproxyauth.Auth{
+					ID:       "aud-new-2-" + tc.name,
+					Provider: "antigravity",
+					Status:   cliproxyauth.StatusActive,
+					Metadata: map[string]any{
+						"access_token":  "stale-access-token",
+						"refresh_token": "rt-" + tc.name,
+						"project_id":    "proj-1",
+						"expired":       initialExpired,
+					},
+				}
+				transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					return issue7785JSONResponse(req, tc.body), nil
+				})
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", transport)
+				exec := NewAntigravityExecutor(&config.Config{})
+
+				_, errRefresh := exec.refreshTokenWithOptions(ctx, auth, ctx, false)
+				if errRefresh == nil {
+					t.Fatalf("refreshTokenWithOptions() error = nil, want error for %s", tc.name)
+				}
+				if got := metaStringValue(auth.Metadata, "access_token"); got != "stale-access-token" {
+					t.Fatalf("auth access_token mutated to %q, want stale-access-token", got)
+				}
+				if got := metaStringValue(auth.Metadata, "expired"); got != initialExpired {
+					t.Fatalf("auth expired mutated to %q, want %q", got, initialExpired)
+				}
+			})
+		}
+	})
+
+	t.Run("trims_tokens_and_clamps_excessive_expires_in_to_24h", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{
+			ID:       "aud-new-2-clamp-expires",
+			Provider: "antigravity",
+			Status:   cliproxyauth.StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "old-tok",
+				"refresh_token": "rt-clamp",
+				"project_id":    "proj-1",
+				"expired":       time.Now().Add(-time.Hour).Format(time.RFC3339),
+			},
+		}
+		transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return issue7785JSONResponse(req, `{"access_token":"  fresh-tok  ","refresh_token":"  rotated-rt  ","expires_in":99999999}`), nil
+		})
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", transport)
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		before := time.Now()
+		updated, errRefresh := exec.Refresh(ctx, auth)
+		if errRefresh != nil || updated == nil {
+			t.Fatalf("Refresh() = (%#v, %v), want (updated, nil)", updated, errRefresh)
+		}
+		if got := metaStringValue(updated.Metadata, "access_token"); got != "fresh-tok" {
+			t.Fatalf("access_token = %q, want fresh-tok", got)
+		}
+		if got := metaStringValue(updated.Metadata, "refresh_token"); got != "rotated-rt" {
+			t.Fatalf("refresh_token = %q, want rotated-rt", got)
+		}
+		if gotExpIn, ok := updated.Metadata["expires_in"].(int64); !ok || gotExpIn != antigravityAICodeMaxExpiresInSeconds {
+			t.Fatalf("expires_in = %#v, want %d", updated.Metadata["expires_in"], antigravityAICodeMaxExpiresInSeconds)
+		}
+		expiredStr := metaStringValue(updated.Metadata, "expired")
+		parsedExp, errParse := time.Parse(time.RFC3339, expiredStr)
+		if errParse != nil {
+			t.Fatalf("parse expired %q: %v", expiredStr, errParse)
+		}
+		maxAllowed := before.Add(time.Duration(antigravityAICodeMaxExpiresInSeconds)*time.Second + 5*time.Second)
+		if parsedExp.After(maxAllowed) {
+			t.Fatalf("expired = %s, want <= %s", parsedExp, maxAllowed)
+		}
+	})
+
+	t.Run("singleflight_separates_distinct_proxy_urls_for_same_auth_identity", func(t *testing.T) {
+		var oauthCalls atomic.Int32
+		bothEntered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		t.Cleanup(unblock)
+
+		oauthSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := oauthCalls.Add(1)
+			if n == 2 {
+				close(bothEntered)
+			}
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `{"access_token":"tok-proxy-%d","expires_in":3600}`, n)
+		}))
+		oauthSrv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+		oauthSrv.StartTLS()
+		t.Cleanup(oauthSrv.Close)
+
+		proxyA, targetsA, targetsAMu := startLocalHTTPConnectProxy(t, oauthSrv.Listener.Addr().String())
+		proxyB, targetsB, targetsBMu := startLocalHTTPConnectProxy(t, oauthSrv.Listener.Addr().String())
+
+		allowedProxyA := proxyA.Listener.Addr().String()
+		allowedProxyB := proxyB.Listener.Addr().String()
+		origDefault := http.DefaultTransport
+		customDefault := origDefault.(*http.Transport).Clone()
+		customDefault.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		customDefault.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr != allowedProxyA && addr != allowedProxyB {
+				return nil, fmt.Errorf("unexpected outbound dial to %q outside local test proxies", addr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		http.DefaultTransport = customDefault
+		t.Cleanup(func() {
+			http.DefaultTransport = origDefault
+			customDefault.CloseIdleConnections()
+			ResetAntigravityTransports()
+		})
+
+		newSameIdentityAuth := func(proxyURL string) *cliproxyauth.Auth {
+			return &cliproxyauth.Auth{
+				ID:       "aud-new-2-same-auth-proxy-iso",
+				Provider: "antigravity",
+				Status:   cliproxyauth.StatusActive,
+				ProxyURL: proxyURL,
+				Metadata: map[string]any{
+					"refresh_token": "shared-rt-proxy-test",
+					"project_id":    "proj-1",
+					antigravitySignatureGrantScopeMetadataKey:       "grant-scope-iso-1",
+					antigravitySignatureGrantHomeBindingMetadataKey: "grant-binding-iso-1",
+					"timestamp": int64(1700000000000),
+				},
+			}
+		}
+		authA := newSameIdentityAuth(proxyA.URL)
+		authB := newSameIdentityAuth(proxyB.URL)
+
+		if baseA, baseB := antigravityAICodeCacheKey(authA), antigravityAICodeCacheKey(authB); baseA == "" || baseA != baseB {
+			t.Fatalf("expected identical base credential cache key, got (%q, %q)", baseA, baseB)
+		}
+
+		cfg := &config.Config{}
+		keyA := antigravityRefreshSingleFlightKey(context.Background(), cfg, authA, "shared-rt-proxy-test")
+		keyB := antigravityRefreshSingleFlightKey(context.Background(), cfg, authB, "shared-rt-proxy-test")
+		if keyA == keyB {
+			t.Fatalf("antigravityRefreshSingleFlightKey() matched across distinct proxies for same auth: %q", keyA)
+		}
+		if strings.Contains(keyA, "shared-rt-proxy-test") || strings.Contains(keyA, proxyA.URL) {
+			t.Fatalf("singleflight key leaked raw secret or proxy URL: %q", keyA)
+		}
+		authOtherID := authA.Clone()
+		authOtherID.ID = "aud-new-2-other-auth-id"
+		if keyOtherID := antigravityRefreshSingleFlightKey(context.Background(), cfg, authOtherID, "shared-rt-proxy-test"); keyOtherID != keyA {
+			t.Fatalf("antigravityRefreshSingleFlightKey() diverged for distinct auth IDs sharing refresh_token and proxy: %q != %q", keyOtherID, keyA)
+		}
+		authRotatedEpoch := authA.Clone()
+		authRotatedEpoch.RegistrationEpoch = 2
+		if keyRotatedEpoch := antigravityRefreshSingleFlightKey(context.Background(), cfg, authRotatedEpoch, "shared-rt-proxy-test"); keyRotatedEpoch == keyA {
+			t.Fatalf("antigravityRefreshSingleFlightKey() matched across rotated RegistrationEpoch: %q", keyRotatedEpoch)
+		}
+
+		exec := NewAntigravityExecutor(cfg)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var (
+			resA, resB *cliproxyauth.Auth
+			errA, errB error
+		)
+		go func() {
+			defer wg.Done()
+			resA, errA = exec.refreshTokenWithOptions(context.Background(), authA, context.Background(), false)
+		}()
+		go func() {
+			defer wg.Done()
+			resB, errB = exec.refreshTokenWithOptions(context.Background(), authB, context.Background(), false)
+		}()
+
+		select {
+		case <-bothEntered:
+			unblock()
+		case <-time.After(5 * time.Second):
+			unblock()
+			wg.Wait()
+			t.Fatal("timed out waiting for both distinct-proxy refreshes to overlap in flight")
+		}
+		wg.Wait()
+		if errA != nil || errB != nil {
+			t.Fatalf("refreshTokenWithOptions errors = (%v, %v), want (nil, nil)", errA, errB)
+		}
+		if got := oauthCalls.Load(); got != 2 {
+			t.Fatalf("OAuth calls = %d, want 2 for distinct proxy URLs", got)
+		}
+		tokA := metaStringValue(resA.Metadata, "access_token")
+		tokB := metaStringValue(resB.Metadata, "access_token")
+		if tokA == "" || tokB == "" || tokA == tokB {
+			t.Fatalf("expected distinct refreshed tokens across distinct proxies, got (%q, %q)", tokA, tokB)
+		}
+
+		targetsAMu.Lock()
+		gotA := append([]string(nil), (*targetsA)...)
+		targetsAMu.Unlock()
+		targetsBMu.Lock()
+		gotB := append([]string(nil), (*targetsB)...)
+		targetsBMu.Unlock()
+		if len(gotA) != 1 || gotA[0] != "oauth2.googleapis.com:443" {
+			t.Fatalf("proxyA CONNECT targets = %v, want [oauth2.googleapis.com:443]", gotA)
+		}
+		if len(gotB) != 1 || gotB[0] != "oauth2.googleapis.com:443" {
+			t.Fatalf("proxyB CONNECT targets = %v, want [oauth2.googleapis.com:443]", gotB)
+		}
 	})
 }
