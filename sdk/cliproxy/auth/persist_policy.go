@@ -99,26 +99,39 @@ type CredentialTokens struct {
 }
 
 // credentialTokensFromMetadata reads the token pair from credential metadata.
-// Values are compared exactly as stored, so a missing or non-string field reads
-// as empty here, in credentialTokensFromJSON and in the PostgreSQL predicate.
+// Each token is read from its snake_case key, falling back to the legacy
+// camelCase key (refreshToken, accessToken) the Claude executor still accepts
+// when the snake_case value is missing or empty; a refresh writes the snake_case
+// keys and leaves the legacy ones behind, so the snake_case value must win.
+// Values are compared exactly as stored, untrimmed, and a missing field reads as
+// empty here, in credentialTokensFromJSON and in the PostgreSQL predicate.
 func credentialTokensFromMetadata(metadata map[string]any) CredentialTokens {
-	tokens := CredentialTokens{}
-	if value, ok := metadata["refresh_token"].(string); ok {
-		tokens.RefreshToken = value
+	read := func(key, legacyKey string) string {
+		if value, _ := metadata[key].(string); value != "" {
+			return value
+		}
+		value, _ := metadata[legacyKey].(string)
+		return value
 	}
-	if value, ok := metadata["access_token"].(string); ok {
-		tokens.AccessToken = value
+	return CredentialTokens{
+		RefreshToken: read("refresh_token", "refreshToken"),
+		AccessToken:  read("access_token", "accessToken"),
 	}
-	return tokens
 }
 
 // credentialTokensFromJSON reads the token pair from a stored credential record
 // with the same rules as credentialTokensFromMetadata.
 func credentialTokensFromJSON(stored []byte) CredentialTokens {
 	doc := ojson.ParseBytes(stored)
+	read := func(key, legacyKey string) string {
+		if value := doc.Get(key).String(); value != "" {
+			return value
+		}
+		return doc.Get(legacyKey).String()
+	}
 	return CredentialTokens{
-		RefreshToken: doc.Get("refresh_token").String(),
-		AccessToken:  doc.Get("access_token").String(),
+		RefreshToken: read("refresh_token", "refreshToken"),
+		AccessToken:  read("access_token", "accessToken"),
 	}
 }
 

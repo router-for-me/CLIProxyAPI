@@ -111,3 +111,33 @@ func TestPostgresSkipsStaleAccessTokenWrite(t *testing.T) {
 		t.Fatalf("stale write replaced the stored access_token with %q", got)
 	}
 }
+
+func TestPostgresResolvesLegacyClaudeTokenKeys(t *testing.T) {
+	store, ctx := newStaleWritePostgresStore(t)
+	legacy := staleWriteClaudeAuth("")
+	delete(legacy.Metadata, "refresh_token")
+	delete(legacy.Metadata, "access_token")
+	legacy.Metadata["refreshToken"] = "refresh-0"
+	legacy.Metadata["accessToken"] = "access"
+	if _, errSave := store.Save(ctx, legacy); errSave != nil {
+		t.Fatal(errSave)
+	}
+	legacy.Metadata["account_uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), legacy); errSave != nil {
+		t.Fatalf("write expecting the stored legacy-keyed tokens: %v", errSave)
+	}
+	// A refresh writes the snake_case keys and leaves the legacy ones behind.
+	rotated := staleWriteClaudeAuth("refresh-1")
+	rotated.Metadata["refreshToken"] = "refresh-0"
+	rotated.Metadata["accessToken"] = "access"
+	rotated.Metadata["access_token"] = "access-1"
+	if _, errSave := store.Save(ctx, rotated); errSave != nil {
+		t.Fatal(errSave)
+	}
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), legacy); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
+		t.Fatalf("stale legacy-keyed write: error=%v, want ErrStaleCredentialWrite", errSave)
+	}
+	if got := storedPostgresDocument(t, ctx, store).Get("refresh_token").String(); got != "refresh-1" {
+		t.Fatalf("stale write replaced the stored refresh_token with %q", got)
+	}
+}
