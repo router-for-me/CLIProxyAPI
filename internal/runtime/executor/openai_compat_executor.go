@@ -444,6 +444,99 @@ func openAICompatRawResolveModel(payload []byte, baseModel string) []byte {
 	return doc.Bytes()
 }
 
+// openAICompatRawPayload prepares the body for a declared upstream path. The
+// top-level model alias is resolved to the upstream model id, then the operator's
+// payload rules run exactly once on the final body - the same ordering the
+// translated paths use. Multipart bodies cannot be described by payload rules,
+// so only their "model" form field is rewritten.
+func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel, endpoint string) []byte {
+	original := req.Payload
+	contentType := opts.Headers.Get("Content-Type")
+	if openAICompatIsMultipart(contentType) {
+		if rewritten, ok := openAICompatResolveMultipartModel(original, contentType, baseModel); ok {
+			return rewritten
+		}
+		return original
+	}
+	payload := openAICompatRawResolveModel(original, baseModel)
+	trimmed := bytes.TrimLeft(payload, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return payload
+	}
+	doc := ojson.NewDoc(payload)
+	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
+	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai", "openai", "", doc, original, requestedModel, endpoint, opts.Headers)
+	return doc.Bytes()
+}
+
+// openAICompatIsMultipart reports whether contentType describes a multipart body.
+func openAICompatIsMultipart(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "multipart/")
+}
+
+// openAICompatResolveMultipartModel rewrites the "model" form field of a
+// multipart body so a route that declares a multipart endpoint receives the
+// upstream model id instead of the client-facing alias. The boundary is kept.
+func openAICompatResolveMultipartModel(payload []byte, contentType, baseModel string) ([]byte, bool) {
+	baseModel = strings.TrimSpace(baseModel)
+	if baseModel == "" || len(payload) == 0 {
+		return payload, false
+	}
+	mediaType, params, errParse := mime.ParseMediaType(contentType)
+	if errParse != nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "multipart/") {
+		return payload, false
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return payload, false
+	}
+	reader := multipart.NewReader(bytes.NewReader(payload), boundary)
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if errBoundary := writer.SetBoundary(boundary); errBoundary != nil {
+		return payload, false
+	}
+	changed := false
+	for {
+		part, errNext := reader.NextPart()
+		if errNext == io.EOF {
+			break
+		}
+		if errNext != nil {
+			return payload, false
+		}
+		raw, errRead := io.ReadAll(part)
+		_ = part.Close()
+		if errRead != nil {
+			return payload, false
+		}
+		header := part.Header
+		if part.FormName() == "model" {
+			raw = []byte(baseModel)
+			changed = true
+			header.Del("Content-Length")
+		}
+		dst, errCreate := writer.CreatePart(header)
+		if errCreate != nil {
+			return payload, false
+		}
+		if _, errWrite := dst.Write(raw); errWrite != nil {
+			return payload, false
+		}
+	}
+	if errClose := writer.Close(); errClose != nil {
+		return payload, false
+	}
+	if !changed {
+		return payload, false
+	}
+	return buf.Bytes(), true
+}
+
 // executeRawEndpoint proxies a caller-supplied upstream path verbatim: the
 // payload is sent unchanged apart from resolving the top-level model alias to
 // the upstream model id, and the upstream response is returned unchanged. No
@@ -460,7 +553,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
-	payload := openAICompatRawResolveModel(req.Payload, baseModel)
+	payload := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
 
 	url := strings.TrimSuffix(baseURL, "/") + endpoint
 	if errURL := verifyOpenAICompatRawURL(baseURL, url); errURL != nil {
@@ -533,6 +626,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
+	reporter.ObserveResponseModel(body)
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 	reporter.EnsurePublished(ctx)
 	resp = cliproxyexecutor.Response{Payload: body, Headers: httpResp.Header.Clone()}
