@@ -194,6 +194,15 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Claude.ServerSideFallback != newCfg.Claude.ServerSideFallback {
 		changes = append(changes, fmt.Sprintf("claude.server-side-fallback: %t -> %t", oldCfg.Claude.ServerSideFallback, newCfg.Claude.ServerSideFallback))
 	}
+	if strings.TrimSpace(oldCfg.Claude.Cloak.Entrypoint) != strings.TrimSpace(newCfg.Claude.Cloak.Entrypoint) {
+		changes = append(changes, fmt.Sprintf("claude.cloak.entrypoint: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.Entrypoint), displayOptionalValue(newCfg.Claude.Cloak.Entrypoint)))
+	}
+	if oldCfg.Claude.Cloak.SystemPromptPrefix != newCfg.Claude.Cloak.SystemPromptPrefix {
+		changes = append(changes, fmt.Sprintf("claude.cloak.system-prompt-prefix: %d bytes -> %d bytes", len(oldCfg.Claude.Cloak.SystemPromptPrefix), len(newCfg.Claude.Cloak.SystemPromptPrefix)))
+	}
+	if strings.TrimSpace(oldCfg.Claude.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(newCfg.Claude.Cloak.SystemPromptPrefixFile) {
+		changes = append(changes, fmt.Sprintf("claude.cloak.system-prompt-prefix-file: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.SystemPromptPrefixFile), displayOptionalValue(newCfg.Claude.Cloak.SystemPromptPrefixFile)))
+	}
 	if oldCfg.XAI.InjectXSearch != newCfg.XAI.InjectXSearch {
 		changes = append(changes, fmt.Sprintf("xai.inject-x-search: %t -> %t", oldCfg.XAI.InjectXSearch, newCfg.XAI.InjectXSearch))
 	}
@@ -379,6 +388,15 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 					changes = append(changes, fmt.Sprintf("claude[%d].cloak.sensitive-patterns-replace: %d -> %d", i, len(o.Cloak.SensitivePatternsReplace), len(n.Cloak.SensitivePatternsReplace)))
 				}
 				changes = appendOptionalBoolChange(changes, fmt.Sprintf("claude[%d].cloak.cache-user-id", i), o.Cloak.CacheUserID, n.Cloak.CacheUserID)
+				if strings.TrimSpace(o.Cloak.Entrypoint) != strings.TrimSpace(n.Cloak.Entrypoint) {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.entrypoint: %s -> %s", i, displayOptionalValue(o.Cloak.Entrypoint), displayOptionalValue(n.Cloak.Entrypoint)))
+				}
+				if o.Cloak.SystemPromptPrefix != n.Cloak.SystemPromptPrefix {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.system-prompt-prefix: %d bytes -> %d bytes", i, len(o.Cloak.SystemPromptPrefix), len(n.Cloak.SystemPromptPrefix)))
+				}
+				if strings.TrimSpace(o.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(n.Cloak.SystemPromptPrefixFile) {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.system-prompt-prefix-file: %s -> %s", i, displayOptionalValue(o.Cloak.SystemPromptPrefixFile), displayOptionalValue(n.Cloak.SystemPromptPrefixFile)))
+				}
 			}
 		}
 	}

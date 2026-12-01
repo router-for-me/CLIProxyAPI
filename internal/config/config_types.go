@@ -141,6 +141,24 @@ type ClaudeConfig struct {
 	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
 	// Nil defaults to true to match native Claude Code.
 	OAuthIncludeCreateAPIKey *bool `yaml:"oauth-include-create-api-key,omitempty" json:"oauth-include-create-api-key,omitempty"`
+	// Cloak configures provider-wide defaults for cloaked Claude requests
+	// (such as entrypoint flavor and optional top-level system-prompt prefix).
+	// Per-credential auth attributes and per-key cloak blocks override these values.
+	Cloak ClaudeCloakDefaults `yaml:"cloak,omitempty" json:"cloak,omitempty"`
+}
+
+// ClaudeCloakDefaults holds shared opt-in cloak defaults under upstream.claude.cloak.
+type ClaudeCloakDefaults struct {
+	// Entrypoint selects the cloaked Claude Code flavor: "cli" (default) or "sdk-cli".
+	// Switching this keeps the identity prompt, cc_entrypoint billing tag, User-Agent suffix,
+	// and entrypoint-specific Anthropic-Beta headers aligned.
+	Entrypoint string `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	// SystemPromptPrefix supplies optional extra top-level system text block(s) inserted
+	// after the billing and identity blocks on cloaked requests.
+	SystemPromptPrefix string `yaml:"system-prompt-prefix,omitempty" json:"system-prompt-prefix,omitempty"`
+	// SystemPromptPrefixFile loads optional extra top-level system text block(s) from a file
+	// when SystemPromptPrefix is empty.
+	SystemPromptPrefixFile string `yaml:"system-prompt-prefix-file,omitempty" json:"system-prompt-prefix-file,omitempty"`
 }
 
 // OAuthIncludeCreateAPIKeyEnabled reports whether Claude OAuth authorization
@@ -837,6 +855,18 @@ type CloakConfig struct {
 	// CacheUserID controls whether Claude user_id values are cached per API key.
 	// When false, a fresh random user_id is generated for every request.
 	CacheUserID *bool `yaml:"cache-user-id,omitempty" json:"cache-user-id,omitempty"`
+
+	// Entrypoint selects the cloaked Claude Code flavor: "cli" (default) or "sdk-cli".
+	// Overrides upstream.claude.cloak.entrypoint for this credential.
+	Entrypoint string `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+
+	// SystemPromptPrefix supplies optional extra top-level system text block(s) inserted
+	// after the billing and identity blocks on cloaked requests.
+	SystemPromptPrefix string `yaml:"system-prompt-prefix,omitempty" json:"system-prompt-prefix,omitempty"`
+
+	// SystemPromptPrefixFile loads optional extra top-level system text block(s) from a file
+	// when SystemPromptPrefix is empty.
+	SystemPromptPrefixFile string `yaml:"system-prompt-prefix-file,omitempty" json:"system-prompt-prefix-file,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,

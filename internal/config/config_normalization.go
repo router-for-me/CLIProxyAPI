@@ -47,6 +47,23 @@ func (cfg *Config) NormalizeClaudeConfig() {
 		days := DefaultClaudeSessionDatePinDays
 		cfg.Claude.SessionDatePinDays = &days
 	}
+	normalizeClaudeCloakOptions(&cfg.Claude.Cloak.Entrypoint, &cfg.Claude.Cloak.SystemPromptPrefix, &cfg.Claude.Cloak.SystemPromptPrefixFile)
+}
+
+func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPrefixFile *string) {
+	if entrypoint != nil {
+		if normalized, ok := NormalizeClaudeCloakEntrypoint(*entrypoint); ok {
+			*entrypoint = normalized
+		} else {
+			*entrypoint = strings.TrimSpace(*entrypoint)
+		}
+	}
+	if systemPromptPrefix != nil && strings.TrimSpace(*systemPromptPrefix) == "" {
+		*systemPromptPrefix = ""
+	}
+	if systemPromptPrefixFile != nil {
+		*systemPromptPrefixFile = strings.TrimSpace(*systemPromptPrefixFile)
+	}
 }
 
 // SanitizeCodexHeaderDefaults trims surrounding whitespace from the
@@ -570,6 +587,7 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	}
 	cloak.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cloak.SensitiveWordsReplace)
 	cloak.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cloak.SensitivePatternsReplace)
+	normalizeClaudeCloakOptions(&cloak.Entrypoint, &cloak.SystemPromptPrefix, &cloak.SystemPromptPrefixFile)
 	return cloak
 }
 
