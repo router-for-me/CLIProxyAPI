@@ -292,8 +292,11 @@ type AntigravityConfig struct {
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
-	// RateLimit paces client-driven upstream requests per Antigravity credential.
-	// Zero (default) disables pacing. Background and control-plane calls (OAuth
+	// RateLimit paces client requests per Antigravity credential: each Execute,
+	// ExecuteStream, CountTokens or HttpRequest call takes one permit when it
+	// starts; retries, continuation legs and redirects inside it take none, while
+	// conductor request-retry rounds and failover re-enter and take a new one. Zero
+	// (default) disables pacing. Background and control-plane calls (OAuth
 	// refresh, credits query, model discovery, loadCodeAssist) are not paced.
 	// The budget is enforced inside this process; runtimes that share credentials
 	// through CLIProxyAPIHome each apply it independently.
@@ -317,11 +320,12 @@ type AntigravityConfig struct {
 	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
 }
 
-// AntigravityRateLimitConfig paces per-credential outbound requests.
+// AntigravityRateLimitConfig paces client requests per Antigravity credential
+// (one permit per executor call; upstream sends inside a call are not counted).
 type AntigravityRateLimitConfig struct {
-	// RPM is the sustained requests per minute allowed per Antigravity credential.
-	// Zero or negative disables pacing. Sends above the rate wait (honoring context
-	// cancellation) instead of failing.
+	// RPM is the sustained client requests per minute allowed per Antigravity
+	// credential. Zero or negative disables pacing. Requests above the rate wait
+	// (honoring context cancellation) instead of failing.
 	RPM int `yaml:"rpm,omitempty" json:"rpm,omitempty"`
 }
 

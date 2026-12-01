@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 )
@@ -323,108 +322,6 @@ func TestAntigravityNewV1InternalSchemaFieldsPreserved(t *testing.T) {
 	}
 	if got := ojson.GetBytes(out, "request.preambleConfig.mode").String(); got != "SHARED" {
 		t.Fatalf("preambleConfig lost: %s", out)
-	}
-}
-
-func TestAntigravityGroundingRewriteURIDrawsFromPacingBudget(t *testing.T) {
-	const redirectURL = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/pace-token"
-	var sends atomic.Int32
-	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
-		sends.Add(1)
-		return nil, io.EOF
-	}))
-	cfg := &config.Config{}
-	cfg.Antigravity.RateLimit.RPM = 1
-	auth := &cliproxyauth.Auth{ID: "grounding-pace-auth", Provider: "antigravity"}
-
-	got := resolveAntigravityGroundingURLViaRewriteURI(ctx, cfg, auth, "https://example.invalid", "token", redirectURL)
-	if got != redirectURL {
-		t.Fatalf("failed rewrite must return the raw URL, got %q", got)
-	}
-	if sends.Load() != 1 {
-		t.Fatalf("rewriteUri sends = %d, want 1", sends.Load())
-	}
-	p := antigravityPacers.get(auth.ID, 1)
-	p.mu.Lock()
-	tokens := p.tokens
-	p.mu.Unlock()
-	if tokens >= 0.5 {
-		t.Fatalf("rewriteUri must consume a pacing token, bucket holds %v", tokens)
-	}
-}
-
-func TestAntigravityGroundingRewriteURIHonorsPostPaceGuard(t *testing.T) {
-	const redirectURL = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/guard-token"
-	var sends atomic.Int32
-	rt := groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
-		sends.Add(1)
-		return nil, io.EOF
-	})
-	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
-	ctx = WithAntigravityPostPaceGuard(ctx, func() (string, error) { return "", io.ErrClosedPipe })
-	cfg := &config.Config{}
-	cfg.Antigravity.RateLimit.RPM = 1
-	auth := &cliproxyauth.Auth{ID: "grounding-guard-auth", Provider: "antigravity"}
-
-	got := resolveAntigravityGroundingURLViaRewriteURI(ctx, cfg, auth, "https://example.invalid", "token", redirectURL)
-	if got != redirectURL {
-		t.Fatalf("guarded rewrite must return the raw URL, got %q", got)
-	}
-	if sends.Load() != 0 {
-		t.Fatalf("rewriteUri sends = %d, want 0 when the post-pace guard rejects", sends.Load())
-	}
-	p := antigravityPacers.get(auth.ID, 1)
-	p.mu.Lock()
-	tokens := p.tokens
-	p.mu.Unlock()
-	if tokens < 0.99 {
-		t.Fatalf("the permit must be refunded when the guard rejects, bucket holds %v", tokens)
-	}
-}
-
-func TestAntigravityGroundingRewriteURIUsesTokenRefreshedAfterWait(t *testing.T) {
-	const redirectURL = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/fresh-token"
-	var sawAuth atomic.Value
-	rt := groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
-		sawAuth.Store(req.Header.Get("Authorization"))
-		return nil, io.EOF
-	})
-	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
-	ctx = WithAntigravityPostPaceGuard(ctx, func() (string, error) { return "token-after-wait", nil })
-	cfg := &config.Config{}
-	cfg.Antigravity.RateLimit.RPM = 60
-	auth := &cliproxyauth.Auth{ID: "grounding-fresh-token-auth", Provider: "antigravity"}
-	_ = resolveAntigravityGroundingURLViaRewriteURI(ctx, cfg, auth, "https://example.invalid", "stale-token", redirectURL)
-	if got, _ := sawAuth.Load().(string); got != "Bearer token-after-wait" {
-		t.Fatalf("Authorization = %q, want the token revalidated after the pacing wait", got)
-	}
-}
-
-func TestWithAntigravityPacedRedirectsChargesEachHop(t *testing.T) {
-	const id = "paced-redirect-auth"
-	hops := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/start" {
-			hops++
-			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-	client := WithAntigravityPacedRedirects(srv.Client(), id, 60)
-	resp, errDo := client.Post(srv.URL+"/start", "application/json", strings.NewReader("{}"))
-	if errDo != nil {
-		t.Fatalf("Post() error = %v", errDo)
-	}
-	_ = resp.Body.Close()
-	p := antigravityPacers.get(id, 60)
-	p.mu.Lock()
-	tokens := p.tokens
-	p.mu.Unlock()
-	// rpm=60 starts with a burst of 10; the followed hop must consume one permit.
-	if hops != 1 || tokens > 9.5 {
-		t.Fatalf("hops=%d tokens=%v: the redirect hop must draw a pacing permit", hops, tokens)
 	}
 }
 

@@ -1331,12 +1331,16 @@ oauth:
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
       # rate-limit:                  # optional: per-credential request pacing (default off)
-      #   rpm: 0                      # max requests per minute per credential; 0 disables pacing. Each physical
-      #                               # client-driven send to Antigravity (Execute, ExecuteStream incl. retries, fallback
-      #                               # and continuation legs, CountTokens, HttpRequest) consumes one token and waits in
-      #                               # FIFO order when over the rate (a cancelled request leaves the queue). Requests
-      #                               # rejected locally (validation, TOS pause) never wait. NOT paced: background and
-      #                               # control-plane calls (OAuth refresh, credits query, model discovery, loadCodeAssist).
+      #   rpm: 0                      # max client requests per minute per credential; 0 disables pacing. Each client
+      #                               # request (Execute, ExecuteStream, CountTokens, HttpRequest) takes one permit when it
+      #                               # starts, before the token, model admission and payload are prepared, and waits in
+      #                               # FIFO order when over the rate (a cancelled request leaves the queue). Retries,
+      #                               # fallback, continuation legs, redirects and grounding rewrites inside that request
+      #                               # take no further permits, so upstream sends can exceed rpm for such requests.
+      #                               # Conductor request-retry rounds and failover re-enter the executor and take a new
+      #                               # permit on the credential they use. A
+      #                               # request already in a TOS pause never waits. NOT paced: background and control-plane
+      #                               # calls (OAuth refresh, credits query, model discovery, loadCodeAssist).
       #                               # The budget is per CPA process: runtimes sharing credentials through
       #                               # CLIProxyAPIHome each apply it independently (no distributed coordination).
       # Use credits as a last resort after free-tier Claude quota is exhausted.

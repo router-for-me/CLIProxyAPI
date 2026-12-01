@@ -90,37 +90,6 @@ func waitQueued(p *antigravityPacer, n int) {
 	}
 }
 
-func TestPacerRegistryDisabledAndSharedPerAuth(t *testing.T) {
-	r := newPacerRegistry(newFakePacerClock())
-	if r.get("a", 0) != nil || r.get("", 60) != nil {
-		t.Fatal("rpm<=0 or empty auth id must disable pacing")
-	}
-	a := r.get("a", 60)
-	if a == nil || a != r.get("a", 60) {
-		t.Fatal("same auth must share one pacer")
-	}
-	if r.get("b", 60) == a {
-		t.Fatal("different auth must get a different pacer")
-	}
-}
-
-func TestPacerRegistryRPMChangeResetsInPlace(t *testing.T) {
-	r := newPacerRegistry(newFakePacerClock())
-	a := r.get("a", 60)
-	for i := 1; i <= 5; i++ {
-		_ = r.get("a", 60+i)
-	}
-	if got := r.get("a", 120); got != a {
-		t.Fatal("rpm change must reuse the credential's pacer")
-	}
-	if len(r.pacers) != 1 {
-		t.Fatalf("registry size = %d, want 1", len(r.pacers))
-	}
-	if a.rpm != 120 || a.interval != 500*time.Millisecond || a.burst != 20 {
-		t.Fatalf("pacer not reconfigured: rpm=%d interval=%s burst=%v", a.rpm, a.interval, a.burst)
-	}
-}
-
 func TestPacerBurstThenRefill(t *testing.T) {
 	clock := newFakePacerClock()
 	p := newAntigravityPacer(clock, 60) // 1 token/s, burst 10
@@ -253,22 +222,6 @@ func TestPacerGrantedThenCancelledTokenIsReturned(t *testing.T) {
 	}
 }
 
-func TestPacerRPMChangeWithQueuedWaiter(t *testing.T) {
-	clock := newFakePacerClock()
-	r := newPacerRegistry(clock)
-	p := r.get("a", 1)
-	if err := p.acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	done := startAcquire(context.Background(), p)
-	waitQueued(p, 1)
-	r.get("a", 60) // interval drops to 1s; the pending timer is re-armed
-	clock.advance(time.Second)
-	if err := <-done; err != nil {
-		t.Fatalf("waiter must be served under the new rate: %v", err)
-	}
-}
-
 func TestPacerCancellationWinsWhenGrantAndCancelRace(t *testing.T) {
 	clock := newFakePacerClock()
 	p := newAntigravityPacer(clock, 1)
@@ -289,73 +242,138 @@ func TestPacerCancellationWinsWhenGrantAndCancelRace(t *testing.T) {
 	}
 }
 
+func TestPacerRegistryDisabledUntilRateIsSet(t *testing.T) {
+	r := newPacerRegistry(newFakePacerClock())
+	if r.get("a") != nil {
+		t.Fatal("a fresh registry must not pace")
+	}
+	r.SetRPM(60)
+	if r.get("") != nil {
+		t.Fatal("an empty credential id must not be paced")
+	}
+	a := r.get("a")
+	if a == nil || a != r.get("a") {
+		t.Fatal("same credential must share one pacer")
+	}
+	if r.get("b") == a {
+		t.Fatal("different credentials must get different pacers")
+	}
+	var nilRegistry *AntigravityPacerRegistry
+	if err := nilRegistry.Acquire(context.Background(), "a"); err != nil {
+		t.Fatalf("a nil registry must be a no-op, got %v", err)
+	}
+	nilRegistry.SetRPM(10)
+	nilRegistry.Refund("a")
+}
+
+func TestPacerRegistrySetRPMUpdatesInPlace(t *testing.T) {
+	r := newPacerRegistry(newFakePacerClock())
+	r.SetRPM(60)
+	a := r.get("a")
+	r.SetRPM(120)
+	if r.get("a") != a {
+		t.Fatal("a rate change must reuse the credential's pacer")
+	}
+	if a.rpm != 120 || a.interval != 500*time.Millisecond || a.burst != 20 {
+		t.Fatalf("pacer not reconfigured: rpm=%d interval=%s burst=%v", a.rpm, a.interval, a.burst)
+	}
+}
+
+func TestPacerRegistryRateChangeWithQueuedWaiter(t *testing.T) {
+	clock := newFakePacerClock()
+	r := newPacerRegistry(clock)
+	r.SetRPM(1)
+	p := r.get("a")
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := startAcquire(context.Background(), p)
+	waitQueued(p, 1)
+	r.SetRPM(60) // interval drops to 1s; the pending timer is re-armed
+	clock.advance(time.Second)
+	if err := <-done; err != nil {
+		t.Fatalf("waiter must be served under the new rate: %v", err)
+	}
+}
+
 func TestPacerRegistryDisableDrainsQueuedWaiters(t *testing.T) {
 	clock := newFakePacerClock()
 	r := newPacerRegistry(clock)
-	p := r.get("a", 1)
+	r.SetRPM(1)
+	p := r.get("a")
 	if err := p.acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	done := startAcquire(context.Background(), p)
 	waitQueued(p, 1)
-	// Pacing is disabled by a reload: the queued waiter must be released at once,
-	// without any clock advance, instead of waiting out the former rate.
-	r.applyAll(0)
+	// The owning service reloads with pacing off: the queued waiter is released at
+	// once, without any clock advance, instead of waiting out the former rate.
+	r.SetRPM(0)
 	if err := <-done; err != nil {
 		t.Fatalf("drained waiter must succeed, got %v", err)
 	}
-	if p.queueLen() != 0 {
-		t.Fatalf("queue length after drain = %d, want 0", p.queueLen())
+	if p.queueLen() != 0 || clock.liveTimers() != 0 {
+		t.Fatalf("drain must empty the queue and stop the timer: queue=%d timers=%d", p.queueLen(), clock.liveTimers())
 	}
-	if clock.liveTimers() != 0 {
-		t.Fatal("drain must stop the pending timer")
+	if r.get("a") != nil {
+		t.Fatal("a disabled registry must not pace new requests")
 	}
 }
 
-func TestPacerRefundReturnsTokenAndServesNextWaiter(t *testing.T) {
+func TestPacerRegistriesAreIndependent(t *testing.T) {
+	clock := newFakePacerClock()
+	serviceA := newPacerRegistry(clock)
+	serviceB := newPacerRegistry(clock)
+	serviceA.SetRPM(1)
+	p := serviceA.get("shared-id")
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := startAcquire(context.Background(), p)
+	waitQueued(p, 1)
+	// Another embedded service reloading with a different rate must not touch
+	// service A's queue, even for the same credential id.
+	serviceB.SetRPM(0)
+	serviceB.SetRPM(600)
+	if p.queueLen() != 1 {
+		t.Fatalf("another service's reload changed this queue: length %d", p.queueLen())
+	}
+	serviceA.SetRPM(0)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPacerRegistryRefundServesNextWaiter(t *testing.T) {
 	clock := newFakePacerClock()
 	r := newPacerRegistry(clock)
-	p := r.get("a", 1)
+	r.SetRPM(1)
+	p := r.get("a")
 	if err := p.acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	done := startAcquire(context.Background(), p)
 	waitQueued(p, 1)
-	r.refund("a")
+	r.Refund("a")
 	if err := <-done; err != nil {
-		t.Fatalf("refunded token must serve the queued waiter, got %v", err)
+		t.Fatalf("a refunded permit must serve the queued waiter, got %v", err)
 	}
-	r.refund("unknown") // no pacer for the credential: must be a no-op
+	r.Refund("unknown") // no pacer for the credential: must be a no-op
 }
 
-func TestPacerRegistryApplyAllUpdatesRate(t *testing.T) {
-	r := newPacerRegistry(newFakePacerClock())
-	a := r.get("a", 60)
-	r.applyAll(120)
-	if a.rpm != 120 {
-		t.Fatalf("reload must update existing pacers in place, rpm = %d", a.rpm)
-	}
-}
-
-func TestAcquireWithDisabledRateDoesNotDrainEnabledPacer(t *testing.T) {
-	const id = "stale-disabled-caller"
-	p := antigravityPacers.get(id, 1)
-	t.Cleanup(p.drain)
-	if err := p.acquire(context.Background()); err != nil {
+func TestPacerRegistryAcquireHonorsCancellation(t *testing.T) {
+	clock := newFakePacerClock()
+	r := newPacerRegistry(clock)
+	r.SetRPM(1)
+	if err := r.Acquire(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	done := startAcquire(context.Background(), p)
-	waitQueued(p, 1)
-	// A request still running on a replaced zero-RPM executor must not release the
-	// queue built under the newly enabled limit.
-	if err := AcquireAntigravityPace(context.Background(), id, 0); err != nil {
-		t.Fatalf("disabled acquire must be a no-op, got %v", err)
-	}
-	if p.queueLen() != 1 {
-		t.Fatalf("queue length = %d, want 1: a stale disabled caller drained the pacer", p.queueLen())
-	}
-	p.drain()
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- r.Acquire(ctx, "a") }()
+	waitQueued(r.get("a"), 1)
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Acquire() = %v, want context.Canceled", err)
 	}
 }

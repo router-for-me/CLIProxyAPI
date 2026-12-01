@@ -59,10 +59,13 @@ type AntigravityExecutor struct {
 	lastWordsKey  string
 	cachedMatcher *helps.SensitiveWordMatcher
 
-	// paceAcquire overrides the pacing hook in tests; nil uses the shared pacer.
-	paceAcquire func(ctx context.Context, authID string, rpm int) error
 	// unaryMaxResponseBytes overrides antigravityUnaryMaxResponseBytes when > 0 (used in tests).
 	unaryMaxResponseBytes int64
+
+	// pacing is the owning service's per-credential request pacer (nil disables
+	// pacing). paceAcquire overrides the acquisition in tests.
+	pacing      *helps.AntigravityPacerRegistry
+	paceAcquire func(ctx context.Context, authID string) error
 }
 
 // NewAntigravityExecutor creates a new Antigravity executor instance.
@@ -73,15 +76,42 @@ type AntigravityExecutor struct {
 // Returns:
 //   - *AntigravityExecutor: A new Antigravity executor instance
 func NewAntigravityExecutor(cfg *config.Config) *AntigravityExecutor {
-	// A new executor is built for each (re)loaded configuration, so this is where
-	// existing per-credential pacers learn the new rate (or are drained when
-	// pacing is turned off).
-	rpm := 0
-	if cfg != nil {
-		rpm = cfg.Antigravity.RateLimit.RPM
-	}
-	helps.ApplyAntigravityPacingConfig(rpm)
 	return &AntigravityExecutor{cfg: cfg}
+}
+
+// WithPacing attaches the owning service's request pacer and returns the
+// executor. The service applies antigravity.rate-limit.rpm to the registry on
+// each configuration load; the executor only acquires from it.
+func (e *AntigravityExecutor) WithPacing(registry *helps.AntigravityPacerRegistry) *AntigravityExecutor {
+	if e != nil {
+		e.pacing = registry
+	}
+	return e
+}
+
+// paceAntigravityRequest takes one pacing permit for a client request before any
+// request preparation, so the token, model admission and payload are all built
+// after the wait from current state. Retries, continuation legs and redirects
+// inside the same request do not take further permits. A pool-wide TOS pause
+// armed while the request waited stops it and returns the unused permit.
+func (e *AntigravityExecutor) paceAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth) error {
+	if e == nil || auth == nil {
+		return nil
+	}
+	acquire := e.pacing.Acquire
+	if e.paceAcquire != nil {
+		acquire = e.paceAcquire
+	} else if e.pacing == nil {
+		return nil
+	}
+	if errPace := acquire(ctx, auth.ID); errPace != nil {
+		return errPace
+	}
+	if antigravityInTOSPause(e.cfg, auth) {
+		e.pacing.Refund(auth.ID)
+		return newAntigravityTOSPauseStatusErr()
+	}
+	return nil
 }
 
 func (e *AntigravityExecutor) getSensitiveWordMatcher() *helps.SensitiveWordMatcher {
@@ -1070,21 +1100,6 @@ func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context,
 	if !shouldResolveAntigravityWebSearchGroundingURLs(from, originalRequestRawJSON, requestRawJSON) {
 		return responseRawJSON
 	}
-	// Rewrite calls are paced too; a TOS pause armed while one waits must stop it,
-	// and the bearer captured before generation is revalidated after the wait.
-	if e.pacingEnabled() {
-		ctx = helps.WithAntigravityPostPaceGuard(ctx, func() (string, error) {
-			if antigravityInTOSPause(e.cfg, auth) {
-				return "", newAntigravityTOSPauseStatusErr()
-			}
-			// The bearer was captured before generation; revalidate it after the wait.
-			token, _, errToken := e.ensureAccessToken(ctx, auth)
-			if errToken != nil {
-				return "", errToken
-			}
-			return token, nil
-		})
-	}
 	return helps.ResolveAntigravityGroundingURLsWithToken(ctx, e.cfg, auth, baseURL, accessToken, responseRawJSON)
 }
 
@@ -1168,13 +1183,8 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if antigravityInTOSPause(e.cfg, auth) {
 		return nil, newAntigravityTOSPauseStatusErr()
 	}
-	// Pace before the access token is prepared: a queued request must not carry a
-	// token that expired while it waited, and HttpRequest has no 401 refresh retry.
-	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
+	if errPace := e.paceAntigravityRequest(ctx, auth); errPace != nil {
 		return nil, errPace
-	}
-	if errRecheck := e.recheckAfterAntigravityPace(ctx, auth, "", false); errRecheck != nil {
-		return nil, errRecheck
 	}
 	httpReq := req.WithContext(ctx)
 
@@ -1200,10 +1210,6 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	// Inject Authorization: Bearer <token> and adopt any refreshed/newer auth snapshot.
 	effectiveAuth, errPrepare := e.prepareRequestWithAuth(httpReq, auth)
 	if errPrepare != nil {
-		// Nothing was sent: give the permit back.
-		if auth != nil && e.cfg != nil && e.cfg.Antigravity.RateLimit.RPM > 0 {
-			helps.RefundAntigravityPace(auth.ID)
-		}
 		return nil, errPrepare
 	}
 	if effectiveAuth != nil {
@@ -1230,7 +1236,6 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
-	httpClient = e.withPacedRedirects(httpClient, auth)
 	return httpClient.Do(httpReq)
 }
 
@@ -1336,3 +1341,11 @@ func antigravityRedirectOriginPort(u *url.URL) string {
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *AntigravityExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// PacingRegistry returns the request pacer attached with WithPacing, or nil.
+func (e *AntigravityExecutor) PacingRegistry() *helps.AntigravityPacerRegistry {
+	if e == nil {
+		return nil
+	}
+	return e.pacing
+}

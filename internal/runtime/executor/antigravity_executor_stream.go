@@ -40,6 +40,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if antigravityInTOSPause(e.cfg, auth) {
 		return nil, newAntigravityTOSPauseStatusErr()
 	}
+	// One pacing permit per client request (see Execute).
+	if errPace := e.paceAntigravityRequest(ctx, auth); errPace != nil {
+		return nil, errPace
+	}
 	ctx = context.WithValue(ctx, "alt", "")
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
@@ -147,7 +151,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			}
 		}
 		var errDo error
-		httpResp, errDo = e.doPacedAntigravity(ctx, auth, selection.ID, tracedClient, attemptReq)
+		httpResp, errDo = tracedClient.Do(attemptReq)
 		if errDo != nil {
 			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
@@ -470,7 +474,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return false
 				}
-				nextResp, errDo := e.doPacedAntigravity(ctx, auth, selection.ID, tracedClient, nextReq)
+				nextResp, errDo := tracedClient.Do(nextReq)
 				if errDo != nil {
 					if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 						backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, nil)

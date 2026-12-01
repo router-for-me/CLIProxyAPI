@@ -2,8 +2,6 @@ package helps
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"sync"
 	"time"
 )
@@ -26,47 +24,46 @@ func (realPacerClock) AfterFunc(d time.Duration, f func()) pacerTimer {
 	return time.AfterFunc(d, f)
 }
 
-// antigravityPacers holds one pacer per credential ID. The configured rpm lives
-// inside the pacer and is updated in place when it changes, so config reloads
-// never accumulate one limiter per (credential, rpm). Entries are a few words
-// each and bounded by the number of credentials that were ever paced, so they
-// are not released on credential removal.
-var antigravityPacers = newPacerRegistry(realPacerClock{})
-
-type pacerRegistry struct {
+// AntigravityPacerRegistry holds one FIFO token bucket per credential for
+// antigravity.rate-limit.rpm. A registry is owned by one service: only that
+// service's configuration (re)load writes the rate (SetRPM), and the request path
+// only reads it (Acquire). A request still running on a replaced executor
+// therefore cannot restore a retired rate, and two embedded services never touch
+// each other's queues. Entries are a few words each and bounded by the number of
+// credentials that were ever paced, so they are not released on removal.
+type AntigravityPacerRegistry struct {
 	mu     sync.Mutex
 	clock  pacerClock
+	rpm    int
 	pacers map[string]*antigravityPacer
 }
 
-func newPacerRegistry(clock pacerClock) *pacerRegistry {
-	return &pacerRegistry{clock: clock, pacers: make(map[string]*antigravityPacer)}
+// NewAntigravityPacerRegistry returns an empty registry with pacing disabled
+// until SetRPM is called with a positive rate.
+func NewAntigravityPacerRegistry() *AntigravityPacerRegistry {
+	return newPacerRegistry(realPacerClock{})
 }
 
-// get returns the pacer for authID configured for rpm, or nil when pacing is
-// disabled (rpm <= 0 or empty authID).
-func (r *pacerRegistry) get(authID string, rpm int) *antigravityPacer {
-	if rpm <= 0 || authID == "" {
-		return nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	p, ok := r.pacers[authID]
-	if !ok {
-		p = newAntigravityPacer(r.clock, rpm)
-		r.pacers[authID] = p
-		return p
-	}
-	p.setRPM(rpm)
-	return p
+func newPacerRegistry(clock pacerClock) *AntigravityPacerRegistry {
+	return &AntigravityPacerRegistry{clock: clock, pacers: make(map[string]*antigravityPacer)}
 }
 
-// applyAll applies a reloaded rpm to every existing pacer: a positive rpm updates
-// each pacer in place, and rpm <= 0 drains them so no waiter stays queued at the
-// former rate. Only the reload owner calls it, so a request still running on a
-// replaced executor can never drain pacers created under the new configuration.
-func (r *pacerRegistry) applyAll(rpm int) {
+// SetRPM applies a (re)loaded rate. A positive rpm updates every existing pacer
+// in place (queued waiters continue under the new rate); rpm <= 0 disables
+// pacing and drains every queue so no request stays waiting at the former rate.
+func (r *AntigravityPacerRegistry) SetRPM(rpm int) {
+	if r == nil {
+		return
+	}
+	if rpm < 0 {
+		rpm = 0
+	}
 	r.mu.Lock()
+	if r.rpm == rpm {
+		r.mu.Unlock()
+		return
+	}
+	r.rpm = rpm
 	pacers := make([]*antigravityPacer, 0, len(r.pacers))
 	for _, p := range r.pacers {
 		pacers = append(pacers, p)
@@ -81,9 +78,44 @@ func (r *pacerRegistry) applyAll(rpm int) {
 	}
 }
 
-// refund returns one token to the pacer of authID, if any.
-func (r *pacerRegistry) refund(authID string) {
-	if authID == "" {
+// get returns the pacer for authID at the registry's current rate, or nil when
+// pacing is disabled or authID is empty. It never changes the rate.
+func (r *AntigravityPacerRegistry) get(authID string) *antigravityPacer {
+	if r == nil || authID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rpm <= 0 {
+		return nil
+	}
+	p, ok := r.pacers[authID]
+	if !ok {
+		p = newAntigravityPacer(r.clock, r.rpm)
+		r.pacers[authID] = p
+	}
+	return p
+}
+
+// Acquire blocks until the credential's budget allows one more client request,
+// honoring context cancellation. It is a no-op when the registry is nil, pacing
+// is disabled or authID is empty. The only error it returns is ctx.Err(), which
+// callers treat as request-scoped rather than a credential failure.
+func (r *AntigravityPacerRegistry) Acquire(ctx context.Context, authID string) error {
+	p := r.get(authID)
+	if p == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.acquire(ctx)
+}
+
+// Refund returns one unused permit for authID, for a request that acquired a
+// permit and was then rejected locally before any upstream send.
+func (r *AntigravityPacerRegistry) Refund(authID string) {
+	if r == nil || authID == "" {
 		return
 	}
 	r.mu.Lock()
@@ -299,82 +331,4 @@ func (p *antigravityPacer) waitGranted(ctx context.Context, w *pacerWaiter) erro
 		p.cancelWaiter(w)
 		return ctx.Err()
 	}
-}
-
-// AcquireAntigravityPace blocks until the credential's request budget allows one
-// more client-driven upstream send, honoring context cancellation. It is a no-op
-// when pacing is disabled (rpm <= 0) or authID is empty. The only error it can
-// return is ctx.Err(), which callers treat as request-scoped rather than a
-// credential failure.
-func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
-	if rpm <= 0 {
-		return nil
-	}
-	p := antigravityPacers.get(authID, rpm)
-	if p == nil {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return p.acquire(ctx)
-}
-
-// RefundAntigravityPace returns one token to the credential's pacer. It is used
-// when a request that already acquired a token is rejected locally before any
-// upstream send, so it does not consume budget.
-func RefundAntigravityPace(authID string) {
-	antigravityPacers.refund(authID)
-}
-
-type antigravityPostPaceGuardKey struct{}
-
-// WithAntigravityPostPaceGuard attaches a check that paced sends outside the
-// executor's own choke point (for example grounding rewrite calls) run right
-// after their permit is granted, to catch state that changed while queued: a
-// non-nil error (such as a pool-wide TOS pause) cancels the send, and a non-empty
-// token replaces a bearer token that may have expired during the wait.
-func WithAntigravityPostPaceGuard(ctx context.Context, guard func() (string, error)) context.Context {
-	if guard == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, antigravityPostPaceGuardKey{}, guard)
-}
-
-func runAntigravityPostPaceGuard(ctx context.Context) (string, error) {
-	if guard, ok := ctx.Value(antigravityPostPaceGuardKey{}).(func() (string, error)); ok && guard != nil {
-		return guard()
-	}
-	return "", nil
-}
-
-// ApplyAntigravityPacingConfig propagates a (re)loaded rate to all existing
-// per-credential pacers. It is called by the configuration owner when a new
-// executor is built, never from the request path.
-func ApplyAntigravityPacingConfig(rpm int) {
-	antigravityPacers.applyAll(rpm)
-}
-
-// WithAntigravityPacedRedirects returns a copy of client whose redirect hook
-// acquires one pacing permit per followed hop, because http.Client replays the
-// request for same-origin 307/308 redirects and each hop is a physical send.
-func WithAntigravityPacedRedirects(client *http.Client, authID string, rpm int) *http.Client {
-	if client == nil || rpm <= 0 || authID == "" {
-		return client
-	}
-	copied := *client
-	previous := copied.CheckRedirect
-	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if errPace := AcquireAntigravityPace(req.Context(), authID, rpm); errPace != nil {
-			return errPace
-		}
-		if previous != nil {
-			return previous(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	return &copied
 }

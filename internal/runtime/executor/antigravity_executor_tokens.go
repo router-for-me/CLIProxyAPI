@@ -32,6 +32,9 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	if antigravityInTOSPause(e.cfg, auth) {
 		return cliproxyexecutor.Response{}, newAntigravityTOSPauseStatusErr()
 	}
+	if errPace := e.paceAntigravityRequest(ctx, auth); errPace != nil {
+		return cliproxyexecutor.Response{}, errPace
+	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("antigravity")
@@ -145,34 +148,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	})
 
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
-	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errPace)
-		return cliproxyexecutor.Response{}, errPace
-	}
-	if errRecheck := e.recheckAfterAntigravityPace(ctx, auth, selection.ID, true); errRecheck != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errRecheck)
-		return cliproxyexecutor.Response{}, errRecheck
-	}
-	if e.cfg != nil && e.cfg.Antigravity.RateLimit.RPM > 0 {
-		// The token was prepared before the pacing wait; revalidate it so a long
-		// queue does not send an expired bearer token.
-		freshToken, freshAuth, errToken := e.ensureAccessToken(ctx, auth)
-		if errToken != nil || strings.TrimSpace(freshToken) == "" {
-			if auth != nil {
-				helps.RefundAntigravityPace(auth.ID)
-			}
-			if errToken == nil {
-				errToken = statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
-			}
-			helps.RecordAPIResponseError(ctx, e.cfg, errToken)
-			return cliproxyexecutor.Response{}, errToken
-		}
-		if freshAuth != nil {
-			auth = freshAuth
-		}
-		httpReq.Header.Set("Authorization", "Bearer "+freshToken)
-	}
-	httpResp, errDo := e.withPacedRedirects(helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens"), auth).Do(httpReq)
+	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens").Do(httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return cliproxyexecutor.Response{}, errDo

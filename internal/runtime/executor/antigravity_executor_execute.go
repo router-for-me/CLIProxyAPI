@@ -205,6 +205,11 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	if antigravityInTOSPause(e.cfg, auth) {
 		return resp, newAntigravityTOSPauseStatusErr()
 	}
+	// One pacing permit per client request, taken after compaction delegation
+	// (the delegated Execute paces itself) and before any preparation.
+	if errPace := e.paceAntigravityRequest(ctx, auth); errPace != nil {
+		return resp, errPace
+	}
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := helps.IsAntigravityAnthropicModel(baseModel)
@@ -381,7 +386,7 @@ unaryLegLoop:
 				}
 			}
 			var errDo error
-			httpResp, errDo = e.doPacedAntigravity(ctx, auth, selection.ID, tracedClient, attemptReq)
+			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
@@ -1029,7 +1034,7 @@ claudeLegLoop:
 				}
 			}
 			var errDo error
-			httpResp, errDo = e.doPacedAntigravity(ctx, auth, selection.ID, tracedClient, attemptReq)
+			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)

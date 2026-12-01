@@ -8,6 +8,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -396,7 +397,7 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		}
 		return
 	case "antigravity":
-		s.registerExecutor(executor.NewAntigravityExecutor(cfg))
+		s.registerExecutor(executor.NewAntigravityExecutor(cfg).WithPacing(s.antigravityPacerRegistry(cfg)))
 	case "claude":
 		if existing, found := s.ownedExecutor("claude"); found {
 			if previous, ok := existing.(*executor.ClaudeExecutor); ok {
@@ -779,4 +780,20 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 		return true, s.registerResolvedModelsForAuthFenced(activeAuth, publicationFence, providerKey, applyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix))
 	}
 	return true, s.unregisterModelsForAuthFenced(activeAuth, publicationFence)
+}
+
+// antigravityPacerRegistry returns this service's Antigravity request pacer and
+// applies the loaded antigravity.rate-limit.rpm to it. The registry lives as long
+// as the service, so per-credential buckets survive executor replacement on
+// reload, and only configuration loads (never in-flight requests) change the rate.
+func (s *Service) antigravityPacerRegistry(cfg *config.Config) *helps.AntigravityPacerRegistry {
+	s.antigravityPacingOnce.Do(func() {
+		s.antigravityPacing = helps.NewAntigravityPacerRegistry()
+	})
+	rpm := 0
+	if cfg != nil {
+		rpm = cfg.Antigravity.RateLimit.RPM
+	}
+	s.antigravityPacing.SetRPM(rpm)
+	return s.antigravityPacing
 }

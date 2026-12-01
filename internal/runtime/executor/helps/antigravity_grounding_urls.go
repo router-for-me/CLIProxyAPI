@@ -118,14 +118,14 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
 	defer cleanup()
-	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, cfg, auth, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth), rawURL)
+	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)
 	}
 	return resolved
 }
 
-func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, client *http.Client, trimmedBase, trimmedToken, userAgent, rawURL string) string {
+func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, client *http.Client, trimmedBase, trimmedToken, userAgent, rawURL string) string {
 	if client == nil || !isAntigravityVertexSearchRedirect(rawURL) || trimmedBase == "" || trimmedToken == "" {
 		return rawURL
 	}
@@ -146,23 +146,6 @@ func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
-	// The authenticated rewriteUri call is a client-driven upstream send, so it
-	// draws from the credential's pacing budget like generation requests.
-	if cfg != nil && auth != nil && cfg.Antigravity.RateLimit.RPM > 0 {
-		if errPace := AcquireAntigravityPace(ctx, auth.ID, cfg.Antigravity.RateLimit.RPM); errPace != nil {
-			log.WithError(errPace).Debug("antigravity grounding url: pacing wait ended before rewriteUri request")
-			return rawURL
-		}
-		freshToken, errGuard := runAntigravityPostPaceGuard(ctx)
-		if errGuard != nil {
-			RefundAntigravityPace(auth.ID)
-			log.WithError(errGuard).Debug("antigravity grounding url: rewriteUri request skipped after pacing wait")
-			return rawURL
-		}
-		if freshToken = strings.TrimSpace(freshToken); freshToken != "" {
-			req.Header.Set("Authorization", "Bearer "+freshToken)
-		}
-	}
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		log.WithError(errDo).Debug("antigravity grounding url: execute rewriteUri request failed")
@@ -342,7 +325,7 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 
 		resolveOne := func(rawURI string) string {
 			if useRewriteURI {
-				return resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, cfg, auth, client, trimmedBase, trimmedToken, userAgent, rawURI)
+				return resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, userAgent, rawURI)
 			}
 			return resolveAntigravityGroundingURLWithClient(ctx, client, rawURI)
 		}
