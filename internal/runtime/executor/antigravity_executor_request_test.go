@@ -621,6 +621,43 @@ func TestAntigravityStripsServiceAccountBeforeFinalizePayloadDoc(t *testing.T) {
 	})
 }
 
+func TestAntigravityLabelsAreValidatedAfterPayloadRules(t *testing.T) {
+	const model = "gemini-3-flash"
+	const raw = `{"request":{"labels":{"custom":false,"keep":"value"},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`
+	models := []config.PayloadModelRule{{Name: model, Protocol: "antigravity"}}
+	for _, tc := range []struct {
+		name    string
+		payload config.PayloadConfig
+		want    string
+		invalid bool
+	}{
+		{name: "filter", payload: config.PayloadConfig{Filter: []config.PayloadFilterRule{{Models: models, Params: []string{"labels.custom"}}}}},
+		{name: "override", payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: models, Params: map[string]any{"labels.custom": "configured"}}}}, want: "configured"},
+		{name: "unchanged invalid", invalid: true},
+		{name: "invalid override", payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: models, Params: map[string]any{"labels.custom": 8}}}}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{Payload: tc.payload}
+			e := NewAntigravityExecutor(cfg)
+			auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{"project_id": "project"}}
+			input := []byte(raw)
+			finalize := helps.NewPayloadFinalizer(cfg, e.Identifier(), model, "antigravity", "request", input, cliproxyexecutor.Request{Model: model, Payload: input}, cliproxyexecutor.Options{})
+			ctx := helps.WithPayloadFinalizer(t.Context(), finalize)
+			built, errBuild := e.buildRequestForModelDocRouted(ctx, auth, "fixture-token", cliproxyauth.AntigravityModelSelection{ID: model}, ojson.NewDoc(input), false, "", "https://upstream.example", false)
+			if tc.invalid {
+				if errBuild == nil || !strings.Contains(errBuild.Error(), "labels values must be strings") || built.httpReq != nil {
+					t.Fatalf("invalid final label reached request construction: %v", errBuild)
+				}
+				return
+			}
+			labels := ojson.GetBytes(built.payload, "request.labels")
+			if errBuild != nil || labels.Get("custom").Str != tc.want || labels.Get("custom").Exists() != (tc.want != "") || labels.Get("keep").Str != "value" {
+				t.Fatalf("final labels=%s error=%v", labels.Raw, errBuild)
+			}
+		})
+	}
+}
+
 func TestAntigravitySchemaSanitizationFlagsRecognizesAnthropicFamilies(t *testing.T) {
 	for _, model := range []string{"claude-sonnet-4-6", "fable-5-1", "opus-4-7", "sonnet-5-5-xhigh", "haiku-4-5", "anthropic/custom"} {
 		useAG, isClaude := antigravitySchemaSanitizationFlags(model)

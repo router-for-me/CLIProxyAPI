@@ -865,7 +865,7 @@ func TestCodexContinuityScopeAndAuthorityBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("empty codex pre-admission candidates do not block antigravity credits fallback", func(t *testing.T) {
+	t.Run("no attempted credential means no Antigravity credits fallback", func(t *testing.T) {
 		manager := NewManager(nil, nil, nil)
 		manager.SetConfig(&internalconfig.Config{
 			QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
@@ -914,12 +914,11 @@ func TestCodexContinuityScopeAndAuthorityBoundaries(t *testing.T) {
 				return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityDisabled}, true, nil
 			},
 		})
-		resp, errExec := manager.Execute(context.Background(), []string{"codex", "antigravity"}, cliproxyexecutor.Request{Model: testModel}, cliproxyexecutor.Options{})
-		if errExec != nil {
-			t.Fatalf("Execute() error = %v, want antigravity credits fallback success", errExec)
+		if _, errExec := manager.Execute(context.Background(), []string{"codex", "antigravity"}, cliproxyexecutor.Request{Model: testModel}, cliproxyexecutor.Options{}); errExec == nil {
+			t.Fatal("Execute() succeeded without an attempted credential")
 		}
-		if string(resp.Payload) != `{"ok":"ag-credits"}` || agCalls.Load() != 1 || continuityCalls.Load() != 0 {
-			t.Fatalf("resp=%s agCalls=%d continuityCalls=%d, want ag-credits/1/0", resp.Payload, agCalls.Load(), continuityCalls.Load())
+		if agCalls.Load() != 0 || continuityCalls.Load() != 0 {
+			t.Fatalf("agCalls=%d continuityCalls=%d, want both zero", agCalls.Load(), continuityCalls.Load())
 		}
 	})
 

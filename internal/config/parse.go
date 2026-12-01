@@ -106,8 +106,8 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.Codex.LiveMediaRelay.Validate(); errValidate != nil {
 		return nil, errValidate
 	}
-	if errValidate := ValidateAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); errValidate != nil {
-		return nil, errValidate
+	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
+		return nil, errAntigravity
 	}
 	if errValidate := ValidateAntigravityFingerprintProfile(cfg.Antigravity.FingerprintProfile); errValidate != nil {
 		return nil, errValidate

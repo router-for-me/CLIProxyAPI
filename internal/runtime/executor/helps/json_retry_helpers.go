@@ -446,19 +446,45 @@ func parseGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Dur
 	return nil
 }
 
+func getHeaderValueCaseInsensitive(headers http.Header, name string) string {
+	if headers == nil {
+		return ""
+	}
+	if raw := strings.TrimSpace(headers.Get(name)); raw != "" {
+		return raw
+	}
+	for key, values := range headers {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, value := range values {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
 func parseRetryAfterHeaderDuration(headers http.Header, now time.Time, allowZeroSeconds bool) *time.Duration {
 	if headers == nil {
 		return nil
 	}
-	raw := strings.TrimSpace(headers.Get("Retry-After"))
-	if raw == "" {
-		for key, values := range headers {
-			if strings.EqualFold(key, "Retry-After") && len(values) > 0 {
-				raw = strings.TrimSpace(values[0])
-				break
+	// Honor retry-after-ms before Retry-After (Hub 2.36.0 header precedence);
+	// fall back to Retry-After only when retry-after-ms is absent or invalid.
+	if rawMS := getHeaderValueCaseInsensitive(headers, "retry-after-ms"); rawMS != "" {
+		if millis, errParse := strconv.ParseInt(rawMS, 10, 64); errParse == nil {
+			if millis > 0 || (allowZeroSeconds && millis == 0) {
+				if millis > int64(math.MaxInt64)/int64(time.Millisecond) {
+					delay := time.Duration(math.MaxInt64)
+					return &delay
+				}
+				delay := time.Duration(millis) * time.Millisecond
+				return &delay
 			}
 		}
 	}
+	raw := getHeaderValueCaseInsensitive(headers, "Retry-After")
 	if raw == "" {
 		return nil
 	}

@@ -68,6 +68,9 @@ func TestMerklePrefixMatcherPeekDoesNotRefreshTTLOrLRU(t *testing.T) {
 	if _, stillPresent := matcher.Peek(ns, turnsA); stillPresent {
 		t.Fatal("session A should have been evicted as LRU because Peek must not promote it")
 	}
+	if _, stillIndexed := matcher.sessionGroups[bindA.SessionID]; stillIndexed {
+		t.Fatal("eviction left the group in the session index")
+	}
 	if gotB, okB := matcher.Peek(ns, turnsB); !okB || gotB.AuthID != "auth-b" {
 		t.Fatalf("session B = (%+v, %v), want auth-b still present", gotB, okB)
 	}
@@ -188,5 +191,43 @@ func TestMerklePrefixMatcherPeekStrictlyReadOnlyAndConcurrent(t *testing.T) {
 	}
 	if matcher.operations != opsBefore {
 		t.Fatalf("expired Peek mutated operations counter: got %d, want %d", matcher.operations, opsBefore)
+	}
+}
+
+func TestMerkleSessionGroupIndexKeepsNamespaceAndGeneration(t *testing.T) {
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	const namespace, otherNS = "lcp:v1::antigravity::*::test-a", "lcp:v1::antigravity::*::test-b"
+	const sessionID, authID = "test-session", "test-auth"
+	turns := []CanonicalTurn{testTextTurn("user", "conversation")}
+	fps, minLen, tails, env := matcher.PrepareExt(turns)
+	bind := func(ns, id string) MerklePrefixBindResult {
+		return matcher.BindFingerprintsWithSessionID(ns, fps, tails, env, minLen, authID, id)
+	}
+	initial := bind(namespace, sessionID)
+	bind(otherNS, sessionID)
+	if !matcher.MarkCrossAccountSession(namespace, sessionID) {
+		t.Fatal("failed to mark the indexed group")
+	}
+	if other, ok := matcher.Peek(otherNS, turns); !ok || other.CrossAccount {
+		t.Fatalf("other namespace changed: (%+v, %v)", other, ok)
+	}
+	bind(namespace, "new-test-session")
+	if matcher.RemoveSessionBefore(namespace, sessionID, authID, initial.AccessNumber) {
+		t.Fatal("the old session still indexes the rebound group")
+	}
+	if matcher.RemoveSessionBefore(namespace, "new-test-session", authID, initial.AccessNumber) {
+		t.Fatal("the stale generation removed a newer group")
+	}
+	if got, ok := matcher.PeekLatestSessionBinding(sessionID); !ok || got.Namespace != otherNS {
+		t.Fatalf("old identity = (%+v, %v), want existing group in %s", got, ok, otherNS)
+	}
+	matcher.InvalidateAuth(authID)
+	if len(matcher.sessionGroups) != 0 {
+		t.Fatalf("invalidated groups remain in the index: %v", matcher.sessionGroups)
+	}
+	bind(namespace, sessionID)
+	matcher.Clear()
+	if _, ok := matcher.PeekLatestSessionBinding(sessionID); ok || len(matcher.sessionGroups) != 0 {
+		t.Fatal("cleared groups remain indexed")
 	}
 }

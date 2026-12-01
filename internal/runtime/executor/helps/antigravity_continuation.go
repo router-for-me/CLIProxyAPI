@@ -232,6 +232,13 @@ func HasAntigravityContinuationTokenBytes(raw []byte) bool {
 	return extractAntigravityRequestContinuationTokenResult(util.ParseGJSONBytesNoCopy(raw)) != ""
 }
 
+func antigravityFieldAlias(parent ojson.Result, camel, snake string) ojson.Result {
+	if field := parent.Get(camel); field.Exists() && field.Type != ojson.Null {
+		return field
+	}
+	return parent.Get(snake)
+}
+
 // ExtractAntigravityContinuationToken inspects both top-level candidates.0 and
 // nested response.candidates.0 for finishReason=="CONTINUATION" and
 // continuationToken. When finishReason is CONTINUATION, isContinuation is true
@@ -262,7 +269,7 @@ func ExtractAntigravityContinuationToken(payload []byte) (token string, isContin
 			continue
 		}
 		if finishReason == "" {
-			if fr := strings.TrimSpace(cand.Get("finishReason").String()); fr != "" {
+			if fr := strings.TrimSpace(antigravityFieldAlias(cand, "finishReason", "finish_reason").String()); fr != "" {
 				finishReason = fr
 			}
 		}
@@ -364,6 +371,7 @@ func StripAntigravityIntermediateContinuationPayload(payload []byte) []byte {
 			continue
 		}
 		if IsNonTerminalAntigravityFinishReason(cand.Get("finishReason").String()) ||
+			IsNonTerminalAntigravityFinishReason(cand.Get("finish_reason").String()) ||
 			cand.Get("continuationToken").Exists() ||
 			cand.Get("continuation_token").Exists() {
 			needsEdit = true
@@ -379,8 +387,11 @@ func StripAntigravityIntermediateContinuationPayload(payload []byte) []byte {
 		if !doc.Get(prefix).IsObject() {
 			continue
 		}
-		if IsNonTerminalAntigravityFinishReason(doc.Get(prefix + ".finishReason").String()) {
-			_ = doc.Delete(prefix + ".finishReason")
+		for _, key := range []string{"finishReason", "finish_reason"} {
+			path := prefix + "." + key
+			if IsNonTerminalAntigravityFinishReason(doc.Get(path).String()) {
+				_ = doc.Delete(path)
+			}
 		}
 		_ = doc.Delete(prefix + ".continuationToken")
 		_ = doc.Delete(prefix + ".continuation_token")
@@ -405,7 +416,7 @@ func AntigravityContinuationFrameHasContent(payload []byte) bool {
 		if !cand.IsObject() {
 			continue
 		}
-		if gm := cand.Get("groundingMetadata"); gm.IsObject() && len(gm.Map()) > 0 {
+		if gm := antigravityFieldAlias(cand, "groundingMetadata", "grounding_metadata"); gm.IsObject() && len(gm.Map()) > 0 {
 			return true
 		}
 		parts := cand.Get("content.parts")
@@ -442,10 +453,12 @@ func SynthesizeAntigravityMaxTokensPayload(lastPayload []byte) []byte {
 	switch {
 	case doc.Get("response").IsObject():
 		_ = doc.Set("response.candidates.0.finishReason", "MAX_TOKENS")
+		_ = doc.Delete("response.candidates.0.finish_reason")
 		_ = doc.Delete("response.candidates.0.continuationToken")
 		_ = doc.Delete("response.candidates.0.continuation_token")
 	case doc.Get("candidates.0").Exists():
 		_ = doc.Set("candidates.0.finishReason", "MAX_TOKENS")
+		_ = doc.Delete("candidates.0.finish_reason")
 		_ = doc.Delete("candidates.0.continuationToken")
 		_ = doc.Delete("candidates.0.continuation_token")
 	default:
@@ -466,12 +479,12 @@ func SynthesizeAntigravityTerminalMaxTokensFrame(lastPayload, usageRaw []byte) [
 		root := util.ParseGJSONBytesNoCopy(lastPayload)
 		if respObj := root.Get("response"); respObj.IsObject() {
 			wrapped = true
-			modelVersion = strings.TrimSpace(respObj.Get("modelVersion").String())
-			responseID = strings.TrimSpace(respObj.Get("responseId").String())
+			modelVersion = strings.TrimSpace(antigravityFieldAlias(respObj, "modelVersion", "model_version").String())
+			responseID = strings.TrimSpace(antigravityFieldAlias(respObj, "responseId", "response_id").String())
 		} else {
 			wrapped = false
-			modelVersion = strings.TrimSpace(root.Get("modelVersion").String())
-			responseID = strings.TrimSpace(root.Get("responseId").String())
+			modelVersion = strings.TrimSpace(antigravityFieldAlias(root, "modelVersion", "model_version").String())
+			responseID = strings.TrimSpace(antigravityFieldAlias(root, "responseId", "response_id").String())
 		}
 	}
 	var doc *ojson.Doc
@@ -541,55 +554,58 @@ func AccumulateAntigravityUsageMetadata(prevRaw, currentRaw []byte) []byte {
 	curr := util.ParseGJSONBytesNoCopy(currentRaw)
 	doc := ojson.NewDoc(currentRaw)
 
-	resolveLatestPresent := func(field string) (int64, bool) {
-		pVal := prev.Get(field)
-		cVal := curr.Get(field)
+	resolveLatestPresent := func(field, snake string) (int64, bool) {
+		pVal := antigravityFieldAlias(prev, field, snake)
+		cVal := antigravityFieldAlias(curr, field, snake)
 		if cVal.Exists() && cVal.Type != ojson.Null {
 			val := cVal.Int()
 			_ = doc.Set(field, val)
+			_ = doc.Delete(snake)
 			return val, true
 		}
 		if pVal.Exists() && pVal.Type != ojson.Null {
 			val := pVal.Int()
 			_ = doc.Set(field, val)
+			_ = doc.Delete(snake)
 			return val, true
 		}
 		return 0, false
 	}
 
-	resolveSum := func(field string) (int64, bool) {
-		pVal := prev.Get(field)
-		cVal := curr.Get(field)
+	resolveSum := func(field, snake string) (int64, bool) {
+		pVal := antigravityFieldAlias(prev, field, snake)
+		cVal := antigravityFieldAlias(curr, field, snake)
 		if !pVal.Exists() && !cVal.Exists() {
 			return 0, false
 		}
 		val := pVal.Int() + cVal.Int()
 		_ = doc.Set(field, val)
+		_ = doc.Delete(snake)
 		return val, true
 	}
 
-	promptCount, hasPrompt := resolveLatestPresent("promptTokenCount")
-	_, _ = resolveLatestPresent("cachedContentTokenCount")
-	toolUsePromptCount, hasToolUsePrompt := resolveLatestPresent("toolUsePromptTokenCount")
-	candidatesCount, hasCandidates := resolveSum("candidatesTokenCount")
-	thoughtsCount, hasThoughts := resolveSum("thoughtsTokenCount")
+	promptCount, hasPrompt := resolveLatestPresent("promptTokenCount", "prompt_token_count")
+	_, _ = resolveLatestPresent("cachedContentTokenCount", "cached_content_token_count")
+	toolUsePromptCount, hasToolUsePrompt := resolveLatestPresent("toolUsePromptTokenCount", "tool_use_prompt_token_count")
+	candidatesCount, hasCandidates := resolveSum("candidatesTokenCount", "candidates_token_count")
+	thoughtsCount, hasThoughts := resolveSum("thoughtsTokenCount", "thoughts_token_count")
 
-	for _, field := range []string{
-		"promptTokensDetails",
-		"cacheTokensDetails",
-		"cachedContentTokenDetails",
-		"toolUsePromptTokensDetails",
+	for _, names := range [][2]string{
+		{"promptTokensDetails", "prompt_tokens_details"},
+		{"cacheTokensDetails", "cache_tokens_details"},
+		{"cachedContentTokenDetails", "cached_content_token_details"},
+		{"toolUsePromptTokensDetails", "tool_use_prompt_tokens_details"},
+		{"candidatesTokensDetails", "candidates_tokens_details"},
 	} {
-		if mergedRaw, ok := mergeAntigravityModalityDetails(prev.Get(field), curr.Get(field), false); ok {
+		field, snake := names[0], names[1]
+		if mergedRaw, ok := mergeAntigravityModalityDetails(antigravityFieldAlias(prev, field, snake), antigravityFieldAlias(curr, field, snake), field == "candidatesTokensDetails"); ok {
 			_ = doc.SetRawBytes(field, mergedRaw)
+			_ = doc.Delete(snake)
 		}
 	}
-	if mergedRaw, ok := mergeAntigravityModalityDetails(prev.Get("candidatesTokensDetails"), curr.Get("candidatesTokensDetails"), true); ok {
-		_ = doc.SetRawBytes("candidatesTokensDetails", mergedRaw)
-	}
 
-	pTotal := prev.Get("totalTokenCount")
-	cTotal := curr.Get("totalTokenCount")
+	pTotal := antigravityFieldAlias(prev, "totalTokenCount", "total_token_count")
+	cTotal := antigravityFieldAlias(curr, "totalTokenCount", "total_token_count")
 	if hasPrompt || hasCandidates || hasThoughts || hasToolUsePrompt || pTotal.Exists() || cTotal.Exists() {
 		recomputed := promptCount + candidatesCount + thoughtsCount + toolUsePromptCount
 		if recomputed > 0 || hasPrompt || hasCandidates || hasThoughts || hasToolUsePrompt {
@@ -598,6 +614,9 @@ func AccumulateAntigravityUsageMetadata(prevRaw, currentRaw []byte) []byte {
 			_ = doc.Set("totalTokenCount", cTotal.Int())
 		} else if pTotal.Exists() {
 			_ = doc.Set("totalTokenCount", pTotal.Int())
+		}
+		if doc.Get("totalTokenCount").Exists() {
+			_ = doc.Delete("total_token_count")
 		}
 	}
 
@@ -629,7 +648,7 @@ func mergeAntigravityModalityDetails(prevArr, currArr ojson.Result, sum bool) ([
 			if mod == "" {
 				continue
 			}
-			countRes := item.Get("tokenCount")
+			countRes := antigravityFieldAlias(item, "tokenCount", "token_count")
 			hasCount := countRes.Exists() && countRes.Type != ojson.Null
 			count := countRes.Int()
 			if existing, exists := entries[mod]; exists {

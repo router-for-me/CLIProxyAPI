@@ -629,9 +629,9 @@ func TestAntigravityUnauthenticatedAuthSkipsModelCapabilityProbe(t *testing.T) {
 				t.Fatalf("nextAntigravityModelRefreshDelay=%s want %s (unauthenticated auth must be skipped)", delay, antigravityRefreshScanInterval)
 			}
 
-			// Persisted capability hints remain readable for non-disabled credentials.
-			if cached := svc.cachedAntigravityHints(registered); len(cached.ModelIDs) != 1 {
-				t.Fatalf("cachedAntigravityHints=%v, want persisted fallback preserved", cached.ModelIDs)
+			// Persisted authorization must not be revived for a credential that cannot probe.
+			if cached := svc.cachedAntigravityHints(registered); cached.ModelIDs != nil {
+				t.Fatalf("cachedAntigravityHints=%v, want no authorized catalog", cached.ModelIDs)
 			}
 
 			// Once credentials recover with a valid fresh token, probing resumes cleanly.

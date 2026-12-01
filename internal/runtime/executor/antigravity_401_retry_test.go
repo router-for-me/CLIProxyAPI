@@ -20,10 +20,10 @@ import (
 
 func newAntigravity401TestAuth(id, baseURL, accessToken, refreshToken string) *cliproxyauth.Auth {
 	return &cliproxyauth.Auth{
-		ID:       id,
-		Provider: "antigravity",
+		ID:         id,
+		Provider:   "antigravity",
+		Attributes: map[string]string{"base_url": baseURL},
 		Metadata: map[string]any{
-			"base_url":      baseURL,
 			"project_id":    "proj-401-test",
 			"paid_tier":     "g1-pro-tier",
 			"access_token":  accessToken,
