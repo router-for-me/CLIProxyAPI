@@ -45,12 +45,12 @@ func TestGitSkipsStaleRefreshWrite(t *testing.T) {
 	if _, errSave := first.Save(ctx, staleWriteClaudeAuth("refresh-1")); errSave != nil {
 		t.Fatal(errSave)
 	}
-	expecting := cliproxyauth.WithPersistExpectation(ctx, "refresh-0")
+	expecting := expectStoredTokens(ctx, "refresh-0")
 	if _, errSave := second.Save(expecting, staleWriteClaudeAuth("refresh-0")); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
 		t.Fatalf("stale write: error=%v, want ErrStaleCredentialWrite", errSave)
 	}
 	// The first mirror pulls whatever the remote now holds before its next write.
-	if _, errSave := first.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-1"), staleWriteClaudeAuth("refresh-1")); errSave != nil {
+	if _, errSave := first.Save(expectStoredTokens(ctx, "refresh-1"), staleWriteClaudeAuth("refresh-1")); errSave != nil {
 		t.Fatalf("write expecting the stored token: %v", errSave)
 	}
 	if got := gitStoredRefreshToken(t, first); got != "refresh-1" {
@@ -67,7 +67,7 @@ func TestGitAppliesRotatedWrite(t *testing.T) {
 	if _, errSave := second.Save(ctx, staleWriteClaudeAuth("refresh-2")); errSave != nil {
 		t.Fatalf("rotated write: %v", errSave)
 	}
-	if _, errSave := first.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-2"), staleWriteClaudeAuth("refresh-2")); errSave != nil {
+	if _, errSave := first.Save(expectStoredTokens(ctx, "refresh-2"), staleWriteClaudeAuth("refresh-2")); errSave != nil {
 		t.Fatalf("write expecting the rotated token: %v", errSave)
 	}
 	if got := gitStoredRefreshToken(t, first); got != "refresh-2" {

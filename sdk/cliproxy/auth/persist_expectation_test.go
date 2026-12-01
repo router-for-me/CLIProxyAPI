@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// expectationStore records the refresh token each Save was told the store must still hold, and lists a fixed set of auths.
+// expectationStore records the tokens each Save was told the store must still hold, as "refresh|access", and lists a fixed set of auths.
 type expectationStore struct {
 	mu           sync.Mutex
 	list         []*Auth
@@ -28,11 +28,12 @@ func (s *expectationStore) List(context.Context) ([]*Auth, error) {
 func (s *expectationStore) Save(ctx context.Context, _ *Auth) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	expected, ok := PersistExpectedRefreshToken(ctx)
+	expected, ok := PersistExpectedTokens(ctx)
 	if !ok {
-		expected = "<unconditional>"
+		s.expectations = append(s.expectations, "<unconditional>")
+	} else {
+		s.expectations = append(s.expectations, expected.RefreshToken+"|"+expected.AccessToken)
 	}
-	s.expectations = append(s.expectations, expected)
 	return "", s.saveErr
 }
 
@@ -68,8 +69,8 @@ func TestPersistExpectsBaselineRefreshTokenForUnrotatedClaudeWrite(t *testing.T)
 	auth := expectationTestAuth("claude-loaded.json", "claude", "refresh-0")
 	manager, store := loadedExpectationManager(t, auth)
 	manager.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: "claude", Model: "test-model", Success: true})
-	if got := store.last(t); got != "refresh-0" {
-		t.Fatalf("expectation for an unrotated write = %q, want refresh-0", got)
+	if got := store.last(t); got != "refresh-0|access-0" {
+		t.Fatalf("expectation for an unrotated write = %q, want refresh-0|access-0", got)
 	}
 }
 
@@ -88,8 +89,8 @@ func TestPersistWritesRotatedClaudeTokenUnconditionally(t *testing.T) {
 	if saved, _ := manager.PersistMetadataEntry(ctx, auth.ID, 0, "email", "user@example.com", nil); !saved {
 		t.Fatal("metadata entry was not persisted")
 	}
-	if got := store.last(t); got != "refresh-1" {
-		t.Fatalf("expectation after the rotation was saved = %q, want refresh-1; all=%q", got, store.expectations)
+	if got := store.last(t); got != "refresh-1|access-0" {
+		t.Fatalf("expectation after the rotation was saved = %q, want refresh-1|access-0; all=%q", got, store.expectations)
 	}
 }
 
@@ -103,8 +104,8 @@ func TestPersistStaleCredentialWriteIsSkippedNotError(t *testing.T) {
 		t.Fatalf("a stale write skipped by the store surfaced as an error: %v", errUpdate)
 	}
 	manager.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: "claude", Model: "test-model", Success: true})
-	if got := store.last(t); got != "refresh-0" {
-		t.Fatalf("a skipped write advanced the baseline: expectation=%q, want refresh-0", got)
+	if got := store.last(t); got != "refresh-0|access-0" {
+		t.Fatalf("a skipped write advanced the baseline: expectation=%q, want refresh-0|access-0", got)
 	}
 }
 
@@ -143,5 +144,44 @@ func TestPersistBaselineForgottenOnRemove(t *testing.T) {
 	}
 	if got := store.last(t); got != "<unconditional>" {
 		t.Fatalf("re-registration after removal expectation = %q, want unconditional", got)
+	}
+}
+
+// A refresh response without refresh_token keeps the refresh token and changes only the access token.
+func TestPersistWritesAccessTokenOnlyRefreshUnconditionally(t *testing.T) {
+	ctx := context.Background()
+	auth := expectationTestAuth("claude-access-only.json", "claude", "refresh-0")
+	manager, store := loadedExpectationManager(t, auth)
+	refreshed, _ := manager.GetByID(auth.ID)
+	refreshed.Metadata["access_token"] = "access-1"
+	if _, errUpdate := manager.Update(ctx, refreshed); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	if got := store.last(t); got != "<unconditional>" {
+		t.Fatalf("expectation for an access-token-only refresh = %q, want unconditional", got)
+	}
+	if saved, _ := manager.PersistMetadataEntry(ctx, auth.ID, 0, "email", "user@example.com", nil); !saved {
+		t.Fatal("metadata entry was not persisted")
+	}
+	if got := store.last(t); got != "refresh-0|access-1" {
+		t.Fatalf("expectation after the access-token-only refresh was saved = %q, want refresh-0|access-1; all=%q", got, store.expectations)
+	}
+}
+
+func TestIsStaleRefreshWriteComparesRefreshAndAccessTokens(t *testing.T) {
+	expecting := WithPersistExpectation(context.Background(), CredentialTokens{RefreshToken: "refresh-0", AccessToken: "access-0"})
+	cases := map[string]struct {
+		stored string
+		stale  bool
+	}{
+		"absent":                {stored: "", stale: false},
+		"same tokens":           {stored: `{"refresh_token":"refresh-0","access_token":"access-0"}`, stale: false},
+		"refresh token rotated": {stored: `{"refresh_token":"refresh-1","access_token":"access-1"}`, stale: true},
+		"access token only":     {stored: `{"refresh_token":"refresh-0","access_token":"access-1"}`, stale: true},
+	}
+	for name, tc := range cases {
+		if got := IsStaleRefreshWrite(expecting, []byte(tc.stored)); got != tc.stale {
+			t.Errorf("%s: IsStaleRefreshWrite = %v, want %v", name, got, tc.stale)
+		}
 	}
 }

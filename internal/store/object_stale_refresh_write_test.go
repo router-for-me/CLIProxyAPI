@@ -138,7 +138,7 @@ func TestObjectSkipsStaleRefreshWrite(t *testing.T) {
 				server.objects[staleWriteObjectPath] = storedObjectDocument("refresh-1")
 			}
 			store := newStaleWriteObjectStore(t, server)
-			expecting := cliproxyauth.WithPersistExpectation(context.Background(), "refresh-0")
+			expecting := expectStoredTokens(context.Background(), "refresh-0")
 			if _, errSave := store.Save(expecting, staleWriteClaudeAuth("refresh-0")); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
 				t.Fatalf("stale write: error=%v, want ErrStaleCredentialWrite", errSave)
 			}
@@ -160,7 +160,7 @@ func TestObjectAppliesExpectedAbsentAndRotatedWrites(t *testing.T) {
 	server := &conditionalObjectServer{objects: map[string][]byte{}}
 	store := newStaleWriteObjectStore(t, server)
 	ctx := context.Background()
-	if _, errSave := store.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); errSave != nil {
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); errSave != nil {
 		t.Fatalf("write expecting a token when no object exists: %v", errSave)
 	}
 	if got := server.putHeaders[len(server.putHeaders)-1].Get("If-None-Match"); got != "*" {
@@ -168,7 +168,7 @@ func TestObjectAppliesExpectedAbsentAndRotatedWrites(t *testing.T) {
 	}
 	changed := staleWriteClaudeAuth("refresh-0")
 	changed.Metadata["account_uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	if _, errSave := store.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-0"), changed); errSave != nil {
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), changed); errSave != nil {
 		t.Fatalf("write expecting the stored token: %v", errSave)
 	}
 	if got := server.putHeaders[len(server.putHeaders)-1].Get("If-Match"); got == "" {
