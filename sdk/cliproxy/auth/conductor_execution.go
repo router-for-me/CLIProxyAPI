@@ -4036,6 +4036,9 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, &Error{Code: "executor_not_found", Message: "executor not registered for provider", HTTPStatus: http.StatusBadRequest}
 	}
 
+	if strings.TrimSpace(model) == "" {
+		model = m.recentVerifyModel(auth)
+	}
 	routeModel, errModel := resolveVerifyInferenceRouteModel(auth, provider, model)
 	if errModel != nil {
 		return auth, errModel
