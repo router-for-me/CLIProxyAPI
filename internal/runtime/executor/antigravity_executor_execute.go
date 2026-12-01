@@ -275,12 +275,19 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	}
 	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if !isAntigravityPublicCompaction(ctx) && !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
-		var errReplay error
-		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
-		if errReplay != nil {
-			err = errReplay
-			return resp, err
+	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
+		if isAntigravityPublicCompaction(ctx) {
+			if _, errReplay := prepareAntigravityGeminiCompactionReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc); errReplay != nil {
+				err = errReplay
+				return resp, err
+			}
+		} else {
+			var errReplay error
+			replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
+			if errReplay != nil {
+				err = errReplay
+				return resp, err
+			}
 		}
 	}
 	ensureAntigravityGeminiBoundaryUserContentDoc(selection.ID, doc)
@@ -827,8 +834,31 @@ unaryLegLoop:
 
 type antigravityPublicCompactionKey struct{}
 
+type antigravityPublicCompactionReplaySessionKey struct{}
+
+func withAntigravityPublicCompaction(ctx context.Context, replaySessionKey string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, antigravityPublicCompactionKey{}, true)
+	if replaySessionKey = strings.TrimSpace(replaySessionKey); replaySessionKey != "" {
+		ctx = context.WithValue(ctx, antigravityPublicCompactionReplaySessionKey{}, replaySessionKey)
+	}
+	return ctx
+}
+
 func isAntigravityPublicCompaction(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(antigravityPublicCompactionKey{}) == true
+}
+
+func antigravityPublicCompactionReplaySessionKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if value, ok := ctx.Value(antigravityPublicCompactionReplaySessionKey{}).(string); ok {
+		return strings.TrimSpace(value)
+	}
+	return ""
 }
 
 // A summary can carry only inert function declarations. Payload rules remain
@@ -860,6 +890,7 @@ func validateAntigravityCompactionSummaryOutput(payload []byte) error {
 
 func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
 	payload := helps.ResponsesCompactionSourcePayload(req, opts)
 	summaryPayload := helps.PrepareAntigravityPublicCompactionSummaryPayload(payload, baseModel)
 
@@ -875,7 +906,7 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 
-	summaryResp, errSummary := e.Execute(context.WithValue(ctx, antigravityPublicCompactionKey{}, true), auth, summaryReq, summaryOpts)
+	summaryResp, errSummary := e.Execute(withAntigravityPublicCompaction(ctx, replaySessionKey), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
@@ -954,12 +985,19 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	}
 	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if !isAntigravityPublicCompaction(ctx) && !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
-		var errReplay error
-		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
-		if errReplay != nil {
-			err = errReplay
-			return resp, err
+	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
+		if isAntigravityPublicCompaction(ctx) {
+			if _, errReplay := prepareAntigravityGeminiCompactionReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc); errReplay != nil {
+				err = errReplay
+				return resp, err
+			}
+		} else {
+			var errReplay error
+			replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
+			if errReplay != nil {
+				err = errReplay
+				return resp, err
+			}
 		}
 	}
 	ensureAntigravityGeminiBoundaryUserContentDoc(selection.ID, doc)

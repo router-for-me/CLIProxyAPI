@@ -753,6 +753,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
 		}
+		if isAntigravityPublicCompaction(ctx) {
+			disableAntigravityPublicCompactionToolExecutionDoc(doc)
+		}
 		if isClaudeModel {
 			// Compaction either has no tools or already disables them; do not
 			// synthesize a callable mode before finalizing its payload.
@@ -981,6 +984,20 @@ func antigravityToolChoiceModeIsValidatedDoc(doc *ojson.Doc) bool {
 		}
 	}
 	return false
+}
+
+// disableAntigravityPublicCompactionToolExecutionDoc forces toolConfig into
+// NONE mode before FinalizePayloadDoc so allowed_tools subsets keep their
+// exact declaration list without allowing tool calls on the compaction turn.
+func disableAntigravityPublicCompactionToolExecutionDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	tools := doc.Get("request.tools")
+	hasTools := tools.IsArray() && len(tools.Array()) > 0
+	if hasTools || doc.Get("request.toolConfig").Exists() {
+		_ = doc.SetRaw("request.toolConfig", `{"functionCallingConfig":{"mode":"NONE"}}`)
+	}
 }
 
 // antigravityToolChoiceModeIsNoneDoc reports whether the request already sets

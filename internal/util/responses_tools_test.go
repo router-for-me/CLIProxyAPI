@@ -664,3 +664,41 @@ func TestResponsesToolReverseIdentityMap_MatchesFullDeclarations(t *testing.T) {
 		t.Fatalf("ResponsesToolReverseIdentityMap performed schema cleanup allocations: minimalAllocs=%.1f heavyAllocs=%.1f", minimalAllocs, heavyAllocs)
 	}
 }
+
+func TestCollectResponsesToolDescriptors_TopLevelAdditionalTools(t *testing.T) {
+	raw := `{
+		"tools": [
+			{"type": "function", "name": "shared_fn", "description": "top level"},
+			{"type": "function", "name": "read_file"}
+		],
+		"additional_tools": [
+			{"type": "function", "name": "shared_fn", "description": "top additional"},
+			{"type": "function", "name": "list_dir"}
+		],
+		"input": [
+			{
+				"type": "additional_tools",
+				"tools": [
+					{"type": "function", "name": "grep_code"}
+				]
+			}
+		]
+	}`
+	root := ojson.Parse(raw)
+	decls, _, _ := BuildGeminiFunctionDeclarations(root)
+	gotNames := make([]string, 0, len(decls))
+	for _, decl := range decls {
+		gotNames = append(gotNames, ojson.GetBytes(decl, "name").String())
+	}
+	wantNames := []string{"shared_fn", "read_file", "grep_code", "list_dir"}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("declaration order = %v, want %v", gotNames, wantNames)
+	}
+	winners := CollectResponsesToolWinners(root)
+	if winners["shared_fn"].SourcePriority != 0 || winners["shared_fn"].Tool.Get("description").String() != "top level" {
+		t.Fatalf("top-level tools must beat top-level additional_tools: %+v", winners["shared_fn"])
+	}
+	if winners["list_dir"].SourcePriority != 1 {
+		t.Fatalf("list_dir priority = %d, want 1", winners["list_dir"].SourcePriority)
+	}
+}
