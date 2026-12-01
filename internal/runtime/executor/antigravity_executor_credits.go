@@ -1681,7 +1681,8 @@ func logAntigravityUpstreamDiagnostics(auth *cliproxyauth.Auth, statusCode int, 
 	sherlogLink := antigravityHeaderValue(headers, "X-Goog-Sherlog-Link")
 	traceID := antigravityHeaderValue(headers, "X-Cloudaicompanion-Trace-Id")
 	paID := helps.ExtractAntigravityAIPolicyRequiredID(body)
-	if sherlogLink == "" && traceID == "" && paID == "" {
+	validation := helps.ExtractAntigravityValidationRequired(body)
+	if sherlogLink == "" && traceID == "" && paID == "" && len(validation) == 0 {
 		return
 	}
 	fields := log.Fields{
@@ -1693,13 +1694,16 @@ func logAntigravityUpstreamDiagnostics(auth *cliproxyauth.Auth, statusCode int, 
 		}
 	}
 	if sherlogLink != "" {
-		fields["sherlog_link"] = sherlogLink
+		fields["sherlog_link"] = logging.RedactCredentialSecrets(sherlogLink)
 	}
 	if traceID != "" {
 		fields["trace_id"] = traceID
 	}
 	if paID != "" {
 		fields["pa_id"] = paID
+	}
+	if len(validation) > 0 {
+		fields["validation_required"] = validation
 	}
 	log.WithFields(fields).Warn("antigravity executor: upstream error diagnostics")
 }
