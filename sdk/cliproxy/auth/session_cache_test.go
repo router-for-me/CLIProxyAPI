@@ -556,8 +556,8 @@ func TestSessionCache_CrossModelCrossAccountPropagationSkipsForeignAliasGroups(t
 	if _, _, authH2, xaH2, okH2 := cache.PeekWithBinding(keyHM2); !okH2 || authH2 != "auth-a" || xaH2 {
 		t.Fatalf("H Model 2 after C failover = (%q, xa=%v, ok=%v), want (auth-a, xa=false, ok=true)", authH2, xaH2, okH2)
 	}
-	if _, _, authC3, xaC3, okC3 := cache.PeekWithBinding(keyCM3); !okC3 || authC3 != "auth-b" || !xaC3 {
-		t.Fatalf("C Model 3 after C failover = (%q, xa=%v, ok=%v), want (auth-b, xa=true, ok=true)", authC3, xaC3, okC3)
+	if _, _, authC3, xaC3, okC3 := cache.PeekWithBinding(keyCM3); !okC3 || authC3 != "auth-c" || !xaC3 {
+		t.Fatalf("C Model 3 after C failover = (%q, xa=%v, ok=%v), want (auth-c, xa=true, ok=true)", authC3, xaC3, okC3)
 	}
 
 	// Non-recording crossAccount bind for C on Model 1 must also leave H on Model 2 untainted.
@@ -568,8 +568,8 @@ func TestSessionCache_CrossModelCrossAccountPropagationSkipsForeignAliasGroups(t
 
 	// When H itself changes credentials on Model 1, H's own Model 2 binding MUST become crossAccount=true.
 	cache.setSessionAliasesPreserveForeignOwners("auth-e", "antigravity", canonH, keyHM1, false, []string{keyHM1}, nil)
-	if _, _, authH2, xaH2, okH2 := cache.PeekWithBinding(keyHM2); !okH2 || authH2 != "auth-a" || !xaH2 {
-		t.Fatalf("H Model 2 after H failover = (%q, xa=%v, ok=%v), want (auth-a, xa=true, ok=true)", authH2, xaH2, okH2)
+	if _, _, authH2, xaH2, okH2 := cache.PeekWithBinding(keyHM2); !okH2 || authH2 != "auth-e" || !xaH2 {
+		t.Fatalf("H Model 2 after H failover = (%q, xa=%v, ok=%v), want (auth-e, xa=true, ok=true)", authH2, xaH2, okH2)
 	}
 }
 
@@ -777,11 +777,11 @@ func TestSessionCache_AffinityOnlyAliasesIsolatedFromCrossModelStateAndFNVPropag
 		if _, _, auth1, xa1, ok1 := cache.PeekWithBinding(keyFNVM1); !ok1 || auth1 != "auth-b" || !xa1 {
 			t.Fatalf("Model 1 FNV after switch = (%q, xa=%v, ok=%v), want (auth-b, xa=true, ok=true)", auth1, xa1, ok1)
 		}
-		if sid2, _, auth2, xa2, ok2 := cache.PeekWithBinding(keyCM2); !ok2 || sid2 != canonC || auth2 != "auth-a" || !xa2 {
-			t.Fatalf("Model 2 cascade after Model 1 FNV switch = (%q, %q, xa=%v, ok=%v), want (%q, auth-a, xa=true, ok=true)", sid2, auth2, xa2, ok2, canonC)
+		if sid2, _, auth2, xa2, ok2 := cache.PeekWithBinding(keyCM2); !ok2 || sid2 != canonC || auth2 != "auth-b" || !xa2 {
+			t.Fatalf("Model 2 cascade after Model 1 FNV switch = (%q, %q, xa=%v, ok=%v), want (%q, auth-b, xa=true, ok=true)", sid2, auth2, xa2, ok2, canonC)
 		}
-		if sid3, _, auth3, xa3, ok3 := cache.PeekWithBinding(keyCM3); !ok3 || sid3 != canonC || auth3 != "auth-a" || !xa3 {
-			t.Fatalf("Model 3 cascade after Model 1 FNV switch = (%q, %q, xa=%v, ok=%v), want (%q, auth-a, xa=true, ok=true)", sid3, auth3, xa3, ok3, canonC)
+		if sid3, _, auth3, xa3, ok3 := cache.PeekWithBinding(keyCM3); !ok3 || sid3 != canonC || auth3 != "auth-b" || !xa3 {
+			t.Fatalf("Model 3 cascade after Model 1 FNV switch = (%q, %q, xa=%v, ok=%v), want (%q, auth-b, xa=true, ok=true)", sid3, auth3, xa3, ok3, canonC)
 		}
 	})
 

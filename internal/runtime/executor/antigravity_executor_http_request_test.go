@@ -355,9 +355,10 @@ func TestAntigravityHttpRequest_SetsHostAndCustomAuthHeaders(t *testing.T) {
 				"user_agent":             "antigravity/9.9.9 fresh/custom",
 			},
 			Metadata: map[string]any{
-				"access_token": "fresh-token",
-				"project_id":   "project-1",
-				"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
+				"access_token":  "fresh-token",
+				"refresh_token": "refresh-token-1",
+				"project_id":    "project-1",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 			},
 		}
 		registered, errRegister := manager.Register(context.Background(), latestAuth)

@@ -27,7 +27,7 @@ func (e *antigravityCreditsFallbackExecutor) Execute(ctx context.Context, _ *Aut
 	creditsRequested := AntigravityCreditsRequested(ctx)
 	e.executeCreditsRequested = append(e.executeCreditsRequested, creditsRequested)
 	if !creditsRequested {
-		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 	}
 	return cliproxyexecutor.Response{
 		Payload: []byte("credits fallback"),
@@ -40,7 +40,7 @@ func (e *antigravityCreditsFallbackExecutor) ExecuteStream(ctx context.Context, 
 	e.streamCreditsRequested = append(e.streamCreditsRequested, creditsRequested)
 	ch := make(chan cliproxyexecutor.StreamChunk, 1)
 	if !creditsRequested {
-		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}}
+		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}}
 		close(ch)
 		return &cliproxyexecutor.StreamResult{Headers: http.Header{"X-Initial": {req.Model}}, Chunks: ch}, nil
 	}
