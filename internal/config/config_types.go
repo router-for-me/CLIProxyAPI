@@ -704,6 +704,12 @@ type RoutingConfig struct {
 	//     keep the binding and return the error (or retry the same credential) instead.
 	// Ignored when SessionAffinity is false.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+
+	// SessionAffinityRebindOnModels lists models that always use the "never" rebind policy
+	// regardless of SessionAffinityRebindOn. Unlisted models keep the global policy.
+	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
+	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
+	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.

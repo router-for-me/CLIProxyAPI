@@ -55,6 +55,7 @@ type SessionCache struct {
 	releasedSessions    *sessionReleaseTracker
 	releasedAuths       *sessionReleaseTracker
 	releasedHistory     *sessionHistoryTracker
+	protectModel        func(string) bool
 }
 
 type sessionReleaseEntry struct {
@@ -956,7 +957,7 @@ func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(au
 	addedAliases.primaryKeySessionIDs = cloneStringMap(primaryKeySessionIDs)
 	c.setAliasesLocked(authID, addedAliases, false, crossAccount, now, keys...)
 	if crossAccount {
-		c.markSessionIDsCrossAccountForProviderLocked(provider, addedAliases.callerScope, now, append([]string{canonicalSessionID}, acceptedIdentityAliasIDs...)...)
+		c.markSessionIDsCrossAccountForProviderLocked(provider, addedAliases.callerScope, authID, now, append([]string{canonicalSessionID}, acceptedIdentityAliasIDs...)...)
 	}
 	return true
 }
@@ -1118,6 +1119,8 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		}
 	}
 	binding = pruneBindingAliasesToKeys(aliases, binding)
+	currentModel := sessionAffinityCacheKeyModel(aliases[0])
+	currentProtected := currentModel != "" && c.protectModel != nil && c.protectModel(currentModel)
 	var stalePeers []sessionEntry
 	if binding.provider != "" {
 		visited := make(map[string]struct{}, 1+len(binding.aliasSessionIDs))
@@ -1142,11 +1145,18 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 				if !okPeer || peer.binding.provider != binding.provider || peer.binding.callerScope != binding.callerScope || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, sid) {
 					continue
 				}
-				if peer.crossAccount || (peer.authID != "" && peer.authID != authID) {
-					crossAccount = true
+				peerModel := ""
+				if len(peer.aliases) > 0 {
+					peerModel = sessionAffinityCacheKeyModel(peer.aliases[0])
 				}
-				if recordSelection && binding.provider == "antigravity" && peer.authID != authID {
-					stalePeers = append(stalePeers, peer)
+				isolatedProtectedPeer := peerModel != currentModel && (currentProtected || c.isProtectedPeerModel(peer))
+				if !isolatedProtectedPeer {
+					if peer.crossAccount || (peer.authID != "" && peer.authID != authID) {
+						crossAccount = true
+					}
+					if recordSelection && binding.provider == "antigravity" && peer.authID != authID {
+						stalePeers = append(stalePeers, peer)
+					}
 				}
 				for _, peerSID := range bindingIdentitySessionIDs(peer.binding) {
 					enqueue(peerSID)
@@ -1181,8 +1191,26 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		}
 	}
 	if crossAccount {
-		c.markSessionGroupsCrossAccountLocked(binding, now)
+		c.markSessionGroupsCrossAccountLocked(binding, authID, now)
 	}
+}
+
+func sessionAffinityCacheKeyModel(cacheKey string) string {
+	idx := strings.LastIndex(cacheKey, "::")
+	if idx < 0 || idx+2 >= len(cacheKey) {
+		return ""
+	}
+	return cacheKey[idx+2:]
+}
+
+func (c *SessionCache) isProtectedPeerModel(peer sessionEntry) bool {
+	if c == nil || c.protectModel == nil || len(peer.aliases) == 0 {
+		return false
+	}
+	if model := sessionAffinityCacheKeyModel(peer.aliases[0]); model != "" {
+		return c.protectModel(model)
+	}
+	return false
 }
 
 func (c *SessionCache) markGroupCrossAccountLocked(primaryKey string) {
@@ -1199,7 +1227,7 @@ func (c *SessionCache) markGroupCrossAccountLocked(primaryKey string) {
 	}
 }
 
-func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider, callerScope string, now time.Time, sessionIDs ...string) {
+func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider, callerScope, sourceAuthID string, now time.Time, sessionIDs ...string) {
 	if len(sessionIDs) == 0 {
 		return
 	}
@@ -1228,6 +1256,9 @@ func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider, cal
 			if provider != "" && peer.binding.provider != "" && peer.binding.provider != provider {
 				continue
 			}
+			if sourceAuthID != "" && peer.authID != "" && peer.authID != sourceAuthID && c.isProtectedPeerModel(peer) {
+				continue
+			}
 			c.markGroupCrossAccountLocked(key)
 			for _, peerSID := range bindingIdentitySessionIDs(peer.binding) {
 				enqueue(peerSID)
@@ -1236,8 +1267,8 @@ func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider, cal
 	}
 }
 
-func (c *SessionCache) markSessionGroupsCrossAccountLocked(binding sessionBinding, now time.Time) {
-	c.markSessionIDsCrossAccountForProviderLocked(binding.provider, binding.callerScope, now, bindingIdentitySessionIDs(binding)...)
+func (c *SessionCache) markSessionGroupsCrossAccountLocked(binding sessionBinding, sourceAuthID string, now time.Time) {
+	c.markSessionIDsCrossAccountForProviderLocked(binding.provider, binding.callerScope, sourceAuthID, now, bindingIdentitySessionIDs(binding)...)
 }
 
 // MarkCrossAccount marks the session group(s) referenced by keys—and any live
@@ -1260,24 +1291,27 @@ func (c *SessionCache) MarkCrossAccount(keys ...string) {
 			continue
 		}
 		c.markGroupCrossAccountLocked(entry.aliases[0])
-		c.markSessionGroupsCrossAccountLocked(entry.binding, now)
+		c.markSessionGroupsCrossAccountLocked(entry.binding, entry.authID, now)
 	}
 }
 
 // MarkSessionCrossAccount marks all live binding groups indexed under any of
 // sessionIDs as having crossed distinct credentials without mutating TTL or LRU.
 func (c *SessionCache) MarkSessionCrossAccount(sessionIDs ...string) {
+	c.MarkSessionCrossAccountForAuth("", sessionIDs...)
+}
+
+// MarkSessionCrossAccountForAuth marks live binding groups indexed under any of
+// sessionIDs as having crossed distinct credentials while preserving protected
+// per-model bindings still pinned to a different credential.
+func (c *SessionCache) MarkSessionCrossAccountForAuth(sourceAuthID string, sessionIDs ...string) {
 	if c == nil || len(sessionIDs) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	c.markSessionIDsCrossAccountLocked(c.now(), sessionIDs...)
-}
-
-func (c *SessionCache) markSessionIDsCrossAccountLocked(now time.Time, sessionIDs ...string) {
-	c.markSessionIDsCrossAccountForProviderLocked("", "", now, sessionIDs...)
+	c.markSessionIDsCrossAccountForProviderLocked("", "", sourceAuthID, c.now(), sessionIDs...)
 }
 
 func (c *SessionCache) replaceAliasGroupsLocked(authID string, expiresAt time.Time, aliases []string, binding sessionBinding, crossAccount bool, previousGroups ...sessionEntry) {

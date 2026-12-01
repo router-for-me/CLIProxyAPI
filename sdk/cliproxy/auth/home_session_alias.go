@@ -1167,7 +1167,7 @@ func (m *Manager) recordHomeSessionBinding(result Result) {
 	if result.Error != nil && shouldSkipCredentialCooldown(result.Error) {
 		return
 	}
-	if affinity != nil && (affinity.rebindOnNever || (affinity.rebindOnQuotaOnly && !shouldRebindSessionAffinityOnError(result.Error))) {
+	if affinity != nil && (affinity.rebindNeverForModel(sessionAffinityResultModel(result)) || (affinity.rebindOnQuotaOnly && !shouldRebindSessionAffinityOnError(result.Error))) {
 		return
 	}
 	m.homeSessionAliases.unbindAuth(canonicalHint, primary, aliasFallback, explicitAliases, result.AuthID, now)
