@@ -513,15 +513,15 @@ func (s *ObjectTokenStore) uploadAuth(ctx context.Context, path string) error {
 		return s.deleteAuthObject(ctx, path)
 	}
 	key := objectStoreAuthPrefix + "/" + filepath.ToSlash(rel)
-	if _, expected := cliproxyauth.PersistExpectedRefreshToken(ctx); expected {
+	if _, expected := cliproxyauth.PersistExpectedTokens(ctx); expected {
 		return s.putAuthIfUnrotated(ctx, key, path, data)
 	}
 	return s.putObject(ctx, key, data, "application/json")
 }
 
 // putAuthIfUnrotated uploads the credential only while the object still holds
-// the expected refresh token, or creates it when absent. The PUT is conditional
-// on the ETag read, so a rotation written by another instance between the read
+// the expected refresh and access tokens, or creates it when absent. The PUT is conditional
+// on the ETag read, so a refresh written by another instance between the read
 // and the write fails with 412 instead of being replaced. A backend that ignores
 // If-Match falls back to last-writer-wins for that window. When the write is
 // skipped, the local mirror is restored from the stored object.

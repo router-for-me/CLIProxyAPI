@@ -44,12 +44,12 @@ Claude follows the Codex protocol with these differences:
 - A receipt whose access token has expired is not a dead end. Its refresh token was never used, so a late caller claims that grant and sends it. This lets an instance that was idle through another instance's rotation recover without sign-in, because PostgreSQL and S3 instances only read the shared credentials at start-up.
 - While another instance holds the claim and the local access token is still valid, the refresh is deferred and rechecked; the late instance adopts the receipt once it is written. After the access token expires, a claim that never completed is reported as `refresh_outcome_unknown`.
 
-An instance that has not seen another instance's rotation still holds the older tokens until its next refresh adopts the receipt. Its other writes (a request result, a metadata entry, filling in account details) are conditional: each instance remembers the refresh token it last loaded, saved or adopted, and a save that does not change it is applied only while the store still holds that token. Otherwise the save is skipped, logged at debug level, and the newer stored credential is kept. A save carrying a new refresh token is written unconditionally, since the journal already orders rotations.
+An instance that has not seen another instance's rotation still holds the older tokens until its next refresh adopts the receipt. Its other writes (a request result, a metadata entry, filling in account details) are conditional: each instance remembers the refresh and access tokens it last loaded, saved or adopted, and a save that changes neither is applied only while the store still holds both. The access token is part of the comparison because a refresh response that omits `refresh_token` keeps the refresh token and changes only the access token. Otherwise the save is skipped, logged at debug level, and the newer stored credential is kept. A save carrying a new refresh or access token is written unconditionally, since the journal already orders refreshes.
 
 | Credential storage | How a save is made conditional |
 | --- | --- |
 | Files | The existing file is read before it is replaced. The read and the write are separate steps, so a rotation written by another process between them can still be replaced. |
-| PostgreSQL | `UPDATE ... WHERE content->>'refresh_token' = <expected>`, or an insert when no row exists. |
+| PostgreSQL | `UPDATE ... WHERE` the stored `refresh_token` and `access_token` equal the expected ones, or an insert when no row exists. |
 | Git | The pulled file is compared before committing; the non-force push rejects later concurrent pushes. |
 | S3-compatible storage | `GET`, then `PUT` with `If-Match` on the ETag, or `If-None-Match: *` when absent; 412 means the write is skipped. A backend that ignores `If-Match` falls back to last-writer-wins between the read and the write. |
 

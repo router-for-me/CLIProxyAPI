@@ -84,41 +84,73 @@ func shouldDeferAPIKeyModelAliasRebuild(ctx context.Context) bool {
 type persistExpectationContextKey struct{}
 
 // ErrStaleCredentialWrite reports that a store skipped a credential write because
-// the stored refresh token is no longer the one the writer expected. Another
-// instance has rotated the credential, so the writer's copy is older than the
-// store's and must not replace it. The manager logs this and does not treat it
-// as a failure.
-var ErrStaleCredentialWrite = errors.New("stale credential write: the stored refresh token has changed")
+// the stored tokens are no longer the ones the writer expected. Another instance
+// has updated the credential, so the writer's copy is older than the store's and
+// must not replace it. The manager logs this and does not treat it as a failure.
+var ErrStaleCredentialWrite = errors.New("stale credential write: the stored tokens have changed")
+
+// CredentialTokens is the refresh and access token pair a conditional save
+// expects the stored credential to still hold. Both are compared, because a
+// refresh response that omits refresh_token keeps the refresh token and changes
+// only the access token.
+type CredentialTokens struct {
+	RefreshToken string
+	AccessToken  string
+}
+
+// credentialTokensFromMetadata reads the token pair from credential metadata.
+// Values are compared exactly as stored, so a missing or non-string field reads
+// as empty here, in credentialTokensFromJSON and in the PostgreSQL predicate.
+func credentialTokensFromMetadata(metadata map[string]any) CredentialTokens {
+	tokens := CredentialTokens{}
+	if value, ok := metadata["refresh_token"].(string); ok {
+		tokens.RefreshToken = value
+	}
+	if value, ok := metadata["access_token"].(string); ok {
+		tokens.AccessToken = value
+	}
+	return tokens
+}
+
+// credentialTokensFromJSON reads the token pair from a stored credential record
+// with the same rules as credentialTokensFromMetadata.
+func credentialTokensFromJSON(stored []byte) CredentialTokens {
+	doc := ojson.ParseBytes(stored)
+	return CredentialTokens{
+		RefreshToken: doc.Get("refresh_token").String(),
+		AccessToken:  doc.Get("access_token").String(),
+	}
+}
 
 // WithPersistExpectation returns a derived context telling a store to apply the
-// save only if the stored credential still holds refreshToken, or no record
-// exists. The manager sets it when it writes a credential whose refresh token it
-// has not changed since it last read or wrote the store.
-func WithPersistExpectation(ctx context.Context, refreshToken string) context.Context {
+// save only if the stored credential still holds expected, or no record exists.
+// The manager sets it when it writes a credential whose tokens it has not changed
+// since it last read or wrote the store.
+func WithPersistExpectation(ctx context.Context, expected CredentialTokens) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, persistExpectationContextKey{}, refreshToken)
+	return context.WithValue(ctx, persistExpectationContextKey{}, expected)
 }
 
-// PersistExpectedRefreshToken returns the refresh token the store must still hold
-// for this save to apply. ok is false when the save is unconditional.
-func PersistExpectedRefreshToken(ctx context.Context) (refreshToken string, ok bool) {
+// PersistExpectedTokens returns the tokens the store must still hold for this
+// save to apply. ok is false when the save is unconditional.
+func PersistExpectedTokens(ctx context.Context) (expected CredentialTokens, ok bool) {
 	if ctx == nil {
-		return "", false
+		return CredentialTokens{}, false
 	}
-	refreshToken, ok = ctx.Value(persistExpectationContextKey{}).(string)
-	return refreshToken, ok
+	expected, ok = ctx.Value(persistExpectationContextKey{}).(CredentialTokens)
+	return expected, ok
 }
 
 // IsStaleRefreshWrite reports whether a save carrying an expectation must be
 // skipped, given the stored record's JSON. An absent record (empty stored) never
-// makes a write stale; a record whose refresh_token differs from the expected one
-// always does.
+// makes a write stale; a record whose refresh or access token differs from the
+// expected one always does.
 func IsStaleRefreshWrite(ctx context.Context, stored []byte) bool {
-	expected, ok := PersistExpectedRefreshToken(ctx)
+	expected, ok := PersistExpectedTokens(ctx)
 	if !ok || len(stored) == 0 {
 		return false
 	}
-	return ojson.ParseBytes(stored).Get("refresh_token").String() != expected
+	return credentialTokensFromJSON(stored) != expected
 }

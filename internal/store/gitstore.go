@@ -343,7 +343,7 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	}
 	// The pull above brought in other instances' rotations, so the working copy
 	// is what the remote holds; the push below rejects any later concurrent push.
-	if _, expected := cliproxyauth.PersistExpectedRefreshToken(ctx); expected {
+	if _, expected := cliproxyauth.PersistExpectedTokens(ctx); expected {
 		existing, errRead := os.ReadFile(path)
 		if errRead != nil && !os.IsNotExist(errRead) {
 			return "", fmt.Errorf("git token store: read existing auth: %w", errRead)

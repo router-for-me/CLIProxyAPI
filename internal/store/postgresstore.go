@@ -607,7 +607,7 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 		return fmt.Errorf("postgres store: database not configured")
 	}
 	jsonPayload := json.RawMessage(data)
-	if expected, ok := cliproxyauth.PersistExpectedRefreshToken(ctx); ok {
+	if expected, ok := cliproxyauth.PersistExpectedTokens(ctx); ok {
 		return s.persistAuthIfUnrotated(ctx, relID, jsonPayload, expected)
 	}
 	query := fmt.Sprintf(`
@@ -622,13 +622,13 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 	return nil
 }
 
-// persistAuthIfUnrotated writes the record only while the stored refresh token is
-// still the expected one, or creates it when no row exists. Both statements are
-// single-row atomic, so a rotation committed by another instance is never
-// replaced; a conflict returns ErrStaleCredentialWrite.
-func (s *PostgresStore) persistAuthIfUnrotated(ctx context.Context, relID string, payload json.RawMessage, expected string) error {
+// persistAuthIfUnrotated writes the record only while the stored refresh and
+// access tokens are still the expected ones, or creates it when no row exists.
+// Both statements are single-row atomic, so a refresh committed by another
+// instance is never replaced; a conflict returns ErrStaleCredentialWrite.
+func (s *PostgresStore) persistAuthIfUnrotated(ctx context.Context, relID string, payload json.RawMessage, expected cliproxyauth.CredentialTokens) error {
 	table := s.fullTableName(s.cfg.AuthTable)
-	updated, errUpdate := s.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET content = $2, updated_at = NOW() WHERE id = $1 AND content->>'refresh_token' = $3", table), relID, payload, expected)
+	updated, errUpdate := s.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET content = $2, updated_at = NOW() WHERE id = $1 AND COALESCE(content->>'refresh_token', '') = $3 AND COALESCE(content->>'access_token', '') = $4", table), relID, payload, expected.RefreshToken, expected.AccessToken)
 	if errUpdate != nil {
 		return fmt.Errorf("postgres store: conditional update auth record: %w", errUpdate)
 	}

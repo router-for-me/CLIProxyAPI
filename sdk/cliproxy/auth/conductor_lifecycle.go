@@ -1340,20 +1340,20 @@ type authPersistLock struct {
 	lastGeneration uint64
 }
 
-// recordPersistRefreshBaseline notes the refresh token the store holds for auth,
-// as far as this manager knows: the one it loaded, saved or was told the store
-// already holds.
+// recordPersistRefreshBaseline notes the tokens the store holds for auth, as far
+// as this manager knows: the ones it loaded, saved or was told the store already
+// holds.
 func (m *Manager) recordPersistRefreshBaseline(auth *Auth) {
-	m.persistRefreshBaselines.Store(auth.ID, authMetadataString(auth, "refresh_token"))
+	m.persistRefreshBaselines.Store(auth.ID, credentialTokensFromMetadata(auth.Metadata))
 }
 
 // persistExpectation makes a Claude save conditional when this manager has not
-// changed the credential's refresh token since it last read or wrote the store.
-// Such a write carries no rotation of its own, so if another instance has since
-// rotated the stored credential, the store skips the write instead of replacing
-// the newer tokens with this instance's older ones. A write carrying a new
-// refresh token is unconditional, because the refresh journal already orders
-// rotations. Codex records keep their own merge-on-save path.
+// changed the credential's tokens since it last read or wrote the store. Such a
+// write carries no refresh of its own, so if another instance has since
+// refreshed the stored credential, the store skips the write instead of
+// replacing the newer tokens with this instance's older ones. A write carrying a
+// new refresh or access token is unconditional, because the refresh journal
+// already orders refreshes. Codex records keep their own merge-on-save path.
 func (m *Manager) persistExpectation(ctx context.Context, auth *Auth) context.Context {
 	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") || IsCodexAuthRecord(auth) || HasAuthCreationIntent(ctx) {
 		return ctx
@@ -1362,9 +1362,8 @@ func (m *Manager) persistExpectation(ctx context.Context, auth *Auth) context.Co
 	if !ok {
 		return ctx
 	}
-	baseline, _ := value.(string)
-	refreshToken := authMetadataString(auth, "refresh_token")
-	if refreshToken == "" || refreshToken != baseline {
+	baseline, _ := value.(CredentialTokens)
+	if baseline.RefreshToken == "" || credentialTokensFromMetadata(auth.Metadata) != baseline {
 		return ctx
 	}
 	return WithPersistExpectation(ctx, baseline)

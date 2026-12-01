@@ -44,7 +44,7 @@ func TestFileStoreSkipsStaleRefreshWrite(t *testing.T) {
 	writeClaudeCredentialFile(t, path, "refresh-1")
 	store := sdkauth.NewFileTokenStore()
 	store.SetBaseDir(dir)
-	ctx := cliproxyauth.WithPersistExpectation(context.Background(), "refresh-0")
+	ctx := cliproxyauth.WithPersistExpectation(context.Background(), cliproxyauth.CredentialTokens{RefreshToken: "refresh-0", AccessToken: "access-0"})
 	if _, errSave := store.Save(ctx, claudeFileAuth("refresh-0")); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
 		t.Fatalf("stale write: error=%v, want ErrStaleCredentialWrite", errSave)
 	}
@@ -60,7 +60,7 @@ func TestFileStoreAppliesExpectedAndRotatedWrites(t *testing.T) {
 	store := sdkauth.NewFileTokenStore()
 	store.SetBaseDir(dir)
 
-	expected := cliproxyauth.WithPersistExpectation(context.Background(), "refresh-0")
+	expected := cliproxyauth.WithPersistExpectation(context.Background(), cliproxyauth.CredentialTokens{RefreshToken: "refresh-0", AccessToken: "access-0"})
 	changed := claudeFileAuth("refresh-0")
 	changed.Metadata["account_uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	if _, errSave := store.Save(expected, changed); errSave != nil {

@@ -288,7 +288,7 @@ type Manager struct {
 	homePrepareFlights map[string]*homeAuthPrepareFlight
 	// persistLocks serializes disk persistence per auth ID and guards against out-of-order writes.
 	persistLocks sync.Map
-	// persistRefreshBaselines maps an auth ID to the refresh token this manager
+	// persistRefreshBaselines maps an auth ID to the CredentialTokens this manager
 	// last read from or wrote to the store. It is never held across store calls.
 	persistRefreshBaselines sync.Map
 	// authMutationLocks coordinate credential mutations without blocking unrelated readers.

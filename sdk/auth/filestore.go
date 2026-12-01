@@ -546,11 +546,11 @@ func deepEqualJSON(a, b any) bool {
 }
 
 // checkStaleRefreshWrite returns ErrStaleCredentialWrite when the save expects the
-// file to hold a refresh token it no longer holds. The check and the following
-// write are not one atomic step, so a rotation written by another process between
-// them can still be replaced.
+// file to hold tokens it no longer holds. The check and the following write are
+// not one atomic step, so a refresh written by another process between them can
+// still be replaced.
 func checkStaleRefreshWrite(ctx context.Context, path string) error {
-	if _, expected := cliproxyauth.PersistExpectedRefreshToken(ctx); !expected {
+	if _, expected := cliproxyauth.PersistExpectedTokens(ctx); !expected {
 		return nil
 	}
 	existing, errRead := os.ReadFile(path)

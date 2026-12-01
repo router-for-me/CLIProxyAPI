@@ -38,6 +38,12 @@ func staleWriteClaudeAuth(refreshToken string) *cliproxyauth.Auth {
 	}}
 }
 
+// expectStoredTokens makes a save conditional on the store still holding refreshToken
+// with the access token staleWriteClaudeAuth writes.
+func expectStoredTokens(ctx context.Context, refreshToken string) context.Context {
+	return cliproxyauth.WithPersistExpectation(ctx, cliproxyauth.CredentialTokens{RefreshToken: refreshToken, AccessToken: "access"})
+}
+
 func storedPostgresDocument(t *testing.T, ctx context.Context, store *PostgresStore) ojson.Result {
 	t.Helper()
 	var content string
@@ -52,7 +58,7 @@ func TestPostgresSkipsStaleRefreshWrite(t *testing.T) {
 	if _, errSave := store.Save(ctx, staleWriteClaudeAuth("refresh-1")); errSave != nil {
 		t.Fatal(errSave)
 	}
-	expecting := cliproxyauth.WithPersistExpectation(ctx, "refresh-0")
+	expecting := expectStoredTokens(ctx, "refresh-0")
 	if _, errSave := store.Save(expecting, staleWriteClaudeAuth("refresh-0")); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
 		t.Fatalf("stale write: error=%v, want ErrStaleCredentialWrite", errSave)
 	}
@@ -71,12 +77,12 @@ func TestPostgresSkipsStaleRefreshWrite(t *testing.T) {
 func TestPostgresAppliesExpectedAbsentAndRotatedWrites(t *testing.T) {
 	store, ctx := newStaleWritePostgresStore(t)
 	// No row yet: an expectation never blocks creating the record.
-	if _, errSave := store.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); errSave != nil {
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); errSave != nil {
 		t.Fatalf("write expecting a token when no row exists: %v", errSave)
 	}
 	changed := staleWriteClaudeAuth("refresh-0")
 	changed.Metadata["account_uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	if _, errSave := store.Save(cliproxyauth.WithPersistExpectation(ctx, "refresh-0"), changed); errSave != nil {
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), changed); errSave != nil {
 		t.Fatalf("write expecting the stored token: %v", errSave)
 	}
 	if storedPostgresDocument(t, ctx, store).Get("account_uuid").String() == "" {
@@ -87,5 +93,21 @@ func TestPostgresAppliesExpectedAbsentAndRotatedWrites(t *testing.T) {
 	}
 	if got := storedPostgresDocument(t, ctx, store).Get("refresh_token").String(); got != "refresh-1" {
 		t.Fatalf("rotated write stored %q, want refresh-1", got)
+	}
+}
+
+// Another instance refreshed without a new refresh token, so only the stored access token differs.
+func TestPostgresSkipsStaleAccessTokenWrite(t *testing.T) {
+	store, ctx := newStaleWritePostgresStore(t)
+	refreshed := staleWriteClaudeAuth("refresh-0")
+	refreshed.Metadata["access_token"] = "access-1"
+	if _, errSave := store.Save(ctx, refreshed); errSave != nil {
+		t.Fatal(errSave)
+	}
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); !errors.Is(errSave, cliproxyauth.ErrStaleCredentialWrite) {
+		t.Fatalf("stale write: error=%v, want ErrStaleCredentialWrite", errSave)
+	}
+	if got := storedPostgresDocument(t, ctx, store).Get("access_token").String(); got != "access-1" {
+		t.Fatalf("stale write replaced the stored access_token with %q", got)
 	}
 }
