@@ -1835,6 +1835,250 @@ func BenchmarkMerklePrefixMatcherMatch_100Turns(b *testing.B) {
 	}
 }
 
+func TestMerklePrefixMatcherUnbindSessionBeforePreservesLineage(t *testing.T) {
+	t.Parallel()
+
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	defer matcher.Clear()
+	namespace := "lcp:v1:test-unbind-lineage:model:caller"
+
+	// 1. Bind parent conversation trajectory.
+	parentTurns := turnsFromTexts("p1", "p2", "p3", "p4", "p5", "p6")
+	parentRes := matcher.BindWithResult(namespace, parentTurns, "auth-1")
+	if parentRes.SessionID == "" {
+		t.Fatal("expected non-empty parent session ID")
+	}
+
+	// 2. Bind compacted continuation and extend it by one turn.
+	comp1 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1")
+	comp1Res := matcher.BindWithResult(namespace, comp1, "auth-1")
+	if !comp1Res.IsCompaction || comp1Res.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("comp1 bind = %+v, want compaction with parent %q", comp1Res, parentRes.SessionID)
+	}
+	comp2 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2")
+	fps2, min2, tails2, env2 := matcher.PrepareExt(comp2)
+	if !matcher.TouchFingerprintsWithSessionID(namespace, fps2, tails2, env2, min2, "auth-1", comp1Res.SessionID) {
+		t.Fatal("expected TouchFingerprintsWithSessionID to bind comp2")
+	}
+
+	// 3. Stale UnbindSessionBefore with older generation must not unbind comp2.
+	if matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", comp1Res.AccessNumber) {
+		// comp1 has generation == comp1Res.AccessNumber so it may unbind, while comp2 remains bound.
+	}
+	if latest, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); !okLatest || latest.AuthID != "auth-1" {
+		t.Fatalf("comp2 should remain bound after stale-generation unbind: (%+v, %v)", latest, okLatest)
+	}
+
+	// 4. Match comp3 (extending comp2), then unbind at the current access generation.
+	comp3 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3")
+	matchBefore, okBefore := matcher.Match(namespace, comp3)
+	if !okBefore || matchBefore.SessionID != comp1Res.SessionID || matchBefore.PrefixLength != len(comp2) {
+		t.Fatalf("match before unbind = (%+v, %v), want session=%q prefix=%d", matchBefore, okBefore, comp1Res.SessionID, len(comp2))
+	}
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", matchBefore.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore to unbind session at current generation")
+	}
+
+	// 5. Route bindings are cleared for read-only session lookups (keepalive must not route).
+	if _, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); okLatest {
+		t.Fatal("PeekLatestSessionBinding should report unbound after UnbindSessionBefore")
+	}
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); okLookup || len(authIDs) != 0 {
+		t.Fatalf("LookupSession after unbind = (%v, %v), want empty/false", authIDs, okLookup)
+	}
+	if authIDs, _, okPeek := matcher.PeekSession(comp1Res.SessionID); okPeek || len(authIDs) != 0 {
+		t.Fatalf("PeekSession after unbind = (%v, %v), want empty/false", authIDs, okPeek)
+	}
+
+	// 6. Prefix lineage and compaction identity remain intact with PreviousAuthID preserved.
+	matchAfter, okAfter := matcher.Match(namespace, comp3)
+	if !okAfter {
+		t.Fatal("expected comp3 to keep matching preserved lineage after UnbindSessionBefore")
+	}
+	if matchAfter.AuthID != "" {
+		t.Fatalf("matchAfter.AuthID = %q, want empty", matchAfter.AuthID)
+	}
+	if matchAfter.PreviousAuthID != "auth-1" {
+		t.Fatalf("matchAfter.PreviousAuthID = %q, want auth-1", matchAfter.PreviousAuthID)
+	}
+	if matchAfter.SessionID != comp1Res.SessionID {
+		t.Fatalf("matchAfter.SessionID = %q, want %q", matchAfter.SessionID, comp1Res.SessionID)
+	}
+	if matchAfter.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("matchAfter.ParentSessionID = %q, want %q", matchAfter.ParentSessionID, parentRes.SessionID)
+	}
+	if !matchAfter.IsCompaction || matchAfter.PrefixLength != len(comp2) {
+		t.Fatalf("matchAfter = %+v, want IsCompaction=true PrefixLength=%d", matchAfter, len(comp2))
+	}
+
+	// 7. Rebinding to the same auth keeps CrossAccount=false; rebinding to a different auth sets CrossAccount=true.
+	fps3, min3, tails3, env3 := matcher.PrepareExt(comp3)
+	sameBind := matcher.BindFingerprintsWithSessionID(namespace, fps3, tails3, env3, min3, "auth-1", matchAfter.SessionID)
+	if sameBind.SessionID != comp1Res.SessionID || sameBind.CrossAccount {
+		t.Fatalf("same-auth rebind = %+v, want session=%q CrossAccount=false", sameBind, comp1Res.SessionID)
+	}
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", sameBind.AccessNumber) {
+		t.Fatal("expected second UnbindSessionBefore to succeed")
+	}
+	otherBind := matcher.BindFingerprintsWithSessionID(namespace, fps3, tails3, env3, min3, "auth-2", comp1Res.SessionID)
+	if otherBind.SessionID != comp1Res.SessionID || !otherBind.CrossAccount {
+		t.Fatalf("cross-auth rebind = %+v, want session=%q CrossAccount=true", otherBind, comp1Res.SessionID)
+	}
+
+	// 8. If auth-2 is later unbound while an older trajectory still points to auth-1,
+	// PeekLatestSessionBinding must report unbound rather than falling back to stale auth-1.
+	comp4 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3", "c4")
+	fps4, min4, tails4, env4 := matcher.PrepareExt(comp4)
+	matcher.BindFingerprintsWithSessionID(namespace, fps2, tails2, env2, min2, "auth-1", comp1Res.SessionID)
+	latestBind := matcher.BindFingerprintsWithSessionID(namespace, fps4, tails4, env4, min4, "auth-2", comp1Res.SessionID)
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-2", latestBind.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore(auth-2) to succeed")
+	}
+	if latest, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); okLatest {
+		t.Fatalf("PeekLatestSessionBinding fell back to stale older auth after latest auth unbound: %+v", latest)
+	}
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); okLookup || len(authIDs) != 0 {
+		t.Fatalf("LookupSession fell back to stale older auth after latest auth unbound: (%v, %v)", authIDs, okLookup)
+	}
+
+	// Rebinding a newer trajectory must not be invalidated if an older unbound group is later matched.
+	comp5 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3", "c4", "c5")
+	fps5, min5, tails5, env5 := matcher.PrepareExt(comp5)
+	matcher.BindFingerprintsWithSessionID(namespace, fps5, tails5, env5, min5, "auth-3", comp1Res.SessionID)
+	// Mutating Match on older unbound comp4 bumps comp4.lastAccessNumber but must NOT invalidate auth-3.
+	_, _ = matcher.Match(namespace, comp4)
+	if latest, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); !okLatest || latest.AuthID != "auth-3" {
+		t.Fatalf("PeekLatestSessionBinding after matching older unbound group = (%+v, %v), want auth-3", latest, okLatest)
+	}
+
+	// 9. Touching an unbound group with a different auth must mark CrossAccount=true.
+	matcher2 := NewMerklePrefixMatcher(time.Hour)
+	defer matcher2.Clear()
+	root := turnsFromTexts("t1", "t2")
+	fpsRoot, minRoot, tailsRoot, envRoot := matcher2.PrepareExt(root)
+	rootRes := matcher2.BindFingerprintsWithContext(namespace, fpsRoot, tailsRoot, envRoot, minRoot, "auth-a")
+	if !matcher2.UnbindSessionBefore(namespace, rootRes.SessionID, "auth-a", rootRes.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore(auth-a) to succeed")
+	}
+	if !matcher2.TouchFingerprintsWithSessionID(namespace, fpsRoot, tailsRoot, envRoot, minRoot, "auth-b", rootRes.SessionID) {
+		t.Fatal("expected TouchFingerprintsWithSessionID(auth-b) on unbound group to succeed")
+	}
+	if latest, okLatest := matcher2.PeekLatestSessionBinding(rootRes.SessionID); !okLatest || latest.AuthID != "auth-b" || !latest.CrossAccount {
+		t.Fatalf("PeekLatestSessionBinding after cross-auth touch on unbound group = (%+v, %v), want auth-b CrossAccount=true", latest, okLatest)
+	}
+}
+
+func TestMerklePrefixMatcherCompactionSessionIDStableAcrossTurnGrowth(t *testing.T) {
+	t.Parallel()
+
+	t.Run("head_summary_compaction", func(t *testing.T) {
+		t.Parallel()
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		defer matcher.Clear()
+		namespace := "lcp:v1:test-comp-stable-head:model:caller"
+
+		parent := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u1"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+		}
+		parentRes := matcher.BindWithResult(namespace, parent, "auth-1")
+
+		compShort := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "summary-A"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u4"}}},
+		}
+		compLong := append(append([]CanonicalTurn(nil), compShort...),
+			CanonicalTurn{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a4"}}},
+			CanonicalTurn{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u5"}}},
+		)
+		compDifferentSummary := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "summary-B"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u4"}}},
+		}
+
+		mShort, okShort := matcher.Peek(namespace, compShort)
+		mLong, okLong := matcher.Peek(namespace, compLong)
+		mDiff, okDiff := matcher.Peek(namespace, compDifferentSummary)
+		if !okShort || !okLong || !okDiff {
+			t.Fatalf("expected all compaction matches to succeed: short=%v long=%v diff=%v", okShort, okLong, okDiff)
+		}
+		if mShort.ParentSessionID != parentRes.SessionID || mLong.ParentSessionID != parentRes.SessionID {
+			t.Fatalf("unexpected parent session IDs: short=%q long=%q want=%q", mShort.ParentSessionID, mLong.ParentSessionID, parentRes.SessionID)
+		}
+		if mShort.SessionID != mLong.SessionID {
+			t.Fatalf("head compaction sessionID drifted across turn growth: short=%q long=%q", mShort.SessionID, mLong.SessionID)
+		}
+		if mShort.SessionID == mDiff.SessionID {
+			t.Fatalf("distinct compaction summaries collided on sessionID %q", mShort.SessionID)
+		}
+	})
+
+	t.Run("mid_conversation_compaction_preserving_initial_prefix", func(t *testing.T) {
+		t.Parallel()
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		defer matcher.Clear()
+		namespace := "lcp:v1:test-comp-stable-mid:model:caller"
+
+		parent := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "drop-u1"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "drop-a1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+		}
+		matcher.BindWithResult(namespace, parent, "auth-1")
+
+		midShort := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "mid-summary-1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u3"}}},
+		}
+		midLong := append(append([]CanonicalTurn(nil), midShort...),
+			CanonicalTurn{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "new-a3"}}},
+			CanonicalTurn{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u4"}}},
+		)
+		midOther := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "mid-summary-2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u3"}}},
+		}
+
+		mShort, okShort := matcher.Peek(namespace, midShort)
+		mLong, okLong := matcher.Peek(namespace, midLong)
+		mOther, okOther := matcher.Peek(namespace, midOther)
+		if !okShort || !okLong || !okOther {
+			t.Fatalf("expected all mid-compaction matches to succeed: short=%v long=%v other=%v", okShort, okLong, okOther)
+		}
+		if mShort.SessionID != mLong.SessionID {
+			t.Fatalf("mid compaction sessionID drifted across turn growth: short=%q long=%q", mShort.SessionID, mLong.SessionID)
+		}
+		if mShort.SessionID == mOther.SessionID {
+			t.Fatalf("distinct mid-compaction summaries collided on sessionID %q", mShort.SessionID)
+		}
+	})
+}
+
 func turnsFromTexts(values ...string) []CanonicalTurn {
 	turns := make([]CanonicalTurn, 0, len(values))
 	for _, value := range values {

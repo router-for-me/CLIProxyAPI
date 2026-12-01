@@ -633,6 +633,7 @@ func formatEqual(left, right sdktranslator.Format) bool {
 // MerklePrefixMatch describes the best known affinity match for a request.
 type MerklePrefixMatch struct {
 	AuthID          string
+	PreviousAuthID  string
 	SessionID       string
 	BoundSessionID  string
 	ParentSessionID string
@@ -822,22 +823,24 @@ type lcpNamespace struct {
 }
 
 type lcpGroup struct {
-	key               string
-	namespace         string
-	authID            string
-	sessionID         string
-	parentSessionID   string
-	minPrefixLength   int
-	isFork            bool
-	isCompaction      bool
-	crossAccount      bool
-	nodeKind          string
-	environmentDigest string
-	fingerprints      []string
-	tailFingerprints  []string
-	prefixKeys        []string
-	expiresAt         time.Time
-	lastAccessNumber  uint64
+	key                 string
+	namespace           string
+	authID              string
+	lastBoundAuthID     string
+	unboundAccessNumber uint64
+	sessionID           string
+	parentSessionID     string
+	minPrefixLength     int
+	isFork              bool
+	isCompaction        bool
+	crossAccount        bool
+	nodeKind            string
+	environmentDigest   string
+	fingerprints        []string
+	tailFingerprints    []string
+	prefixKeys          []string
+	expiresAt           time.Time
+	lastAccessNumber    uint64
 }
 
 // NewMerklePrefixMatcher creates a bounded matcher with a one-hour default TTL.
@@ -1315,6 +1318,40 @@ func (m *MerklePrefixMatcher) RemoveSessionBefore(namespace, sessionID, authID s
 	return removed
 }
 
+// UnbindSessionBefore clears the credential route binding for groups belonging to sessionID
+// bound to authID in namespace that have not been refreshed after maxGeneration, while
+// preserving the session lineage (prefix tree, sessionID, parentSessionID, compaction state)
+// so retries and failovers keep a stable session identity.
+func (m *MerklePrefixMatcher) UnbindSessionBefore(namespace, sessionID, authID string, maxGeneration uint64) bool {
+	if m == nil || namespace == "" || sessionID == "" || authID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	unbound := false
+	var unbindGen uint64
+	for group := range m.sessionGroups[sessionID] {
+		if group.namespace != namespace || group.authID != authID {
+			continue
+		}
+		if maxGeneration > 0 && group.lastAccessNumber > maxGeneration {
+			continue
+		}
+		if unbindGen == 0 {
+			unbindGen = m.nextAccessNumberLocked()
+		}
+		m.recordReleasedGroupHistoryLocked(group)
+		if group.authID != "" && group.authID != "home-pending" {
+			group.lastBoundAuthID = group.authID
+		}
+		group.authID = ""
+		group.unboundAccessNumber = unbindGen
+		unbound = true
+	}
+	return unbound
+}
+
 // InvalidateAuth removes every LCP binding owned by authID.
 func (m *MerklePrefixMatcher) InvalidateAuth(authID string) {
 	_ = m.InvalidateAuthCount(authID)
@@ -1530,12 +1567,28 @@ func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string,
 
 	ns := active[0].namespace
 	seen := make(map[string]struct{})
-	var result []string
+	var (
+		result              []string
+		maxBoundAccess      uint64
+		latestUnboundAccess uint64
+	)
 	for _, grp := range active {
-		if _, exists := seen[grp.authID]; !exists && grp.authID != "" {
+		if grp.authID == "" {
+			if grp.unboundAccessNumber > latestUnboundAccess {
+				latestUnboundAccess = grp.unboundAccessNumber
+			}
+			continue
+		}
+		if grp.lastAccessNumber > maxBoundAccess {
+			maxBoundAccess = grp.lastAccessNumber
+		}
+		if _, exists := seen[grp.authID]; !exists {
 			seen[grp.authID] = struct{}{}
 			result = append(result, grp.authID)
 		}
+	}
+	if latestUnboundAccess > 0 && maxBoundAccess < latestUnboundAccess {
+		return nil, "", false
 	}
 	sort.Strings(result)
 	return result, ns, len(result) > 0
@@ -1626,6 +1679,7 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	}
 	byAuth := make(map[string]authRecency)
 	crossAccount := false
+	var latestUnboundAccess uint64
 	for group := range m.sessionGroups[sessionID] {
 		if !now.Before(group.expiresAt) {
 			continue
@@ -1634,7 +1688,13 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 			crossAccount = true
 		}
 		authID := strings.TrimSpace(group.authID)
-		if authID == "" || authID == "home-pending" {
+		if authID == "" {
+			if group.unboundAccessNumber > latestUnboundAccess {
+				latestUnboundAccess = group.unboundAccessNumber
+			}
+			continue
+		}
+		if authID == "home-pending" {
 			continue
 		}
 		prev, exists := byAuth[authID]
@@ -1676,6 +1736,9 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	}
 	if ambiguous {
 		return MerkleSessionBinding{CrossAccount: crossAccount, Ambiguous: true}, false
+	}
+	if latestUnboundAccess > 0 && best.accessNumber < latestUnboundAccess {
+		return MerkleSessionBinding{CrossAccount: crossAccount}, false
 	}
 	return MerkleSessionBinding{
 		AuthID:       bestAuthID,
@@ -1756,7 +1819,18 @@ func (m *MerklePrefixMatcher) touchLockedWithSessionID(namespace string, fingerp
 		}
 		if existing.authID != authID {
 			if existing.authID == "home-pending" || existing.authID == "" {
+				if existing.lastBoundAuthID != "" && existing.lastBoundAuthID != "home-pending" &&
+					authID != "" && authID != "home-pending" && existing.lastBoundAuthID != authID {
+					existing.crossAccount = true
+					if existing.sessionID != "" {
+						m.markSessionCrossAccountLocked(namespace, existing.sessionID)
+					}
+				}
 				existing.authID = authID
+				existing.unboundAccessNumber = 0
+				if authID != "" && authID != "home-pending" {
+					existing.lastBoundAuthID = authID
+				}
 			} else {
 				// Sequence was already rebound to a different auth (e.g. after failover).
 				// Delayed success must not overwrite the active binding.
@@ -1806,13 +1880,22 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 			parentSessionID := existing.parentSessionID
 			isFork := existing.isFork
 			isCompaction := existing.isCompaction
-			crossAccount := existing.crossAccount || (existing.authID != "" && existing.authID != "home-pending" && authID != "" && authID != "home-pending" && existing.authID != authID)
+			prevAuthID := existing.authID
+			if prevAuthID == "" {
+				prevAuthID = existing.lastBoundAuthID
+			}
+			crossAccount := existing.crossAccount || (prevAuthID != "" && prevAuthID != "home-pending" && authID != "" && authID != "home-pending" && prevAuthID != authID)
+			lastBoundAuthID := existing.lastBoundAuthID
+			if authID != "" && authID != "home-pending" {
+				lastBoundAuthID = authID
+			}
 			nodeKind := existing.nodeKind
 			m.removeGroupLocked(existing)
 			reboundGroup := &lcpGroup{
 				key:               key,
 				namespace:         namespace,
 				authID:            authID,
+				lastBoundAuthID:   lastBoundAuthID,
 				sessionID:         sessionID,
 				parentSessionID:   parentSessionID,
 				minPrefixLength:   minPrefixLength,
@@ -1850,12 +1933,17 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 	isCompaction := false
 	crossAccount := false
 	nodeKind := ""
+	prevAuthID := ""
 	if match, ok := m.matchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now, true); ok {
 		sessionID = match.SessionID
 		parentSessionID = match.ParentSessionID
 		isFork = match.IsFork
 		isCompaction = match.IsCompaction
-		crossAccount = match.CrossAccount || (match.AuthID != "" && match.AuthID != "home-pending" && authID != "" && authID != "home-pending" && match.AuthID != authID)
+		prevAuthID = match.AuthID
+		if prevAuthID == "" {
+			prevAuthID = match.PreviousAuthID
+		}
+		crossAccount = match.CrossAccount || (prevAuthID != "" && prevAuthID != "home-pending" && authID != "" && authID != "home-pending" && prevAuthID != authID)
 		nodeKind = match.NodeKind
 		if isCompaction && match.AuthID != "" && authID == "" {
 			authID = match.AuthID
@@ -1876,10 +1964,17 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 		}
 		sessionID = newLCPSessionID(namespace, firstKey)
 	}
+	lastBoundAuthID := ""
+	if authID != "" && authID != "home-pending" {
+		lastBoundAuthID = authID
+	} else if prevAuthID != "" && prevAuthID != "home-pending" {
+		lastBoundAuthID = prevAuthID
+	}
 	createdGroup := &lcpGroup{
 		key:               key,
 		namespace:         namespace,
 		authID:            authID,
+		lastBoundAuthID:   lastBoundAuthID,
 		sessionID:         sessionID,
 		parentSessionID:   parentSessionID,
 		minPrefixLength:   minPrefixLength,
@@ -2095,6 +2190,7 @@ func (m *MerklePrefixMatcher) matchLocked(namespace string, fingerprints, tailFi
 
 		return MerklePrefixMatch{
 			AuthID:          best.authID,
+			PreviousAuthID:  best.lastBoundAuthID,
 			SessionID:       sessionID,
 			BoundSessionID:  boundSessionID,
 			ParentSessionID: parentSessionID,
@@ -2223,11 +2319,19 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace 
 	}
 
 	parentSessionID := best.sessionID
-	seqKey := sequenceKey(fingerprints)
-	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, seqKey)
+	anchorIdx := minPrefixLength - 1
+	if bestLength >= minPrefixLength && bestLength < len(prefixKeys) {
+		anchorIdx = bestLength
+	}
+	anchorKey := sequenceKey(fingerprints)
+	if anchorIdx >= 0 && anchorIdx < len(prefixKeys) {
+		anchorKey = prefixKeys[anchorIdx]
+	}
+	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, anchorKey)
 
 	return MerklePrefixMatch{
 		AuthID:          best.authID,
+		PreviousAuthID:  best.lastBoundAuthID,
 		SessionID:       sessionID,
 		BoundSessionID:  best.sessionID,
 		ParentSessionID: parentSessionID,
