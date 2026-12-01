@@ -185,3 +185,35 @@ func TestIsStaleRefreshWriteComparesRefreshAndAccessTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestPersistExpectsLegacyClaudeTokenKeys(t *testing.T) {
+	ctx := context.Background()
+	auth := &Auth{ID: "claude-legacy.json", FileName: "claude-legacy.json", Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+		"type": "claude", "accessToken": "access-0", "refreshToken": "refresh-0", "expired": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}}
+	manager, store := loadedExpectationManager(t, auth)
+	if saved, _ := manager.PersistMetadataEntry(ctx, auth.ID, 0, "email", "user@example.com", nil); !saved {
+		t.Fatal("metadata entry was not persisted")
+	}
+	if got := store.last(t); got != "refresh-0|access-0" {
+		t.Fatalf("expectation for a legacy-keyed credential = %q, want refresh-0|access-0", got)
+	}
+}
+
+func TestIsStaleRefreshWriteResolvesLegacyClaudeTokenKeys(t *testing.T) {
+	expecting := WithPersistExpectation(context.Background(), CredentialTokens{RefreshToken: "refresh-0", AccessToken: "access-0"})
+	cases := map[string]struct {
+		stored string
+		stale  bool
+	}{
+		"legacy keys, same tokens": {stored: `{"refreshToken":"refresh-0","accessToken":"access-0"}`, stale: false},
+		"legacy keys, rotated":     {stored: `{"refreshToken":"refresh-1","accessToken":"access-1"}`, stale: true},
+		// A refresh writes the snake_case keys and leaves the legacy ones behind, so the snake_case value wins.
+		"rotated past legacy keys": {stored: `{"refresh_token":"refresh-1","access_token":"access-1","refreshToken":"refresh-0","accessToken":"access-0"}`, stale: true},
+	}
+	for name, tc := range cases {
+		if got := IsStaleRefreshWrite(expecting, []byte(tc.stored)); got != tc.stale {
+			t.Errorf("%s: IsStaleRefreshWrite = %v, want %v", name, got, tc.stale)
+		}
+	}
+}
