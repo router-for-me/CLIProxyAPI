@@ -171,8 +171,16 @@ func validDataPlanePublicPath(path string) bool {
 	if strings.HasSuffix(path, "/") || strings.Contains(path, "//") {
 		return false
 	}
-	if strings.ContainsAny(path, " \t\r\n?#\\") {
+	// "%" is rejected because the router matches the decoded request path while
+	// the route table stores the declared literal, so a percent-encoded segment
+	// would register a route that ordinary requests can never reach.
+	if strings.ContainsAny(path, " \t\r\n?#\\%") {
 		return false
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7f {
+			return false
+		}
 	}
 	if strings.Contains(path, ":") || strings.Contains(path, "*") || strings.Contains(path, "..") {
 		return false
