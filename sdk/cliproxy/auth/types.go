@@ -421,7 +421,10 @@ type ModelState struct {
 	quotaForceCooldownUntil  time.Time `json:"-"`
 	nonQuotaCooldownUntil    time.Time `json:"-"`
 	nonCapacityCooldownUntil time.Time `json:"-"`
-	forceCooldownSeeded      bool      `json:"-"`
+	// transientNotFoundLevel counts consecutive generic Antigravity NOT_FOUND
+	// cooldowns for this model. Runtime only; cleared on success.
+	transientNotFoundLevel int  `json:"-"`
+	forceCooldownSeeded    bool `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop
