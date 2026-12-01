@@ -823,7 +823,7 @@ func TestCopilotCatalogFetchOutcomesAndCredentialPreservation(t *testing.T) {
 			r := newCopilotCatalogTestRefresher(t, m, &config.Config{})
 			a := registerCopilotCatalogTestAuth(t, m, time.Now().Add(-copilot.CatalogMaxAge*3/4))
 			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", copilotCatalogTransport(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Path != "/models" || req.Header.Get("Authorization") != "Bearer old-token" {
+				if (req.URL.Path != "/models" && req.URL.Path != "/meta") || req.Header.Get("Authorization") != "Bearer old-token" {
 					t.Fatal("incorrect discovery request")
 				}
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"data":[]}`)), Request: req}, nil

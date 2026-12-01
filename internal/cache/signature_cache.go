@@ -10,6 +10,7 @@ import (
 	"time"
 
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -54,6 +55,11 @@ func WithSignatureCacheScope(ctx context.Context, scope string) context.Context 
 	})
 }
 
+// SignatureCacheScope returns the bound upstream credential signature scope on ctx.
+func SignatureCacheScope(ctx context.Context) (string, bool) {
+	return signatureCacheScope(ctx)
+}
+
 func signatureCacheScope(ctx context.Context) (string, bool) {
 	if ctx == nil {
 		return "", false
@@ -96,6 +102,7 @@ var currentSignatureKVClient = func() (signatureKVClient, bool, error) {
 type groupCache struct {
 	mu      sync.RWMutex
 	entries map[string]SignatureEntry
+	deleted bool
 }
 
 // hashText creates a stable, Unicode-safe key from text content
@@ -141,12 +148,12 @@ func purgeExpiredCaches() {
 				delete(sc.entries, k)
 			}
 		}
-		isEmpty := len(sc.entries) == 0
-		sc.mu.Unlock()
-		// Remove cache bucket if empty
-		if isEmpty {
-			signatureCache.Delete(key)
+		// Remove cache bucket while holding the lock to prevent TOCTOU eviction.
+		if len(sc.entries) == 0 && !sc.deleted {
+			sc.deleted = true
+			signatureCache.CompareAndDelete(key, sc)
 		}
+		sc.mu.Unlock()
 		return true
 	})
 	purgeExpiredCodexReasoningReplayCache(now)
@@ -191,15 +198,20 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 
 	groupKey := signatureCacheGroupKey(modelName, scope)
 	textHash := hashText(text)
-	sc := getOrCreateGroupCache(groupKey)
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-
-	sc.entries[textHash] = SignatureEntry{
-		Signature: signature,
-		Timestamp: time.Now(),
+	for {
+		sc := getOrCreateGroupCache(groupKey)
+		sc.mu.Lock()
+		if sc.deleted {
+			sc.mu.Unlock()
+			continue
+		}
+		sc.entries[textHash] = SignatureEntry{
+			Signature: signature,
+			Timestamp: time.Now(),
+		}
+		sc.mu.Unlock()
+		return true
 	}
-	return true
 }
 
 // GetCachedSignature retrieves a legacy, unscoped signature for compatibility callers.
@@ -220,6 +232,9 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 	scope, scopeBound := signatureCacheScope(ctx)
 	modelGroup := GetModelGroup(modelName)
 	if scopeBound && scope == "" && !allowLegacyScope {
+		if modelGroup == "gemini" {
+			return "skip_thought_signature_validator", nil
+		}
 		return "", nil
 	}
 	groupKey := signatureCacheGroupKey(modelName, scope)
@@ -335,11 +350,11 @@ func DeleteCachedSignatureRequired(ctx context.Context, modelName, text string) 
 	sc := val.(*groupCache)
 	sc.mu.Lock()
 	delete(sc.entries, textHash)
-	isEmpty := len(sc.entries) == 0
-	sc.mu.Unlock()
-	if isEmpty {
-		signatureCache.Delete(groupKey)
+	if len(sc.entries) == 0 && !sc.deleted {
+		sc.deleted = true
+		signatureCache.CompareAndDelete(groupKey, sc)
 	}
+	sc.mu.Unlock()
 	return nil
 }
 
@@ -348,15 +363,20 @@ func HasValidSignature(modelName, signature string) bool {
 	return (signature != "" && len(signature) >= MinValidSignatureLen) || (signature == "skip_thought_signature_validator" && GetModelGroup(modelName) == "gemini")
 }
 
+// GetModelGroup resolves the signature cache family for modelName via
+// signature.SignatureProviderFromModelName so cache bucketing stays strictly
+// aligned with provider compatibility classification.
 func GetModelGroup(modelName string) string {
-	if strings.Contains(modelName, "gpt") {
-		return "gpt"
-	} else if strings.Contains(modelName, "claude") {
+	switch internalsignature.SignatureProviderFromModelName(modelName) {
+	case internalsignature.SignatureProviderClaude:
 		return "claude"
-	} else if strings.Contains(modelName, "gemini") {
+	case internalsignature.SignatureProviderGemini:
 		return "gemini"
+	case internalsignature.SignatureProviderGPT:
+		return "gpt"
+	default:
+		return modelName
 	}
-	return modelName
 }
 
 func signatureKVKey(modelName, text string) string {
