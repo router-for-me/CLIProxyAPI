@@ -668,6 +668,7 @@ upstream:
 #           action: "stop"     # "stop" (return error, no cooling), "stop-and-cooldown" (return error and cool down),
 #                              # "continue" (try next credential, no cooling), "continue-and-cooldown" (try next credential and cool down)
 #       base-url: "https://generativelanguage.googleapis.com"
+#       allow-vertex-signatures: false # optional: preserve Vertex bare-Tink thought signatures for Vertex-backed relays serving AI Studio paths
 #       headers:
 #         X-Custom-Header: "custom-value"
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.
@@ -727,6 +728,7 @@ upstream:
 #             - "invalid_argument"
 #           action: "continue"
 #       base-url: "https://generativelanguage.googleapis.com"
+#       allow-vertex-signatures: false # optional: preserve Vertex bare-Tink thought signatures for Vertex-backed relays
 #       headers:
 #         X-Custom-Header: "custom-value"
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.
