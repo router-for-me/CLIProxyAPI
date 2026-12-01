@@ -2,69 +2,52 @@ package cliproxy
 
 import (
 	"fmt"
-	"net/http"
 	"net/url"
 	"sort"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
-// Antigravity egress hygiene: warn-only checks on credential outbound
-// configuration. Two conditions are surfaced at startup, on config reload and
-// on Antigravity credential updates:
+// Antigravity egress hygiene: warn-only checks on the proxy settings written in
+// configuration, surfaced at startup, on config reload and on Antigravity
+// credential updates:
 //
-//   - a credential with no proxy at all (bare egress) sends requests straight
-//     from this host; and
-//   - several credentials sharing one configured egress (the same global,
-//     per-account or inherited environment proxy endpoint) may be correlatable
-//     as one origin.
+//   - a credential configured to connect directly ("direct"/"none");
+//   - a credential with no proxy configured at all, which uses whatever network
+//     settings the process inherits (environment proxy variables or the
+//     embedding application's transport) — its actual egress is not verified;
+//   - several credentials sharing one configured proxy endpoint (per-account
+//     proxy_url or the global proxy-url), which may be correlatable as one origin.
 //
-// The check inspects configuration only and cannot observe the actual outbound
-// IP (a proxy may rotate or fan out). It never blocks startup or mutates
-// credentials.
-const antigravityEgressBare = "\x00bare"
+// The check reads configuration only. It deliberately does not emulate the
+// runtime's routing or transports, and it cannot observe the actual outbound IP
+// (a proxy may rotate or fan out). It never blocks startup or mutates credentials.
 
-// antigravityInheritedProxyFunc returns the proxy function that credentials
-// without an explicit proxy actually use: the executor's base transport, which
-// honors HTTPS_PROXY / HTTP_PROXY / NO_PROXY by default and any customization an
-// SDK embedder made to http.DefaultTransport. It is a variable so tests can stub
-// it.
-var antigravityInheritedProxyFunc = executor.AntigravityBaseTransportProxy
+// antigravityEgressClass is how a credential's egress is configured.
+type antigravityEgressClass int
 
-// antigravityEnvProxyEndpoints evaluates the inherited transport's proxy function
-// for each given target URL and returns the canonical proxy endpoint per target,
-// aligned with targets; "" means that target is reached directly. It is a
-// variable so tests can stub it.
-var antigravityEnvProxyEndpoints = func(targets []string) []string {
-	endpoints := make([]string, len(targets))
-	proxyFn := antigravityInheritedProxyFunc()
-	if proxyFn == nil {
-		return endpoints
-	}
-	for i, target := range targets {
-		req, errReq := http.NewRequest(http.MethodGet, target, nil)
-		if errReq != nil {
-			continue
-		}
-		proxyURL, errProxy := proxyFn(req)
-		if errProxy != nil || proxyURL == nil {
-			continue
-		}
-		endpoints[i] = canonicalAntigravityProxyEndpoint(proxyURL.String())
-	}
-	return endpoints
+const (
+	antigravityEgressProxy     antigravityEgressClass = iota // a concrete proxy endpoint
+	antigravityEgressDirect                                  // explicitly direct
+	antigravityEgressInherited                               // nothing (valid) configured
+)
+
+// antigravityEgressReport is the configuration-level egress picture.
+type antigravityEgressReport struct {
+	directIDs    []string
+	inheritedIDs []string
+	invalidIDs   []string // effective proxy setting (per-account or global) does not parse
+	proxyCounts  map[string]int
 }
 
 // canonicalAntigravityProxyEndpoint reduces a proxy URL to "scheme://host:port"
-// (lower-cased, without userinfo or path) so the same proxy configured through a
-// per-account proxy_url, the global proxy-url or the environment lands in one
-// egress bucket. Unparseable values are returned trimmed.
+// (lower-cased, without userinfo or path) so the same proxy written in a
+// per-account proxy_url and in the global proxy-url lands in one bucket.
+// Unparseable values are returned trimmed.
 func canonicalAntigravityProxyEndpoint(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	parsed, errParse := url.Parse(trimmed)
@@ -74,110 +57,86 @@ func canonicalAntigravityProxyEndpoint(raw string) string {
 	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
 }
 
-// antigravityEgressTargets returns the upstream URLs a credential's requests
-// can effectively reach, using the executor's own routing resolution (custom
-// base_url, AICODE_ENDPOINT_URL, effective endpoint mode). It is a variable so
-// tests can stub it.
-var antigravityEgressTargets = func(cfg *config.Config, auth *coreauth.Auth) []string {
-	return helps.AntigravityEgressTargets(cfg, auth)
+// classifyAntigravityEgress mirrors the precedence of the runtime proxy setting
+// (a non-empty per-account proxy_url wins over the global proxy-url) without
+// resolving inherited settings.
+func classifyAntigravityEgress(auth *coreauth.Auth, globalProxyURL string) (class antigravityEgressClass, endpoint string, invalid bool) {
+	rawAuth := strings.TrimSpace(auth.ProxyURL)
+	if rawAuth != "" {
+		setting, _ := proxyutil.Parse(rawAuth)
+		switch setting.Mode {
+		case proxyutil.ModeProxy:
+			return antigravityEgressProxy, canonicalAntigravityProxyEndpoint(rawAuth), false
+		case proxyutil.ModeDirect:
+			return antigravityEgressDirect, "", false
+		default:
+			// A malformed per-account value still takes precedence over the global
+			// proxy at runtime and falls back to the inherited transport.
+			return antigravityEgressInherited, "", true
+		}
+	}
+	rawGlobal := strings.TrimSpace(globalProxyURL)
+	if rawGlobal != "" {
+		setting, _ := proxyutil.Parse(rawGlobal)
+		switch setting.Mode {
+		case proxyutil.ModeProxy:
+			return antigravityEgressProxy, canonicalAntigravityProxyEndpoint(rawGlobal), false
+		case proxyutil.ModeDirect:
+			return antigravityEgressDirect, "", false
+		default:
+			// An unparseable global proxy-url also falls back to the inherited
+			// transport at runtime; flag it rather than call it unconfigured.
+			return antigravityEgressInherited, "", true
+		}
+	}
+	return antigravityEgressInherited, "", false
 }
 
-// collectAntigravityEgress classifies each enabled Antigravity credential by its
-// outbound egress and returns the bare-egress credential IDs and a count of
-// credentials per egress key. A credential counts once per distinct egress key,
-// so a credential whose targets resolve to several inherited proxies contributes
-// to each of them. It is pure apart from the injectable environment probe, so
-// the hygiene policy can be tested without capturing logs.
-func collectAntigravityEgress(auths []*coreauth.Auth, cfg *config.Config) (bareIDs []string, egressCounts map[string]int) {
+// collectAntigravityEgress classifies every enabled Antigravity credential. It is
+// pure, so the hygiene policy can be tested without capturing logs.
+func collectAntigravityEgress(auths []*coreauth.Auth, cfg *config.Config) antigravityEgressReport {
 	globalProxyURL := ""
 	if cfg != nil {
 		globalProxyURL = cfg.ProxyURL
 	}
-	globalSetting, _ := proxyutil.Parse(globalProxyURL)
-	globalMode := globalSetting.Mode
-	egressCounts = make(map[string]int)
-
-	inheritedKeysByTarget := make(map[string][]string)
-	inheritedEgress := func(auth *coreauth.Auth) []string {
-		targets := antigravityEgressTargets(cfg, auth)
-		cacheKey := strings.Join(targets, ",")
-		if keys, ok := inheritedKeysByTarget[cacheKey]; ok {
-			return keys
-		}
-		var keys []string
-		seen := make(map[string]struct{})
-		for _, endpoint := range antigravityEnvProxyEndpoints(targets) {
-			key := antigravityEgressBare
-			if endpoint != "" {
-				// Key the inherited environment proxy by its endpoint, like an
-				// explicit proxy, so credentials on different environment proxies
-				// are not counted as sharing one.
-				key = "proxy:" + endpoint
-			}
-			if _, dup := seen[key]; !dup {
-				seen[key] = struct{}{}
-				keys = append(keys, key)
-			}
-		}
-		if len(keys) == 0 {
-			keys = []string{antigravityEgressBare}
-		}
-		inheritedKeysByTarget[cacheKey] = keys
-		return keys
-	}
-
+	report := antigravityEgressReport{proxyCounts: make(map[string]int)}
 	for _, auth := range auths {
 		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || !strings.EqualFold(auth.Provider, "antigravity") {
 			continue
 		}
-		setting, _ := proxyutil.Parse(auth.ProxyURL)
-		rawAuthProxy := strings.TrimSpace(auth.ProxyURL)
-		var keys []string
-		switch {
-		case setting.Mode == proxyutil.ModeProxy:
-			keys = []string{"proxy:" + canonicalAntigravityProxyEndpoint(rawAuthProxy)}
-		case setting.Mode == proxyutil.ModeDirect:
-			// Explicit "direct"/"none" bypasses every proxy, including the
-			// global and environment ones.
-			keys = []string{antigravityEgressBare}
-		case rawAuthProxy != "":
-			// A non-empty but malformed per-account value still takes precedence
-			// over the global proxy at runtime (see antigravityProxyURL); transport
-			// construction fails and falls back to the inherited default
-			// transport, so it egresses via the environment proxy if any, else bare.
-			keys = inheritedEgress(auth)
-		case globalMode == proxyutil.ModeProxy:
-			// Key a concrete global proxy by its endpoint, exactly like a
-			// per-account proxy, so an account that explicitly sets the same URL
-			// is recognized as sharing it.
-			keys = []string{"proxy:" + canonicalAntigravityProxyEndpoint(globalProxyURL)}
-		case globalMode == proxyutil.ModeDirect:
-			keys = []string{antigravityEgressBare}
-		default:
-			// Nothing configured: the runtime inherits the process environment.
-			keys = inheritedEgress(auth)
+		class, endpoint, invalid := classifyAntigravityEgress(auth, globalProxyURL)
+		if invalid {
+			report.invalidIDs = append(report.invalidIDs, auth.ID)
+			continue
 		}
-		for _, key := range keys {
-			egressCounts[key]++
-			if key == antigravityEgressBare {
-				bareIDs = append(bareIDs, auth.ID)
-			}
+		switch class {
+		case antigravityEgressProxy:
+			report.proxyCounts[endpoint]++
+		case antigravityEgressDirect:
+			report.directIDs = append(report.directIDs, auth.ID)
+		default:
+			report.inheritedIDs = append(report.inheritedIDs, auth.ID)
 		}
 	}
-	return bareIDs, egressCounts
+	return report
 }
 
 // antigravityHygieneWarnings renders the current warning set as messages.
 func antigravityHygieneWarnings(auths []*coreauth.Auth, cfg *config.Config) []string {
-	bareIDs, egressCounts := collectAntigravityEgress(auths, cfg)
-
+	report := collectAntigravityEgress(auths, cfg)
 	var warnings []string
-	for _, id := range bareIDs {
-		warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: credential %s has no proxy configured and will connect directly from this host; set proxy_url on the account or a global proxy-url", id))
+	for _, id := range report.directIDs {
+		warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: credential %s is configured to connect directly from this host; set proxy_url on the account or a global proxy-url to route it through a proxy", id))
 	}
-	for key, n := range egressCounts {
-		if n > 1 && strings.HasPrefix(key, "proxy:") {
-			warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share proxy endpoint %s (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n, proxyutil.Redact(strings.TrimPrefix(key, "proxy:"))))
+	for _, id := range report.invalidIDs {
+		warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: credential %s resolves to an invalid proxy setting (per-account proxy_url or global proxy-url), so it falls back to the process's inherited network settings and its actual egress is not verified", id))
+	}
+	for _, id := range report.inheritedIDs {
+		warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: credential %s has no proxy configured; it uses the process's inherited network settings (environment proxy variables or the embedding application's transport), so its actual egress is not verified", id))
+	}
+	for endpoint, n := range report.proxyCounts {
+		if n > 1 {
+			warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share proxy endpoint %s (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n, proxyutil.Redact(endpoint)))
 		}
 	}
 	sort.Strings(warnings)

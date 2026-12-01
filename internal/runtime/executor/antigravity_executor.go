@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	antigravityBaseURLDaily                = helps.AntigravityDailyBaseURL
+	antigravityBaseURLDaily                = "https://daily-cloudcode-pa.googleapis.com"
 	antigravitySandboxBaseURLDaily         = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 	antigravityBaseURLProd                 = "https://cloudcode-pa.googleapis.com"
 	antigravityCountTokensPath             = "/v1internal:countTokens"
@@ -1298,14 +1298,3 @@ func antigravityRedirectOriginPort(u *url.URL) string {
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *AntigravityExecutor) SupportsApplyPatch() bool { return e != nil }
-
-// AntigravityBaseTransportProxy returns the Proxy function of the base transport
-// that credentials without an explicit proxy are cloned from, so diagnostics can
-// evaluate inherited egress exactly as the runtime does (including an embedder
-// that customized http.DefaultTransport). A nil result means direct connections.
-func AntigravityBaseTransportProxy() func(*http.Request) (*url.URL, error) {
-	if antigravityBaseTransport == nil {
-		return nil
-	}
-	return antigravityBaseTransport.Proxy
-}
