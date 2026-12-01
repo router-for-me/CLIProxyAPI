@@ -743,6 +743,7 @@ func resetAntigravityAICodeProbeCaches() {
 	antigravityAICodeTokenCache.Purge()
 	antigravityAICodeTokenCacheMu.Unlock()
 	helps.ResetAntigravityAICodeScopeCooldown()
+	helps.ResetAntigravityAICodeBareDenials()
 	antigravityAICodeTokenGroup.Store(&singleflight.Group{})
 }
 
@@ -2230,13 +2231,16 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, errGrant
 		}
+		if errors.Is(errGrant, antigravity.ErrInvalidAICodeToken) {
+			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusAuthError}, errGrant
+		}
 		if errGrant != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, errGrant
 		}
 		expiresAt := antigravity.AICodeTokenExpiresAt(reqStart, expiresIn)
 		commitNow := antigravityNowFunc()
 		if !expiresAt.After(commitNow) {
-			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("aicode token expired before use")
+			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusAuthError}, antigravity.ErrInvalidAICodeToken
 		}
 		if !helps.CommitAntigravityAICodeTokenIfUnchanged(exchangeGuard, commitNow, func() {
 			antigravityAICodeTokenCacheMu.Lock()
@@ -2276,6 +2280,9 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
 	}
 	credKey := antigravityAICodeProbeCredentialKey(auth, refreshToken)
+	if helps.HasAntigravityAICodeBareDenial(credKey, antigravityNowFunc()) {
+		return nil, nil, "", antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeLicenseNotAttempted
+	}
 	if now := antigravityNowFunc(); isAntigravityAICodeScopeCooldown(credKey, now) {
 		s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, nil, now)
 		return nil, nil, "", antigravityAICodeProbeScopeCooldown, antigravityAICodeLicenseNotAttempted
@@ -2322,6 +2329,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 			log.Warnf("antigravity aicode probe: %s returned LOCATION_NOT_ELIGIBLE; rejecting AICode catalog: %v", stage, errCfg)
 			return antigravityAICodeProbeLocationNotEligible
 		case sdkauth.AntigravityProbeStatusBackendPermissionDenied:
+			helps.RememberAntigravityAICodeBareDenial(credKey, antigravityNowFunc())
 			log.Warnf("antigravity aicode probe: %s returned backend 403 PERMISSION_DENIED; rejecting AICode catalog: %v", stage, errCfg)
 			return antigravityAICodeProbeBackendPermissionDenied
 		case sdkauth.AntigravityProbeStatusForbidden:
@@ -2417,7 +2425,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 
 	// Enforce all 4 Hub 2.36.0 fetchConfig catalog validation gates BEFORE
 	// merging or publishing AICode catalog hints so incomplete/corrupt configs
-	// (e.g. {} or unknown model enums) fall back to preserve v1internal.
+	// (e.g. {} or malformed model enums) fall back to preserve v1internal.
 	if errCatalog := sdkauth.ValidateAICodeConfigCatalog(cfgResp); errCatalog != nil {
 		if errors.Is(errCatalog, sdkauth.ErrAICodeCatalogUnavailable) {
 			return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseNotAttempted
@@ -2442,6 +2450,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 				log.Warnf("antigravity aicode probe: fetchLicenses returned LOCATION_NOT_ELIGIBLE; rejecting AICode catalog: %v", errLic)
 				return nil, nil, "", antigravityAICodeProbeLocationNotEligible, antigravityAICodeLicenseLocationNotEligible
 			case sdkauth.AntigravityProbeStatusBackendPermissionDenied:
+				helps.RememberAntigravityAICodeBareDenial(credKey, antigravityNowFunc())
 				log.Warnf("antigravity aicode probe: fetchLicenses returned backend 403 PERMISSION_DENIED; rejecting AICode catalog: %v", errLic)
 				return nil, nil, "", antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeLicenseBackendPermissionDenied
 			case sdkauth.AntigravityProbeStatusForbidden:
@@ -2483,6 +2492,9 @@ func effectiveAntigravityV1InternalEndpoint(auth *coreauth.Auth) string {
 
 func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, aicodeMode string, baseURLs []string, proxyURL, accessToken, userAgent, cacheKey, routeFingerprint, snapshotRouteFingerprint string) antigravityModelCapabilityProbeResult {
 	if antigravityCatalogScopeDenied(auth, aicodeMode) {
+		return antigravityModelCapabilityProbeResult{hints: antigravityModelCapabilityHints{strictAICodeDenial: true}, status: antigravityProbeStatusForbidden}
+	}
+	if helps.HasAntigravityAICodeBareDenial(helps.AntigravityAICodeCacheKey(auth, ""), antigravityNowFunc()) {
 		return antigravityModelCapabilityProbeResult{hints: antigravityModelCapabilityHints{strictAICodeDenial: true}, status: antigravityProbeStatusForbidden}
 	}
 	project := ""

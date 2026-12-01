@@ -129,6 +129,42 @@ func CleanJSONSchemaForGeminiJSONSchema(jsonStr string) string {
 	})
 }
 
+// DedupeJSONSchemaRequired removes repeated names from required arrays in
+// schema nodes, without traversing example, default, const, or other instance data.
+func DedupeJSONSchemaRequired(raw string) string {
+	var doc *ojson.Doc
+	walkJSONSchemaFields(ojson.Parse(raw), "", func(key string, val ojson.Result, path string) {
+		if key != "required" || !val.IsArray() {
+			return
+		}
+		items := val.Array()
+		if len(items) < 2 {
+			return
+		}
+		seen := make(map[string]struct{}, len(items))
+		unique := make([]string, 0, len(items))
+		for _, item := range items {
+			if item.Type != ojson.String {
+				return
+			}
+			if _, exists := seen[item.Str]; !exists {
+				seen[item.Str] = struct{}{}
+				unique = append(unique, item.Str)
+			}
+		}
+		if len(unique) != len(items) {
+			if doc == nil {
+				doc = ojson.NewDocString(raw)
+			}
+			_ = doc.Set(path, unique)
+		}
+	})
+	if doc == nil {
+		return raw
+	}
+	return doc.String()
+}
+
 // cleanJSONSchema performs the core cleaning operations on the JSON schema.
 func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	// Phase 0: Normalize malformed schemas (e.g. bare property maps and boolean required from MCP tools).
@@ -136,6 +172,7 @@ func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	// local references are inlined and allOf/union structures are resolved, so synthetic placeholders
 	// do not clobber items supplied by $ref targets or allOf branches.
 	jsonStr = normalizeMalformedSchemaObjects(jsonStr)
+	jsonStr = DedupeJSONSchemaRequired(jsonStr)
 	jsonStr = NormalizeJSONSchemaNumericConstraints(jsonStr)
 
 	// Phase 1: Convert and add hints. Every cleaner removes $defs/definitions later, so local
@@ -1814,69 +1851,58 @@ func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
 }
 
 func normalizeNumericSchemaNodeDoc(raw string, node ojson.Result, prefix string, doc **ojson.Doc) {
-	if !node.IsObject() {
-		return
-	}
 	ensureDoc := func() *ojson.Doc {
 		if *doc == nil {
 			*doc = ojson.NewDocString(raw)
 		}
 		return *doc
 	}
-	node.ForEach(func(key, val ojson.Result) bool {
-		keyStr := key.String()
-		switch keyStr {
+	walkJSONSchemaFields(node, prefix, func(key string, val ojson.Result, path string) {
+		switch key {
 		case "type":
 			if val.Type == ojson.Number {
 				if n, ok := parseSchemaNonNegativeInt(val.Raw); ok {
 					if typeName, okType := protoSchemaTypeName(n); okType {
-						_ = ensureDoc().Set(joinOJSONSetPath(prefix, keyStr), typeName)
+						_ = ensureDoc().Set(path, typeName)
 					}
 				}
 			}
 		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
 			if val.Type == ojson.String {
 				if n, ok := parseSchemaNonNegativeInt(val.String()); ok {
-					_ = ensureDoc().Set(joinOJSONSetPath(prefix, keyStr), n)
+					_ = ensureDoc().Set(path, n)
 				}
 			}
+		}
+	})
+}
+
+func walkJSONSchemaFields(node ojson.Result, prefix string, visit func(string, ojson.Result, string)) {
+	if !node.IsObject() {
+		return
+	}
+	node.ForEach(func(key, val ojson.Result) bool {
+		name := key.String()
+		path := joinOJSONSetPath(prefix, name)
+		visit(name, val, path)
+		switch name {
 		case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
 			if val.IsObject() {
-				mapPath := joinOJSONSetPath(prefix, keyStr)
 				val.ForEach(func(propKey, propVal ojson.Result) bool {
-					if propVal.IsObject() {
-						normalizeNumericSchemaNodeDoc(raw, propVal, joinOJSONSetPath(mapPath, escapeOJSONSetPathKey(propKey.String())), doc)
-					}
-					return true
-				})
-			}
-		case "items":
-			itemsPath := joinOJSONSetPath(prefix, keyStr)
-			if val.IsObject() {
-				normalizeNumericSchemaNodeDoc(raw, val, itemsPath, doc)
-			} else if val.IsArray() {
-				idx := 0
-				val.ForEach(func(_, item ojson.Result) bool {
-					if item.IsObject() {
-						normalizeNumericSchemaNodeDoc(raw, item, joinOJSONSetPath(itemsPath, strconv.Itoa(idx)), doc)
-					}
-					idx++
+					walkJSONSchemaFields(propVal, joinOJSONSetPath(path, escapeOJSONSetPathKey(propKey.String())), visit)
 					return true
 				})
 			}
 		case "additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems",
 			"if", "then", "else", "not", "contains", "propertyNames", "contentSchema":
-			if val.IsObject() {
-				normalizeNumericSchemaNodeDoc(raw, val, joinOJSONSetPath(prefix, keyStr), doc)
-			}
-		case "prefixItems", "anyOf", "oneOf", "allOf":
-			if val.IsArray() {
-				listPath := joinOJSONSetPath(prefix, keyStr)
+			walkJSONSchemaFields(val, path, visit)
+		case "items", "prefixItems", "anyOf", "oneOf", "allOf":
+			if name == "items" && val.IsObject() {
+				walkJSONSchemaFields(val, path, visit)
+			} else if val.IsArray() {
 				idx := 0
 				val.ForEach(func(_, item ojson.Result) bool {
-					if item.IsObject() {
-						normalizeNumericSchemaNodeDoc(raw, item, joinOJSONSetPath(listPath, strconv.Itoa(idx)), doc)
-					}
+					walkJSONSchemaFields(item, joinOJSONSetPath(path, strconv.Itoa(idx)), visit)
 					idx++
 					return true
 				})

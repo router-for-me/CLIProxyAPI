@@ -40,7 +40,7 @@ const (
 	AntigravityAICodeFlagEnableInferenceTrafficMigration = "enable-inference-traffic-migration"
 	// AntigravityAICodeFlagSignOutMissingAICodeScope is the Mendel flag indicating legacy credentials missing auth/aicode scope require re-authentication.
 	AntigravityAICodeFlagSignOutMissingAICodeScope = "sign-out-missing-aicode-scope"
-	// AntigravityAICodeFlagUseAICodeMendel is the Mendel flag switching experiment config fetches to GET /v1alpha:fetchConfig.
+	// AntigravityAICodeFlagUseAICodeMendel is the upstream experiment-source selector, retained as metadata.
 	AntigravityAICodeFlagUseAICodeMendel = "use-aicode-mendel"
 	// AntigravityAICodeFlagUseFetchLicenses is the Mendel flag switching tier discovery to GET /v1alpha:fetchLicenses.
 	AntigravityAICodeFlagUseFetchLicenses = "use-aicode-fetch-licenses"

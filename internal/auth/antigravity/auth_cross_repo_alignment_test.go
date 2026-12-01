@@ -155,10 +155,9 @@ func TestCrossRepoAlignmentParseGoogleInBandRPCErrorAndStrictDenials(t *testing.
 		}
 	})
 
-	t.Run("typeless details without ErrorInfo @type are ignored for reason, HasErrorInfo, and IsScopeInsufficient", func(t *testing.T) {
+	t.Run("typeless details permit strict refusals only", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			body string
+			name, body, wantDenial string
 		}{
 			{
 				name: "typeless_access_token_scope_insufficient",
@@ -169,8 +168,13 @@ func TestCrossRepoAlignmentParseGoogleInBandRPCErrorAndStrictDenials(t *testing.
 				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"INVALID_SCOPE"}]}}`,
 			},
 			{
-				name: "typeless_tos_violation",
-				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"TOS_VIOLATION"}]}}`,
+				name:       "typeless_tos_violation",
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"reason":"TOS_VIOLATION"}]}}`,
+				wantDenial: "TOS_VIOLATION",
+			},
+			{
+				name: "free_form_reason_is_not_a_denial",
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"TOS_VIOLATION"},"request":{"details":[{"reason":"TOS_VIOLATION"}]}}`,
 			},
 			{
 				name: "typeless_location_not_eligible",
@@ -188,8 +192,8 @@ func TestCrossRepoAlignmentParseGoogleInBandRPCErrorAndStrictDenials(t *testing.
 				if got.IsScopeInsufficient {
 					t.Fatalf("%s: IsScopeInsufficient = true, want false", tc.name)
 				}
-				if got.HasStrictDenial || got.StrictDenialReason != "" {
-					t.Fatalf("%s: HasStrictDenial=%v StrictDenialReason=%q, want (false, empty)", tc.name, got.HasStrictDenial, got.StrictDenialReason)
+				if got.HasStrictDenial != (tc.wantDenial != "") || got.StrictDenialReason != tc.wantDenial {
+					t.Fatalf("%s: HasStrictDenial=%v StrictDenialReason=%q, want %q", tc.name, got.HasStrictDenial, got.StrictDenialReason, tc.wantDenial)
 				}
 				if got.IsLocationNotEligible || got.DetectedLocation != "" {
 					t.Fatalf("%s: IsLocationNotEligible=%v DetectedLocation=%q, want (false, empty)", tc.name, got.IsLocationNotEligible, got.DetectedLocation)

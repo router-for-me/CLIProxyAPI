@@ -65,7 +65,7 @@ func collectAntigravityPartThoughtSignatures(part ojson.Result) (sigs []string, 
 				}
 				return true
 			})
-		case "extra_content":
+		case "extra_content", "extraContent":
 			if seenParentKeys == nil {
 				seenParentKeys = make(map[string]int, 4)
 			}
@@ -100,7 +100,7 @@ func collectAntigravityPartThoughtSignatures(part ojson.Result) (sigs []string, 
 
 // RecordAntigravityResponseThoughtSignaturesForScope records every non-sentinel
 // thought signature found in an upstream Antigravity response payload under scope.
-func RecordAntigravityResponseThoughtSignaturesForScope(scope string, payload []byte) {
+func RecordAntigravityResponseThoughtSignaturesForScope(ctx context.Context, scope string, payload []byte) {
 	scope = strings.TrimSpace(scope)
 	if scope == "" || len(payload) == 0 {
 		return
@@ -124,7 +124,7 @@ func RecordAntigravityResponseThoughtSignaturesForScope(scope string, payload []
 					contentVal.ForEach(func(_, part ojson.Result) bool {
 						sigs, _, _ := collectAntigravityPartThoughtSignatures(part)
 						for _, sig := range sigs {
-							cache.RecordAntigravityCredentialSignature(scope, sig)
+							cache.RecordAntigravityCredentialSignatureContext(ctx, scope, sig)
 						}
 						return true
 					})
@@ -155,6 +155,63 @@ func RecordAntigravityResponseThoughtSignaturesForScope(scope string, payload []
 		}
 		return true
 	})
+}
+
+// AntigravityRequestSignaturesOwned validates the final request without changing it.
+// Visit duplicate members as well as canonical fields so no parser can select an unchecked value.
+func AntigravityRequestSignaturesOwned(ctx context.Context, doc *ojson.Doc, scope string) bool {
+	if doc == nil {
+		return true
+	}
+	seen := make(map[string]struct{})
+	owned := true
+	checkContent := func(content ojson.Result) bool {
+		if !content.IsObject() {
+			return true
+		}
+		content.ForEach(func(key, parts ojson.Result) bool {
+			if key.Str != "parts" || !parts.IsArray() {
+				return true
+			}
+			parts.ForEach(func(_, part ojson.Result) bool {
+				sigs, _, _ := collectAntigravityPartThoughtSignatures(part)
+				for _, sig := range sigs {
+					if isAntigravityGeminiBypassSentinel(sig) {
+						continue
+					}
+					if _, ok := seen[sig]; !ok {
+						if !cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig) {
+							owned = false
+							return false
+						}
+						seen[sig] = struct{}{}
+					}
+				}
+				return true
+			})
+			return owned
+		})
+		return owned
+	}
+	checkField := func(key, value ojson.Result) bool {
+		switch key.Str {
+		case "contents":
+			if value.IsArray() {
+				value.ForEach(func(_, content ojson.Result) bool { return checkContent(content) })
+			}
+		case "systemInstruction", "system_instruction":
+			return checkContent(value)
+		}
+		return owned
+	}
+	doc.Get("@this").ForEach(func(key, value ojson.Result) bool {
+		if key.Str == "request" && value.IsObject() {
+			value.ForEach(checkField)
+			return owned
+		}
+		return checkField(key, value)
+	})
+	return owned && ctx.Err() == nil
 }
 
 // ScrubForeignAntigravityThoughtSignaturesDoc removes foreign non-sentinel
@@ -681,7 +738,7 @@ func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 				}
 				continue
 			}
-			if scope != "" && cache.HasAntigravityCredentialSignature(scope, sig) {
+			if scope != "" && cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig) {
 				if ownedSig == "" {
 					ownedSig = sig
 				}
@@ -752,7 +809,7 @@ func scrubAntigravityClaudePartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 		unverifiedSig := ""
 		hasForeign := false
 		for _, sig := range sigs {
-			if scope != "" && cache.HasAntigravityCredentialSignature(scope, sig) {
+			if scope != "" && cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig) {
 				if ownedSig == "" {
 					ownedSig = sig
 				}

@@ -91,6 +91,15 @@ func validateAntigravityUnaryContinuationLegPayload(body []byte) error {
 	return nil
 }
 
+func isAntigravityUnaryContinuationBudgetExhausted(statusCode int, body []byte) bool {
+	if !helps.IsAntigravityContinuationBudgetExhaustedError(statusCode, body) {
+		return false
+	}
+	// A budget-like message must not mask a structured account or policy denial.
+	_, strictDenial := helps.HasAntigravityStrictDenialErrorInfo(body)
+	return !strictDenial
+}
+
 func isNonEmptyCandidateMetadataObject(v ojson.Result) bool {
 	if !v.IsObject() || v.Raw == "" {
 		return false
@@ -266,7 +275,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	}
 	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
+	if !isAntigravityPublicCompaction(ctx) && !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
 		var errReplay error
 		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 		if errReplay != nil {
@@ -413,6 +422,9 @@ unaryLegLoop:
 			)
 			if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 				bodyBytes, bodyTruncated, errRead = readAntigravityErrorResponseBody(httpResp)
+				if errRead == nil {
+					rememberAntigravityAICodeWireDenial(auth, usingAICode, httpResp.StatusCode, bodyBytes, bodyTruncated)
+				}
 			} else {
 				remainingLimit := totalResponseLimit - totalResponseBytes
 				if remainingLimit < 0 {
@@ -538,9 +550,9 @@ unaryLegLoop:
 							helps.RecordAPIResponseError(ctx, e.cfg, err)
 							return resp, err
 						}
-						if transientErr, okTransient := transientAntigravity401RefreshError(errRefresh401); okTransient {
-							log.Warnf("antigravity executor: transient token refresh error after HTTP 401 (leg=%d): %v", leg, transientErr)
-							err = transientErr
+						if refreshErr, okReturn := antigravity401RefreshErrorToReturn(errRefresh401); okReturn {
+							log.Warnf("antigravity executor: token refresh error after HTTP 401 (leg=%d): %v", leg, refreshErr)
+							err = refreshErr
 							helps.RecordAPIResponseError(ctx, e.cfg, err)
 							return resp, err
 						}
@@ -549,7 +561,7 @@ unaryLegLoop:
 						e.evictRejectedAICodeAccessToken(auth, rejectedToken)
 					}
 				}
-				if isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) && helps.IsAntigravityContinuationBudgetExhaustedError(httpResp.StatusCode, bodyBytes) {
+				if isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) && isAntigravityUnaryContinuationBudgetExhausted(httpResp.StatusCode, bodyBytes) {
 					log.Debugf("antigravity executor: unary continuation leg %d hit budget exhaustion (status=%d), converting to synthetic MAX_TOKENS", leg, httpResp.StatusCode)
 					synthFrame := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastValidPayload, accumulatedUsage)
 					rawPayloads = append(rawPayloads, synthFrame)
@@ -633,7 +645,7 @@ unaryLegLoop:
 						continue unaryAttemptLoop
 					}
 				}
-				if isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, statusCode, unwrappedBody) && helps.IsAntigravityContinuationBudgetExhaustedError(statusCode, unwrappedBody) {
+				if isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, statusCode, unwrappedBody) && isAntigravityUnaryContinuationBudgetExhausted(statusCode, unwrappedBody) {
 					log.Debugf("antigravity executor: unary continuation leg %d hit in-band budget exhaustion (status=%d), converting to synthetic MAX_TOKENS", leg, statusCode)
 					synthFrame := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastValidPayload, accumulatedUsage)
 					rawPayloads = append(rawPayloads, synthFrame)
@@ -773,10 +785,10 @@ unaryLegLoop:
 	if !isKeepalive {
 		if multiLeg {
 			for _, rawChunk := range rawPayloads {
-				recordAntigravityResponseThoughtSignatures(auth, rawChunk)
+				recordAntigravityResponseThoughtSignatures(ctx, auth, rawChunk)
 			}
 		}
-		recordAntigravityResponseThoughtSignatures(auth, rawResponseBody)
+		recordAntigravityResponseThoughtSignatures(ctx, auth, rawResponseBody)
 	}
 	bodyBytes = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, bodyBytes)
 	var param any
@@ -813,6 +825,39 @@ unaryLegLoop:
 	return resp, nil
 }
 
+type antigravityPublicCompactionKey struct{}
+
+func isAntigravityPublicCompaction(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(antigravityPublicCompactionKey{}) == true
+}
+
+// A summary can carry only inert function declarations. Payload rules remain
+// authoritative: an unsafe override aborts the request instead of being changed.
+func validateAntigravityCompactionTools(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	if !helps.AntigravityCompactionToolsSafe(doc) {
+		return statusErr{code: http.StatusBadRequest, msg: "antigravity compaction requires unambiguous, disabled tool controls", requestScoped: true, requestStop: true}
+	}
+	return nil
+}
+
+func validateAntigravityCompactionSummaryOutput(payload []byte) error {
+	for _, path := range []string{"output", "response.output"} {
+		if output := ojson.GetBytesNoCopy(payload, path); output.IsArray() {
+			for _, item := range output.Array() {
+				switch item.Get("type").Str {
+				case "message", "reasoning":
+				default:
+					return statusErr{code: http.StatusBadGateway, msg: "antigravity compaction returned a non-summary output item", requestStop: true}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	payload := helps.ResponsesCompactionSourcePayload(req, opts)
@@ -830,9 +875,12 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 
-	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
+	summaryResp, errSummary := e.Execute(context.WithValue(ctx, antigravityPublicCompactionKey{}, true), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
+	}
+	if errTools := validateAntigravityCompactionSummaryOutput(summaryResp.Payload); errTools != nil {
+		return resp, errTools
 	}
 
 	respBytes, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
@@ -906,7 +954,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	}
 	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
+	if !isAntigravityPublicCompaction(ctx) && !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
 		var errReplay error
 		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 		if errReplay != nil {
@@ -1056,6 +1104,9 @@ claudeLegLoop:
 			}
 			if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 				bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(httpResp)
+				if errRead == nil {
+					rememberAntigravityAICodeWireDenial(auth, usingAICode, httpResp.StatusCode, bodyBytes, bodyTruncated)
+				}
 				if errRead != nil {
 					if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) {
 						helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
@@ -1170,9 +1221,9 @@ claudeLegLoop:
 							helps.RecordAPIResponseError(ctx, e.cfg, err)
 							return resp, err
 						}
-						if transientErr, okTransient := transientAntigravity401RefreshError(errRefresh401); okTransient {
-							log.Warnf("antigravity executor: transient token refresh error after HTTP 401 (leg=%d): %v", leg, transientErr)
-							err = transientErr
+						if refreshErr, okReturn := antigravity401RefreshErrorToReturn(errRefresh401); okReturn {
+							log.Warnf("antigravity executor: token refresh error after HTTP 401 (leg=%d): %v", leg, refreshErr)
+							err = refreshErr
 							helps.RecordAPIResponseError(ctx, e.cfg, err)
 							return resp, err
 						}
@@ -1457,9 +1508,9 @@ claudeLegLoop:
 	}
 	if !isKeepalive {
 		for _, rawChunk := range rawPayloads {
-			recordAntigravityResponseThoughtSignatures(auth, rawChunk)
+			recordAntigravityResponseThoughtSignatures(ctx, auth, rawChunk)
 		}
-		recordAntigravityResponseThoughtSignatures(auth, aggregatedPayload)
+		recordAntigravityResponseThoughtSignatures(ctx, auth, aggregatedPayload)
 	}
 	reporter.ObserveResponseModel(aggregatedPayload)
 	if _, zeroErrMsg, zeroOutput := helps.CheckGeminiZeroOutputNonStream(responseFormat, aggregatedPayload, true); zeroOutput {
@@ -1536,6 +1587,14 @@ func (e *AntigravityExecutor) convertStreamToNonStream(stream []byte) []byte {
 	return e.convertStreamChunksToNonStream(chunks)
 }
 
+func encodeAntigravityNonStreamJSON(value any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(value) // Callers supply only strings and maps of strings/bools.
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+}
+
 func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []byte {
 	var (
 		responseNodeRaw           string
@@ -1581,8 +1640,7 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 			if pendingThoughtSig != "" {
 				part["thoughtSignature"] = pendingThoughtSig
 			}
-			encoded, _ := json.Marshal(part)
-			parts = append(parts, string(encoded))
+			parts = append(parts, string(encodeAntigravityNonStreamJSON(part)))
 		case "thought":
 			if text == "" && pendingThoughtSig == "" {
 				pendingKind = ""
@@ -1595,8 +1653,7 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 			if pendingThoughtSig != "" {
 				part["thoughtSignature"] = pendingThoughtSig
 			}
-			encoded, _ := json.Marshal(part)
-			parts = append(parts, string(encoded))
+			parts = append(parts, string(encodeAntigravityNonStreamJSON(part)))
 		}
 		pendingKind = ""
 		pendingText.Reset()
@@ -1796,8 +1853,7 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 						// downstream translators keep streaming/non-streaming parity and never
 						// overwrite consecutive detached signatures.
 						flushPending()
-						encoded, _ := json.Marshal(map[string]any{"text": "", "thoughtSignature": sig})
-						parts = append(parts, string(encoded))
+						parts = append(parts, string(encodeAntigravityNonStreamJSON(map[string]any{"text": "", "thoughtSignature": sig})))
 						return true
 					}
 					isThoughtTrailingSig := thought && text == "" && sig != "" && pendingKind == "thought" && pendingThoughtSig == ""
@@ -1898,7 +1954,7 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		partsTotalLen += len(p)
 	}
 
-	traceJSON, _ := json.Marshal(traceID)
+	traceJSON := encodeAntigravityNonStreamJSON(traceID)
 	placeholder := ojson.GetBytesNoCopy(templateBytes, "candidates.0.content.parts")
 	placeholderIdx := placeholder.Index
 	if placeholder.Raw != antigravityPartsPlaceholder || placeholderIdx <= 0 {

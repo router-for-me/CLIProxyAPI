@@ -366,7 +366,7 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 		}
 	})
 
-	t.Run("probeAntigravityAICodeControlPlane ignores typeless scope detail for 19.3 fallback and honors non-2xx wire status over inner RPC code", func(t *testing.T) {
+	t.Run("probeAntigravityAICodeControlPlane ignores typeless scope metadata when caching a bare denial and honors non-2xx wire status over inner RPC code", func(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
 			wireStatus   int
@@ -375,7 +375,7 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 			wantCooldown bool
 		}{
 			{
-				name:         "http_403_permission_denied_with_typeless_scope_detail_falls_back_without_cooldown",
+				name:         "http_403_permission_denied_with_typeless_scope_detail_is_cached_without_scope_cooldown",
 				wireStatus:   http.StatusForbidden,
 				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
 				wantOutcome:  antigravityAICodeProbeBackendPermissionDenied,
@@ -406,7 +406,9 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 				}))
 				t.Cleanup(tokenSrv.Close)
 
+				var configCalls atomic.Int32
 				aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					configCalls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(tc.wireStatus)
 					_, _ = io.WriteString(w, tc.body)
@@ -437,6 +439,13 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 				if gotCooldown := helps.IsAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()); gotCooldown != tc.wantCooldown {
 					t.Fatalf("probeAntigravityAICodeControlPlane(%s) IsAntigravityAICodeScopeCooldown = %v, want %v", tc.name, gotCooldown, tc.wantCooldown)
 				}
+				if tc.wantOutcome == antigravityAICodeProbeBackendPermissionDenied {
+					_, _, _, outcome, _ = svc.probeAntigravityAICodeControlPlane(t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", "antigravity/2.36.0")
+					if outcome != antigravityAICodeProbeBackendPermissionDenied || configCalls.Load() != 1 {
+						t.Fatalf("cached control-plane refusal = %v, fetchConfig calls = %d", outcome, configCalls.Load())
+					}
+				}
+
 			})
 		}
 	})

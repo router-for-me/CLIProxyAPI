@@ -98,7 +98,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	isKeepalive := isAntigravityPromptCacheKeepaliveDoc(doc) || isAntigravityPromptCacheKeepalivePayload(originalPayload)
 	replayScope := antigravityReasoningReplayScope{}
-	if !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
+	if !isAntigravityPublicCompaction(ctx) && !isKeepalive && !isContinuationReq && antigravityUsesReasoningReplayCache(selection.ID) {
 		var errReplay error
 		replayScope, _, errReplay = prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 		if errReplay != nil {
@@ -171,6 +171,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		}
 		if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 			bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(httpResp)
+			if errRead == nil {
+				rememberAntigravityAICodeWireDenial(auth, usingAICode, httpResp.StatusCode, bodyBytes, bodyTruncated)
+			}
 			if errRead != nil {
 				if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) {
 					helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
@@ -267,9 +270,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						helps.RecordAPIResponseError(ctx, e.cfg, err)
 						return nil, err
 					}
-					if transientErr, okTransient := transientAntigravity401RefreshError(errRefresh401); okTransient {
-						log.Warnf("antigravity executor: transient token refresh error after stream HTTP 401: %v", transientErr)
-						err = transientErr
+					if refreshErr, okReturn := antigravity401RefreshErrorToReturn(errRefresh401); okReturn {
+						log.Warnf("antigravity executor: token refresh error after stream HTTP 401: %v", refreshErr)
+						err = refreshErr
 						helps.RecordAPIResponseError(ctx, e.cfg, err)
 						return nil, err
 					}
@@ -497,6 +500,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if nextResp.StatusCode < http.StatusOK || nextResp.StatusCode >= http.StatusMultipleChoices {
 					canRetryLeg401 := !*auth401Retried && (isContinuationLeg || (!emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted())))
 					bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(nextResp)
+					if errRead == nil {
+						rememberAntigravityAICodeWireDenial(auth, usingAICode, nextResp.StatusCode, bodyBytes, bodyTruncated)
+					}
 					if errRead != nil {
 						if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, nextResp.StatusCode, bodyBytes) {
 							activeHeaders = nextResp.Header.Clone()
@@ -610,9 +616,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 								return false
 							}
-							if transientErr, okTransient := transientAntigravity401RefreshError(errRefresh401); okTransient {
-								log.Warnf("antigravity executor: transient token refresh error after stream leg HTTP 401 (continuation=%t): %v", isContinuationLeg, transientErr)
-								streamErr = transientErr
+							if refreshErr, okReturn := antigravity401RefreshErrorToReturn(errRefresh401); okReturn {
+								log.Warnf("antigravity executor: token refresh error after stream leg HTTP 401 (continuation=%t): %v", isContinuationLeg, refreshErr)
+								streamErr = refreshErr
 								stopDeliverySupport()
 								helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 								emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
@@ -1019,7 +1025,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					streamUsage.ObserveAntigravityStream(workingPayload)
 					helps.ObserveAntigravitySafetySignals(antigravityAuthID(auth), workingPayload)
 					if !isKeepalive {
-						helps.RecordAntigravityResponseThoughtSignaturesForScope(sigOwnershipScope, workingPayload)
+						helps.RecordAntigravityResponseThoughtSignaturesForScope(ctx, sigOwnershipScope, workingPayload)
 					}
 					if replayAccumulator != nil {
 						replayAccumulator.ObserveSSELine(workingPayload)
@@ -1317,9 +1323,12 @@ func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth 
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 
-	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
+	summaryResp, errSummary := e.Execute(context.WithValue(ctx, antigravityPublicCompactionKey{}, true), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return nil, errSummary
+	}
+	if errTools := validateAntigravityCompactionSummaryOutput(summaryResp.Payload); errTools != nil {
+		return nil, errTools
 	}
 
 	compactionResp, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)

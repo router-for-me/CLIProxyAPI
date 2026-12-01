@@ -69,6 +69,7 @@ const (
 	antigravity429DecisionInstantRetrySameAuth    antigravity429DecisionKind = "instant_retry_same_auth"
 	antigravity429DecisionShortCooldownSwitchAuth antigravity429DecisionKind = "short_cooldown_switch_auth"
 	antigravity429DecisionFullQuotaExhausted      antigravity429DecisionKind = "full_quota_exhausted"
+	antigravity429DecisionPolicyDenied            antigravity429DecisionKind = "policy_denied"
 )
 
 type antigravity429Decision struct {
@@ -158,24 +159,24 @@ func (e *AntigravityExecutor) matchesAnyRequestScopedErrorRule(ctx context.Conte
 	return okAction
 }
 
-func parseAntigravityPolicyErrorForStatus(statusCode int, body []byte) (string, bool, bool) {
-	reason, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(body)
-	if reason == "TOS_VIOLATION" && statusCode != http.StatusForbidden {
-		return "", false, false
-	}
-	return reason, credentialTerminal, requestTerminal
+// A mismatched HTTP status must not erase a structured denial. Status-sensitive
+// deactivation and appeal handling occur separately.
+func parseAntigravityPolicyErrorForStatus(_ int, body []byte) (string, bool, bool) {
+	return helps.ParseAntigravityPolicyError(body)
 }
 
 func antigravityReadErrorRetryBlocked(statusCode int, headers http.Header, partialBody []byte) bool {
-	if statusCode == http.StatusPaymentRequired {
+	if statusCode == http.StatusPaymentRequired || statusCode == http.StatusForbidden {
 		return true
 	}
 	isNon2xx := statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices
 	if isNon2xx && helps.ExceedsAntigravityRetryDelayCeiling(headers, partialBody, time.Now()) {
 		return true
 	}
-	if isNon2xx && helps.HasAntigravityHardBillingReason(partialBody) {
-		return true
+	if isNon2xx {
+		if _, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(partialBody); credentialTerminal || requestTerminal {
+			return true
+		}
 	}
 	if statusCode == http.StatusTooManyRequests && helps.IsAntigravityHardQuotaExhaustedMessage(partialBody) {
 		return true
@@ -559,8 +560,10 @@ func antigravityContinuationReadErrorRetryBlocked(statusCode int, headers http.H
 	if isNon2xx && helps.ExceedsAntigravityRetryDelayLimit(headers, partialBody, time.Now(), helps.AntigravityContinuationMaxErrorResumeDelay) {
 		return true
 	}
-	if isNon2xx && helps.HasAntigravityHardBillingReason(partialBody) {
-		return true
+	if isNon2xx {
+		if _, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(partialBody); credentialTerminal || requestTerminal {
+			return true
+		}
 	}
 	if statusCode == http.StatusTooManyRequests {
 		if helps.IsAntigravityHardQuotaExhaustedMessage(partialBody) {
@@ -1006,24 +1009,15 @@ func decideAntigravity429WithHeaders(body []byte, headers http.Header) antigravi
 	}
 	allowResourceExhaustedSemantics := isResourceExhausted || (status == "" && !isUnavailable)
 
-	// Check hard-billing ErrorInfo reasons regardless of error.status first so
-	// non-retryable billing/spend-cap stops never fall through to retry.
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
+	// A structured denial takes precedence over capacity, generic quota
+	// details and free-form markers, regardless of ErrorInfo order.
+	if reason, _, _ := helps.ParseAntigravityPolicyError(body); reason != "" {
+		decision.reason = reason
+		decision.kind = antigravity429DecisionPolicyDenied
+		if helps.IsAntigravityHardBillingReason(reason) {
+			decision.kind = antigravity429DecisionFullQuotaExhausted
 		}
-		for _, detail := range details.Array() {
-			if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			reason := strings.Clone(strings.TrimSpace(detail.Get("reason").String()))
-			if helps.IsAntigravityHardBillingReason(reason) {
-				decision.reason = reason
-				decision.kind = antigravity429DecisionFullQuotaExhausted
-				return decision
-			}
-		}
+		return decision
 	}
 
 	if helps.IsAntigravityHardQuotaExhaustedMessage(unwrapped) {
@@ -1435,30 +1429,20 @@ func parseAntigravityTOSViolationForStatus(statusCode int, body []byte) *antigra
 	if violation := parseAntigravityTOSViolation(body); violation != nil {
 		return violation
 	}
-	unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return nil
-	}
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
+	var violation *antigravityTOSViolation
+	typed := false
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Reason != "TOS_VIOLATION" || typed {
+			return
 		}
-		for _, detail := range details.Array() {
-			if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			if !strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "TOS_VIOLATION") {
-				continue
-			}
-			meta := detail.Get("metadata")
-			return &antigravityTOSViolation{
-				AppealURL:     strings.Clone(strings.TrimSpace(meta.Get("appeal_url").String())),
-				AppealURLText: strings.Clone(strings.TrimSpace(meta.Get("appeal_url_link_text").String())),
-			}
+		// Legacy details prove refusal only; the visitor omits their metadata.
+		violation = &antigravityTOSViolation{
+			AppealURL:     strings.Clone(strings.TrimSpace(info.Metadata.Get("appeal_url").Str)),
+			AppealURLText: strings.Clone(strings.TrimSpace(info.Metadata.Get("appeal_url_link_text").Str)),
 		}
-	}
-	return nil
+		typed = !info.Untyped
+	})
+	return violation
 }
 
 func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
@@ -1467,6 +1451,12 @@ func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 
 func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, body []byte) statusErr {
 	err := statusErr{code: statusCode, msg: logging.RedactCredentialSecrets(string(body))}
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Untyped {
+			// Legacy denial evidence stops retries, not the credential itself.
+			err.requestStop = true
+		}
+	})
 	now := time.Now()
 	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
@@ -1503,12 +1493,12 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.validationRequired = true
 			err.credentialScoped = true
 		}
+		if helps.IsAntigravityBackendPermissionDenied(statusCode, body) {
+			err.requestStop = true
+		}
 	}
 	if reason, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); reason != "" {
-		if reason == "TOS_VIOLATION" {
-			if statusCode != http.StatusForbidden {
-				return err
-			}
+		if reason == "TOS_VIOLATION" && statusCode == http.StatusForbidden {
 			if violation := parseAntigravityTOSViolation(body); violation != nil {
 				err.tosViolation = true
 				err.tosAppealURL = violation.AppealURL
@@ -1517,6 +1507,9 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		}
 		if credentialTerminal {
 			err.credentialScoped = true
+			if reason != "ACCESS_TOKEN_EXPIRED" {
+				err.requestStop = true
+			}
 		}
 		if requestTerminal {
 			err.requestStop = true
@@ -2050,6 +2043,9 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 	selection cliproxyauth.AntigravityModelSelection,
 	usePreprod bool,
 ) (*sdkAuth.AICodeQuotaStatusResponse, string, sdkAuth.AntigravityProbeStatus, error) {
+	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
+		return nil, "", sdkAuth.AntigravityProbeStatusBackendPermissionDenied, errDenied
+	}
 	if now := antigravityNow(); e.isInAICodeScopeCooldown(auth, now) {
 		e.warnSignOutMissingAICodeScopeIfEnabled(probeCtx, auth, antigravityAICodeCacheKey(auth), selection.AICodeExperimentFlags, now)
 		return nil, "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errAICodeScopeMissing
@@ -2259,6 +2255,9 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceViaAICode(
 	aicodeLocGen := e.aicodeLocationBlockedGeneration(auth)
 	quotaResp, userTier, status, errFetch := e.fetchAntigravityAICodeQuotaStatus(probeCtx, auth, selection, usePreprod)
 	if errFetch != nil {
+		if errors.Is(errFetch, antigravity.ErrInvalidAICodeToken) || cliproxyauth.IsRequestStopError(errFetch) {
+			return true
+		}
 		switch status {
 		case sdkAuth.AntigravityProbeStatusForbidden:
 			var httpErr *antigravity.HTTPStatusError
@@ -2268,8 +2267,16 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceViaAICode(
 				})
 			}
 			return true
+		case sdkAuth.AntigravityProbeStatusBackendPermissionDenied:
+			var httpErr *antigravity.HTTPStatusError
+			if errors.As(errFetch, &httpErr) {
+				runIfCurrentTask(func() {
+					rememberAntigravityAICodeWireDenial(auth, true, httpErr.StatusCode(), httpErr.Body, false)
+				})
+			}
+			return true
 		case sdkAuth.AntigravityProbeStatusAuthError, sdkAuth.AntigravityProbeStatusScopeInsufficient,
-			sdkAuth.AntigravityProbeStatusLocationNotEligible, sdkAuth.AntigravityProbeStatusBackendPermissionDenied,
+			sdkAuth.AntigravityProbeStatusLocationNotEligible,
 			sdkAuth.AntigravityProbeStatusRateLimited:
 			return true
 		}
@@ -2324,6 +2331,9 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context
 }
 
 func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(ctx context.Context, auth *cliproxyauth.Auth, accessToken string, task *antigravityCreditsRefreshTask) func() {
+	if cachedAntigravityAICodeBareDenial(auth) != nil {
+		return nil
+	}
 	if e == nil || isAntigravityAuthDisabled(auth) || !antigravityCreditsRetryEnabled(e.cfg) || strings.TrimSpace(auth.ID) == "" {
 		return nil
 	}
@@ -2496,6 +2506,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), endpointURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
+	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
 	httpClient := withAntigravityUserProjectRedirectGuard(newAntigravityHTTPClient(loadCtx, e.cfg, auth, 0), auth)
 	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "credits_query").Do(httpReq)

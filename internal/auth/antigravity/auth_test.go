@@ -1630,6 +1630,30 @@ func TestNormalizeQuotaProjectIDStrictIdempotent(t *testing.T) {
 	}
 }
 
+func TestAntigravityLocalProjectIDsAreNotUpstreamProjects(t *testing.T) {
+	for _, project := range []string{"outside-of-project", "default-cli-project", "agy-sobi-project"} {
+		for _, raw := range []string{project, "  PROJECTS/" + strings.ToUpper(project) + "  "} {
+			if got := NormalizeQuotaProjectID(raw); got != "" {
+				t.Fatalf("NormalizeQuotaProjectID(%q) = %q", raw, got)
+			}
+			for _, field := range []any{raw, map[string]any{"id": raw}} {
+				if got := extractCloudaicompanionProject(map[string]any{"cloudaicompanionProject": field}); got != "" {
+					t.Fatalf("extractCloudaicompanionProject accepted %q: %q", raw, got)
+				}
+			}
+			headers := make(http.Header)
+			headers.Set("X-Goog-User-Project", raw)
+			StripLocalAntigravityProjectHeader(headers)
+			if got := headers.Get("X-Goog-User-Project"); got != "" {
+				t.Fatalf("quota header still carries %q", got)
+			}
+		}
+	}
+	if got := extractCloudaicompanionProject(map[string]any{"cloudaicompanionProject": "projects/provider-project"}); got != "provider-project" {
+		t.Fatalf("valid qualified project = %q, want provider-project", got)
+	}
+}
+
 func TestFetchProjectIDAndOnboardUserRejectHTTP200InBandRPCErrors(t *testing.T) {
 	rpcBodies := []struct {
 		name       string

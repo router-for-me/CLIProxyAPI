@@ -1535,6 +1535,20 @@ func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extr
 // IMAGE_SEXUALLY_EXPLICIT, JAILBREAK) or unknown categories return an explicit
 // error instead of silently remapping.
 func NormalizeAntigravityAICodeSafetySettingsDoc(doc *ojson.Doc) error {
+	return normalizeAntigravitySafetySettingsDoc(doc, false)
+}
+
+// NormalizeAntigravityNativeSafetySettingsDoc decodes numeric categories only for
+// an explicitly identified native AICode producer. Shared category names also
+// preserve their meaning if the request is later framed for v1internal.
+func NormalizeAntigravityNativeSafetySettingsDoc(doc *ojson.Doc) error {
+	if doc != nil {
+		canonicalizeAICodeFieldAliasesDoc(doc, "request.safetySettings", "request.safety_settings", "safetySettings", "safety_settings")
+	}
+	return normalizeAntigravitySafetySettingsDoc(doc, true)
+}
+
+func normalizeAntigravitySafetySettingsDoc(doc *ojson.Doc, nativeCategory bool) error {
 	if doc == nil {
 		return nil
 	}
@@ -1548,7 +1562,7 @@ func NormalizeAntigravityAICodeSafetySettingsDoc(doc *ojson.Doc) error {
 		}
 		prefix := fmt.Sprintf("request.safetySettings.%d.", idx)
 		if cat := item.Get("category"); cat.Exists() && cat.Type != ojson.Null {
-			canonical, errCat := normalizeAICodeSafetyCategory(cat)
+			canonical, errCat := normalizeAICodeSafetyCategory(cat, nativeCategory)
 			if errCat != nil {
 				return fmt.Errorf("aicode safetySettings[%d].category: %w", idx, errCat)
 			}
@@ -1639,21 +1653,14 @@ func isAICodeRepresentableHarmCategory(name string) bool {
 	}
 }
 
-func normalizeAICodeSafetyCategory(cat ojson.Result) (string, error) {
+func normalizeAICodeSafetyCategory(cat ojson.Result, nativeCategory bool) (string, error) {
 	switch cat.Type {
 	case ojson.Number:
 		v, ok := antigravity.ParseExactJSONInt64(cat)
 		if !ok {
 			return "", fmt.Errorf("invalid numeric HarmCategory %q", strings.TrimSpace(cat.Raw))
 		}
-		vertexName, okVertex := VertexHarmCategoryEnumName(v)
-		if !okVertex {
-			return "", fmt.Errorf("unknown Vertex HarmCategory enum value %d", v)
-		}
-		if !isAICodeRepresentableHarmCategory(vertexName) {
-			return "", fmt.Errorf("Vertex HarmCategory %s (%d) is not representable in aicode schema", vertexName, v)
-		}
-		return vertexName, nil
+		return normalizeAICodeNumericSafetyCategory(v, nativeCategory)
 	case ojson.String:
 		trimmed := strings.TrimSpace(cat.Str)
 		if trimmed == "" {
@@ -1664,14 +1671,7 @@ func normalizeAICodeSafetyCategory(cat ojson.Result) (string, error) {
 			if errParse != nil {
 				return "", fmt.Errorf("invalid numeric HarmCategory %q", trimmed)
 			}
-			vertexName, okVertex := VertexHarmCategoryEnumName(v)
-			if !okVertex {
-				return "", fmt.Errorf("unknown Vertex HarmCategory enum value %d", v)
-			}
-			if !isAICodeRepresentableHarmCategory(vertexName) {
-				return "", fmt.Errorf("Vertex HarmCategory %s (%d) is not representable in aicode schema", vertexName, v)
-			}
-			return vertexName, nil
+			return normalizeAICodeNumericSafetyCategory(v, nativeCategory)
 		}
 		upper := strings.ToUpper(trimmed)
 		if !isAICodeRepresentableHarmCategory(upper) {
@@ -1681,6 +1681,33 @@ func normalizeAICodeSafetyCategory(cat ojson.Result) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported HarmCategory JSON value %q", strings.TrimSpace(cat.Raw))
 	}
+}
+
+func normalizeAICodeNumericSafetyCategory(value int64, nativeCategory bool) (string, error) {
+	if nativeCategory {
+		switch value {
+		case 0:
+			return "HARM_CATEGORY_UNSPECIFIED", nil
+		case 7:
+			return "HARM_CATEGORY_HARASSMENT", nil
+		case 8:
+			return "HARM_CATEGORY_HATE_SPEECH", nil
+		case 9:
+			return "HARM_CATEGORY_SEXUALLY_EXPLICIT", nil
+		case 10:
+			return "HARM_CATEGORY_DANGEROUS_CONTENT", nil
+		default:
+			return "", fmt.Errorf("unknown native AICode HarmCategory enum value %d", value)
+		}
+	}
+	vertexName, ok := VertexHarmCategoryEnumName(value)
+	if !ok {
+		return "", fmt.Errorf("unknown Vertex HarmCategory enum value %d", value)
+	}
+	if !isAICodeRepresentableHarmCategory(vertexName) {
+		return "", fmt.Errorf("Vertex HarmCategory %s (%d) is not representable in aicode schema", vertexName, value)
+	}
+	return vertexName, nil
 }
 
 func normalizeAICodeSafetyThreshold(thr ojson.Result) (string, bool, error) {

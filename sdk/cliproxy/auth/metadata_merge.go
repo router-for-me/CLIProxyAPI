@@ -92,6 +92,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	merged.CodexRefreshPatch = updated.CodexRefreshPatch
+	if updated.antigravityOAuthLineage.grant == antigravityOAuthTokenBinding(merged) {
+		merged.antigravityOAuthLineage = updated.antigravityOAuthLineage
+	}
 
 	// 1. Refresh Lifecycle Timestamps
 	applyPreservedRejectedTokens(current, merged, true)

@@ -1601,46 +1601,61 @@ func isTerminalUnauthorizedError(err error) bool {
 // tryRefreshAfterUnauthorized refreshes local OAuth credentials once after a
 // 401 so the current auth can be retried before fallback/suspend.
 func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
+	refreshed, ok, _ := m.refreshAfterUnauthorizedForRequest(ctx, auth, execErr, alreadyTried, clientHeaders...)
+	return refreshed, ok
+}
+
+func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool, error) {
 	if m == nil || auth == nil || execErr == nil {
-		return auth, false
+		return auth, false, nil
 	}
+	lockAntigravityRequestAfterUnauthorized(ctx, auth.Provider, execErr)
 	// Request-scoped and explicit hard-stop failures describe this request, not stale credentials.
 	// Refreshing would turn a direct stop/error response into an implicit retry.
 	if isRequestScopedError(execErr) || isRequestStopError(execErr) || isRequestTerminatedError(execErr) || isAntigravityTerminalPolicyStopError(auth.Provider, execErr) || !isUnauthorizedError(execErr) {
-		return auth, false
+		return auth, false, nil
 	}
 	// A 401 matched by a configured request-scoped rule is the rule's to handle: no rejection, no refresh.
 	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.requestScopedErrorConfig(ctx)); ruleMatched {
-		return auth, false
+		return auth, false, nil
 	}
 	// An alternate/downscoped token 401 (e.g. Antigravity v1alpha aicode) or an
 	// unclassified/unsafe 401 (e.g. truncated >4096B body or malformed JSON) must
 	// never condemn the standard OAuth access token or trigger a standard OAuth refresh.
 	if isAlternateTokenUnauthorizedError(execErr) || isUnclassifiedUnauthorizedError(execErr) || isTerminalUnauthorizedError(execErr) {
-		return auth, false
+		return auth, false, nil
 	}
 	// If the executor already performed an in-session 401 refresh attempt, do not
 	// mark stale pre-refresh tokens here or trigger a duplicate Manager refresh.
 	if isUnauthorizedRefreshAttemptedError(execErr) {
-		return auth, false
+		return auth, false, nil
+	}
+	if errOwnership := verifyAntigravityRequestCredential(ctx, auth.Provider, auth, false); errOwnership != nil {
+		return auth, false, errOwnership
 	}
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders...)
 	if failedToken != "" {
 		m.markRejectedAccessToken(auth.ID, failedToken)
 	}
 	if alreadyTried || !authHasRefreshCredential(auth) || hasUnauthorizedAuthFailure(auth) {
-		return auth, false
+		return auth, false, nil
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
 	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
+	if isRequestStopError(errRefresh) || isAntigravityTerminalPolicyStopError(auth.Provider, errRefresh) {
+		return auth, false, wrapRequestStopError(errRefresh)
+	}
 	if errRefresh != nil || refreshed == nil {
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
-		return auth, false
+		return auth, false, nil
 	}
 	if failedToken != "" && authAccessTokenForRequest(ctx, refreshed, clientHeaders...) == failedToken && (refreshed.RejectedAccessToken == failedToken || refreshed.RejectedSIWCAccessToken == failedToken) {
-		return auth, false
+		return auth, false, nil
 	}
-	return refreshed, true
+	if errOwnership := verifyPreparedAntigravityCredential(ctx, auth.Provider, auth, refreshed); errOwnership != nil {
+		return auth, false, errOwnership
+	}
+	return refreshed, true, nil
 }
 
 func invalidGrantBackoffDuration(failures int) time.Duration {
@@ -1924,7 +1939,24 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 
 	base := auth.Clone()
+	if errOwnership := verifyAntigravityRequestCredential(ctx, base.Provider, base, false); errOwnership != nil {
+		return nil, errOwnership
+	}
 	updated, err := exec.Refresh(ctx, base.Clone())
+	// A background refresh has no request to replay. Its existing version
+	// checks protect the store; only an in-flight request needs lineage proof.
+	if err == nil && requestAttemptedAuthsFromContext(ctx) != nil {
+		if errOwnership := verifyPreparedAntigravityCredential(ctx, base.Provider, base, updated); errOwnership != nil {
+			return nil, errOwnership
+		}
+	}
+	// TOS and account validation are credential state, not just request stops.
+	// Let the existing refresh failure handling record them before returning.
+	recordAntigravityDenial := isAntigravityProvider(base.Provider) &&
+		(isTOSViolationErrorForProvider(base.Provider, err) || isAntigravityValidationRequiredError(err))
+	if !recordAntigravityDenial && (isRequestStopError(err) || isAntigravityTerminalPolicyStopError(base.Provider, err)) {
+		return nil, wrapRequestStopError(err)
+	}
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
 	}

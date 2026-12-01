@@ -268,6 +268,7 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 		ModelIDs: map[string]struct{}{
 			"gemini-4-carbon-high": {},
 		},
+		TieredModelIDs: &AntigravityTieredModelConfig{Pro: []string{"gemini-4-carbon-high"}},
 		ModelEnums: map[string]string{
 			"gemini-4-carbon-high": "MODEL_V1INTERNAL_RICHER",
 		},
@@ -583,7 +584,7 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 				if merged.ModelIDs == nil || len(merged.ModelIDs) != 0 {
 					t.Fatalf("expected non-nil empty ModelIDs when all v1alpha items disabled, got %#v", merged.ModelIDs)
 				}
-				if len(merged.ModelEnums) != 0 || len(merged.ThinkingGroups) != 0 || len(merged.AICodeExperiences) != 0 {
+				if len(merged.ModelEnums) != 0 || len(merged.ThinkingGroups) != 0 || len(merged.AICodeExperiences) != 0 || merged.TieredModelIDs != nil {
 					t.Fatalf("expected stale catalog metadata cleared, got %+v", merged)
 				}
 				if merged.AICodeSurfaceConfig != nil {

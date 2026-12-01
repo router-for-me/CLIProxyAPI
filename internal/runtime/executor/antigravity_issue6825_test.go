@@ -68,6 +68,9 @@ func newIssue6825Conversation(t *testing.T, responses ...string) *issue6825Conve
 	t.Helper()
 	cache.ClearAntigravityReasoningReplayCache()
 	t.Cleanup(cache.ClearAntigravityReasoningReplayCache)
+	// Each fake upstream issues the same protocol fixtures under a different test credential.
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 	requests := make(chan issue6825UpstreamRequest, 8)
 	responseIndex := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

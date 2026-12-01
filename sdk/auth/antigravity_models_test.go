@@ -762,6 +762,9 @@ func TestFetchAntigravityAvailableModels_OmitsEmptyProject(t *testing.T) {
 	}{
 		{name: "empty project id", projectID: "", wantBody: `{}`},
 		{name: "whitespace project id", projectID: "  \t\n ", wantBody: `{}`},
+		{name: "outside workspace project", projectID: "outside-of-project", wantBody: `{}`},
+		{name: "default workspace project", projectID: "Projects/default-cli-project", wantBody: `{}`},
+		{name: "local Sobi project", projectID: "  agy-sobi-project  ", wantBody: `{}`},
 		{name: "non-empty project id", projectID: "  aicode-consumers  ", wantBody: `{"project":"aicode-consumers"}`},
 	}
 	for _, tc := range cases {
@@ -1151,4 +1154,37 @@ func TestParseAntigravityModelCapabilityHints_TieredModelIDsAndDisabledFiltering
 			t.Fatalf("TieredModelIDs.Pro = %#v, want [gemini-4-carbon-high]", hints.TieredModelIDs.Pro)
 		}
 	})
+}
+
+func TestAICodeMendelPreservesIndependentFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		specified, enabled bool
+	}{
+		{name: "absent"},
+		{name: "false", specified: true},
+		{name: "true", specified: true, enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &AICodeConfigResponse{BoolFlags: map[string]bool{
+				coreauth.AntigravityAICodeFlagUseJetskiEndpoint:      true,
+				coreauth.AntigravityAICodeFlagUseFetchLicenses:       true,
+				coreauth.AntigravityAICodeFlagDarkLaunchQuotaStatus:  true,
+				coreauth.AntigravityAICodeFlagShadowCallAICodeModels: false,
+				"optional-experiment":                                true,
+			}}
+			if tc.specified {
+				cfg.BoolFlags[coreauth.AntigravityAICodeFlagUseAICodeMendel] = tc.enabled
+			}
+			hints := MergeAICodeConfigIntoCapabilityHints(AntigravityModelCapabilityHints{}, cfg, nil, false)
+			if !hints.AICodeFlagsLoaded || len(hints.AICodeExperimentFlags) != len(cfg.BoolFlags) {
+				t.Fatalf("unexpected flags: %v", hints.AICodeExperimentFlags)
+			}
+			for name, want := range cfg.BoolFlags {
+				if got, ok := hints.AICodeExperimentFlags[name]; !ok || got != want {
+					t.Errorf("%s = (%v, %v), want (%v, true)", name, got, ok, want)
+				}
+			}
+		})
+	}
 }

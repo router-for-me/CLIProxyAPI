@@ -1746,10 +1746,9 @@ func TestAICodeHub2360ControlPlaneRequiredFieldsCatalogGatesAnd403Classification
 		}
 	})
 
-	t.Run("Gate 4 rejects fabricated MODEL_ enums, FetchAICodeLicenses enforces string userTier, and FetchAICodeQuotaStatus requires non-empty buckets", func(t *testing.T) {
-		// Gate 4 must enforce exact case-sensitive membership in Hub 2.36.0's descriptor
-		// enum table (rejecting fabricated placeholder IDs and mis-cased names).
-		for _, goodEnum := range []string{"MODEL_PLACEHOLDER_M18", "MODEL_PLACEHOLDER_M37", "MODEL_PLACEHOLDER_M660", "MODEL_PLACEHOLDER_M667", "MODEL_GEMINI_2_5_FLASH", "MODEL_CLAUDE_SONNET_4_6"} {
+	t.Run("Gate 4 validates MODEL_ enum structure, FetchAICodeLicenses enforces string userTier, and FetchAICodeQuotaStatus requires non-empty buckets", func(t *testing.T) {
+		// A well-formed enum does not need to exist in an older descriptor.
+		for _, goodEnum := range []string{"MODEL_PLACEHOLDER_M18", "MODEL_GEMINI_2_5_FLASH", "MODEL_CLAUDE_SONNET_4_6", "MODEL_GEMINI_9_FLASH", "MODEL_PLACEHOLDER_M9999"} {
 			payload := `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"` + goodEnum + `"}}]}`
 			cfg, ok := ParseAICodeConfig([]byte(payload))
 			if !ok || cfg == nil {
@@ -1760,16 +1759,13 @@ func TestAICodeHub2360ControlPlaneRequiredFieldsCatalogGatesAnd403Classification
 			}
 		}
 		for _, badEnum := range []string{
-			"MODEL_NOT_IN_ANY_DESCRIPTOR",
 			"MODEL_UNSPECIFIED",
-			"MODEL_PLACEHOLDER_M000",
-			"MODEL_PLACEHOLDER_M018",
-			"model_placeholder_m018",
+			"MODEL_",
+			"MODEL_FUTURE-DASH",
+			"MODEL_FUTURE.lower",
+			"MODEL_FUTURE_模型",
+			"MODEL_PLACEHOLDER_m18",
 			"model_placeholder_m18",
-			"model_gemini_2_5_flash",
-			"MODEL_PLACEHOLDER_M999",
-			"MODEL_PLACEHOLDER_M9999",
-			"MODEL_PLACEHOLDER_M",
 			" MODEL_PLACEHOLDER_M18 ",
 			"MODEL_PLACEHOLDER_M18 ",
 			" MODEL_PLACEHOLDER_M18",

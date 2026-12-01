@@ -97,6 +97,9 @@ func IsAntigravityContinuationBudgetExhaustedError(statusCode int, body []byte) 
 	if len(body) == 0 {
 		return false
 	}
+	if _, strictDenial := HasAntigravityStrictDenialErrorInfo(body); strictDenial {
+		return false
+	}
 	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
 	var (
 		hasCode bool
@@ -240,9 +243,8 @@ func antigravityFieldAlias(parent ojson.Result, camel, snake string) ojson.Resul
 }
 
 // ExtractAntigravityContinuationToken inspects both top-level candidates.0 and
-// nested response.candidates.0 for finishReason=="CONTINUATION" and
-// continuationToken. When finishReason is CONTINUATION, isContinuation is true
-// alongside any extracted token.
+// nested response.candidates.0 for a CONTINUATION finish reason and a token,
+// accepting camelCase and snake_case. A non-empty camelCase reason takes precedence.
 func ExtractAntigravityContinuationToken(payload []byte) (token string, isContinuation bool) {
 	if len(payload) == 0 {
 		return "", false
@@ -269,8 +271,9 @@ func ExtractAntigravityContinuationToken(payload []byte) (token string, isContin
 			continue
 		}
 		if finishReason == "" {
-			if fr := strings.TrimSpace(antigravityFieldAlias(cand, "finishReason", "finish_reason").String()); fr != "" {
-				finishReason = fr
+			finishReason = strings.TrimSpace(cand.Get("finishReason").String())
+			if finishReason == "" {
+				finishReason = strings.TrimSpace(cand.Get("finish_reason").String())
 			}
 		}
 		if tok == "" {

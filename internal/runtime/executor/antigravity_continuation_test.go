@@ -3404,6 +3404,62 @@ func TestAntigravityUnaryExecuteContinuation(t *testing.T) {
 		}
 	})
 
+	t.Run("snake_case thought-only continuation with explicit budget exhaustion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			denial bool
+		}{
+			{name: "http", status: http.StatusBadRequest, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted"}}`},
+			{name: "in_band", status: http.StatusOK, body: `{"error":{"code":3,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted"}}`},
+			{name: "strict_denial", status: http.StatusBadRequest, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted","details":[{"reason":"AI_POLICY_REQUIRED"}]}}`, denial: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var reqCount atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					if reqCount.Add(1) == 1 {
+						_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"analysis"}]},"finishReason":"","finish_reason":"CONTINUATION","continuation_token":"tok-snake-budget"}]}}`)
+						return
+					}
+					if token := ojson.GetBytesNoCopy(body, "request.continuationToken").String(); token != "tok-snake-budget" {
+						t.Errorf("leg 2 continuation token = %q", token)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				t.Cleanup(srv.Close)
+				auth := newIssue7882Auth("unary-snake-thought-"+tc.name, srv.URL)
+				t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+				exec := NewAntigravityExecutor(&config.Config{})
+				resp, errExec := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{
+					Model:   model,
+					Payload: []byte(`{"messages":[{"role":"user","content":"continue"}]}`),
+				}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI})
+				if got := reqCount.Load(); got != 2 {
+					t.Fatalf("upstream requests = %d, want 2", got)
+				}
+				if tc.denial {
+					if errExec == nil {
+						t.Fatal("structured policy denial was converted into a successful completion")
+					}
+					return
+				}
+				if errExec != nil {
+					t.Fatalf("Execute() = %v, want synthetic MAX_TOKENS", errExec)
+				}
+				if reason := ojson.GetBytesNoCopy(resp.Payload, "choices.0.finish_reason").String(); reason != "length" {
+					t.Fatalf("finish_reason = %q, want length; payload=%s", reason, resp.Payload)
+				}
+				if content := ojson.GetBytesNoCopy(resp.Payload, "choices.0.message.content").String(); content != "" {
+					t.Fatalf("thought became visible output: %q", content)
+				}
+			})
+		}
+	})
+
 	t.Run("non_native_continuation_without_token_returns_502", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)

@@ -14,9 +14,11 @@ const (
 	AICodeTokenMaxTTLSeconds    = 24 * 60 * 60
 )
 
-// ErrUnusableAICodeTokenGrant indicates that a response does not contain a
-// usable token explicitly issued for the single AICode scope.
+// ErrUnusableAICodeTokenGrant indicates that the exchange did not grant the exact AICode scope.
 var ErrUnusableAICodeTokenGrant = errors.New("aicode token exchange did not return a usable single-scope grant")
+
+// ErrInvalidAICodeToken indicates that the exchange did not return a valid token and lifetime.
+var ErrInvalidAICodeToken = errors.New("aicode token exchange returned an invalid access token or lifetime")
 
 // ParseAICodeTokenGrant validates a successful local OAuth response. Callers
 // handle HTTP/RPC failures, credential binding, and cache policy separately.
@@ -49,29 +51,23 @@ func ParseAICodeTokenGrant(body []byte) (string, int64, error) {
 	}
 
 	scope, token, lifetime := fields["scope"], fields["access_token"], fields["expires_in"]
-	if (scope.Type != ojson.Null && scope.Type != ojson.String) ||
-		(token.Type != ojson.Null && token.Type != ojson.String) ||
-		(lifetime.Type != ojson.Null && lifetime.Type != ojson.Number) {
-		return "", 0, errors.New("aicode token exchange returned invalid grant field types")
+	accessToken := strings.TrimSpace(token.Str)
+	expiresIn, errParse := strconv.ParseInt(lifetime.Raw, 10, 64)
+	if token.Type != ojson.String || accessToken == "" || lifetime.Type != ojson.Number || errParse != nil || expiresIn <= 0 {
+		return "", 0, ErrInvalidAICodeToken
 	}
-	var expiresIn int64
-	if lifetime.Type == ojson.Number {
-		var errParse error
-		expiresIn, errParse = strconv.ParseInt(lifetime.Raw, 10, 64)
-		if errParse != nil {
-			return "", 0, errors.New("aicode token exchange returned invalid expires_in")
-		}
+	if scope.Type != ojson.Null && scope.Type != ojson.String {
+		return "", 0, errors.New("aicode token exchange returned an invalid scope field type")
 	}
 	grantedScopes := strings.Fields(scope.Str)
-	accessToken := strings.TrimSpace(token.Str)
-	if len(grantedScopes) != 1 || grantedScopes[0] != AICodeScope || accessToken == "" || expiresIn <= 0 {
+	if len(grantedScopes) != 1 || grantedScopes[0] != AICodeScope {
 		return "", 0, ErrUnusableAICodeTokenGrant
 	}
 	return strings.Clone(accessToken), expiresIn, nil
 }
 
-// AICodeTokenExpiresAt caps the validated lifetime and measures it from before
-// the exchange, so time spent on the request cannot extend the token's use.
+// AICodeTokenExpiresAt caps the validated lifetime from before the exchange.
+// Use wall time so suspended hosts do not extend the token lifetime.
 func AICodeTokenExpiresAt(requestedAt time.Time, expiresIn int64) time.Time {
-	return requestedAt.Add(time.Duration(min(expiresIn, AICodeTokenMaxTTLSeconds)) * time.Second)
+	return requestedAt.Round(0).Add(time.Duration(min(expiresIn, AICodeTokenMaxTTLSeconds)) * time.Second)
 }
