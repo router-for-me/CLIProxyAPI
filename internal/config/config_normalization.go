@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	sdkpluginstore "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
@@ -503,11 +504,31 @@ func ValidateAntigravityAICodeEndpointMode(raw string) error {
 	return nil
 }
 
+// Validate checks Antigravity provider settings before they are applied.
+func (cfg AntigravityConfig) Validate() error {
+	const prefix = "oauth.providers.antigravity."
+	switch raw := strings.TrimSpace(cfg.TOSPauseWindow); strings.ToLower(raw) {
+	case "", "0", "off", "false", "none", "disabled":
+	default:
+		if window, errParse := time.ParseDuration(raw); errParse != nil || window <= 0 {
+			return fmt.Errorf("invalid %stos-pause-window %q: expected a positive Go duration or an explicit disable value", prefix, raw)
+		}
+	}
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)
+}
+
 // SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
 		return
 	}
+	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
+	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
 	if normalized, ok := NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {

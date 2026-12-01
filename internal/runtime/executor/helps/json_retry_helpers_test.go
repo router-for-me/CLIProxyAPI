@@ -438,3 +438,56 @@ func TestRetryDelayTruncatedKeyAtEOF(t *testing.T) {
 		}
 	})
 }
+
+func TestParseRetryAfterHeaderDuration_RetryAfterMSPrecedence(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("retry-after-ms takes precedence over Retry-After", func(t *testing.T) {
+		hdr := http.Header{}
+		hdr.Set("Retry-After-Ms", "1500")
+		hdr.Set("Retry-After", "10")
+		d, errParse := ParseRetryDelayWithHeaders(hdr, nil, now)
+		if errParse != nil || d == nil {
+			t.Fatalf("ParseRetryDelayWithHeaders() = (%v, %v), want 1500ms", d, errParse)
+		}
+		if *d != 1500*time.Millisecond {
+			t.Fatalf("delay = %v, want 1500ms", *d)
+		}
+	})
+
+	t.Run("non-canonical lowercase retry-after-ms map key is honored", func(t *testing.T) {
+		hdr := http.Header{
+			"retry-after-ms": []string{"250"},
+			"Retry-After":    []string{"30"},
+		}
+		d := parseRetryAfterHeaderDuration(hdr, now, true)
+		if d == nil || *d != 250*time.Millisecond {
+			t.Fatalf("delay = %v, want 250ms", d)
+		}
+	})
+
+	t.Run("zero retry-after-ms respects allowZeroSeconds and falls back when disallowed", func(t *testing.T) {
+		hdr := http.Header{
+			"retry-after-ms": []string{"0"},
+			"Retry-After":    []string{"5"},
+		}
+		if d := parseRetryAfterHeaderDuration(hdr, now, true); d == nil || *d != 0 {
+			t.Fatalf("allowZero=true delay = %v, want 0", d)
+		}
+		if d := parseRetryAfterHeaderDuration(hdr, now, false); d == nil || *d != 5*time.Second {
+			t.Fatalf("allowZero=false delay = %v, want fallback 5s", d)
+		}
+	})
+
+	t.Run("invalid or negative retry-after-ms falls back to Retry-After", func(t *testing.T) {
+		for _, bad := range []string{"-100", "abc", "1.5"} {
+			hdr := http.Header{}
+			hdr.Set("Retry-After-Ms", bad)
+			hdr.Set("Retry-After", "7")
+			d := parseRetryAfterHeaderDuration(hdr, now, true)
+			if d == nil || *d != 7*time.Second {
+				t.Fatalf("retry-after-ms=%q delay = %v, want fallback 7s", bad, d)
+			}
+		}
+	})
+}

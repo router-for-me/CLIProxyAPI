@@ -2132,3 +2132,355 @@ func TestFetchProjectIDLoadCodeAssistTwoPassPaidTierResolution(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityAuthErrorRedactsInlineSecretsAndAppealPLT(t *testing.T) {
+	const fullAppeal = "https://accounts.google.com/appeal?plt=SECRET_AUTH_PLT_77&hl=en"
+	tosBody := `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Denied ya29.a0AfB_authSecret 1//0gAuthRefresh sk-proj-0123456789abcdef8888","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"` + fullAppeal + `"}}]}}`
+	auth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(tosBody)),
+		}, nil
+	})})
+
+	_, err := auth.OnboardUser(context.Background(), "access-token", "free-tier")
+	var httpErr *HTTPStatusError
+	if !errors.As(err, &httpErr) || httpErr == nil {
+		t.Fatalf("expected *HTTPStatusError, got %T (%v)", err, err)
+	}
+	for _, leaked := range []string{"SECRET_AUTH_PLT_77", "ya29.a0AfB_authSecret", "1//0gAuthRefresh", "sk-proj-0123456789abcdef8888"} {
+		if strings.Contains(httpErr.Error(), leaked) {
+			t.Fatalf("HTTPStatusError.Error() leaked %q: %s", leaked, httpErr.Error())
+		}
+	}
+	if !strings.Contains(string(httpErr.ResponseBody()), fullAppeal) {
+		t.Fatalf("ResponseBody() did not preserve full appeal_url for internal metadata extraction: %s", httpErr.ResponseBody())
+	}
+
+	rpcSummary := (GoogleInBandRPCError{
+		Code:    7,
+		Status:  "PERMISSION_DENIED",
+		Message: "bad ya29.a0AfB_rpcTok 1//0gRpcRef https://accounts.google.com/appeal?plt=RPC_PLT_SECRET",
+	}).Summary()
+	for _, leaked := range []string{"ya29.a0AfB_rpcTok", "1//0gRpcRef", "RPC_PLT_SECRET"} {
+		if strings.Contains(rpcSummary, leaked) {
+			t.Fatalf("GoogleInBandRPCError.Summary() leaked %q: %s", leaked, rpcSummary)
+		}
+	}
+
+	t.Run("RPC Summary redacts bare credentials in Status and Message while preserving raw internal fields", func(t *testing.T) {
+		strBody := []byte(`{"error":"ya29.example"}`)
+		parsedStr, okStr := ParseGoogleInBandRPCError(strBody)
+		if !okStr {
+			t.Fatal("ParseGoogleInBandRPCError(string form) = false, want true")
+		}
+		if parsedStr.Status != "ya29.example" || parsedStr.Message != "ya29.example" {
+			t.Fatalf("raw fields altered: status=%q message=%q", parsedStr.Status, parsedStr.Message)
+		}
+		strSummary := parsedStr.Summary()
+		if strings.Contains(strSummary, "ya29.example") || !strings.Contains(strSummary, "[REDACTED]") {
+			t.Fatalf("Summary() leaked or failed to redact string-form RPC status: %q", strSummary)
+		}
+
+		// A secret straddling the 64-byte status truncation boundary must be redacted before truncation.
+		longStrBody := []byte(`{"error":"` + strings.Repeat("x", 56) + ` sk-proj-0123456789abcdef9999"}`)
+		parsedLong, okLong := ParseGoogleInBandRPCError(longStrBody)
+		if !okLong {
+			t.Fatal("ParseGoogleInBandRPCError(long string form) = false, want true")
+		}
+		longSummary := parsedLong.Summary()
+		if strings.Contains(longSummary, "sk-proj-") || strings.Contains(longSummary, "0123456789") {
+			t.Fatalf("Summary() leaked boundary-straddling secret in Status: %q", longSummary)
+		}
+
+		objBody := []byte(`{"error":{"status":"ya29.example","message":"denied 1//0gObjRef appeal denied: plt=PRIVATE_VALUE"}}`)
+		parsedObj, okObj := ParseGoogleInBandRPCError(objBody)
+		if !okObj {
+			t.Fatal("ParseGoogleInBandRPCError(object form) = false, want true")
+		}
+		if parsedObj.Status != "ya29.example" || parsedObj.RawStatus != "ya29.example" {
+			t.Fatalf("raw object status altered: status=%q raw=%q", parsedObj.Status, parsedObj.RawStatus)
+		}
+		objSummary := parsedObj.Summary()
+		for _, leaked := range []string{"ya29.example", "1//0gObjRef", "PRIVATE_VALUE"} {
+			if strings.Contains(objSummary, leaked) {
+				t.Fatalf("object Summary() leaked %q: %q", leaked, objSummary)
+			}
+		}
+		if !strings.Contains(objSummary, "status=[REDACTED]") {
+			t.Fatalf("object Summary() = %q, want status=[REDACTED]", objSummary)
+		}
+	})
+
+	t.Run("OAuth /token and /userinfo non-2xx errors allowlist structured JSON fields and exclude extra fields", func(t *testing.T) {
+		tokenBody := `{"error":"invalid_grant","error_description":"Token expired ya29.a0AfB_descTok","refresh_token":"unprefixed-refresh-secret-999","extra_secret":"should-never-appear"}`
+		tokenAuth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(tokenBody)),
+			}, nil
+		})})
+		_, errTok := tokenAuth.ExchangeCodeForTokensWithPKCE(context.Background(), "code-1", "http://localhost/cb", "verifier-1")
+		if errTok == nil {
+			t.Fatal("ExchangeCodeForTokensWithPKCE() error = nil, want non-nil")
+		}
+		tokMsg := errTok.Error()
+		if !strings.Contains(tokMsg, "invalid_grant") || !strings.Contains(tokMsg, "Token expired") {
+			t.Fatalf("token error missing allowlisted OAuth2 fields: %q", tokMsg)
+		}
+		for _, leaked := range []string{"unprefixed-refresh-secret-999", "should-never-appear", "ya29.a0AfB_descTok"} {
+			if strings.Contains(tokMsg, leaked) {
+				t.Fatalf("token error leaked %q: %q", leaked, tokMsg)
+			}
+		}
+
+		userInfoBody := `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Invalid token ya29.a0AfB_uiTok"},"refresh_token":"unprefixed-ui-refresh-secret"}`
+		uiAuth := NewAntigravityAuth(nil, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(userInfoBody)),
+			}, nil
+		})})
+		_, errUI := uiAuth.FetchUserInfo(context.Background(), "access-token")
+		if errUI == nil {
+			t.Fatal("FetchUserInfo() error = nil, want non-nil")
+		}
+		uiMsg := errUI.Error()
+		if !strings.Contains(uiMsg, "UNAUTHENTICATED") || !strings.Contains(uiMsg, "Invalid token") {
+			t.Fatalf("userinfo error missing allowlisted RPC fields: %q", uiMsg)
+		}
+		for _, leaked := range []string{"unprefixed-ui-refresh-secret", "ya29.a0AfB_uiTok"} {
+			if strings.Contains(uiMsg, leaked) {
+				t.Fatalf("userinfo error leaked %q: %q", leaked, uiMsg)
+			}
+		}
+
+		// Valid JSON without any allowlisted OAuth2/RPC error fields must emit no extra fields.
+		if got := FormatOAuthErrorBody([]byte(`{"refresh_token":"unprefixed-secret-only","access_token":"raw-secret"}`)); got != "" {
+			t.Fatalf("FormatOAuthErrorBody(unlisted JSON) = %q, want empty", got)
+		}
+
+		// Non-JSON bodies use bounded redacted fallback.
+		plainFallback := FormatOAuthErrorBody([]byte("upstream denied: plt=PRIVATE_VALUE ya29.a0AfB_plain " + strings.Repeat("z", 400)))
+		if strings.Contains(plainFallback, "PRIVATE_VALUE") || strings.Contains(plainFallback, "ya29.a0AfB_plain") {
+			t.Fatalf("FormatOAuthErrorBody(non-JSON) leaked secret: %q", plainFallback)
+		}
+		if len(plainFallback) > maxOAuthErrorFallbackSnippetBytes {
+			t.Fatalf("FormatOAuthErrorBody(non-JSON) len = %d, want <= %d", len(plainFallback), maxOAuthErrorFallbackSnippetBytes)
+		}
+	})
+
+	t.Run("truncated >8 KiB OAuth JSON error never falls back to plaintext and never leaks unprefixed secrets", func(t *testing.T) {
+		oversizedBody := `{"refresh_token":"opaque-value","error":"invalid_grant","padding":"` + strings.Repeat("a", maxAntigravityAuthErrorMessageBytes+512) + `"}`
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(oversizedBody)),
+			}, nil
+		})
+		authSvc := NewAntigravityAuth(nil, &http.Client{Transport: rt})
+
+		_, errTok := authSvc.ExchangeCodeForTokensWithPKCE(context.Background(), "code-trunc", "http://localhost/cb", "verifier-trunc")
+		if errTok == nil {
+			t.Fatal("ExchangeCodeForTokensWithPKCE(>8KiB error) = nil, want error")
+		}
+		if !strings.Contains(errTok.Error(), "truncated response body") {
+			t.Fatalf("ExchangeCodeForTokensWithPKCE(>8KiB error) = %q, want truncated response body", errTok.Error())
+		}
+		for _, leaked := range []string{"refresh_token", "opaque-value"} {
+			if strings.Contains(errTok.Error(), leaked) {
+				t.Fatalf("ExchangeCodeForTokensWithPKCE(>8KiB error) leaked %q: %q", leaked, errTok.Error())
+			}
+		}
+
+		_, errUI := authSvc.FetchUserInfo(context.Background(), "access-token")
+		if errUI == nil {
+			t.Fatal("FetchUserInfo(>8KiB error) = nil, want error")
+		}
+		if !strings.Contains(errUI.Error(), "truncated response body") {
+			t.Fatalf("FetchUserInfo(>8KiB error) = %q, want truncated response body", errUI.Error())
+		}
+		for _, leaked := range []string{"refresh_token", "opaque-value"} {
+			if strings.Contains(errUI.Error(), leaked) {
+				t.Fatalf("FetchUserInfo(>8KiB error) leaked %q: %q", leaked, errUI.Error())
+			}
+		}
+
+		// Truncated/malformed JSON starting with '{' or '[' (with or without UTF-8 BOM)
+		// must never echo raw bytes as plaintext in FormatOAuthErrorBody.
+		for _, malformed := range []string{
+			`{"refresh_token":"opaque-value","error":"invalid_grant`,
+			`[{"refresh_token":"opaque-value"`,
+			"\xef\xbb\xbf" + `{"refresh_token":"opaque-value"`,
+		} {
+			if got := FormatOAuthErrorBody([]byte(malformed)); got != "" {
+				t.Fatalf("FormatOAuthErrorBody(%q) = %q, want empty", malformed, got)
+			}
+		}
+	})
+
+	t.Run("non-string RPC status and message fields are detected without serializing nested objects or numeric statuses", func(t *testing.T) {
+		for _, emptyBody := range []string{
+			`{"error":null}`,
+			`{"error":""}`,
+			`{"error":{}}`,
+			`{"error":false}`,
+			`{"error":0}`,
+			`{"error":{"code":0}}`,
+			`{"error":{"code":"0"}}`,
+			`{"error":{"code":"0.0"}}`,
+			`{"response":{"error":{"code":"0"}}}`,
+			`{"error":{"message":null}}`,
+			`{"error":{"details":[]}}`,
+		} {
+			if parsedEmpty, okEmpty := ParseGoogleInBandRPCError([]byte(emptyBody)); okEmpty {
+				t.Fatalf("ParseGoogleInBandRPCError(%s) = (%+v, true), want false", emptyBody, parsedEmpty)
+			}
+		}
+
+		// Non-zero / non-numeric string codes must still be treated as RPC errors.
+		if _, okNonZeroStrCode := ParseGoogleInBandRPCError([]byte(`{"error":{"code":"INTERNAL"}}`)); !okNonZeroStrCode {
+			t.Fatal("ParseGoogleInBandRPCError(string code INTERNAL) = false, want true")
+		}
+
+		// HTTP 200 with string proto3 OK code "0" must not be turned into HTTP 502.
+		okZeroCodeRT := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"0"}}`)),
+			}, nil
+		})
+		okZeroCodeSvc := NewAntigravityAuth(nil, &http.Client{Transport: okZeroCodeRT})
+		if _, errZeroCode := okZeroCodeSvc.ClaimAICodeBankedQuotaResetWithAuthMode(context.Background(), "tok", "https://daily-cloudcode-pa.googleapis.com", "proj-1", "", "rst-1", "req-1"); errZeroCode != nil {
+			t.Fatalf("ClaimAICodeBankedQuotaResetWithAuthMode(HTTP 200 string code 0) = %v, want nil", errZeroCode)
+		}
+
+		nestedMsgBody := []byte(`{"error":{"message":{"refresh_token":"opaque-value"}}}`)
+		parsedNested, okNested := ParseGoogleInBandRPCError(nestedMsgBody)
+		if !okNested {
+			t.Fatal("ParseGoogleInBandRPCError(nested message object only) = false, want true")
+		}
+		if parsedNested.Code != 0 || parsedNested.Status != "" || parsedNested.Message != "" {
+			t.Fatalf("ParseGoogleInBandRPCError(nested message object only) = %+v, want empty scalar fields", parsedNested)
+		}
+		nestedSummary := parsedNested.Summary()
+		if nestedSummary != "unknown RPC error" {
+			t.Fatalf("nested Summary() = %q, want %q", nestedSummary, "unknown RPC error")
+		}
+		for _, leaked := range []string{"refresh_token", "opaque-value", "{", "}"} {
+			if strings.Contains(nestedSummary, leaked) {
+				t.Fatalf("nested Summary() leaked %q: %q", leaked, nestedSummary)
+			}
+		}
+		if got := FormatOAuthErrorBody(nestedMsgBody); got != "" {
+			t.Fatalf("FormatOAuthErrorBody(nested message object) = %q, want empty", got)
+		}
+
+		// HTTP 200 with non-string error envelope must never be treated as success.
+		reasonBody := `{"error":{"message":{"reason":"denied","refresh_token":"opaque-claim-secret"}}}`
+		claimRT := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(reasonBody)),
+			}, nil
+		})
+		claimSvc := NewAntigravityAuth(nil, &http.Client{Transport: claimRT})
+		_, errClaim := claimSvc.ClaimAICodeBankedQuotaResetWithAuthMode(context.Background(), "tok", "https://daily-cloudcode-pa.googleapis.com", "proj-1", "", "rst-1", "req-1")
+		if errClaim == nil {
+			t.Fatal("ClaimAICodeBankedQuotaResetWithAuthMode(HTTP 200 non-string error envelope) = nil, want error")
+		}
+		var httpClaimErr *HTTPStatusError
+		if !errors.As(errClaim, &httpClaimErr) || httpClaimErr.StatusCode() != http.StatusBadGateway {
+			t.Fatalf("ClaimAICodeBankedQuotaResetWithAuthMode() err = %v, want *HTTPStatusError 502", errClaim)
+		}
+		for _, leaked := range []string{"denied", "reason", "refresh_token", "opaque-claim-secret"} {
+			if strings.Contains(errClaim.Error(), leaked) {
+				t.Fatalf("ClaimAICodeBankedQuotaResetWithAuthMode() leaked %q: %q", leaked, errClaim.Error())
+			}
+		}
+
+		nestedWithCodeBody := []byte(`{"error":{"code":400,"status":{"refresh_token":"opaque-status"},"message":{"refresh_token":"opaque-value"}}}`)
+		parsedWithCode, okWithCode := ParseGoogleInBandRPCError(nestedWithCodeBody)
+		if !okWithCode || parsedWithCode.Code != 400 || parsedWithCode.Status != "" || parsedWithCode.Message != "" {
+			t.Fatalf("ParseGoogleInBandRPCError(nested status/message with code) = (%+v, %v), want code=400 and empty status/message", parsedWithCode, okWithCode)
+		}
+		if gotSummary := FormatOAuthErrorBody(nestedWithCodeBody); gotSummary != "code=400" {
+			t.Fatalf("FormatOAuthErrorBody(nested status/message with code) = %q, want %q", gotSummary, "code=400")
+		}
+
+		wrappedNestedBody := []byte(`{"response":{"error":{"status":["opaque-arr"],"message":{"refresh_token":"opaque-value"}}}}`)
+		parsedWrapped, okWrapped := ParseGoogleInBandRPCError(wrappedNestedBody)
+		if !okWrapped {
+			t.Fatal("ParseGoogleInBandRPCError(wrapped nested object/array) = false, want true")
+		}
+		if parsedWrapped.Code != 0 || parsedWrapped.Status != "" || parsedWrapped.Message != "" {
+			t.Fatalf("ParseGoogleInBandRPCError(wrapped nested object/array) = %+v, want empty scalar fields", parsedWrapped)
+		}
+		wrappedSummary := parsedWrapped.Summary()
+		for _, leaked := range []string{"opaque-arr", "refresh_token", "opaque-value", "[", "{"} {
+			if strings.Contains(wrappedSummary, leaked) {
+				t.Fatalf("wrapped Summary() leaked %q: %q", leaked, wrappedSummary)
+			}
+		}
+		if gotWrapped := FormatOAuthErrorBody(wrappedNestedBody); gotWrapped != "" {
+			t.Fatalf("FormatOAuthErrorBody(wrapped nested object/array) = %q, want empty", gotWrapped)
+		}
+
+		if gotNumericStatus := FormatOAuthErrorBody([]byte(`{"error":{"code":403,"status":7,"message":"denied"}}`)); gotNumericStatus != "code=403, denied" {
+			t.Fatalf("FormatOAuthErrorBody(numeric status) = %q, want %q", gotNumericStatus, "code=403, denied")
+		}
+
+		numericOnlyBody := []byte(`{"error":{"status":123456789}}`)
+		parsedNumOnly, okNumOnly := ParseGoogleInBandRPCError(numericOnlyBody)
+		if !okNumOnly || parsedNumOnly.Status != "123456789" || parsedNumOnly.RawStatus != "" {
+			t.Fatalf("ParseGoogleInBandRPCError(numeric status only) = (%+v, %v), want Status=123456789 empty RawStatus ok=true", parsedNumOnly, okNumOnly)
+		}
+		numSummary := parsedNumOnly.Summary()
+		if strings.Contains(numSummary, "123456789") || strings.Contains(numSummary, "status=") {
+			t.Fatalf("Summary(numeric status only) leaked numeric status: %q", numSummary)
+		}
+		if gotNumOAuth := FormatOAuthErrorBody(numericOnlyBody); gotNumOAuth != "" {
+			t.Fatalf("FormatOAuthErrorBody(numeric status only) = %q, want empty", gotNumOAuth)
+		}
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(string(nestedMsgBody))),
+			}, nil
+		})
+		authSvc := NewAntigravityAuth(nil, &http.Client{Transport: rt})
+		_, errTok := authSvc.ExchangeCodeForTokensWithPKCE(context.Background(), "code-nested", "http://localhost/cb", "verifier-nested")
+		if errTok == nil {
+			t.Fatal("ExchangeCodeForTokensWithPKCE(nested message) = nil, want error")
+		}
+		for _, leaked := range []string{"refresh_token", "opaque-value"} {
+			if strings.Contains(errTok.Error(), leaked) {
+				t.Fatalf("ExchangeCodeForTokensWithPKCE(nested message) leaked %q: %q", leaked, errTok.Error())
+			}
+		}
+
+		numRT := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(string(numericOnlyBody))),
+			}, nil
+		})
+		numAuthSvc := NewAntigravityAuth(nil, &http.Client{Transport: numRT})
+		_, errNumTok := numAuthSvc.ExchangeCodeForTokensWithPKCE(context.Background(), "code-num", "http://localhost/cb", "verifier-num")
+		if errNumTok == nil {
+			t.Fatal("ExchangeCodeForTokensWithPKCE(numeric status only) = nil, want error")
+		}
+		if strings.Contains(errNumTok.Error(), "123456789") || strings.Contains(errNumTok.Error(), "status=123456789") {
+			t.Fatalf("ExchangeCodeForTokensWithPKCE(numeric status only) leaked numeric status: %q", errNumTok.Error())
+		}
+	})
+}

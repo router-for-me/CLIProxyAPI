@@ -190,15 +190,15 @@ func TestAntigravityAICodeProbeBaseURLRejectsCleartextAndQuotaProjectParity(t *t
 		}
 	}
 
-	// Invalid Attributes["base_url"] (http:// or trailing CRLF) skips to valid HTTPS Metadata["base_url"].
+	// Invalid administrator URLs cannot fall through to credential metadata.
 	skipBaseAuth := &coreauth.Auth{
 		ID:         "probe-skip-http-to-meta",
 		Provider:   "antigravity",
 		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 	}
-	if gotBase, gotExplicit := resolveAntigravityAICodeProbeBaseURL(skipBaseAuth); !gotExplicit || gotBase != "https://businessaicode.googleapis.com" {
-		t.Fatalf("resolveAntigravityAICodeProbeBaseURL(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, true)", gotBase, gotExplicit)
+	if gotBase, gotExplicit := resolveAntigravityAICodeProbeBaseURL(skipBaseAuth); gotExplicit || gotBase != antigravityAICodeProdEndpoint {
+		t.Fatalf("credential metadata overrode the default route: (%q, %v)", gotBase, gotExplicit)
 	}
 	crlfBaseAuth := &coreauth.Auth{
 		ID:         "probe-crlf-only",

@@ -405,6 +405,7 @@ func (s *Service) clearAntigravityPublishedSnapshotForAuth(authID string, expect
 			fenceEpoch = pubMaxReg
 		}
 		if fenceEpoch > 0 {
+			evictAntigravityCapabilityEntriesLocked(authID, fenceEpoch)
 			s.recordAntigravityRemovedEpochLocked(authID, fenceEpoch, antigravityNowFunc())
 		}
 	}
@@ -554,15 +555,7 @@ func (s *Service) hasPendingAICodeKVClear(auth *coreauth.Auth) bool {
 }
 
 func antigravityProbeRefreshGrant(auth *coreauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if grant, _ := auth.Metadata[key].(string); strings.TrimSpace(grant) != "" {
-			return strings.TrimSpace(grant)
-		}
-	}
-	return ""
+	return coreauth.AntigravityRefreshGrant(auth)
 }
 
 func antigravityModelEnumGrant(auth *coreauth.Auth) [sha256.Size]byte {

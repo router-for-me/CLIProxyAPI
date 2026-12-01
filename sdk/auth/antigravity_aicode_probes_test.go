@@ -1168,15 +1168,15 @@ func TestParseAICodeConfigAndLicensesRejectMalformedContainers(t *testing.T) {
 		})
 	}
 
-	// Null, absent, empty, and all-disabled catalogs remain valid.
-	if cfg, ok := ParseAICodeConfig([]byte(`{"experimentConfig":null,"availableModels":null,"availableExperiences":[],"agySurfaceConfig":null}`)); !ok || cfg == nil {
-		t.Fatalf("ParseAICodeConfig(nulls/empty) = (%+v, %v), want valid", cfg, ok)
+	// Empty successful responses do not replace a verified catalog.
+	if cfg, ok := ParseAICodeConfig([]byte(`{"experimentConfig":null,"availableModels":null,"availableExperiences":[],"agySurfaceConfig":null}`)); ok || cfg != nil {
+		t.Fatalf("ParseAICodeConfig(nulls/empty) = (%+v, %v), want invalid", cfg, ok)
 	}
 	if cfg, ok := ParseAICodeConfig([]byte(`{"availableExperiences":[{"name":"x","model":null,"disabled":true,"surfaceConfig":null}],"availableModels":[{"modelId":"m","disabled":true}]}`)); !ok || cfg == nil {
 		t.Fatalf("ParseAICodeConfig(all-disabled/null fields) = (%+v, %v), want valid", cfg, ok)
 	}
-	if lic, ok := ParseAICodeLicenses([]byte(`{"licenses":null}`)); !ok || lic == nil {
-		t.Fatalf("ParseAICodeLicenses(null) = (%+v, %v), want valid", lic, ok)
+	if lic, ok := ParseAICodeLicenses([]byte(`{"licenses":null}`)); ok || lic != nil {
+		t.Fatalf("ParseAICodeLicenses(null) = (%+v, %v), want invalid", lic, ok)
 	}
 }
 
@@ -1990,6 +1990,48 @@ func TestAICodeHub2360ControlPlaneRequiredFieldsCatalogGatesAnd403Classification
 				httpStatus: http.StatusInternalServerError,
 				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
 				want:       AntigravityProbeStatusTransientError,
+			},
+			{
+				name:       "http_400_unstructured_invalid_argument_scope_text_is_not_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"invalid payload mentioning ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_200_inband_400_unstructured_scope_text_is_not_scope_insufficient",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"echoed ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_400_raw_text_scope_is_not_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `plain text ACCESS_TOKEN_SCOPE_INSUFFICIENT`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_403_oauth_invalid_scope_is_not_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":"invalid_scope"}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_400_oauth_invalid_scope_is_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":"invalid_scope"}`,
+				want:       AntigravityProbeStatusScopeInsufficient,
+			},
+			{
+				name:       "http_400_structured_errorinfo_scope_is_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				want:       AntigravityProbeStatusScopeInsufficient,
+			},
+			{
+				name:       "http_403_unstructured_message_scope_is_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusScopeInsufficient,
 			},
 		}
 		for _, tc := range cases {

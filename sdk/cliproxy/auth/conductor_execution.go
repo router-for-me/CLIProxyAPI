@@ -442,7 +442,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
 	}
-	opts, _, errCont := withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
 	if errCont != nil {
 		return cliproxyexecutor.Response{}, errCont
 	}
@@ -721,7 +721,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if errThread != nil {
 		return nil, errThread
 	}
-	opts, _, errCont := withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
 	if errCont != nil {
 		return nil, errCont
 	}
@@ -1080,6 +1080,17 @@ func (s *requestAuthIDSet) add(authID string) {
 	}
 	s.ids[authID] = struct{}{}
 	s.mu.Unlock()
+}
+
+func (s *requestAuthIDSet) soleID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ids) == 1 {
+		for id := range s.ids {
+			return id
+		}
+	}
+	return ""
 }
 
 func (s *requestAuthIDSet) hasOtherThan(authID string) bool {

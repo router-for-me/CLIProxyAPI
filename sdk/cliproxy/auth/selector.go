@@ -1681,6 +1681,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	} else if opts.Metadata != nil {
 		delete(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey)
 		delete(opts.Metadata, cliproxyexecutor.LCPAccessGenerationMetadataKey)
+		delete(opts.Metadata, lcpAntigravityMirrorMetadataKey)
+		delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
 		delete(opts.Metadata, cliproxyexecutor.IsCompactionMetadataKey)
 		delete(opts.Metadata, cliproxyexecutor.NodeKindMetadataKey)
 		if explicitFallbackID != "" {
@@ -2334,16 +2336,52 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 
+	var agNamespace string
+	if lcpProvider == "mixed" {
+		if _, hasAG := antigravityAffinityProviders(provider, auths); hasAG || (isKeepalive && isAntigravityKeepaliveMarked(opts.Metadata)) {
+			if ns := lcpAffinityNamespace("antigravity", model, opts.Metadata); ns != "" && ns != namespace {
+				agNamespace = ns
+			}
+		}
+	}
 	var preservedAuthID string
 	var failedOverFromAuthID string
 	var matchedCrossAccount bool
 	var match cliproxysession.MerklePrefixMatch
 	var ok bool
+	matchedNamespace := namespace
 	if isKeepalive {
 		match, ok = s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
-		if !ok && lcpProvider == "mixed" && isAntigravityKeepaliveMarked(opts.Metadata) {
-			if agNamespace := lcpAffinityNamespace("antigravity", model, opts.Metadata); agNamespace != "" && agNamespace != namespace {
-				match, ok = s.matcher.PeekFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+		if agNamespace != "" {
+			if agMatch, okAG := s.matcher.PeekFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okAG {
+				if !ok || preferAntigravityLCPMatch(match, agMatch) {
+					match, ok = agMatch, true
+					matchedNamespace = agNamespace
+				}
+			}
+		}
+	} else if agNamespace != "" {
+		mixedPeek, okMixed := s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+		agPeek, okAG := s.matcher.PeekFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+		if okAG && (!okMixed || preferAntigravityLCPMatch(mixedPeek, agPeek)) {
+			if agMatch, okMatch := s.matcher.MatchFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okMatch {
+				match, ok = agMatch, true
+				matchedNamespace = agNamespace
+			} else if okMixed {
+				if mixedMatch, okMixedMatch := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okMixedMatch {
+					match, ok = mixedMatch, true
+					matchedNamespace = namespace
+				}
+			}
+		} else if okMixed {
+			if mixedMatch, okMatch := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okMatch {
+				match, ok = mixedMatch, true
+				matchedNamespace = namespace
+			} else if okAG {
+				if agMatch, okAGMatch := s.matcher.MatchFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okAGMatch {
+					match, ok = agMatch, true
+					matchedNamespace = agNamespace
+				}
 			}
 		}
 	} else {
@@ -2426,12 +2464,25 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				}
 				entry.Infof("session-affinity: LCP cache hit | session=%s prefix=%d auth=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.PrefixLength, auth.ID, provider, model)
 			}
+			if agNamespace != "" && opts.Metadata != nil {
+				if isAntigravityAuth(auth) {
+					opts.Metadata[lcpAntigravityMirrorMetadataKey] = true
+					if match.AccessNumber > 0 {
+						opts.Metadata[lcpAntigravityMirrorGenerationMetadataKey] = match.AccessNumber
+					} else {
+						delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
+					}
+				} else {
+					delete(opts.Metadata, lcpAntigravityMirrorMetadataKey)
+					delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
+				}
+			}
 			picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
 			return picked, true, errPick
 		}
 
 		if !match.IsFork && s.rebindOnNever {
-			if bindRes := s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID); bindRes.SessionID != "" {
+			if bindRes := s.matcher.BindFingerprintsWithContext(matchedNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID); bindRes.SessionID != "" {
 				opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = bindRes.SessionID
 				opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = bindRes.SessionID
 				if bindRes.ParentSessionID != "" {
@@ -2441,6 +2492,21 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				}
 				if bindRes.AccessNumber > 0 && opts.Metadata != nil {
 					opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey] = bindRes.AccessNumber
+				}
+				if agNamespace != "" && isAntigravityAuthID(auths, match.AuthID) && opts.Metadata != nil {
+					opts.Metadata[lcpAntigravityMirrorMetadataKey] = true
+					if matchedNamespace == agNamespace {
+						if bindRes.AccessNumber > 0 {
+							opts.Metadata[lcpAntigravityMirrorGenerationMetadataKey] = bindRes.AccessNumber
+						}
+						if primaryBind := s.matcher.BindFingerprintsWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID, bindRes.SessionID); primaryBind.AccessNumber > 0 {
+							opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey] = primaryBind.AccessNumber
+						}
+					} else {
+						if agBind := s.matcher.BindFingerprintsWithSessionID(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID, bindRes.SessionID); agBind.AccessNumber > 0 {
+							opts.Metadata[lcpAntigravityMirrorGenerationMetadataKey] = agBind.AccessNumber
+						}
+					}
 				}
 				if bindRes.IsCompaction {
 					if opts.Metadata != nil {
@@ -2489,20 +2555,60 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if preservedAuthID != "" {
 		bindAuthID = preservedAuthID
 	}
-	if bindRes := s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID); bindRes.SessionID != "" {
+	mirrorAG := agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
+	var (
+		bindRes     cliproxysession.MerklePrefixBindResult
+		primaryGen  uint64
+		agMirrorGen uint64
+	)
+	if mirrorAG && matchedNamespace == agNamespace {
+		bindRes = s.matcher.BindFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID)
+		agMirrorGen = bindRes.AccessNumber
+		if bindRes.SessionID != "" {
+			primaryBind := s.matcher.BindFingerprintsWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, bindRes.SessionID)
+			primaryGen = primaryBind.AccessNumber
+		}
+	} else {
+		bindRes = s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID)
+		primaryGen = bindRes.AccessNumber
+		if mirrorAG && bindRes.SessionID != "" {
+			agBind := s.matcher.BindFingerprintsWithSessionID(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, bindAuthID, bindRes.SessionID)
+			agMirrorGen = agBind.AccessNumber
+		}
+	}
+	if bindRes.SessionID != "" {
 		if crossAccount {
 			s.matcher.MarkCrossAccountFingerprints(namespace, fingerprints)
 			s.matcher.MarkCrossAccountSession(namespace, bindRes.SessionID)
+			if mirrorAG {
+				s.matcher.MarkCrossAccountFingerprints(agNamespace, fingerprints)
+				s.matcher.MarkCrossAccountSession(agNamespace, bindRes.SessionID)
+			}
 		}
-		opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = bindRes.SessionID
-		opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = bindRes.SessionID
-		if bindRes.ParentSessionID != "" {
-			opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = bindRes.ParentSessionID
-		} else if opts.Metadata != nil {
-			delete(opts.Metadata, cliproxyexecutor.ParentSessionIDMetadataKey)
-		}
-		if bindRes.AccessNumber > 0 && opts.Metadata != nil {
-			opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey] = bindRes.AccessNumber
+		if opts.Metadata != nil {
+			opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = bindRes.SessionID
+			opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = bindRes.SessionID
+			if bindRes.ParentSessionID != "" {
+				opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = bindRes.ParentSessionID
+			} else {
+				delete(opts.Metadata, cliproxyexecutor.ParentSessionIDMetadataKey)
+			}
+			if primaryGen > 0 {
+				opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey] = primaryGen
+			} else if bindRes.AccessNumber > 0 {
+				opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey] = bindRes.AccessNumber
+			}
+			if mirrorAG {
+				opts.Metadata[lcpAntigravityMirrorMetadataKey] = true
+				if agMirrorGen > 0 {
+					opts.Metadata[lcpAntigravityMirrorGenerationMetadataKey] = agMirrorGen
+				} else {
+					delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
+				}
+			} else {
+				delete(opts.Metadata, lcpAntigravityMirrorMetadataKey)
+				delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
+			}
 		}
 		if preservedAuthID != "" {
 			if bindRes.IsCompaction {
@@ -2539,8 +2645,39 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			}
 			entry.Infof("session-affinity: LCP cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(bindRes.SessionID), auth.ID, provider, model)
 		}
+	} else if opts.Metadata != nil {
+		delete(opts.Metadata, lcpAntigravityMirrorMetadataKey)
+		delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
 	}
 	return auth, true, nil
+}
+
+const (
+	lcpAntigravityMirrorMetadataKey           = "session_affinity_lcp_antigravity_mirror"
+	lcpAntigravityMirrorGenerationMetadataKey = "session_affinity_lcp_antigravity_mirror_generation"
+)
+
+func preferAntigravityLCPMatch(baseMatch, agMatch cliproxysession.MerklePrefixMatch) bool {
+	if agMatch.PrefixLength != baseMatch.PrefixLength {
+		return agMatch.PrefixLength > baseMatch.PrefixLength
+	}
+	return agMatch.AccessNumber > baseMatch.AccessNumber
+}
+
+func isAntigravityAuth(auth *Auth) bool {
+	return auth != nil && canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "antigravity"
+}
+
+func isAntigravityAuthID(auths []*Auth, authID string) bool {
+	if authID == "" {
+		return false
+	}
+	for _, candidate := range auths {
+		if candidate != nil && candidate.ID == authID {
+			return isAntigravityAuth(candidate)
+		}
+	}
+	return false
 }
 
 func canonicalLCPProvider(provider string) string {
@@ -2897,6 +3034,35 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	// only remove the exact sequence that was attempted.
 	if explicitID == "" && s.matcher != nil {
 		if namespace := lcpAffinityNamespace(ns, nsModel, res.Options.Metadata); namespace != "" {
+			type lcpNamespaceTarget struct {
+				namespace  string
+				generation uint64
+			}
+			var primaryGen uint64
+			var mirrorGen uint64
+			if res.Options.Metadata != nil {
+				if gen, ok := res.Options.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey].(uint64); ok {
+					primaryGen = gen
+				}
+				if gen, ok := res.Options.Metadata[lcpAntigravityMirrorGenerationMetadataKey].(uint64); ok {
+					mirrorGen = gen
+				}
+			}
+			if mirrorGen == 0 {
+				mirrorGen = primaryGen
+			}
+			targets := []lcpNamespaceTarget{{namespace: namespace, generation: primaryGen}}
+			if canonicalLCPProvider(ns) == "mixed" {
+				mirrorAG := canonicalSchedulingProvider(res.Provider) == "antigravity"
+				if !mirrorAG && res.Options.Metadata != nil {
+					mirrorAG, _ = res.Options.Metadata[lcpAntigravityMirrorMetadataKey].(bool)
+				}
+				if mirrorAG {
+					if agNamespace := lcpAffinityNamespace("antigravity", nsModel, res.Options.Metadata); agNamespace != "" && agNamespace != namespace {
+						targets = append(targets, lcpNamespaceTarget{namespace: agNamespace, generation: mirrorGen})
+					}
+				}
+			}
 			fingerprints, minPrefixLength := lcpFingerprintsFromMetadata(res.Options.Metadata)
 			tailFingerprints, _ := res.Options.Metadata[cliproxyexecutor.LCPTailFingerprintsMetadataKey].([]string)
 			envDigest, _ := res.Options.Metadata[cliproxyexecutor.LCPEnvironmentDigestMetadataKey].(string)
@@ -2905,26 +3071,24 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 				fingerprints, minPrefixLength, tailFingerprints, envDigest = s.matcher.PrepareExt(turns)
 			}
 			if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
+				lcpSessionID := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey)
 				if res.Success {
-					s.matcher.TouchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, res.AuthID)
-					if isCrossAccountFailoverMetadata(res.Options.Metadata) {
-						s.matcher.MarkCrossAccountFingerprints(namespace, fingerprints)
-						if lcpSessionID := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey); lcpSessionID != "" {
-							s.matcher.MarkCrossAccountSession(namespace, lcpSessionID)
+					crossAcct := isCrossAccountFailoverMetadata(res.Options.Metadata)
+					for _, target := range targets {
+						s.matcher.TouchFingerprintsWithSessionID(target.namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, res.AuthID, lcpSessionID)
+						if crossAcct {
+							s.matcher.MarkCrossAccountFingerprints(target.namespace, fingerprints)
+							if lcpSessionID != "" {
+								s.matcher.MarkCrossAccountSession(target.namespace, lcpSessionID)
+							}
 						}
 					}
 				} else {
-					var generation uint64
-					if res.Options.Metadata != nil {
-						if gen, ok := res.Options.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey].(uint64); ok {
-							generation = gen
-						}
-					}
-					if !s.matcher.RemoveFingerprintsBefore(namespace, fingerprints, res.AuthID, generation) && res.Options.Metadata != nil {
-						isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
-						if !isFork {
-							if lcpSessionID := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey); lcpSessionID != "" {
-								s.matcher.RemoveSessionBefore(namespace, lcpSessionID, res.AuthID, generation)
+					for _, target := range targets {
+						if !s.matcher.RemoveFingerprintsBefore(target.namespace, fingerprints, res.AuthID, target.generation) && res.Options.Metadata != nil {
+							isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+							if !isFork && lcpSessionID != "" {
+								s.matcher.RemoveSessionBefore(target.namespace, lcpSessionID, res.AuthID, target.generation)
 							}
 						}
 					}
@@ -3011,9 +3175,20 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	}
 }
 
-// peekBoundAuthForRequest returns the currently bound auth ID without refreshing
-// TTL or altering LRU recency.
+// peekBoundAuthForRequest observes only real credential bindings.
 func (s *SessionAffinitySelector) peekBoundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
+	authID, _ := s.peekRequestBinding(providers, model, opts)
+	return authID, authID != ""
+}
+
+func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
+	return s.peekBoundAuthForRequest(providers, model, opts)
+}
+
+// peekRequestBinding does not mutate caches or request metadata. A pending
+// binding is present but has no credential; strict callers must not treat it as
+// permission to fall back to an unbound pool.
+func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -3026,18 +3201,24 @@ func (s *SessionAffinitySelector) peekBoundAuthForRequest(providers []string, mo
 			candidateProviders = append(candidateProviders, p)
 		}
 	}
+	credential := func(authID string) string {
+		if isRealHomeBoundAuthID(authID) {
+			return authID
+		}
+		return ""
+	}
 
-	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	if explicitID == "" && s.matcher != nil {
+	info, _ := cliproxysession.ExtractSessionInfo(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, opts.OriginalRequest)
+	if primaryID == "" && s.matcher != nil {
 		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
-		if len(turns) > 0 {
-			fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
-			if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
-				for _, candProvider := range candidateProviders {
-					if namespace := lcpAffinityNamespace(candProvider, model, opts.Metadata); namespace != "" {
-						if match, ok := s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); ok && !match.IsFork && match.AuthID != "" && match.AuthID != "home-pending" {
-							return match.AuthID, true
-						}
+		fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
+		if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
+			for _, provider := range candidateProviders {
+				if namespace := lcpAffinityNamespace(provider, model, opts.Metadata); namespace != "" {
+					match, ok := s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+					if ok && !match.IsFork && match.AuthID != "" {
+						return credential(match.AuthID), true
 					}
 				}
 			}
@@ -3047,132 +3228,44 @@ func (s *SessionAffinitySelector) peekBoundAuthForRequest(providers []string, mo
 	if s.cache == nil {
 		return "", false
 	}
-	primaryID, fallbackID := explicitID, explicitFallbackID
 	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		primaryID, fallbackID = extractImplicitSessionIDs(opts.OriginalRequest, opts.Metadata)
 	}
-	if primaryID != "" {
-		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
-	}
-	if fallbackID != "" {
-		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	}
-	if primaryID == "" && fallbackID == "" && len(explicitAliasIDs) == 0 {
-		return "", false
-	}
-	providerSet := make(map[string]struct{}, len(providers))
-	for _, p := range providers {
-		if cp := canonicalSchedulingProvider(p); cp != "" && cp != "mixed" {
-			providerSet[cp] = struct{}{}
-		}
+	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+	var agProviders map[string]struct{}
+	if hasAntigravityProvider(providers) {
+		agProviders = map[string]struct{}{"antigravity": {}}
 	}
 	checkID := func(id string) (string, bool) {
 		if id == "" {
 			return "", false
 		}
-		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + id + "::" + modelKey); ok && authID != "" {
-				return authID, true
+		for _, provider := range candidateProviders {
+			if _, _, authID, _, ok := s.cache.PeekWithBinding(provider + "::" + id + "::" + modelKey); ok && authID != "" {
+				return credential(authID), true
 			}
 		}
-		if len(providerSet) > 0 {
-			if authID := s.cache.latestSessionAuth(id, providerSet); authID != "" {
-				return authID, true
-			}
+		if authID := s.cache.latestSessionAuth(id, agProviders); authID != "" {
+			return credential(authID), true
 		}
 		return "", false
 	}
-	if authID, ok := checkID(primaryID); ok {
+	if authID, present := checkID(primaryID); present {
 		return authID, true
 	}
-	for _, rawAlias := range explicitAliasIDs {
-		if authID, ok := checkID(cliproxysession.BoundSessionIdentity(rawAlias)); ok {
+	for _, alias := range aliases {
+		alias = cliproxysession.BoundSessionIdentity(alias)
+		if alias == primaryID || alias == fallbackID {
+			continue
+		}
+		if authID, present := checkID(alias); present {
 			return authID, true
 		}
 	}
-	if fallbackID != "" && fallbackID != primaryID {
-		if authID, ok := checkID(fallbackID); ok {
-			return authID, true
-		}
-	}
-	return "", false
-}
-
-func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
-	if s == nil {
-		return "", false
-	}
-	modelKey := canonicalModelKey(model)
-	candidateProviders := make([]string, 0, len(providers)+1)
-	candidateProviders = append(candidateProviders, "mixed")
-	for _, p := range providers {
-		p = strings.TrimSpace(p)
-		if p != "" && p != "mixed" {
-			candidateProviders = append(candidateProviders, p)
-		}
-	}
-
-	explicitID, explicitFallbackID := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	if explicitID == "" && s.matcher != nil {
-		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
-		if len(turns) > 0 {
-			fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
-			if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
-				for _, candProvider := range candidateProviders {
-					if namespace := lcpAffinityNamespace(candProvider, model, opts.Metadata); namespace != "" {
-						if match, ok := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); ok && !match.IsFork && match.AuthID != "" {
-							return match.AuthID, true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if s.cache == nil {
-		return "", false
-	}
-	primaryID, fallbackID := explicitID, explicitFallbackID
-	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	}
-	if primaryID != "" {
-		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
-	}
-	if fallbackID != "" {
-		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	}
-	isFork := false
-	if opts.Metadata != nil {
-		if forkFlag, ok := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); ok && forkFlag {
-			isFork = true
-		}
-	}
-	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
-
-	if primaryID != "" {
-		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + primaryID + "::" + modelKey); ok && authID != "" {
-				return authID, true
-			}
-		}
-		if hasAntigravityProvider(providers) {
-			if authID := s.cache.latestSessionAuth(primaryID, map[string]struct{}{"antigravity": {}}); authID != "" {
-				return authID, true
-			}
-		}
-	}
-	if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
-		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + fallbackID + "::" + modelKey); ok && authID != "" {
-				return authID, true
-			}
-		}
-		if hasAntigravityProvider(providers) {
-			if authID := s.cache.latestSessionAuth(fallbackID, map[string]struct{}{"antigravity": {}}); authID != "" {
-				return authID, true
-			}
-		}
+	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+	if !isFork && !info.IsFork && fallbackID != primaryID && (!isSubagentSession(primaryID, fallbackID) || s.subagentAffinity) {
+		return checkID(fallbackID)
 	}
 	return "", false
 }
@@ -3282,6 +3375,13 @@ func extractExplicitSessionIDsWithAliases(headers http.Header, payload []byte, m
 			metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = info.ParentSessionID
 		}
 	}
+	return explicitSessionIDsFromInfo(info, payload)
+}
+
+func explicitSessionIDsFromInfo(info cliproxysession.SessionInfo, payload []byte) (string, string, []string) {
+	if info.SessionID == "" || info.ClientType == "lcp" {
+		return "", "", nil
+	}
 	fallback := info.ParentSessionID
 	if fallback == "" && strings.HasPrefix(info.SessionID, "pck:") && len(payload) > 0 {
 		fallback = extractConversationAlias(payload)
@@ -3296,6 +3396,10 @@ func extractSessionIDs(headers http.Header, payload []byte, metadata map[string]
 	if primaryID, fallbackID := extractExplicitSessionIDs(headers, payload, metadata); primaryID != "" {
 		return primaryID, fallbackID
 	}
+	return extractImplicitSessionIDs(payload, metadata)
+}
+
+func extractImplicitSessionIDs(payload []byte, metadata map[string]any) (string, string) {
 	if derivedID := normalizedSessionCandidate(cliproxysession.DerivedID(metadata)); derivedID != "" {
 		return "derived:" + derivedID, ""
 	}

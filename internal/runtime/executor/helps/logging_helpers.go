@@ -1093,17 +1093,17 @@ func SummarizeErrorBody(contentType string, body []byte) string {
 	}
 	if isHTML {
 		if title := extractHTMLTitle(body); title != "" {
-			return title
+			return logging.RedactCredentialSecrets(title)
 		}
 		return "[html body omitted]"
 	}
 
 	// Try to extract error message from JSON response
 	if message := extractJSONErrorMessage(body); message != "" {
-		return message
+		return logging.RedactCredentialSecrets(message)
 	}
 
-	return string(body)
+	return logging.RedactCredentialSecrets(string(body))
 }
 
 func extractHTMLTitle(body []byte) string {
