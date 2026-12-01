@@ -85,3 +85,29 @@ func TestHomeDispatchHeadersIgnoresHeaderCredentialSource(t *testing.T) {
 		t.Fatalf("Authorization = %q, want %q", got.Get("Authorization"), "Bearer 12345")
 	}
 }
+
+func TestHomeContinuationCallerScope(t *testing.T) {
+	bearer := http.Header{"Authorization": {"Bearer fixture-key"}}
+	want := homeContinuationCallerScope(t.Context(), bearer)
+	if want == "" {
+		t.Fatal("missing scope for the request credential")
+	}
+	for _, tc := range []struct {
+		name       string
+		headers    http.Header
+		query      string
+		sameCaller bool
+	}{
+		{name: "alternate header for the same key", headers: http.Header{"X-Api-Key": {"fixture-key"}}, sameCaller: true},
+		{name: "query credential", query: "fixture-key", sameCaller: true},
+		{name: "different caller", headers: http.Header{"Authorization": {"Bearer other-fixture-key"}}},
+		{name: "different fallback credential", headers: http.Header{"Authorization": {"Bearer fixture-key"}, "X-Api-Key": {"other-fixture-key"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), "gin", homeDispatchTestGinContext{query: map[string]string{"key": tc.query}})
+			if got := homeContinuationCallerScope(ctx, tc.headers); got == "" || (got == want) != tc.sameCaller {
+				t.Fatalf("scope equality = %t, want %t", got == want, tc.sameCaller)
+			}
+		})
+	}
+}

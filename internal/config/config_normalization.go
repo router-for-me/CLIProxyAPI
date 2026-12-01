@@ -1,9 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	sdkpluginstore "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
@@ -480,13 +482,60 @@ func NormalizeSensitivePatternsReplace(in []SensitivePatternRule) []SensitivePat
 	return out
 }
 
-// SanitizeAntigravity normalizes Antigravity sensitive-word settings.
+// NormalizeAntigravityAICodeEndpointMode validates and normalizes
+// antigravity.aicode-endpoint-mode. Supported values are "", "v1internal",
+// "auto", and "v1alpha".
+func NormalizeAntigravityAICodeEndpointMode(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", AntigravityAICodeEndpointModeV1Internal, AntigravityAICodeEndpointModeAuto, AntigravityAICodeEndpointModeV1Alpha:
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+// ValidateAntigravityAICodeEndpointMode validates antigravity.aicode-endpoint-mode
+// consistently across startup config loading and management writes.
+func ValidateAntigravityAICodeEndpointMode(raw string) error {
+	if _, ok := NormalizeAntigravityAICodeEndpointMode(raw); !ok {
+		return fmt.Errorf("invalid oauth.providers.antigravity.aicode-endpoint-mode %q (allowed: v1internal, auto, v1alpha)", raw)
+	}
+	return nil
+}
+
+// Validate checks Antigravity provider settings before they are applied.
+func (cfg AntigravityConfig) Validate() error {
+	const prefix = "oauth.providers.antigravity."
+	switch raw := strings.TrimSpace(cfg.TOSPauseWindow); strings.ToLower(raw) {
+	case "", "0", "off", "false", "none", "disabled":
+	default:
+		if window, errParse := time.ParseDuration(raw); errParse != nil || window <= 0 {
+			return fmt.Errorf("invalid %stos-pause-window %q: expected a positive Go duration or an explicit disable value", prefix, raw)
+		}
+	}
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)
+}
+
+// SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
 		return
 	}
+	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
+	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
+	if normalized, ok := NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
+		cfg.Antigravity.AICodeEndpointMode = normalized
+	} else {
+		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
+	}
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.

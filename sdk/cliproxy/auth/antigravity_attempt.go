@@ -200,7 +200,9 @@ func antigravityCreditsAllowsModelState(auth *Auth, state *ModelState, now time.
 		return false
 	}
 	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
-		hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
+		hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) ||
+		(statusCodeFromResult(auth.LastError) == http.StatusPaymentRequired && (auth.Unavailable || auth.NextRetryAfter.After(now))) ||
+		(statusCodeFromResult(state.LastError) == http.StatusPaymentRequired && (state.Unavailable || state.NextRetryAfter.After(now))) {
 		return false
 	}
 	if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
@@ -224,7 +226,8 @@ func antigravityCreditsAllowsSwitchedModelState(auth *Auth, state *ModelState, n
 	if state == nil {
 		return true
 	}
-	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) {
+	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) ||
+		state.nonCapacityCooldownUntil.After(now) || state.nonQuotaCooldownUntil.After(now) {
 		return false
 	}
 	blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
@@ -266,7 +269,13 @@ func antigravityCreditsAllowsCandidateModel(ctx context.Context, auth *Auth, rou
 // An admitted credits retry can pay for model quota, but not bypass an
 // independent, forced, or credential-level cooldown on the selected variant.
 func antigravityCreditsAllowsTargetQuota(auth *Auth, state *ModelState, now time.Time) bool {
-	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) ||
+	if auth == nil || state == nil ||
+		auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
+		hasUnauthorizedAuthFailure(auth) ||
+		auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) ||
+		(statusCodeFromResult(auth.LastError) == http.StatusPaymentRequired && (auth.Unavailable || auth.NextRetryAfter.After(now))) ||
+		(statusCodeFromResult(state.LastError) == http.StatusPaymentRequired && (state.Unavailable || state.NextRetryAfter.After(now))) ||
+		state.Status == StatusDisabled || state.nonCapacityCooldownUntil.After(now) ||
 		!state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) ||
 		state.NextRetryAfter.After(state.Quota.NextRecoverAt) || state.nonQuotaCooldownUntil.After(now) ||
 		effectiveModelForceUntil(state).After(now) || !isQuotaCooldownResultError(state.LastError) {

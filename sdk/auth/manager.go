@@ -80,8 +80,11 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 		return record, "", nil
 	}
 
+	if strings.EqualFold(record.Provider, "antigravity") {
+		return m.saveAntigravityLogin(ctx, cfg, record, loginProxyURL)
+	}
 	if cfg != nil {
-		if dirSetter, ok := m.store.(interface{ SetBaseDir(string) }); ok {
+		if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
 			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
 		if strings.TrimSpace(cfg.AuthDir) != "" {

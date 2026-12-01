@@ -265,8 +265,12 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if m.authEpochs[auth.ID] != 0 && strings.EqualFold(auth.Provider, "antigravity") {
 		// Invalidate the old snapshot before saving the replacement. The auth
 		// mutation gate also excludes publication from the old registration.
+		prevEpoch := m.authEpochs[auth.ID]
+		if existing, exists := m.auths[auth.ID]; exists && existing != nil && existing.RegistrationEpoch > prevEpoch {
+			prevEpoch = existing.RegistrationEpoch
+		}
 		m.mu.Unlock()
-		if errInvalidate := invalidateLocalAntigravityModelEnums(ctx, auth); errInvalidate != nil {
+		if errInvalidate := invalidateLocalAntigravityModelEnums(ctx, m.AntigravitySuppressionOwnerID(), antigravityEnumInvalidation{auth: auth, maxEpoch: prevEpoch}); errInvalidate != nil {
 			return nil, fmt.Errorf("register auth %s: invalidate model enums: %w", auth.ID, errInvalidate)
 		}
 		auth.antigravityEnumRegistration = newAntigravityEnumRegistration()
@@ -283,6 +287,12 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		auth.CopilotCatalog = nil
 	}
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
+	auth.antigravitySuppressionOwner = m.AntigravitySuppressionOwnerID()
+	if strings.EqualFold(auth.Provider, "antigravity") {
+		auth.antigravityEnumRegistrationID = newAntigravityEnumRegistrationID()
+	} else {
+		auth.antigravityEnumRegistrationID = 0
+	}
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
 	} else if auth.CredentialVersion == 0 {
@@ -565,6 +575,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
+	auth.antigravityEnumRegistrationID = existing.antigravityEnumRegistrationID
+	if strings.EqualFold(auth.Provider, "antigravity") {
+		if !strings.EqualFold(existing.Provider, "antigravity") || auth.antigravityEnumRegistrationID == 0 {
+			auth.antigravityEnumRegistrationID = newAntigravityEnumRegistrationID()
+		}
+	} else {
+		auth.antigravityEnumRegistrationID = 0
+	}
+	auth.antigravitySuppressionOwner = m.AntigravitySuppressionOwnerID()
 	if existing.CopilotCatalog != nil || auth.CopilotCatalog != nil {
 		// An unversioned file reload or stale clone cannot replace newer discovery.
 		// A different account or upstream must discover its own permissions.
@@ -800,7 +819,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
 	}
-	if existing.Metadata != nil {
+	if existing.Metadata != nil && AntigravityAuthGrantFingerprint(existing) == AntigravityAuthGrantFingerprint(auth) {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {
 			if auth.Metadata == nil {
 				auth.Metadata = make(map[string]any)
@@ -915,7 +934,7 @@ func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
 	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 		return false
 	}
-	changed := false
+	changed := clearTOSViolationMetadata(auth)
 	for _, state := range auth.ModelStates {
 		if state == nil || state.Status != StatusDisabled {
 			continue
@@ -1091,6 +1110,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 		return false
 	}
 	provider := strings.TrimSpace(existing.Provider)
+	removedEpoch := existing.RegistrationEpoch
 	delete(m.auths, id)
 	m.notifyAuthChangeLocked(id)
 	if m.modelPoolOffsets != nil {
@@ -1119,7 +1139,14 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	}
 	m.authEpochs[id]++
 	tombstoneEpoch := m.authEpochs[id]
+	if strings.EqualFold(provider, "antigravity") {
+		clearAntigravityAICodeMetadataSuppressedForManagerEpoch(m.AntigravitySuppressionOwnerID(), id, removedEpoch)
+	}
 	m.mu.Unlock()
+	if strings.EqualFold(provider, "antigravity") {
+		EvictAntigravityCreditsHint(id)
+		evictLocalAntigravityModelEnums(existing)
+	}
 	m.forgetWeightedAuthUpTo(id, tombstoneEpoch, ^uint64(0))
 	releaseMutation()
 
@@ -1196,15 +1223,15 @@ func (m *Manager) Load(ctx context.Context) error {
 	}
 	// A reload can also reintroduce an ID previously removed from this
 	// manager. Invalidate those registrations, not an ordinary warm startup.
-	var reintroduced []*Auth
+	var reintroduced []antigravityEnumInvalidation
 	m.mu.RLock()
 	for _, auth := range items {
 		if auth != nil && m.authEpochs[auth.ID] != 0 && m.auths[auth.ID] == nil && strings.EqualFold(auth.Provider, "antigravity") {
-			reintroduced = append(reintroduced, auth)
+			reintroduced = append(reintroduced, antigravityEnumInvalidation{auth: auth, maxEpoch: m.authEpochs[auth.ID]})
 		}
 	}
 	m.mu.RUnlock()
-	if errInvalidate := invalidateLocalAntigravityModelEnums(lockCtx, reintroduced...); errInvalidate != nil {
+	if errInvalidate := invalidateLocalAntigravityModelEnums(lockCtx, m.AntigravitySuppressionOwnerID(), reintroduced...); errInvalidate != nil {
 		return fmt.Errorf("load auths: invalidate model enums: %w", errInvalidate)
 	}
 	m.mu.Lock()
@@ -1232,6 +1259,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		knownRegistration := m.authEpochs[auth.ID] != 0
 		m.authEpochs[auth.ID] = max(m.authEpochs[auth.ID], auth.RegistrationEpoch) + 1
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]
+		auth.antigravitySuppressionOwner = m.AntigravitySuppressionOwnerID()
 		auth.Generation = 1
 		if prev, exists := previousAuths[auth.ID]; exists && prev != nil {
 			auth.antigravityEnumRegistration = prev.antigravityEnumRegistration
@@ -1239,8 +1267,26 @@ func (m *Manager) Load(ctx context.Context) error {
 			if CredentialsChanged(prev, auth) {
 				auth.CredentialVersion++
 			}
-		} else if knownRegistration && strings.EqualFold(auth.Provider, "antigravity") {
-			auth.antigravityEnumRegistration = newAntigravityEnumRegistration()
+			if strings.EqualFold(auth.Provider, "antigravity") {
+				if strings.EqualFold(prev.Provider, "antigravity") && prev.antigravityEnumRegistrationID != 0 {
+					auth.antigravityEnumRegistrationID = prev.antigravityEnumRegistrationID
+				} else {
+					auth.antigravityEnumRegistrationID = newAntigravityEnumRegistrationID()
+				}
+				carryForwardAntigravityAICodeMetadataSuppression(m.AntigravitySuppressionOwnerID(), auth.ID, prev.RegistrationEpoch, auth.RegistrationEpoch)
+			} else {
+				auth.antigravityEnumRegistrationID = 0
+				if strings.EqualFold(prev.Provider, "antigravity") {
+					clearAntigravityAICodeMetadataSuppressedForManagerEpoch(m.AntigravitySuppressionOwnerID(), auth.ID, prev.RegistrationEpoch)
+				}
+			}
+		} else if strings.EqualFold(auth.Provider, "antigravity") {
+			if knownRegistration {
+				auth.antigravityEnumRegistration = newAntigravityEnumRegistration()
+			}
+			auth.antigravityEnumRegistrationID = newAntigravityEnumRegistrationID()
+		} else {
+			auth.antigravityEnumRegistrationID = 0
 		}
 		if auth.CredentialVersion == 0 {
 			auth.CredentialVersion = 1
@@ -1253,13 +1299,16 @@ func (m *Manager) Load(ctx context.Context) error {
 		epoch uint64
 	}
 	var removedTombstones []removalTombstone
-	for prevID := range previousAuths {
+	for prevID, prevAuth := range previousAuths {
 		if _, exists := m.auths[prevID]; !exists {
 			m.authEpochs[prevID]++
 			removedTombstones = append(removedTombstones, removalTombstone{
 				id:    prevID,
 				epoch: m.authEpochs[prevID],
 			})
+			if prevAuth != nil && strings.EqualFold(prevAuth.Provider, "antigravity") {
+				clearAntigravityAICodeMetadataSuppressedForManagerEpoch(m.AntigravitySuppressionOwnerID(), prevID, prevAuth.RegistrationEpoch)
+			}
 		}
 	}
 
