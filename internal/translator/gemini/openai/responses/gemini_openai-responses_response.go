@@ -184,6 +184,7 @@ type geminiToResponsesState struct {
 	ActiveStreamingFunc    *translatorcommon.VertexStreamingToolCall
 	ActiveStreamingPatch   *translatorcommon.ApplyPatchCallState
 	HasFailedStreamingFunc bool
+	UsedCallIDs            map[string]struct{}
 
 	// web search aggregation
 	WebSearchStreamMode          bool
@@ -220,6 +221,47 @@ var responseIDCounter uint64
 
 // funcCallIDCounter provides a process-wide unique counter for function call identifiers.
 var funcCallIDCounter uint64
+
+func resolveGeminiResponsesFunctionCallID(fc ojson.Result, evidence *geminiFunctionCallEvidence, useEvidence bool) string {
+	if id := strings.TrimSpace(fc.Get("id").String()); id != "" {
+		return id
+	}
+	if useEvidence && evidence != nil {
+		if id := strings.TrimSpace(evidence.UpstreamID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func claimGeminiResponsesCallID(candidate string, used, reserved map[string]struct{}, fallback func() string) string {
+	id := strings.TrimSpace(candidate)
+	if id != "" && used != nil {
+		if _, exists := used[id]; exists {
+			id = ""
+		}
+	}
+	for id == "" {
+		id = fallback()
+		if used != nil {
+			if _, exists := used[id]; exists {
+				id = ""
+				continue
+			}
+		}
+		if reserved != nil {
+			if _, exists := reserved[id]; exists {
+				id = ""
+				continue
+			}
+		}
+	}
+	cloned := strings.Clone(id)
+	if used != nil {
+		used[cloned] = struct{}{}
+	}
+	return cloned
+}
 
 func pickRequestJSON(originalRequestRawJSON, requestRawJSON []byte) []byte {
 	if len(originalRequestRawJSON) > 0 && ojson.ValidBytes(originalRequestRawJSON) {
@@ -1402,11 +1444,13 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 						if st.FuncArgsBuf[idx] == nil {
 							st.FuncArgsBuf[idx] = &strings.Builder{}
 						}
-						upstreamID := strings.Clone(strings.TrimSpace(fc.Get("id").String()))
-						callID := upstreamID
-						if callID == "" {
-							callID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+						if st.UsedCallIDs == nil {
+							st.UsedCallIDs = make(map[string]struct{})
 						}
+						upstreamID := strings.Clone(strings.TrimSpace(fc.Get("id").String()))
+						callID := claimGeminiResponsesCallID(upstreamID, st.UsedCallIDs, nil, func() string {
+							return fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+						})
 						st.FuncCallIDs[idx] = callID
 						st.FuncNames[idx] = name
 						st.FuncNamespaces[idx] = namespace
@@ -1610,12 +1654,13 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				if st.FuncArgsBuf[idx] == nil {
 					st.FuncArgsBuf[idx] = &strings.Builder{}
 				}
-				if identity.ApplyPatch || isToolSearch {
-					st.FuncCallIDs[idx] = strings.Clone(evidence.UpstreamID)
+				if st.UsedCallIDs == nil {
+					st.UsedCallIDs = make(map[string]struct{})
 				}
-				if st.FuncCallIDs[idx] == "" {
-					st.FuncCallIDs[idx] = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
-				}
+				rawCallID := resolveGeminiResponsesFunctionCallID(fc, evidence, identity.ApplyPatch || isToolSearch)
+				st.FuncCallIDs[idx] = claimGeminiResponsesCallID(rawCallID, st.UsedCallIDs, nil, func() string {
+					return fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+				})
 				st.FuncNames[idx] = name
 				st.FuncNamespaces[idx] = namespace
 				st.FuncCustom[idx] = isCustom
@@ -2112,7 +2157,21 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 		appendOutput(itemDoc.Bytes())
 	}
 
+	usedCallIDs := make(map[string]struct{})
+	var reservedCallIDs map[string]struct{}
 	if parts := root.Get("candidates.0.content.parts"); parts.Exists() && parts.IsArray() {
+		parts.ForEach(func(_, p ojson.Result) bool {
+			if p.Get("thought").Bool() {
+				return true
+			}
+			if id := strings.TrimSpace(p.Get("functionCall.id").String()); id != "" {
+				if reservedCallIDs == nil {
+					reservedCallIDs = make(map[string]struct{})
+				}
+				reservedCallIDs[id] = struct{}{}
+			}
+			return true
+		})
 		parts.ForEach(func(key, p ojson.Result) bool {
 			partIdx := int(key.Int())
 			if pIdx := p.Get("partIndex"); pIdx.Exists() {
@@ -2323,10 +2382,10 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				if args.Exists() && args.Type != ojson.Null && strings.TrimSpace(args.Raw) != "" {
 					argsStr = args.Raw
 				}
-				callID := fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
-				if (identity.ApplyPatch || identity.ToolSearch) && evidence.UpstreamID != "" {
-					callID = evidence.UpstreamID
-				}
+				rawCallID := resolveGeminiResponsesFunctionCallID(fc, evidence, identity.ApplyPatch || identity.ToolSearch)
+				callID := claimGeminiResponsesCallID(rawCallID, usedCallIDs, reservedCallIDs, func() string {
+					return fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+				})
 				var itemJSON []byte
 				if identity.ToolSearch {
 					itemJSON = buildOpenAIResponsesToolSearchCallItem(openAIResponsesToolSearchCallItemID(callID), callID, status, argsStr)
