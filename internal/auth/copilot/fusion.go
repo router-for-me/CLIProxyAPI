@@ -71,7 +71,7 @@ func (c *Catalog) fusionRoute(id string) (Route, bool) {
 	if info == nil {
 		info = &registry.ModelInfo{ID: id, DisplayName: id}
 	}
-	return m.route(info, false)
+	return m.route(info, false, false)
 }
 
 // SelectFusion resolves one user turn. A bad plan cannot grant access to a

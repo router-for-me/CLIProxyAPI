@@ -96,6 +96,36 @@ func TestHomeCopilotCatalogRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHomeDecisionsRouteWithCatalog(t *testing.T) {
+	const id = "gpt-6-luna-decisions"
+	now := time.Now()
+	model := Model{ID: id, Endpoints: []string{Decisions}, Picker: new(false)}
+	model.Capabilities.Type = "decisions"
+	confirmed := &registry.ModelInfo{ID: ModelPrefix + id, CopilotEndpoint: Decisions}
+	for _, tc := range []struct {
+		name    string
+		catalog *Catalog
+		info    *registry.ModelInfo
+		want    bool
+	}{
+		{"confirmed without snapshot", nil, confirmed, true},
+		{"unconfirmed without snapshot", nil, nil, false},
+		{"mismatched model confirmation", nil, &registry.ModelInfo{ID: ModelPrefix + "other", CopilotEndpoint: Decisions}, false},
+		{"confirmed with account snapshot", NewCatalog([]Model{model}, now), confirmed, true},
+		{"snapshot omits endpoints", NewCatalog([]Model{{ID: id, DefaultEffort: "high"}}, now), confirmed, true},
+		{"snapshot explicitly has no endpoints", NewCatalog([]Model{{ID: id, Endpoints: []string{}}}, now), confirmed, false},
+		{"account advertises another endpoint", NewCatalog([]Model{{ID: id, Endpoints: []string{Responses}}}, now), confirmed, false},
+		{"model missing from snapshot", NewCatalog(nil, now), confirmed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route, ok := tc.catalog.HomeRoute(id, tc.info)
+			if ok != tc.want || (ok && (route.Endpoint != Decisions || route.Info.ID != id)) {
+				t.Fatalf("Home route = %+v, %v; want Decisions = %v", route, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestHomeCopilotCatalogConcreteEndpoint(t *testing.T) {
 	const base = "https://api.individual.githubcopilot.com"
 	now := time.Now()

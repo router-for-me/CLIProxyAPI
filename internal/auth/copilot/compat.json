@@ -17,6 +17,7 @@
   "gpt-5.6-luna": {"endpoint":"/responses","system_prompt":"system","default_effort":"medium","default_verbosity":"low"},
   "gpt-5.6-sol": {"endpoint":"/responses","system_prompt":"system","default_effort":"medium","default_verbosity":"low"},
   "gpt-6-astra": {"endpoint":"/responses","system_prompt":"system","default_effort":"medium","default_verbosity":"low"},
+  "gpt-6-luna-decisions": {"endpoint":"/v1/decisions"},
   "gpt-6-luna": {"endpoint":"/responses","system_prompt":"system","default_effort":"medium","default_verbosity":"low"},
   "gpt-6-sol": {"endpoint":"/responses","system_prompt":"system","default_effort":"medium","default_verbosity":"low"},
   "gpt-6.1-sol": {"endpoint":"/responses","system_prompt":"system","default_effort":"medium","default_verbosity":"low"},

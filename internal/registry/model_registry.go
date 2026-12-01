@@ -40,6 +40,8 @@ type NativeCapabilities struct {
 type ModelInfo struct {
 	// ID is the unique identifier for the model
 	ID string `json:"id"`
+	// CopilotEndpoint is confirmed by account discovery or by Home dispatch.
+	CopilotEndpoint string `json:"-"`
 	// SourceModelID identifies the provider model behind this published route.
 	SourceModelID string `json:"-"`
 	// MetadataModelID identifies the catalog key used to resolve client metadata.

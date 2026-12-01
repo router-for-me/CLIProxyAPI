@@ -312,6 +312,24 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	baseModel := route.Info.ID
 	from, to := opts.SourceFormat, route.Format
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if from == sdktranslator.FormatOpenAIDecisions || to == sdktranslator.FormatOpenAIDecisions {
+		if from != to || responseFormat != to || stream || countOnly || opts.Stream {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions requires the non-streaming Decisions protocol"}
+		}
+		doc := ojson.NewDoc(req.Payload)
+		if errSet := doc.Set("model", baseModel); errSet != nil {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: invalid Decisions payload"}
+		}
+		original := opts.OriginalRequest
+		if len(original) == 0 {
+			original = req.Payload
+		}
+		helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
+		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
+		}
+		return copilotPreparedRequest{route: route, body: doc.Bytes(), input: helps.CopilotTurnInput{Initiator: "user"}}, nil
+	}
 	requestTranslators := helps.CopilotTranslationRegistry(from, to)
 	responseTranslators := helps.CopilotTranslationRegistry(responseFormat, to)
 	hasResponse := responseTranslators.HasNonStreamResponseTransformer

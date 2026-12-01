@@ -24,6 +24,7 @@ const (
 	Chat                = "/chat/completions"
 	Messages            = "/v1/messages"
 	Responses           = "/responses"
+	Decisions           = "/v1/decisions"
 	CatalogMaxAge       = 2 * time.Hour
 )
 
@@ -234,13 +235,13 @@ func (c *Catalog) resolve(preset *registry.ModelInfo) (Route, bool) {
 		return Route{}, false
 	}
 	if c == PresetCatalog {
-		return (Model{ID: preset.ID}).route(preset, true)
+		return (Model{ID: preset.ID}).route(preset, true, true)
 	}
 	model, ok := c.models[preset.ID]
 	if !ok {
 		return Route{}, false
 	}
-	return model.route(preset, false)
+	return model.route(preset, false, true)
 }
 
 // HomeRoute applies CLI compatibility to the model selected by Home.
@@ -260,7 +261,11 @@ func (c *Catalog) HomeRoute(modelID string, info *registry.ModelInfo) (Route, bo
 			return Route{}, false
 		}
 	}
-	return model.route(&selected, true)
+	// Home can confirm Decisions without including account endpoints in its snapshot.
+	if selected.CopilotEndpoint == Decisions && model.Endpoints == nil {
+		model.Endpoints = []string{Decisions}
+	}
+	return model.route(&selected, true, true)
 }
 
 func (m Model) publicModel() bool {
@@ -283,8 +288,37 @@ type Route struct {
 	AnthropicBetas     []string
 }
 
-func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if !m.publicModel() {
+// AdvertisesDecisions checks the concrete account entry, without compatibility fallbacks.
+func (c *Catalog) AdvertisesDecisions(id string) bool {
+	if c == nil {
+		return false
+	}
+	model, ok := c.models[id]
+	return ok && model.allowsDecisions()
+}
+
+func (m Model) allowsDecisions() bool {
+	return m.ID != "" && !reservedModel(m.ID) && (m.Policy.State == "" || m.Policy.State == "enabled") &&
+		(m.Capabilities.Type == "" || m.Capabilities.Type == "decisions" || m.Capabilities.Type == "chat") &&
+		slices.Contains(m.Endpoints, Decisions)
+}
+
+func IsDecisionsModel(id string) bool {
+	return compatibility[id].Endpoint == Decisions
+}
+
+// Fusion and Auto require chat protocols, not Decisions.
+func (m Model) route(info *registry.ModelInfo, cold, allowDecisions bool) (Route, bool) {
+	if allowDecisions && m.allowsDecisions() {
+		info.Type, info.OwnedBy, info.Object = Provider, Provider, "model"
+		info.CopilotEndpoint = Decisions
+		if m.Name != "" {
+			info.DisplayName = m.Name
+		}
+		return Route{Format: translator.FormatOpenAIDecisions, Endpoint: Decisions, Info: info}, true
+	}
+	// A static Decisions profile identifies the model but never grants access.
+	if !m.publicModel() || IsDecisionsModel(m.ID) {
 		return Route{}, false
 	}
 	profile := compatibility[m.ID]
@@ -395,7 +429,7 @@ func (m Model) AutoRoute(catalog *Catalog) (Route, bool) {
 		info = &registry.ModelInfo{ID: m.ID, DisplayName: m.ID}
 	}
 	m.Picker = nil
-	return m.route(info, false)
+	return m.route(info, false, false)
 }
 
 func (m Model) accountThinking(endpoint string, profile Compatibility, presetEfforts []string) *registry.ThinkingSupport {
