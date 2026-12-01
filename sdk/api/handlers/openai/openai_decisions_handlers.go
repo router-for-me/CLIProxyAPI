@@ -45,8 +45,11 @@ func (h *OpenAIAPIHandler) Decisions(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, handlers.ErrorResponse{Error: handlers.ErrorDetail{Message: message, Type: "invalid_request_error"}})
 		return
 	}
+	c.Header("Content-Type", "application/json")
 	ctx, cancel := h.GetContextWithCancel(h, c, c.Request.Context())
+	stopKeepAlive := h.StartNonStreamingKeepAlive(c, ctx)
 	resp, headers, errMsg := h.ExecuteWithAuthManager(ctx, translator.FormatOpenAIDecisions.String(), strings.TrimSpace(model.String()), raw, "")
+	stopKeepAlive()
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
 		cancel(errMsg.Error)

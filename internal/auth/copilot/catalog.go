@@ -235,13 +235,13 @@ func (c *Catalog) resolve(preset *registry.ModelInfo) (Route, bool) {
 		return Route{}, false
 	}
 	if c == PresetCatalog {
-		return (Model{ID: preset.ID}).route(preset, true, true)
+		return (Model{ID: preset.ID}).route(preset, true)
 	}
-	model, ok := c.models[preset.ID]
-	if !ok {
+	model, found := c.models[preset.ID]
+	if !found {
 		return Route{}, false
 	}
-	return model.route(preset, false, true)
+	return model.route(preset, false)
 }
 
 // HomeRoute applies CLI compatibility to the model selected by Home.
@@ -261,11 +261,11 @@ func (c *Catalog) HomeRoute(modelID string, info *registry.ModelInfo) (Route, bo
 			return Route{}, false
 		}
 	}
-	// Home can confirm Decisions without including account endpoints in its snapshot.
-	if selected.CopilotEndpoint == Decisions && model.Endpoints == nil {
-		model.Endpoints = []string{Decisions}
+	// Home has already checked the account's Decisions capability.
+	if endpoint := compatibility[modelID].Endpoint; model.Endpoints == nil && endpoint == Decisions {
+		model.Endpoints = []string{endpoint}
 	}
-	return model.route(&selected, true, true)
+	return model.route(&selected, true)
 }
 
 func (m Model) publicModel() bool {
@@ -307,17 +307,14 @@ func IsDecisionsModel(id string) bool {
 	return compatibility[id].Endpoint == Decisions
 }
 
-// Fusion and Auto require chat protocols, not Decisions.
-func (m Model) route(info *registry.ModelInfo, cold, allowDecisions bool) (Route, bool) {
-	if allowDecisions && m.allowsDecisions() {
+func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
+	if m.allowsDecisions() {
 		info.Type, info.OwnedBy, info.Object = Provider, Provider, "model"
-		info.CopilotEndpoint = Decisions
 		if m.Name != "" {
 			info.DisplayName = m.Name
 		}
 		return Route{Format: translator.FormatOpenAIDecisions, Endpoint: Decisions, Info: info}, true
 	}
-	// A static Decisions profile identifies the model but never grants access.
 	if !m.publicModel() || IsDecisionsModel(m.ID) {
 		return Route{}, false
 	}
@@ -423,13 +420,15 @@ func (m Model) AutoRoute(catalog *Catalog) (Route, bool) {
 			}
 		}
 		m.Endpoints = []string{endpoint}
+	} else if slices.Contains(m.Endpoints, Decisions) {
+		m.Endpoints = slices.DeleteFunc(slices.Clone(m.Endpoints), func(endpoint string) bool { return endpoint == Decisions })
 	}
 	info := registry.LookupStaticModelInfoByChannel(m.ID, Provider)
 	if info == nil {
 		info = &registry.ModelInfo{ID: m.ID, DisplayName: m.ID}
 	}
 	m.Picker = nil
-	return m.route(info, false, false)
+	return m.route(info, false)
 }
 
 func (m Model) accountThinking(endpoint string, profile Compatibility, presetEfforts []string) *registry.ThinkingSupport {
