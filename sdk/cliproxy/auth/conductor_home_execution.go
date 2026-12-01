@@ -18,7 +18,7 @@ import (
 
 func (m *Manager) executeHome(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countTokens bool) (cliproxyexecutor.Response, error) {
 	ctx = withRequestRefusedAuths(ctx)
-	ctx = withRequestAttemptedAuths(ctx)
+	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 		defer unlockSession()
 	}
@@ -204,6 +204,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		if len(pickOpts.OriginalRequest) == 0 && isAntigravityKeepalive {
 			pickOpts.OriginalRequest = req.Payload
 		}
+		pickOpts = withHomeAffinityProvider(pickOpts, providers)
 		selection, errSelection := m.pickHomeDispatchSelection(ctx, routeModel, pickOpts)
 		if errSelection != nil {
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -489,6 +490,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if isCredentialScopedError(errExecute) {
 				result.CredentialScope = true
 			}
+			lockAntigravityRequestAfterUnauthorized(ctx, selection.Provider, errExecute)
 			if statusCodeFromError(errExecute) == http.StatusPaymentRequired && auth != nil {
 				recordRequestRefusedAuth(ctx, auth.ID)
 			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {

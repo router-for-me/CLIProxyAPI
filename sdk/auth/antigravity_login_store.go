@@ -140,5 +140,8 @@ func prepareAntigravityLoginSave(ctx context.Context, store coreauth.Store, reco
 			applyLoginProxyToRecord(record, previous.ProxyURL)
 		}
 	}
+	if metadataStringValue(record.Metadata, "paid_tier") == "" {
+		delete(record.Metadata, "paid_tier")
+	}
 	return ctx, nil
 }

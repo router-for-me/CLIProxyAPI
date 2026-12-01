@@ -17,6 +17,7 @@ const (
 
 // sessionBinding records selection order independently of TTL refreshes and eviction order.
 type sessionBinding struct {
+	callerScope          string
 	sessionID            string
 	aliasSessionIDs      []string
 	affinityOnlyAliases  map[string]struct{}
@@ -271,7 +272,7 @@ func (c *SessionCache) InvalidationEpoch() uint64 {
 	return c.invalidationEpoch
 }
 
-func (c *SessionCache) isReleasedAfterLocked(authID string, sessionIDs []string, minEpoch uint64) bool {
+func (c *SessionCache) isReleasedAfterLocked(authID string, sessionIDs []string, minEpoch uint64, scoped ...string) bool {
 	if c.releasedAuths != nil && c.releasedAuths.epoch(authID) > minEpoch {
 		return true
 	}
@@ -279,7 +280,8 @@ func (c *SessionCache) isReleasedAfterLocked(authID string, sessionIDs []string,
 		return false
 	}
 	for _, sid := range sessionIDs {
-		if sid != "" && c.releasedSessions.epoch(sid) > minEpoch {
+		if sid != "" && (c.releasedSessions.epoch(sid) > minEpoch ||
+			(len(scoped) == 2 && c.releasedSessions.epoch(sessionHistoryKey(scoped[0], sid, scoped[1])) > minEpoch)) {
 			return true
 		}
 	}
@@ -786,7 +788,7 @@ func bindingIdentitySessionIDs(binding sessionBinding) []string {
 	return mergeSessionAliases(nil, ids...)
 }
 
-func (c *SessionCache) isForeignOwnedAliasLocked(canonicalSessionID, provider string, candidate sessionAliasCandidate, now time.Time) bool {
+func (c *SessionCache) isForeignOwnedAliasLocked(canonicalSessionID, provider, callerScope string, candidate sessionAliasCandidate, now time.Time) bool {
 	if canonicalSessionID == "" {
 		return false
 	}
@@ -809,7 +811,7 @@ func (c *SessionCache) isForeignOwnedAliasLocked(canonicalSessionID, provider st
 	if candidate.sessionID != "" {
 		for key := range c.sessionGroups[candidate.sessionID] {
 			peer, okPeer := c.groups[key]
-			if !okPeer || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, candidate.sessionID) {
+			if !okPeer || peer.binding.callerScope != callerScope || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, candidate.sessionID) {
 				continue
 			}
 			if provider != "" && peer.binding.provider != "" && peer.binding.provider != provider {
@@ -880,22 +882,22 @@ func (c *SessionCache) detachForeignPrimaryKeyLocked(primaryKey, canonicalSessio
 // fallback affinity keys (such as conv: alongside a rotating prompt_cache_key)
 // eligible for group merge, and skipping any candidate alias already owned by
 // an unexpired binding with a different canonical session ID.
-func (c *SessionCache) setSessionAliasesPreserveForeignOwners(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, aliasCandidates []sessionAliasCandidate) {
-	_ = c.setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false)
+func (c *SessionCache) setSessionAliasesPreserveForeignOwners(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, aliasCandidates []sessionAliasCandidate, callerScopes ...string) {
+	_ = c.setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false, callerScopes...)
 }
 
-func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfEpoch(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string) bool {
-	return c.setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true)
+func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfEpoch(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, callerScopes ...string) bool {
+	return c.setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true, callerScopes...)
 }
 
-func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool) bool {
+func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool, callerScopes ...string) bool {
 	if c == nil || authID == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	if checkEpoch && c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch) {
+	if checkEpoch && c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch, provider, sessionBindingCallerScope(callerScopes)) {
 		return false
 	}
 	now := c.now()
@@ -910,7 +912,7 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, pro
 		}
 	}
 
-	keys, binding, _ := c.collectAcceptedAliasesLocked(canonicalSessionID, provider, primaryKeys, aliasCandidates, now)
+	keys, binding, _ := c.collectAcceptedAliasesLocked(canonicalSessionID, provider, sessionBindingCallerScope(callerScopes), primaryKeys, aliasCandidates, now)
 	binding.sessionID = canonicalSessionID
 	binding.provider = provider
 	binding.primaryKeySessionIDs = cloneStringMap(primaryKeySessionIDs)
@@ -918,22 +920,22 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, pro
 	return true
 }
 
-func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwners(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, aliasCandidates []sessionAliasCandidate) {
-	_ = c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false)
+func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwners(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, aliasCandidates []sessionAliasCandidate, callerScopes ...string) {
+	_ = c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false, callerScopes...)
 }
 
-func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string) bool {
-	return c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true)
+func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, callerScopes ...string) bool {
+	return c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true, callerScopes...)
 }
 
-func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool) bool {
+func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool, callerScopes ...string) bool {
 	if c == nil || authID == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	if checkEpoch && c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch) {
+	if checkEpoch && c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch, provider, sessionBindingCallerScope(callerScopes)) {
 		return false
 	}
 	now := c.now()
@@ -948,18 +950,18 @@ func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(au
 		}
 	}
 
-	keys, addedAliases, acceptedIdentityAliasIDs := c.collectAcceptedAliasesLocked(canonicalSessionID, provider, primaryKeys, aliasCandidates, now)
+	keys, addedAliases, acceptedIdentityAliasIDs := c.collectAcceptedAliasesLocked(canonicalSessionID, provider, sessionBindingCallerScope(callerScopes), primaryKeys, aliasCandidates, now)
 	addedAliases.sessionID = canonicalSessionID
 	addedAliases.provider = provider
 	addedAliases.primaryKeySessionIDs = cloneStringMap(primaryKeySessionIDs)
 	c.setAliasesLocked(authID, addedAliases, false, crossAccount, now, keys...)
 	if crossAccount {
-		c.markSessionIDsCrossAccountLocked(now, append([]string{canonicalSessionID}, acceptedIdentityAliasIDs...)...)
+		c.markSessionIDsCrossAccountForProviderLocked(provider, addedAliases.callerScope, now, append([]string{canonicalSessionID}, acceptedIdentityAliasIDs...)...)
 	}
 	return true
 }
 
-func (c *SessionCache) collectAcceptedAliasesLocked(canonicalSessionID, provider string, primaryKeys []string, aliasCandidates []sessionAliasCandidate, now time.Time) ([]string, sessionBinding, []string) {
+func (c *SessionCache) collectAcceptedAliasesLocked(canonicalSessionID, provider, callerScope string, primaryKeys []string, aliasCandidates []sessionAliasCandidate, now time.Time) ([]string, sessionBinding, []string) {
 	keys := make([]string, 0, len(primaryKeys)+len(aliasCandidates))
 	keys = append(keys, primaryKeys...)
 	acceptedAliasIDs := make([]string, 0, len(aliasCandidates))
@@ -967,7 +969,7 @@ func (c *SessionCache) collectAcceptedAliasesLocked(canonicalSessionID, provider
 	var acceptedAffinityOnly map[string]struct{}
 	var acceptedAliasKeySessionIDs map[string]string
 	for _, candidate := range aliasCandidates {
-		if c.isForeignOwnedAliasLocked(canonicalSessionID, provider, candidate, now) {
+		if c.isForeignOwnedAliasLocked(canonicalSessionID, provider, callerScope, candidate, now) {
 			continue
 		}
 		if candidate.cacheKey != "" {
@@ -993,6 +995,7 @@ func (c *SessionCache) collectAcceptedAliasesLocked(canonicalSessionID, provider
 	}
 	dedupedAliases := mergeSessionAliases(nil, acceptedAliasIDs...)
 	aliasBinding := sessionBinding{
+		callerScope:         callerScope,
 		aliasSessionIDs:     dedupedAliases,
 		affinityOnlyAliases: compactBindingAffinityOnlyAliases(canonicalSessionID, dedupedAliases, acceptedAffinityOnly),
 		aliasKeySessionIDs:  acceptedAliasKeySessionIDs,
@@ -1105,6 +1108,7 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		}
 		if binding.sessionID == "" && added.sessionID != "" {
 			binding.sessionID = added.sessionID
+			binding.callerScope = added.callerScope
 			if binding.provider == "" {
 				binding.provider = added.provider
 			}
@@ -1114,6 +1118,7 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		}
 	}
 	binding = pruneBindingAliasesToKeys(aliases, binding)
+	var stalePeers []sessionEntry
 	if binding.provider != "" {
 		visited := make(map[string]struct{}, 1+len(binding.aliasSessionIDs))
 		queue := make([]string, 0, 1+len(binding.aliasSessionIDs))
@@ -1134,11 +1139,14 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 			sid := queue[head]
 			for key := range c.sessionGroups[sid] {
 				peer, okPeer := c.groups[key]
-				if !okPeer || peer.binding.provider != binding.provider || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, sid) {
+				if !okPeer || peer.binding.provider != binding.provider || peer.binding.callerScope != binding.callerScope || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, sid) {
 					continue
 				}
 				if peer.crossAccount || (peer.authID != "" && peer.authID != authID) {
 					crossAccount = true
+				}
+				if recordSelection && binding.provider == "antigravity" && peer.authID != authID {
+					stalePeers = append(stalePeers, peer)
 				}
 				for _, peerSID := range bindingIdentitySessionIDs(peer.binding) {
 					enqueue(peerSID)
@@ -1149,10 +1157,27 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 	c.replaceAliasGroupsLocked(authID, now.Add(c.ttl), aliases, binding, crossAccount, previousGroups...)
 	if recordSelection && c.releasedHistory != nil {
 		for _, sid := range bindingIdentitySessionIDs(binding) {
-			c.releasedHistory.delete(sessionHistoryKey(binding.provider, sid))
+			c.releasedHistory.delete(sessionHistoryKey(binding.provider, sid, binding.callerScope))
 		}
 		for _, sid := range binding.primaryKeySessionIDs {
-			c.releasedHistory.delete(sessionHistoryKey(binding.provider, sid))
+			c.releasedHistory.delete(sessionHistoryKey(binding.provider, sid, binding.callerScope))
+		}
+	}
+	// Preserve verified alias reachability without refreshing sibling TTLs or
+	// letting their old credential become eligible again.
+	for _, peer := range stalePeers {
+		key := peer.aliases[0]
+		current, ok := c.groups[key]
+		if !ok || current.binding.sequence != peer.binding.sequence || current.authID == authID {
+			continue
+		}
+		current.authID = authID
+		current.crossAccount = true
+		c.groups[key] = current
+		for _, alias := range current.aliases {
+			if entry, exists := c.entries[alias]; exists && sameSessionEntryGroup(entry, peer) {
+				c.entries[alias] = current
+			}
 		}
 	}
 	if crossAccount {
@@ -1174,7 +1199,7 @@ func (c *SessionCache) markGroupCrossAccountLocked(primaryKey string) {
 	}
 }
 
-func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider string, now time.Time, sessionIDs ...string) {
+func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider, callerScope string, now time.Time, sessionIDs ...string) {
 	if len(sessionIDs) == 0 {
 		return
 	}
@@ -1197,7 +1222,7 @@ func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider stri
 		sid := queue[head]
 		for key := range c.sessionGroups[sid] {
 			peer, okPeer := c.groups[key]
-			if !okPeer || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, sid) {
+			if !okPeer || peer.binding.callerScope != callerScope || !now.Before(peer.expiresAt) || !sessionBindingOwnsIdentity(&peer.binding, sid) {
 				continue
 			}
 			if provider != "" && peer.binding.provider != "" && peer.binding.provider != provider {
@@ -1212,7 +1237,7 @@ func (c *SessionCache) markSessionIDsCrossAccountForProviderLocked(provider stri
 }
 
 func (c *SessionCache) markSessionGroupsCrossAccountLocked(binding sessionBinding, now time.Time) {
-	c.markSessionIDsCrossAccountForProviderLocked(binding.provider, now, bindingIdentitySessionIDs(binding)...)
+	c.markSessionIDsCrossAccountForProviderLocked(binding.provider, binding.callerScope, now, bindingIdentitySessionIDs(binding)...)
 }
 
 // MarkCrossAccount marks the session group(s) referenced by keys—and any live
@@ -1252,7 +1277,7 @@ func (c *SessionCache) MarkSessionCrossAccount(sessionIDs ...string) {
 }
 
 func (c *SessionCache) markSessionIDsCrossAccountLocked(now time.Time, sessionIDs ...string) {
-	c.markSessionIDsCrossAccountForProviderLocked("", now, sessionIDs...)
+	c.markSessionIDsCrossAccountForProviderLocked("", "", now, sessionIDs...)
 }
 
 func (c *SessionCache) replaceAliasGroupsLocked(authID string, expiresAt time.Time, aliases []string, binding sessionBinding, crossAccount bool, previousGroups ...sessionEntry) {
@@ -1450,18 +1475,25 @@ func mergeSessionAliases(existing []string, candidates ...string) []string {
 	return aliases
 }
 
+func sessionBindingCallerScope(scopes []string) string {
+	if len(scopes) == 0 {
+		return ""
+	}
+	return scopes[0]
+}
+
 // latestSessionAuth observes the newest live selection on the requested real providers.
 // It does not refresh TTL or eviction order and visits only this session's groups.
-func (c *SessionCache) latestSessionAuth(sessionID string, providers map[string]struct{}) string {
-	authID, _ := c.latestSessionAuthWithState(sessionID, providers)
+func (c *SessionCache) latestSessionAuth(sessionID string, providers map[string]struct{}, callerScopes ...string) string {
+	authID, _ := c.latestSessionAuthWithState(sessionID, providers, callerScopes...)
 	return authID
 }
 
 // latestSessionAuthWithState observes the newest live selection on the requested
 // real providers along with whether the session has cross-account history.
 // It does not refresh TTL or eviction order.
-func (c *SessionCache) latestSessionAuthWithState(sessionID string, providers map[string]struct{}) (string, bool) {
-	_, _, authID, crossAccount, _ := c.latestSessionBindingWithState(sessionID, providers)
+func (c *SessionCache) latestSessionAuthWithState(sessionID string, providers map[string]struct{}, callerScopes ...string) (string, bool) {
+	_, _, authID, crossAccount, _ := c.latestSessionBindingWithState(sessionID, providers, callerScopes...)
 	return authID, crossAccount
 }
 
@@ -1469,7 +1501,7 @@ func (c *SessionCache) latestSessionAuthWithState(sessionID string, providers ma
 // real providers, returning the canonical session ID, verified alias session IDs,
 // and bound auth ID from the same verified cache group without refreshing TTL or
 // eviction order.
-func (c *SessionCache) latestSessionBindingWithState(sessionID string, providers map[string]struct{}) (string, []string, string, bool, bool) {
+func (c *SessionCache) latestSessionBindingWithState(sessionID string, providers map[string]struct{}, callerScopes ...string) (string, []string, string, bool, bool) {
 	if c == nil || sessionID == "" || len(providers) == 0 {
 		return "", nil, "", false, false
 	}
@@ -1505,7 +1537,7 @@ func (c *SessionCache) latestSessionBindingWithState(sessionID string, providers
 			if !okEntry {
 				continue
 			}
-			if _, ok := providers[entry.binding.provider]; !ok || !now.Before(entry.expiresAt) || !sessionBindingOwnsIdentity(&entry.binding, sid) {
+			if _, ok := providers[entry.binding.provider]; !ok || entry.binding.callerScope != sessionBindingCallerScope(callerScopes) || !now.Before(entry.expiresAt) || !sessionBindingOwnsIdentity(&entry.binding, sid) {
 				continue
 			}
 			visitedKeys[key] = struct{}{}
@@ -1544,11 +1576,11 @@ func (c *SessionCache) latestSessionBindingWithState(sessionID string, providers
 // first and falling back to affinityAliasGroups (e.g., an explicit-header parent
 // carrying a body cascade_id). It returns ONLY the parent auth ID without
 // refreshing TTL, altering eviction order, or exposing/propagating crossAccount.
-func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, providers map[string]struct{}) string {
+func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, providers map[string]struct{}, callerScopes ...string) string {
 	if c == nil || parentSessionID == "" || len(providers) == 0 {
 		return ""
 	}
-	if authID := c.latestSessionAuth(parentSessionID, providers); authID != "" {
+	if authID := c.latestSessionAuth(parentSessionID, providers, callerScopes...); authID != "" {
 		return authID
 	}
 	c.mu.RLock()
@@ -1560,7 +1592,7 @@ func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, provider
 		if !okEntry {
 			continue
 		}
-		if _, ok := providers[entry.binding.provider]; !ok || !now.Before(entry.expiresAt) {
+		if _, ok := providers[entry.binding.provider]; !ok || entry.binding.callerScope != sessionBindingCallerScope(callerScopes) || !now.Before(entry.expiresAt) {
 			continue
 		}
 		if _, okAlias := entry.binding.affinityOnlyAliases[parentSessionID]; !okAlias {
@@ -1651,11 +1683,11 @@ func (c *SessionCache) InvalidateAuth(authID string) {
 	_ = c.InvalidateAuthCount(authID)
 }
 
-func sessionHistoryKey(provider, sessionID string) string {
+func sessionHistoryKey(provider, sessionID, callerScope string) string {
 	if sessionID == "" {
 		return ""
 	}
-	return provider + "\x00" + sessionID
+	return callerScope + "\x00" + provider + "\x00" + sessionID
 }
 
 func (c *SessionCache) recordReleasedGroupHistoryLocked(group sessionEntry) {
@@ -1663,14 +1695,14 @@ func (c *SessionCache) recordReleasedGroupHistoryLocked(group sessionEntry) {
 		return
 	}
 	for _, sid := range bindingIdentitySessionIDs(group.binding) {
-		c.releasedHistory.record(sessionHistoryKey(group.binding.provider, sid), group.authID, group.crossAccount)
+		c.releasedHistory.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, group.crossAccount)
 	}
 	for _, sid := range group.binding.primaryKeySessionIDs {
-		c.releasedHistory.record(sessionHistoryKey(group.binding.provider, sid), group.authID, group.crossAccount)
+		c.releasedHistory.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, group.crossAccount)
 	}
 }
 
-func (c *SessionCache) releasedSessionHistory(providers []string, sessionIDs []string) (string, bool, bool) {
+func (c *SessionCache) releasedSessionHistory(providers []string, sessionIDs []string, callerScopes ...string) (string, bool, bool) {
 	if c == nil || len(sessionIDs) == 0 {
 		return "", false, false
 	}
@@ -1686,7 +1718,7 @@ func (c *SessionCache) releasedSessionHistory(providers []string, sessionIDs []s
 		if sid == "" {
 			return
 		}
-		authID, xa, ok := c.releasedHistory.get(sessionHistoryKey(provider, sid))
+		authID, xa, ok := c.releasedHistory.get(sessionHistoryKey(provider, sid, sessionBindingCallerScope(callerScopes)))
 		if !ok {
 			return
 		}
@@ -1787,6 +1819,46 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 		groupsSnapshot = append(groupsSnapshot, group)
 	}
 
+	// Expand only verified identities linked in a caller/provider namespace.
+	// Affinity-only aliases are still detached, never promoted into release targets.
+	type scopedIdentity struct{ provider, caller, id string }
+	var queue []scopedIdentity
+	verified := make(map[scopedIdentity]struct{})
+	addVerified := func(binding sessionBinding, sid string) {
+		scope := scopedIdentity{binding.provider, binding.callerScope, sid}
+		if _, ok := verified[scope]; ok || sid == "" {
+			return
+		}
+		verified[scope] = struct{}{}
+		queue = append(queue, scope)
+		c.releasedSessions.record(sessionHistoryKey(scope.provider, sid, scope.caller), epoch)
+	}
+	for _, group := range groupsSnapshot {
+		for _, sid := range bindingIdentitySessionIDs(group.binding) {
+			if _, ok := targets[sid]; ok {
+				addVerified(group.binding, sid)
+			}
+		}
+		for _, sid := range group.binding.primaryKeySessionIDs {
+			if _, ok := targets[sid]; ok {
+				for _, owned := range bindingIdentitySessionIDs(group.binding) {
+					addVerified(group.binding, owned)
+				}
+			}
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		scope := queue[head]
+		for key := range c.sessionGroups[scope.id] {
+			group := c.groups[key]
+			if group.binding.provider != scope.provider || group.binding.callerScope != scope.caller {
+				continue
+			}
+			for _, sid := range bindingIdentitySessionIDs(group.binding) {
+				addVerified(group.binding, sid)
+			}
+		}
+	}
 	removed := 0
 	for _, group := range groupsSnapshot {
 		removeWholeGroup := false
@@ -1798,7 +1870,7 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 			}
 			if !removeWholeGroup {
 				for _, sid := range bindingIdentitySessionIDs(group.binding) {
-					if _, ok := targets[sid]; ok {
+					if _, ok := verified[scopedIdentity{group.binding.provider, group.binding.callerScope, sid}]; ok {
 						removeWholeGroup = true
 						break
 					}
