@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -521,5 +524,84 @@ func TestOpenAICompatRawPath_NativeRoutesUseTranslationPath(t *testing.T) {
 				t.Fatalf("max_completion_tokens = %d, want 50 (normal chat rewrite); body=%s", got, capture.body)
 			}
 		})
+	}
+}
+
+func TestOpenAICompatRawPath_AppliesPayloadRules(t *testing.T) {
+	status := http.StatusOK
+	respond := `{"object":"list","data":[],"usage":{"prompt_tokens":1,"total_tokens":1}}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	exec, auth := newRawPathExecutor(server.URL)
+	exec.cfg.Payload.Default = []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "upstream-model"}},
+		Params: map[string]any{"metadata.user_id": "configured"},
+	}}
+
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"upstream-model","input":"hello"}`),
+	}, rawPathOpts("/embeddings")); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !strings.Contains(string(capture.body), `"user_id":"configured"`) {
+		t.Fatalf("payload rules were not applied: %s", capture.body)
+	}
+}
+
+func TestOpenAICompatRawPath_ResolvesMultipartModel(t *testing.T) {
+	status := http.StatusOK
+	respond := `{"text":"hello"}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	exec, auth := newRawPathExecutor(server.URL)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("model", "client-alias"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteField("language", "en"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	contentType := writer.FormDataContentType()
+
+	opts := rawPathOpts("/audio/transcriptions")
+	opts.Headers = http.Header{"Content-Type": []string{contentType}}
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: body.Bytes(),
+	}, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if capture.contentType != contentType {
+		t.Fatalf("Content-Type = %q, want %q", capture.contentType, contentType)
+	}
+	mediaType, params, errParse := mime.ParseMediaType(capture.contentType)
+	if errParse != nil || !strings.HasPrefix(mediaType, "multipart/") {
+		t.Fatalf("content type %q is not multipart", capture.contentType)
+	}
+	reader := multipart.NewReader(bytes.NewReader(capture.body), params["boundary"])
+	fields := map[string]string{}
+	for {
+		part, errNext := reader.NextPart()
+		if errNext == io.EOF {
+			break
+		}
+		if errNext != nil {
+			t.Fatalf("read part: %v", errNext)
+		}
+		raw, errRead := io.ReadAll(part)
+		if errRead != nil {
+			t.Fatalf("read part body: %v", errRead)
+		}
+		fields[part.FormName()] = string(raw)
+	}
+	if fields["model"] != "upstream-model" {
+		t.Fatalf("model field = %q, want upstream-model", fields["model"])
+	}
+	if fields["language"] != "en" {
+		t.Fatalf("language field = %q, want en", fields["language"])
 	}
 }
