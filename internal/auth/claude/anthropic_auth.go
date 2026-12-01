@@ -138,7 +138,9 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
-	Organization struct {
+	// RefreshTokenExpiresIn is the remaining lifetime of the login in seconds.
+	RefreshTokenExpiresIn int `json:"refresh_token_expires_in"`
+	Organization          struct {
 		UUID string `json:"uuid"`
 		Name string `json:"name"`
 	} `json:"organization"`
@@ -465,6 +467,7 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		OrganizationUUID: tokenResp.Organization.UUID,
 		OrganizationName: tokenResp.Organization.Name,
 		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		RefreshExpire:    refreshTokenExpiry(tokenResp.RefreshTokenExpiresIn, time.Now()),
 	}
 
 	// Replay the native login companion lookups and let the profile response win
@@ -608,6 +611,8 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		// Empty when Anthropic omits the field; callers then keep the stored value.
+		RefreshExpire: refreshTokenExpiry(tokenResp.RefreshTokenExpiresIn, time.Now()),
 	}
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
@@ -641,9 +646,22 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		OrganizationName: bundle.TokenData.OrganizationName,
 		DeviceIDs:        append([]string(nil), bundle.DeviceIDs...),
 		Expire:           bundle.TokenData.Expire,
+		RefreshExpire:    bundle.TokenData.RefreshExpire,
 	}
 
 	return storage
+}
+
+// RefreshTokenExpiresAtMetadataKey stores when a Claude login ends.
+const RefreshTokenExpiresAtMetadataKey = "refresh_token_expires_at"
+
+// refreshTokenExpiry converts Anthropic's refresh_token_expires_in into an
+// RFC3339 timestamp. It returns "" when the response carries no lifetime.
+func refreshTokenExpiry(expiresIn int, now time.Time) string {
+	if expiresIn <= 0 {
+		return ""
+	}
+	return now.Add(time.Duration(expiresIn) * time.Second).UTC().Format(time.RFC3339)
 }
 
 // RefreshTokensWithRetry refreshes tokens with automatic retry logic.
@@ -716,4 +734,7 @@ func (o *ClaudeAuth) UpdateTokenStorage(storage *ClaudeTokenStorage, tokenData *
 		storage.OrganizationName = tokenData.OrganizationName
 	}
 	storage.Expire = tokenData.Expire
+	if tokenData.RefreshExpire != "" {
+		storage.RefreshExpire = tokenData.RefreshExpire
+	}
 }

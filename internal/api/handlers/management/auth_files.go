@@ -812,6 +812,12 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.Unix() > 0 {
 			entry["access_token_expires_at"] = exp.UTC().Format(time.RFC3339)
 		}
+		// When the login itself ends; after it only a new sign-in works.
+		if raw, okRaw := auth.Metadata["refresh_token_expires_at"].(string); okRaw {
+			if exp, errParse := time.Parse(time.RFC3339, strings.TrimSpace(raw)); errParse == nil {
+				entry["refresh_token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			}
+		}
 		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(nowUTC) {
 			entry["next_refresh_after"] = auth.NextRefreshAfter.UTC().Format(time.RFC3339)
 		}

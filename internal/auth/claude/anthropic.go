@@ -25,6 +25,9 @@ type ClaudeTokenData struct {
 	OrganizationName string `json:"organization_name"`
 	// Expire is the timestamp of the token expiry.
 	Expire string `json:"expired"`
+	// RefreshExpire is when the login itself ends. Anthropic caps a login's
+	// lifetime; after this time refresh fails and the user must sign in again.
+	RefreshExpire string `json:"refresh_token_expires_at,omitempty"`
 }
 
 // ClaudeAuthBundle aggregates authentication data after OAuth flow completion
