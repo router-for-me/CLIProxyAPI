@@ -4618,7 +4618,7 @@ func TestSessionAffinityAffinityOnlyIsolationVerifiedFNVPropagationAndColonModel
 			t.Fatalf("Model 2 initial bind unexpectedly set CrossAccountFailoverMetadataKey")
 		}
 
-		// 3. authA becomes unavailable -> Model 1 (session:FNV(C)) fails over to authB -> Model 2 MUST become crossAccount=true.
+		// 3. authA becomes unavailable -> Model 1 (session:FNV(C)) fails over to authB -> Model 2 must record B and crossAccount=true.
 		authA.Unavailable = true
 		authA.NextRetryAfter = time.Now().Add(time.Minute)
 		meta1Failover := map[string]any{}
@@ -4632,11 +4632,11 @@ func TestSessionAffinityAffinityOnlyIsolationVerifiedFNVPropagationAndColonModel
 		if !isCrossAccountFailoverMetadata(meta1Failover) {
 			t.Fatalf("Model 1 FNV failover did not set CrossAccountFailoverMetadataKey")
 		}
-		if sid2, _, auth2, xa2, ok2 := sel.cache.PeekWithBinding("antigravity::session:" + cascadeID + "::model-2"); !ok2 || sid2 != "session:"+cascadeID || auth2 != authA.ID || !xa2 {
-			t.Fatalf("Model 2 cache after Model 1 FNV failover = (%q, %q, xa=%v, ok=%v), want (%q, %q, xa=true, ok=true)", sid2, auth2, xa2, ok2, "session:"+cascadeID, authA.ID)
+		if sid2, _, auth2, xa2, ok2 := sel.cache.PeekWithBinding("antigravity::session:" + cascadeID + "::model-2"); !ok2 || sid2 != "session:"+cascadeID || auth2 != authB.ID || !xa2 {
+			t.Fatalf("Model 2 cache after Model 1 FNV failover = (%q, %q, xa=%v, ok=%v), want (%q, %q, xa=true, ok=true)", sid2, auth2, xa2, ok2, "session:"+cascadeID, authB.ID)
 		}
 
-		// 4. authA recovers -> Model 2 surfaces CrossAccountFailoverMetadataKey=true.
+		// 4. authA recovers -> Model 2 stays on authB and surfaces CrossAccountFailoverMetadataKey=true.
 		authA.Unavailable = false
 		authA.NextRetryAfter = time.Time{}
 		meta2Return := map[string]any{}
@@ -4644,8 +4644,8 @@ func TestSessionAffinityAffinityOnlyIsolationVerifiedFNVPropagationAndColonModel
 			OriginalRequest: bodyCascadeFull,
 			Metadata:        meta2Return,
 		}, auths)
-		if err2Return != nil || picked2Return == nil || picked2Return.ID != authA.ID {
-			t.Fatalf("Model 2 return Pick = (%v, %v), want %q", picked2Return, err2Return, authA.ID)
+		if err2Return != nil || picked2Return == nil || picked2Return.ID != authB.ID {
+			t.Fatalf("Model 2 return Pick = (%v, %v), want %q", picked2Return, err2Return, authB.ID)
 		}
 		if !isCrossAccountFailoverMetadata(meta2Return) {
 			t.Fatalf("Model 2 after Model 1 FNV failover did not surface CrossAccountFailoverMetadataKey")

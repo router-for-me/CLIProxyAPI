@@ -455,7 +455,7 @@ func TestAntigravityHub2360ErrorClassifiers(t *testing.T) {
 				t.Fatalf("IsAntigravityHardBillingReason(trimmed %q) = false, want true", reason)
 			}
 		}
-		for _, nonBilling := range []string{"", "QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED", "LOCATION_NOT_ELIGIBLE"} {
+		for _, nonBilling := range []string{"", "QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED", "LOCATION_NOT_ELIGIBLE", "PROJECT_DISABLED"} {
 			if IsAntigravityHardBillingReason(nonBilling) {
 				t.Fatalf("IsAntigravityHardBillingReason(%q) = true, want false", nonBilling)
 			}
@@ -529,6 +529,10 @@ func TestAntigravityHub2360ErrorClassifiers(t *testing.T) {
 			"SECURITY_POLICY_VIOLATED",
 			"ACCOUNT_STATE_INVALID",
 			"USER_PROJECT_DENIED",
+			"PROJECT_DISABLED",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
 		}
 		for _, r := range credTerminalReasons {
 			raw := `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + r + `"}]}}]`
@@ -538,17 +542,9 @@ func TestAntigravityHub2360ErrorClassifiers(t *testing.T) {
 			}
 		}
 
-		for _, excluded := range []string{
-			"LOCATION_NOT_ELIGIBLE",
-			"INSUFFICIENT_G1_CREDITS_BALANCE",
-			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
-			"VALIDATION_REQUIRED",
-		} {
-			raw := `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + excluded + `"}]}}]`
-			gotReason, credTerm, reqTerm := ParseAntigravityPolicyError([]byte(raw))
-			if gotReason != "" || credTerm || reqTerm {
-				t.Fatalf("ParseAntigravityPolicyError(%s) = (%q,%v,%v), want empty/false/false", excluded, gotReason, credTerm, reqTerm)
-			}
+		raw := []byte(`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE"}]}}`)
+		if reason, credTerm, reqTerm := ParseAntigravityPolicyError(raw); reason != "" || credTerm || reqTerm {
+			t.Fatalf("LOCATION_NOT_ELIGIBLE = (%q,%v,%v), want empty/false/false", reason, credTerm, reqTerm)
 		}
 	})
 
@@ -570,6 +566,39 @@ func TestAntigravityHub2360ErrorClassifiers(t *testing.T) {
 			t.Fatalf("ExtractAntigravityAIPolicyRequiredID(other reason) = %q, want empty", got)
 		}
 	})
+}
+
+func TestAntigravityExplicitDenialBeatsGenericReasonsInEitherOrder(t *testing.T) {
+	const (
+		project = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PROJECT_DISABLED"}`
+		billing = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}`
+		generic = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNAUTHENTICATED","domain":"aicode.googleapis.com"}`
+		scope   = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"aicode.googleapis.com"}`
+	)
+	for _, tc := range []struct {
+		detail, reason string
+		billing        bool
+	}{
+		{project, "PROJECT_DISABLED", false},
+		{billing, "INSUFFICIENT_G1_CREDITS_BALANCE", true},
+	} {
+		for _, details := range []string{tc.detail + "," + generic + "," + scope, generic + "," + scope + "," + tc.detail} {
+			body := []byte(`[{"error":{"details":[]}},{"response":{"error":{"details":[` + details + `]}}}]`)
+			if got := HasAntigravityHardBillingReason(body); got != tc.billing {
+				t.Fatalf("hard billing for %s = %v, want %v", tc.reason, got, tc.billing)
+			}
+			if got, credential, request := ParseAntigravityPolicyError(body); got != tc.reason || !credential || request {
+				t.Fatalf("policy = (%q,%v,%v), want (%q,true,false)", got, credential, request, tc.reason)
+			}
+			if got, strict := HasAntigravityStrictDenialErrorInfo(body); !strict || got != tc.reason || IsAICodeInsufficientScopeError(http.StatusForbidden, body) {
+				t.Fatalf("strict denial = (%q,%v), want %q without scope fallback", got, strict, tc.reason)
+			}
+		}
+	}
+	body := []byte(`{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}`)
+	if got, credential, request := ParseAntigravityPolicyError(body); got != "VALIDATION_REQUIRED" || !credential || !request {
+		t.Fatalf("validation policy = (%q,%v,%v), want VALIDATION_REQUIRED/true/true", got, credential, request)
+	}
 }
 
 func TestAntigravityHub2360ReviewRemediationClassifiers(t *testing.T) {
@@ -1308,5 +1337,33 @@ func TestIsAICodeInsufficientScopeErrorTightHTTP400Gate(t *testing.T) {
 				t.Fatalf("IsAICodeInsufficientScopeError(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAntigravityMixedErrorInfoDenialsRemainTerminal(t *testing.T) {
+	body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED","domain":"aicode.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SECURITY_POLICY_VIOLATED","domain":"other.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","domain":"aicode.googleapis.com"}]}}`)
+	if reason, credential, request := ParseAntigravityPolicyError(body); reason != "AI_POLICY_REQUIRED" || !credential || !request {
+		t.Fatalf("policy = (%q,%t,%t), want both terminal flags and the canonical-domain safety reason", reason, credential, request)
+	}
+	tos := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED","domain":"aicode.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"other.googleapis.com"}]}}`)
+	if reason, credential, request := ParseAntigravityPolicyError(tos); reason != "TOS_VIOLATION" || !credential || !request {
+		t.Fatalf("policy = (%q,%t,%t), want TOS refusal", reason, credential, request)
+	}
+	suspended := []byte(`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED","metadata":{"service_suspended_enforcement_id":"opaque"}}]}}`)
+	if reason, ok := HasAntigravityStrictDenialErrorInfo(suspended); !ok || reason != "SERVICE_SUSPENDED" {
+		t.Fatalf("suspension metadata was hidden by refreshable reason: %q, %v", reason, ok)
+	}
+}
+
+func TestAntigravityAICodeErrorInfoDomainPriority(t *testing.T) {
+	body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com.example","metadata":{"detected_location":"other"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"canonical"}}]}}`)
+	if location, ok := ParseAntigravityLocationNotEligible(http.StatusForbidden, body); !ok || location != "canonical" {
+		t.Fatalf("location = %q, %v, want canonical domain", location, ok)
+	}
+	if IsAntigravityBackendPermissionDenied(http.StatusForbidden, body) {
+		t.Fatal("structured location refusal was mistaken for a bare 403")
+	}
+	if IsAntigravityContinuationBudgetExhaustedError(http.StatusBadRequest, []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`)) {
+		t.Fatal("continuation budget text hid a structured safety refusal")
 	}
 }

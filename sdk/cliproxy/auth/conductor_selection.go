@@ -895,6 +895,40 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	return snapshot, "bound"
 }
 
+// InvalidateSessionAffinity releases all session-affinity bindings belonging to
+// sessionID on the active selector without affecting in-flight requests.
+func (m *Manager) InvalidateSessionAffinity(sessionID string) SessionAffinityInvalidationResult {
+	if m == nil {
+		return SessionAffinityInvalidationResult{}
+	}
+	sel := m.Selector()
+	if invalidator, ok := sel.(interface {
+		InvalidateSession(string) SessionAffinityInvalidationResult
+	}); ok && invalidator != nil {
+		return invalidator.InvalidateSession(sessionID)
+	}
+	return SessionAffinityInvalidationResult{}
+}
+
+// InvalidateAuthSessionAffinity releases all session-affinity bindings held by
+// authID on the active selector without affecting in-flight requests.
+func (m *Manager) InvalidateAuthSessionAffinity(authID string) SessionAffinityInvalidationResult {
+	if m == nil {
+		return SessionAffinityInvalidationResult{}
+	}
+	sel := m.Selector()
+	if invalidator, ok := sel.(interface {
+		InvalidateAuthCount(string) SessionAffinityInvalidationResult
+	}); ok && invalidator != nil {
+		return invalidator.InvalidateAuthCount(authID)
+	}
+	if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
+		invalidator.InvalidateAuth(authID)
+		return SessionAffinityInvalidationResult{Active: true}
+	}
+	return SessionAffinityInvalidationResult{}
+}
+
 // SetStore swaps the underlying persistence store.
 func (m *Manager) SetStore(store Store) {
 	m.mu.Lock()

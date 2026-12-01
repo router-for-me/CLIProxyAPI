@@ -143,3 +143,23 @@ func TestAntigravityLoginFileDoesNotOverwriteOtherCredential(t *testing.T) {
 		t.Fatal("existing credential changed on rejected login")
 	}
 }
+
+func TestAntigravityReloginReplacesPaidTier(t *testing.T) {
+	const subject = "10001"
+	for _, tc := range []struct{ discovered, want string }{
+		{"g1-ultra-tier", "g1-ultra-tier"}, {"", ""}, {"free-tier", ""},
+	} {
+		previous := newAntigravityLoginFixture("existing@example.test", subject)
+		previous.Metadata["paid_tier"] = "g1-pro-tier"
+		store := &antigravityLoginTestStore{previous: previous}
+		current := BuildAntigravityLoginAuth(&antigravity.TokenResponse{AccessToken: "new-access", RefreshToken: "new-refresh", ExpiresIn: 3600},
+			"existing@example.test", subject, antigravity.LoginProject{ID: "project-example", PaidTier: tc.discovered})
+		if _, _, err := NewManager(store).saveAntigravityLogin(t.Context(), &config.Config{AuthDir: t.TempDir()}, current, ""); err != nil || store.saved == nil {
+			t.Fatalf("saving verified tier %q: %v", tc.discovered, err)
+		}
+		tier, exists := store.saved.Metadata["paid_tier"]
+		if tc.want == "" && exists || tc.want != "" && tier != tc.want {
+			t.Fatalf("saved tier = %v, present=%t; want tier %q (absent when empty)", tier, exists, tc.want)
+		}
+	}
+}
