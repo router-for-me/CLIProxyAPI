@@ -6910,7 +6910,7 @@ func TestAntigravityAICodeInitialCreditsAliasPrecedenceParityE2E(t *testing.T) {
 	})
 }
 
-func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndFallbackE2E(t *testing.T) {
+func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndScopeDenialE2E(t *testing.T) {
 	resetAntigravityAICodeCaches()
 	origFetcher := antigravityHomeAICodeTokenFetcher
 	origNow := antigravityNow
@@ -6959,7 +6959,7 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndFallbackE2E(t *tes
 	}
 
 	var v1AlphaCalls, v1InternalCalls atomic.Int32
-	var lastAICodeAuth, lastV1InternalAuth string
+	var lastAICodeAuth string
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		if req.Body != nil {
 			_, _ = io.ReadAll(req.Body)
@@ -6977,14 +6977,8 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndFallbackE2E(t *tes
 			}, nil
 		case "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent":
 			v1InternalCalls.Add(1)
-			mu.Lock()
-			lastV1InternalAuth = req.Header.Get("Authorization")
-			mu.Unlock()
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"home-v1internal-fallback-ok"}]}}]}}`)),
-			}, nil
+			t.Fatal("a Home token refusal must not fall back to v1internal")
+			return nil, nil
 		default:
 			t.Fatalf("unexpected URL: %s", req.URL.String())
 			return nil, nil
@@ -7101,7 +7095,7 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndFallbackE2E(t *tes
 		t.Fatalf("cached request should not hit Home again: home=%d v1alpha=%d, want 2/2", homeFetchCalls.Load(), v1AlphaCalls.Load())
 	}
 
-	// 4. Separate sanitized auth receiving scope_insufficient marks cooldown and falls back cleanly to v1internal.
+	// 4. Separate sanitized auth receiving scope_insufficient marks cooldown and stops.
 	authNoScope := &cliproxyauth.Auth{
 		ID:                "home-sanitized-ag-noscope",
 		Index:             "home-idx-ag-noscope",
@@ -7122,28 +7116,24 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndFallbackE2E(t *tes
 		RouteFingerprint: cliproxyauth.AntigravitySnapshotRouteFingerprint(authNoScope, cfg),
 	})
 	homeFetchMode.Store(2)
-	if _, errFB := exec.Execute(ctx, authNoScope, req, opts); errFB != nil {
-		t.Fatalf("Execute(scope_insufficient fallback) error: %v", errFB)
+	_, errScope := exec.Execute(ctx, authNoScope, req, opts)
+	if s, ok := errors.AsType[statusErr](errScope); !ok || s.code != http.StatusForbidden || !s.IsRequestStop() {
+		t.Fatalf("Execute(scope_insufficient) = %v, want terminal 403", errScope)
 	}
-	if homeFetchCalls.Load() != 3 || v1InternalCalls.Load() != 1 {
-		t.Fatalf("after scope_insufficient fallback: home=%d v1internal=%d, want 3/1", homeFetchCalls.Load(), v1InternalCalls.Load())
+	if homeFetchCalls.Load() != 3 || v1InternalCalls.Load() != 0 {
+		t.Fatalf("after scope_insufficient: home=%d v1internal=%d, want 3/0", homeFetchCalls.Load(), v1InternalCalls.Load())
 	}
 	if !exec.isInAICodeScopeCooldown(authNoScope, antigravityNow()) {
 		t.Fatal("scope_insufficient did not arm aicodeScopeCooldownCache")
 	}
-	mu.Lock()
-	gotV1Auth := lastV1InternalAuth
-	mu.Unlock()
-	if gotV1Auth != "Bearer broad-noscope-tok" {
-		t.Fatalf("v1internal fallback Authorization = %q, want Bearer broad-noscope-tok", gotV1Auth)
-	}
 
-	// 5. Next request during scope cooldown skips Home completely and routes straight to v1internal.
-	if _, errCD := exec.Execute(ctx, authNoScope, req, opts); errCD != nil {
-		t.Fatalf("Execute(during scope cooldown) error: %v", errCD)
+	// 5. Scope cooldown rejects the next request without hitting Home or inference.
+	_, errCooldown := exec.Execute(ctx, authNoScope, req, opts)
+	if s, ok := errors.AsType[statusErr](errCooldown); !ok || s.code != http.StatusForbidden || !s.IsRequestStop() {
+		t.Fatalf("Execute(during scope cooldown) = %v, want terminal 403", errCooldown)
 	}
-	if homeFetchCalls.Load() != 3 || v1InternalCalls.Load() != 2 {
-		t.Fatalf("during scope cooldown: home=%d v1internal=%d, want 3/2", homeFetchCalls.Load(), v1InternalCalls.Load())
+	if homeFetchCalls.Load() != 3 || v1InternalCalls.Load() != 0 {
+		t.Fatalf("during scope cooldown: home=%d v1internal=%d, want 3/0", homeFetchCalls.Load(), v1InternalCalls.Load())
 	}
 
 	// Verify grant_scope and access_token_sha256 were transmitted on Home aicode-token requests.
@@ -7187,8 +7177,8 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndFallbackE2E(t *tes
 	if _, cached := aicodeAccessTokenCache.Get(antigravityAICodeCacheKey(authMismatch)); cached {
 		t.Fatal("auth_mismatch must NOT populate aicodeAccessTokenCache")
 	}
-	if v1AlphaCalls.Load() != 2 || v1InternalCalls.Load() != 2 {
-		t.Fatalf("auth_mismatch unexpectedly called upstream: v1alpha=%d v1internal=%d, want 2/2", v1AlphaCalls.Load(), v1InternalCalls.Load())
+	if v1AlphaCalls.Load() != 2 || v1InternalCalls.Load() != 0 {
+		t.Fatalf("auth_mismatch unexpectedly called upstream: v1alpha=%d v1internal=%d, want 2/0", v1AlphaCalls.Load(), v1InternalCalls.Load())
 	}
 }
 
@@ -8596,7 +8586,7 @@ func TestAntigravityHomeRefreshConsecutiveGrantlessIdentityPreserved(t *testing.
 	})
 }
 
-func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.T) {
+func TestAICodeLocationNotEligibleAndBackendPermissionDeniedDoNotFallback(t *testing.T) {
 	const locationErrBody = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Location is not eligible","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"CN"}}]}}`
 	const backend403Body = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller does not have permission to call aicode"}}`
 	const tos403Body = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"suspended","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`
@@ -8618,7 +8608,7 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 		}
 	}
 
-	t.Run("Execute 403 LOCATION_NOT_ELIGIBLE falls back to v1internal without banning and clears on AICode success", func(t *testing.T) {
+	t.Run("Execute returns the location refusal without replay", func(t *testing.T) {
 		resetAntigravityAICodeCaches()
 		t.Cleanup(resetAntigravityAICodeCaches)
 		t.Setenv("USE_AICODE", "")
@@ -8657,74 +8647,43 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 		auth := makeAuth("geo-exec")
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 
-		resp, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+		_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
 			Model:   "gemini-2.5-flash",
 			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
 		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
-		if errExec != nil {
-			t.Fatalf("Execute() error = %v, want seamless v1internal fallback", errExec)
+		if status, ok := errors.AsType[statusErr](errExec); !ok || status.StatusCode() != http.StatusForbidden {
+			t.Fatalf("Execute() error = %v, want forbidden", errExec)
 		}
-		if !strings.Contains(string(resp.Payload), "fallback-ok") {
-			t.Fatalf("payload = %s, want fallback-ok", string(resp.Payload))
+		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 0 {
+			t.Fatalf("calls aicode=%d v1internal=%d, want 1/0", aicodeCalls.Load(), v1internalCalls.Load())
 		}
-		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 1 {
-			t.Fatalf("calls aicode=%d v1internal=%d, want 1/1", aicodeCalls.Load(), v1internalCalls.Load())
-		}
-		if !exec.isAICodeLocationBlocked(auth) {
-			t.Fatal("expected auth marked location-blocked after LOCATION_NOT_ELIGIBLE")
-		}
-		if antigravityInTOSPause(cfg, auth) {
-			t.Fatal("LOCATION_NOT_ELIGIBLE must NEVER arm TOS pause")
-		}
-		if exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
-			t.Fatal("LOCATION_NOT_ELIGIBLE must NOT arm scope cooldown")
-		}
-
-		// Second request routes straight to v1internal without hitting aicode again.
-		resp2, errExec2 := exec.Execute(ctx, auth, cliproxyexecutor.Request{
-			Model:   "gemini-2.5-flash",
-			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi 2"}]}]}`),
-		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
-		if errExec2 != nil || !strings.Contains(string(resp2.Payload), "fallback-ok") {
-			t.Fatalf("2nd Execute() = (%s, %v), want fallback-ok", string(resp2.Payload), errExec2)
-		}
-		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 2 {
-			t.Fatalf("after 2nd call aicode=%d v1internal=%d, want 1/2", aicodeCalls.Load(), v1internalCalls.Load())
-		}
-
-		// Clearing on AICode success works cleanly.
-		exec.clearAICodeLocationBlocked(auth)
-		if exec.isAICodeLocationBlocked(auth) {
-			t.Fatal("expected location-blocked cleared")
+		if antigravityInTOSPause(cfg, auth) || exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
+			t.Fatal("location refusal must not activate unrelated TOS or scope pauses")
 		}
 	})
 
-	t.Run("ExecuteStream 403 LOCATION_NOT_ELIGIBLE array-wrapped and wire HTTP 403 zero-ErrorInfo PERMISSION_DENIED fall back while HTTP 200 in-band does not", func(t *testing.T) {
+	t.Run("ExecuteStream preserves wire and in-band refusals", func(t *testing.T) {
 		for _, tc := range []struct {
-			name         string
-			status       int
-			body         string
-			inBand       bool
-			wantFallback bool
+			name   string
+			status int
+			body   string
+			inBand bool
 		}{
 			{
-				name:         "http_403_array_location_not_eligible",
-				status:       http.StatusForbidden,
-				body:         "[" + locationErrBody + "]",
-				wantFallback: true,
+				name:   "http_403_array_location_not_eligible",
+				status: http.StatusForbidden,
+				body:   "[" + locationErrBody + "]",
 			},
 			{
-				name:         "http_403_zero_errorinfo_permission_denied",
-				status:       http.StatusForbidden,
-				body:         backend403Body,
-				wantFallback: true,
+				name:   "http_403_zero_errorinfo_permission_denied",
+				status: http.StatusForbidden,
+				body:   backend403Body,
 			},
 			{
-				name:         "sse_inband_403_zero_errorinfo_permission_denied_no_fallback",
-				status:       http.StatusOK,
-				body:         "data: " + backend403Body + "\n\n",
-				inBand:       true,
-				wantFallback: false,
+				name:   "sse_inband_403_zero_errorinfo_permission_denied_no_fallback",
+				status: http.StatusOK,
+				body:   "data: " + backend403Body + "\n\n",
+				inBand: true,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -8774,35 +8733,23 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 					Model:   "gemini-2.5-flash",
 					Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
 				}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini, Stream: true})
-				if errStream != nil {
-					t.Fatalf("ExecuteStream() error = %v", errStream)
+				if errStream == nil && stream != nil {
+					for chunk := range stream.Chunks {
+						if chunk.Err != nil {
+							errStream = chunk.Err
+						}
+					}
 				}
-				var out strings.Builder
-				var chunkErr error
-				for chunk := range stream.Chunks {
-					if chunk.Err != nil {
-						chunkErr = chunk.Err
-						continue
-					}
-					out.Write(chunk.Payload)
+				var coded interface{ StatusCode() int }
+				if !errors.As(errStream, &coded) || coded.StatusCode() != http.StatusForbidden {
+					t.Fatalf("stream refusal = %v, want 403", errStream)
 				}
-				if tc.wantFallback {
-					if chunkErr != nil {
-						t.Fatalf("stream chunk error = %v", chunkErr)
-					}
-					if !strings.Contains(out.String(), "stream-fb-ok") {
-						t.Fatalf("stream output = %q, want stream-fb-ok", out.String())
-					}
-					if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 1 {
-						t.Fatalf("calls aicode=%d v1internal=%d, want 1/1", aicodeCalls.Load(), v1internalCalls.Load())
-					}
-				} else {
-					if chunkErr == nil {
-						t.Fatalf("expected stream chunk error for %s without fallback, got nil", tc.name)
-					}
-					if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 0 {
-						t.Fatalf("calls aicode=%d v1internal=%d, want 1/0", aicodeCalls.Load(), v1internalCalls.Load())
-					}
+				if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 0 {
+					t.Fatalf("calls aicode=%d v1internal=%d, want 1/0", aicodeCalls.Load(), v1internalCalls.Load())
+				}
+				wantCached := tc.status == http.StatusForbidden && tc.body == backend403Body
+				if got := cachedAntigravityAICodeBareDenial(auth) != nil; got != wantCached {
+					t.Fatalf("cached=%t, want %t (only bare wire 403)", got, wantCached)
 				}
 			})
 		}
@@ -8909,14 +8856,13 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 		}
 	})
 
-	t.Run("fetchQuotaStatus 403 LOCATION_NOT_ELIGIBLE and zero-ErrorInfo PERMISSION_DENIED fall back to loadCodeAssist without banning", func(t *testing.T) {
+	t.Run("fetchQuotaStatus refusals do not authorize loadCodeAssist", func(t *testing.T) {
 		for _, tc := range []struct {
-			name           string
-			body           string
-			wantLocBlocked bool
+			name string
+			body string
 		}{
-			{name: "location_not_eligible", body: locationErrBody, wantLocBlocked: true},
-			{name: "zero_errorinfo_permission_denied", body: backend403Body, wantLocBlocked: false},
+			{name: "location_not_eligible", body: locationErrBody},
+			{name: "zero_errorinfo_permission_denied", body: backend403Body},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				resetAntigravityAICodeCaches()
@@ -8967,8 +8913,8 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 					func(fn func()) { fn() },
 					func(b *antigravityCreditsBalance, _ cliproxyauth.AntigravityCreditsHint) { published = b },
 				)
-				if done {
-					t.Fatal("updateAntigravityCreditsBalanceViaAICode() returned done=true, want false to fall back to loadCodeAssist")
+				if !done {
+					t.Fatal("quota refusal must not fall back to loadCodeAssist")
 				}
 				if published != nil {
 					t.Fatalf("unexpected published balance %+v", published)
@@ -8976,8 +8922,8 @@ func TestAICodeLocationNotEligibleAndBackendPermissionDeniedFallback(t *testing.
 				if quotaCalls.Load() != 1 || loadCalls.Load() != 0 {
 					t.Fatalf("quotaCalls=%d loadCalls=%d, want 1/0", quotaCalls.Load(), loadCalls.Load())
 				}
-				if gotBlocked := exec.isAICodeLocationBlocked(auth); gotBlocked != tc.wantLocBlocked {
-					t.Fatalf("isAICodeLocationBlocked() = %v, want %v", gotBlocked, tc.wantLocBlocked)
+				if gotCached := cachedAntigravityAICodeBareDenial(auth) != nil; gotCached != (tc.body == backend403Body) {
+					t.Fatalf("quota bare refusal cache = %t", gotCached)
 				}
 				if antigravityInTOSPause(cfg, auth) {
 					t.Fatal("must NOT arm TOS pause")

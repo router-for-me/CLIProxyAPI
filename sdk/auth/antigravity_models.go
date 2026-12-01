@@ -326,7 +326,7 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 	}
 
 	doc := ojson.NewDoc([]byte("{}"))
-	if projectID := strings.TrimSpace(req.ProjectID); projectID != "" {
+	if projectID := strings.TrimSpace(req.ProjectID); projectID != "" && !antigravity.IsLocalAntigravityProjectID(projectID) {
 		doc.Set("project", projectID)
 	}
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+AntigravityModelsPath, bytes.NewReader(doc.Bytes()))
@@ -3018,6 +3018,7 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 			out.ThinkingWebSearch = nil
 			out.DeprecatedModelReroutes = nil
 			out.DeprecatedModelEnums = nil
+			out.TieredModelIDs = nil
 			out.AdaptiveThinkingModelIDs = nil
 			out.ThoughtCirculationModelIDs = nil
 			out.DeferredToolLoadingModelIDs = nil
@@ -3026,6 +3027,8 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 			out.AICodeExperiences = nil
 		}
 		out.AICodeSurfaceConfig = filterAICodeSurfaceConfig(cfg.SurfaceConfig, disabledExpNames)
+		// Only fetchConfig is wired here. The Mendel selector does not
+		// change independent settings or authorize another source.
 		out.AICodeExperimentFlags = cfg.ExperimentBoolFlags()
 		out.AICodeFlagsLoaded = true
 	}
@@ -3138,7 +3141,7 @@ var ErrAICodeCatalogUnavailable = errors.New("aicode fetchConfig explicitly deni
 //  1. Non-empty agySurfaceConfig
 //  2. Non-empty availableExperiences
 //  3. At least one experience carrying surfaceConfig
-//  4. At least one enabled agent experience resolving to a known non-unspecified MODEL_* enum
+//  4. At least one enabled agent experience resolving to a well-formed non-unspecified MODEL_* enum
 func ValidateAICodeConfigCatalog(cfg *AICodeConfigResponse) error {
 	if aicodeCatalogExplicitlyUnavailable(cfg) {
 		return ErrAICodeCatalogUnavailable
@@ -3186,11 +3189,11 @@ func ValidateAICodeConfigCatalog(cfg *AICodeConfigResponse) error {
 		if _, inAgent := agentNames[name]; !inAgent {
 			continue
 		}
-		if isKnownAICodeClientModelEnumName(exp.ClientModelEnumName) {
+		if isValidAICodeClientModelEnumName(exp.ClientModelEnumName) {
 			return nil
 		}
 	}
-	return fmt.Errorf("aicode fetchConfig response has no enabled agent experiences with known model enum")
+	return fmt.Errorf("aicode fetchConfig response has no enabled agent experiences with a valid model enum")
 }
 
 // BuildAICodeCatalogHints validates cfg against all 4 Hub 2.36.0 fetchConfig
@@ -3202,125 +3205,18 @@ func BuildAICodeCatalogHints(cfg *AICodeConfigResponse, licenses *AICodeLicenses
 	return MergeAICodeConfigIntoCapabilityHints(AntigravityModelCapabilityHints{}, cfg, licenses, true), nil
 }
 
-// knownAntigravityModelEnums enumerates the exact case-sensitive Antigravity
-// Model proto enum names shipped in Hub 2.36.0's model descriptor (including
-// genuine descriptor MODEL_PLACEHOLDER_M* values without accepting arbitrary
-// fabricated or mis-cased placeholder names).
-var knownAntigravityModelEnums = map[string]struct{}{
-	"MODEL_GOOGLE_GEMINI_2_0_FLASH":          {},
-	"MODEL_GOOGLE_GEMINI_2_5_PRO":            {},
-	"MODEL_GOOGLE_GEMINI_2_5_FLASH":          {},
-	"MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE":     {},
-	"MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH":          {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_MINIMAL":  {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_LOW":      {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_MEDIUM":   {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_HIGH":     {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO":            {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO_LOW":        {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO_HIGH":       {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO_IMAGE":      {},
-	"MODEL_GEMINI_2_5_PRO":                   {},
-	"MODEL_GEMINI_2_5_FLASH":                 {},
-	"MODEL_GEMINI_2_5_FLASH_LITE":            {},
-	"MODEL_GEMINI_2_5_FLASH_THINKING":        {},
-	"MODEL_GEMINI_3_FLASH":                   {},
-	"MODEL_GEMINI_3_FLASH_PREVIEW":           {},
-	"MODEL_GEMINI_3_PRO":                     {},
-	"MODEL_GEMINI_3_PRO_LOW":                 {},
-	"MODEL_GEMINI_3_PRO_HIGH":                {},
-	"MODEL_GEMINI_3_PRO_IMAGE":               {},
-	"MODEL_GEMINI_3_1_PRO_LOW":               {},
-	"MODEL_GEMINI_3_1_PRO_HIGH":              {},
-	"MODEL_GEMINI_3_1_PRO_LOW_THINKING":      {},
-	"MODEL_GEMINI_3_1_FLASH_IMAGE":           {},
-	"MODEL_GEMINI_3_1_FLASH_LITE":            {},
-	"MODEL_GEMINI_3_1_FLASH_LITE_PREVIEW":    {},
-	"MODEL_GEMINI_3_5_FLASH_LITE":            {},
-	"MODEL_GEMINI_3_6_FLASH":                 {},
-	"MODEL_GEMINI_3_7_FLASH_MEDIUM":          {},
-	"MODEL_GEMINI_3_8_FLASH_HIGH":            {},
-	"MODEL_GEMINI_3_8_FLASH_TIERED":          {},
-	"MODEL_GEMINI_4_ARGON_LOW":               {},
-	"MODEL_GEMINI_4_ARGON_MEDIUM":            {},
-	"MODEL_GEMINI_4_ARGON_HIGH":              {},
-	"MODEL_GEMINI_4_CARBON_LOW":              {},
-	"MODEL_GEMINI_4_CARBON_MEDIUM":           {},
-	"MODEL_GEMINI_4_CARBON_HIGH":             {},
-	"MODEL_GEMINI_4_HYDROGEN_LOW":            {},
-	"MODEL_GEMINI_4_HYDROGEN_MEDIUM":         {},
-	"MODEL_GEMINI_4_HYDROGEN_HIGH":           {},
-	"MODEL_GEMINI_4_HYDROGEN_XHIGH":          {},
-	"MODEL_GEMINI_4_NEON_LOW":                {},
-	"MODEL_GEMINI_4_NEON_MEDIUM":             {},
-	"MODEL_GEMINI_4_NEON_HIGH":               {},
-	"MODEL_GEMINI_4_NEON_XHIGH":              {},
-	"MODEL_CLAUDE_3_5_SONNET":                {},
-	"MODEL_CLAUDE_3_7_SONNET":                {},
-	"MODEL_CLAUDE_3_7_SONNET_THINKING":       {},
-	"MODEL_CLAUDE_4_SONNET":                  {},
-	"MODEL_CLAUDE_4_SONNET_THINKING":         {},
-	"MODEL_CLAUDE_4_OPUS":                    {},
-	"MODEL_CLAUDE_4_OPUS_THINKING":           {},
-	"MODEL_CLAUDE_4_5_SONNET":                {},
-	"MODEL_CLAUDE_4_5_SONNET_THINKING":       {},
-	"MODEL_CLAUDE_4_5_OPUS":                  {},
-	"MODEL_CLAUDE_4_5_OPUS_THINKING":         {},
-	"MODEL_CLAUDE_4_6_SONNET":                {},
-	"MODEL_CLAUDE_4_6_SONNET_THINKING":       {},
-	"MODEL_CLAUDE_4_6_OPUS":                  {},
-	"MODEL_CLAUDE_4_6_OPUS_THINKING":         {},
-	"MODEL_CLAUDE_SONNET_4_5":                {},
-	"MODEL_CLAUDE_SONNET_4_5_THINKING":       {},
-	"MODEL_CLAUDE_OPUS_4_5":                  {},
-	"MODEL_CLAUDE_OPUS_4_5_THINKING":         {},
-	"MODEL_CLAUDE_SONNET_4_6":                {},
-	"MODEL_CLAUDE_SONNET_4_6_THINKING":       {},
-	"MODEL_CLAUDE_OPUS_4_6":                  {},
-	"MODEL_CLAUDE_OPUS_4_6_THINKING":         {},
-	"MODEL_CLAUDE_SONNET_5_5_LOW":            {},
-	"MODEL_CLAUDE_SONNET_5_5_MEDIUM":         {},
-	"MODEL_CLAUDE_SONNET_5_5_HIGH":           {},
-	"MODEL_CLAUDE_SONNET_5_5_MAX":            {},
-	"MODEL_CLAUDE_OPUS_5_5_LOW":              {},
-	"MODEL_CLAUDE_OPUS_5_5_MEDIUM":           {},
-	"MODEL_CLAUDE_OPUS_5_5_HIGH":             {},
-	"MODEL_CLAUDE_OPUS_5_5_MAX":              {},
-	"MODEL_OPENAI_GPT_OSS_120B_MEDIUM":       {},
-	"MODEL_GPT_OSS_120B_MEDIUM":              {},
-	"MODEL_CHAT_GPT_4_1_2025_04_14":          {},
-	"MODEL_CHAT_20706":                       {},
-	"MODEL_CHAT_23310":                       {},
-	"MODEL_PLACEHOLDER_M18":                  {},
-	"MODEL_PLACEHOLDER_M35":                  {},
-	"MODEL_PLACEHOLDER_M36":                  {},
-	"MODEL_PLACEHOLDER_M37":                  {},
-	"MODEL_PLACEHOLDER_M47":                  {},
-	"MODEL_PLACEHOLDER_M50":                  {},
-	"MODEL_PLACEHOLDER_M99":                  {},
-	"MODEL_PLACEHOLDER_M260":                 {},
-	"MODEL_PLACEHOLDER_M354":                 {},
-	"MODEL_PLACEHOLDER_M417":                 {},
-	"MODEL_PLACEHOLDER_M418":                 {},
-	"MODEL_PLACEHOLDER_M419":                 {},
-	"MODEL_PLACEHOLDER_M422":                 {},
-	"MODEL_PLACEHOLDER_M468":                 {},
-	"MODEL_PLACEHOLDER_M526":                 {},
-	"MODEL_PLACEHOLDER_M650":                 {},
-	"MODEL_PLACEHOLDER_M660":                 {},
-	"MODEL_PLACEHOLDER_M667":                 {},
-	"MODEL_PLACEHOLDER_M669":                 {},
-	"MODEL_PLACEHOLDER_M700":                 {},
-	"MODEL_PLACEHOLDER_M701":                 {},
-}
-
-func isKnownAICodeClientModelEnumName(raw string) bool {
-	if raw == "" || raw == "MODEL_UNSPECIFIED" {
+func isValidAICodeClientModelEnumName(raw string) bool {
+	const prefix = "MODEL_"
+	if !strings.HasPrefix(raw, prefix) || len(raw) <= len(prefix) || len(raw) > antigravityMaxModelIDBytes || raw == "MODEL_UNSPECIFIED" {
 		return false
 	}
-	_, ok := knownAntigravityModelEnums[raw]
-	return ok
+	for i := len(prefix); i < len(raw); i++ {
+		c := raw[i]
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func hasOnlyAccessTokenExpiredStrictDenial(reasons []string) bool {

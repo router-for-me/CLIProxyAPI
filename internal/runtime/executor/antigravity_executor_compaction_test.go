@@ -102,6 +102,9 @@ func TestAntigravityCompactionTriggerStreamGemini(t *testing.T) {
 func TestAntigravityCompactionTriggerStreamClaude(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if mode := ojson.GetBytes(body, "request.toolConfig.functionCallingConfig.mode"); mode.Exists() && mode.Str != "NONE" {
+			t.Errorf("Claude compaction synthesized callable tool mode %s", mode.Raw)
+		}
 		contents := ojson.GetBytes(body, "request.contents").Array()
 		if len(contents) > 0 {
 			lastRole := contents[len(contents)-1].Get("role").String()
