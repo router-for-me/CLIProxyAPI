@@ -31,7 +31,7 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 	}`
 	const overrideContents = `[
 		{"parts":[{"text":"first  line\nsecond\tline"},{"text":"second"}],"role":"user"},
-		{"parts":[{"x-part-z":1,"thoughtSignature":"signature","x-part-a":2,
+		{"parts":[{"x-part-z":1,"thoughtSignature":"skip_thought_signature_validator","x-part-a":2,
 			"functionCall":{"args":{"z":900719925474099312345,"a":[{"y":-0,"x":"\u003c\/\\\""},1.200e+03]},"name":"tool","id":"call"}}],"role":"model"},
 		{"parts":[{"functionResponse":{"response":{"z":0,"a":{"z":2,"a":1}},"name":"tool","id":"call"}}],"role":"user"}
 	]`

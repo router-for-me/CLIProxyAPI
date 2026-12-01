@@ -66,9 +66,6 @@ func testValidGeminiTinkSignature(seed byte) string {
 }
 
 func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
-	cache.ClearAntigravityCredentialSignatures()
-	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
-
 	sigA := issue4959GeminiThoughtSignature()
 	sigB := testValidGeminiTinkSignature(0x42)
 	if sigA == sigB {
@@ -106,6 +103,8 @@ func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
 	}
 
 	t.Run("A_to_B_to_B_keeps_scrubbing_A_and_preserves_B_signatures", func(t *testing.T) {
+		cache.ClearAntigravityCredentialSignatures()
+		t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 		var failA atomic.Bool
 		srvA, muA, bodiesA := newUpstream(t, sigA, &failA)
 		srvB, muB, bodiesB := newUpstream(t, sigB, nil)
@@ -223,6 +222,8 @@ func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
 	})
 
 	t.Run("A_to_B_to_A_transient_failover_scrubs_B_and_preserves_A_signatures", func(t *testing.T) {
+		cache.ClearAntigravityCredentialSignatures()
+		t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 		srvA, muA, bodiesA := newUpstream(t, sigA, nil)
 		srvB, muB, bodiesB := newUpstream(t, sigB, nil)
 
@@ -355,14 +356,13 @@ func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
 }
 
 func TestAntigravityManagerForcedFailoverPropagatesToExecuteStreamAndCountTokens(t *testing.T) {
-	cache.ClearAntigravityCredentialSignatures()
-	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
-
 	sigA := issue4959GeminiThoughtSignature()
 	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
 
 	for _, mode := range []string{"execute", "stream", "count_tokens"} {
 		t.Run(mode, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 			var aCalls atomic.Int32
 			srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				aCalls.Add(1)
@@ -410,6 +410,7 @@ func TestAntigravityManagerForcedFailoverPropagatesToExecuteStreamAndCountTokens
 			if _, errReg := mgr.Register(context.Background(), authB); errReg != nil {
 				t.Fatalf("register authB: %v", errReg)
 			}
+			cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(authA), sigA)
 			registerAntigravityTestModels(t, authA.ID, "gemini-4-carbon-high")
 			registerAntigravityTestModels(t, authB.ID, "gemini-4-carbon-high")
 
@@ -826,9 +827,6 @@ func TestAntigravityHomeLCPThirdRequestScrubsHistoricalForeignSignature(t *testi
 }
 
 func TestAntigravityCreditsFallbackDoesNotSendAcrossAccounts(t *testing.T) {
-	cache.ClearAntigravityCredentialSignatures()
-	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
-
 	sigA := signaturetest.AntigravityCAQSWithChannel(29)
 
 	for _, streamMode := range []bool{false, true} {
@@ -837,6 +835,8 @@ func TestAntigravityCreditsFallbackDoesNotSendAcrossAccounts(t *testing.T) {
 			modeName = "stream"
 		}
 		t.Run(modeName, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 			var aCalls, bCalls atomic.Int32
 			srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				aCalls.Add(1)
@@ -895,6 +895,8 @@ func TestAntigravityCreditsFallbackDoesNotSendAcrossAccounts(t *testing.T) {
 			}
 			registerAntigravityTestModels(t, authA.ID, "claude-sonnet-5-5-high")
 			registerAntigravityTestModels(t, authB.ID, "claude-sonnet-5-5-high")
+			cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(registeredA), sigA)
+
 			// A known credit balance on B does not authorize sending a request from A.
 			cliproxyauth.SetAntigravityCreditsHintForAuth(registeredA, cliproxyauth.AntigravityCreditsHint{Known: true, Available: false, UpdatedAt: time.Now()})
 			cliproxyauth.SetAntigravityCreditsHintForAuth(registeredB, cliproxyauth.AntigravityCreditsHint{Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 1, UpdatedAt: time.Now()})

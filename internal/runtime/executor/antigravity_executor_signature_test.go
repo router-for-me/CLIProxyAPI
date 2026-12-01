@@ -854,6 +854,9 @@ func TestAntigravityStreamPrependsLeadingUserAfterReplayInsertsFunctionCall(t *t
 
 	clientID := util.GeminiClaudeToolUseID(nativeID, "run", nativeArgs)
 	item := []byte(`{"type":"function_call_part","contentIndex":0,"partIndex":0,"call_id":"` + nativeID + `","name":"run","args":` + nativeArgs + `,"thoughtSignature":"` + issue4959GeminiThoughtSignature() + `"}`)
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), issue4959GeminiThoughtSignature())
 	if !cache.CacheAntigravityReasoningReplayItems("gemini-3.6-flash-high", testAntigravityScopedReplayKey(auth, "responses:"+sessionID), [][]byte{item}) {
 		t.Fatal("failed to cache omitted function call")
 	}
@@ -1143,7 +1146,11 @@ func TestAntigravityExecutorCountTokensSanitizesGeminiToolHistory(t *testing.T) 
 
 	payload := []byte(`{"model":"gemini-3.6-flash-high","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"read","input":{"file":"one"},"signature":"` + nativeSignature + `"},{"type":"tool_use","id":"call-2","name":"read","input":{"file":"two"},"signature":"skip_thought_signature_validator"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":"two"},{"type":"tool_result","tool_use_id":"call-1","content":"one"}]}]}`)
 	exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
-	_, errCount := exec.CountTokens(context.Background(), testAntigravityAuth(server.URL), cliproxyexecutor.Request{
+	auth := testAntigravityAuth(server.URL)
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), nativeSignature)
+	_, errCount := exec.CountTokens(t.Context(), auth, cliproxyexecutor.Request{
 		Model:   "gemini-3.6-flash-high",
 		Payload: payload,
 	}, cliproxyexecutor.Options{
@@ -1200,6 +1207,9 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 	auth := testAntigravityAuth(server.URL)
 	clientID := util.GeminiClaudeToolUseID(nativeID, "Bash", nativeArgs)
 	item := []byte(`{"type":"function_call_part","contentIndex":0,"partIndex":0,"targetOccurrence":0,"call_id":"` + nativeID + `","name":"Bash","args":` + nativeArgs + `,"thoughtSignature":"` + nativeSignature + `"}`)
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), nativeSignature)
 	if !cache.CacheAntigravityReasoningReplayItems("gemini-3.6-flash-high", testAntigravityScopedReplayKey(auth, "responses:count-token-replay"), [][]byte{item}) {
 		t.Fatal("failed to cache native tool provenance")
 	}
