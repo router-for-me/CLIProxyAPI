@@ -152,7 +152,7 @@ func antigravityHygieneWarnings(auths []*coreauth.Auth, cfg *config.Config) []st
 	}
 	for key, n := range egressCounts {
 		if n > 1 && strings.HasPrefix(key, "proxy:") {
-			warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share proxy endpoint %s (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n, redactProxyList(strings.TrimPrefix(key, "proxy:"))))
+			warnings = append(warnings, fmt.Sprintf("antigravity egress hygiene: %d credentials share proxy endpoint %s (configuration only; the actual outbound IP is not observed); a distinct proxy_url per account avoids cross-account correlation", n, proxyutil.Redact(strings.TrimPrefix(key, "proxy:"))))
 		}
 	}
 	sort.Strings(warnings)
@@ -190,13 +190,4 @@ func (s *Service) hasAntigravityHygieneWarnings() bool {
 	s.antigravityHygieneMu.Lock()
 	defer s.antigravityHygieneMu.Unlock()
 	return len(s.antigravityHygieneWarned) > 0
-}
-
-// redactProxyList redacts credentials in a comma-joined list of proxy endpoints.
-func redactProxyList(list string) string {
-	parts := strings.Split(list, ",")
-	for i, part := range parts {
-		parts[i] = proxyutil.Redact(part)
-	}
-	return strings.Join(parts, ",")
 }

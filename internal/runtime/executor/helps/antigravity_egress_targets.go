@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -54,18 +55,22 @@ func AntigravityAICodeEndpointMode(cfg *config.Config) string {
 	return config.AntigravityAICodeEndpointModeV1Internal
 }
 
-// AntigravityEgressTargets returns the upstream base URLs a credential's
-// generation requests can reach, resolved with the executor's own routing
-// helpers: the v1internal (CCPA) target always, plus the production and preprod
-// AICode targets only when the effective endpoint mode can route to AICode (so a
-// forced v1internal mode never reports hosts that cannot receive traffic).
-// Egress diagnostics evaluate the environment proxy against each of them.
+// AntigravityEgressTargets returns the upstream URLs a credential's runtime
+// traffic can reach, resolved with the executor's own routing helpers: the
+// v1internal (CCPA) target always, the production and preprod AICode targets only
+// when the effective endpoint mode can route to AICode (so a forced v1internal
+// mode never reports hosts that cannot receive traffic), and the OAuth token
+// endpoint for credentials that refresh their access token at runtime. Egress
+// diagnostics evaluate the environment proxy against each of them.
 func AntigravityEgressTargets(cfg *config.Config, auth *cliproxyauth.Auth) []string {
 	envURL := os.Getenv("AICODE_ENDPOINT_URL")
 	aicodeBase, _ := ResolveAntigravityAICodeBaseURLForAuth(envURL, auth)
 	targets := make([]string, 0, 3)
 	if ccpa := ResolveAntigravityCCPAFallbackBaseURL("", CustomAntigravityBaseURL(auth), aicodeBase, AntigravityDailyBaseURL); ccpa != "" {
 		targets = append(targets, ccpa)
+	}
+	if antigravityCredentialRefreshes(auth) {
+		targets = append(targets, antigravity.TokenEndpoint)
 	}
 	if AntigravityAICodeEndpointMode(cfg) == config.AntigravityAICodeEndpointModeV1Internal {
 		return targets
@@ -87,4 +92,14 @@ func AntigravityEgressTargets(cfg *config.Config, auth *cliproxyauth.Auth) []str
 		}
 	}
 	return targets
+}
+
+// antigravityCredentialRefreshes reports whether the credential carries a refresh
+// token, i.e. the runtime will POST to the OAuth token endpoint for it.
+func antigravityCredentialRefreshes(auth *cliproxyauth.Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	refresh, _ := auth.Metadata["refresh_token"].(string)
+	return strings.TrimSpace(refresh) != ""
 }

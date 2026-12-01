@@ -333,3 +333,17 @@ func TestCollectAntigravityEgressEnvProxyMergesWithSameExplicitProxy(t *testing.
 		t.Fatalf("inherited and explicit identical proxy must share one bucket: %v", counts)
 	}
 }
+
+func TestAntigravityHygieneWarningsRedactCommaPasswords(t *testing.T) {
+	stubAntigravityEnvProxy(t, false)
+	const proxy = "http://alice:1234,rest@proxy.example.com:8080"
+	auths := []*coreauth.Auth{
+		{ID: "a", Provider: "antigravity", ProxyURL: proxy},
+		{ID: "b", Provider: "antigravity", ProxyURL: proxy},
+	}
+	for _, w := range antigravityHygieneWarnings(auths, hygieneCfg("")) {
+		if strings.Contains(w, "1234") || strings.Contains(w, "alice") || strings.Contains(w, "rest@") {
+			t.Fatalf("warning leaks proxy credentials: %q", w)
+		}
+	}
+}

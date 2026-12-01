@@ -73,3 +73,22 @@ func TestAntigravityEgressTargetsFollowRouting(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityEgressTargetsIncludeOAuthHostForRefreshableCredentials(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	refreshable := &cliproxyauth.Auth{Metadata: map[string]any{"refresh_token": "r"}}
+	found := false
+	for _, target := range AntigravityEgressTargets(nil, refreshable) {
+		if strings.Contains(target, "oauth2.googleapis.com") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("a refreshable credential must include the OAuth token endpoint")
+	}
+	for _, target := range AntigravityEgressTargets(nil, &cliproxyauth.Auth{}) {
+		if strings.Contains(target, "oauth2.googleapis.com") {
+			t.Fatalf("a credential without a refresh token never contacts the OAuth endpoint: %v", target)
+		}
+	}
+}
