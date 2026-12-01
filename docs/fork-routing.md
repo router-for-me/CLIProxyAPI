@@ -239,7 +239,9 @@ CLIPROXY_CODEX_DRAIN_SMOKE=1 go test ./internal/api -run '^TestDrainCodexClientR
 ## Fork sync and releases
 
 `.github/workflows/pd-sync-release.yml` runs every six hours, on main pushes and
-by manual dispatch. PRs run the same verification script. Sync merges the newest
+by manual dispatch. A scheduled run first checks whether upstream has a newer
+release tag or `main` has unreleased commits; with neither, it stops before
+setting up Go. PRs run the same verification script. Sync merges the newest
 release tag on `router-for-me/CLIProxyAPI:main` (upstream tags most days; its
 main between tags is often mid-change), verifies, then stages the entire release
 before pushing the merge. It never resets or force-pushes custom commits. A
