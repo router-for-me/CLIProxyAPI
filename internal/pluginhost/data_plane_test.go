@@ -3,9 +3,9 @@ package pluginhost
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/MoeForge/moego/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -127,6 +127,8 @@ func TestRegisterDataPlaneRoutes(t *testing.T) {
 		{name: "normalizes method to uppercase", method: "post", path: "/v1/kimi/tools", wantRegistered: true, wantMethod: http.MethodPost},
 		{name: "defaults empty method to get", method: "", path: "/v1/kimi/tools", wantRegistered: true, wantMethod: http.MethodGet},
 		{name: "rejects management path", method: http.MethodPost, path: "/v0/management/kimi/tools"},
+		{name: "rejects v8 management path", method: http.MethodPost, path: "/v8/management/custom"},
+		{name: "rejects v8 management root", method: http.MethodPost, path: "/v8/management"},
 		{name: "rejects path parameter", method: http.MethodGet, path: "/v1/kimi/:id"},
 		{name: "rejects wildcard", method: http.MethodGet, path: "/v1/kimi/*path"},
 		{name: "rejects empty path", method: http.MethodPost, path: ""},
@@ -901,4 +903,27 @@ func TestValidPluginAcceptsDataPlaneOnlyPlugin(t *testing.T) {
 			t.Fatalf("response = %d %q, want 200 {\"data\":[]}", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestServeDataPlaneHTTPRejectsInvalidPluginStatus(t *testing.T) {
+	for _, status := range []int{-1, 42, 1000} {
+		route := pluginapi.DataPlaneRoute{
+			Method: http.MethodPost,
+			Path:   "/v1/tools",
+			Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+				return pluginapi.DataPlaneResponse{StatusCode: status, Body: []byte(`{}`)}, nil
+			}),
+		}
+		host := newDataPlaneHostForTest("tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/tools", strings.NewReader(`{}`))
+		if served := host.ServeDataPlaneHTTP(rec, req); !served {
+			t.Fatalf("status %d: ServeDataPlaneHTTP() = false, want true", status)
+		}
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status %d: response = %d, want %d", status, rec.Code, http.StatusBadGateway)
+		}
+	}
 }
