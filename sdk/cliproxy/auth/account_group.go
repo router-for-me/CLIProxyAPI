@@ -194,6 +194,32 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 	})
 }
 
+// releaseAccountGroupSiblingQuota mirrors a credential_quota release on reporter, proven by a
+// completed operator verify, to every other login of its account group: the logins share one
+// quota, so the copies of it on the siblings are stale. A sibling whose credential_quota was
+// recorded after the verify was dispatched (executionSeq at or below the sibling's recorded
+// sequence) keeps it, as the reporter would. Disabled and terminally unauthorised siblings are
+// left untouched, and releaseCredentialQuota reinstates any independent per-login cooldown, so
+// per-login auth failures survive.
+//
+// It must be called without the manager or any auth mutation lock held.
+func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter *Auth, executionSeq uint64) {
+	if m == nil || accountGroupKey(reporter) == "" {
+		return
+	}
+	now := time.Now()
+	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, _ uint64) bool {
+		if sibling.Quota.Reason != "credential_quota" || !sibling.Quota.NextRecoverAt.After(now) {
+			return false
+		}
+		if executionSeq > 0 && sibling.cooldownRecordedSeq > 0 && executionSeq <= sibling.cooldownRecordedSeq {
+			return false
+		}
+		releaseCredentialQuota(sibling, sibling.Clone(), now, false)
+		return true
+	})
+}
+
 // updateAccountGroupSiblings applies apply to every other login of reporter's account group that
 // is not disabled, terminally unauthorised or exempt from cooling, holding that sibling's mutation
 // lock and the manager lock; seq is the current execution sequence. For each sibling apply
