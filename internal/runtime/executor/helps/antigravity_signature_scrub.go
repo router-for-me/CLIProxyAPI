@@ -235,15 +235,38 @@ func ScrubForeignAntigravityThoughtSignaturesDoc(doc *ojson.Doc) {
 //     user turns), and never inject Gemini's skip_thought_signature_validator sentinel.
 //
 // When forceFailover is false (normal requests without explicit failover metadata),
-// doc is left untouched unless at least one incoming signature is known to belong to
-// a different credential scope (cache.IsForeignAntigravityThoughtSignature), in which
-// case only foreign signatures (and duplicate parent keys carrying them) are scrubbed.
+// turns without unowned signatures are left untouched, while any non-sentinel
+// signature whose ownership by scope cannot be verified (whether positively foreign
+// or unrecorded/expired) is safely scrubbed before payload finalization so resuming
+// historical or expired sessions does not fail post-finalize ownership verification.
 func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, doc *ojson.Doc, scope, modelName string, forceFailover bool) {
 	if doc == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	scope = strings.TrimSpace(scope)
 	isClaude := IsAntigravityAnthropicModel(modelName)
+
+	var ownedCache map[string]bool
+	isOwned := func(sig string) bool {
+		if scope == "" || sig == "" || ctx.Err() != nil {
+			return false
+		}
+		if ownedCache == nil {
+			ownedCache = make(map[string]bool)
+		}
+		if owned, ok := ownedCache[sig]; ok {
+			return owned
+		}
+		owned := cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig)
+		ownedCache[sig] = owned
+		return owned
+	}
 
 	root := doc.Get("@this")
 	if !root.IsObject() {
@@ -262,13 +285,13 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 
 	if requestCount == 1 {
 		if reqMembers[lastRequestIdx].val.IsObject() {
-			scrubAntigravityContentsContainerDoc(ctx, doc, "request", scope, isClaude, forceFailover)
+			scrubAntigravityContentsContainerDoc(doc, "request", isClaude, forceFailover, isOwned)
 		}
 	} else if requestCount > 1 {
 		anyEarlierNeedsDrop := false
 		for i, m := range reqMembers {
 			if m.keyStr == "request" && i != lastRequestIdx && m.val.IsObject() {
-				if forceFailover || antigravityContainerHasKnownForeignSignature(ctx, m.val, scope) {
+				if forceFailover || antigravityContainerHasUnownedSignature(m.val, isClaude, isOwned) {
 					anyEarlierNeedsDrop = true
 					break
 				}
@@ -277,7 +300,7 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 		lastReq := reqMembers[lastRequestIdx].val
 		if lastReq.IsObject() {
 			reqDoc := ojson.NewDocString(lastReq.Raw)
-			reqChanged := scrubAntigravityContentsContainerDoc(ctx, reqDoc, "", scope, isClaude, forceFailover)
+			reqChanged := scrubAntigravityContentsContainerDoc(reqDoc, "", isClaude, forceFailover, isOwned)
 			if anyEarlierNeedsDrop || reqChanged {
 				deleteAllKeyOccurrencesDoc(doc, "request")
 				_ = doc.SetRawBytes("request", reqDoc.Bytes())
@@ -291,16 +314,18 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 
 	// Always scrub top-level contents as well so mixed payloads carrying both a
 	// "request" object (e.g. {"request":{"labels":{}}}) and top-level "contents"
-	// cannot leak foreign signatures.
-	scrubAntigravityContentsContainerDoc(ctx, doc, "", scope, isClaude, forceFailover)
+	// cannot leak foreign or unverified signatures.
+	scrubAntigravityContentsContainerDoc(doc, "", isClaude, forceFailover, isOwned)
 }
 
-func scrubAntigravityContentsContainerDoc(ctx context.Context, doc *ojson.Doc, containerPath, scope string, isClaude, forceFailover bool) bool {
+func scrubAntigravityContentsContainerDoc(doc *ojson.Doc, containerPath string, isClaude, forceFailover bool, isOwned func(string) bool) bool {
 	container := getDocResult(doc, containerPath)
 	if !container.IsObject() {
 		return false
 	}
 	members := collectObjectMembers(container)
+	changed := false
+
 	contentsCount := 0
 	lastContentsIdx := -1
 	for i, m := range members {
@@ -309,48 +334,201 @@ func scrubAntigravityContentsContainerDoc(ctx context.Context, doc *ojson.Doc, c
 			lastContentsIdx = i
 		}
 	}
-	if contentsCount == 0 {
+	if contentsCount > 0 {
+		contentsPath := joinDocPath(containerPath, "contents")
+		lastContents := members[lastContentsIdx].val
+		if contentsCount == 1 {
+			if lastContents.IsArray() && scrubAntigravityContentsArrayDoc(doc, contentsPath, lastContents, isClaude, forceFailover, isOwned) {
+				changed = true
+			}
+		} else {
+			anyEarlierNeedsDrop := false
+			for i, m := range members {
+				if m.keyStr == "contents" && i != lastContentsIdx {
+					if forceFailover || antigravityContentsArrayHasUnownedSignature(m.val, isClaude, isOwned) {
+						anyEarlierNeedsDrop = true
+						break
+					}
+				}
+			}
+			if lastContents.IsArray() {
+				arrDoc := ojson.NewDocString(lastContents.Raw)
+				arrChanged := scrubAntigravityContentsArrayDoc(arrDoc, "", arrDoc.Get("@this"), isClaude, forceFailover, isOwned)
+				if anyEarlierNeedsDrop || arrChanged {
+					deleteAllKeyOccurrencesDoc(doc, contentsPath)
+					_ = doc.SetRawBytes(contentsPath, arrDoc.Bytes())
+					changed = true
+				}
+			} else if anyEarlierNeedsDrop {
+				lastBytes := append([]byte(nil), lastContents.Raw...)
+				deleteAllKeyOccurrencesDoc(doc, contentsPath)
+				_ = doc.SetRawBytes(contentsPath, lastBytes)
+				changed = true
+			}
+		}
+	}
+
+	for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
+		if scrubAntigravitySystemInstructionFieldDoc(doc, containerPath, sysKey, members, isClaude, forceFailover, isOwned) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func scrubAntigravitySystemInstructionFieldDoc(doc *ojson.Doc, containerPath, fieldKey string, members []jsonObjectMember, isClaude, forceFailover bool, isOwned func(string) bool) bool {
+	count := 0
+	lastIdx := -1
+	for i, m := range members {
+		if m.keyStr == fieldKey {
+			count++
+			lastIdx = i
+		}
+	}
+	if count == 0 {
 		return false
 	}
 
-	contentsPath := joinDocPath(containerPath, "contents")
-	lastContents := members[lastContentsIdx].val
-	if contentsCount == 1 {
-		if !lastContents.IsArray() {
+	fieldPath := joinDocPath(containerPath, fieldKey)
+	lastVal := members[lastIdx].val
+	if count == 1 {
+		if !lastVal.IsObject() {
 			return false
 		}
-		return scrubAntigravityContentsArrayDoc(ctx, doc, contentsPath, lastContents, scope, isClaude, forceFailover)
+		return scrubAntigravitySystemInstructionContentDoc(doc, fieldPath, lastVal, isClaude, forceFailover, isOwned)
 	}
 
 	anyEarlierNeedsDrop := false
 	for i, m := range members {
-		if m.keyStr == "contents" && i != lastContentsIdx {
-			if forceFailover || antigravityContentsArrayHasKnownForeignSignature(ctx, m.val, scope) {
+		if m.keyStr == fieldKey && i != lastIdx {
+			if forceFailover || antigravityContentObjectHasUnownedSignature(m.val, isClaude, isOwned) {
 				anyEarlierNeedsDrop = true
 				break
 			}
 		}
 	}
-	if lastContents.IsArray() {
-		arrDoc := ojson.NewDocString(lastContents.Raw)
-		arrChanged := scrubAntigravityContentsArrayDoc(ctx, arrDoc, "", arrDoc.Get("@this"), scope, isClaude, forceFailover)
-		if !anyEarlierNeedsDrop && !arrChanged {
+	if lastVal.IsObject() {
+		sysDoc := ojson.NewDocString(lastVal.Raw)
+		sysChanged := scrubAntigravitySystemInstructionContentDoc(sysDoc, "", sysDoc.Get("@this"), isClaude, forceFailover, isOwned)
+		if !anyEarlierNeedsDrop && !sysChanged {
 			return false
 		}
-		deleteAllKeyOccurrencesDoc(doc, contentsPath)
-		_ = doc.SetRawBytes(contentsPath, arrDoc.Bytes())
+		deleteAllKeyOccurrencesDoc(doc, fieldPath)
+		_ = doc.SetRawBytes(fieldPath, sysDoc.Bytes())
 		return true
 	}
 	if !anyEarlierNeedsDrop {
 		return false
 	}
-	lastBytes := append([]byte(nil), lastContents.Raw...)
-	deleteAllKeyOccurrencesDoc(doc, contentsPath)
-	_ = doc.SetRawBytes(contentsPath, lastBytes)
+	lastBytes := append([]byte(nil), lastVal.Raw...)
+	deleteAllKeyOccurrencesDoc(doc, fieldPath)
+	_ = doc.SetRawBytes(fieldPath, lastBytes)
 	return true
 }
 
-func scrubAntigravityContentsArrayDoc(ctx context.Context, doc *ojson.Doc, contentsPath string, contents ojson.Result, scope string, isClaude, forceFailover bool) bool {
+func scrubAntigravitySystemInstructionContentDoc(doc *ojson.Doc, contentPath string, content ojson.Result, isClaude, forceFailover bool, isOwned func(string) bool) bool {
+	if !content.IsObject() {
+		return false
+	}
+	members := collectObjectMembers(content)
+	partsCount := 0
+	lastPartsIdx := -1
+	for i, m := range members {
+		if m.keyStr == "parts" {
+			partsCount++
+			lastPartsIdx = i
+		}
+	}
+	if partsCount == 0 {
+		return false
+	}
+
+	dupPartsNeedsCanonical := false
+	if partsCount > 1 {
+		for i, m := range members {
+			if m.keyStr == "parts" && i != lastPartsIdx {
+				if forceFailover {
+					if antigravityPartsArrayHasAnySignatureKey(m.val) || m.val.IsArray() {
+						dupPartsNeedsCanonical = true
+						break
+					}
+				} else if antigravityPartsArrayHasUnownedSignature(m.val, isClaude, isOwned) {
+					dupPartsNeedsCanonical = true
+					break
+				}
+			}
+		}
+	}
+
+	partsPath := joinDocPath(contentPath, "parts")
+	lastPartsVal := members[lastPartsIdx].val
+	if partsCount == 1 {
+		if !lastPartsVal.IsArray() {
+			return false
+		}
+		return scrubAntigravitySystemInstructionPartsDoc(doc, partsPath, lastPartsVal, isClaude, forceFailover, isOwned)
+	}
+	if lastPartsVal.IsArray() {
+		partsDoc := ojson.NewDocString(lastPartsVal.Raw)
+		partsChanged := scrubAntigravitySystemInstructionPartsDoc(partsDoc, "", partsDoc.Get("@this"), isClaude, forceFailover, isOwned)
+		if !partsChanged && !dupPartsNeedsCanonical {
+			return false
+		}
+		deleteAllKeyOccurrencesDoc(doc, partsPath)
+		_ = doc.SetRawBytes(partsPath, partsDoc.Bytes())
+		return true
+	}
+	if !dupPartsNeedsCanonical {
+		return false
+	}
+	lastPartsBytes := append([]byte(nil), lastPartsVal.Raw...)
+	deleteAllKeyOccurrencesDoc(doc, partsPath)
+	_ = doc.SetRawBytes(partsPath, lastPartsBytes)
+	return true
+}
+
+func scrubAntigravitySystemInstructionPartsDoc(doc *ojson.Doc, partsPath string, parts ojson.Result, isClaude, forceFailover bool, isOwned func(string) bool) bool {
+	if !forceFailover && !antigravityPartsArrayHasUnownedSignature(parts, isClaude, isOwned) {
+		return false
+	}
+	partElems := collectArrayElements(parts)
+	changed := false
+	for i, part := range partElems {
+		if !part.IsObject() {
+			continue
+		}
+		sigs, hasAnyKey, hasNonCanonicalOrDup := collectAntigravityPartThoughtSignatures(part)
+		ownedSig := ""
+		sentinelSig := ""
+		hasUnowned := false
+		for _, sig := range sigs {
+			if !isClaude && isAntigravityGeminiBypassSentinel(sig) {
+				if sentinelSig == "" {
+					sentinelSig = strings.TrimSpace(internalsignature.SignaturePayloadWithoutProviderPrefix(sig))
+				}
+				continue
+			}
+			if isOwned(sig) {
+				if ownedSig == "" {
+					ownedSig = sig
+				}
+				continue
+			}
+			hasUnowned = true
+		}
+		if hasUnowned || (forceFailover && hasAnyKey && ownedSig == "" && sentinelSig == "") || (forceFailover && hasAnyKey && hasNonCanonicalOrDup) {
+			keepSig := ownedSig
+			if keepSig == "" && !isClaude {
+				keepSig = sentinelSig
+			}
+			scrubAntigravityPartDoc(doc, joinDocPath(partsPath, strconv.Itoa(i)), part, keepSig)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func scrubAntigravityContentsArrayDoc(doc *ojson.Doc, contentsPath string, contents ojson.Result, isClaude, forceFailover bool, isOwned func(string) bool) bool {
 	if !contents.IsArray() {
 		return false
 	}
@@ -359,7 +537,7 @@ func scrubAntigravityContentsArrayDoc(ctx context.Context, doc *ojson.Doc, conte
 	droppedTurn := false
 	for i := len(elems) - 1; i >= 0; i-- {
 		elemPath := joinDocPath(contentsPath, strconv.Itoa(i))
-		elemChanged, dropTurn := scrubAntigravityContentDoc(ctx, doc, elemPath, elems[i], scope, isClaude, forceFailover)
+		elemChanged, dropTurn := scrubAntigravityContentDoc(doc, elemPath, elems[i], isClaude, forceFailover, isOwned)
 		if dropTurn {
 			_ = doc.Delete(elemPath)
 			changed = true
@@ -501,13 +679,36 @@ func mergeAdjacentClaudeUserTurnsDoc(doc *ojson.Doc, contentsPath string) bool {
 	return true
 }
 
-func antigravityContainerHasKnownForeignSignature(ctx context.Context, container ojson.Result, scope string) bool {
+func antigravityContainerHasUnownedSignature(container ojson.Result, isClaude bool, isOwned func(string) bool) bool {
 	if !container.IsObject() {
 		return false
 	}
 	found := false
 	container.ForEach(func(key, val ojson.Result) bool {
-		if key.Str == "contents" && antigravityContentsArrayHasKnownForeignSignature(ctx, val, scope) {
+		switch key.Str {
+		case "contents":
+			if antigravityContentsArrayHasUnownedSignature(val, isClaude, isOwned) {
+				found = true
+				return false
+			}
+		case "systemInstruction", "system_instruction":
+			if antigravityContentObjectHasUnownedSignature(val, isClaude, isOwned) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func antigravityContentObjectHasUnownedSignature(content ojson.Result, isClaude bool, isOwned func(string) bool) bool {
+	if !content.IsObject() {
+		return false
+	}
+	found := false
+	content.ForEach(func(key, val ojson.Result) bool {
+		if key.Str == "parts" && antigravityPartsArrayHasUnownedSignature(val, isClaude, isOwned) {
 			found = true
 			return false
 		}
@@ -516,7 +717,7 @@ func antigravityContainerHasKnownForeignSignature(ctx context.Context, container
 	return found
 }
 
-func antigravityContentsArrayHasKnownForeignSignature(ctx context.Context, contents ojson.Result, scope string) bool {
+func antigravityContentsArrayHasUnownedSignature(contents ojson.Result, isClaude bool, isOwned func(string) bool) bool {
 	if !contents.IsArray() {
 		return false
 	}
@@ -526,7 +727,7 @@ func antigravityContentsArrayHasKnownForeignSignature(ctx context.Context, conte
 			return true
 		}
 		content.ForEach(func(key, val ojson.Result) bool {
-			if key.Str == "parts" && antigravityPartsArrayHasKnownForeignSignature(ctx, val, scope) {
+			if key.Str == "parts" && antigravityPartsArrayHasUnownedSignature(val, isClaude, isOwned) {
 				found = true
 				return false
 			}
@@ -537,7 +738,7 @@ func antigravityContentsArrayHasKnownForeignSignature(ctx context.Context, conte
 	return found
 }
 
-func antigravityPartsArrayHasKnownForeignSignature(ctx context.Context, parts ojson.Result, scope string) bool {
+func antigravityPartsArrayHasUnownedSignature(parts ojson.Result, isClaude bool, isOwned func(string) bool) bool {
 	if !parts.IsArray() {
 		return false
 	}
@@ -545,7 +746,10 @@ func antigravityPartsArrayHasKnownForeignSignature(ctx context.Context, parts oj
 	parts.ForEach(func(_, part ojson.Result) bool {
 		sigs, _, _ := collectAntigravityPartThoughtSignatures(part)
 		for _, sig := range sigs {
-			if cache.IsForeignAntigravityThoughtSignature(ctx, sig, scope) {
+			if !isClaude && isAntigravityGeminiBypassSentinel(sig) {
+				continue
+			}
+			if !isOwned(sig) {
 				found = true
 				return false
 			}
@@ -571,7 +775,7 @@ func antigravityPartsArrayHasAnySignatureKey(parts ojson.Result) bool {
 	return found
 }
 
-func scrubAntigravityContentDoc(ctx context.Context, doc *ojson.Doc, contentPath string, content ojson.Result, scope string, isClaude, forceFailover bool) (changed bool, dropTurn bool) {
+func scrubAntigravityContentDoc(doc *ojson.Doc, contentPath string, content ojson.Result, isClaude, forceFailover bool, isOwned func(string) bool) (changed bool, dropTurn bool) {
 	if !content.IsObject() {
 		return false, false
 	}
@@ -608,7 +812,7 @@ func scrubAntigravityContentDoc(ctx context.Context, doc *ojson.Doc, contentPath
 						dupPartsNeedsCanonical = true
 						break
 					}
-				} else if antigravityPartsArrayHasKnownForeignSignature(ctx, m.val, scope) {
+				} else if antigravityPartsArrayHasUnownedSignature(m.val, isClaude, isOwned) {
 					dupPartsNeedsCanonical = true
 					break
 				}
@@ -636,9 +840,9 @@ func scrubAntigravityContentDoc(ctx context.Context, doc *ojson.Doc, contentPath
 		var partsChanged bool
 		var remainingCount int
 		if isClaude {
-			partsChanged, remainingCount = scrubAntigravityClaudePartsDoc(ctx, doc, partsPath, lastPartsVal, scope, forceFailover)
+			partsChanged, remainingCount = scrubAntigravityClaudePartsDoc(doc, partsPath, lastPartsVal, forceFailover, isOwned)
 		} else {
-			partsChanged = scrubAntigravityGeminiPartsDoc(ctx, doc, partsPath, lastPartsVal, scope, isModelTurn, forceFailover)
+			partsChanged = scrubAntigravityGeminiPartsDoc(doc, partsPath, lastPartsVal, isModelTurn, forceFailover, isOwned)
 			remainingCount = 1
 		}
 		if !partsChanged {
@@ -656,9 +860,9 @@ func scrubAntigravityContentDoc(ctx context.Context, doc *ojson.Doc, contentPath
 		var partsChanged bool
 		var remainingCount int
 		if isClaude {
-			partsChanged, remainingCount = scrubAntigravityClaudePartsDoc(ctx, partsDoc, "", partsDoc.Get("@this"), scope, forceFailover)
+			partsChanged, remainingCount = scrubAntigravityClaudePartsDoc(partsDoc, "", partsDoc.Get("@this"), forceFailover, isOwned)
 		} else {
-			partsChanged = scrubAntigravityGeminiPartsDoc(ctx, partsDoc, "", partsDoc.Get("@this"), scope, isModelTurn, forceFailover)
+			partsChanged = scrubAntigravityGeminiPartsDoc(partsDoc, "", partsDoc.Get("@this"), isModelTurn, forceFailover, isOwned)
 			remainingCount = 1
 		}
 		if !partsChanged && !dupPartsNeedsCanonical {
@@ -683,11 +887,11 @@ func scrubAntigravityContentDoc(ctx context.Context, doc *ojson.Doc, contentPath
 	return true, false
 }
 
-func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPath string, parts ojson.Result, scope string, isModelTurn, forceFailover bool) bool {
-	turnHasForeign := false
+func scrubAntigravityGeminiPartsDoc(doc *ojson.Doc, partsPath string, parts ojson.Result, isModelTurn, forceFailover bool, isOwned func(string) bool) bool {
+	turnHasUnowned := false
 	if !forceFailover {
-		turnHasForeign = antigravityPartsArrayHasKnownForeignSignature(ctx, parts, scope)
-		if !turnHasForeign {
+		turnHasUnowned = antigravityPartsArrayHasUnownedSignature(parts, false, isOwned)
+		if !turnHasUnowned {
 			return false
 		}
 	}
@@ -707,7 +911,7 @@ func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 			needsStrip := forceFailover && hasAnyKey
 			if !needsStrip && !forceFailover {
 				for _, sig := range sigs {
-					if cache.IsForeignAntigravityThoughtSignature(ctx, sig, scope) {
+					if !isAntigravityGeminiBypassSentinel(sig) && !isOwned(sig) {
 						needsStrip = true
 						break
 					}
@@ -729,8 +933,7 @@ func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 
 		ownedSig := ""
 		sentinelSig := ""
-		unverifiedSig := ""
-		hasForeign := false
+		hasUnowned := false
 		for _, sig := range sigs {
 			if isAntigravityGeminiBypassSentinel(sig) {
 				if sentinelSig == "" {
@@ -738,27 +941,18 @@ func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 				}
 				continue
 			}
-			if scope != "" && cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig) {
+			if isOwned(sig) {
 				if ownedSig == "" {
 					ownedSig = sig
 				}
 				continue
 			}
-			if forceFailover || cache.IsForeignAntigravityThoughtSignature(ctx, sig, scope) {
-				hasForeign = true
-				continue
-			}
-			if unverifiedSig == "" {
-				unverifiedSig = sig
-			}
+			hasUnowned = true
 		}
 
 		keepSig := ownedSig
-		if keepSig == "" && !forceFailover {
-			keepSig = unverifiedSig
-		}
 
-		if hasForeign || (forceFailover && hasAnyKey && keepSig == "" && sentinelSig == "") {
+		if hasUnowned || (forceFailover && hasAnyKey && keepSig == "" && sentinelSig == "") {
 			replaceSig := keepSig
 			if replaceSig == "" && isFirstFunctionCall {
 				if sentinelSig != "" {
@@ -772,7 +966,7 @@ func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 			continue
 		}
 
-		if isFirstFunctionCall && keepSig == "" && sentinelSig == "" && (forceFailover || turnHasForeign) {
+		if isFirstFunctionCall && keepSig == "" && sentinelSig == "" && (forceFailover || turnHasUnowned) {
 			scrubAntigravityPartDoc(doc, partPath, part, internalsignature.GeminiSkipThoughtSignatureValidator)
 			changed = true
 			continue
@@ -791,9 +985,9 @@ func scrubAntigravityGeminiPartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 	return changed
 }
 
-func scrubAntigravityClaudePartsDoc(ctx context.Context, doc *ojson.Doc, partsPath string, parts ojson.Result, scope string, forceFailover bool) (changed bool, remaining int) {
+func scrubAntigravityClaudePartsDoc(doc *ojson.Doc, partsPath string, parts ojson.Result, forceFailover bool, isOwned func(string) bool) (changed bool, remaining int) {
 	partElems := collectArrayElements(parts)
-	if !forceFailover && !antigravityPartsArrayHasKnownForeignSignature(ctx, parts, scope) {
+	if !forceFailover && !antigravityPartsArrayHasUnownedSignature(parts, true, isOwned) {
 		return false, len(partElems)
 	}
 
@@ -806,28 +1000,18 @@ func scrubAntigravityClaudePartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 		sigs, hasAnyKey, hasNonCanonicalOrDup := collectAntigravityPartThoughtSignatures(part)
 
 		ownedSig := ""
-		unverifiedSig := ""
-		hasForeign := false
+		hasUnowned := false
 		for _, sig := range sigs {
-			if scope != "" && cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig) {
+			if isOwned(sig) {
 				if ownedSig == "" {
 					ownedSig = sig
 				}
 				continue
 			}
-			if forceFailover || cache.IsForeignAntigravityThoughtSignature(ctx, sig, scope) {
-				hasForeign = true
-				continue
-			}
-			if unverifiedSig == "" {
-				unverifiedSig = sig
-			}
+			hasUnowned = true
 		}
 
 		keepSig := ownedSig
-		if keepSig == "" && !forceFailover {
-			keepSig = unverifiedSig
-		}
 
 		partPath := joinDocPath(partsPath, strconv.Itoa(i))
 
@@ -839,13 +1023,13 @@ func scrubAntigravityClaudePartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 					remaining--
 					continue
 				}
-				if hasForeign || hasNonCanonicalOrDup {
+				if hasUnowned || hasNonCanonicalOrDup {
 					scrubAntigravityPartDoc(doc, partPath, part, ownedSig)
 					changed = true
 				}
 				continue
 			}
-			if hasForeign {
+			if hasUnowned {
 				if keepSig == "" {
 					_ = doc.Delete(partPath)
 					changed = true
@@ -858,7 +1042,7 @@ func scrubAntigravityClaudePartsDoc(ctx context.Context, doc *ojson.Doc, partsPa
 			continue
 		}
 
-		if hasForeign || (forceFailover && hasAnyKey && keepSig == "") || (forceFailover && keepSig != "" && hasNonCanonicalOrDup) {
+		if hasUnowned || (forceFailover && hasAnyKey && keepSig == "") || (forceFailover && keepSig != "" && hasNonCanonicalOrDup) {
 			scrubAntigravityPartDoc(doc, partPath, part, keepSig)
 			changed = true
 			if keepSig == "" && antigravityPartIsEmptyTextCarrier(doc.Get(partPath)) {
@@ -884,7 +1068,7 @@ func scrubAntigravityPartDoc(doc *ojson.Doc, partPath string, part ojson.Result,
 	summaries := make(map[string]keySummary, 6)
 	for _, m := range members {
 		switch m.keyStr {
-		case "functionCall", "function_call", "functionResponse", "function_response", "extra_content", "thought":
+		case "functionCall", "function_call", "functionResponse", "function_response", "extra_content", "extraContent", "thought":
 			s := summaries[m.keyStr]
 			s.count++
 			s.lastVal = m.val
@@ -909,8 +1093,12 @@ func scrubAntigravityPartDoc(doc *ojson.Doc, partPath string, part ojson.Result,
 		}
 	}
 
-	if extraSummary, hasExtra := summaries["extra_content"]; hasExtra {
-		extraPath := joinDocPath(partPath, "extra_content")
+	for _, extraKey := range []string{"extra_content", "extraContent"} {
+		extraSummary, hasExtra := summaries[extraKey]
+		if !hasExtra {
+			continue
+		}
+		extraPath := joinDocPath(partPath, extraKey)
 		if extraSummary.count > 1 {
 			lastBytes := append([]byte(nil), extraSummary.lastVal.Raw...)
 			deleteAllKeyOccurrencesDoc(doc, extraPath)

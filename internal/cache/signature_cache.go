@@ -21,8 +21,9 @@ type SignatureEntry struct {
 }
 
 const (
-	// SignatureCacheTTL is how long signatures are valid
-	SignatureCacheTTL = 3 * time.Hour
+	// SignatureCacheTTL is the default lifetime for cached thought signatures
+	// and Antigravity thought-signature ownership leases.
+	SignatureCacheTTL = 7 * 24 * time.Hour
 
 	// SignatureTextHashLen is the length of the hash key (16 hex chars = 64-bit key space)
 	SignatureTextHashLen = 16
@@ -143,8 +144,9 @@ func purgeExpiredCaches() {
 		sc := value.(*groupCache)
 		sc.mu.Lock()
 		// Remove expired entries
+		ttl := ThoughtSignatureTTL()
 		for k, entry := range sc.entries {
-			if now.Sub(entry.Timestamp) > SignatureCacheTTL {
+			if now.Sub(entry.Timestamp) > ttl {
 				delete(sc.entries, k)
 			}
 		}
@@ -188,7 +190,7 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 			log.Errorf("home kv best-effort signature set failed prefix=cpa:signature:*: %v", errClient)
 			return false
 		}
-		written, errSet := client.KVSet(ctx, signatureKVKeyScoped(modelName, scope, text), []byte(signature), homekv.KVSetOptions{EX: SignatureCacheTTL})
+		written, errSet := client.KVSet(ctx, signatureKVKeyScoped(modelName, scope, text), []byte(signature), homekv.KVSetOptions{EX: ThoughtSignatureTTL()})
 		if errSet != nil {
 			log.Errorf("home kv best-effort signature set failed prefix=cpa:signature:*: %v", errSet)
 			return false
@@ -261,7 +263,7 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 			}
 			return "", nil
 		}
-		if _, errExpire := client.KVExpire(ctx, key, SignatureCacheTTL); errExpire != nil {
+		if _, errExpire := client.KVExpire(ctx, key, ThoughtSignatureTTL()); errExpire != nil {
 			return "", errExpire
 		}
 		return string(raw), nil
@@ -289,7 +291,7 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 		}
 		return "", nil
 	}
-	if now.Sub(entry.Timestamp) > SignatureCacheTTL {
+	if now.Sub(entry.Timestamp) > ThoughtSignatureTTL() {
 		delete(sc.entries, textHash)
 		sc.mu.Unlock()
 		if modelGroup == "gemini" {
@@ -394,10 +396,38 @@ func signatureKVKeyScoped(modelName, scope, text string) string {
 
 var signatureCacheEnabled atomic.Bool
 var signatureBypassStrictMode atomic.Bool
+var thoughtSignatureTTL atomic.Int64
 
 func init() {
 	signatureCacheEnabled.Store(true)
 	signatureBypassStrictMode.Store(false)
+	thoughtSignatureTTL.Store(int64(SignatureCacheTTL))
+}
+
+// SetThoughtSignatureTTL configures the global TTL for cached thought signatures
+// and Antigravity thought-signature ownership leases. Non-positive values reset
+// the TTL to SignatureCacheTTL, and sub-second durations are rounded up to whole
+// seconds so in-memory, bbolt EX, and Home KV backends enforce identical lifetimes.
+func SetThoughtSignatureTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = SignatureCacheTTL
+	} else if rem := ttl % time.Second; rem != 0 {
+		ttl += time.Second - rem
+	}
+	previous := time.Duration(thoughtSignatureTTL.Swap(int64(ttl)))
+	if previous == ttl {
+		return
+	}
+	log.Debugf("thought signature cache TTL updated: %s -> %s", previous, ttl)
+}
+
+// ThoughtSignatureTTL returns the active global TTL for cached thought signatures
+// and Antigravity thought-signature ownership leases.
+func ThoughtSignatureTTL() time.Duration {
+	if ttl := time.Duration(thoughtSignatureTTL.Load()); ttl > 0 {
+		return ttl
+	}
+	return SignatureCacheTTL
 }
 
 // SetSignatureCacheEnabled switches Antigravity signature handling between cache mode and bypass mode.
