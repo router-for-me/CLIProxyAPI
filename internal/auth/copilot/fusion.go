@@ -71,7 +71,10 @@ func (c *Catalog) fusionRoute(id string) (Route, bool) {
 	if info == nil {
 		info = &registry.ModelInfo{ID: id, DisplayName: id}
 	}
-	return m.route(info, false, false)
+	if slices.Contains(m.Endpoints, Decisions) {
+		m.Endpoints = slices.DeleteFunc(slices.Clone(m.Endpoints), func(endpoint string) bool { return endpoint == Decisions })
+	}
+	return m.route(info, false)
 }
 
 // SelectFusion resolves one user turn. A bad plan cannot grant access to a

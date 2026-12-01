@@ -257,19 +257,18 @@ func TestCopilotHomeDecisionsConfirmation(t *testing.T) {
 	usage.RegisterNamedPlugin(t.Name(), &captureAnyProviderUsagePlugin{provider: "copilot", authID: authID, records: records})
 	t.Cleanup(func() { usage.RegisterNamedPlugin(t.Name(), noopClaudeUsagePlugin{}) })
 	for _, tc := range []struct {
-		name, endpoint, infoModel, snapshot, wantError string
-		supported                                      bool
-		wantDispatch, wantUpstream                     int
+		name, infoModel, snapshot, wantError string
+		supported                            bool
+		wantDispatch, wantUpstream           int
 	}{
 		{name: "old Home", wantError: "CLIProxyAPIHome"},
-		{name: "no confirmation", infoModel: source, supported: true, wantDispatch: 1, wantError: "CLIProxyAPIHome"},
-		{name: "wrong model", endpoint: "/v1/decisions", infoModel: "copilot/gpt-6-luna", supported: true, wantDispatch: 1, wantError: "CLIProxyAPIHome"},
-		{name: "confirmed", endpoint: "/v1/decisions", infoModel: source, supported: true, wantDispatch: 1, wantUpstream: 1},
-		{name: "confirmed with endpoint snapshot", endpoint: "/v1/decisions", infoModel: source, snapshot: `,"supported_endpoints":["/v1/decisions"]`, supported: true, wantDispatch: 1, wantUpstream: 1},
-		{name: "confirmed with effort-only snapshot", endpoint: "/v1/decisions", infoModel: source, snapshot: `,"default_reasoning_effort":"high"`, supported: true, wantDispatch: 1, wantUpstream: 1},
-		{name: "explicitly empty snapshot", endpoint: "/v1/decisions", infoModel: source, snapshot: `,"supported_endpoints":[]`, supported: true, wantDispatch: 2, wantError: "no supported endpoint"},
-		{name: "conflicting endpoint snapshot", endpoint: "/v1/decisions", infoModel: source, snapshot: `,"supported_endpoints":["/responses"]`, supported: true, wantDispatch: 2, wantError: "no supported endpoint"},
-		{name: "snapshot without confirmation", infoModel: source, snapshot: `,"supported_endpoints":["/v1/decisions"]`, supported: true, wantDispatch: 1, wantError: "CLIProxyAPIHome"},
+		{name: "missing model info", supported: true, wantDispatch: 1, wantError: "CLIProxyAPIHome"},
+		{name: "wrong model", infoModel: "copilot/gpt-6-luna", supported: true, wantDispatch: 1, wantError: "CLIProxyAPIHome"},
+		{name: "compatibility profile", infoModel: source, supported: true, wantDispatch: 1, wantUpstream: 1},
+		{name: "advertised endpoint snapshot", infoModel: source, snapshot: `,"supported_endpoints":["/v1/decisions"]`, supported: true, wantDispatch: 1, wantUpstream: 1},
+		{name: "effort-only snapshot uses compatibility profile", infoModel: source, snapshot: `,"default_reasoning_effort":"high"`, supported: true, wantDispatch: 1, wantUpstream: 1},
+		{name: "explicitly empty snapshot", infoModel: source, snapshot: `,"supported_endpoints":[]`, supported: true, wantDispatch: 2, wantError: "no supported endpoint"},
+		{name: "conflicting endpoint snapshot", infoModel: source, snapshot: `,"supported_endpoints":["/responses"]`, supported: true, wantDispatch: 2, wantError: "no supported endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := cliproxyauth.NewManager(nil, nil, nil)
@@ -278,7 +277,11 @@ func TestCopilotHomeDecisionsConfirmation(t *testing.T) {
 			if tc.snapshot != "" {
 				snapshot = fmt.Sprintf(`,"copilot_catalog":{"auth_id":%q,"base_url":"https://api.business.githubcopilot.com","expires_at":%q,"models":[{"id":"gpt-6-luna-decisions"%s}]}`, authID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano), tc.snapshot)
 			}
-			d := &copilotDecisionsDispatcher{supported: tc.supported, reply: fmt.Sprintf(`{"model":%q,"provider":"copilot","auth":{"id":%q,"provider":"copilot","metadata":{"base_url":"https://api.business.githubcopilot.com","access_token":"token-B"}},"model_info":{"id":%q,"copilot_endpoint":%q}%s}`, source, authID, tc.infoModel, tc.endpoint, snapshot)}
+			modelInfo := ""
+			if tc.infoModel != "" {
+				modelInfo = fmt.Sprintf(`,"model_info":{"id":%q}`, tc.infoModel)
+			}
+			d := &copilotDecisionsDispatcher{supported: tc.supported, reply: fmt.Sprintf(`{"model":%q,"provider":"copilot","auth":{"id":%q,"provider":"copilot","metadata":{"base_url":"https://api.business.githubcopilot.com","access_token":"token-B"}}%s%s}`, source, authID, modelInfo, snapshot)}
 			m.PublishHomeDispatch(d, executionregistry.New(), 1)
 			m.RegisterExecutor(NewCopilotExecutor(cfg))
 			calls := 0

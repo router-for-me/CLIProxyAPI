@@ -104,11 +104,15 @@ func TestDecisionsKeepFusionRoutesSeparate(t *testing.T) {
 	}
 
 	mixed := Model{ID: "gpt-6-luna", Endpoints: []string{Decisions, Responses}}
-	if route, ok := NewCatalog([]Model{mixed}, time.Now()).fusionRoute(mixed.ID); !ok || route.Endpoint != Responses {
+	mixedCatalog := NewCatalog([]Model{mixed}, time.Now())
+	if route, ok := mixedCatalog.fusionRoute(mixed.ID); !ok || route.Endpoint != Responses {
 		t.Errorf("Fusion route = %+v, %v; want Responses", route, ok)
 	}
 	if route, ok := mixed.AutoRoute(nil); !ok || route.Endpoint != Responses {
 		t.Errorf("Auto route = %+v, %v; want Responses", route, ok)
+	}
+	if route, ok := mixedCatalog.Route(mixed.ID); !ok || route.Endpoint != Decisions {
+		t.Errorf("Fixed model route = %+v, %v; want Decisions", route, ok)
 	}
 
 	fallback := Model{ID: "fallback-chat", Endpoints: []string{Chat}}

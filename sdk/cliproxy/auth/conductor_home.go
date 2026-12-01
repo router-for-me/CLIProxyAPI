@@ -418,7 +418,6 @@ func (m *Manager) SetHomePluginExecutorResolver(resolver HomePluginExecutorResol
 }
 
 type homeDispatchModelInfo struct {
-	CopilotEndpoint            string                       `json:"copilot_endpoint,omitempty"`
 	ID                         string                       `json:"id"`
 	Type                       string                       `json:"type,omitempty"`
 	InputTokenLimit            int                          `json:"inputTokenLimit,omitempty"`
@@ -437,7 +436,6 @@ func (m *homeDispatchModelInfo) registryModelInfo() *registry.ModelInfo {
 	}
 	return &registry.ModelInfo{
 		ID:                         strings.TrimSpace(m.ID),
-		CopilotEndpoint:            m.CopilotEndpoint,
 		Type:                       strings.TrimSpace(m.Type),
 		InputTokenLimit:            m.InputTokenLimit,
 		OutputTokenLimit:           m.OutputTokenLimit,
@@ -1487,9 +1485,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	}
 	if opts.SourceFormat == translator.FormatOpenAIDecisions {
 		info := dispatch.ModelInfo
-		if logicalProvider != copilot.Provider || info == nil || info.CopilotEndpoint != copilot.Decisions || info.ID != canonicalModelKey(dispatch.Model) {
+		if logicalProvider != copilot.Provider || info == nil || info.ID != canonicalModelKey(dispatch.Model) {
 			endScope()
-			return nil, &Error{Code: "unsupported_endpoint", Message: "Home did not confirm /v1/decisions for the selected Copilot account and model. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home did not return matching Copilot model information for Decisions. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
 		}
 	}
 	executorKey := executorKeyFromAuth(&auth)
