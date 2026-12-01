@@ -236,7 +236,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	cchBilling := ""
 	if cchSigning {
 		if !claudeCodeDetection.HelperProfile || claudeBodyNeedsBillingFallbackDoc(doc) {
-			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, doc, claudeCodeDetection.Entrypoint)
+			fallbackEntrypoint := claudeCodeDetection.Entrypoint
+			if cloaked {
+				fallbackEntrypoint = wireSettings.effectiveEntrypoint()
+			}
+			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, doc, fallbackEntrypoint)
 		}
 		err = ensureClaudeBillingHeaderCCHPlaceholderDoc(doc, cchBilling)
 		if err != nil {
