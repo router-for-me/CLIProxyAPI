@@ -214,7 +214,16 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 			}
 		}
 		matcher := settings.buildSensitiveWordMatcher()
-		if claudeKeepsClassifierShapeDoc(doc, settings.strictMode, matcher) {
+		keepClassifierShape := claudeKeepsClassifierShapeDoc(doc, settings.strictMode, matcher)
+		if keepClassifierShape {
+			// The Messages path sends the classifier through normal cloaking
+			// when a system-prompt prefix is configured, so count it that way
+			// too. A prefix that fails to resolve fails the Messages request, so
+			// it is not counted in the classifier shape either.
+			prefixBlocks, errPrefix := helps.ResolveClaudeCloakSystemPromptPrefix(settings.systemPromptPrefix, settings.systemPromptPrefixFile)
+			keepClassifierShape = errPrefix == nil && len(prefixBlocks) == 0
+		}
+		if keepClassifierShape {
 			// Count the classifier in the shape the Messages path sends it.
 			_ = doc.SetRawBytes("system", []byte("["+strings.Join(claudeClassifierSystemBlocks(doc.Get("system")), ",")+"]"))
 			// count_tokens sends no extended-cache-ttl or prompt-caching-scope
