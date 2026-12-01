@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
@@ -244,13 +245,18 @@ func applyAuthDisabledState(auth *coreauth.Auth, disabled bool) {
 	if auth == nil {
 		return
 	}
+	wasDisabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
 	auth.Disabled = disabled
 	if disabled {
 		auth.Status = coreauth.StatusDisabled
 		auth.StatusMessage = "disabled via management API"
-	} else {
+	} else if wasDisabled {
 		auth.Status = coreauth.StatusActive
 		auth.StatusMessage = ""
+		auth.Unavailable = false
+		auth.LastError = nil
+	} else if auth.Status == "" {
+		auth.Status = coreauth.StatusActive
 	}
 	auth.UpdatedAt = time.Now()
 	if auth.Metadata == nil {
@@ -847,6 +853,7 @@ func syncAuthFileDisabledState(auth *coreauth.Auth) {
 	if !ok {
 		return
 	}
+	wasDisabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
 	auth.Disabled = disabled
 	if disabled {
 		auth.Status = coreauth.StatusDisabled
@@ -855,8 +862,14 @@ func syncAuthFileDisabledState(auth *coreauth.Auth) {
 		}
 		return
 	}
-	auth.Status = coreauth.StatusActive
-	auth.StatusMessage = ""
+	if wasDisabled {
+		auth.Status = coreauth.StatusActive
+		auth.StatusMessage = ""
+		auth.Unavailable = false
+		auth.LastError = nil
+	} else if auth.Status == "" {
+		auth.Status = coreauth.StatusActive
+	}
 }
 
 func (h *Handler) removeAuth(ctx context.Context, id string) {
@@ -1018,6 +1031,25 @@ func isTargetedOAuthSave(ctx context.Context) bool {
 func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (string, error) {
 	if record == nil {
 		return "", fmt.Errorf("token record is nil")
+	}
+	if binding, _ := record.Metadata[antigravity.LoginAccountBindingKey].(string); binding != "" {
+		allowLegacy := isTargetedOAuthSave(ctx)
+		path := strings.TrimSpace(record.Attributes[coreauth.AttributePath])
+		if cfg := h.configSnapshot(); path == "" && cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+			path = filepath.Join(cfg.AuthDir, record.FileName)
+		}
+		if path != "" {
+			if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, allowLegacy); errOwner != nil {
+				return "", errOwner
+			}
+		}
+		if h.authManager != nil {
+			if existing, ok := h.authManager.GetByID(record.ID); ok && existing != nil {
+				if errOwner := antigravity.CheckLoginCredentialOwner(record.Metadata, existing.Metadata, allowLegacy); errOwner != nil {
+					return "", errOwner
+				}
+			}
+		}
 	}
 	h.mergeExistingAuthFileMetadata(record)
 	store := h.tokenStoreWithBaseDir()

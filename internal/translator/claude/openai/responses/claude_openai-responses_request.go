@@ -207,10 +207,18 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	}
 
 	names := buildClaudeToolNames(root, toolSearch)
+	allDescriptors := responsesToolDescriptors(root, toolSearch)
 	winners := responsesToolWinners(root, toolSearch)
 	// Native tool search declares discovered tools as deferred and replays
 	// search results as tool_reference blocks, which keeps the cached prefix.
-	nativeToolSearch := responsesClientToolSearchWins(responsesToolDescriptors(root, toolSearch))
+	nativeToolSearch := responsesClientToolSearchWins(allDescriptors)
+	// Resolve allowed_tools before input processing so historical
+	// tool_search_output tool_reference blocks and final tools[] use the exact
+	// same allowed tool set.
+	allowedToolsActive, allowedToolsMode, allowedToolsModeValid, allowedWinners := resolveResponsesAllowedToolsFilter(root, winners, toolSearch)
+	if allowedToolsActive {
+		winners = allowedWinners
+	}
 
 	// input array processing
 	var pendingRole string
@@ -362,8 +370,19 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	}
 
 	lastToolResult := map[string]ojson.Result{}
+	reservedClaudeToolIDs := map[string]struct{}{}
 	for _, item := range inputItems {
 		switch item.Get("type").String() {
+		case "function_call", "custom_tool_call":
+			rawID := common.ExtractResponsesCallID(item)
+			if rawID != "" && util.SanitizeClaudeToolID(rawID) == rawID {
+				reservedClaudeToolIDs[rawID] = struct{}{}
+			}
+		case "tool_search_call":
+			rawID := strings.TrimSpace(item.Get("call_id").String())
+			if rawID != "" && strings.TrimSpace(item.Get("execution").String()) == "client" && util.SanitizeClaudeToolID(rawID) == rawID {
+				reservedClaudeToolIDs[rawID] = struct{}{}
+			}
 		case "function_call_output", "custom_tool_call_output":
 			rawID := common.ExtractResponsesCallID(item)
 			if rawID != "" {
@@ -372,7 +391,41 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		}
 	}
 	emittedToolResults := map[string]struct{}{}
-	emittedRawToolUses := map[string]struct{}{}
+	emittedRawToolUses := map[string]string{}
+	usedClaudeToolIDs := map[string]struct{}{}
+	allocateClaudeToolUseID := func(rawCallID string) string {
+		if rawCallID == "" {
+			for {
+				gen := util.SanitizeClaudeToolID(common.GenerateClaudeToolCallID())
+				if _, used := usedClaudeToolIDs[gen]; !used {
+					if _, reserved := reservedClaudeToolIDs[gen]; !reserved {
+						usedClaudeToolIDs[gen] = struct{}{}
+						return gen
+					}
+				}
+			}
+		}
+		base := util.SanitizeClaudeToolID(rawCallID)
+		_, used := usedClaudeToolIDs[base]
+		_, reservedByExact := reservedClaudeToolIDs[base]
+		if !used && (base == rawCallID || !reservedByExact) {
+			usedClaudeToolIDs[base] = struct{}{}
+			emittedRawToolUses[rawCallID] = base
+			return base
+		}
+		for suffix := 2; ; suffix++ {
+			candidate := base + "_" + strconv.Itoa(suffix)
+			if _, cUsed := usedClaudeToolIDs[candidate]; cUsed {
+				continue
+			}
+			if _, cReserved := reservedClaudeToolIDs[candidate]; cReserved {
+				continue
+			}
+			usedClaudeToolIDs[candidate] = struct{}{}
+			emittedRawToolUses[rawCallID] = candidate
+			return candidate
+		}
+	}
 	unmappedItemTypes := map[string]int{}
 	webSearchHistory := scanResponsesWebSearchHistory(inputItems)
 
@@ -546,14 +599,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			// Map to assistant tool_use. Freeform custom input is wrapped in an
 			// object because Claude tool_use input must be a JSON object.
 			rawCallID := common.ExtractResponsesCallID(item)
-			callID := rawCallID
-			if callID == "" {
-				callID = common.GenerateClaudeToolCallID()
-			}
-			callID = util.SanitizeClaudeToolID(callID)
-			if rawCallID != "" {
-				emittedRawToolUses[rawCallID] = struct{}{}
-			}
+			callID := allocateClaudeToolUseID(rawCallID)
 			name := item.Get("name").String()
 			if namespaceName := strings.TrimSpace(item.Get("namespace").String()); namespaceName != "" {
 				// Rebuild the qualified name emitted by the previous Responses turn.
@@ -600,7 +646,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			// blocks, so surface them as plain user text instead. Pairing is
 			// decided on the raw id so two distinct ids that sanitize to the
 			// same Claude id are not mistaken for the same call.
-			if _, paired := emittedRawToolUses[rawID]; rawID == "" || !paired {
+			callID, paired := emittedRawToolUses[rawID]
+			if rawID == "" || !paired {
 				standaloneParts, errStandalone := convertResponsesStandaloneToolOutputToClaudeText(outputItem, output)
 				if errStandalone != nil && toolOutputErr == nil {
 					toolOutputErr = errStandalone
@@ -609,7 +656,6 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 				turnHasEmptyWebSearchResult = false
 				continue
 			}
-			callID := util.SanitizeClaudeToolID(rawID)
 			toolResultDoc := ojson.NewDoc([]byte(`{"type":"tool_result","tool_use_id":"","content":""}`))
 			_ = toolResultDoc.Set("tool_use_id", callID)
 			// Responses reports an unfinished tool output as status
@@ -636,12 +682,11 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 				unmappedItemTypes[typ]++
 				continue
 			}
-			toolUse, rawCallID := convertResponsesToolSearchCallToClaude(item, names.claudeName(responsesToolSearchType))
+			toolUse, _ := convertResponsesToolSearchCallToClaude(item, names.claudeName(responsesToolSearchType), allocateClaudeToolUseID)
 			if toolUse == nil {
 				unmappedItemTypes[typ]++
 				continue
 			}
-			emittedRawToolUses[rawCallID] = struct{}{}
 			appendToolUse(toolUse)
 
 		case "tool_search_output":
@@ -656,7 +701,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 				}
 				emittedToolResults[rawID] = struct{}{}
 			}
-			if _, paired := emittedRawToolUses[rawID]; rawID == "" || !paired {
+			claudeSearchID, paired := emittedRawToolUses[rawID]
+			if rawID == "" || !paired {
 				text := []byte(`{"type":"text","text":""}`)
 				text, _ = ojson.SetBytes(text, "text", responsesToolSearchOutputText(item, names))
 				appendParts("user", text)
@@ -664,7 +710,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 				continue
 			}
 			toolResultDoc := ojson.NewDoc([]byte(`{"type":"tool_result","tool_use_id":"","content":""}`))
-			_ = toolResultDoc.Set("tool_use_id", util.SanitizeClaudeToolID(rawID))
+			_ = toolResultDoc.Set("tool_use_id", claudeSearchID)
 			_ = toolResultDoc.SetRawBytes("content", responsesToolSearchOutputContent(item, names, winners, nativeToolSearch))
 			appendParts("user", toolResultDoc.Bytes())
 
@@ -741,7 +787,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	// The deferred anchor goes between declared and discovered tools, so each
 	// discovery only appends to tools[].
 	anchorIndex := -1
-	for _, descriptor := range responsesToolDescriptors(root, toolSearch) {
+	for _, descriptor := range allDescriptors {
 		winner, ok := winners[descriptor.name]
 		if !ok || winner.order != descriptor.order {
 			continue
@@ -768,7 +814,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		}
 		toolItems = append(toolItems, tJSON)
 	}
-	if nativeToolSearch {
+	if nativeToolSearch && (!allowedToolsActive || anchorIndex >= 0) {
 		if anchorIndex < 0 {
 			anchorIndex = len(toolItems)
 		}
@@ -784,15 +830,19 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	// Map tool_choice similar to Chat Completions translator (optional in docs, safe to handle)
 	toolChoiceNone := false
 	forcedToolFilteredOut := false
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
+	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() && toolChoice.Type != ojson.Null {
 		switch toolChoice.Type {
 		case ojson.String:
 			switch toolChoice.String() {
 			case "auto":
-				_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+				}
 			case "none":
-				// Leave unset; implies no tools
 				toolChoiceNone = true
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+				}
 			case "required":
 				if len(includedToolNames) > 0 {
 					_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
@@ -802,9 +852,32 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			}
 		case ojson.JSON:
 			choiceType := strings.TrimSpace(toolChoice.Get("type").String())
-			if choiceType == "none" {
+			switch choiceType {
+			case "none":
 				toolChoiceNone = true
-			} else if choiceType == "function" || choiceType == "custom" {
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+				}
+			case "auto":
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+				}
+			case "allowed_tools":
+				if !allowedToolsModeValid || len(toolItems) == 0 {
+					// Fail closed when allowed_tools has an unknown mode or no matching tools.
+					toolChoiceNone = true
+				} else {
+					switch allowedToolsMode {
+					case "none":
+						toolChoiceNone = true
+						_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+					case "required", "any":
+						_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
+					default:
+						_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+					}
+				}
+			case "function", "custom":
 				fn := toolChoice.Get("function.name").String()
 				if fn == "" {
 					fn = toolChoice.Get("custom.name").String()
@@ -832,9 +905,11 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 				} else {
 					forcedToolFilteredOut = true
 				}
-			} else if choiceType != "" && choiceType != "auto" {
-				if _, ok := includedToolNames[choiceType]; !ok {
-					forcedToolFilteredOut = true
+			default:
+				if choiceType != "" {
+					if _, ok := includedToolNames[choiceType]; !ok {
+						forcedToolFilteredOut = true
+					}
 				}
 			}
 		default:
@@ -2108,6 +2183,118 @@ func responsesToolDescriptorPrecedes(left, right responsesToolDescriptor) bool {
 		return left.direct
 	}
 	return left.order < right.order
+}
+
+func resolveResponsesAllowedToolsFilter(root ojson.Result, winners map[string]responsesToolDescriptor, toolSearch bool) (active bool, mode string, modeValid bool, allowedWinners map[string]responsesToolDescriptor) {
+	toolChoice := root.Get("tool_choice")
+	if !toolChoice.Exists() || toolChoice.Type != ojson.JSON {
+		return false, "", false, nil
+	}
+	if strings.TrimSpace(toolChoice.Get("type").String()) != "allowed_tools" {
+		return false, "", false, nil
+	}
+	mode, toolsArr := extractResponsesAllowedToolsChoice(toolChoice)
+	switch mode {
+	case "", "auto", "required", "any", "none":
+		modeValid = true
+	default:
+		return true, mode, false, map[string]responsesToolDescriptor{}
+	}
+	acceptedNames := make(map[string]struct{}, len(winners))
+	for name := range winners {
+		acceptedNames[name] = struct{}{}
+	}
+	toolNameMap := responsesToolNameMap(root, acceptedNames, toolSearch)
+	entries := toolsArr.Array()
+	allowedWinners = make(map[string]responsesToolDescriptor, len(winners))
+	for name, descriptor := range winners {
+		if matchesResponsesAllowedTools(descriptor, entries, toolNameMap) {
+			allowedWinners[name] = descriptor
+		}
+	}
+	return true, mode, true, allowedWinners
+}
+
+func extractResponsesAllowedToolsChoice(toolChoice ojson.Result) (string, ojson.Result) {
+	mode := strings.ToLower(strings.TrimSpace(toolChoice.Get("mode").String()))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(toolChoice.Get("allowed_tools.mode").String()))
+	}
+	toolsArr := toolChoice.Get("tools")
+	if !toolsArr.IsArray() {
+		toolsArr = toolChoice.Get("allowed_tools.tools")
+	}
+	return mode, toolsArr
+}
+
+func matchesResponsesAllowedTools(descriptor responsesToolDescriptor, entries []ojson.Result, toolNameMap map[string]string) bool {
+	for _, entry := range entries {
+		if matchesResponsesAllowedToolEntry(descriptor, entry, toolNameMap) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesResponsesAllowedToolEntry(descriptor responsesToolDescriptor, entry ojson.Result, toolNameMap map[string]string) bool {
+	entryType := strings.ToLower(strings.TrimSpace(entry.Get("type").String()))
+	switch entryType {
+	case "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+		return descriptor.toolType == "web_search"
+	case responsesToolSearchType:
+		return descriptor.clientSearch || descriptor.toolType == responsesToolSearchType
+	case "namespace":
+		ns := strings.TrimSpace(entry.Get("name").String())
+		if ns == "" {
+			ns = strings.TrimSpace(entry.Get("namespace").String())
+		}
+		return ns != "" && descriptor.namespace == ns
+	case "function", "custom", "tool", "":
+		switch entryType {
+		case "function":
+			if descriptor.toolType != "function" {
+				return false
+			}
+		case "custom":
+			if descriptor.toolType != "custom" {
+				return false
+			}
+		default:
+			if descriptor.toolType != "function" && descriptor.toolType != "custom" {
+				return false
+			}
+		}
+		fn := strings.TrimSpace(entry.Get("function.name").String())
+		if fn == "" {
+			fn = strings.TrimSpace(entry.Get("custom.name").String())
+		}
+		if fn == "" {
+			fn = strings.TrimSpace(entry.Get("name").String())
+		}
+		if fn == "" {
+			return false
+		}
+		ns := strings.TrimSpace(entry.Get("namespace").String())
+		if ns == "" {
+			ns = strings.TrimSpace(entry.Get("function.namespace").String())
+		}
+		if ns == "" {
+			ns = strings.TrimSpace(entry.Get("custom.namespace").String())
+		}
+		if ns != "" {
+			return descriptor.namespace == ns && (descriptor.childName == fn || descriptor.name == qualifyResponsesNamespaceToolName(ns, fn))
+		}
+		if mapped := toolNameMap[fn]; mapped != "" {
+			fn = mapped
+		}
+		return descriptor.name == fn
+	default:
+		if entryType == "" || descriptor.toolType != entryType {
+			return false
+		}
+		entryName := strings.TrimSpace(entry.Get("name").String())
+		return entryName == "" || descriptor.name == entryName
+	}
 }
 
 func responsesToolWinners(root ojson.Result, toolSearch bool) map[string]responsesToolDescriptor {

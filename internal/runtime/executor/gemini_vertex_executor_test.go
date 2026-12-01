@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -394,6 +395,55 @@ func TestVertexAPIKeyModelsURL(t *testing.T) {
 			action:  "generateContent",
 			want:    "https://zenmux.ai/v1/publishers/google/models/gemini-2.5-flash:generateContent",
 		},
+		{
+			name:    "bare host named like a version gets /v1 appended",
+			baseURL: "http://vertex1",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://vertex1/v1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:    "bare host with trailing slash named like a version gets /v1 appended",
+			baseURL: "http://vertex1/",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://vertex1/v1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:    "bare host with hyphen and digit gets /v1 appended",
+			baseURL: "http://v1-gateway",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://v1-gateway/v1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:    "bare host with port gets /v1 appended",
+			baseURL: "http://v1-gateway:8080",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://v1-gateway:8080/v1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:    "host with port and explicit /v1 path keeps single /v1",
+			baseURL: "http://vertex1:8080/v1",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://vertex1:8080/v1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:    "bare version-like host with explicit /v1beta1 path keeps /v1beta1",
+			baseURL: "http://vertex1/v1beta1",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://vertex1/v1beta1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
+		{
+			name:    "host with path prefix ending in /v1 keeps /v1",
+			baseURL: "http://vertex1/proxy/v1",
+			model:   "gemini-2.5-pro",
+			action:  "generateContent",
+			want:    "http://vertex1/proxy/v1/publishers/google/models/gemini-2.5-pro:generateContent",
+		},
 	}
 
 	for _, tc := range tests {
@@ -661,6 +711,61 @@ func TestGeminiVertexExecutor_AliasedHydrogenPreservesNativeThinkingLevelWhenSha
 					t.Fatalf("expected includeThoughts=true in upstream Vertex payload: %s", upstreamBody)
 				}
 			})
+		}
+	}
+}
+
+func TestGeminiVertexExecutorStripsOpenAIChatToolCallIDs(t *testing.T) {
+	var upstreamBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		upstreamBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}`))
+	}))
+	defer srv.Close()
+
+	exec := NewGeminiVertexExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		ID:       "vertex-openai-strip-ids",
+		Provider: "vertex",
+		Attributes: map[string]string{
+			"api_key":  "vertex-test-key",
+			"base_url": srv.URL,
+		},
+	}
+	payload := []byte(`{
+		"model": "gemini-4-neon",
+		"messages": [
+			{"role": "user", "content": "search"},
+			{"role": "assistant", "tool_calls": [
+				{"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"a\"}"}},
+				{"id": "call_2", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"b\"}"}}
+			]},
+			{"role": "tool", "tool_call_id": "call_1", "content": "res1"},
+			{"role": "tool", "tool_call_id": "call_2", "content": "res2"}
+		]
+	}`)
+
+	if !ojson.ValidBytes(payload) {
+		t.Fatalf("test fixture payload is invalid JSON: %s", payload)
+	}
+	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+	})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if ojson.GetBytesNoCopy(upstreamBody, fmt.Sprintf("contents.1.parts.%d.functionCall.id", i)).Exists() {
+			t.Fatalf("expected Vertex to strip contents.1.parts.%d.functionCall.id; body=%s", i, upstreamBody)
+		}
+		if ojson.GetBytesNoCopy(upstreamBody, fmt.Sprintf("contents.2.parts.%d.functionResponse.id", i)).Exists() {
+			t.Fatalf("expected Vertex to strip contents.2.parts.%d.functionResponse.id; body=%s", i, upstreamBody)
 		}
 	}
 }
