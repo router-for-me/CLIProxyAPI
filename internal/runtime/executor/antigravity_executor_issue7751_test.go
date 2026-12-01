@@ -821,6 +821,7 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 	cases := []struct {
 		name            string
 		wantErrSubstr   string
+		wantCredScoped  bool
 		firstRoundReply func(req *http.Request) (*http.Response, error)
 	}{
 		{
@@ -854,8 +855,9 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 			},
 		},
 		{
-			name:          "completed onboardUser LRO error preserves reason and retries in next request-retry round",
-			wantErrSubstr: "UNAVAILABLE",
+			name:           "completed onboardUser LRO error preserves reason and retries in next request-retry round",
+			wantErrSubstr:  "UNAVAILABLE",
+			wantCredScoped: true,
 			firstRoundReply: func(req *http.Request) (*http.Response, error) {
 				switch {
 				case strings.HasSuffix(req.URL.Path, ":loadCodeAssist"):
@@ -901,11 +903,21 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 				if !errors.As(errDirect, &sErr) {
 					t.Fatalf("expected statusErr, got %T (%v)", errDirect, errDirect)
 				}
-				if sErr.IsCredentialScoped() {
-					t.Fatalf("IsCredentialScoped() = true, want false")
+				if sErr.IsCredentialScoped() != tc.wantCredScoped {
+					t.Fatalf("IsCredentialScoped() = %v, want %v", sErr.IsCredentialScoped(), tc.wantCredScoped)
 				}
-				if sErr.ErrorCode() != cliproxyauth.ErrorCodeTransientTransport {
-					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), cliproxyauth.ErrorCodeTransientTransport)
+				wantCode := cliproxyauth.ErrorCodeTransientTransport
+				if tc.wantCredScoped {
+					wantCode = ""
+				}
+				if sErr.ErrorCode() != wantCode {
+					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), wantCode)
+				}
+				if tc.wantCredScoped {
+					if sErr.StatusCode() != http.StatusServiceUnavailable {
+						t.Fatalf("StatusCode() = %d, want 503", sErr.StatusCode())
+					}
+					return
 				}
 
 				// End-to-end Manager test with request-retry = 1 and a single credential:

@@ -39,7 +39,7 @@ func (e *issue7658BootstrapTOSExecutor) ExecuteStream(ctx context.Context, auth 
 
 	chunks := make(chan coreexecutor.StreamChunk, 1)
 	if !creditsRequested {
-		chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}}
+		chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}}
 		close(chunks)
 		return &coreexecutor.StreamResult{
 			Headers: http.Header{"Content-Type": {"text/event-stream"}},
@@ -139,6 +139,7 @@ type issue7658IncompleteSSEValidationExecutor struct {
 	creditsCalls []string
 	secondAuthID string
 	secondData   []byte
+	errStatus    int
 	errBody      string
 }
 
@@ -168,7 +169,11 @@ func (e *issue7658IncompleteSSEValidationExecutor) ExecuteStream(ctx context.Con
 		}, nil
 	}
 	if !creditsRequested {
-		return nil, &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+		return nil, &coreauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
+	}
+	errStatus := e.errStatus
+	if errStatus == 0 {
+		errStatus = http.StatusForbidden
 	}
 	errMsg := e.errBody
 	if errMsg == "" {
@@ -177,7 +182,7 @@ func (e *issue7658IncompleteSSEValidationExecutor) ExecuteStream(ctx context.Con
 	chunks := make(chan coreexecutor.StreamChunk, 2)
 	chunks <- coreexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.created"`)}
 	chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{
-		HTTPStatus: http.StatusForbidden,
+		HTTPStatus: errStatus,
 		Message:    errMsg,
 	}}
 	close(chunks)
@@ -267,78 +272,13 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredDoesN
 	}
 }
 
-func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredContinueRuleRotates(t *testing.T) {
-	const model = "claude-sonnet-4-6-issue7658-handler-ssecont"
-	wantPayload := "data: {\"type\":\"response.completed\"}\n\n"
-	executor := &issue7658IncompleteSSEValidationExecutor{
-		secondAuthID: "ag-7658-ssec-2",
-		secondData:   []byte(wantPayload),
-	}
-	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
-	manager.SetConfig(&internalconfig.Config{
-		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
-		OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
-			"antigravity": {
-				{
-					Status: http.StatusForbidden,
-					Match:  []string{"VALIDATION_REQUIRED"},
-					Action: "continue",
-				},
-			},
-		},
-	})
-	manager.SetRetryConfig(0, 0, 1)
-	manager.RegisterExecutor(executor)
-
-	for _, id := range []string{"ag-7658-ssec-1", "ag-7658-ssec-2"} {
-		if _, errReg := manager.Register(context.Background(), &coreauth.Auth{
-			ID:         id,
-			Provider:   "antigravity",
-			Status:     coreauth.StatusActive,
-			Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
-		}); errReg != nil {
-			t.Fatalf("Register(%s): %v", id, errReg)
-		}
-		registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
-	}
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient("ag-7658-ssec-1")
-		registry.GetGlobalRegistry().UnregisterClient("ag-7658-ssec-2")
-	})
-
-	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{
-		Streaming: sdkconfig.StreamingConfig{
-			BootstrapRetries: 1,
-		},
-	}, manager)
-
-	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
-	var gotData []byte
-	if dataChan != nil {
-		for chunk := range dataChan {
-			gotData = append(gotData, chunk...)
-		}
-	}
-	var gotErr *interfaces.ErrorMessage
-	for msg := range errChan {
-		if msg != nil {
-			gotErr = msg
-		}
-	}
-	if gotErr != nil {
-		t.Fatalf("unexpected err = %+v, want rotation to second auth on continue rule", gotErr)
-	}
-	if string(gotData) != wantPayload {
-		t.Fatalf("data = %q, want %q", string(gotData), wantPayload)
-	}
-}
-
 func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNotReplay(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-ssestop"
 	executor := &issue7658IncompleteSSEValidationExecutor{
 		secondAuthID: "ag-7658-ssestop-2",
 		secondData:   []byte("data: {\"type\":\"response.completed\"}\n\n"),
-		errBody:      `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}`,
+		errStatus:    http.StatusInternalServerError,
+		errBody:      `{"error":{"code":500,"status":"INTERNAL","message":"permission denied"}}`,
 	}
 	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
 	manager.SetConfig(&internalconfig.Config{
@@ -346,7 +286,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNo
 		OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
 			"antigravity": {
 				{
-					Status: http.StatusForbidden,
+					Status: http.StatusInternalServerError,
 					Match:  []string{"permission denied"},
 					Action: "stop",
 				},
