@@ -20,6 +20,9 @@ const (
 	// dataPlaneManagementRoot is the host management namespace. Plugin
 	// data-plane routes may never be registered under it.
 	dataPlaneManagementRoot = "/v0"
+	// dataPlaneManagementRootV8 is the active management namespace served by
+	// registerManagementV8Routes; plugin routes must never live inside it.
+	dataPlaneManagementRootV8 = "/v8/management"
 )
 
 // RoutePattern describes one native host route that plugin data-plane routes must not shadow.
@@ -185,8 +188,10 @@ func validDataPlanePublicPath(path string) bool {
 	if strings.Contains(path, ":") || strings.Contains(path, "*") || strings.Contains(path, "..") {
 		return false
 	}
-	if path == dataPlaneManagementRoot || strings.HasPrefix(path, dataPlaneManagementRoot+"/") {
-		return false
+	for _, root := range []string{dataPlaneManagementRoot, dataPlaneManagementRootV8} {
+		if path == root || strings.HasPrefix(path, root+"/") {
+			return false
+		}
 	}
 	return true
 }
@@ -366,6 +371,10 @@ func (h *Host) ServeDataPlaneHTTP(w http.ResponseWriter, r *http.Request) bool {
 	statusCode := resp.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
+	}
+	if statusCode < 100 || statusCode > 599 {
+		log.Warnf("pluginhost: plugin %s returned invalid data-plane status %d", record.pluginID, resp.StatusCode)
+		statusCode = http.StatusBadGateway
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
 	w.WriteHeader(statusCode)
