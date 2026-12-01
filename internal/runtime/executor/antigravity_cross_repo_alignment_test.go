@@ -125,9 +125,9 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 		auth := makePaidAuth("non-errorinfo-invalid-scope")
 		body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"INVALID_SCOPE"}]}}`)
 
-		reason, okFB := exec.shouldFallbackAICodeToV1Internal(auth, http.StatusForbidden, http.StatusForbidden, body)
-		if !okFB || reason != "PERMISSION_DENIED(no_error_info)" {
-			t.Fatalf("shouldFallbackAICodeToV1Internal() = (%q, %v), want (PERMISSION_DENIED(no_error_info), true)", reason, okFB)
+		rememberAntigravityAICodeWireDenial(auth, true, http.StatusForbidden, body, false)
+		if err := cachedAntigravityAICodeBareDenial(auth); err == nil {
+			t.Fatal("expected a cached 403 refusal, not scope cooldown or legacy routing")
 		}
 		if exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
 			t.Fatal("non-ErrorInfo DebugInfo INVALID_SCOPE must NOT trigger 1h scope cooldown")
@@ -135,9 +135,9 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 
 		authDebug := makePaidAuth("non-errorinfo-debuginfo-scope-detail")
 		debugDetailBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","detail":"backend trace: ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
-		reasonDebug, okDebugFB := exec.shouldFallbackAICodeToV1Internal(authDebug, http.StatusForbidden, http.StatusForbidden, debugDetailBody)
-		if !okDebugFB || reasonDebug != "PERMISSION_DENIED(no_error_info)" {
-			t.Fatalf("shouldFallbackAICodeToV1Internal(DebugInfo.detail) = (%q, %v), want (PERMISSION_DENIED(no_error_info), true)", reasonDebug, okDebugFB)
+		rememberAntigravityAICodeWireDenial(authDebug, true, http.StatusForbidden, debugDetailBody, false)
+		if err := cachedAntigravityAICodeBareDenial(authDebug); err == nil {
+			t.Fatal("expected a cached 403 refusal, not scope cooldown or legacy routing")
 		}
 		if exec.isInAICodeScopeCooldown(authDebug, antigravityNow()) {
 			t.Fatal("DebugInfo.detail containing ACCESS_TOKEN_SCOPE_INSUFFICIENT must NOT trigger 1h scope cooldown")
@@ -145,9 +145,9 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 
 		authTypeless := makePaidAuth("typeless-detail-scope-reason")
 		typelessDetailBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
-		reasonTypeless, okTypelessFB := exec.shouldFallbackAICodeToV1Internal(authTypeless, http.StatusForbidden, http.StatusForbidden, typelessDetailBody)
-		if !okTypelessFB || reasonTypeless != "PERMISSION_DENIED(no_error_info)" {
-			t.Fatalf("shouldFallbackAICodeToV1Internal(typeless detail) = (%q, %v), want (PERMISSION_DENIED(no_error_info), true)", reasonTypeless, okTypelessFB)
+		rememberAntigravityAICodeWireDenial(authTypeless, true, http.StatusForbidden, typelessDetailBody, false)
+		if err := cachedAntigravityAICodeBareDenial(authTypeless); err == nil {
+			t.Fatal("expected a cached 403 refusal, not scope cooldown or legacy routing")
 		}
 		if exec.isInAICodeScopeCooldown(authTypeless, antigravityNow()) {
 			t.Fatal("typeless detail carrying ACCESS_TOKEN_SCOPE_INSUFFICIENT must NOT trigger 1h scope cooldown")
@@ -204,11 +204,12 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 				wantCooldown: false,
 			},
 			{
-				name:         "http_200_null_error_without_scope_sets_scope_cooldown",
+				name:         "http_200_null_error_without_access_token_returns_401",
 				wireStatus:   http.StatusOK,
 				body:         `{"error":null}`,
-				wantScopeErr: true,
-				wantCooldown: true,
+				wantHTTPCode: http.StatusUnauthorized,
+				wantScopeErr: false,
+				wantCooldown: false,
 			},
 			{
 				name:         "http_200_rpc_500_with_scope_message_is_transient_without_cooldown",

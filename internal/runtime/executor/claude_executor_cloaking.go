@@ -97,6 +97,29 @@ func getCloakConfigFromAuth(auth *cliproxyauth.Auth) (cloakMode string, strictMo
 	return cloakMode, strictMode, sensitiveWords, cacheUserID
 }
 
+// getCloakProfileFromAuth reads per-credential cloak entrypoint and inline
+// system-prompt-prefix from auth attributes or metadata. Host file paths are
+// intentionally restricted to trusted local config.yaml entries.
+func getCloakProfileFromAuth(auth *cliproxyauth.Auth) (entrypoint, systemPromptPrefix string) {
+	if auth == nil {
+		return "", ""
+	}
+	lookupRaw := func(key string) string {
+		if auth.Attributes != nil {
+			if value := auth.Attributes[key]; strings.TrimSpace(value) != "" {
+				return value
+			}
+		}
+		if value := claudeauth.ReadMetadataString(&auth.Metadata, key); strings.TrimSpace(value) != "" {
+			return value
+		}
+		return ""
+	}
+	entrypoint = strings.TrimSpace(lookupRaw("cloak_entrypoint"))
+	systemPromptPrefix = lookupRaw("cloak_system_prompt_prefix")
+	return entrypoint, systemPromptPrefix
+}
+
 func getCloakReplacementsFromAuth(auth *cliproxyauth.Auth) map[string]string {
 	if auth == nil {
 		return nil
@@ -803,6 +826,14 @@ func extractClaudeBillingTagsDoc(doc *ojson.Doc) (prevReq, promptID string) {
 }
 
 const claudeCodeCLIIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
+const claudeCodeSDKCLIIdentity = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+
+func claudeCodeIdentityForEntrypoint(entrypoint string) string {
+	if strings.EqualFold(strings.TrimSpace(entrypoint), config.ClaudeCloakEntrypointSDKCLI) {
+		return claudeCodeSDKCLIIdentity
+	}
+	return claudeCodeCLIIdentity
+}
 
 const claudeCodeFableReportingOutcomes = `# Reporting outcomes
 
@@ -937,6 +968,35 @@ func checkSystemInstructionsWithSigningModeAtDoc(
 	keepCallerSystemTopLevel bool,
 	turnOrigin ...string,
 ) bool {
+	return checkSystemInstructionsWithOptionsDoc(
+		doc,
+		strictMode,
+		cchSigning,
+		version,
+		entrypoint,
+		workload,
+		currentDate,
+		isSubagent,
+		prevReq,
+		promptID,
+		keepCallerSystemTopLevel,
+		nil,
+		turnOrigin...,
+	)
+}
+
+func checkSystemInstructionsWithOptionsDoc(
+	doc *ojson.Doc,
+	strictMode bool,
+	cchSigning bool,
+	version, entrypoint, workload string,
+	currentDate string,
+	isSubagent bool,
+	prevReq, promptID string,
+	keepCallerSystemTopLevel bool,
+	systemPromptPrefixBlocks []string,
+	turnOrigin ...string,
+) bool {
 	if doc == nil {
 		return false
 	}
@@ -951,9 +1011,18 @@ func checkSystemInstructionsWithSigningModeAtDoc(
 	if isExplicit {
 		agentCC = nil
 	}
-	agentBlock := buildTextBlock(claudeCodeCLIIdentity, agentCC)
+	agentBlock := buildTextBlock(claudeCodeIdentityForEntrypoint(entrypoint), agentCC)
 
 	systemBlocks := []string{billingBlock, agentBlock}
+	if len(systemPromptPrefixBlocks) > 0 {
+		for idx, prefixText := range systemPromptPrefixBlocks {
+			var prefixCC *claudeCacheControl
+			if idx == len(systemPromptPrefixBlocks)-1 {
+				prefixCC = agentCC
+			}
+			systemBlocks = append(systemBlocks, buildTextBlock(prefixText, prefixCC))
+		}
+	}
 	model := strings.ToLower(strings.TrimSpace(doc.Get("model").String()))
 	if isClaudeFable51Model(model) && !isClaudeProbeOrHelperRequestDoc(doc) {
 		systemBlocks = append(systemBlocks, buildTextBlock(claudeCodeFableReportingOutcomes, nil))
@@ -1204,7 +1273,7 @@ func validateClaudeCallerSystemBlocks(system ojson.Result) error {
 func collectForwardedClaudeSystemPromptBlocks(system ojson.Result) []string {
 	var blocks []string
 	appendText := func(text string) {
-		if strings.TrimSpace(text) == "" || util.IsClaudeCodeAttributionSystemText(text) || text == claudeCodeCLIIdentity {
+		if strings.TrimSpace(text) == "" || util.IsClaudeCodeAttributionSystemText(text) || isClaudeCodeIdentitySystemText(text) {
 			return
 		}
 		blocks = append(blocks, text)
@@ -2419,6 +2488,32 @@ type claudeCloakSettings struct {
 	sensitivePatternsReplace []config.SensitivePatternRule
 	cacheUserID              bool
 	serverSideFallback       bool
+	entrypoint               string
+	systemPromptPrefix       string
+	systemPromptPrefixFile   string
+}
+
+var invalidClaudeCloakEntrypointWarned sync.Map
+
+// resolveConfiguredClaudeCloakEntrypoint validates an optional configured
+// cloak entrypoint, returning "" when unset or unrecognized (warning once).
+func resolveConfiguredClaudeCloakEntrypoint(raw string) string {
+	normalized, ok := config.NormalizeClaudeCloakEntrypoint(raw)
+	if !ok {
+		trimmed := strings.TrimSpace(raw)
+		if _, alreadyWarned := invalidClaudeCloakEntrypointWarned.LoadOrStore(trimmed, struct{}{}); !alreadyWarned {
+			log.Warnf("unrecognized claude cloak entrypoint %q (supported: %q, %q); falling back to %q", trimmed, config.ClaudeCloakEntrypointCLI, config.ClaudeCloakEntrypointSDKCLI, config.ClaudeCloakEntrypointCLI)
+		}
+		return ""
+	}
+	return normalized
+}
+
+func (s claudeCloakSettings) effectiveEntrypoint() string {
+	if s.entrypoint != "" {
+		return s.entrypoint
+	}
+	return config.ClaudeCloakEntrypointCLI
 }
 
 const claudeMatcherCacheCapacity = 1024
@@ -2461,7 +2556,7 @@ func isClaudeCodeIdentitySystemText(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	return trimmed == claudeCodeCLIIdentity ||
 		trimmed == "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK." ||
-		trimmed == "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+		trimmed == claudeCodeSDKCLIIdentity
 }
 
 func isEffectiveConfirmedClaudeCode(detection helps.ClaudeCodeRequestDetection, policy claudeWirePolicy) bool {
@@ -2567,6 +2662,7 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 	}
 	cloakCfg := resolveClaudeKeyCloakConfig(cfg, auth)
 	attrMode, attrStrict, attrWords, attrCache := getCloakConfigFromAuth(auth)
+	attrEntrypoint, attrPrefix := getCloakProfileFromAuth(auth)
 	attrWordsReplace := getCloakReplacementsFromAuth(auth)
 	attrPatternsReplace := getCloakPatternReplacementsFromAuth(auth)
 
@@ -2581,6 +2677,18 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		sensitivePatternsReplace: attrPatternsReplace,
 		cacheUserID:              attrCache,
 		serverSideFallback:       cfg != nil && cfg.Claude.ServerSideFallback,
+	}
+	if cfg != nil {
+		settings.entrypoint = cfg.Claude.Cloak.Entrypoint
+		settings.systemPromptPrefix = cfg.Claude.Cloak.SystemPromptPrefix
+		settings.systemPromptPrefixFile = cfg.Claude.Cloak.SystemPromptPrefixFile
+	}
+	if attrEntrypoint != "" {
+		settings.entrypoint = attrEntrypoint
+	}
+	if strings.TrimSpace(attrPrefix) != "" {
+		settings.systemPromptPrefix = attrPrefix
+		settings.systemPromptPrefixFile = ""
 	}
 	explicitMode := strings.ToLower(strings.TrimSpace(attrMode))
 	if attrMode != "" {
@@ -2606,10 +2714,18 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		if cloakCfg.CacheUserID != nil {
 			settings.cacheUserID = *cloakCfg.CacheUserID
 		}
+		if ep := strings.TrimSpace(cloakCfg.Entrypoint); ep != "" {
+			settings.entrypoint = ep
+		}
+		if strings.TrimSpace(cloakCfg.SystemPromptPrefix) != "" || strings.TrimSpace(cloakCfg.SystemPromptPrefixFile) != "" {
+			settings.systemPromptPrefix = cloakCfg.SystemPromptPrefix
+			settings.systemPromptPrefixFile = strings.TrimSpace(cloakCfg.SystemPromptPrefixFile)
+		}
 	}
+	settings.entrypoint = resolveConfiguredClaudeCloakEntrypoint(settings.entrypoint)
 
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
-	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache
+	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != ""
 	trimmedMode := strings.ToLower(strings.TrimSpace(cloakMode))
 	uncloak := !fp.ProfileClaudeCodeCLI && (explicitMode == "never" || explicitMode == "uncloak")
 	explicitNever := trimmedMode == "never" && !uncloak
@@ -2750,18 +2866,23 @@ func applyCloakingInternalDoc(
 	if isExplicit {
 		turnOriginArgs = append(turnOriginArgs, "explicit_cache_mode")
 	}
-	checkSystemInstructionsWithSigningModeAtDoc(
+	prefixBlocks, errPrefix := helps.ResolveClaudeCloakSystemPromptPrefix(settings.systemPromptPrefix, settings.systemPromptPrefixFile)
+	if errPrefix != nil {
+		return false, false, errPrefix
+	}
+	checkSystemInstructionsWithOptionsDoc(
 		doc,
 		settings.strictMode,
 		cchSigning,
 		billingVersion,
-		"cli",
+		settings.effectiveEntrypoint(),
 		workload,
 		pinnedDate,
 		isSubagent,
 		prevReq,
 		promptID,
 		!policy.OAuth, // OAuth top-level caller prompts trigger Anthropic's third-party classifier (#6432).
+		prefixBlocks,
 		turnOriginArgs...,
 	)
 

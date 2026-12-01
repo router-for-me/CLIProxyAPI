@@ -100,7 +100,7 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 	sessionID := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
 	preview, _ := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	var resolved copilotAttemptRoute
-	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest) (copilot.AutoSelection, error) {
+	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest, lookup *copilot.PlanLookup) (copilot.AutoSelection, error) {
 		client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 		finalize := func(doc *ojson.Doc) {
 			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, opts.SourceFormat.String(), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
@@ -108,9 +108,9 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 		var selection copilot.AutoSelection
 		var errSelect error
 		if tier == copilot.Balance {
-			selection, errSelect = copilot.SelectAuto(ctx, client, base, token, catalog, input, e.now, finalize)
+			selection, errSelect = copilot.SelectAuto(ctx, client, base, token, catalog, input, e.now, finalize, lookup)
 		} else {
-			selection, errSelect = copilot.SelectFusion(ctx, client, base, token, catalog, input, e.now, finalize)
+			selection, errSelect = copilot.SelectFusion(ctx, client, base, token, catalog, input, e.now, finalize, lookup)
 		}
 		var status cliproxyexecutor.StatusError
 		if errors.As(errSelect, &status) && copilot.IsCredentialStatus(status.StatusCode()) {
@@ -312,6 +312,24 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	baseModel := route.Info.ID
 	from, to := opts.SourceFormat, route.Format
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if from == sdktranslator.FormatOpenAIDecisions || to == sdktranslator.FormatOpenAIDecisions {
+		if from != to || responseFormat != to || stream || countOnly || opts.Stream {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions requires the non-streaming Decisions protocol"}
+		}
+		doc := ojson.NewDoc(req.Payload)
+		if errSet := doc.Set("model", baseModel); errSet != nil {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: invalid Decisions payload"}
+		}
+		original := opts.OriginalRequest
+		if len(original) == 0 {
+			original = req.Payload
+		}
+		helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
+		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
+		}
+		return copilotPreparedRequest{route: route, body: doc.Bytes(), input: helps.CopilotTurnInput{Initiator: "user"}}, nil
+	}
 	requestTranslators := helps.CopilotTranslationRegistry(from, to)
 	responseTranslators := helps.CopilotTranslationRegistry(responseFormat, to)
 	hasResponse := responseTranslators.HasNonStreamResponseTransformer

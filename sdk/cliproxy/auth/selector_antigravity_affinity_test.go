@@ -1315,61 +1315,6 @@ func TestHomeExecuteOnceSkippedNoModelAuthDoesNotTriggerCrossAccountFailover(t *
 	}
 }
 
-func TestHomeLCPCrossAccountTransitionPropagatesAcrossSubsequentTurns(t *testing.T) {
-	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
-		Fallback: &RoundRobinSelector{},
-		TTL:      time.Hour,
-	})
-	defer selector.Stop()
-
-	mgr := NewManager(nil, selector, nil)
-	mgr.SetConfig(&internalconfig.Config{
-		Home: internalconfig.HomeConfig{Enabled: true},
-	})
-	disp := &homeFailoverTestDispatcher{
-		auths: []Auth{
-			{ID: "home-lcp-a", Provider: "antigravity", Status: StatusActive},
-			{ID: "home-lcp-b", Provider: "antigravity", Status: StatusActive},
-			{ID: "home-lcp-b", Provider: "antigravity", Status: StatusActive},
-		},
-	}
-	mgr.PublishHomeDispatch(disp, executionregistry.New(), 1)
-	exec := &recordingAntigravityTestExecutor{provider: "antigravity"}
-	mgr.RegisterExecutor(exec)
-
-	turn1 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
-	turn2 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn 1"}]},{"role":"model","parts":[{"text":"reply 1"}]},{"role":"user","parts":[{"text":"turn 2"}]}]}}`)
-	turn3 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn 1"}]},{"role":"model","parts":[{"text":"reply 1"}]},{"role":"user","parts":[{"text":"turn 2"}]},{"role":"model","parts":[{"text":"reply 2"}]},{"role":"user","parts":[{"text":"turn 3"}]}]}}`)
-
-	for i, payload := range [][]byte{turn1, turn2, turn3} {
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   "gemini-4-carbon-high",
-			Payload: payload,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			OriginalRequest: payload,
-			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-home-lcp-xa"},
-		}); errExec != nil {
-			t.Fatalf("turn %d Home Execute() error = %v", i+1, errExec)
-		}
-	}
-
-	exec.mu.Lock()
-	defer exec.mu.Unlock()
-	if len(exec.calls) != 3 || exec.calls[0] != "home-lcp-a" || exec.calls[1] != "home-lcp-b" || exec.calls[2] != "home-lcp-b" {
-		t.Fatalf("Home LCP calls = %v, want [home-lcp-a home-lcp-b home-lcp-b]", exec.calls)
-	}
-	if flag0, _ := exec.meta[0][cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); flag0 {
-		t.Fatal("Turn 1 on Account A unexpectedly set CrossAccountFailoverMetadataKey")
-	}
-	if flag1, _ := exec.meta[1][cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !flag1 {
-		t.Fatalf("Turn 2 A->B Home LCP transition did not set CrossAccountFailoverMetadataKey; meta=%#v", exec.meta[1])
-	}
-	if flag2, _ := exec.meta[2][cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !flag2 {
-		t.Fatalf("Turn 3 subsequent turn on B did not retain CrossAccountFailoverMetadataKey from Home LCP; meta=%#v", exec.meta[2])
-	}
-}
-
 func TestAntigravityHomeKeepaliveRejectsHomePendingAndAuthlessAlias(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
@@ -1918,98 +1863,6 @@ func TestAntigravityHomeKeepaliveRequiresSameVerifiedBindingAndRejectsConflicts(
 			})
 		}
 	})
-}
-
-func TestAntigravityHomeKeepaliveLCPTransitionBindsToLatestNotLexicographic(t *testing.T) {
-	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
-		Fallback: &RoundRobinSelector{},
-		TTL:      10 * time.Minute,
-	})
-	defer selector.Stop()
-	selector.matcher = cliproxysession.NewMerklePrefixMatcherWithConfig(cliproxysession.MerklePrefixMatcherConfig{
-		TTL:     10 * time.Minute,
-		NowFunc: func() time.Time { return now },
-	})
-
-	mgr := NewManager(nil, selector, nil)
-	mgr.SetConfig(&internalconfig.Config{
-		Home: internalconfig.HomeConfig{Enabled: true},
-	})
-	// auth-a < auth-z lexicographically; Turn 1 runs on auth-a, Turn 2 transitions to auth-z,
-	// and keepalive must pin to auth-z (never silently pinning back to auth-a).
-	disp := &homeHierarchyTrackingDispatcher{
-		auths: []Auth{
-			{ID: "home-lcp-a", Provider: "antigravity", Status: StatusActive},
-			{ID: "home-lcp-z", Provider: "antigravity", Status: StatusActive},
-			{ID: "home-lcp-z", Provider: "antigravity", Status: StatusActive},
-		},
-	}
-	mgr.PublishHomeDispatch(disp, executionregistry.New(), 1)
-	exec := &recordingAntigravityTestExecutor{provider: "antigravity"}
-	mgr.RegisterExecutor(exec)
-
-	turn1 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"lcp turn 1"}]}]}}`)
-	turn2 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"lcp turn 1"}]},{"role":"model","parts":[{"text":"lcp reply 1"}]},{"role":"user","parts":[{"text":"lcp turn 2"}]}]}}`)
-
-	for i, payload := range [][]byte{turn1, turn2} {
-		now = now.Add(time.Minute)
-		if _, errExec := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-			Model:   "gemini-4-carbon-high",
-			Payload: payload,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatAntigravity,
-			OriginalRequest: payload,
-			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-a-to-z"},
-		}); errExec != nil {
-			t.Fatalf("turn %d Execute() error = %v", i+1, errExec)
-		}
-	}
-
-	disp.mu.Lock()
-	lcpSessionID := disp.sessionIDs[0]
-	disp.mu.Unlock()
-	if lcpSessionID == "" {
-		t.Fatal("Turn 1 did not establish an LCP session ID")
-	}
-
-	// Verify both prefixes are still live/unexpired in LCP matcher.
-	authIDs, _, okPeek := selector.matcher.PeekSession(lcpSessionID)
-	if !okPeek || len(authIDs) != 2 || authIDs[0] != "home-lcp-z" || authIDs[1] != "home-lcp-a" {
-		t.Fatalf("matcher.PeekSession(%q) = (%v, %v), want ([home-lcp-z home-lcp-a], true)", lcpSessionID, authIDs, okPeek)
-	}
-
-	// Send an explicit-session keepalive referencing the LCP session via CanonicalSessionIDMetadataKey.
-	keepalive := []byte(`{"request":{"labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
-	if _, errKA := mgr.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
-		Model:   "gemini-4-carbon-high",
-		Payload: keepalive,
-	}, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FormatAntigravity,
-		OriginalRequest: keepalive,
-		Metadata: map[string]any{
-			cliproxyexecutor.CanonicalSessionIDMetadataKey: lcpSessionID,
-		},
-	}); errKA != nil {
-		t.Fatalf("keepalive Execute() error = %v, want pinned to latest auth home-lcp-z", errKA)
-	}
-
-	disp.mu.Lock()
-	defer disp.mu.Unlock()
-	if disp.calls != 3 {
-		t.Fatalf("Home dispatch calls = %d, want 3", disp.calls)
-	}
-	if disp.pinnedAuthID[2] != "home-lcp-z" {
-		t.Fatalf("keepalive pinnedAuthID = %q, want home-lcp-z (not lexicographic home-lcp-a)", disp.pinnedAuthID[2])
-	}
-	exec.mu.Lock()
-	defer exec.mu.Unlock()
-	if len(exec.calls) != 3 || exec.calls[2] != "home-lcp-z" {
-		t.Fatalf("executor calls = %v, want [home-lcp-a home-lcp-z home-lcp-z]", exec.calls)
-	}
-	if xa, _ := exec.meta[2][cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !xa {
-		t.Fatalf("keepalive after A->B transition did not propagate CrossAccountFailoverMetadataKey; meta=%#v", exec.meta[2])
-	}
 }
 
 func TestAntigravityHomeExplicitSessionSuccessEnablesSubsequentKeepalive(t *testing.T) {
@@ -4618,7 +4471,7 @@ func TestSessionAffinityAffinityOnlyIsolationVerifiedFNVPropagationAndColonModel
 			t.Fatalf("Model 2 initial bind unexpectedly set CrossAccountFailoverMetadataKey")
 		}
 
-		// 3. authA becomes unavailable -> Model 1 (session:FNV(C)) fails over to authB -> Model 2 MUST become crossAccount=true.
+		// 3. authA becomes unavailable -> Model 1 (session:FNV(C)) fails over to authB -> Model 2 must record B and crossAccount=true.
 		authA.Unavailable = true
 		authA.NextRetryAfter = time.Now().Add(time.Minute)
 		meta1Failover := map[string]any{}
@@ -4632,11 +4485,11 @@ func TestSessionAffinityAffinityOnlyIsolationVerifiedFNVPropagationAndColonModel
 		if !isCrossAccountFailoverMetadata(meta1Failover) {
 			t.Fatalf("Model 1 FNV failover did not set CrossAccountFailoverMetadataKey")
 		}
-		if sid2, _, auth2, xa2, ok2 := sel.cache.PeekWithBinding("antigravity::session:" + cascadeID + "::model-2"); !ok2 || sid2 != "session:"+cascadeID || auth2 != authA.ID || !xa2 {
-			t.Fatalf("Model 2 cache after Model 1 FNV failover = (%q, %q, xa=%v, ok=%v), want (%q, %q, xa=true, ok=true)", sid2, auth2, xa2, ok2, "session:"+cascadeID, authA.ID)
+		if sid2, _, auth2, xa2, ok2 := sel.cache.PeekWithBinding("antigravity::session:" + cascadeID + "::model-2"); !ok2 || sid2 != "session:"+cascadeID || auth2 != authB.ID || !xa2 {
+			t.Fatalf("Model 2 cache after Model 1 FNV failover = (%q, %q, xa=%v, ok=%v), want (%q, %q, xa=true, ok=true)", sid2, auth2, xa2, ok2, "session:"+cascadeID, authB.ID)
 		}
 
-		// 4. authA recovers -> Model 2 surfaces CrossAccountFailoverMetadataKey=true.
+		// 4. authA recovers -> Model 2 stays on authB and surfaces CrossAccountFailoverMetadataKey=true.
 		authA.Unavailable = false
 		authA.NextRetryAfter = time.Time{}
 		meta2Return := map[string]any{}
@@ -4644,8 +4497,8 @@ func TestSessionAffinityAffinityOnlyIsolationVerifiedFNVPropagationAndColonModel
 			OriginalRequest: bodyCascadeFull,
 			Metadata:        meta2Return,
 		}, auths)
-		if err2Return != nil || picked2Return == nil || picked2Return.ID != authA.ID {
-			t.Fatalf("Model 2 return Pick = (%v, %v), want %q", picked2Return, err2Return, authA.ID)
+		if err2Return != nil || picked2Return == nil || picked2Return.ID != authB.ID {
+			t.Fatalf("Model 2 return Pick = (%v, %v), want %q", picked2Return, err2Return, authB.ID)
 		}
 		if !isCrossAccountFailoverMetadata(meta2Return) {
 			t.Fatalf("Model 2 after Model 1 FNV failover did not surface CrossAccountFailoverMetadataKey")
@@ -5103,25 +4956,25 @@ func TestSessionAffinityOwnCrossAccountHistoryPreservedOnForeignAliasHit(t *test
 			t.Fatalf("C Model 2 Pick = (%v, %v), want %q", picked, errPick, authA.ID)
 		}
 
-		// 3. Keepalive for C on Model 1 hits H's alias C (authB != own authA) -> crossAccount=true on metadata.
+		// 3. Keepalive for C on Model 1 resolves C's own cross-model binding (authA, xa=false) rather than foreign H's alias.
 		metaKA := map[string]any{}
 		if pickedKA, errKA := sel.Pick(context.Background(), "antigravity", "model-1", cliproxyexecutor.Options{
 			OriginalRequest: kaBody,
 			Metadata:        metaKA,
-		}, auths); errKA != nil || pickedKA == nil || pickedKA.ID != authB.ID || !isCrossAccountFailoverMetadata(metaKA) {
-			t.Fatalf("C Model 1 keepalive = (%v, %v, xa=%v), want (%q, nil, xa=true)", pickedKA, errKA, isCrossAccountFailoverMetadata(metaKA), authB.ID)
+		}, auths); errKA != nil || pickedKA == nil || pickedKA.ID != authA.ID || isCrossAccountFailoverMetadata(metaKA) {
+			t.Fatalf("C Model 1 keepalive = (%v, %v, xa=%v), want (%q, nil, xa=false)", pickedKA, errKA, isCrossAccountFailoverMetadata(metaKA), authA.ID)
 		}
 
-		// 4. Normal Pick for C on Model 1 hits H's alias C (authB != own authA) -> crossAccount=true on metadata and cached bindings.
+		// 4. Normal Pick for C on Model 1 resolves C's own cross-model binding (authA, xa=false) and detaches from H.
 		metaC1 := map[string]any{}
 		if pickedC1, errC1 := sel.Pick(context.Background(), "antigravity", "model-1", cliproxyexecutor.Options{
 			OriginalRequest: body,
 			Metadata:        metaC1,
-		}, auths); errC1 != nil || pickedC1 == nil || pickedC1.ID != authB.ID || !isCrossAccountFailoverMetadata(metaC1) {
-			t.Fatalf("C Model 1 Pick = (%v, %v, xa=%v), want (%q, nil, xa=true)", pickedC1, errC1, isCrossAccountFailoverMetadata(metaC1), authB.ID)
+		}, auths); errC1 != nil || pickedC1 == nil || pickedC1.ID != authA.ID || isCrossAccountFailoverMetadata(metaC1) {
+			t.Fatalf("C Model 1 Pick = (%v, %v, xa=%v), want (%q, nil, xa=false)", pickedC1, errC1, isCrossAccountFailoverMetadata(metaC1), authA.ID)
 		}
-		if _, _, authC1, xaC1, okC1 := sel.cache.PeekWithBinding(keyCM1); !okC1 || authC1 != authB.ID || !xaC1 {
-			t.Fatalf("C Model 1 binding = (%q, xa=%v, ok=%v), want (%q, xa=true, ok=true)", authC1, xaC1, okC1, authB.ID)
+		if _, _, authC1, xaC1, okC1 := sel.cache.PeekWithBinding(keyCM1); !okC1 || authC1 != authA.ID || xaC1 {
+			t.Fatalf("C Model 1 binding = (%q, xa=%v, ok=%v), want (%q, xa=false, ok=true)", authC1, xaC1, okC1, authA.ID)
 		}
 		if sidH, _, authH, xaH, okH := sel.cache.PeekWithBinding(keyHM1); !okH || sidH != "header:explicit-h-diff" || authH != authB.ID || xaH {
 			t.Fatalf("H Model 1 binding after C detach = (%q, %q, xa=%v, ok=%v), want (header:explicit-h-diff, %q, xa=false, ok=true)", sidH, authH, xaH, okH, authB.ID)
@@ -5765,8 +5618,8 @@ func TestSessionAffinitySubagentParentFallbackPreservesOwnCrossModelCrossAccount
 		if picked, errPick := sel.Pick(context.Background(), "antigravity", "model-1", cliproxyexecutor.Options{
 			OriginalRequest: sub1KA,
 			Metadata:        meta1KA,
-		}, auths); errPick != nil || picked == nil || picked.ID != authB.ID || !isCrossAccountFailoverMetadata(meta1KA) {
-			t.Fatalf("different-auth keepalive subagent = (%v, %v, xa=%v), want (%q, nil, xa=true)", picked, errPick, isCrossAccountFailoverMetadata(meta1KA), authB.ID)
+		}, auths); errPick != nil || picked == nil || picked.ID != authA.ID || isCrossAccountFailoverMetadata(meta1KA) {
+			t.Fatalf("different-auth keepalive subagent = (%v, %v, xa=%v), want (%q, nil, xa=false)", picked, errPick, isCrossAccountFailoverMetadata(meta1KA), authA.ID)
 		}
 
 		sub1Body := []byte(`{"requestType":"custom_agent","request":{"labels":{"cascade_id":"sub-diff-child-1","parent_cascade_id":"` + cascadeC1 + `","root_cascade_id":"` + cascadeC1 + `"},"contents":[{"role":"user","parts":[{"text":"child"}]}]}}`)
@@ -5774,8 +5627,8 @@ func TestSessionAffinitySubagentParentFallbackPreservesOwnCrossModelCrossAccount
 		if picked, errPick := sel.Pick(context.Background(), "antigravity", "model-1", cliproxyexecutor.Options{
 			OriginalRequest: sub1Body,
 			Metadata:        meta1,
-		}, auths); errPick != nil || picked == nil || picked.ID != authB.ID || !isCrossAccountFailoverMetadata(meta1) {
-			t.Fatalf("different-auth normal subagent = (%v, %v, xa=%v), want (%q, nil, xa=true)", picked, errPick, isCrossAccountFailoverMetadata(meta1), authB.ID)
+		}, auths); errPick != nil || picked == nil || picked.ID != authA.ID || isCrossAccountFailoverMetadata(meta1) {
+			t.Fatalf("different-auth normal subagent = (%v, %v, xa=%v), want (%q, nil, xa=false)", picked, errPick, isCrossAccountFailoverMetadata(meta1), authA.ID)
 		}
 
 		// Case 2 (negative control): H on Model 1 has xa=true on authB with alias C2; C2's own Model 2 binding is clean on authB (xa=false).

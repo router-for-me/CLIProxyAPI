@@ -35,6 +35,7 @@ type antigravityRequestOptionsContextKey struct{}
 type antigravityRequestOptions struct {
 	headers                http.Header
 	preserveSafetySettings bool
+	nativeSafetyCategories bool
 	crossAccountFailover   bool
 	isNativeContinuation   bool
 }
@@ -57,6 +58,7 @@ func withAntigravityRequestOptions(ctx context.Context, opts cliproxyexecutor.Op
 	return context.WithValue(ctx, antigravityRequestOptionsContextKey{}, antigravityRequestOptions{
 		headers:                opts.Headers,
 		preserveSafetySettings: preserveSafety,
+		nativeSafetyCategories: opts.SourceFormat == sdktranslator.FormatAntigravity && opts.AntigravityNativeSafetyEnums,
 		crossAccountFailover:   isAntigravityCrossAccountFailover(opts, req),
 		isNativeContinuation:   isNativeContinuation,
 	})
@@ -127,6 +129,9 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	}
 	from, to := opts.SourceFormat, sdktranslator.FormatAntigravity
 	prepared := antigravityPreparedRequest{auth: auth}
+	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
+		return prepared, errDenied
+	}
 	useCredits := !countTokens && antigravityShouldBypassShortCooldown(ctx, e.cfg)
 	rejectCooldown := func(model string, err error) error {
 		prepared.cooldownRejected = true
@@ -390,7 +395,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
-	if qp := strings.TrimSpace(quotaProject); qp != "" && !strings.ContainsAny(qp, "\r\n") &&
+	if qp := antigravity.NormalizeQuotaProjectID(quotaProject); qp != "" &&
 		!helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Set("X-Goog-User-Project", qp)
 	}
@@ -410,6 +415,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
+	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -431,10 +437,40 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	return httpReq, nil
 }
 
-// validateAntigravityPostFinalizeRequest rejects invalid labels and credits in
-// the configured payload without mutating it.
+// validateAntigravityUpstreamProjectDoc rejects a placeholder reintroduced by
+// payload rules without changing the finalized payload or inspecting instance data.
+func validateAntigravityUpstreamProjectDoc(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	for _, path := range []string{"project", "parent", "request.project", "request.parent"} {
+		if field := doc.Get(path); field.Type == ojson.String && antigravity.IsLocalAntigravityProjectID(field.Str) {
+			return statusErr{code: http.StatusBadRequest, msg: "local Antigravity project placeholder cannot be sent upstream", requestScoped: true, requestStop: true}
+		}
+	}
+	return nil
+}
+
+// validateAntigravityPostFinalizeRequest rejects invalid projects, labels, and
+// credits without mutating the configured payload.
 func validateAntigravityPostFinalizeRequest(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc) error {
+	// Validate the actual wire representation, or the finalized business payload when framing is deferred.
+	signatureDoc := wireDoc
+	if signatureDoc == nil {
+		signatureDoc = finalizedDoc
+	}
+	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, signatureDoc); errOwnership != nil {
+		return errOwnership
+	}
 	for _, doc := range []*ojson.Doc{finalizedDoc, wireDoc} {
+		if isAntigravityPublicCompaction(ctx) {
+			if errTools := validateAntigravityCompactionTools(doc); errTools != nil {
+				return errTools
+			}
+		}
+		if errProject := validateAntigravityUpstreamProjectDoc(doc); errProject != nil {
+			return errProject
+		}
 		if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
 			return errLabels
 		}
@@ -606,6 +642,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	derivedSessionIDs ...string,
 ) (antigravityBuiltRequest, error) {
 	var out antigravityBuiltRequest
+	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
+		return out, errDenied
+	}
 	if token == "" {
 		return out, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
 	}
@@ -633,12 +672,18 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if !antigravityHasAICodeInferenceEntitlement(auth, selection, usePreprod) {
 			log.Debugf("antigravity executor: missing verified paidTier for %s, routing via v1internal", antigravityAuthID(auth))
 		} else if e.isAICodeLocationBlocked(auth) {
-			log.Debugf("antigravity executor: aicode location-blocked for %s, routing via v1internal", antigravityAuthID(auth))
-		} else if mintedToken, errMint := e.ensureAICodeAccessTokenWithFlags(ctx, auth, selection.AICodeExperimentFlags); errMint == nil && strings.TrimSpace(mintedToken) != "" {
+			return out, statusErr{code: http.StatusForbidden, msg: "antigravity: upstream location not eligible", requestStop: true}
+		} else if mintedToken, errMint := e.ensureAICodeAccessTokenWithFlags(ctx, auth, selection.AICodeExperimentFlags); errMint == nil {
+			if strings.TrimSpace(mintedToken) == "" {
+				return out, invalidAntigravityAICodeTokenError()
+			}
 			useAICode = true
 			aicodeToken = mintedToken
 		} else if errors.Is(errMint, errAICodeScopeMissing) {
-			log.Debugf("antigravity executor: auth/aicode scope unavailable for %s, falling back to v1internal", antigravityAuthID(auth))
+			if e.isInAICodeScopeCooldown(auth, antigravityNow()) {
+				return out, statusErr{code: http.StatusForbidden, msg: "antigravity: upstream AICode scope denied", requestStop: true}
+			}
+			log.Debugf("antigravity executor: no AICode grant available for %s", antigravityAuthID(auth))
 		} else if errMint != nil {
 			return out, errMint
 		}
@@ -708,8 +753,13 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
 		}
+		if isAntigravityPublicCompaction(ctx) {
+			disableAntigravityPublicCompactionToolExecutionDoc(doc)
+		}
 		if isClaudeModel {
-			if !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {
+			// Compaction either has no tools or already disables them; do not
+			// synthesize a callable mode before finalizing its payload.
+			if !isAntigravityPublicCompaction(ctx) && !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {
 				shouldApplyClaudeValidated = true
 				// VALIDATED mode is supported on v1internal CCPA only; aicode v1alpha
 				// FunctionCallingConfig.Mode enum does not include VALIDATED.
@@ -724,6 +774,11 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	}
 
 	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
+	if reqOpts.nativeSafetyCategories {
+		if errSafety := helps.NormalizeAntigravityNativeSafetySettingsDoc(doc); errSafety != nil {
+			return out, statusErr{code: http.StatusBadRequest, msg: errSafety.Error(), requestScoped: true, requestStop: true}
+		}
+	}
 	if useAICode {
 		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
 	}
@@ -749,12 +804,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		stagedV1Credits helps.V1InternalCreditsStagedState
 	)
 	if useAICode {
-		if errSafety := helps.NormalizeAntigravityAICodeSafetySettingsDoc(doc); errSafety != nil {
-			return out, statusErr{
-				code:          http.StatusBadRequest,
-				msg:           errSafety.Error(),
-				requestScoped: true,
-				requestStop:   true,
+		if !reqOpts.nativeSafetyCategories {
+			if errSafety := helps.NormalizeAntigravityAICodeSafetySettingsDoc(doc); errSafety != nil {
+				return out, statusErr{code: http.StatusBadRequest, msg: errSafety.Error(), requestScoped: true, requestStop: true}
 			}
 		}
 		aicodeBaseURL, _ = resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
@@ -800,6 +852,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	}
 
 	helps.FinalizePayloadDoc(ctx, doc)
+	if isAntigravityPublicCompaction(ctx) && !isContinuationReq && helps.HasAntigravityWireContinuationTokenDoc(doc) {
+		return out, statusErr{code: http.StatusBadRequest, msg: "antigravity compaction cannot start from an upstream continuation token", requestScoped: true, requestStop: true}
+	}
 	if isContinuationReq && !helps.HasAntigravityWireContinuationTokenDoc(doc) {
 		return out, statusErr{
 			code: http.StatusBadRequest,
@@ -929,6 +984,20 @@ func antigravityToolChoiceModeIsValidatedDoc(doc *ojson.Doc) bool {
 		}
 	}
 	return false
+}
+
+// disableAntigravityPublicCompactionToolExecutionDoc forces toolConfig into
+// NONE mode before FinalizePayloadDoc so allowed_tools subsets keep their
+// exact declaration list without allowing tool calls on the compaction turn.
+func disableAntigravityPublicCompactionToolExecutionDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	tools := doc.Get("request.tools")
+	hasTools := tools.IsArray() && len(tools.Array()) > 0
+	if hasTools || doc.Get("request.toolConfig").Exists() {
+		_ = doc.SetRaw("request.toolConfig", `{"functionCallingConfig":{"mode":"NONE"}}`)
+	}
 }
 
 // antigravityToolChoiceModeIsNoneDoc reports whether the request already sets
@@ -1153,7 +1222,7 @@ func sanitizeAntigravityToolSchemaDocumentForModel(payloadStr string, useAntigra
 	cleanNestedToolSchema := func(schemaRaw string, isParameterSchema bool) string {
 		return cleanNestedSchema(func(schema string) string {
 			return toolSchemaCleaner(schema, isParameterSchema)
-		}, schemaRaw)
+		}, util.DedupeJSONSchemaRequired(schemaRaw))
 	}
 
 	tools := ojson.Parse(payloadStr).Get("request.tools")

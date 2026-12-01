@@ -96,6 +96,36 @@ func TestHomeCopilotCatalogRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHomeDecisionsRouteWithCatalog(t *testing.T) {
+	const id = "gpt-6-luna-decisions"
+	now := time.Now()
+	model := Model{ID: id, Endpoints: []string{Decisions}, Picker: new(false)}
+	model.Capabilities.Type = "decisions"
+	info := &registry.ModelInfo{ID: ModelPrefix + id}
+	for _, tc := range []struct {
+		name    string
+		catalog *Catalog
+		want    bool
+	}{
+		{"compatibility profile without snapshot", nil, true},
+		{"account advertises Decisions", NewCatalog([]Model{model}, now), true},
+		{"snapshot omits endpoints", NewCatalog([]Model{{ID: id, DefaultEffort: "high"}}, now), true},
+		{"snapshot explicitly has no endpoints", NewCatalog([]Model{{ID: id, Endpoints: []string{}}}, now), false},
+		{"account advertises another endpoint", NewCatalog([]Model{{ID: id, Endpoints: []string{Responses}}}, now), false},
+		{"model missing from snapshot", NewCatalog(nil, now), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route, ok := tc.catalog.HomeRoute(id, info)
+			if ok != tc.want || (ok && (route.Endpoint != Decisions || route.Info.ID != id)) {
+				t.Fatalf("Home route = %+v, %v; want Decisions = %v", route, ok, tc.want)
+			}
+		})
+	}
+	if route, ok := PresetCatalog.Route(id); ok {
+		t.Fatalf("preset opened Decisions without account discovery: %+v", route)
+	}
+}
+
 func TestHomeCopilotCatalogConcreteEndpoint(t *testing.T) {
 	const base = "https://api.individual.githubcopilot.com"
 	now := time.Now()

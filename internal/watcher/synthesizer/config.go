@@ -164,6 +164,9 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 		if base != "" {
 			attrs["base_url"] = base
 		}
+		if entry.AllowVertexSignatures {
+			attrs["allow_vertex_signatures"] = "true"
+		}
 		if hash := diff.ComputeGeminiModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}

@@ -6488,7 +6488,7 @@ func TestAntigravityAICodeReviewFindingsCatalogGatesStrictDenialsAndSharedCooldo
 			{name: "missing_agySurfaceConfig", payload: `{"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M18"}}]}`},
 			{name: "empty_availableExperiences", payload: `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[]}`},
 			{name: "missing_experience_surfaceConfig", payload: `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"}}]}`},
-			{name: "unknown_fabricated_model_enum", payload: `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"MODEL_NOT_IN_ANY_DESCRIPTOR"}}]}`},
+			{name: "malformed_model_enum", payload: `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"MODEL_WITH-DASH"}}]}`},
 		}
 		for _, tc := range gateFailures {
 			t.Run(tc.name, func(t *testing.T) {
@@ -6656,7 +6656,7 @@ func TestAntigravityAICodeReviewFindingsCatalogGatesStrictDenialsAndSharedCooldo
 		}
 	})
 
-	t.Run("shared 1h scope cooldown and unified expires_in<=0 / empty access_token handling", func(t *testing.T) {
+	t.Run("invalid token grants remain auth errors without arming the shared scope cooldown", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			body string
@@ -6694,14 +6694,14 @@ func TestAntigravityAICodeReviewFindingsCatalogGatesStrictDenialsAndSharedCooldo
 				auth.Metadata["refresh_token"] = rt
 				sharedKey := antigravityAICodeProbeCredentialKey(auth, rt)
 				_, status, errTok := acquireAntigravityAICodeAccessToken(t.Context(), sharedKey, rt, "")
-				if errTok == nil || status != sdkauth.AntigravityProbeStatusScopeInsufficient {
-					t.Fatalf("%s status=%v err=%v, want ScopeInsufficient", tc.name, status, errTok)
+				if errTok == nil || status != sdkauth.AntigravityProbeStatusAuthError {
+					t.Fatalf("%s status=%v err=%v, want AuthError", tc.name, status, errTok)
 				}
 				if sharedKey != helps.AntigravityAICodeCacheKey(auth, "") {
 					t.Fatalf("%s probe key %q != executor key %q", tc.name, sharedKey, helps.AntigravityAICodeCacheKey(auth, ""))
 				}
-				if !helps.IsAntigravityAICodeScopeCooldown(sharedKey, baseTime.Add(30*time.Minute)) {
-					t.Fatalf("%s expected shared 1h cooldown observable via helps", tc.name)
+				if helps.IsAntigravityAICodeScopeCooldown(sharedKey, baseTime.Add(30*time.Minute)) {
+					t.Fatalf("%s unexpected shared 1h scope cooldown", tc.name)
 				}
 				if tokenHits.Load() != 1 {
 					t.Fatalf("%s tokenHits = %d, want 1", tc.name, tokenHits.Load())
@@ -8110,7 +8110,7 @@ func TestAcquireAntigravityAICodeAccessTokenHardeningAndFetchConfig401Retry(t *t
 		expiredAuth := antigravityTestAuth("probe-already-expired", "https://daily-cloudcode-pa.googleapis.com")
 		expiredAuth.Metadata["refresh_token"] = "rt-already-expired"
 		expiredKey := antigravityAICodeProbeCredentialKey(expiredAuth, "rt-already-expired")
-		if token, status, errExpired := acquireAntigravityAICodeAccessToken(t.Context(), expiredKey, "rt-already-expired", "direct"); token != "" || status != sdkauth.AntigravityProbeStatusTransientError || errExpired == nil {
+		if token, status, errExpired := acquireAntigravityAICodeAccessToken(t.Context(), expiredKey, "rt-already-expired", "direct"); token != "" || status != sdkauth.AntigravityProbeStatusAuthError || errExpired == nil {
 			t.Fatalf("expired exchange returned token=%v, status=%v, error=%v", token != "", status, errExpired)
 		}
 		antigravityAICodeTokenCacheMu.Lock()

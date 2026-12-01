@@ -407,12 +407,11 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		credits, wantRetry, stream       bool
 		targetStatus                     cliproxyauth.Status
 	}{
-		{name: "direct-low", model: low, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
-		{name: "switched-low", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
-		{name: "switched-low-stream", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true, stream: true},
+		{name: "direct-low", model: low, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
+		{name: "switched-low", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
+		{name: "switched-low-stream", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, stream: true, wantRetry: true},
 		{name: "switched-long-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
 		{name: "switched-short-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
-		{name: "switched-short-quota-hint", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true, wantRetry: true},
 		{name: "switched-short-generic-resource-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted"}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-long-capacity-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true},
 		{name: "credits-disabled", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests},

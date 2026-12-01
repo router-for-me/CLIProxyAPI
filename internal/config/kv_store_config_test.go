@@ -3,6 +3,7 @@ package config
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -125,5 +126,87 @@ func TestParseConfigBytes_ServerKVStoreDefaultsAndEffectivePath(t *testing.T) {
 	}
 	if got := (KVStoreConfig{Path: " ./custom/kv.db "}).EffectivePathForAuthDir("/ignored"); got != "./custom/kv.db" {
 		t.Fatalf("EffectivePathForAuthDir(custom) = %q, want %q", got, "./custom/kv.db")
+	}
+}
+
+func TestParseConfigBytes_ServerKVStoreThoughtSignatureTTL(t *testing.T) {
+	// Default when omitted.
+	omittedCfg, errOmitted := ParseConfigBytes([]byte("config-version: 8\nserver:\n  port: 8317\n"))
+	if errOmitted != nil {
+		t.Fatalf("ParseConfigBytes(omitted) error = %v", errOmitted)
+	}
+	if got := omittedCfg.EffectiveThoughtSignatureTTL(); got != DefaultThoughtSignatureTTL {
+		t.Fatalf("omitted EffectiveThoughtSignatureTTL() = %v, want %v", got, DefaultThoughtSignatureTTL)
+	}
+
+	// Explicit v8 duration string with surrounding whitespace.
+	v8YAML := []byte("config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: \" 48h \"\n")
+	if errValidate := ValidateV8Config(v8YAML); errValidate != nil {
+		t.Fatalf("ValidateV8Config(v8) error = %v", errValidate)
+	}
+	cfg, errParse := ParseConfigBytes(v8YAML)
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes(v8) error = %v", errParse)
+	}
+	if cfg.KVStore.ThoughtSignatureTTL != "48h" {
+		t.Fatalf("cfg.KVStore.ThoughtSignatureTTL = %q, want %q", cfg.KVStore.ThoughtSignatureTTL, "48h")
+	}
+	if got := cfg.EffectiveThoughtSignatureTTL(); got != 48*time.Hour {
+		t.Fatalf("EffectiveThoughtSignatureTTL() = %v, want 48h", got)
+	}
+	if cloned := cfg.CloneForRuntime(); cloned.EffectiveThoughtSignatureTTL() != 48*time.Hour {
+		t.Fatalf("cloned EffectiveThoughtSignatureTTL() = %v, want 48h", cloned.EffectiveThoughtSignatureTTL())
+	}
+
+	// Legacy top-level kv-store.thought-signature-ttl migrates to server.kv-store.thought-signature-ttl.
+	legacyYAML := []byte("kv-store:\n  thought-signature-ttl: 720h\n")
+	migrated, changed, errNorm := NormalizeConfigLayout(legacyYAML, true)
+	if errNorm != nil || !changed {
+		t.Fatalf("NormalizeConfigLayout() changed=%v err=%v", changed, errNorm)
+	}
+	if errValidate := ValidateV8Config(migrated); errValidate != nil {
+		t.Fatalf("ValidateV8Config(migrated) error = %v", errValidate)
+	}
+	var tree map[string]any
+	if errUnmarshal := yaml.Unmarshal(migrated, &tree); errUnmarshal != nil {
+		t.Fatalf("yaml.Unmarshal(migrated) error = %v", errUnmarshal)
+	}
+	serverMap, _ := tree["server"].(map[string]any)
+	kvMap, _ := serverMap["kv-store"].(map[string]any)
+	if kvMap["thought-signature-ttl"] != "720h" {
+		t.Fatalf("migrated server.kv-store.thought-signature-ttl = %#v, want 720h", kvMap["thought-signature-ttl"])
+	}
+
+	// Minimum valid whole-second duration (1s) must be accepted.
+	minYAML := []byte("config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: 1s\n")
+	if errValidate := ValidateV8Config(minYAML); errValidate != nil {
+		t.Fatalf("ValidateV8Config(1s) error = %v", errValidate)
+	}
+	minCfg, errMin := ParseConfigBytes(minYAML)
+	if errMin != nil || minCfg.EffectiveThoughtSignatureTTL() != time.Second {
+		t.Fatalf("ParseConfigBytes(1s) = %v (ttl=%v), want 1s", errMin, minCfg.EffectiveThoughtSignatureTTL())
+	}
+
+	// Invalid, non-positive, and sub-second values must be rejected.
+	for _, raw := range []string{
+		"config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: invalid\n",
+		"config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: 0s\n",
+		"config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: -5m\n",
+		"config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: 500ms\n",
+		"config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: 500us\n",
+		"config-version: 8\nserver:\n  kv-store:\n    thought-signature-ttl: 1500ms\n",
+	} {
+		if errValidate := ValidateV8Config([]byte(raw)); errValidate == nil {
+			t.Fatalf("ValidateV8Config() accepted invalid thought-signature-ttl:\n%s", raw)
+		}
+		if _, errInvalid := ParseConfigBytes([]byte(raw)); errInvalid == nil {
+			t.Fatalf("ParseConfigBytes() accepted invalid thought-signature-ttl:\n%s", raw)
+		}
+	}
+
+	// Nil *Config fallback.
+	var nilCfg *Config
+	if got := nilCfg.EffectiveThoughtSignatureTTL(); got != DefaultThoughtSignatureTTL {
+		t.Fatalf("nilCfg.EffectiveThoughtSignatureTTL() = %v, want %v", got, DefaultThoughtSignatureTTL)
 	}
 }

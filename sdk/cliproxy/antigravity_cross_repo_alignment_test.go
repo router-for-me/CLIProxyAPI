@@ -194,11 +194,11 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 				wantCooldown: false,
 			},
 			{
-				name:         "http_200_null_error_without_scope_sets_cooldown",
+				name:         "http_200_null_error_without_access_token_returns_auth_error",
 				wireStatus:   http.StatusOK,
 				body:         `{"error":null}`,
-				wantStatus:   sdkauth.AntigravityProbeStatusScopeInsufficient,
-				wantCooldown: true,
+				wantStatus:   sdkauth.AntigravityProbeStatusAuthError,
+				wantCooldown: false,
 			},
 			{
 				name:         "http_200_rpc_500_with_scope_text_no_cooldown",
@@ -366,7 +366,7 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 		}
 	})
 
-	t.Run("probeAntigravityAICodeControlPlane ignores typeless scope detail for 19.3 fallback and honors non-2xx wire status over inner RPC code", func(t *testing.T) {
+	t.Run("probeAntigravityAICodeControlPlane ignores typeless scope metadata when caching a bare denial and honors non-2xx wire status over inner RPC code", func(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
 			wireStatus   int
@@ -375,7 +375,7 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 			wantCooldown bool
 		}{
 			{
-				name:         "http_403_permission_denied_with_typeless_scope_detail_falls_back_without_cooldown",
+				name:         "http_403_permission_denied_with_typeless_scope_detail_is_cached_without_scope_cooldown",
 				wireStatus:   http.StatusForbidden,
 				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
 				wantOutcome:  antigravityAICodeProbeBackendPermissionDenied,
@@ -406,7 +406,9 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 				}))
 				t.Cleanup(tokenSrv.Close)
 
+				var configCalls atomic.Int32
 				aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					configCalls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(tc.wireStatus)
 					_, _ = io.WriteString(w, tc.body)
@@ -437,6 +439,13 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 				if gotCooldown := helps.IsAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()); gotCooldown != tc.wantCooldown {
 					t.Fatalf("probeAntigravityAICodeControlPlane(%s) IsAntigravityAICodeScopeCooldown = %v, want %v", tc.name, gotCooldown, tc.wantCooldown)
 				}
+				if tc.wantOutcome == antigravityAICodeProbeBackendPermissionDenied {
+					_, _, _, outcome, _ = svc.probeAntigravityAICodeControlPlane(t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeAuto, "direct", "antigravity/2.36.0")
+					if outcome != antigravityAICodeProbeBackendPermissionDenied || configCalls.Load() != 1 {
+						t.Fatalf("cached control-plane refusal = %v, fetchConfig calls = %d", outcome, configCalls.Load())
+					}
+				}
+
 			})
 		}
 	})
@@ -550,8 +559,8 @@ func TestAntigravityProbeScopeCooldownThenInferenceWarnsOnce(t *testing.T) {
 			t.Fatalf("warning count after SDK probe = %d, want 1", got)
 		}
 
-		// Subsequent inference request hits the already-active scope cooldown and falls back
-		// to v1internal without emitting a duplicate warning.
+		// Subsequent inference request hits the already-active scope cooldown and fails closed
+		// with 403 instead of falling back to v1internal, without emitting a duplicate warning.
 		exec := runtimeexecutor.NewAntigravityExecutor(cfg)
 		_, errExec := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{
 			Model:   "gemini-3-flash",
@@ -560,11 +569,11 @@ func TestAntigravityProbeScopeCooldownThenInferenceWarnsOnce(t *testing.T) {
 			SourceFormat:   sdktranslator.FormatGemini,
 			ResponseFormat: sdktranslator.FormatGemini,
 		})
-		if errExec != nil {
-			t.Fatalf("Execute() error = %v, want fallback to v1internal success", errExec)
+		if errExec == nil || !strings.Contains(errExec.Error(), "upstream AICode scope denied") {
+			t.Fatalf("Execute() error = %v, want AICode scope denied error", errExec)
 		}
-		if ccpaHits.Load() == 0 {
-			t.Fatal("expected fallback request to reach v1internal CCPA server")
+		if ccpaHits.Load() != 0 {
+			t.Fatalf("ccpaHits = %d, want 0 (must not fall back to v1internal)", ccpaHits.Load())
 		}
 		if got := tokenHits.Load(); got != 1 {
 			t.Fatalf("tokenHits after probe + inference = %d, want 1 (inference must hit cooldown)", got)
@@ -643,9 +652,12 @@ func TestAntigravityProbeScopeCooldownThenInferenceWarnsOnce(t *testing.T) {
 			}, cliproxyexecutor.Options{
 				SourceFormat:   sdktranslator.FormatGemini,
 				ResponseFormat: sdktranslator.FormatGemini,
-			}); errExec != nil {
-				t.Fatalf("Execute() #%d error = %v", i+1, errExec)
+			}); errExec == nil || !strings.Contains(errExec.Error(), "upstream AICode scope denied") {
+				t.Fatalf("Execute() #%d error = %v, want AICode scope denied error", i+1, errExec)
 			}
+		}
+		if ccpaHits.Load() != 0 {
+			t.Fatalf("ccpaHits = %d, want 0 (must not fall back to v1internal)", ccpaHits.Load())
 		}
 		if got := tokenHits.Load(); got != 1 {
 			t.Fatalf("tokenHits after probe + two inferences = %d, want 1", got)

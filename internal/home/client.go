@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -93,15 +92,16 @@ func IsAmbiguousDispatchError(err error) bool {
 var errClusterDiscoveryTransport = errors.New("home cluster discovery transport failed")
 
 var (
-	ErrDisabled                           = errors.New("home client disabled")
-	ErrNotConnected                       = errors.New("home not connected")
-	ErrEmptyResponse                      = errors.New("home returned empty response")
-	ErrAuthNotFound                       = errors.New("home auth not found")
-	ErrConfigNotFound                     = errors.New("home config not found")
-	ErrModelsNotFound                     = errors.New("home models not found")
-	ErrPluginSyncUnsupported              = errors.New("home plugin sync is unsupported")
-	ErrDispatchFenced                     = errors.New("home auth dispatch is fenced")
-	ErrAntigravityAICodeScopeInsufficient = errors.New("home: antigravity credential missing auth/aicode scope")
+	ErrDisabled                                 = errors.New("home client disabled")
+	ErrNotConnected                             = errors.New("home not connected")
+	ErrEmptyResponse                            = errors.New("home returned empty response")
+	ErrAuthNotFound                             = errors.New("home auth not found")
+	ErrConfigNotFound                           = errors.New("home config not found")
+	ErrModelsNotFound                           = errors.New("home models not found")
+	ErrPluginSyncUnsupported                    = errors.New("home plugin sync is unsupported")
+	ErrDispatchFenced                           = errors.New("home auth dispatch is fenced")
+	ErrAntigravityAICodeScopeInsufficient       = errors.New("home: antigravity credential missing auth/aicode scope")
+	ErrAntigravityAICodePolicyDenied      error = aicodePolicyDeniedError{}
 	// ErrCompareAndSwapUnsupported reports that this Home predates the CAS command.
 	ErrCompareAndSwapUnsupported = kvstore.ErrCompareAndSwapUnsupported
 )
@@ -196,6 +196,7 @@ type Client struct {
 	releaseReady bool
 
 	schedulerProtocol atomic.Int64
+	copilotDecisions  atomic.Bool
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
 	releaseFenced     atomic.Bool
@@ -914,6 +915,7 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
 		return false
 	}
 	c.releaseReady = false
+	c.copilotDecisions.Store(false)
 	c.homeCfg.Host = host
 	c.homeCfg.Port = node.Port
 	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
@@ -1540,7 +1542,14 @@ func (c *Client) GetRefreshAuth(ctx context.Context, authIndex string, accessTok
 	return raw, nil
 }
 
-const maxHomeAICodeTokenExpiresInSeconds = 24 * 60 * 60
+type aicodePolicyDeniedError struct{}
+
+func (aicodePolicyDeniedError) Error() string {
+	return "home: antigravity aicode token denied by upstream policy"
+}
+func (aicodePolicyDeniedError) StatusCode() int       { return http.StatusForbidden }
+func (aicodePolicyDeniedError) IsRequestScoped() bool { return true }
+func (aicodePolicyDeniedError) IsRequestStop() bool   { return true }
 
 func isUnsupportedAICodeTokenError(errType, errMsg string) bool {
 	if strings.EqualFold(strings.TrimSpace(errType), "unsupported_type") {
@@ -1548,43 +1557,6 @@ func isUnsupportedAICodeTokenError(errType, errMsg string) bool {
 	}
 	lower := strings.ToLower(strings.TrimSpace(errMsg))
 	return strings.Contains(lower, "unsupported type") || strings.Contains(lower, "unsupported_type")
-}
-
-func parseHomeAICodeTokenExpiresIn(node ojson.Result) (int, bool) {
-	if !node.Exists() || node.Type == ojson.Null {
-		return 0, false
-	}
-	var seconds int64
-	switch node.Type {
-	case ojson.Number:
-		raw := strings.TrimSpace(node.Raw)
-		if n, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
-			seconds = n
-		} else if f, errFloat := strconv.ParseFloat(raw, 64); errFloat == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && math.Trunc(f) == f {
-			if f >= float64(maxHomeAICodeTokenExpiresInSeconds) {
-				seconds = maxHomeAICodeTokenExpiresInSeconds
-			} else {
-				seconds = int64(f)
-			}
-		} else {
-			return 0, false
-		}
-	case ojson.String:
-		n, errParse := strconv.ParseInt(strings.TrimSpace(node.Str), 10, 64)
-		if errParse != nil {
-			return 0, false
-		}
-		seconds = n
-	default:
-		return 0, false
-	}
-	if seconds <= 0 {
-		return 0, false
-	}
-	if seconds > maxHomeAICodeTokenExpiresInSeconds {
-		seconds = maxHomeAICodeTokenExpiresInSeconds
-	}
-	return int(seconds), true
 }
 
 func matchHomeAICodeVerifiedBinding(top ojson.Result, field, expected string) bool {
@@ -1681,6 +1653,10 @@ func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, 
 		switch strings.ToLower(errType) {
 		case "scope_insufficient", "unsupported_type":
 			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		case "invalid_aicode_token":
+			return "", 0, antigravity.ErrInvalidAICodeToken
+		case "aicode_policy_denied":
+			return "", 0, ErrAntigravityAICodePolicyDenied
 		case "auth_not_found", "auth_mismatch":
 			return "", 0, ErrAuthNotFound
 		}
@@ -1709,29 +1685,14 @@ func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, 
 	} else if !matchHomeAICodeVerifiedBinding(top, "verified_access_token_sha256", observedAccessTokenSHA256) {
 		return "", 0, ErrAuthNotFound
 	}
-	// Strictly require a single exact https://www.googleapis.com/auth/aicode
-	// scope string, matching Hub 2.36.0 exchangeAICodeAccessToken (0x142d5c040).
-	scopeNode := top.Get("scope")
-	if !scopeNode.Exists() || scopeNode.Type != ojson.String {
-		return "", 0, fmt.Errorf("%w: missing or non-string scope in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
+	token, expires, errGrant := antigravity.ParseAICodeTokenGrant(raw)
+	if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
+		return "", 0, ErrAntigravityAICodeScopeInsufficient
 	}
-	grantedScopes := strings.Fields(strings.TrimSpace(scopeNode.String()))
-	if len(grantedScopes) != 1 || grantedScopes[0] != antigravity.AICodeScope {
-		return "", 0, fmt.Errorf("%w: unexpected scope in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
+	if errGrant != nil {
+		return "", 0, fmt.Errorf("home: %w", errGrant)
 	}
-	tokenNode := top.Get("access_token")
-	if !tokenNode.Exists() || tokenNode.Type != ojson.String {
-		return "", 0, fmt.Errorf("%w: missing access_token in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
-	}
-	token := strings.TrimSpace(tokenNode.String())
-	if token == "" {
-		return "", 0, fmt.Errorf("%w: empty access_token in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
-	}
-	parsedExpires, okExpires := parseHomeAICodeTokenExpiresIn(top.Get("expires_in"))
-	if !okExpires || parsedExpires <= 0 {
-		return "", 0, fmt.Errorf("%w: invalid expires_in in home aicode-token response", ErrAntigravityAICodeScopeInsufficient)
-	}
-	return token, parsedExpires, nil
+	return token, int(min(expires, antigravity.AICodeTokenMaxTTLSeconds)), nil
 }
 
 func (c *Client) LPushUsage(ctx context.Context, payload []byte) error {

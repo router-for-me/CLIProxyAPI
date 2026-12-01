@@ -7,6 +7,7 @@ import (
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -32,6 +33,7 @@ type homeSessionAliasEntry struct {
 	authID            string
 	provider          string
 	crossAccount      bool
+	lcpRouteGrant     string
 }
 
 func (e homeSessionAliasEntry) isVerifiedFor(alias string) bool {
@@ -617,12 +619,14 @@ func isHierarchyParent(primary, fallback string) bool {
 }
 
 type homeDispatchSessionResult struct {
-	sessionID        string
-	parentSessionID  string
-	sessionAliases   []string
-	matchedLCPAuthID string
-	crossAccount     bool
-	keepaliveBound   bool
+	lcpBoundSessionID string
+	sessionID         string
+	parentSessionID   string
+	sessionAliases    []string
+	matchedLCPAuthID  string
+	previousLCPAuthID string
+	crossAccount      bool
+	keepaliveBound    bool
 }
 
 func isRealHomeBoundAuthID(authID string) bool {
@@ -670,16 +674,17 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 	}
 
 	var (
-		matchedLCPAuthID string
-		crossAccount     bool
+		matchedLCPAuthID  string
+		previousLCPAuthID string
+		lcpBoundSessionID string
+		crossAccount      bool
 	)
 	if primary == "" && affinity != nil && affinity.matcher != nil {
-		provider := sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey)
+		provider := homeAffinityProvider(opts)
 		if provider == "" {
-			provider = providerFromSourceFormat(opts.SourceFormat)
+			provider = homeDefaultLCPProvider
 		}
-		provider = canonicalLCPProvider(provider)
-		if opts.Metadata != nil && provider != "" {
+		if opts.Metadata != nil {
 			opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 		}
 		model := sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey)
@@ -713,7 +718,7 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 							return homeDispatchSessionResult{}
 						}
 						latestBinding, okLatest := affinity.matcher.PeekLatestSessionBinding(keepaliveSessionID)
-						if latestBinding.Ambiguous || !okLatest || !isRealHomeBoundAuthID(latestBinding.AuthID) {
+						if latestBinding.Ambiguous || !okLatest || latestBinding.Namespace != namespace || !isRealHomeBoundAuthID(latestBinding.AuthID) {
 							return homeDispatchSessionResult{}
 						}
 						boundAuthID := strings.TrimSpace(latestBinding.AuthID)
@@ -759,16 +764,19 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 							}
 						}
 						return homeDispatchSessionResult{
-							sessionID:        canonical,
-							matchedLCPAuthID: boundAuthID,
-							crossAccount:     resolvedCrossAccount,
-							keepaliveBound:   true,
+							sessionID:         canonical,
+							lcpBoundSessionID: keepaliveSessionID,
+							matchedLCPAuthID:  boundAuthID,
+							crossAccount:      resolvedCrossAccount,
+							keepaliveBound:    true,
 						}
 					}
 
 					if match, okMatch := affinity.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); okMatch {
 						primary = match.SessionID
 						matchedLCPAuthID = match.AuthID
+						previousLCPAuthID = match.PreviousAuthID
+						lcpBoundSessionID = match.BoundSessionID
 						crossAccount = match.CrossAccount
 						if match.ParentSessionID != "" {
 							fallback = match.ParentSessionID
@@ -844,11 +852,16 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 		}
 	}
 
-	if primary == "" {
-		primary, fallback = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
-		if isKeepalive && isContentHashSessionID(primary) {
-			primary = ""
-			fallback = ""
+	if primary == "" && !isKeepalive {
+		primary, fallback = extractImplicitSessionIDs(opts.OriginalRequest, opts.Metadata)
+		if caller := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey); caller != "" {
+			scope := func(id string) string {
+				if id == "" {
+					return ""
+				}
+				return strings.SplitN(id, ":", 2)[0] + ":" + home.HashKeyPart(caller+"\x00"+homeAffinityProvider(opts)+"\x00"+id)
+			}
+			primary, fallback = scope(primary), scope(fallback)
 		}
 		hasAuthoritativeInput = primary != ""
 	}
@@ -858,10 +871,12 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 			sessionAliases = collectHomeDispatchSessionAliases(primary, "", primary, explicitAliases)
 		}
 		return homeDispatchSessionResult{
-			sessionID:        primary,
-			sessionAliases:   sessionAliases,
-			matchedLCPAuthID: matchedLCPAuthID,
-			crossAccount:     crossAccount,
+			sessionID:         primary,
+			sessionAliases:    sessionAliases,
+			matchedLCPAuthID:  matchedLCPAuthID,
+			previousLCPAuthID: previousLCPAuthID,
+			lcpBoundSessionID: lcpBoundSessionID,
+			crossAccount:      crossAccount,
 		}
 	}
 
@@ -1025,12 +1040,51 @@ func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) home
 		sessionAliases = collectHomeDispatchSessionAliases(canonical, parentSessionID, primary, explicitAliases)
 	}
 	return homeDispatchSessionResult{
-		sessionID:        canonical,
-		parentSessionID:  parentSessionID,
-		sessionAliases:   sessionAliases,
-		matchedLCPAuthID: matchedLCPAuthID,
-		crossAccount:     crossAccount,
+		sessionID:         canonical,
+		parentSessionID:   parentSessionID,
+		sessionAliases:    sessionAliases,
+		matchedLCPAuthID:  matchedLCPAuthID,
+		previousLCPAuthID: previousLCPAuthID,
+		lcpBoundSessionID: lcpBoundSessionID,
+		crossAccount:      crossAccount,
 	}
+}
+
+const homeDefaultLCPProvider = "home"
+
+func homeLCPRouteKey(metadata map[string]any, sessionID string) string {
+	caller := sessionMetadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	if caller == "" || sessionID == "" {
+		return ""
+	}
+	return "ctx:v1:home-lcp-route:" + home.HashKeyPart(caller+"\x00"+sessionID)
+}
+
+func homeLCPRouteGrant(auth *Auth) string {
+	if !isAntigravityAuth(auth) {
+		return ""
+	}
+	if registration := strings.TrimSpace(auth.Attributes[AntigravityModelEnumHomeScopeAttribute]); registration != "" {
+		return "home:" + registration
+	}
+	return AntigravityAuthGrantFingerprint(auth)
+}
+
+// A default LCP namespace starts without a route. Once Home returns a
+// credential, only that verified provider/credential may use the session.
+func (c *homeSessionAliasCache) claimLCPRoute(key, provider, authID, grant string, ttl time.Duration, now time.Time) bool {
+	if key == "" || provider == "" || !isRealHomeBoundAuthID(authID) {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureInitializedLocked()
+	if current, ok := c.groupLocked(key, now); ok && (current.provider != provider || current.authID != authID || current.lcpRouteGrant != grant) {
+		return false
+	}
+	c.setGroupLocked(homeSessionAliasEntry{canonical: key, canonicalVerified: true, authID: authID, provider: provider, lcpRouteGrant: grant, expiresAt: now.Add(ttl)})
+	c.enforceLimitLocked(homeSessionAliasSoftLimit)
+	return true
 }
 
 func collectHomeDispatchSessionAliases(canonical, parentSessionID, primary string, explicitAliases []string) []string {
@@ -1113,7 +1167,7 @@ func (m *Manager) recordHomeSessionBinding(result Result) {
 	if result.Error != nil && shouldSkipCredentialCooldown(result.Error) {
 		return
 	}
-	if affinity != nil && (affinity.rebindOnNever || (affinity.rebindOnQuotaOnly && !shouldRebindSessionAffinityOnError(result.Error))) {
+	if affinity != nil && (affinity.rebindNeverForModel(sessionAffinityResultModel(result)) || (affinity.rebindOnQuotaOnly && !shouldRebindSessionAffinityOnError(result.Error))) {
 		return
 	}
 	m.homeSessionAliases.unbindAuth(canonicalHint, primary, aliasFallback, explicitAliases, result.AuthID, now)
@@ -1122,6 +1176,31 @@ func (m *Manager) recordHomeSessionBinding(result Result) {
 func (m *Manager) homeDispatchSessionID(opts cliproxyexecutor.Options) string {
 	sessionID, _ := m.homeDispatchSessionIDs(opts)
 	return sessionID
+}
+
+// A source format is not a provider route: Claude or OpenAI input may be routed
+// to several providers by Home. Unknown routes use a caller-isolated Home
+// namespace and must verify the returned provider and credential.
+func homeAffinityProvider(opts cliproxyexecutor.Options) string {
+	provider := canonicalLCPProvider(sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey))
+	if provider != "" && provider != "home" && provider != "mixed" {
+		return provider
+	}
+	if providerFromSourceFormat(opts.SourceFormat) == "antigravity" {
+		return "antigravity"
+	}
+	return ""
+}
+
+func withHomeAffinityProvider(opts cliproxyexecutor.Options, providers []string) cliproxyexecutor.Options {
+	if len(providers) == 1 {
+		provider := canonicalLCPProvider(providers[0])
+		if provider != "" && provider != "home" && provider != "mixed" {
+			opts.Metadata = cloneRequestMetadata(opts.Metadata)
+			opts.EnsureMetadata()[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
+		}
+	}
+	return opts
 }
 
 func providerFromSourceFormat(format sdktranslator.Format) string {

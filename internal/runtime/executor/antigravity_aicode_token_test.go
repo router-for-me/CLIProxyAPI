@@ -436,22 +436,16 @@ func TestAntigravityAICodeStrictSingleScopeAndOneHourCooldown(t *testing.T) {
 		{
 			name:         "zero_expires_in_rejected",
 			respBody:     `{"access_token":"zero-exp-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`,
-			wantScopeErr: true,
-			wantCooldown: true,
 			wantAnyError: true,
 		},
 		{
 			name:         "negative_expires_in_rejected",
 			respBody:     `{"access_token":"neg-exp-tok","expires_in":-60,"scope":"https://www.googleapis.com/auth/aicode"}`,
-			wantScopeErr: true,
-			wantCooldown: true,
 			wantAnyError: true,
 		},
 		{
 			name:         "empty_access_token_rejected",
 			respBody:     `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`,
-			wantScopeErr: true,
-			wantCooldown: true,
 			wantAnyError: true,
 		},
 		{

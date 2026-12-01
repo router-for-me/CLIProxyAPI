@@ -24,6 +24,7 @@ const (
 	Chat                = "/chat/completions"
 	Messages            = "/v1/messages"
 	Responses           = "/responses"
+	Decisions           = "/v1/decisions"
 	CatalogMaxAge       = 2 * time.Hour
 )
 
@@ -236,8 +237,8 @@ func (c *Catalog) resolve(preset *registry.ModelInfo) (Route, bool) {
 	if c == PresetCatalog {
 		return (Model{ID: preset.ID}).route(preset, true)
 	}
-	model, ok := c.models[preset.ID]
-	if !ok {
+	model, found := c.models[preset.ID]
+	if !found {
 		return Route{}, false
 	}
 	return model.route(preset, false)
@@ -259,6 +260,10 @@ func (c *Catalog) HomeRoute(modelID string, info *registry.ModelInfo) (Route, bo
 		if !ok {
 			return Route{}, false
 		}
+	}
+	// Home has already checked the account's Decisions capability.
+	if endpoint := compatibility[modelID].Endpoint; model.Endpoints == nil && endpoint == Decisions {
+		model.Endpoints = []string{endpoint}
 	}
 	return model.route(&selected, true)
 }
@@ -283,8 +288,34 @@ type Route struct {
 	AnthropicBetas     []string
 }
 
+// AdvertisesDecisions checks the concrete account entry, without compatibility fallbacks.
+func (c *Catalog) AdvertisesDecisions(id string) bool {
+	if c == nil {
+		return false
+	}
+	model, ok := c.models[id]
+	return ok && model.allowsDecisions()
+}
+
+func (m Model) allowsDecisions() bool {
+	return m.ID != "" && !reservedModel(m.ID) && (m.Policy.State == "" || m.Policy.State == "enabled") &&
+		(m.Capabilities.Type == "" || m.Capabilities.Type == "decisions" || m.Capabilities.Type == "chat") &&
+		slices.Contains(m.Endpoints, Decisions)
+}
+
+func IsDecisionsModel(id string) bool {
+	return compatibility[id].Endpoint == Decisions
+}
+
 func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if !m.publicModel() {
+	if m.allowsDecisions() {
+		info.Type, info.OwnedBy, info.Object = Provider, Provider, "model"
+		if m.Name != "" {
+			info.DisplayName = m.Name
+		}
+		return Route{Format: translator.FormatOpenAIDecisions, Endpoint: Decisions, Info: info}, true
+	}
+	if !m.publicModel() || IsDecisionsModel(m.ID) {
 		return Route{}, false
 	}
 	profile := compatibility[m.ID]
@@ -389,6 +420,8 @@ func (m Model) AutoRoute(catalog *Catalog) (Route, bool) {
 			}
 		}
 		m.Endpoints = []string{endpoint}
+	} else if slices.Contains(m.Endpoints, Decisions) {
+		m.Endpoints = slices.DeleteFunc(slices.Clone(m.Endpoints), func(endpoint string) bool { return endpoint == Decisions })
 	}
 	info := registry.LookupStaticModelInfoByChannel(m.ID, Provider)
 	if info == nil {
