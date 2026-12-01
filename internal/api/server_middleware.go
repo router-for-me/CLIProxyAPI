@@ -379,7 +379,7 @@ func (s *Server) exampleAPIKeySafeModeMiddleware() gin.HandlerFunc {
 			s.serveExampleAPIKeyWarningPage(c)
 			return
 		}
-		if !isExampleAPIKeySafeModeProxyPath(path) {
+		if !isExampleAPIKeySafeModeProxyPath(path) && !s.isPluginDataPlaneRoute(c.Request.Method, path) {
 			c.Next()
 			return
 		}
@@ -408,6 +408,16 @@ func (s *Server) serveExampleAPIKeyWarningPage(c *gin.Context) {
 	}
 	c.String(http.StatusOK, safemode.ExampleAPIKeyWarningPageHTML(keys, exampleAPIKeyManagementURL))
 	c.Abort()
+}
+
+// isPluginDataPlaneRoute reports whether an active plugin owns this exact
+// route. Example-key safe mode blocks plugin routes too: they can live
+// outside the built-in proxy prefixes but still forward to upstreams.
+func (s *Server) isPluginDataPlaneRoute(method, path string) bool {
+	if s == nil || s.dataPlaneRouteMatch == nil {
+		return false
+	}
+	return s.dataPlaneRouteMatch(method, path)
 }
 
 func isExampleAPIKeySafeModeProxyPath(path string) bool {

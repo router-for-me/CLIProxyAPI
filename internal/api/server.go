@@ -94,6 +94,9 @@ type Server struct {
 
 	// pluginHost owns dynamic plugin Management API route dispatch.
 	pluginHost *pluginhost.Host
+	// dataPlaneRouteMatch reports whether an active plugin owns the exact
+	// method+path. Safe mode must block those routes as well.
+	dataPlaneRouteMatch func(method, path string) bool
 
 	// interceptorHost is the resolved PluginInterceptorHost installed on request
 	// handlers. When a caller provides their own host via
@@ -180,6 +183,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		envManagementSecret:          envManagementSecret,
 		wsRoutes:                     make(map[string]struct{}),
 		pluginHost:                   optionState.pluginHost,
+		dataPlaneRouteMatch:          optionState.pluginHost.HasDataPlaneRoute,
 		exampleAPIKeySafeModeEnabled: optionState.exampleAPIKeySafeMode,
 	}
 
