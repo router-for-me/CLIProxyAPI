@@ -65,6 +65,11 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 		helps.RecordAPIResponseError(ctx, e.cfg, failure)
 		return cliproxyexecutor.Response{}, failure
 	}
+	if prepared.route.Format == sdktranslator.FormatOpenAIDecisions {
+		// Copilot reports the underlying chat model. Attribute usage to the selected Decisions model.
+		reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+		return cliproxyexecutor.Response{Payload: body, Headers: resp.Header.Clone()}, nil
+	}
 	format := cliproxyexecutor.ResponseFormatOrSource(opts)
 	var state any
 	translatedBody := body

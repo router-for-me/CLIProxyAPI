@@ -737,7 +737,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 				continue
 			}
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allows(candidate, model) {
 			continue
 		}
 		if weightedSelection && authWeight(candidate) <= 0 {

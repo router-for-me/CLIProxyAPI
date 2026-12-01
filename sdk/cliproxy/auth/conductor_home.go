@@ -28,6 +28,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -417,6 +418,7 @@ func (m *Manager) SetHomePluginExecutorResolver(resolver HomePluginExecutorResol
 }
 
 type homeDispatchModelInfo struct {
+	CopilotEndpoint            string                       `json:"copilot_endpoint,omitempty"`
 	ID                         string                       `json:"id"`
 	Type                       string                       `json:"type,omitempty"`
 	InputTokenLimit            int                          `json:"inputTokenLimit,omitempty"`
@@ -435,6 +437,7 @@ func (m *homeDispatchModelInfo) registryModelInfo() *registry.ModelInfo {
 	}
 	return &registry.ModelInfo{
 		ID:                         strings.TrimSpace(m.ID),
+		CopilotEndpoint:            m.CopilotEndpoint,
 		Type:                       strings.TrimSpace(m.Type),
 		InputTokenLimit:            m.InputTokenLimit,
 		OutputTokenLimit:           m.OutputTokenLimit,
@@ -1207,6 +1210,12 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			return nil, &Error{Code: "auth_not_found", Message: "pinned auth is unavailable in the current retry round", HTTPStatus: http.StatusServiceUnavailable}
 		}
 	}
+	if opts.SourceFormat == translator.FormatOpenAIDecisions {
+		capabilities, ok := client.(interface{ SupportsCopilotDecisions() bool })
+		if !ok || !capabilities.SupportsCopilotDecisions() {
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home does not support Copilot Decisions scheduling. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
+		}
+	}
 	pending, errBegin := registry.BeginDispatch()
 	if errBegin != nil {
 		return nil, &Error{Code: "home_unavailable", Message: "home execution registry unavailable", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
@@ -1296,7 +1305,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		traceID = coreusage.TraceIDFromContext(ctx)
 	}
 	ctx = home.WithSchedulerContext(ctx, home.SchedulerContext{
-		Stream: opts.Stream, RequestID: requestID, TraceID: traceID,
+		EntryProtocol: opts.SourceFormat.String(), Stream: opts.Stream, RequestID: requestID, TraceID: traceID,
 		ExecutionSessionID: homeExecutionSessionIDFromMetadata(opts.Metadata),
 		RequestedModel:     stringMetadataValue(opts.Metadata, cliproxyexecutor.RequestedModelMetadataKey),
 	})
@@ -1474,6 +1483,13 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		auth.CopilotCatalog = dispatch.CopilotCatalog.Restore(auth.ID, base, thinking.ParseSuffix(observedModel).ModelName, time.Now())
 		if auth.CopilotCatalog == nil {
 			auth.CopilotCatalog = copilot.UnavailableCatalog
+		}
+	}
+	if opts.SourceFormat == translator.FormatOpenAIDecisions {
+		info := dispatch.ModelInfo
+		if logicalProvider != copilot.Provider || info == nil || info.CopilotEndpoint != copilot.Decisions || info.ID != canonicalModelKey(dispatch.Model) {
+			endScope()
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home did not confirm /v1/decisions for the selected Copilot account and model. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
 		}
 	}
 	executorKey := executorKeyFromAuth(&auth)
@@ -1683,7 +1699,7 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
 			continue
 		}
-		if !eligibility.allows(auth) {
+		if !eligibility.allows(auth, selectionModel) {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
