@@ -327,7 +327,7 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		}
 		assertContinuityRejected(t, "ensureAccessTokenWithOptions(shared project_id replacement)", errEnsure)
 
-		// Defense-in-depth: rebindAntigravitySignatureGrantAfterHomeRefresh also isolates distinct accounts.
+		// Distinct accounts sharing the project remain isolated.
 		accountB := &cliproxyauth.Auth{
 			ID:       "ag-home-shared-proj",
 			Provider: "antigravity",
@@ -338,7 +338,7 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 				"expired":      future,
 			},
 		}
-		rebindAntigravitySignatureGrantAfterHomeRefresh(accountA, accountB)
+		assertContinuityRejected(t, "verify shared project_id", verifyAntigravityHomeRefreshContinuity(antigravityHomeGrantScope(accountA), cliproxyauth.AccessTokenSHA256(accountA), accountB))
 		scopeB := antigravitySignatureCacheScope(accountB)
 		if scopeB == scopeA {
 			t.Fatalf("shared project_id without account identity reused signature scope: %q", scopeB)
@@ -383,24 +383,22 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		}
 		assertContinuityRejected(t, "ensureAccessTokenWithOptions(different email)", errEnsure)
 
-		// Defense-in-depth: rebind helper itself isolates different refresh_token and different email.
+		// The candidate credentials also derive distinct signature scopes.
 		diffRT := &cliproxyauth.Auth{
 			ID:       "ag-home-replaced",
 			Provider: "antigravity",
 			Metadata: map[string]any{"access_token": "at-new", "refresh_token": "rt-account-b", "project_id": "proj-a", "email": "a@example.com"},
 		}
-		rebindAntigravitySignatureGrantAfterHomeRefresh(preAuth, diffRT)
 		if gotScope := antigravitySignatureCacheScope(diffRT); gotScope == scopeBefore {
-			t.Fatalf("rebind leaked signature scope across different refresh_token: %q", gotScope)
+			t.Fatalf("candidate reused prior signature scope across different refresh_token: %q", gotScope)
 		}
 		diffEmail := &cliproxyauth.Auth{
 			ID:       "ag-home-replaced",
 			Provider: "antigravity",
 			Metadata: map[string]any{"access_token": "at-new-2", "project_id": "proj-a", "email": "b@example.com"},
 		}
-		rebindAntigravitySignatureGrantAfterHomeRefresh(preAuth, diffEmail)
 		if gotScope := antigravitySignatureCacheScope(diffEmail); gotScope == scopeBefore {
-			t.Fatalf("rebind leaked signature scope across different email: %q", gotScope)
+			t.Fatalf("candidate reused prior signature scope across different email: %q", gotScope)
 		}
 	})
 
@@ -441,7 +439,7 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		}
 		assertContinuityRejected(t, "Refresh(swapped authoritative grant)", errSwap)
 
-		// Defense-in-depth: rebind helper preserves an authoritative bound grant on next without overwriting.
+		// An unrelated authoritative grant derives a distinct scope.
 		newAccountAuth := &cliproxyauth.Auth{
 			ID:       "ag-home-authoritative",
 			Provider: "antigravity",
@@ -451,10 +449,6 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 				antigravitySignatureGrantScopeMetadataKey:   "grant:home-new-account",
 				antigravitySignatureGrantBindingMetadataKey: newBinding,
 			},
-		}
-		rebindAntigravitySignatureGrantAfterHomeRefresh(preAuth, newAccountAuth)
-		if got := newAccountAuth.Metadata[antigravitySignatureGrantScopeMetadataKey]; got != "grant:home-new-account" {
-			t.Fatalf("rebind overwrote authoritative Home grant = %v, want grant:home-new-account", got)
 		}
 		if antigravitySignatureCacheScope(newAccountAuth) == antigravitySignatureCacheScope(preAuth) {
 			t.Fatal("authoritative Home grant change reused previous scope")

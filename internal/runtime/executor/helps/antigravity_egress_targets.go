@@ -13,26 +13,12 @@ import (
 // AntigravityDailyBaseURL is the default v1internal (CCPA) base URL.
 const AntigravityDailyBaseURL = "https://daily-cloudcode-pa.googleapis.com"
 
-// CustomAntigravityBaseURL returns the credential's custom base_url (attributes
-// first, then metadata) without a trailing slash, or "" when none is set.
+// CustomAntigravityBaseURL returns the credential's trusted non-AICode custom
+// base URL that v1internal requests use, or "" when none is configured. It
+// delegates to the same resolver the model catalog uses so the executor and the
+// egress diagnostics follow one definition.
 func CustomAntigravityBaseURL(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
-			return strings.TrimSuffix(v, "/")
-		}
-	}
-	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["base_url"].(string); ok {
-			v = strings.TrimSpace(v)
-			if v != "" {
-				return strings.TrimSuffix(v, "/")
-			}
-		}
-	}
-	return ""
+	return cliproxyauth.AntigravityAdminModelBaseURL(auth)
 }
 
 // AntigravityAICodeEndpointMode returns the effective upstream protocol mode:

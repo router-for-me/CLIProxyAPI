@@ -1255,8 +1255,8 @@ func ValidateV8Config(data []byte) error {
 	if errModels := cfg.Models.Validate(); errModels != nil {
 		return errModels
 	}
-	if errValidateMode := ValidateAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); errValidateMode != nil {
-		return errValidateMode
+	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
+		return errAntigravity
 	}
 	return nil
 }

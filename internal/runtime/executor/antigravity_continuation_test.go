@@ -21,6 +21,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -3089,5 +3090,643 @@ func TestAntigravityLazyProjectDiscoveryCachesPaidTierPerCredential(t *testing.T
 	}
 	if passBCount.Load() != 2 {
 		t.Fatalf("authB loadCodeAssist passes = %d, want 2", passBCount.Load())
+	}
+}
+
+type failingAfterPrefixReadCloser struct {
+	prefix *strings.Reader
+	err    error
+}
+
+func (r *failingAfterPrefixReadCloser) Read(p []byte) (int, error) {
+	if r.prefix != nil && r.prefix.Len() > 0 {
+		return r.prefix.Read(p)
+	}
+	return 0, r.err
+}
+
+func (r *failingAfterPrefixReadCloser) Close() error {
+	return nil
+}
+
+func TestAntigravityStreamContinuationLeg2RefusesRetryAfterObservedPayload_NEW02(t *testing.T) {
+	const model = "gemini-3.7-flash"
+	leg1SSE := "data: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"leg1 "}]},"finishReason":"CONTINUATION","continuationToken":"tok-new02"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":5,"totalTokenCount":55}}}` + "\n\n"
+	// Non-error JSON frame with empty parts (mutates streamUsage/replayAccumulator
+	// without emitting a downstream client chunk, keeping legEmittedToClient=false).
+	leg2MetaSSE := "data: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[]}}],"usageMetadata":{"candidatesTokenCount":7,"totalTokenCount":7}}}` + "\n\n"
+	retryableInBandErr := "data: " + `{"error":{"code":503,"status":"UNAVAILABLE","message":"PREFILL_QUEUE_OVERLOADED"}}` + "\n\n"
+	leg2SuccessSSE := "data: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"leg2 ok"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":9,"totalTokenCount":9}}}` + "\n\n"
+
+	t.Run("in_band_error_after_non_error_payload_on_leg2_does_not_retry", func(t *testing.T) {
+		installFakeTPUSleeper(t, nil)
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if n == 1 {
+				_, _ = io.WriteString(w, leg1SSE)
+				return
+			}
+			_, _ = io.WriteString(w, leg2MetaSSE+retryableInBandErr)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new02-inband-after-payload", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+		streamRes, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3.7-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		var gotErr error
+		for chunk := range streamRes.Chunks {
+			if chunk.Err != nil {
+				gotErr = chunk.Err
+			}
+		}
+		if gotErr == nil {
+			t.Fatal("expected stream error on leg 2 in-band error after observed payload, got nil")
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2 (no leg-2 retry after observed payload)", got)
+		}
+	})
+
+	t.Run("scanner_err_after_non_error_payload_on_leg2_does_not_retry", func(t *testing.T) {
+		installFakeTPUSleeper(t, nil)
+		var reqCount atomic.Int32
+		rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			if n == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(leg1SSE)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body: &failingAfterPrefixReadCloser{
+					prefix: strings.NewReader(leg2MetaSSE),
+					err:    errors.New("PREFILL_QUEUE_OVERLOADED"),
+				},
+			}, nil
+		})
+		auth := newIssue7882Auth("new02-scanner-after-payload", "https://example.com")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
+		exec := NewAntigravityExecutor(&config.Config{})
+		streamRes, errStream := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3.7-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		for range streamRes.Chunks {
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2 (no leg-2 retry after observed payload on scanner.Err)", got)
+		}
+	})
+
+	t.Run("first_frame_in_band_error_on_leg2_before_any_payload_still_retries", func(t *testing.T) {
+		installFakeTPUSleeper(t, nil)
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			switch n {
+			case 1:
+				_, _ = io.WriteString(w, leg1SSE)
+			case 2:
+				_, _ = io.WriteString(w, retryableInBandErr)
+			default:
+				_, _ = io.WriteString(w, leg2SuccessSSE)
+			}
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new02-inband-first-frame", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+		streamRes, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3.7-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		var out strings.Builder
+		for chunk := range streamRes.Chunks {
+			if chunk.Err != nil {
+				t.Fatalf("unexpected chunk error after leg-2 first-frame retry: %v", chunk.Err)
+			}
+			out.Write(chunk.Payload)
+		}
+		if got := reqCount.Load(); got != 3 {
+			t.Fatalf("upstream requests = %d, want 3 (leg 1 + leg 2 retry + leg 2 success)", got)
+		}
+		if !strings.Contains(out.String(), "leg2 ok") {
+			t.Fatalf("expected leg2 ok in output, got: %s", out.String())
+		}
+	})
+}
+
+func TestAntigravityUnaryExecuteContinuation(t *testing.T) {
+	const model = "gemini-3-flash"
+
+	t.Run("non_native_openai_follows_multi_leg_continuation_and_aggregates_usage", func(t *testing.T) {
+		var reqCount atomic.Int32
+		var leg1ReqID string
+		var leg2ReqID string
+		var leg2Path string
+		var leg2ContToken string
+		var leg2HasContents bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				leg1ReqID = ojson.GetBytesNoCopy(body, "requestId").String()
+				_, _ = io.WriteString(w, `{"response":{"responseId":"resp-unary-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"Hello "}]},"finishReason":"CONTINUATION","continuationToken":"tok-unary-leg-2","safetyRatings":[{"category":"HARM_CATEGORY_HATE_SPEECH","probability":"NEGLIGIBLE"}]}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14}}}`)
+				return
+			}
+			leg2Path = r.URL.Path
+			leg2ReqID = ojson.GetBytesNoCopy(body, "requestId").String()
+			leg2ContToken = ojson.GetBytesNoCopy(body, "request.continuationToken").String()
+			leg2HasContents = ojson.GetBytesNoCopy(body, "request.contents").Exists()
+			_, _ = io.WriteString(w, `{"response":{"responseId":"resp-unary-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"world!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"totalTokenCount":16}}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new01-unary-openai-cont", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"say hello world"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2", got)
+		}
+		if leg2Path != antigravityGeneratePath {
+			t.Fatalf("leg 2 path = %q, want %q", leg2Path, antigravityGeneratePath)
+		}
+		if leg2ContToken != "tok-unary-leg-2" {
+			t.Fatalf("leg 2 continuationToken = %q, want tok-unary-leg-2", leg2ContToken)
+		}
+		if !leg2HasContents {
+			t.Fatal("leg 2 continuation request missing request.contents")
+		}
+		if leg1ReqID == "" || leg2ReqID == "" || leg1ReqID == leg2ReqID {
+			t.Fatalf("expected distinct fresh requestId on leg 2: leg1=%q leg2=%q", leg1ReqID, leg2ReqID)
+		}
+		content := ojson.GetBytesNoCopy(resp.Payload, "choices.0.message.content").String()
+		if content != "Hello world!" {
+			t.Fatalf("choices[0].message.content = %q, want %q (payload=%s)", content, "Hello world!", resp.Payload)
+		}
+		finishReason := ojson.GetBytesNoCopy(resp.Payload, "choices.0.finish_reason").String()
+		if finishReason != "stop" {
+			t.Fatalf("choices[0].finish_reason = %q, want stop", finishReason)
+		}
+		if compToks := ojson.GetBytesNoCopy(resp.Payload, "usage.completion_tokens").Int(); compToks != 10 {
+			t.Fatalf("usage.completion_tokens = %d, want 10 (4+6 aggregated across legs)", compToks)
+		}
+	})
+
+	t.Run("native_antigravity_passthrough_returns_leg1_continuation_untouched", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-native-unary-99"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new01-unary-native-passthrough", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+			Stream:         false,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Fatalf("upstream requests = %d, want 1 (native passthrough must not auto-continue)", got)
+		}
+		tok, sawCont := helps.ExtractAntigravityContinuationToken(resp.Payload)
+		if !sawCont || tok != "tok-native-unary-99" {
+			t.Fatalf("native response continuation = (%q, %v), want (tok-native-unary-99, true); payload=%s", tok, sawCont, resp.Payload)
+		}
+		callerScope := cliproxysession.AntigravityContinuationCallerScope("", nil, nil)
+		if authID, ok, errLookup := cliproxysession.AntigravityContinuationAuth(context.Background(), callerScope, "tok-native-unary-99"); errLookup != nil || !ok || authID != auth.ID {
+			t.Fatalf("AntigravityContinuationAuth() = (%q, %v, %v), want (%q, true, nil)", authID, ok, errLookup, auth.ID)
+		}
+	})
+
+	t.Run("non_native_leg2_budget_exhausted_converts_to_synthetic_max_tokens", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"response":{"responseId":"resp-budget-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"partial unary text"}]},"finishReason":"CONTINUATION","continuationToken":"tok-unary-budget-1"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5,"totalTokenCount":17}}}`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted"}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new01-unary-budget-exhausted", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"long output"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v, want synthetic MAX_TOKENS success", errExec)
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2", got)
+		}
+		if content := ojson.GetBytesNoCopy(resp.Payload, "choices.0.message.content").String(); content != "partial unary text" {
+			t.Fatalf("choices[0].message.content = %q, want %q", content, "partial unary text")
+		}
+		if finishReason := ojson.GetBytesNoCopy(resp.Payload, "choices.0.finish_reason").String(); finishReason != "length" {
+			t.Fatalf("choices[0].finish_reason = %q, want length (MAX_TOKENS)", finishReason)
+		}
+	})
+
+	t.Run("non_native_continuation_without_token_returns_502", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]},"finishReason":"CONTINUATION"}]}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new01-unary-missing-tok", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec == nil {
+			t.Fatal("Execute() error = nil, want 502 error when CONTINUATION omits continuationToken")
+		}
+		var se statusErr
+		if !errors.As(errExec, &se) || se.code != http.StatusBadGateway {
+			t.Fatalf("Execute() error = %#v, want 502 statusErr", errExec)
+		}
+	})
+
+	t.Run("buildContinuationV1InternalRequest_honors_fallbackStream_path", func(t *testing.T) {
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth("new01-unary-ccpa-path", "https://daily-cloudcode-pa.googleapis.com")
+		baseDoc := ojson.NewDoc([]byte(`{"project":"proj-1","model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`))
+
+		for _, tc := range []struct {
+			name     string
+			stream   bool
+			wantPath string
+		}{
+			{name: "unary_generateContent", stream: false, wantPath: antigravityGeneratePath},
+			{name: "stream_streamGenerateContent", stream: true, wantPath: antigravityStreamPath},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				built := antigravityBuiltRequest{
+					fallbackBaseURL:         "https://daily-cloudcode-pa.googleapis.com",
+					fallbackToken:           "ccpa-access-tok",
+					fallbackUnfinalizedBase: baseDoc.Bytes(),
+					fallbackStream:          tc.stream,
+				}
+				httpReq, _, _, errCont := exec.buildContinuationV1InternalRequest(
+					context.Background(),
+					auth,
+					built,
+					baseDoc,
+					"cont-tok-path-check",
+					model,
+				)
+				if errCont != nil {
+					t.Fatalf("buildContinuationV1InternalRequest() error = %v", errCont)
+				}
+				if httpReq == nil || httpReq.URL == nil || httpReq.URL.Path != tc.wantPath {
+					t.Fatalf("httpReq.URL.Path = %q, want %q", httpReq.URL.Path, tc.wantPath)
+				}
+			})
+		}
+	})
+
+	t.Run("cumulative_byte_budget_fails_502_when_sum_of_legal_legs_exceeds_cap", func(t *testing.T) {
+		leg1Body := `{"response":{"responseId":"resp-cap-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"` + strings.Repeat("a", 80) + `"}]},"finishReason":"CONTINUATION","continuationToken":"tok-cap-leg-2"}]}}`
+		leg2Body := `{"response":{"responseId":"resp-cap-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"` + strings.Repeat("b", 80) + `"}]},"finishReason":"STOP"}]}}`
+		maxIndividual := max(len(leg1Body), len(leg2Body))
+		// Cap is strictly larger than each individual leg, yet strictly smaller than leg1 + leg2.
+		testCap := int64(maxIndividual + 32)
+		if int64(len(leg1Body)+len(leg2Body)) <= testCap {
+			t.Fatalf("test fixture invalid: len(leg1)=%d len(leg2)=%d cap=%d", len(leg1Body), len(leg2Body), testCap)
+		}
+
+		prevCap := antigravityUnaryMaxTotalResponseBytes
+		antigravityUnaryMaxTotalResponseBytes = testCap
+		t.Cleanup(func() {
+			antigravityUnaryMaxTotalResponseBytes = prevCap
+		})
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, leg1Body)
+				return
+			}
+			_, _ = io.WriteString(w, leg2Body)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("new01-unary-cum-cap", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"cap test"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec == nil {
+			t.Fatal("Execute() error = nil, want 502 error when cumulative continuation bytes exceed cap")
+		}
+		var se statusErr
+		if !errors.As(errExec, &se) || se.code != http.StatusBadGateway {
+			t.Fatalf("Execute() error = %#v, want 502 statusErr", errExec)
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2", got)
+		}
+	})
+
+	t.Run("leg2_http_200_empty_or_malformed_body_returns_502_instead_of_truncating", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			leg2Body string
+		}{
+			{name: "empty_body", leg2Body: ""},
+			{name: "malformed_json", leg2Body: `{"response":{"candidates":[{"content":{"role":"model"`},
+			{name: "missing_candidates", leg2Body: `{"response":{}}`},
+			{name: "empty_candidate_object", leg2Body: `{"response":{"candidates":[{}]}}`},
+			{name: "empty_parts_without_finish_reason", leg2Body: `{"response":{"candidates":[{"content":{"role":"model","parts":[]}}]}}`},
+			{name: "null_first_candidate_with_valid_second", leg2Body: `{"response":{"candidates":[null,{"finishReason":"STOP"}]}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var reqCount atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					n := reqCount.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					if n == 1 {
+						_, _ = io.WriteString(w, `{"response":{"responseId":"resp-bad-leg2","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"partial leg1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-bad-leg2"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14}}}`)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, tc.leg2Body)
+				}))
+				defer srv.Close()
+
+				auth := newIssue7882Auth("new01-unary-bad-leg2-"+tc.name, srv.URL)
+				t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+				exec := NewAntigravityExecutor(&config.Config{})
+
+				_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+					Model:   model,
+					Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"}]}`),
+				}, cliproxyexecutor.Options{
+					SourceFormat:   sdktranslator.FormatOpenAI,
+					ResponseFormat: sdktranslator.FormatOpenAI,
+					Stream:         false,
+				})
+				if errExec == nil {
+					t.Fatalf("Execute() error = nil for %s, want 502 error", tc.name)
+				}
+				var se statusErr
+				if !errors.As(errExec, &se) || se.code != http.StatusBadGateway {
+					t.Fatalf("Execute() error = %#v, want 502 statusErr", errExec)
+				}
+				if got := reqCount.Load(); got != 2 {
+					t.Fatalf("upstream requests = %d, want 2", got)
+				}
+			})
+		}
+	})
+
+	t.Run("leg2_missing_continuation_token_publishes_accumulated_leg1_plus_leg2_usage", func(t *testing.T) {
+		const authID = "new01-unary-leg2-missing-tok-usage"
+		plugin := &captureAntigravityUnaryUsagePlugin{
+			authID:  authID,
+			records: make(chan usage.Record, 4),
+		}
+		usage.RegisterPlugin(plugin)
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"response":{"responseId":"resp-miss-tok","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"leg1 "}]},"finishReason":"CONTINUATION","continuationToken":"tok-miss-leg2"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14}}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"response":{"responseId":"resp-miss-tok","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"leg2"}]},"finishReason":"CONTINUATION"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"totalTokenCount":16}}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth(authID, srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"missing token leg2"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec == nil {
+			t.Fatal("Execute() error = nil, want 502 error")
+		}
+		var se statusErr
+		if !errors.As(errExec, &se) || se.code != http.StatusBadGateway {
+			t.Fatalf("Execute() error = %#v, want 502 statusErr", errExec)
+		}
+
+		select {
+		case rec := <-plugin.records:
+			if !rec.Failed {
+				t.Fatalf("usage record Failed = false, want true")
+			}
+			if rec.Detail.InputTokens != 10 {
+				t.Fatalf("usage Detail.InputTokens = %d, want 10", rec.Detail.InputTokens)
+			}
+			if rec.Detail.OutputTokens != 10 {
+				t.Fatalf("usage Detail.OutputTokens = %d, want 10 (leg1 4 + leg2 6)", rec.Detail.OutputTokens)
+			}
+			if rec.Detail.TotalTokens != 20 {
+				t.Fatalf("usage Detail.TotalTokens = %d, want 20 (10 + 10)", rec.Detail.TotalTokens)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for published failure usage record")
+		}
+	})
+
+	t.Run("convertStreamChunksToNonStream_preserves_citation_safety_grounding_and_logprobs_across_legs", func(t *testing.T) {
+		exec := &AntigravityExecutor{}
+		chunks := [][]byte{
+			[]byte(`{"response":{"responseId":"resp-meta-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"First "}]},"citationMetadata":{"citationSources":[{"startIndex":0,"endIndex":6,"uri":"https://example.com/source"}]},"safetyRatings":[{"category":"HARM_CATEGORY_HATE_SPEECH","probability":"NEGLIGIBLE"}],"groundingMetadata":{"webSearchQueries":["antigravity"]},"logprobsResult":{"chosenCandidates":[{"token":"First","logProbability":-0.1}]}}]}}`),
+			[]byte(`{"response":{"responseId":"resp-meta-1","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"Second"}]},"finishReason":"STOP","safetyRatings":[],"groundingMetadata":{}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4,"totalTokenCount":12}}}`),
+		}
+
+		merged := exec.convertStreamChunksToNonStream(chunks)
+		if got := ojson.GetBytesNoCopy(merged, "response.candidates.0.citationMetadata.citationSources.0.uri").String(); got != "https://example.com/source" {
+			t.Fatalf("citationMetadata lost across legs: got %q (merged=%s)", got, merged)
+		}
+		if got := ojson.GetBytesNoCopy(merged, "response.candidates.0.safetyRatings.0.category").String(); got != "HARM_CATEGORY_HATE_SPEECH" {
+			t.Fatalf("safetyRatings overwritten by empty leg2 array: got %q (merged=%s)", got, merged)
+		}
+		if got := ojson.GetBytesNoCopy(merged, "response.candidates.0.groundingMetadata.webSearchQueries.0").String(); got != "antigravity" {
+			t.Fatalf("groundingMetadata overwritten by empty leg2 object: got %q (merged=%s)", got, merged)
+		}
+		if got := ojson.GetBytesNoCopy(merged, "response.candidates.0.logprobsResult.chosenCandidates.0.token").String(); got != "First" {
+			t.Fatalf("logprobsResult lost across legs: got %q (merged=%s)", got, merged)
+		}
+	})
+
+	t.Run("validateAntigravityUnaryContinuationLegPayload_distinguishes_finish_only_from_empty_candidate", func(t *testing.T) {
+		if errEmpty := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":[{}]}}`)); errEmpty == nil {
+			t.Fatal("expected 502 error for empty candidate object, got nil")
+		} else {
+			var se statusErr
+			if !errors.As(errEmpty, &se) || se.code != http.StatusBadGateway {
+				t.Fatalf("empty candidate error = %#v, want 502 statusErr", errEmpty)
+			}
+		}
+		if errFinish := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":[{"finishReason":"STOP"}]}}`)); errFinish != nil {
+			t.Fatalf("expected finish-only camelCase candidate to be valid, got %v", errFinish)
+		}
+		if errFinishSnake := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":[{"finish_reason":"STOP"}]}}`)); errFinishSnake != nil {
+			t.Fatalf("expected finish-only snake_case candidate to be valid, got %v", errFinishSnake)
+		}
+		if errNullFirst := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":[null,{"finishReason":"STOP"}]}}`)); errNullFirst == nil {
+			t.Fatal("expected 502 error when candidates[0] is null even if candidates[1] has finishReason, got nil")
+		} else {
+			var se statusErr
+			if !errors.As(errNullFirst, &se) || se.code != http.StatusBadGateway {
+				t.Fatalf("null candidates[0] error = %#v, want 502 statusErr", errNullFirst)
+			}
+		}
+	})
+
+	t.Run("convertStreamChunksToNonStream_merges_citationMetadata_arrays_across_legs", func(t *testing.T) {
+		exec := &AntigravityExecutor{}
+		chunks := [][]byte{
+			[]byte(`{"response":{"responseId":"resp-cite-merge","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"Leg 1 "}]},"citationMetadata":{"citations":[{"startIndex":0,"endIndex":6,"uri":"https://example.com/a","title":"Citation A"}],"citationSources":[{"startIndex":0,"endIndex":6,"uri":"https://example.com/src-a"}]}}]}}`),
+			[]byte(`{"response":{"responseId":"resp-cite-merge","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"Leg 2"}]},"finishReason":"STOP","citationMetadata":{"citations":[{"startIndex":0,"endIndex":6,"uri":"https://example.com/a","title":"Citation A"},{"startIndex":6,"endIndex":11,"uri":"https://example.com/b","title":"Citation B"}],"citationSources":[{"startIndex":6,"endIndex":11,"uri":"https://example.com/src-b"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":6,"totalTokenCount":14}}}`),
+		}
+
+		merged := exec.convertStreamChunksToNonStream(chunks)
+		citations := ojson.GetBytesNoCopy(merged, "response.candidates.0.citationMetadata.citations")
+		if got := citations.Get("0.uri").String(); got != "https://example.com/a" {
+			t.Fatalf("citations[0].uri = %q, want https://example.com/a (merged=%s)", got, merged)
+		}
+		if got := citations.Get("1.uri").String(); got != "https://example.com/b" {
+			t.Fatalf("citations[1].uri = %q, want https://example.com/b (merged=%s)", got, merged)
+		}
+		if citations.Get("2").Exists() {
+			t.Fatalf("expected duplicate citation A to be deduplicated, got extra element: %s", citations.Raw)
+		}
+
+		sources := ojson.GetBytesNoCopy(merged, "response.candidates.0.citationMetadata.citationSources")
+		if got := sources.Get("0.uri").String(); got != "https://example.com/src-a" {
+			t.Fatalf("citationSources[0].uri = %q, want https://example.com/src-a (merged=%s)", got, merged)
+		}
+		if got := sources.Get("1.uri").String(); got != "https://example.com/src-b" {
+			t.Fatalf("citationSources[1].uri = %q, want https://example.com/src-b (merged=%s)", got, merged)
+		}
+		if sources.Get("2").Exists() {
+			t.Fatalf("unexpected third citationSource: %s", sources.Raw)
+		}
+	})
+}
+
+type captureAntigravityUnaryUsagePlugin struct {
+	authID  string
+	records chan usage.Record
+}
+
+func (p *captureAntigravityUnaryUsagePlugin) HandleUsage(_ context.Context, record usage.Record) {
+	if p == nil || record.AuthID != p.authID {
+		return
+	}
+	select {
+	case p.records <- record:
+	default:
 	}
 }

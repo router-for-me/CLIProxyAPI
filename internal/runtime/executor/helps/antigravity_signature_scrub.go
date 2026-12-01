@@ -174,8 +174,8 @@ func ScrubForeignAntigravityThoughtSignaturesDoc(doc *ojson.Doc) {
 //     the first functionCall of each group when no valid/owned signature remains.
 //   - Claude targets drop thought:true blocks whose signature is not owned by scope,
 //     strip foreign signature fields from non-thinking parts (dropping empty-text
-//     signature carriers and emptied model turns), and never inject Gemini's
-//     skip_thought_signature_validator sentinel.
+//     signature carriers and emptied model turns, then merging any resulting adjacent
+//     user turns), and never inject Gemini's skip_thought_signature_validator sentinel.
 //
 // When forceFailover is false (normal requests without explicit failover metadata),
 // doc is left untouched unless at least one incoming signature is known to belong to
@@ -299,17 +299,149 @@ func scrubAntigravityContentsArrayDoc(ctx context.Context, doc *ojson.Doc, conte
 	}
 	elems := collectArrayElements(contents)
 	changed := false
+	droppedTurn := false
 	for i := len(elems) - 1; i >= 0; i-- {
 		elemPath := joinDocPath(contentsPath, strconv.Itoa(i))
 		elemChanged, dropTurn := scrubAntigravityContentDoc(ctx, doc, elemPath, elems[i], scope, isClaude, forceFailover)
 		if dropTurn {
 			_ = doc.Delete(elemPath)
 			changed = true
+			droppedTurn = true
 		} else if elemChanged {
 			changed = true
 		}
 	}
+	if isClaude && droppedTurn {
+		if mergeAdjacentClaudeUserTurnsDoc(doc, contentsPath) {
+			changed = true
+		}
+	}
 	return changed
+}
+
+func antigravityContentRole(content ojson.Result) string {
+	if !content.IsObject() {
+		return ""
+	}
+	role := ""
+	content.ForEach(func(key, val ojson.Result) bool {
+		if key.Str == "role" {
+			role = strings.ToLower(strings.TrimSpace(val.String()))
+		}
+		return true
+	})
+	return role
+}
+
+func antigravityContentLastParts(content ojson.Result) (parts ojson.Result, count int) {
+	if !content.IsObject() {
+		return ojson.Result{}, 0
+	}
+	content.ForEach(func(key, val ojson.Result) bool {
+		if key.Str == "parts" {
+			count++
+			parts = val
+		}
+		return true
+	})
+	return parts, count
+}
+
+type claudeUserTurnMergeRun struct {
+	startIndex       int
+	endIndex         int
+	firstPartsCount  int
+	firstPartsIsArr  bool
+	hasPartsToWrite  bool
+	mergedPartsBytes []byte
+}
+
+// mergeAdjacentClaudeUserTurnsDoc merges consecutive user turns in contentsPath
+// so dropping an emptied Claude model turn never leaves [user, user] turns that
+// Anthropic rejects with HTTP 400. A single forward pass collects consecutive
+// user runs in original order and writes back once per run.
+func mergeAdjacentClaudeUserTurnsDoc(doc *ojson.Doc, contentsPath string) bool {
+	if doc == nil {
+		return false
+	}
+	contents := getDocResult(doc, contentsPath)
+	if !contents.IsArray() {
+		return false
+	}
+	elems := collectArrayElements(contents)
+	if len(elems) < 2 {
+		return false
+	}
+
+	var runs []claudeUserTurnMergeRun
+	for i := 0; i < len(elems); {
+		if antigravityContentRole(elems[i]) != "user" {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(elems) && antigravityContentRole(elems[j]) == "user" {
+			j++
+		}
+		if j-i < 2 {
+			i = j
+			continue
+		}
+
+		firstParts, firstPartsCount := antigravityContentLastParts(elems[i])
+		firstPartsIsArr := firstParts.IsArray()
+		partsDoc := ojson.NewDocString("[]")
+		partCount := 0
+		appendTurnParts := func(turnParts ojson.Result) {
+			if !turnParts.IsArray() {
+				return
+			}
+			for _, part := range collectArrayElements(turnParts) {
+				if raw := strings.TrimSpace(part.Raw); raw != "" {
+					_ = partsDoc.SetRaw("-1", raw)
+					partCount++
+				}
+			}
+		}
+		appendTurnParts(firstParts)
+		for k := i + 1; k < j; k++ {
+			turnParts, _ := antigravityContentLastParts(elems[k])
+			appendTurnParts(turnParts)
+		}
+
+		run := claudeUserTurnMergeRun{
+			startIndex:      i,
+			endIndex:        j,
+			firstPartsCount: firstPartsCount,
+			firstPartsIsArr: firstPartsIsArr,
+			hasPartsToWrite: firstPartsIsArr || partCount > 0,
+		}
+		if run.hasPartsToWrite {
+			run.mergedPartsBytes = partsDoc.Bytes()
+		}
+		runs = append(runs, run)
+		i = j
+	}
+	if len(runs) == 0 {
+		return false
+	}
+
+	// Write each merged run back once from highest index downward so deletions
+	// never shift earlier run indices.
+	for r := len(runs) - 1; r >= 0; r-- {
+		run := runs[r]
+		if run.hasPartsToWrite {
+			firstPartsPath := joinDocPath(joinDocPath(contentsPath, strconv.Itoa(run.startIndex)), "parts")
+			if run.firstPartsCount > 1 || !run.firstPartsIsArr {
+				deleteAllKeyOccurrencesDoc(doc, firstPartsPath)
+			}
+			_ = doc.SetRawBytes(firstPartsPath, run.mergedPartsBytes)
+		}
+		for k := run.endIndex - 1; k > run.startIndex; k-- {
+			_ = doc.Delete(joinDocPath(contentsPath, strconv.Itoa(k)))
+		}
+	}
+	return true
 }
 
 func antigravityContainerHasKnownForeignSignature(ctx context.Context, container ojson.Result, scope string) bool {

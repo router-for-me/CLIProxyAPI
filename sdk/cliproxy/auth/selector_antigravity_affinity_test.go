@@ -1201,7 +1201,7 @@ func TestAntigravityKeepaliveGuardInHomeDispatchAndLCP(t *testing.T) {
 		t.Fatalf("Home RPopAuth called %d times for unbound keepalives, want 0", disp.calls)
 	}
 	disp.mu.Unlock()
-	ns := lcpAffinityNamespace("gemini", "gemini-4-carbon-high", map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-home-ka"})
+	ns := lcpAffinityNamespace("antigravity", "gemini-4-carbon-high", map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-home-ka"})
 	unboundTurns := cliproxysession.ExtractCanonicalTurns(sdktranslator.FormatAntigravity, unboundLCPKeepalive)
 	if _, okPending := selector.matcher.Peek(ns, unboundTurns); okPending {
 		t.Fatal("unbound Home LCP keepalive created a home-pending entry in LCP matcher")
@@ -1396,7 +1396,7 @@ func TestAntigravityHomeKeepaliveRejectsHomePendingAndAuthlessAlias(t *testing.T
 	mgr.RegisterExecutor(exec)
 
 	// 1. Seed a "home-pending" LCP binding (simulating an in-flight/failed Turn 1 that never bound a real auth).
-	ns := lcpAffinityNamespace("gemini", "gemini-4-carbon-high", map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-pending-ka"})
+	ns := lcpAffinityNamespace("antigravity", "gemini-4-carbon-high", map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-pending-ka"})
 	turn1 := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"pending start"}]},{"role":"model","parts":[{"text":"pending reply"}]},{"role":"user","parts":[{"text":"pending follow up"}]}]}}`)
 	pendingRes := selector.matcher.BindWithResult(ns, cliproxysession.ExtractCanonicalTurns(sdktranslator.FormatAntigravity, turn1), "home-pending")
 	if pendingRes.SessionID == "" {
@@ -2423,7 +2423,7 @@ func TestAntigravityHomeImplicitLCPKeepaliveResolvesLatestBindingAndIgnoresAuthl
 		mgr.RegisterExecutor(exec)
 
 		callerMeta := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-longer-older-a"}
-		ns := lcpAffinityNamespace("gemini", "gemini-4-carbon-high", callerMeta)
+		ns := lcpAffinityNamespace("antigravity", "gemini-4-carbon-high", callerMeta)
 
 		longOlder := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"shared root prompt"}]},{"role":"model","parts":[{"text":"shared root reply"}]},{"role":"user","parts":[{"text":"deeper older follow-up"}]},{"role":"model","parts":[{"text":"deeper older answer"}]}]}}`)
 		shortNewer := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"shared root prompt"}]},{"role":"model","parts":[{"text":"shared root reply"}]}]}}`)
@@ -2510,7 +2510,7 @@ func TestAntigravityHomeImplicitLCPKeepaliveResolvesLatestBindingAndIgnoresAuthl
 		mgr.RegisterExecutor(exec)
 
 		callerMeta := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-alias-conflict"}
-		ns := lcpAffinityNamespace("gemini", "gemini-4-carbon-high", callerMeta)
+		ns := lcpAffinityNamespace("antigravity", "gemini-4-carbon-high", callerMeta)
 		turns := cliproxysession.ExtractCanonicalTurns(sdktranslator.FormatAntigravity, []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"conflict root"}]},{"role":"model","parts":[{"text":"conflict reply"}]}]}}`))
 		res := selector.matcher.BindWithResult(ns, turns, "home-lcp-fresh-b")
 		mgr.homeSessionAliases.bindAuth(res.SessionID, res.SessionID, "", nil, "home-lcp-conflict-c", "antigravity", false, time.Hour, time.Now())
@@ -5806,6 +5806,299 @@ func TestSessionAffinitySubagentParentFallbackPreservesOwnCrossModelCrossAccount
 			Metadata:        meta2,
 		}, auths); errPick != nil || picked == nil || picked.ID != authB.ID || isCrossAccountFailoverMetadata(meta2) {
 			t.Fatalf("clean same-auth normal subagent = (%v, %v, xa=%v), want (%q, nil, xa=false)", picked, errPick, isCrossAccountFailoverMetadata(meta2), authB.ID)
+		}
+	})
+}
+
+type scriptedPreferredSelector struct {
+	mu           sync.Mutex
+	preferredID  string
+	fallbackHits int
+}
+
+func (s *scriptedPreferredSelector) setPreferred(id string) {
+	s.mu.Lock()
+	s.preferredID = id
+	s.mu.Unlock()
+}
+
+func (s *scriptedPreferredSelector) hits() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fallbackHits
+}
+
+func (s *scriptedPreferredSelector) Pick(_ context.Context, _, _ string, _ cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	s.mu.Lock()
+	target := s.preferredID
+	s.fallbackHits++
+	s.mu.Unlock()
+	for _, a := range auths {
+		if a != nil && a.ID == target {
+			return a, nil
+		}
+	}
+	if len(auths) > 0 {
+		return auths[0], nil
+	}
+	return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
+}
+
+func TestSessionAffinityMixedPoolAntigravityLCPCrossModelContinuity(t *testing.T) {
+	t.Parallel()
+
+	turn1Body := []byte(`{"messages":[{"role":"system","content":"You are a coding assistant."},{"role":"user","content":"Step 1: inspect architecture"},{"role":"assistant","content":"Done inspecting."},{"role":"user","content":"Step 2: plan refactor"}]}`)
+	turn2Body := []byte(`{"messages":[{"role":"system","content":"You are a coding assistant."},{"role":"user","content":"Step 1: inspect architecture"},{"role":"assistant","content":"Done inspecting."},{"role":"user","content":"Step 2: plan refactor"},{"role":"assistant","content":"Refactor plan ready."},{"role":"user","content":"Step 3: switch model and implement"}]}`)
+
+	t.Run("mixed_pool_cross_model_pins_to_mirrored_antigravity_lcp_auth_with_unified_session_id", func(t *testing.T) {
+		const callerScope = "caller-mixed-ag-lcp"
+		fallback := &scriptedPreferredSelector{preferredID: "ag-lcp-2"}
+		sel := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: fallback,
+			TTL:      time.Minute,
+		})
+		defer sel.Stop()
+
+		claudeAuth := &Auth{ID: "claude-1", Provider: "claude", Status: StatusActive}
+		geminiAuth := &Auth{ID: "gemini-1", Provider: "gemini", Status: StatusActive}
+		ag1 := &Auth{ID: "ag-lcp-1", Provider: "antigravity", Status: StatusActive}
+		ag2 := &Auth{ID: "ag-lcp-2", Provider: "antigravity", Status: StatusActive}
+
+		// Turn 1 on mixed pool for Model A selects non-default ag2 and mirrors into antigravity::*.
+		meta1 := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope}
+		opts1 := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: turn1Body,
+			Metadata:        meta1,
+		}
+		p1, err1 := sel.Pick(context.Background(), "mixed", "claude-sonnet-4-6", opts1, []*Auth{claudeAuth, ag1, ag2})
+		if err1 != nil || p1 == nil || p1.ID != ag2.ID {
+			t.Fatalf("turn 1 Pick(mixed, claude-sonnet-4-6) = (%v, %v), want %q", p1, err1, ag2.ID)
+		}
+		sid1, _ := meta1[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
+		lcpSid1, _ := meta1[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+		if sid1 == "" || sid1 != lcpSid1 {
+			t.Fatalf("turn 1 LCP session IDs = (canonical=%q, lcp=%q), want identical non-empty ID", sid1, lcpSid1)
+		}
+
+		// Verify real wildcard antigravity::* mirror binding shares the exact same unified session ID.
+		agNS := lcpAffinityNamespace("antigravity", "claude-sonnet-4-6", meta1)
+		mixedModelANS := lcpAffinityNamespace("mixed", "claude-sonnet-4-6", meta1)
+		if agNS != "lcp:v1::antigravity::*::"+callerScope {
+			t.Fatalf("agNS = %q, want wildcard antigravity namespace", agNS)
+		}
+		if mixedModelANS == "" {
+			t.Fatal("mixedModelANS must be non-empty")
+		}
+		fps1, minLen1, tail1, env1 := sel.matcher.PrepareExt(cliproxysession.ExtractCanonicalTurns(opts1.SourceFormat, opts1.OriginalRequest))
+		agMatch, okAG := sel.matcher.PeekFingerprintsWithContext(agNS, fps1, tail1, env1, minLen1)
+		if !okAG || agMatch.AuthID != ag2.ID || agMatch.SessionID != sid1 {
+			t.Fatalf("antigravity::* mirror binding = (%+v, %v), want auth=%q session=%q", agMatch, okAG, ag2.ID, sid1)
+		}
+		mixedMatch, okMixed := sel.matcher.PeekFingerprintsWithContext(mixedModelANS, fps1, tail1, env1, minLen1)
+		if !okMixed || mixedMatch.AuthID != ag2.ID || mixedMatch.SessionID != sid1 {
+			t.Fatalf("mixed primary binding = (%+v, %v), want auth=%q session=%q", mixedMatch, okMixed, ag2.ID, sid1)
+		}
+
+		sel.OnResult(Result{
+			AuthID:   p1.ID,
+			Provider: "antigravity",
+			Model:    "claude-sonnet-4-6",
+			Success:  true,
+			Options:  opts1,
+		})
+
+		// Force fallback to pick a completely different auth if LCP misses on Turn 2.
+		fallback.setPreferred(geminiAuth.ID)
+		hitsBeforeTurn2 := fallback.hits()
+
+		// Turn 2 switches to Model B in a mixed pool containing gemini + antigravity.
+		meta2 := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope}
+		opts2 := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: turn2Body,
+			Metadata:        meta2,
+		}
+		p2, err2 := sel.Pick(context.Background(), "mixed", "gemini-3-flash", opts2, []*Auth{geminiAuth, ag1, ag2})
+		if err2 != nil || p2 == nil || p2.ID != ag2.ID {
+			t.Fatalf("turn 2 Pick(mixed, gemini-3-flash) = (%v, %v), want %q", p2, err2, ag2.ID)
+		}
+		if fallback.hits() != hitsBeforeTurn2 {
+			t.Fatalf("turn 2 invoked fallback selector (%d -> %d); expected LCP hit", hitsBeforeTurn2, fallback.hits())
+		}
+		sid2, _ := meta2[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
+		lcpSid2, _ := meta2[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+		if sid2 != sid1 || lcpSid2 != sid1 {
+			t.Fatalf("turn 2 LCP session IDs = (canonical=%q, lcp=%q), want unified turn 1 session %q", sid2, lcpSid2, sid1)
+		}
+
+		// Complete Turn 2 and verify the Model B mixed namespace also stores the unified session ID.
+		sel.OnResult(Result{
+			AuthID:   p2.ID,
+			Provider: "antigravity",
+			Model:    "gemini-3-flash",
+			Success:  true,
+			Options:  opts2,
+		})
+		mixedModelBNS := lcpAffinityNamespace("mixed", "gemini-3-flash", meta2)
+		fps2, minLen2, tail2, env2 := sel.matcher.PrepareExt(cliproxysession.ExtractCanonicalTurns(opts2.SourceFormat, opts2.OriginalRequest))
+		mixedBMatch, okMixedB := sel.matcher.PeekFingerprintsWithContext(mixedModelBNS, fps2, tail2, env2, minLen2)
+		if !okMixedB || mixedBMatch.AuthID != ag2.ID || mixedBMatch.SessionID != sid1 {
+			t.Fatalf("mixed Model B binding after OnResult = (%+v, %v), want auth=%q session=%q", mixedBMatch, okMixedB, ag2.ID, sid1)
+		}
+	})
+
+	t.Run("mixed_pool_failure_rollback_removes_both_primary_and_wildcard_mirror", func(t *testing.T) {
+		const callerScope = "caller-mixed-ag-rollback"
+		fallback := &scriptedPreferredSelector{preferredID: "ag-rb-2"}
+		sel := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: fallback,
+			TTL:      time.Minute,
+		})
+		defer sel.Stop()
+
+		claudeAuth := &Auth{ID: "claude-rb-1", Provider: "claude", Status: StatusActive}
+		ag1 := &Auth{ID: "ag-rb-1", Provider: "antigravity", Status: StatusActive}
+		ag2 := &Auth{ID: "ag-rb-2", Provider: "antigravity", Status: StatusActive}
+
+		meta1 := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope}
+		opts1 := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: turn1Body,
+			Metadata:        meta1,
+		}
+		p1, err1 := sel.Pick(context.Background(), "mixed", "claude-sonnet-4-6", opts1, []*Auth{claudeAuth, ag1, ag2})
+		if err1 != nil || p1 == nil || p1.ID != ag2.ID {
+			t.Fatalf("turn 1 Pick() = (%v, %v), want %q", p1, err1, ag2.ID)
+		}
+		mixedNS := lcpAffinityNamespace("mixed", "claude-sonnet-4-6", meta1)
+		agNS := lcpAffinityNamespace("antigravity", "claude-sonnet-4-6", meta1)
+		if mixedNS == "" || agNS == "" {
+			t.Fatalf("namespaces must be non-empty: mixed=%q ag=%q", mixedNS, agNS)
+		}
+		fps, minLen, tail, env := sel.matcher.PrepareExt(cliproxysession.ExtractCanonicalTurns(opts1.SourceFormat, opts1.OriginalRequest))
+		if _, ok := sel.matcher.PeekFingerprintsWithContext(mixedNS, fps, tail, env, minLen); !ok {
+			t.Fatal("expected primary mixed LCP binding before rollback")
+		}
+		if _, ok := sel.matcher.PeekFingerprintsWithContext(agNS, fps, tail, env, minLen); !ok {
+			t.Fatal("expected antigravity::* wildcard mirror binding before rollback")
+		}
+
+		// Report credential-attributed failure on Turn 1; BOTH bindings must be removed.
+		sel.OnResult(Result{
+			AuthID:   p1.ID,
+			Provider: "antigravity",
+			Model:    "claude-sonnet-4-6",
+			Success:  false,
+			Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
+			Options:  opts1,
+		})
+		if match, ok := sel.matcher.PeekFingerprintsWithContext(mixedNS, fps, tail, env, minLen); ok {
+			t.Fatalf("primary mixed LCP binding survived failure rollback: %+v", match)
+		}
+		if match, ok := sel.matcher.PeekFingerprintsWithContext(agNS, fps, tail, env, minLen); ok {
+			t.Fatalf("antigravity::* wildcard mirror binding survived failure rollback: %+v", match)
+		}
+	})
+
+	t.Run("antigravity_only_to_mixed_pool_cross_model_pins_to_same_auth", func(t *testing.T) {
+		const callerScope = "caller-ag-to-mixed"
+		fallback := &scriptedPreferredSelector{preferredID: "ag-only-2"}
+		sel := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: fallback,
+			TTL:      time.Minute,
+		})
+		defer sel.Stop()
+
+		claudeAuth := &Auth{ID: "claude-mix-1", Provider: "claude", Status: StatusActive}
+		ag1 := &Auth{ID: "ag-only-1", Provider: "antigravity", Status: StatusActive}
+		ag2 := &Auth{ID: "ag-only-2", Provider: "antigravity", Status: StatusActive}
+
+		meta1 := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope}
+		opts1 := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: turn1Body,
+			Metadata:        meta1,
+		}
+		p1, err1 := sel.Pick(context.Background(), "antigravity", "gemini-3-flash", opts1, []*Auth{ag1, ag2})
+		if err1 != nil || p1 == nil || p1.ID != ag2.ID {
+			t.Fatalf("turn 1 Pick(antigravity, gemini-3-flash) = (%v, %v), want %q", p1, err1, ag2.ID)
+		}
+		sid1, _ := meta1[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
+		if sid1 == "" {
+			t.Fatal("expected non-empty canonical LCP session ID on turn 1")
+		}
+		sel.OnResult(Result{
+			AuthID:   p1.ID,
+			Provider: "antigravity",
+			Model:    "gemini-3-flash",
+			Success:  true,
+			Options:  opts1,
+		})
+
+		// Force fallback to claudeAuth if LCP misses; Turn 2 must hit antigravity::* without calling fallback.
+		fallback.setPreferred(claudeAuth.ID)
+		hitsBeforeTurn2 := fallback.hits()
+		meta2 := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope}
+		p2, err2 := sel.Pick(context.Background(), "mixed", "claude-sonnet-4-6", cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: turn2Body,
+			Metadata:        meta2,
+		}, []*Auth{claudeAuth, ag1, ag2})
+		if err2 != nil || p2 == nil || p2.ID != ag2.ID {
+			t.Fatalf("turn 2 Pick(mixed, claude-sonnet-4-6) = (%v, %v), want %q", p2, err2, ag2.ID)
+		}
+		if fallback.hits() != hitsBeforeTurn2 {
+			t.Fatalf("turn 2 invoked fallback selector (%d -> %d); expected antigravity::* LCP hit", hitsBeforeTurn2, fallback.hits())
+		}
+		if sid2, _ := meta2[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string); sid2 != sid1 {
+			t.Fatalf("turn 2 canonical session ID = %q, want %q", sid2, sid1)
+		}
+	})
+
+	t.Run("mixed_pool_non_antigravity_pick_does_not_mirror_into_antigravity_namespace", func(t *testing.T) {
+		const callerScope = "caller-mixed-non-ag"
+		fallback := &scriptedPreferredSelector{preferredID: "claude-non-ag"}
+		sel := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: fallback,
+			TTL:      time.Minute,
+		})
+		defer sel.Stop()
+
+		claudeAuth := &Auth{ID: "claude-non-ag", Provider: "claude", Status: StatusActive}
+		ag1 := &Auth{ID: "ag-clean-1", Provider: "antigravity", Status: StatusActive}
+		ag2 := &Auth{ID: "ag-clean-2", Provider: "antigravity", Status: StatusActive}
+
+		meta1 := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope}
+		opts1 := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: turn1Body,
+			Metadata:        meta1,
+		}
+		p1, err1 := sel.Pick(context.Background(), "mixed", "claude-sonnet-4-6", opts1, []*Auth{claudeAuth, ag1, ag2})
+		if err1 != nil || p1 == nil || p1.ID != claudeAuth.ID {
+			t.Fatalf("turn 1 Pick() = (%v, %v), want %q", p1, err1, claudeAuth.ID)
+		}
+		sel.OnResult(Result{
+			AuthID:   p1.ID,
+			Provider: "claude",
+			Model:    "claude-sonnet-4-6",
+			Success:  true,
+			Options:  opts1,
+		})
+
+		// Assert both namespaces are non-empty, primary mixed namespace IS bound, and antigravity::* is NOT.
+		mixedNS := lcpAffinityNamespace("mixed", "claude-sonnet-4-6", opts1.Metadata)
+		agNS := lcpAffinityNamespace("antigravity", "claude-sonnet-4-6", opts1.Metadata)
+		if mixedNS == "" || agNS != "lcp:v1::antigravity::*::"+callerScope {
+			t.Fatalf("namespaces invalid: mixed=%q ag=%q", mixedNS, agNS)
+		}
+		fps, minLen, tailFps, envDigest := sel.matcher.PrepareExt(cliproxysession.ExtractCanonicalTurns(opts1.SourceFormat, opts1.OriginalRequest))
+		if match, ok := sel.matcher.PeekFingerprintsWithContext(mixedNS, fps, tailFps, envDigest, minLen); !ok || match.AuthID != claudeAuth.ID {
+			t.Fatalf("expected primary mixed LCP binding for %q, got (%+v, %v)", claudeAuth.ID, match, ok)
+		}
+		if match, ok := sel.matcher.PeekFingerprintsWithContext(agNS, fps, tailFps, envDigest, minLen); ok {
+			t.Fatalf("unexpected antigravity::* LCP binding %+v after non-antigravity pick", match)
 		}
 	})
 }

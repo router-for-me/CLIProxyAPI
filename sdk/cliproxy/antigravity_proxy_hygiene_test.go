@@ -256,9 +256,13 @@ func TestCollectAntigravityEgressKeysEnvProxyByEndpoint(t *testing.T) {
 		}
 		return endpoints
 	}
+	stubAntigravityEgressTargets(t, map[string][]string{
+		"plain": {"http://custom-a.example.com"},
+		"tls":   {"https://custom-b.example.com"},
+	})
 	auths := []*coreauth.Auth{
-		{ID: "plain", Provider: "antigravity", Attributes: map[string]string{"base_url": "http://custom-a.example.com"}},
-		{ID: "tls", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-b.example.com"}},
+		{ID: "plain", Provider: "antigravity"},
+		{ID: "tls", Provider: "antigravity"},
 	}
 	_, counts := collectAntigravityEgress(auths, hygieneCfg(""))
 	if counts["proxy:http://http-proxy:3128"] != 1 || counts["proxy:http://https-proxy:3128"] != 1 {
@@ -280,13 +284,16 @@ func TestCollectAntigravityEgressCountsEachInheritedEndpointSeparately(t *testin
 		}
 		return endpoints
 	}
-	cfg := hygieneCfg("")
-	cfg.Antigravity.AICodeEndpointMode = "auto"
+	// In auto mode both credentials also reach the HTTPS AICode hosts.
+	stubAntigravityEgressTargets(t, map[string][]string{
+		"http-ccpa":  {"http://custom-a.example.com", "https://aicode.googleapis.com"},
+		"https-ccpa": {"https://custom-b.example.com", "https://aicode.googleapis.com"},
+	})
 	auths := []*coreauth.Auth{
-		{ID: "http-ccpa", Provider: "antigravity", Attributes: map[string]string{"base_url": "http://custom-a.example.com"}},
-		{ID: "https-ccpa", Provider: "antigravity", Attributes: map[string]string{"base_url": "https://custom-b.example.com"}},
+		{ID: "http-ccpa", Provider: "antigravity"},
+		{ID: "https-ccpa", Provider: "antigravity"},
 	}
-	_, counts := collectAntigravityEgress(auths, cfg)
+	_, counts := collectAntigravityEgress(auths, hygieneCfg(""))
 	// Both credentials reach the AICode hosts over HTTPS, so both use the https
 	// proxy; only the first also uses the http proxy for its CCPA base.
 	if counts["proxy:http://https-proxy:3128"] != 2 {
@@ -346,4 +353,14 @@ func TestAntigravityHygieneWarningsRedactCommaPasswords(t *testing.T) {
 			t.Fatalf("warning leaks proxy credentials: %q", w)
 		}
 	}
+}
+
+// stubAntigravityEgressTargets pins each credential's effective targets by ID.
+func stubAntigravityEgressTargets(t *testing.T, byID map[string][]string) {
+	t.Helper()
+	orig := antigravityEgressTargets
+	antigravityEgressTargets = func(_ *config.Config, auth *coreauth.Auth) []string {
+		return byID[auth.ID]
+	}
+	t.Cleanup(func() { antigravityEgressTargets = orig })
 }
