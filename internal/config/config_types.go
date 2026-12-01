@@ -498,7 +498,8 @@ type DiscoveryInterfacesConfig struct {
 	Exclude []string `yaml:"exclude" json:"exclude"`
 }
 
-// KVStoreConfig holds configuration for the local persistent bbolt KV store.
+// KVStoreConfig holds configuration for the local persistent bbolt KV store
+// and global cache retention defaults.
 type KVStoreConfig struct {
 	// Disabled turns off the local bbolt KV store when true (fallback to in-memory).
 	// Defaults to false (bbolt enabled by default in non-Home mode).
@@ -507,6 +508,46 @@ type KVStoreConfig struct {
 	// Path is the file system path to the bbolt database file.
 	// When empty, it defaults to "<auth-dir>/kv.db".
 	Path string `yaml:"path,omitempty" json:"path,omitempty"`
+
+	// ThoughtSignatureTTL specifies how long cached thought signatures and
+	// Antigravity thought-signature ownership leases remain valid (Go duration
+	// string with whole-second precision, minimum "1s", e.g. "24h", "168h", "720h";
+	// defaults to 168h / 7 days).
+	ThoughtSignatureTTL string `yaml:"thought-signature-ttl,omitempty" json:"thought-signature-ttl,omitempty"`
+}
+
+func parseThoughtSignatureTTL(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultThoughtSignatureTTL, nil
+	}
+	parsed, errParse := time.ParseDuration(trimmed)
+	if errParse != nil {
+		return 0, fmt.Errorf("server.kv-store.thought-signature-ttl %q is invalid: %w", trimmed, errParse)
+	}
+	if parsed < time.Second {
+		return 0, fmt.Errorf("server.kv-store.thought-signature-ttl must be at least 1s")
+	}
+	if parsed%time.Second != 0 {
+		return 0, fmt.Errorf("server.kv-store.thought-signature-ttl must use whole-second precision")
+	}
+	return parsed, nil
+}
+
+// Validate checks KVStoreConfig settings.
+func (c KVStoreConfig) Validate() error {
+	_, errParse := parseThoughtSignatureTTL(c.ThoughtSignatureTTL)
+	return errParse
+}
+
+// EffectiveThoughtSignatureTTL returns the configured thought-signature TTL,
+// or DefaultThoughtSignatureTTL when empty or invalid.
+func (c KVStoreConfig) EffectiveThoughtSignatureTTL() time.Duration {
+	parsed, errParse := parseThoughtSignatureTTL(c.ThoughtSignatureTTL)
+	if errParse != nil || parsed <= 0 {
+		return DefaultThoughtSignatureTTL
+	}
+	return parsed
 }
 
 // EffectivePath returns the trimmed Path or DefaultKVStorePath ("kv.db") when empty.
@@ -537,6 +578,15 @@ func (cfg *Config) EffectiveKVStorePath() string {
 		return filepath.Join(DefaultAuthDir, DefaultKVStorePath)
 	}
 	return cfg.KVStore.EffectivePathForAuthDir(cfg.AuthDir)
+}
+
+// EffectiveThoughtSignatureTTL returns the configured thought-signature cache TTL,
+// or DefaultThoughtSignatureTTL when unset or invalid.
+func (cfg *Config) EffectiveThoughtSignatureTTL() time.Duration {
+	if cfg == nil {
+		return DefaultThoughtSignatureTTL
+	}
+	return cfg.KVStore.EffectiveThoughtSignatureTTL()
 }
 
 // DiscoveryConfig controls local network mDNS / DNS-SD service advertising.

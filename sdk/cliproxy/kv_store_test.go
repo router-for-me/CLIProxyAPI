@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
@@ -163,5 +165,38 @@ func TestServiceApplyKVStoreConfig_HomeModeNeverOpensBBolt(t *testing.T) {
 	home.ClearCurrent()
 	if client, active, errClient := kvstore.CurrentKVClient(); client != nil || active || errClient != nil {
 		t.Fatalf("expected local store shut down when home.Current() was active, got %v, %v, %v", client, active, errClient)
+	}
+}
+
+func TestServiceApplyKVStoreConfig_UpdatesThoughtSignatureTTLAcrossModes(t *testing.T) {
+	prevTTL := cache.ThoughtSignatureTTL()
+	t.Cleanup(func() {
+		cache.SetThoughtSignatureTTL(prevTTL)
+		home.ClearCurrent()
+		_ = kvstore.ShutdownLocal()
+	})
+
+	svc := &Service{}
+	// In-memory mode (Disabled: true) still applies the global thought-signature TTL.
+	svc.applyKVStoreConfig(&config.Config{
+		KVStore: config.KVStoreConfig{Disabled: true, ThoughtSignatureTTL: "36h"},
+	})
+	if got := cache.ThoughtSignatureTTL(); got != 36*time.Hour {
+		t.Fatalf("ThoughtSignatureTTL() in disabled mode = %v, want 36h", got)
+	}
+
+	// Home mode also applies the global thought-signature TTL.
+	svc.applyKVStoreConfig(&config.Config{
+		Home:    config.HomeConfig{Enabled: true},
+		KVStore: config.KVStoreConfig{ThoughtSignatureTTL: "72h"},
+	})
+	if got := cache.ThoughtSignatureTTL(); got != 72*time.Hour {
+		t.Fatalf("ThoughtSignatureTTL() in Home mode = %v, want 72h", got)
+	}
+
+	// Nil config resets to default TTL.
+	svc.applyKVStoreConfig(nil)
+	if got := cache.ThoughtSignatureTTL(); got != config.DefaultThoughtSignatureTTL {
+		t.Fatalf("ThoughtSignatureTTL() after nil = %v, want %v", got, config.DefaultThoughtSignatureTTL)
 	}
 }

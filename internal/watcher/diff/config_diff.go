@@ -46,6 +46,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.EffectiveKVStorePath() != newCfg.EffectiveKVStorePath() {
 		changes = append(changes, fmt.Sprintf("kv-store.path: %s -> %s", oldCfg.EffectiveKVStorePath(), newCfg.EffectiveKVStorePath()))
 	}
+	if oldCfg.EffectiveThoughtSignatureTTL() != newCfg.EffectiveThoughtSignatureTTL() {
+		changes = append(changes, fmt.Sprintf("kv-store.thought-signature-ttl: %s -> %s", oldCfg.EffectiveThoughtSignatureTTL(), newCfg.EffectiveThoughtSignatureTTL()))
+	}
 	if oldCfg.LoggingToFile != newCfg.LoggingToFile {
 		changes = append(changes, fmt.Sprintf("logging-to-file: %t -> %t", oldCfg.LoggingToFile, newCfg.LoggingToFile))
 	}

@@ -4,12 +4,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -149,5 +152,342 @@ func TestAntigravityExecutor401RefreshReturnsRequestStop(t *testing.T) {
 	got, ok := antigravity401RefreshErrorToReturn(original)
 	if !ok || got == nil || got.Error() != original.Error() {
 		t.Fatalf("refresh policy stop became the previous unauthorized response: (%v, %t)", got, ok)
+	}
+}
+
+func TestAntigravityResponsesResumeScrubsUnverifiedThoughtSignatures(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	unverifiedGeminiSig := issue4959GeminiThoughtSignature()
+	unverifiedClaudeSig := signaturetest.AntigravityCAQSWithChannel(33)
+	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
+	fnCarrier := "cpa-gemini-responses-carrier-v1:next:function:" + base64.RawStdEncoding.EncodeToString([]byte(unverifiedGeminiSig))
+	textCarrier := "cpa-gemini-responses-carrier-v1:previous:text:" + base64.RawStdEncoding.EncodeToString([]byte(unverifiedGeminiSig))
+
+	responsesPayload := []byte(`{
+		"model": "gemini-4-carbon-high",
+		"input": [
+			{"role": "user", "content": [{"type": "input_text", "text": "check file"}]},
+			{"type": "reasoning", "id": "rs_fn_1", "summary": [], "encrypted_content": "` + fnCarrier + `"},
+			{"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"a.txt\"}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+			{"role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+			{"type": "reasoning", "id": "rs_txt_1", "summary": [], "encrypted_content": "` + textCarrier + `"},
+			{"role": "user", "content": [{"type": "input_text", "text": "continue after upgrade"}]}
+		]
+	}`)
+
+	for _, streaming := range []bool{false, true} {
+		name := "gemini_responses_execute"
+		if streaming {
+			name = "gemini_responses_stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			var captured []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Errorf("read request body: %v", errRead)
+					return
+				}
+				captured = body
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"resumed\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"resumed"}]},"finishReason":"STOP"}]}}`))
+			}))
+			defer server.Close()
+
+			auth := testAntigravityAuth(server.URL)
+			auth.ID = "resume-gemini-" + name
+			auth.Metadata["project_id"] = "project-resume"
+			exec := NewAntigravityExecutor(&config.Config{})
+			req := cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: responsesPayload}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatOpenAIResponse,
+				ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+				Stream:          streaming,
+				OriginalRequest: responsesPayload,
+			}
+
+			if streaming {
+				stream, errStream := exec.ExecuteStream(t.Context(), auth, req, opts)
+				if errStream != nil {
+					t.Fatalf("ExecuteStream() failed on unverified historical signature: %v", errStream)
+				}
+				for chunk := range stream.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk error: %v", chunk.Err)
+					}
+				}
+			} else {
+				if _, errExec := exec.Execute(t.Context(), auth, req, opts); errExec != nil {
+					t.Fatalf("Execute() failed on unverified historical signature: %v", errExec)
+				}
+			}
+
+			if len(captured) == 0 {
+				t.Fatal("upstream did not receive resumed request")
+			}
+			if strings.Contains(string(captured), unverifiedGeminiSig) {
+				t.Fatalf("resumed request leaked unverified thoughtSignature upstream: %s", captured)
+			}
+			foundFunctionCallSentinel := false
+			for _, content := range ojson.GetBytes(captured, "request.contents").Array() {
+				for _, part := range content.Get("parts").Array() {
+					if part.Get("functionCall").Exists() && part.Get("thoughtSignature").String() == sentinel {
+						foundFunctionCallSentinel = true
+					}
+				}
+			}
+			if !foundFunctionCallSentinel {
+				t.Fatalf("expected scrubbed functionCall part to carry %q; body=%s", sentinel, captured)
+			}
+		})
+	}
+
+	t.Run("gemini_extraContent_camelCase_unverified_signature_scrubbed", func(t *testing.T) {
+		cache.ClearAntigravityCredentialSignatures()
+		var captured []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				t.Errorf("read request body: %v", errRead)
+				return
+			}
+			captured = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`))
+		}))
+		defer server.Close()
+
+		auth := testAntigravityAuth(server.URL)
+		auth.ID = "resume-camel-extracontent"
+		auth.Metadata["project_id"] = "project-resume"
+		exec := NewAntigravityExecutor(&config.Config{})
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"read","args":{}},"extraContent":{"google":{"thoughtSignature":"` + unverifiedGeminiSig + `"}}}]},{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"read","response":{"ok":true}}}]}]}}`)
+		req := cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: payload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: payload}
+		if _, errExec := exec.Execute(t.Context(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute() failed on unverified extraContent.google.thoughtSignature: %v", errExec)
+		}
+		if strings.Contains(string(captured), unverifiedGeminiSig) {
+			t.Fatalf("upstream payload leaked unverified extraContent signature: %s", captured)
+		}
+		if got := ojson.GetBytes(captured, "request.contents.1.parts.0.thoughtSignature").String(); got != sentinel {
+			t.Fatalf("scrubbed functionCall thoughtSignature = %q, want %q; body=%s", got, sentinel, captured)
+		}
+	})
+
+	t.Run("claude_unverified_thought_signature_scrubbed_without_gemini_sentinel", func(t *testing.T) {
+		cache.ClearAntigravityCredentialSignatures()
+		var captured []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				t.Errorf("read request body: %v", errRead)
+				return
+			}
+			captured = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`))
+		}))
+		defer server.Close()
+
+		auth := testAntigravityAuth(server.URL)
+		auth.ID = "resume-claude"
+		auth.Metadata["project_id"] = "project-resume"
+		exec := NewAntigravityExecutor(&config.Config{})
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"thought":true,"text":"stale reasoning","thoughtSignature":"` + unverifiedClaudeSig + `"},{"text":"previous answer"}]},{"role":"user","parts":[{"text":"follow up"}]}]}}`)
+		req := cliproxyexecutor.Request{Model: "claude-opus-5-5-high", Payload: payload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: payload}
+		if _, errExec := exec.Execute(t.Context(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute() failed on unverified Claude thoughtSignature: %v", errExec)
+		}
+		if strings.Contains(string(captured), unverifiedClaudeSig) || strings.Contains(string(captured), sentinel) {
+			t.Fatalf("scrubbed Claude payload leaked signature or Gemini sentinel: %s", captured)
+		}
+		if got := ojson.GetBytes(captured, "request.contents.1.parts.0.text").String(); got != "previous answer" {
+			t.Fatalf("expected surviving Claude answer part, got %q; body=%s", got, captured)
+		}
+	})
+
+	t.Run("systemInstruction_incoming_unverified_scrubbed_but_post_finalize_override_rejected", func(t *testing.T) {
+		cache.ClearAntigravityCredentialSignatures()
+		var captured []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				t.Errorf("read request body: %v", errRead)
+				return
+			}
+			captured = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`))
+		}))
+		defer server.Close()
+
+		auth := testAntigravityAuth(server.URL)
+		auth.ID = "resume-sysinst"
+		auth.Metadata["project_id"] = "project-resume"
+		exec := NewAntigravityExecutor(&config.Config{})
+		payload := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"be helpful","thoughtSignature":"` + unverifiedGeminiSig + `"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+		req := cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: payload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: payload}
+		if _, errExec := exec.Execute(t.Context(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute() failed on incoming unverified systemInstruction signature: %v", errExec)
+		}
+		if strings.Contains(string(captured), unverifiedGeminiSig) {
+			t.Fatalf("upstream payload leaked unverified systemInstruction signature: %s", captured)
+		}
+		if !strings.Contains(string(captured), "be helpful") {
+			t.Fatalf("systemInstruction text was unexpectedly lost: %s", captured)
+		}
+
+		// Payload override injecting an unverified signature into systemInstruction
+		// after scrubbing must still be rejected by post-finalize ownership validation.
+		overrideExec := NewAntigravityExecutor(&config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: "gemini-*"}},
+			Params: map[string]any{"systemInstruction.parts.0.thoughtSignature": unverifiedGeminiSig},
+		}}}})
+		cleanPayload := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"be helpful"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+		if _, errOverride := overrideExec.Execute(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: cleanPayload}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: cleanPayload}); errOverride == nil {
+			t.Fatal("payload override injecting unverified systemInstruction signature was not rejected")
+		}
+	})
+}
+
+func TestAntigravityReplayHitWithExpiredOwnershipScrubsReplayedSignature(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	cache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(func() {
+		cache.ClearAntigravityCredentialSignatures()
+		cache.ClearAntigravityReasoningReplayCache()
+	})
+
+	replayedSig := issue4959GeminiThoughtSignature()
+	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
+
+	for _, streaming := range []bool{false, true} {
+		name := "execute"
+		if streaming {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			cache.ClearAntigravityReasoningReplayCache()
+
+			var callCount atomic.Int32
+			var turn2Body []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Errorf("read request body: %v", errRead)
+					return
+				}
+				n := callCount.Add(1)
+				if n == 1 {
+					resp := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"plan","thoughtSignature":"` + replayedSig + `"},{"functionCall":{"id":"call_replay_1","name":"read_file","args":{"path":"a.txt"}},"thoughtSignature":"` + replayedSig + `"}]},"finishReason":"STOP"}]}}`
+					if streaming {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = w.Write([]byte("data: " + resp + "\n\n"))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(resp))
+					return
+				}
+				turn2Body = body
+				resp := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}}`
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: " + resp + "\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(resp))
+			}))
+			defer server.Close()
+
+			auth := testAntigravityAuth(server.URL)
+			auth.ID = "replay-expired-owner-" + name
+			auth.Metadata["project_id"] = "project-replay"
+			exec := NewAntigravityExecutor(&config.Config{})
+			headers := http.Header{"Session_id": []string{"sess-replay-expired-" + name}}
+
+			turn1Payload := []byte(`{"model":"gemini-4-carbon-high","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}]}`)
+			turn1Opts := cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatOpenAIResponse,
+				ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+				Stream:          streaming,
+				Headers:         headers,
+				OriginalRequest: turn1Payload,
+			}
+			if streaming {
+				stream, errStream := exec.ExecuteStream(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: turn1Payload}, turn1Opts)
+				if errStream != nil {
+					t.Fatalf("turn 1 ExecuteStream() error = %v", errStream)
+				}
+				for chunk := range stream.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("turn 1 chunk error = %v", chunk.Err)
+					}
+				}
+			} else {
+				if _, errExec := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: turn1Payload}, turn1Opts); errExec != nil {
+					t.Fatalf("turn 1 Execute() error = %v", errExec)
+				}
+			}
+
+			// Expire only the signature ownership lease while keeping the reasoning replay cache live.
+			cache.ClearAntigravityCredentialSignatures()
+
+			turn2Payload := []byte(`{"model":"gemini-4-carbon-high","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]},{"type":"function_call","call_id":"call_replay_1","name":"read_file","arguments":"{\"path\":\"a.txt\"}"},{"type":"function_call_output","call_id":"call_replay_1","output":"ok"}]}`)
+			turn2Opts := cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatOpenAIResponse,
+				ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+				Stream:          streaming,
+				Headers:         headers,
+				OriginalRequest: turn2Payload,
+			}
+			if streaming {
+				stream, errStream := exec.ExecuteStream(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: turn2Payload}, turn2Opts)
+				if errStream != nil {
+					t.Fatalf("turn 2 ExecuteStream() failed after replay hit with expired ownership: %v", errStream)
+				}
+				for chunk := range stream.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("turn 2 chunk error = %v", chunk.Err)
+					}
+				}
+			} else {
+				if _, errExec := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: turn2Payload}, turn2Opts); errExec != nil {
+					t.Fatalf("turn 2 Execute() failed after replay hit with expired ownership: %v", errExec)
+				}
+			}
+
+			if len(turn2Body) == 0 {
+				t.Fatal("turn 2 request never reached upstream")
+			}
+			if strings.Contains(string(turn2Body), replayedSig) {
+				t.Fatalf("turn 2 leaked expired replayed signature upstream: %s", turn2Body)
+			}
+			foundSentinel := false
+			for _, content := range ojson.GetBytes(turn2Body, "request.contents").Array() {
+				for _, part := range content.Get("parts").Array() {
+					if part.Get("functionCall").Exists() && part.Get("thoughtSignature").String() == sentinel {
+						foundSentinel = true
+					}
+				}
+			}
+			if !foundSentinel {
+				t.Fatalf("expected scrubbed replayed functionCall to carry %q; body=%s", sentinel, turn2Body)
+			}
+		})
 	}
 }

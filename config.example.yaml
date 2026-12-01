@@ -103,12 +103,17 @@ server:
     #   exclude: []                     # Additional interface patterns to exclude
     # auth-required: true               # Advertise auth=1 (credentials required)
 
-  # Local persistent KV store settings (bbolt). Ignored when Home mode is enabled.
+  # Local persistent KV store settings (bbolt) and global cache retention defaults.
+  # Local bbolt persistence (disabled/path) is ignored when Home mode is enabled.
   kv-store:
     # Disable local bbolt KV persistence and fall back to in-memory maps (default: false).
     disabled: false
     # File path for the bbolt database (default: "<auth-dir>/kv.db" when empty).
     path: ""
+    # Global TTL for cached thought signatures and Antigravity thought-signature ownership leases
+    # (Go duration string with whole-second precision, minimum "1s", e.g. "24h", "168h", "720h"; default: "168h").
+    # Applies to both persistent KV (local bbolt / Home KV) and in-memory fallback.
+    thought-signature-ttl: "168h"
 
 # Management API settings
 management:
