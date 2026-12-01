@@ -42,7 +42,10 @@ const (
 	// scheduler.pick.cancel (capabilities.scheduler_pick_cancel), attaches
 	// host_callback_id to scheduler.pick requests, and exposes host.context.done
 	// and host.context.wait host callbacks for observing request cancellation.
-	SchemaVersion uint32 = 11
+	SchemaVersion uint32 = 12
+	// SchemaVersionDataPlaneAPI is the first schema version that supports
+	// plugin-owned public data-plane routes (capability data_plane_api).
+	SchemaVersionDataPlaneAPI uint32 = 12
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3

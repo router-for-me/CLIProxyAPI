@@ -277,7 +277,7 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.ManagementAPI {
 		plugin.Capabilities.ManagementAPI = adapter
 	}
-	if resp.Capabilities.DataPlaneAPI {
+	if schemaVersion >= pluginabi.SchemaVersionDataPlaneAPI && resp.Capabilities.DataPlaneAPI {
 		plugin.Capabilities.DataPlaneAPI = adapter
 	}
 	if resp.Capabilities.QuotaProvider {
