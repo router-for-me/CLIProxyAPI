@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -329,6 +330,12 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", err
 	}
 	if err = s.upsertAuthRecord(ctx, relID, path); err != nil {
+		if errors.Is(err, cliproxyauth.ErrStaleCredentialWrite) {
+			// The mirror now holds the skipped content; restore the stored record.
+			if errRestore := s.restoreAuthMirror(ctx, relID, path); errRestore != nil {
+				return "", errors.Join(err, errRestore)
+			}
+		}
 		return "", err
 	}
 	return path, nil
@@ -600,6 +607,9 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 		return fmt.Errorf("postgres store: database not configured")
 	}
 	jsonPayload := json.RawMessage(data)
+	if expected, ok := cliproxyauth.PersistExpectedTokens(ctx); ok {
+		return s.persistAuthIfUnrotated(ctx, relID, jsonPayload, expected)
+	}
 	query := fmt.Sprintf(`
 		INSERT INTO %s (id, content, created_at, updated_at)
 		VALUES ($1, $2, NOW(), NOW())
@@ -608,6 +618,48 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 	`, s.fullTableName(s.cfg.AuthTable))
 	if _, err := s.db.ExecContext(ctx, query, relID, jsonPayload); err != nil {
 		return fmt.Errorf("postgres store: upsert auth record: %w", err)
+	}
+	return nil
+}
+
+// persistAuthIfUnrotated writes the record only while the stored refresh and
+// access tokens are still the expected ones, or creates it when no row exists.
+// Tokens resolve from their snake_case keys with the legacy camelCase fallback,
+// as cliproxyauth.IsStaleRefreshWrite reads them.
+// Both statements are single-row atomic, so a refresh committed by another
+// instance is never replaced; a conflict returns ErrStaleCredentialWrite.
+func (s *PostgresStore) persistAuthIfUnrotated(ctx context.Context, relID string, payload json.RawMessage, expected cliproxyauth.CredentialTokens) error {
+	table := s.fullTableName(s.cfg.AuthTable)
+	updated, errUpdate := s.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET content = $2, updated_at = NOW() WHERE id = $1 AND COALESCE(NULLIF(content->>'refresh_token', ''), content->>'refreshToken', '') = $3 AND COALESCE(NULLIF(content->>'access_token', ''), content->>'accessToken', '') = $4", table), relID, payload, expected.RefreshToken, expected.AccessToken)
+	if errUpdate != nil {
+		return fmt.Errorf("postgres store: conditional update auth record: %w", errUpdate)
+	}
+	if count, errCount := updated.RowsAffected(); errCount != nil {
+		return fmt.Errorf("postgres store: conditional update auth record: %w", errCount)
+	} else if count == 1 {
+		return nil
+	}
+	inserted, errInsert := s.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s (id, content, created_at, updated_at) VALUES ($1, $2, NOW(), NOW()) ON CONFLICT (id) DO NOTHING", table), relID, payload)
+	if errInsert != nil {
+		return fmt.Errorf("postgres store: insert auth record: %w", errInsert)
+	}
+	if count, errCount := inserted.RowsAffected(); errCount != nil {
+		return fmt.Errorf("postgres store: insert auth record: %w", errCount)
+	} else if count == 1 {
+		return nil
+	}
+	return cliproxyauth.ErrStaleCredentialWrite
+}
+
+// restoreAuthMirror rewrites the local mirror of relID from the stored record.
+func (s *PostgresStore) restoreAuthMirror(ctx context.Context, relID, path string) error {
+	var content string
+	query := fmt.Sprintf("SELECT content FROM %s WHERE id = $1", s.fullTableName(s.cfg.AuthTable))
+	if errQuery := s.db.QueryRowContext(ctx, query, relID).Scan(&content); errQuery != nil {
+		return fmt.Errorf("postgres store: read auth record for mirror: %w", errQuery)
+	}
+	if errWrite := misc.WriteFileAtomic(path, []byte(content), 0o600); errWrite != nil {
+		return fmt.Errorf("postgres store: restore auth mirror: %w", errWrite)
 	}
 	return nil
 }

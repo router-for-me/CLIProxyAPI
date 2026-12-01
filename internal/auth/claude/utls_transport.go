@@ -198,7 +198,27 @@ func newUtlsRoundTripper(cfg *config.SDKConfig) *utlsRoundTripper {
 	return roundTripper
 }
 
+// claudeDialError marks a failure inside dialTLSContext: the TCP dial, the proxy
+// handshake, the ClientHello preset or the TLS handshake. net/http writes no
+// request bytes before DialTLSContext returns, so a refresh grant that failed
+// here was never sent.
+type claudeDialError struct {
+	err error
+}
+
+func (e *claudeDialError) Error() string { return e.err.Error() }
+
+func (e *claudeDialError) Unwrap() error { return e.err }
+
 func (t *utlsRoundTripper) dialTLSContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, errDial := t.dialTLS(ctx, network, addr)
+	if errDial != nil {
+		return nil, &claudeDialError{err: errDial}
+	}
+	return conn, nil
+}
+
+func (t *utlsRoundTripper) dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	var (
 		conn net.Conn
 		err  error
