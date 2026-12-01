@@ -13,12 +13,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
+	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	. "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/openai/chat-completions"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
-
-	"github.com/MoeForge/moego/ojson"
-	. "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/openai/chat-completions"
 )
 
 // convertCliResponseToOpenAIChatParams holds parameters for response conversion.
@@ -175,6 +175,7 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 			}
 		}
 		imageCount := 0
+		unsupportedMedia := false
 		var textContent strings.Builder
 		var reasoningContent strings.Builder
 		hasTextContent := false
@@ -391,16 +392,11 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 				if partResult.Get("thought").Bool() {
 					continue
 				}
-				data := inlineDataResult.Get("data").String()
-				if data == "" {
+				data := inlineDataResult.Get("data").Str
+				mimeType := antigravitygemini.AntigravityResponseMediaMIMEType(inlineDataResult)
+				if data == "" || mimeType == "" {
+					unsupportedMedia = true
 					continue
-				}
-				mimeType := inlineDataResult.Get("mimeType").String()
-				if mimeType == "" {
-					mimeType = inlineDataResult.Get("mime_type").String()
-				}
-				if mimeType == "" {
-					mimeType = "image/png"
 				}
 				imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
 				if imageCount == 0 {
@@ -421,8 +417,11 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 		if hasReasoningContent {
 			_ = templateDoc.Set("choices.0.delta.reasoning_content", reasoningContent.String())
 		}
-		hasDeltaContent = hasTextContent || hasReasoningContent || hasToolCallsArray || imageCount > 0
-		hasNonEmptyDelta = textContent.Len() > 0 || reasoningContent.Len() > 0 || hasToolCallsArray || imageCount > 0
+		if unsupportedMedia {
+			translatorcommon.SetInlineMediaWarning(templateDoc)
+		}
+		hasDeltaContent = hasTextContent || hasReasoningContent || hasToolCallsArray || imageCount > 0 || unsupportedMedia
+		hasNonEmptyDelta = textContent.Len() > 0 || reasoningContent.Len() > 0 || hasToolCallsArray || imageCount > 0 || unsupportedMedia
 	}
 
 	if !params.SawFinishReason && params.UpstreamFinishReason != "" && usageResult.Exists() && appendAntigravityOpenAIToolCallCloses(templateDoc, params) {
@@ -707,12 +706,12 @@ func setOpenAIUsageMetadataDoc(templateDoc *ojson.Doc, usageResult ojson.Result)
 //
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
-func ConvertAntigravityResponseToOpenAINonStream(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
+func ConvertAntigravityResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
 	responseResult := ojson.GetBytesNoCopy(rawJSON, "response")
 	if responseResult.Exists() {
 		responseJSON := restoreAntigravityOpenAIFunctionNames([]byte(responseResult.Raw), originalRequestRawJSON)
 		// Function names are already restored above; pass nil for originalRequestRawJSON to prevent double restoration.
-		return ConvertGeminiResponseToOpenAINonStream(ctx, modelName, nil, requestRawJSON, responseJSON, param)
+		return ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(nil, requestRawJSON, responseJSON, antigravitygemini.AntigravityResponseMediaMIMEType)
 	}
 	return []byte{}
 }

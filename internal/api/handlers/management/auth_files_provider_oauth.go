@@ -45,6 +45,16 @@ type antigravityOAuthService interface {
 	FetchProjectID(ctx context.Context, accessToken string) (string, error)
 }
 
+type antigravityLoginOAuthService interface {
+	FetchLoginIdentity(context.Context, string) (email, subject string, err error)
+	FetchLoginProject(context.Context, string) (antigravity.LoginProject, error)
+}
+
+type antigravityPKCEOAuthService interface {
+	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
+	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
+}
+
 type claudeOAuthService interface {
 	GenerateAuthURL(state string, pkceCodes *claude.PKCECodes) (string, string, error)
 	ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes) (*claude.ClaudeAuthBundle, error)
@@ -728,6 +738,10 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 }
 
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	h.requestAntigravityToken(c, false)
+}
+
+func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -744,8 +758,31 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		return
 	}
 
+	var (
+		pkceSvc      antigravityPKCEOAuthService
+		supportsPKCE bool
+		pkceCodes    *antigravity.PKCECodes
+	)
+	if v8Login {
+		pkceSvc, supportsPKCE = authSvc.(antigravityPKCEOAuthService)
+		if supportsPKCE {
+			var errPKCE error
+			pkceCodes, errPKCE = antigravity.GeneratePKCECodes()
+			if errPKCE != nil {
+				log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+				return
+			}
+		}
+	}
+
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
-	authURL := authSvc.BuildAuthURL(state, redirectURI)
+	var authURL string
+	if supportsPKCE {
+		authURL = pkceSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	} else {
+		authURL = authSvc.BuildAuthURL(state, redirectURI)
+	}
 
 	RegisterOAuthSessionWithProxy(state, "antigravity", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
@@ -756,12 +793,18 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/antigravity/callback")
 		if errTarget != nil {
+			if v8Login {
+				CancelOAuthSession(state)
+			}
 			log.WithError(errTarget).Error("failed to compute antigravity callback target")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
 		var errStart error
 		if forwarder, errStart = startCallbackForwarder(antigravity.CallbackPort, "antigravity", targetURL); errStart != nil {
+			if v8Login {
+				CancelOAuthSession(state)
+			}
 			log.WithError(errStart).Error("failed to start antigravity callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -774,6 +817,13 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 
 		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-antigravity-%s.oauth", state))
+		if v8Login {
+			defer func() {
+				if errRemove := os.Remove(waitFile); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+					log.Warn("Failed to clean up Antigravity OAuth callback file")
+				}
+			}()
+		}
 		deadline := time.Now().Add(5 * time.Minute)
 		var authCode string
 		for {
@@ -790,7 +840,9 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 				_ = json.Unmarshal(data, &payload)
 				_ = os.Remove(waitFile)
 				if errStr := strings.TrimSpace(payload["error"]); errStr != "" {
-					log.Errorf("Authentication failed: %s", errStr)
+					if !v8Login {
+						log.Errorf("Authentication failed: %s", errStr)
+					}
 					SetOAuthSessionError(state, "Authentication failed")
 					return
 				}
@@ -810,17 +862,40 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
-		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		credentialCtx := ctx
+		if v8Login {
+			var cancel context.CancelFunc
+			credentialCtx, cancel = context.WithTimeout(ctx, antigravity.OAuthLoginTimeout)
+			defer cancel()
+		}
+		var tokenResp *antigravity.TokenResponse
+		var errToken error
+		if supportsPKCE {
+			tokenResp, errToken = pkceSvc.ExchangeCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
+		} else {
+			tokenResp, errToken = authSvc.ExchangeCodeForTokens(credentialCtx, authCode, redirectURI)
+		}
 		if errToken != nil {
-			log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
+			if !v8Login {
+				log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
+			}
 			SetOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
 
+		if tokenResp == nil {
+			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
 		accessToken := strings.TrimSpace(tokenResp.AccessToken)
 		if accessToken == "" {
 			log.Error("antigravity: token exchange returned empty access token")
 			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
+
+		if v8Login {
+			h.completeAntigravityV8Login(ctx, credentialCtx, authSvc, tokenResp, state, sessionProxyURL)
 			return
 		}
 
@@ -893,6 +968,33 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	}()
 
 	c.JSON(200, respPayload)
+}
+
+func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context, authSvc antigravityOAuthService, token *antigravity.TokenResponse, state, sessionProxyURL string) {
+	service, ok := authSvc.(antigravityLoginOAuthService)
+	if !ok {
+		SetOAuthSessionError(state, "Antigravity login verification unavailable")
+		return
+	}
+	accessToken := strings.TrimSpace(token.AccessToken)
+	email, subject, errIdentity := service.FetchLoginIdentity(credentialCtx, accessToken)
+	if errIdentity != nil {
+		SetOAuthSessionError(state, "Failed to verify Google account identity")
+		return
+	}
+	project, errProject := service.FetchLoginProject(credentialCtx, accessToken)
+	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
+		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
+		return
+	}
+	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
+	if record == nil || credentialCtx.Err() != nil {
+		SetOAuthSessionError(state, "Incomplete or expired login credential")
+		return
+	}
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+		fmt.Println("Antigravity authentication successful")
+	}
 }
 
 func (h *Handler) RequestXAIToken(c *gin.Context) {

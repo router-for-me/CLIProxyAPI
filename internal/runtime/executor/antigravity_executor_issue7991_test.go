@@ -113,7 +113,7 @@ func TestAntigravityIssue7991ExecuteClaudeNonStreamRejectsHTTP200WithoutSSEJSON(
 					t.Fatalf("Execute() Claude error body = %q, want valid Claude api_error JSON", errMsg)
 				}
 			}
-			if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+			if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 				t.Fatal("invalid upstream response cleared prior credits failure state")
 			}
 		})
@@ -150,7 +150,7 @@ func TestAntigravityIssue7991ExecuteClaudeNonStreamPreservesValidSSEWithoutFinis
 	if got := ojson.GetBytes(resp.Payload, "content.0.text").String(); got != "hello from sse" {
 		t.Fatalf("Execute() content.0.text = %q, want %q; payload=%s", got, "hello from sse", resp.Payload)
 	}
-	if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); loaded {
+	if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); loaded {
 		t.Fatal("valid upstream response did not clear prior credits failure state")
 	}
 }

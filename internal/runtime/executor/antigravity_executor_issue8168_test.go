@@ -3,9 +3,11 @@ package executor
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -157,7 +159,15 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 	expired := time.Now().Add(-time.Minute).Format(time.RFC3339)
 	future := time.Now().Add(time.Hour).Format(time.RFC3339)
 
-	t.Run("same refresh token preserves scope across Refresh and ensureAccessTokenWithOptions and repeated rotations", func(t *testing.T) {
+	assertContinuityRejected := func(t *testing.T, label string, err error) {
+		t.Helper()
+		var stErr statusErr
+		if !errors.As(err, &stErr) || stErr.code != http.StatusUnauthorized || !stErr.credentialScoped {
+			t.Fatalf("%s error = %v, want credential-scoped 401", label, err)
+		}
+	}
+
+	t.Run("same grant preserves scope across Refresh and ensureAccessTokenWithOptions and repeated rotations", func(t *testing.T) {
 		preAuth := &cliproxyauth.Auth{
 			ID:       "ag-home-sig",
 			Provider: "antigravity",
@@ -169,6 +179,10 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 				"expired":       expired,
 			},
 		}
+		grant := antigravitySignatureGrantIdentity(preAuth)
+		preAuth.Metadata[antigravitySignatureGrantScopeMetadataKey] = grant
+		preAuth.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(preAuth)
+
 		scopeBefore := antigravitySignatureCacheScope(preAuth)
 		const model = "claude-sonnet-4-6"
 		const thinkingText = "cached before home refresh"
@@ -177,7 +191,8 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 			t.Fatal("failed to seed pre-refresh signature cache")
 		}
 
-		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sig","provider":"antigravity","status":"active","metadata":{"access_token":"at-rotated-2","refresh_token":"rt-same","project_id":"proj-1","expires_in":3600,"expired":%q}},"auth_index":"idx-1"}`, future))
+		binding2 := antigravityCredentialScope("grant:", "rt-same\x00at-rotated-2")
+		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sig","provider":"antigravity","status":"active","metadata":{"access_token":"at-rotated-2","refresh_token":"rt-same","project_id":"proj-1","expires_in":3600,"expired":%q,%q:%q,%q:%q}},"auth_index":"idx-1"}`, future, antigravitySignatureGrantScopeMetadataKey, grant, antigravitySignatureGrantBindingMetadataKey, binding2))
 
 		refreshed, errRefresh := exec.Refresh(context.Background(), preAuth)
 		if errRefresh != nil {
@@ -208,7 +223,8 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 
 		// Verify a second consecutive rotation preserves the original scope.
 		merged.Metadata["expired"] = expired
-		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sig","provider":"antigravity","status":"active","metadata":{"access_token":"at-rotated-3","refresh_token":"rt-same","project_id":"proj-1","expires_in":3600,"expired":%q}},"auth_index":"idx-1"}`, future))
+		binding3 := antigravityCredentialScope("grant:", "rt-same\x00at-rotated-3")
+		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sig","provider":"antigravity","status":"active","metadata":{"access_token":"at-rotated-3","refresh_token":"rt-same","project_id":"proj-1","expires_in":3600,"expired":%q,%q:%q,%q:%q}},"auth_index":"idx-1"}`, future, antigravitySignatureGrantScopeMetadataKey, grant, antigravitySignatureGrantBindingMetadataKey, binding3))
 		rotatedAgain, errAgain := exec.Refresh(context.Background(), merged)
 		if errAgain != nil {
 			t.Fatalf("second Refresh() error = %v", errAgain)
@@ -218,7 +234,7 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		}
 	})
 
-	t.Run("sanitized home response omitting refresh_token preserves scope for same email or account_id", func(t *testing.T) {
+	t.Run("sanitized home response omitting refresh_token preserves scope for same grant and identical grant-less token", func(t *testing.T) {
 		preAuth := &cliproxyauth.Auth{
 			ID:       "ag-home-sanitized",
 			Provider: "antigravity",
@@ -231,7 +247,8 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 			},
 		}
 		scopeBefore := antigravitySignatureCacheScope(preAuth)
-		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sanitized","provider":"antigravity","status":"active","metadata":{"access_token":"at-san-2","project_id":"proj-san","email":"user@example.com","expires_in":3600,"expired":%q}},"auth_index":"idx-2"}`, future))
+		// Grant-less Home refresh with identical access_token preserves scope via email rebind.
+		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sanitized","provider":"antigravity","status":"active","metadata":{"access_token":"at-san-1","project_id":"proj-san","email":"user@example.com","expires_in":3600,"expired":%q}},"auth_index":"idx-2"}`, future))
 
 		refreshed, errRefresh := exec.Refresh(context.Background(), preAuth)
 		if errRefresh != nil {
@@ -249,6 +266,7 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 			t.Fatalf("sanitized ensureAccessTokenWithOptions() changed antigravitySignatureCacheScope: before=%q after=%q", scopeBefore, gotScope)
 		}
 
+		// Grant-stamped sanitized rotation omitting refresh_token preserves scope across rotated access_token.
 		preAccountID := &cliproxyauth.Auth{
 			ID:       "ag-home-sanitized-acct",
 			Provider: "antigravity",
@@ -258,10 +276,13 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 				"project_id":   "proj-san",
 				"account_id":   "acct-123",
 				"expired":      expired,
+				antigravitySignatureGrantScopeMetadataKey:   "grant:home-acct-123",
+				antigravitySignatureGrantBindingMetadataKey: antigravityCredentialScope("grant:", "\x00at-acct-1"),
 			},
 		}
 		scopeAccountBefore := antigravitySignatureCacheScope(preAccountID)
-		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sanitized-acct","provider":"antigravity","status":"active","metadata":{"access_token":"at-acct-2","project_id":"proj-san","account_id":"acct-123","expires_in":3600,"expired":%q}},"auth_index":"idx-2b"}`, future))
+		acctBinding2 := antigravityCredentialScope("grant:", "\x00at-acct-2")
+		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-sanitized-acct","provider":"antigravity","status":"active","metadata":{"access_token":"at-acct-2","project_id":"proj-san","account_id":"acct-123","expires_in":3600,"expired":%q,%q:"grant:home-acct-123",%q:%q}},"auth_index":"idx-2b"}`, future, antigravitySignatureGrantScopeMetadataKey, antigravitySignatureGrantBindingMetadataKey, acctBinding2))
 		refreshedAcct, errAcct := exec.Refresh(context.Background(), preAccountID)
 		if errAcct != nil {
 			t.Fatalf("account_id Refresh() error = %v", errAcct)
@@ -271,7 +292,7 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		}
 	})
 
-	t.Run("shared project_id without account identity does not leak cached signature across replacement", func(t *testing.T) {
+	t.Run("shared project_id without account identity rejects grant-less replacement and does not leak cached signature", func(t *testing.T) {
 		accountA := &cliproxyauth.Auth{
 			ID:       "ag-home-shared-proj",
 			Provider: "antigravity",
@@ -295,10 +316,30 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-shared-proj","provider":"antigravity","status":"active","metadata":{"access_token":"at-account-b","project_id":"shared-proj","expires_in":3600,"expired":%q}},"auth_index":"idx-shared"}`, future))
 
 		refreshedB, errRefresh := exec.Refresh(context.Background(), accountA)
-		if errRefresh != nil {
-			t.Fatalf("Refresh() error = %v", errRefresh)
+		if refreshedB != nil {
+			t.Fatalf("Refresh() returned non-nil auth on grant-less token replacement: %+v", refreshedB)
 		}
-		scopeB := antigravitySignatureCacheScope(refreshedB)
+		assertContinuityRejected(t, "Refresh(shared project_id replacement)", errRefresh)
+
+		tokEnsureB, ensureB, _, errEnsure := exec.ensureAccessTokenWithOptions(context.Background(), accountA, false)
+		if tokEnsureB != "" || ensureB != nil {
+			t.Fatalf("ensureAccessTokenWithOptions() = (%q, %+v), want empty/nil on grant-less token replacement", tokEnsureB, ensureB)
+		}
+		assertContinuityRejected(t, "ensureAccessTokenWithOptions(shared project_id replacement)", errEnsure)
+
+		// Distinct accounts sharing the project remain isolated.
+		accountB := &cliproxyauth.Auth{
+			ID:       "ag-home-shared-proj",
+			Provider: "antigravity",
+			Index:    "idx-shared",
+			Metadata: map[string]any{
+				"access_token": "at-account-b",
+				"project_id":   "shared-proj",
+				"expired":      future,
+			},
+		}
+		assertContinuityRejected(t, "verify shared project_id", verifyAntigravityHomeRefreshContinuity(antigravityHomeGrantScope(accountA), cliproxyauth.AccessTokenSHA256(accountA), accountB))
+		scopeB := antigravitySignatureCacheScope(accountB)
 		if scopeB == scopeA {
 			t.Fatalf("shared project_id without account identity reused signature scope: %q", scopeB)
 		}
@@ -309,17 +350,9 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		if gotSig != "" {
 			t.Fatalf("account B unexpectedly read account A cached signature: %q", gotSig)
 		}
-
-		_, ensureB, _, errEnsure := exec.ensureAccessTokenWithOptions(context.Background(), accountA, false)
-		if errEnsure != nil {
-			t.Fatalf("ensureAccessTokenWithOptions() error = %v", errEnsure)
-		}
-		if gotScope := antigravitySignatureCacheScope(ensureB); gotScope == scopeA {
-			t.Fatalf("ensureAccessTokenWithOptions() leaked scope across shared project_id without account identity: %q", gotScope)
-		}
 	})
 
-	t.Run("different refresh_token or account metadata does not carry over grant", func(t *testing.T) {
+	t.Run("different refresh_token or account metadata rejects replacement and does not carry over grant", func(t *testing.T) {
 		preAuth := &cliproxyauth.Auth{
 			ID:       "ag-home-replaced",
 			Provider: "antigravity",
@@ -334,28 +367,42 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 		}
 		scopeBefore := antigravitySignatureCacheScope(preAuth)
 
-		// Different refresh_token must isolate even if project_id matches.
+		// Different refresh_token with changed grant-less access_token must be rejected.
 		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-replaced","provider":"antigravity","status":"active","metadata":{"access_token":"at-new","refresh_token":"rt-account-b","project_id":"proj-a","email":"a@example.com","expires_in":3600,"expired":%q}},"auth_index":"idx-3"}`, future))
 		refreshed, errRefresh := exec.Refresh(context.Background(), preAuth)
-		if errRefresh != nil {
-			t.Fatalf("Refresh() error = %v", errRefresh)
+		if refreshed != nil {
+			t.Fatalf("Refresh() returned non-nil auth across different refresh_token: %+v", refreshed)
 		}
-		if gotScope := antigravitySignatureCacheScope(refreshed); gotScope == scopeBefore {
-			t.Fatalf("Refresh() leaked signature scope across different refresh_token: %q", gotScope)
-		}
+		assertContinuityRejected(t, "Refresh(different refresh_token)", errRefresh)
 
-		// Omitted refresh_token with different email must also isolate.
+		// Omitted refresh_token with different email and changed grant-less access_token must also be rejected.
 		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-replaced","provider":"antigravity","status":"active","metadata":{"access_token":"at-new-2","project_id":"proj-a","email":"b@example.com","expires_in":3600,"expired":%q}},"auth_index":"idx-3"}`, future))
-		_, updatedEnsure, _, errEnsure := exec.ensureAccessTokenWithOptions(context.Background(), preAuth, false)
-		if errEnsure != nil {
-			t.Fatalf("ensureAccessTokenWithOptions() error = %v", errEnsure)
+		tokEnsure, updatedEnsure, _, errEnsure := exec.ensureAccessTokenWithOptions(context.Background(), preAuth, false)
+		if tokEnsure != "" || updatedEnsure != nil {
+			t.Fatalf("ensureAccessTokenWithOptions() = (%q, %+v), want empty/nil across different email", tokEnsure, updatedEnsure)
 		}
-		if gotScope := antigravitySignatureCacheScope(updatedEnsure); gotScope == scopeBefore {
-			t.Fatalf("ensureAccessTokenWithOptions() leaked signature scope across different email: %q", gotScope)
+		assertContinuityRejected(t, "ensureAccessTokenWithOptions(different email)", errEnsure)
+
+		// The candidate credentials also derive distinct signature scopes.
+		diffRT := &cliproxyauth.Auth{
+			ID:       "ag-home-replaced",
+			Provider: "antigravity",
+			Metadata: map[string]any{"access_token": "at-new", "refresh_token": "rt-account-b", "project_id": "proj-a", "email": "a@example.com"},
+		}
+		if gotScope := antigravitySignatureCacheScope(diffRT); gotScope == scopeBefore {
+			t.Fatalf("candidate reused prior signature scope across different refresh_token: %q", gotScope)
+		}
+		diffEmail := &cliproxyauth.Auth{
+			ID:       "ag-home-replaced",
+			Provider: "antigravity",
+			Metadata: map[string]any{"access_token": "at-new-2", "project_id": "proj-a", "email": "b@example.com"},
+		}
+		if gotScope := antigravitySignatureCacheScope(diffEmail); gotScope == scopeBefore {
+			t.Fatalf("candidate reused prior signature scope across different email: %q", gotScope)
 		}
 	})
 
-	t.Run("home authoritative bound grant on refreshed auth is preserved without overwriting", func(t *testing.T) {
+	t.Run("home authoritative bound grant on refreshed auth preserves matching grant and rejects swapped grant", func(t *testing.T) {
 		preAuth := &cliproxyauth.Auth{
 			ID:       "ag-home-authoritative",
 			Provider: "antigravity",
@@ -369,16 +416,41 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 			},
 		}
 		newBinding := antigravityCredentialScope("grant:", "\x00at-auth-2")
+		// Same authoritative grant rotates cleanly without overwriting.
+		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-authoritative","provider":"antigravity","status":"active","metadata":{"access_token":"at-auth-2","project_id":"proj-auth","expires_in":3600,"expired":%q,%q:"grant:home-old-account",%q:%q}},"auth_index":"idx-4"}`, future, antigravitySignatureGrantScopeMetadataKey, antigravitySignatureGrantBindingMetadataKey, newBinding))
+
+		refreshedSame, errSame := exec.Refresh(context.Background(), preAuth)
+		if errSame != nil {
+			t.Fatalf("Refresh(same grant) error = %v", errSame)
+		}
+		if got := refreshedSame.Metadata[antigravitySignatureGrantScopeMetadataKey]; got != "grant:home-old-account" {
+			t.Fatalf("authoritative Home grant = %v, want grant:home-old-account", got)
+		}
+		if antigravitySignatureCacheScope(refreshedSame) != antigravitySignatureCacheScope(preAuth) {
+			t.Fatal("same authoritative Home grant changed signature cache scope")
+		}
+
+		// Different authoritative grant on the same auth_index must be rejected by Refresh.
 		setReply(fmt.Sprintf(`{"auth":{"id":"ag-home-authoritative","provider":"antigravity","status":"active","metadata":{"access_token":"at-auth-2","project_id":"proj-auth","expires_in":3600,"expired":%q,%q:"grant:home-new-account",%q:%q}},"auth_index":"idx-4"}`, future, antigravitySignatureGrantScopeMetadataKey, antigravitySignatureGrantBindingMetadataKey, newBinding))
 
-		refreshed, errRefresh := exec.Refresh(context.Background(), preAuth)
-		if errRefresh != nil {
-			t.Fatalf("Refresh() error = %v", errRefresh)
+		refreshedSwap, errSwap := exec.Refresh(context.Background(), preAuth)
+		if refreshedSwap != nil {
+			t.Fatalf("Refresh(swapped grant) returned non-nil auth: %+v", refreshedSwap)
 		}
-		if got := refreshed.Metadata[antigravitySignatureGrantScopeMetadataKey]; got != "grant:home-new-account" {
-			t.Fatalf("authoritative Home grant = %v, want grant:home-new-account", got)
+		assertContinuityRejected(t, "Refresh(swapped authoritative grant)", errSwap)
+
+		// An unrelated authoritative grant derives a distinct scope.
+		newAccountAuth := &cliproxyauth.Auth{
+			ID:       "ag-home-authoritative",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token": "at-auth-2",
+				"project_id":   "proj-auth",
+				antigravitySignatureGrantScopeMetadataKey:   "grant:home-new-account",
+				antigravitySignatureGrantBindingMetadataKey: newBinding,
+			},
 		}
-		if antigravitySignatureCacheScope(refreshed) == antigravitySignatureCacheScope(preAuth) {
+		if antigravitySignatureCacheScope(newAccountAuth) == antigravitySignatureCacheScope(preAuth) {
 			t.Fatal("authoritative Home grant change reused previous scope")
 		}
 	})

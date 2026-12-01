@@ -13,6 +13,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestNormalizeAntigravityModelID(t *testing.T) {
@@ -243,6 +246,44 @@ func TestPersistedAntigravityCapabilityHintsRoundTrip(t *testing.T) {
 	// Nil ModelIDs (unknown catalog) must not serialize as authoritative empty catalog
 	if gotNil := BuildPersistedAntigravityCapabilityHints(project, expectedEndpoint, AntigravityModelCapabilityHints{}); gotNil != nil {
 		t.Errorf("expected nil persisted hints for unknown catalog, got %v", gotNil)
+	}
+
+	// GrantFingerprint hashes refresh/access grants with domain separation, without storing plaintext secret.
+	grantSecret := "secret-refresh-token-account-a"
+	grantFP := AntigravityCapabilityGrantFingerprint(grantSecret, "")
+	if grantFP == "" || strings.Contains(grantFP, grantSecret) {
+		t.Fatalf("invalid grant fingerprint: %q", grantFP)
+	}
+	if AntigravityCapabilityGrantFingerprint("   ", "   ") != "" {
+		t.Fatal("expected empty grant fingerprint for blank refresh and access tokens")
+	}
+	if AntigravityCapabilityGrantFingerprint("secret-refresh-token-account-b", "") == grantFP {
+		t.Fatal("distinct refresh grants must produce distinct grant fingerprints")
+	}
+	// Access-token fallback hashes cleanly and never collides with an identical refresh_token string.
+	accessFP := AntigravityCapabilityGrantFingerprint("", grantSecret)
+	if accessFP == "" || strings.Contains(accessFP, grantSecret) {
+		t.Fatalf("invalid access-token grant fingerprint: %q", accessFP)
+	}
+	if accessFP == grantFP {
+		t.Fatal("refresh_token and access_token with identical string must not collide")
+	}
+	if AntigravityCapabilityGrantFingerprint(grantSecret, "different-access-token") != grantFP {
+		t.Fatal("refresh_token must take precedence over access_token so access rotation preserves fingerprint")
+	}
+	hintsWithGrant := hints.Clone()
+	hintsWithGrant.GrantFingerprint = grantFP
+	serializedGrant := BuildPersistedAntigravityCapabilityHints(project, expectedEndpoint, hintsWithGrant)
+	if gotGrant, okGrant := serializedGrant["grant_fingerprint"].(string); !okGrant || gotGrant != grantFP {
+		t.Fatalf("serialized grant_fingerprint = %q (%v), want %q", gotGrant, okGrant, grantFP)
+	}
+	parsedGrant, okParsedGrant := ParsePersistedAntigravityCapabilityHints(
+		map[string]any{AntigravityPersistedHintsMetaKey: serializedGrant},
+		project,
+		expectedEndpoint,
+	)
+	if !okParsedGrant || parsedGrant.GrantFingerprint != grantFP {
+		t.Fatalf("parsed GrantFingerprint = %q (ok=%v), want %q", parsedGrant.GrantFingerprint, okParsedGrant, grantFP)
 	}
 }
 
@@ -751,4 +792,363 @@ func TestFetchAntigravityAvailableModels_OmitsEmptyProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildAndParsePersistedAntigravityCapabilityHintsHashesUserTierEndpoint(t *testing.T) {
+	const (
+		rawWithCreds = "https://alice:secretpass@gateway.example"
+		project      = "proj-tier-hash"
+		endpoint     = "https://daily-cloudcode-pa.googleapis.com"
+	)
+	wantFP := coreauth.AntigravityAICodeEndpointFingerprint(rawWithCreds)
+	if !strings.HasPrefix(wantFP, "sha256:") {
+		t.Fatalf("wantFP = %q, want sha256: prefix", wantFP)
+	}
+
+	persisted := BuildPersistedAntigravityCapabilityHints(project, endpoint, AntigravityModelCapabilityHints{
+		ModelIDs:               map[string]struct{}{"gemini-3-flash": {}},
+		AICodeUserTier:         "PRO",
+		AICodeUserTierEndpoint: rawWithCreds,
+		AICodeFlagsLoaded:      true,
+	})
+	rawJSON, errMarshal := json.Marshal(persisted)
+	if errMarshal != nil {
+		t.Fatalf("json.Marshal() error = %v", errMarshal)
+	}
+	encoded := string(rawJSON)
+	if strings.Contains(encoded, "alice") || strings.Contains(encoded, "secretpass") || strings.Contains(encoded, "gateway.example") {
+		t.Fatalf("persisted hints leaked raw UserTierEndpoint or userinfo: %s", encoded)
+	}
+	if got, _ := persisted["aicode_user_tier_endpoint"].(string); got != wantFP {
+		t.Fatalf("persisted aicode_user_tier_endpoint = %q, want %q", got, wantFP)
+	}
+
+	parsed, ok := ParsePersistedAntigravityCapabilityHints(map[string]any{
+		"antigravity_capability_hints": persisted,
+	}, project, endpoint)
+	if !ok || parsed.AICodeUserTier != "PRO" || parsed.AICodeUserTierEndpoint != wantFP {
+		t.Fatalf("ParsePersistedAntigravityCapabilityHints() = (%+v, %v), want UserTier=PRO UserTierEndpoint=%q", parsed, ok, wantFP)
+	}
+
+	// Legacy persisted metadata with a raw URL normalizes to the same fingerprint on parse.
+	persisted["aicode_user_tier_endpoint"] = "https://gateway.example/"
+	parsedLegacy, okLegacy := ParsePersistedAntigravityCapabilityHints(map[string]any{
+		"antigravity_capability_hints": persisted,
+	}, project, endpoint)
+	if !okLegacy || parsedLegacy.AICodeUserTierEndpoint != wantFP {
+		t.Fatalf("legacy ParsePersistedAntigravityCapabilityHints() = (%+v, %v), want UserTierEndpoint=%q", parsedLegacy, okLegacy, wantFP)
+	}
+}
+
+func TestParseAntigravityModelDetailsField48AndThinkingLevelMax(t *testing.T) {
+	body := []byte(`{
+		"models": {
+			"claude-opus-5-5-max": {
+				"model": "MODEL_PLACEHOLDER_M700",
+				"supportsMidConversationDeveloperInstructions": true,
+				"thinkingLevel": 6
+			},
+			"gemini-4-neon-max": {
+				"model": "MODEL_PLACEHOLDER_M701",
+				"supports_mid_conversation_developer_instructions": true,
+				"thinking_level": "THINKING_LEVEL_MAX"
+			},
+			"gemini-4-neon-xhigh": {
+				"model": "MODEL_PLACEHOLDER_M468",
+				"thinkingLevel": 7
+			},
+			"gemini-3-flash": {
+				"model": "MODEL_PLACEHOLDER_M18",
+				"supportsMidConversationDeveloperInstructions": false,
+				"thinkingLevel": "HIGH"
+			}
+		}
+	}`)
+
+	hints, ok := ParseAntigravityModelCapabilityHints(body)
+	if !ok {
+		t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
+	}
+
+	if _, exists := hints.MidConversationDeveloperInstructionsModelIDs["claude-opus-5-5-max"]; !exists {
+		t.Fatalf("MidConversationDeveloperInstructionsModelIDs missing camelCase model: %+v", hints.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if _, exists := hints.MidConversationDeveloperInstructionsModelIDs["gemini-4-neon-max"]; !exists {
+		t.Fatalf("MidConversationDeveloperInstructionsModelIDs missing snake_case model: %+v", hints.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if _, exists := hints.MidConversationDeveloperInstructionsModelIDs["gemini-3-flash"]; exists {
+		t.Fatalf("MidConversationDeveloperInstructionsModelIDs should not include false model: %+v", hints.MidConversationDeveloperInstructionsModelIDs)
+	}
+
+	if got := hints.ModelThinkingLevels["claude-opus-5-5-max"]; got != "max" {
+		t.Fatalf("ModelThinkingLevels[claude-opus-5-5-max] = %q, want max (enum 6)", got)
+	}
+	if got := hints.ModelThinkingLevels["gemini-4-neon-max"]; got != "max" {
+		t.Fatalf("ModelThinkingLevels[gemini-4-neon-max] = %q, want max (THINKING_LEVEL_MAX)", got)
+	}
+	if got := hints.ModelThinkingLevels["gemini-4-neon-xhigh"]; got != "xhigh" {
+		t.Fatalf("ModelThinkingLevels[gemini-4-neon-xhigh] = %q, want xhigh (enum 7)", got)
+	}
+	if got := hints.ModelThinkingLevels["gemini-3-flash"]; got != "high" {
+		t.Fatalf("ModelThinkingLevels[gemini-3-flash] = %q, want high", got)
+	}
+
+	// Verify Clone deep-copies both new maps.
+	cloned := hints.Clone()
+	cloned.MidConversationDeveloperInstructionsModelIDs["mutated"] = struct{}{}
+	cloned.ModelThinkingLevels["claude-opus-5-5-max"] = "low"
+	if _, leaked := hints.MidConversationDeveloperInstructionsModelIDs["mutated"]; leaked {
+		t.Fatal("Clone() leaked MidConversationDeveloperInstructionsModelIDs")
+	}
+	if hints.ModelThinkingLevels["claude-opus-5-5-max"] != "max" {
+		t.Fatal("Clone() leaked ModelThinkingLevels")
+	}
+
+	// Verify persistence round-trip.
+	serialized := BuildPersistedAntigravityCapabilityHints("proj-48", AntigravityModelBaseURLDaily, hints)
+	parsed, okParse := ParsePersistedAntigravityCapabilityHints(map[string]any{
+		AntigravityPersistedHintsMetaKey: serialized,
+	}, "proj-48", AntigravityModelBaseURLDaily)
+	if !okParse {
+		t.Fatal("ParsePersistedAntigravityCapabilityHints() = false, want true")
+	}
+	if _, exists := parsed.MidConversationDeveloperInstructionsModelIDs["claude-opus-5-5-max"]; !exists {
+		t.Fatalf("persisted MidConversationDeveloperInstructionsModelIDs lost claude-opus-5-5-max: %+v", parsed.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if got := parsed.ModelThinkingLevels["claude-opus-5-5-max"]; got != "max" {
+		t.Fatalf("persisted ModelThinkingLevels[claude-opus-5-5-max] = %q, want max", got)
+	}
+
+	// Verify NormalizeAntigravityThinkingLevel handles THINKING_LEVEL_MAX = 6 and strings.
+	for _, tc := range []struct {
+		in   any
+		want string
+	}{
+		{int64(6), "max"},
+		{6, "max"},
+		{"THINKING_LEVEL_MAX", "max"},
+		{"MAX", "max"},
+		{"max", "max"},
+		{int64(7), "xhigh"},
+		{"THINKING_LEVEL_XHIGH", "xhigh"},
+		{int64(0), ""},
+		{"THINKING_LEVEL_UNSPECIFIED", ""},
+	} {
+		if got := NormalizeAntigravityThinkingLevel(tc.in); got != tc.want {
+			t.Fatalf("NormalizeAntigravityThinkingLevel(%#v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Persisted ModelThinkingLevels must allow model ID equal to level ("max":"max"),
+	// normalize valid enum strings ("THINKING_LEVEL_MAX" -> "max"), and drop unknown/empty levels.
+	rawPersisted := BuildPersistedAntigravityCapabilityHints("proj-48-levels", AntigravityModelBaseURLDaily, hints)
+	rawPersisted["modelThinkingLevels"] = map[string]any{
+		"max":     "max",
+		"model-a": "THINKING_LEVEL_MAX",
+		"model-b": "bogus",
+		"model-c": "",
+	}
+	parsedLevels, okLevels := ParsePersistedAntigravityCapabilityHints(map[string]any{
+		AntigravityPersistedHintsMetaKey: rawPersisted,
+	}, "proj-48-levels", AntigravityModelBaseURLDaily)
+	if !okLevels {
+		t.Fatal("ParsePersistedAntigravityCapabilityHints() with custom modelThinkingLevels = false, want true")
+	}
+	if len(parsedLevels.ModelThinkingLevels) != 2 {
+		t.Fatalf("parsed ModelThinkingLevels = %#v, want exactly 2 entries (max and model-a)", parsedLevels.ModelThinkingLevels)
+	}
+	if got := parsedLevels.ModelThinkingLevels["max"]; got != "max" {
+		t.Fatalf("parsed ModelThinkingLevels[max] = %q, want max", got)
+	}
+	if got := parsedLevels.ModelThinkingLevels["model-a"]; got != "max" {
+		t.Fatalf("parsed ModelThinkingLevels[model-a] = %q, want max", got)
+	}
+	if _, exists := parsedLevels.ModelThinkingLevels["model-b"]; exists {
+		t.Fatalf("unknown level for model-b must be dropped, got %#v", parsedLevels.ModelThinkingLevels)
+	}
+}
+
+func TestParseAntigravityModelCapabilityHints_TieredModelIDsAndDisabledFiltering(t *testing.T) {
+	t.Run("tieredModelIds camelCase and snake_case parse clone and persist round-trip", func(t *testing.T) {
+		for name, raw := range map[string]string{
+			"camelCase": `{
+				"models": {"gemini-3-flash": {"model": "MODEL_GEMINI_3_FLASH"}},
+				"tieredModelIds": {
+					"flashLite": ["Gemini-2.5-Flash-Lite", "gemini-2.5-flash-lite"],
+					"flash": ["gemini-3-flash"],
+					"pro": ["gemini-3.1-pro-high"]
+				}
+			}`,
+			"snake_case": `{
+				"models": {"gemini-3-flash": {"model": "MODEL_GEMINI_3_FLASH"}},
+				"tiered_model_ids": {
+					"flash_lite": ["gemini-2.5-flash-lite"],
+					"flash": ["gemini-3-flash"],
+					"pro": ["gemini-3.1-pro-high"]
+				}
+			}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				hints, ok := ParseAntigravityModelCapabilityHints([]byte(raw))
+				if !ok {
+					t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
+				}
+				if hints.TieredModelIDs == nil {
+					t.Fatal("TieredModelIDs = nil, want populated")
+				}
+				if len(hints.TieredModelIDs.FlashLite) != 1 || hints.TieredModelIDs.FlashLite[0] != "gemini-2.5-flash-lite" {
+					t.Fatalf("FlashLite = %#v, want [gemini-2.5-flash-lite]", hints.TieredModelIDs.FlashLite)
+				}
+				if len(hints.TieredModelIDs.Flash) != 1 || hints.TieredModelIDs.Flash[0] != "gemini-3-flash" {
+					t.Fatalf("Flash = %#v, want [gemini-3-flash]", hints.TieredModelIDs.Flash)
+				}
+				if len(hints.TieredModelIDs.Pro) != 1 || hints.TieredModelIDs.Pro[0] != "gemini-3.1-pro-high" {
+					t.Fatalf("Pro = %#v, want [gemini-3.1-pro-high]", hints.TieredModelIDs.Pro)
+				}
+
+				cloned := hints.Clone()
+				cloned.TieredModelIDs.Pro[0] = "mutated"
+				if hints.TieredModelIDs.Pro[0] != "gemini-3.1-pro-high" {
+					t.Fatal("Clone() aliased TieredModelIDs slice")
+				}
+
+				persisted := BuildPersistedAntigravityCapabilityHints("proj-tiered", AntigravityModelBaseURLDaily, hints)
+				restored, okRestore := ParsePersistedAntigravityCapabilityHints(map[string]any{
+					AntigravityPersistedHintsMetaKey: persisted,
+				}, "proj-tiered", AntigravityModelBaseURLDaily)
+				if !okRestore || restored.TieredModelIDs == nil || len(restored.TieredModelIDs.FlashLite) != 1 || restored.TieredModelIDs.FlashLite[0] != "gemini-2.5-flash-lite" {
+					t.Fatalf("persisted round-trip TieredModelIDs = %#v (ok=%v)", restored.TieredModelIDs, okRestore)
+				}
+			})
+		}
+
+		if _, ok := ParseAntigravityModelCapabilityHints([]byte(`{"models":{},"tieredModelIds":"not-an-object"}`)); ok {
+			t.Fatal("invalid tieredModelIds type unexpectedly succeeded")
+		}
+	})
+
+	t.Run("M-04 disabled true models are skipped from ModelIDs, capabilities, and ThinkingGroups", func(t *testing.T) {
+		payload := []byte(`{
+			"models": {
+				"gemini-enabled-low": {
+					"model": "MODEL_ENABLED_LOW",
+					"maxOutputTokens": 8192,
+					"supportsAdaptiveThinking": true
+				},
+				"gemini-enabled-high": {
+					"model": "MODEL_ENABLED_HIGH",
+					"disabled": true,
+					"maxOutputTokens": 16384,
+					"supportsAdaptiveThinking": true,
+					"supportsMidConversationDeveloperInstructions": true,
+					"thinkingLevel": 6
+				}
+			},
+			"groupedModels": {
+				"gemini-enabled": {
+					"supportedThinkingLevels": [
+						{"thinkingSuffix": "low"},
+						{"thinkingSuffix": "high"}
+					]
+				}
+			}
+		}`)
+		hints, ok := ParseAntigravityModelCapabilityHints(payload)
+		if !ok {
+			t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
+		}
+		if _, exists := hints.ModelIDs["gemini-enabled-low"]; !exists {
+			t.Fatal("expected enabled model in ModelIDs")
+		}
+		if _, leaked := hints.ModelIDs["gemini-enabled-high"]; leaked {
+			t.Fatal("disabled model leaked into ModelIDs")
+		}
+		if _, leaked := hints.ModelEnums["gemini-enabled-high"]; leaked {
+			t.Fatal("disabled model leaked into ModelEnums")
+		}
+		if _, leaked := hints.AdaptiveThinkingModelIDs["gemini-enabled-high"]; leaked {
+			t.Fatal("disabled model leaked into AdaptiveThinkingModelIDs")
+		}
+		if _, leaked := hints.MidConversationDeveloperInstructionsModelIDs["gemini-enabled-high"]; leaked {
+			t.Fatal("disabled model leaked into MidConversationDeveloperInstructionsModelIDs")
+		}
+		if _, leaked := hints.ModelThinkingLevels["gemini-enabled-high"]; leaked {
+			t.Fatal("disabled model leaked into ModelThinkingLevels")
+		}
+		if _, leaked := hints.ThinkingGroups["gemini-enabled"]["high"]; leaked {
+			t.Fatalf("disabled grouped variant leaked into ThinkingGroups: %#v", hints.ThinkingGroups)
+		}
+		if got := hints.ThinkingGroups["gemini-enabled"]["low"]; got != 8192 {
+			t.Fatalf("enabled grouped variant limit = %d, want 8192", got)
+		}
+
+		allDisabled, okAll := ParseAntigravityModelCapabilityHints([]byte(`{"models":{"only-disabled":{"model":"MODEL_X","disabled":true}}}`))
+		if !okAll || allDisabled.ModelIDs == nil || len(allDisabled.ModelIDs) != 0 {
+			t.Fatalf("all-disabled catalog = %#v (ok=%v), want non-nil empty ModelIDs", allDisabled.ModelIDs, okAll)
+		}
+	})
+
+	t.Run("M-04 explicitly disabled models are excluded from webSearchModelIds, tieredModelIds, and synthesized orchestrators", func(t *testing.T) {
+		payload := []byte(`{
+			"webSearchModelIds": [
+				"gemini-disabled-search",
+				"gemini-4-carbon-high",
+				"gemini-pro-orchestrator"
+			],
+			"tieredModelIds": {
+				"flash": ["gemini-disabled-search", "gemini-3-flash"],
+				"pro": ["gemini-4-carbon-high", "gemini-pro-orchestrator"]
+			},
+			"models": {
+				"gemini-disabled-search": {
+					"model": "MODEL_DISABLED_SEARCH",
+					"disabled": true
+				},
+				"gemini-3-flash": {
+					"model": "MODEL_GEMINI_3_FLASH"
+				},
+				"gemini-4-carbon-high": {
+					"model": "MODEL_GEMINI_4_CARBON_HIGH"
+				},
+				"gemini-pro-orchestrator": {
+					"model": "MODEL_GEMINI_PRO_ORCHESTRATOR",
+					"disabled": true
+				}
+			}
+		}`)
+		hints, ok := ParseAntigravityModelCapabilityHints(payload)
+		if !ok {
+			t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
+		}
+		// Disabled model listed in webSearchModelIds must be excluded from WebSearchModelIDs and TieredModelIDs.
+		if _, leaked := hints.WebSearchModelIDs["gemini-disabled-search"]; leaked {
+			t.Fatalf("disabled model leaked into WebSearchModelIDs: %#v", hints.WebSearchModelIDs)
+		}
+		if _, exists := hints.WebSearchModelIDs["gemini-4-carbon-high"]; !exists {
+			t.Fatalf("enabled model missing from WebSearchModelIDs: %#v", hints.WebSearchModelIDs)
+		}
+		// Explicitly disabled gemini-pro-orchestrator must NOT be re-synthesized even when gemini-4-carbon-high is enabled.
+		if _, leaked := hints.ModelIDs[AntigravityOrchestratorProModelID]; leaked {
+			t.Fatalf("disabled %s was re-synthesized into ModelIDs: %#v", AntigravityOrchestratorProModelID, hints.ModelIDs)
+		}
+		if _, leaked := hints.ModelEnums[AntigravityOrchestratorProModelID]; leaked {
+			t.Fatalf("disabled %s was re-synthesized into ModelEnums: %#v", AntigravityOrchestratorProModelID, hints.ModelEnums)
+		}
+		if _, leaked := hints.WebSearchModelIDs[AntigravityOrchestratorProModelID]; leaked {
+			t.Fatalf("disabled %s leaked into WebSearchModelIDs: %#v", AntigravityOrchestratorProModelID, hints.WebSearchModelIDs)
+		}
+		// An unlisted sibling orchestrator must not gain authorization.
+		if _, okG1 := hints.ModelIDs[AntigravityOrchestratorProG1ModelID]; okG1 {
+			t.Fatalf("unexpected unlisted %s in ModelIDs: %#v", AntigravityOrchestratorProG1ModelID, hints.ModelIDs)
+		}
+		if hints.TieredModelIDs == nil {
+			t.Fatal("TieredModelIDs = nil, want populated")
+		}
+		if len(hints.TieredModelIDs.Flash) != 1 || hints.TieredModelIDs.Flash[0] != "gemini-3-flash" {
+			t.Fatalf("TieredModelIDs.Flash = %#v, want [gemini-3-flash]", hints.TieredModelIDs.Flash)
+		}
+		if len(hints.TieredModelIDs.Pro) != 1 || hints.TieredModelIDs.Pro[0] != "gemini-4-carbon-high" {
+			t.Fatalf("TieredModelIDs.Pro = %#v, want [gemini-4-carbon-high]", hints.TieredModelIDs.Pro)
+		}
+	})
 }
