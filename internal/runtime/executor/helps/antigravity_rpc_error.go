@@ -312,9 +312,8 @@ func IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode int, body []byte) b
 	return strings.Contains(strings.ToLower(string(unwrapped)), "incomplete envelope: unexpected eof")
 }
 
-// IsAntigravityHardBillingReason reports whether reason matches any of the 7
-// Hub 2.36.0 non-retryable hard-billing / spend-cap ErrorInfo reasons
-// (supporting both canonical *_EXCEEDED spellings and *_EXHAUSTED aliases).
+// IsAntigravityHardBillingReason identifies non-retryable billing, credit,
+// spend-cap or tier-quota reasons, not project or access policy denials.
 func IsAntigravityHardBillingReason(reason string) bool {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
 	case "MONETIZATION_DENIED",
@@ -325,44 +324,29 @@ func IsAntigravityHardBillingReason(reason string) bool {
 		"PROJECT_SPEND_CAP_EXCEEDED",
 		"PROJECT_SPEND_CAP_EXHAUSTED",
 		"INSUFFICIENT_CREDITS",
-		"CREDITS_EXHAUSTED",
 		"INSUFFICIENT_G1_CREDITS_BALANCE",
+		"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
+		"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+		"CREDITS_EXHAUSTED",
 		"FREE_TIER_LIMIT_EXCEEDED",
 		"FREE_TIER_LIMIT_EXHAUSTED",
 		"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
 		"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
 		"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
-		"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED":
+		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED":
 		return true
 	default:
 		return false
 	}
 }
 
-// HasAntigravityHardBillingReason reports whether an object- or array-wrapped
-// Google RPC error body carries a google.rpc.ErrorInfo detail whose reason is
-// one of the 7 hard-billing / spend-cap codes.
+// HasAntigravityHardBillingReason checks all supported Google RPC error envelopes.
 func HasAntigravityHardBillingReason(body []byte) bool {
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return false
-	}
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
-		}
-		for _, detail := range details.Array() {
-			if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			if IsAntigravityHardBillingReason(detail.Get("reason").String()) {
-				return true
-			}
-		}
-	}
-	return false
+	found := false
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		found = found || (!info.Untyped && IsAntigravityHardBillingReason(info.Reason))
+	})
+	return found
 }
 
 func isASCIIAlphaNum(b byte) bool {
@@ -589,40 +573,31 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 // an object- or array-wrapped Google RPC error carrying a google.rpc.ErrorInfo
 // detail with reason == "AI_POLICY_REQUIRED".
 func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return ""
-	}
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
+	var paID string
+	canonical := false
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Reason != "AI_POLICY_REQUIRED" || canonical {
+			return
 		}
-		for _, detail := range details.Array() {
-			if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			if !strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "AI_POLICY_REQUIRED") {
-				continue
-			}
-			pa := detail.Get("metadata.pa_id")
-			if !pa.Exists() || pa.Type == ojson.Null {
-				continue
-			}
-			if paID := strings.TrimSpace(pa.String()); paID != "" {
-				return strings.Clone(paID)
-			}
+		if value := strings.TrimSpace(info.Metadata.Get("pa_id").Str); value != "" && (paID == "" || info.IsAICodeDomain()) {
+			paID, canonical = strings.Clone(value), info.IsAICodeDomain()
 		}
-	}
-	return ""
+	})
+	return paID
 }
 
 func classifyAntigravityPolicyReason(raw string) (reason string, credentialTerminal bool, requestTerminal bool) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if IsAntigravityHardBillingReason(upper) {
+		return strings.Clone(upper), true, false
+	}
 	switch upper {
 	case "ACCOUNT_SUSPENDED",
+		"SERVICE_SUSPENDED",
+		"USER_SUSPENDED",
+		"ACCOUNT_DISABLED",
 		"USER_DISABLED",
-		"MONETIZATION_DENIED",
+		"PROJECT_DISABLED",
 		"GEMINI_ENTERPRISE_LICENSE_NOT_VALID",
 		"GEMINI_ENTERPRISE_LICENSE_REQUIRED",
 		"INELIGIBLE_ACCOUNT",
@@ -632,21 +607,10 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 		"CONSUMER_INVALID",
 		"SERVICE_DISABLED",
 		"API_KEY_INVALID",
+		"INVALID_API_KEY",
+		"AUTH_FAILED",
+		"UNAUTHENTICATED",
 		"ACCESS_TOKEN_EXPIRED",
-		"PREPAID_BALANCE_EXCEEDED",
-		"PREPAID_BALANCE_EXHAUSTED",
-		"INSUFFICIENT_CREDITS",
-		"CREDITS_EXHAUSTED",
-		"FREE_TIER_LIMIT_EXCEEDED",
-		"FREE_TIER_LIMIT_EXHAUSTED",
-		"USER_SPEND_CAP_EXCEEDED",
-		"USER_SPEND_CAP_EXHAUSTED",
-		"PROJECT_SPEND_CAP_EXCEEDED",
-		"PROJECT_SPEND_CAP_EXHAUSTED",
-		"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
 		"SECURITY_POLICY_VIOLATED",
 		"ACCOUNT_STATE_INVALID",
 		"USER_PROJECT_DENIED":
@@ -656,8 +620,8 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI":
 		return strings.Clone(upper), false, true
-	case "TOS_VIOLATION":
-		return "TOS_VIOLATION", true, true
+	case "TOS_VIOLATION", "VALIDATION_REQUIRED":
+		return strings.Clone(upper), true, true
 	default:
 		return "", false, false
 	}
@@ -672,32 +636,26 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 //
 // TOS_VIOLATION is classified as both credentialTerminal and requestTerminal.
 func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return "", false, false
-	}
-	for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
+	bestPriority := -1
+	bestRequestTerminal := false
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		// A legacy denial can stop this request, but cannot establish a
+		// typed policy classification or justify changing credential state.
+		if info.Untyped {
+			return
 		}
-		for _, detail := range details.Array() {
-			detailType := strings.TrimSpace(detail.Get("@type").String())
-			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			if matchedReason, credTerm, reqTerm := classifyAntigravityPolicyReason(detail.Get("reason").String()); matchedReason != "" {
-				if matchedReason == "TOS_VIOLATION" {
-					return matchedReason, credTerm, reqTerm
-				}
-				if reason == "" || (reqTerm && !requestTerminal) {
-					reason = matchedReason
-				}
-				credentialTerminal = credentialTerminal || credTerm
-				requestTerminal = requestTerminal || reqTerm
-			}
+		matched, credTerm, reqTerm := classifyAntigravityPolicyReason(info.Reason)
+		if matched == "" {
+			return
 		}
-	}
+		if priority := info.DenialPriority(); priority > bestPriority || (priority == bestPriority && reqTerm && !bestRequestTerminal) {
+			reason = matched
+			bestPriority = priority
+			bestRequestTerminal = reqTerm
+		}
+		credentialTerminal = credentialTerminal || credTerm
+		requestTerminal = requestTerminal || reqTerm
+	})
 	return reason, credentialTerminal, requestTerminal
 }
 
@@ -743,34 +701,8 @@ func safetySignalHasViolativeVerdict(node ojson.Result) bool {
 // account/billing/policy denials) that must stop immediately and never fall
 // back to v1internal or trigger scope cooldown.
 func HasAntigravityStrictDenialErrorInfo(body []byte) (string, bool) {
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return "", false
-	}
-	matched := ""
-	for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
-		}
-		for _, detail := range details.Array() {
-			detailType := strings.TrimSpace(detail.Get("@type").String())
-			if detailType != "" && detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
-			if reason == "" || !antigravity.IsStrictAICodeDenialReason(reason) {
-				continue
-			}
-			if reason == "TOS_VIOLATION" {
-				return "TOS_VIOLATION", true
-			}
-			if matched == "" {
-				matched = strings.Clone(reason)
-			}
-		}
-	}
-	return matched, matched != ""
+	reason := antigravity.SummarizeGoogleRPCErrorInfo(body).StrictDenialReason
+	return reason, reason != ""
 }
 
 // IsAICodeInsufficientScopeError reports whether an HTTP status and response
@@ -790,9 +722,13 @@ func IsAICodeInsufficientScopeError(statusCode int, body []byte) bool {
 	}
 	allowOAuthInvalidScope := statusCode == 0 || statusCode == http.StatusBadRequest
 	allowUnstructuredScopeText := statusCode == 0 || statusCode == http.StatusForbidden
-	if ojson.ValidBytes(unwrapped) {
-		if _, hasStrict := HasAntigravityStrictDenialErrorInfo(unwrapped); hasStrict {
+	if ojson.ValidBytes(body) {
+		info := antigravity.SummarizeGoogleRPCErrorInfo(body)
+		if info.StrictDenialReason != "" {
 			return false
+		}
+		if info.HasErrorInfo {
+			return info.ScopeInsufficient
 		}
 		if allowOAuthInvalidScope {
 			if errField := ojson.GetBytesNoCopy(unwrapped, "error"); errField.Type == ojson.String {
@@ -802,36 +738,10 @@ func IsAICodeInsufficientScopeError(statusCode int, body []byte) bool {
 			}
 		}
 		errObj := ojson.GetBytesNoCopy(unwrapped, "error")
-		if !errObj.Exists() || !errObj.IsObject() {
+		if !errObj.IsObject() {
 			errObj = ojson.GetBytesNoCopy(unwrapped, "response.error")
 		}
-		isStructuredRPCError := errObj.Exists() && errObj.IsObject()
-		if !isStructuredRPCError {
-			if topDetails := ojson.GetBytesNoCopy(unwrapped, "details"); topDetails.Exists() && topDetails.IsArray() {
-				isStructuredRPCError = true
-			}
-		}
-		hasErrorInfo := false
-		for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
-			details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-			if !details.Exists() || !details.IsArray() {
-				continue
-			}
-			for _, detail := range details.Array() {
-				detailType := strings.TrimSpace(detail.Get("@type").String())
-				if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
-					continue
-				}
-				hasErrorInfo = true
-				reason := strings.TrimSpace(detail.Get("reason").String())
-				if strings.EqualFold(reason, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") || strings.EqualFold(reason, "INVALID_SCOPE") {
-					return true
-				}
-			}
-		}
-		if hasErrorInfo {
-			return false
-		}
+		isStructuredRPCError := errObj.IsObject() || ojson.GetBytesNoCopy(unwrapped, "details").IsArray()
 		if isStructuredRPCError {
 			if !allowUnstructuredScopeText {
 				return false
@@ -864,87 +774,27 @@ func ParseAntigravityLocationNotEligible(statusCode int, body []byte) (string, b
 	if statusCode != 0 && statusCode != http.StatusForbidden {
 		return "", false
 	}
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return "", false
-	}
-	if _, hasStrict := HasAntigravityStrictDenialErrorInfo(unwrapped); hasStrict {
+	info := antigravity.SummarizeGoogleRPCErrorInfo(body)
+	if !info.LocationNotEligible {
 		return "", false
 	}
 	if statusCode == 0 {
-		errObj := ojson.GetBytesNoCopy(unwrapped, "error")
-		if !errObj.Exists() || !errObj.IsObject() {
-			errObj = ojson.GetBytesNoCopy(unwrapped, "response.error")
-		}
-		if !errObj.Exists() || !errObj.IsObject() {
-			return "", false
-		}
-		rpcCode, hasCode := antigravity.ParseExactJSONInt64(errObj.Get("code"))
-		rpcStatus := strings.TrimSpace(errObj.Get("status").String())
-		if !(hasCode && (rpcCode == http.StatusForbidden || rpcCode == 7)) && !strings.EqualFold(rpcStatus, "PERMISSION_DENIED") {
+		rpc, okRPC := antigravity.ParseGoogleInBandRPCError(body)
+		if !okRPC || !(rpc.Code == http.StatusForbidden || rpc.Code == 7 || strings.EqualFold(rpc.Status, "PERMISSION_DENIED")) {
 			return "", false
 		}
 	}
-	for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
-		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
-		if !details.Exists() || !details.IsArray() {
-			continue
-		}
-		for _, detail := range details.Array() {
-			detailType := strings.TrimSpace(detail.Get("@type").String())
-			if detailType != "" && detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "LOCATION_NOT_ELIGIBLE") {
-				return strings.Clone(strings.TrimSpace(detail.Get("metadata.detected_location").String())), true
-			}
-		}
-	}
-	return "", false
+	return info.DetectedLocation, true
 }
 
-// IsAntigravityBackendPermissionDenied strictly enforces Hub 2.36.0's 06 §19.3
-// backend 403 PERMISSION_DENIED classification for seamless v1internal fallback:
-//   - Actual wire HTTP status MUST equal 403 Forbidden (never HTTP 200 in-band)
-//   - The unwrapped JSON error object MUST explicitly declare status == "PERMISSION_DENIED"
-//     with exact raw string equality (no whitespace trimming or case folding)
-//   - Zero type.googleapis.com/google.rpc.ErrorInfo details may be present
-//   - The error must not be an ACCESS_TOKEN_SCOPE_INSUFFICIENT scope error
-//     (ignoring non-ErrorInfo detail payloads such as DebugInfo.detail)
+// IsAntigravityBackendPermissionDenied identifies a wire 403 with the exact
+// PERMISSION_DENIED status and no structured or scope denial details.
 func IsAntigravityBackendPermissionDenied(statusCode int, body []byte) bool {
 	if statusCode != http.StatusForbidden {
 		return false
 	}
-	if IsAICodeInsufficientScopeError(statusCode, body) {
-		return false
-	}
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(body)
-	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
-		return false
-	}
-	if _, hasStrict := HasAntigravityStrictDenialErrorInfo(unwrapped); hasStrict {
-		return false
-	}
-	errObj := ojson.GetBytesNoCopy(unwrapped, "error")
-	if !errObj.Exists() || !errObj.IsObject() {
-		errObj = ojson.GetBytesNoCopy(unwrapped, "response.error")
-	}
-	if !errObj.Exists() || !errObj.IsObject() {
-		return false
-	}
-	statusNode := errObj.Get("status")
-	if !statusNode.Exists() || statusNode.Type != ojson.String || statusNode.Str != "PERMISSION_DENIED" {
-		return false
-	}
-	details := errObj.Get("details")
-	if details.Exists() && details.IsArray() {
-		for _, detail := range details.Array() {
-			if strings.TrimSpace(detail.Get("@type").String()) == "type.googleapis.com/google.rpc.ErrorInfo" {
-				return false
-			}
-		}
-	}
-	return true
+	rpc, okRPC := antigravity.ParseGoogleInBandRPCError(body)
+	return okRPC && rpc.RawStatus == "PERMISSION_DENIED" && !rpc.HasErrorInfo && !rpc.HasStrictDenial && !rpc.IsScopeInsufficientForHTTPStatus(statusCode)
 }
 
 // ObserveAntigravitySafetySignals performs a read-only check on response

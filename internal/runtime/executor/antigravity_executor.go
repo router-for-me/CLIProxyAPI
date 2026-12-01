@@ -598,20 +598,21 @@ func isAntigravityCrossAccountFailover(opts cliproxyexecutor.Options, req clipro
 }
 
 func antigravitySignatureOwnershipScope(auth *cliproxyauth.Auth) string {
-	if scope := antigravitySignatureCacheScope(auth); scope != "" {
-		return scope
-	}
-	if auth == nil {
-		return ""
-	}
-	if id := strings.TrimSpace(auth.ID); id != "" {
-		return "id:" + id
-	}
-	return ""
+	return antigravitySignatureCacheScope(auth)
 }
 
-func recordAntigravityResponseThoughtSignatures(auth *cliproxyauth.Auth, payload []byte) {
-	helps.RecordAntigravityResponseThoughtSignaturesForScope(antigravitySignatureOwnershipScope(auth), payload)
+func recordAntigravityResponseThoughtSignatures(ctx context.Context, auth *cliproxyauth.Auth, payload []byte) {
+	helps.RecordAntigravityResponseThoughtSignaturesForScope(ctx, antigravitySignatureOwnershipScope(auth), payload)
+}
+
+func validateAntigravityRequestSignatureOwnership(ctx context.Context, doc *ojson.Doc) error {
+	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+		if errContext := ctx.Err(); errContext != nil {
+			return errContext
+		}
+		return statusErr{code: http.StatusBadRequest, msg: "Antigravity thought signature ownership could not be verified", requestScoped: true, requestStop: true}
+	}
+	return nil
 }
 
 func scrubAntigravityThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, auth *cliproxyauth.Auth, modelName string, opts cliproxyexecutor.Options, req cliproxyexecutor.Request) {
@@ -1189,6 +1190,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if httpReq.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), httpReq.URL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
+	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)

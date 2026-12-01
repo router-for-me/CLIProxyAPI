@@ -125,6 +125,38 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 		if upstreamCalls.Load() != 0 {
 			t.Fatalf("unrepresentable safetySettings triggered %d upstream calls, want 0", upstreamCalls.Load())
 		}
+
+		// A native SDK producer is explicit. The same overlapping numbers must still
+		// be rejected above on the mixed Gemini/Vertex-compatible path.
+		nativeExec := NewAntigravityExecutor(&config.Config{Antigravity: cfg.Antigravity})
+		_, errNative := nativeExec.Execute(ctx, auth, cliproxyexecutor.Request{
+			Model: "gemini-2.5-flash",
+			Payload: []byte(`{
+				"request":{
+					"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+					"safety_settings":[
+						{"category":7,"threshold":"BLOCK_LOW_AND_ABOVE"},
+						{"category":"8","threshold":"BLOCK_LOW_AND_ABOVE"},
+						{"category":9,"threshold":"BLOCK_LOW_AND_ABOVE"},
+						{"category":10,"threshold":"BLOCK_LOW_AND_ABOVE"}
+					]
+				}
+			}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FormatAntigravity, AntigravityNativeSafetyEnums: true,
+		})
+		if errNative != nil {
+			t.Fatalf("Execute(native safetySettings) error: %v", errNative)
+		}
+		for i, want := range []string{"HARASSMENT", "HATE_SPEECH", "SEXUALLY_EXPLICIT", "DANGEROUS_CONTENT"} {
+			path := fmt.Sprintf("safetySettings.%d", i)
+			if got := ojson.GetBytesNoCopy(seenAICodeBody, path+".category").String(); got != "HARM_CATEGORY_"+want {
+				t.Errorf("%s.category = %q, want HARM_CATEGORY_%s", path, got, want)
+			}
+			if got := ojson.GetBytesNoCopy(seenAICodeBody, path+".threshold").String(); got != "BLOCK_LOW_AND_ABOVE" {
+				t.Errorf("%s.threshold = %q, want unchanged blocking threshold", path, got)
+			}
+		}
 	})
 
 	t.Run("Finding3_LocationBlockedBounded1hTTLAndGenerationSafeClear", func(t *testing.T) {
@@ -345,24 +377,22 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				wantFallback: false,
 			},
 			{
-				name:          "http_403_pure_ACCESS_TOKEN_SCOPE_INSUFFICIENT_sets_cooldown_and_falls_back",
-				statusCode:    http.StatusForbidden,
-				body:          `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
-				wantFallback:  true,
-				wantScopeCool: true,
+				name:         "http_403_pure_ACCESS_TOKEN_SCOPE_INSUFFICIENT_preserves_refusal",
+				statusCode:   http.StatusForbidden,
+				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				wantFallback: false,
 			},
 			{
-				name:         "http_403_pure_LOCATION_NOT_ELIGIBLE_sets_loc_block_and_falls_back",
+				name:         "http_403_pure_LOCATION_NOT_ELIGIBLE_preserves_refusal",
 				statusCode:   http.StatusForbidden,
 				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`,
-				wantFallback: true,
-				wantLocBlock: true,
+				wantFallback: false,
 			},
 			{
-				name:         "http_403_zero_ErrorInfo_PERMISSION_DENIED_falls_back",
+				name:         "http_403_zero_ErrorInfo_PERMISSION_DENIED_preserves_refusal",
 				statusCode:   http.StatusForbidden,
 				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"backend denied"}}`,
-				wantFallback: true,
+				wantFallback: false,
 			},
 			{
 				name:         "inband_http200_code7_explicit_PERMISSION_DENIED_zero_ErrorInfo_never_falls_back",
@@ -633,13 +663,15 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding13_TokenZeroExpiresOrEmptyAccessTokenFallsBackWithoutAuth401", func(t *testing.T) {
+	t.Run("Finding13_InvalidGrantStopsWithoutFallbackOrScopeCooldown", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			body string
+			name     string
+			body     string
+			after401 bool
 		}{
 			{name: "zero_expires_in", body: `{"access_token":"tok-z","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
 			{name: "empty_access_token", body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
+			{name: "empty_after_401", after401: true, body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				resetAntigravityAICodeCaches()
@@ -647,26 +679,26 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				t.Setenv("USE_AICODE", "")
 				t.Setenv("AICODE_ENDPOINT_URL", "")
 
-				var tokenCalls, v1internalCalls atomic.Int32
+				var tokenCalls, inferenceCalls atomic.Int32
 				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 					switch req.URL.String() {
 					case "https://oauth2.googleapis.com/token":
-						tokenCalls.Add(1)
+						body := tc.body
+						if tokenCalls.Add(1) == 1 && tc.after401 {
+							body = `{"access_token":"initial-token","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`
+						}
 						return &http.Response{
 							StatusCode: http.StatusOK,
 							Header:     http.Header{"Content-Type": []string{"application/json"}},
-							Body:       io.NopCloser(strings.NewReader(tc.body)),
-						}, nil
-					case "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent":
-						v1internalCalls.Add(1)
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Header:     http.Header{"Content-Type": []string{"application/json"}},
-							Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fallback ok"}]},"finishReason":"STOP"}]}}`)),
+							Body:       io.NopCloser(strings.NewReader(body)),
 						}, nil
 					default:
-						t.Fatalf("unexpected URL: %s", req.URL.String())
-						return nil, nil
+						inferenceCalls.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Access token expired.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`)),
+						}, nil
 					}
 				})
 
@@ -676,21 +708,23 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				auth := makePaidAuth("f13-" + tc.name)
 				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 
-				resp, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+				_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
 					Model:   "gemini-2.5-flash",
 					Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
 				}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
-				if errExec != nil {
-					t.Fatalf("%s Execute error = %v, want seamless v1internal fallback", tc.name, errExec)
+				var stop statusErr
+				if !errors.Is(errExec, antigravity.ErrInvalidAICodeToken) || !errors.As(errExec, &stop) || stop.StatusCode() != http.StatusUnauthorized || !stop.IsRequestStop() || !stop.IsRequestScoped() {
+					t.Fatalf("%s Execute error = %v, want request-scoped terminal 401", tc.name, errExec)
 				}
-				if !strings.Contains(string(resp.Payload), "fallback ok") {
-					t.Fatalf("%s payload = %s", tc.name, string(resp.Payload))
+				wantTokens, wantInference := int32(1), int32(0)
+				if tc.after401 {
+					wantTokens, wantInference = 2, 1
 				}
-				if tokenCalls.Load() != 1 || v1internalCalls.Load() != 1 {
-					t.Fatalf("%s calls token=%d v1internal=%d, want 1/1", tc.name, tokenCalls.Load(), v1internalCalls.Load())
+				if tokenCalls.Load() != wantTokens || inferenceCalls.Load() != wantInference {
+					t.Fatalf("%s calls token=%d inference=%d, want %d/%d", tc.name, tokenCalls.Load(), inferenceCalls.Load(), wantTokens, wantInference)
 				}
-				if !exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
-					t.Fatalf("%s expected shared 1h scope cooldown marked", tc.name)
+				if exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
+					t.Fatalf("%s armed scope cooldown for an invalid grant", tc.name)
 				}
 			})
 		}

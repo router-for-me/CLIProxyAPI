@@ -265,6 +265,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("gemini[%d].excluded-models: updated (%d -> %d entries)", i, oldExcluded.count, newExcluded.count))
 			}
 			changes = appendOptionalIntChange(changes, fmt.Sprintf("gemini[%d].request-retry", i), o.RequestRetry, n.RequestRetry)
+			if o.AllowVertexSignatures != n.AllowVertexSignatures {
+				changes = append(changes, fmt.Sprintf("gemini[%d].allow-vertex-signatures: %t -> %t", i, o.AllowVertexSignatures, n.AllowVertexSignatures))
+			}
 		}
 	}
 	if len(oldCfg.InteractionsKey) != len(newCfg.InteractionsKey) {
@@ -301,6 +304,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("interactions[%d].excluded-models: updated (%d -> %d entries)", i, oldExcluded.count, newExcluded.count))
 			}
 			changes = appendOptionalIntChange(changes, fmt.Sprintf("interactions[%d].request-retry", i), o.RequestRetry, n.RequestRetry)
+			if o.AllowVertexSignatures != n.AllowVertexSignatures {
+				changes = append(changes, fmt.Sprintf("interactions[%d].allow-vertex-signatures: %t -> %t", i, o.AllowVertexSignatures, n.AllowVertexSignatures))
+			}
 		}
 	}
 

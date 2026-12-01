@@ -138,6 +138,7 @@ type Auth struct {
 	// AdoptedGrantHash records the fingerprint of the credential grant when it was adopted into runtime state,
 	// preserved across upstream automatic refresh rotations and reset when the credential grant is externally replaced.
 	AdoptedGrantHash              string `json:"-"`
+	antigravityOAuthLineage       antigravityOAuthLineage
 	antigravityEnumRegistration   string
 	antigravityEnumRegistrationID uint64
 	antigravitySuppressionOwner   uint64
