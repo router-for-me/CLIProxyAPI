@@ -1939,13 +1939,48 @@ func antigravityRequestedMaxOutputTokensDoc(doc *ojson.Doc) (int, bool) {
 // Background and control-plane calls (OAuth refresh, credits query, model
 // discovery, loadCodeAssist) deliberately bypass it.
 func (e *AntigravityExecutor) doPacedAntigravity(ctx context.Context, auth *cliproxyauth.Auth, model string, client *http.Client, req *http.Request) (*http.Response, error) {
+	// Remember whether this request carries the credential's OAuth access token
+	// (v1internal); AICode requests use a separately exchanged token with its own
+	// lifecycle and 401 handling, so they are left untouched.
+	oauthToken := ""
+	if auth != nil {
+		oauthToken = strings.TrimSpace(metaStringValue(auth.Metadata, "access_token"))
+	}
+	carriesOAuthToken := oauthToken != "" && req.Header.Get("Authorization") == "Bearer "+oauthToken
 	if errPace := e.acquireAntigravityPace(ctx, auth); errPace != nil {
 		return nil, errPace
 	}
 	if errRecheck := e.recheckAfterAntigravityPace(ctx, auth, model, false); errRecheck != nil {
 		return nil, errRecheck
 	}
-	return client.Do(req)
+	if carriesOAuthToken && e.pacingEnabled() {
+		// The bearer was set before the pacing wait; revalidate it so a long queue
+		// does not burn a permit (and a second one for the 401 retry) on a token
+		// that expired while queued.
+		freshToken, _, errToken := e.ensureAccessToken(ctx, auth)
+		if errToken != nil {
+			helps.RefundAntigravityPace(auth.ID)
+			return nil, errToken
+		}
+		if freshToken = strings.TrimSpace(freshToken); freshToken != "" && freshToken != oauthToken {
+			req.Header.Set("Authorization", "Bearer "+freshToken)
+		}
+	}
+	return e.withPacedRedirects(client, auth).Do(req)
+}
+
+// pacingEnabled reports whether per-credential pacing is configured.
+func (e *AntigravityExecutor) pacingEnabled() bool {
+	return e != nil && e.cfg != nil && e.cfg.Antigravity.RateLimit.RPM > 0
+}
+
+// withPacedRedirects charges each followed redirect hop against the credential's
+// pacing budget.
+func (e *AntigravityExecutor) withPacedRedirects(client *http.Client, auth *cliproxyauth.Auth) *http.Client {
+	if !e.pacingEnabled() || auth == nil {
+		return client
+	}
+	return helps.WithAntigravityPacedRedirects(client, auth.ID, e.cfg.Antigravity.RateLimit.RPM)
 }
 
 // recheckAfterAntigravityPace revalidates state that can change while a request

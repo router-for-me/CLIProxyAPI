@@ -300,7 +300,7 @@ func TestPacerRegistryDisableDrainsQueuedWaiters(t *testing.T) {
 	waitQueued(p, 1)
 	// Pacing is disabled by a reload: the queued waiter must be released at once,
 	// without any clock advance, instead of waiting out the former rate.
-	r.disable("a")
+	r.applyAll(0)
 	if err := <-done; err != nil {
 		t.Fatalf("drained waiter must succeed, got %v", err)
 	}
@@ -326,4 +326,36 @@ func TestPacerRefundReturnsTokenAndServesNextWaiter(t *testing.T) {
 		t.Fatalf("refunded token must serve the queued waiter, got %v", err)
 	}
 	r.refund("unknown") // no pacer for the credential: must be a no-op
+}
+
+func TestPacerRegistryApplyAllUpdatesRate(t *testing.T) {
+	r := newPacerRegistry(newFakePacerClock())
+	a := r.get("a", 60)
+	r.applyAll(120)
+	if a.rpm != 120 {
+		t.Fatalf("reload must update existing pacers in place, rpm = %d", a.rpm)
+	}
+}
+
+func TestAcquireWithDisabledRateDoesNotDrainEnabledPacer(t *testing.T) {
+	const id = "stale-disabled-caller"
+	p := antigravityPacers.get(id, 1)
+	t.Cleanup(p.drain)
+	if err := p.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := startAcquire(context.Background(), p)
+	waitQueued(p, 1)
+	// A request still running on a replaced zero-RPM executor must not release the
+	// queue built under the newly enabled limit.
+	if err := AcquireAntigravityPace(context.Background(), id, 0); err != nil {
+		t.Fatalf("disabled acquire must be a no-op, got %v", err)
+	}
+	if p.queueLen() != 1 {
+		t.Fatalf("queue length = %d, want 1: a stale disabled caller drained the pacer", p.queueLen())
+	}
+	p.drain()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }

@@ -71,6 +71,14 @@ type AntigravityExecutor struct {
 // Returns:
 //   - *AntigravityExecutor: A new Antigravity executor instance
 func NewAntigravityExecutor(cfg *config.Config) *AntigravityExecutor {
+	// A new executor is built for each (re)loaded configuration, so this is where
+	// existing per-credential pacers learn the new rate (or are drained when
+	// pacing is turned off).
+	rpm := 0
+	if cfg != nil {
+		rpm = cfg.Antigravity.RateLimit.RPM
+	}
+	helps.ApplyAntigravityPacingConfig(rpm)
 	return &AntigravityExecutor{cfg: cfg}
 }
 
@@ -1056,13 +1064,21 @@ func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context,
 	if !shouldResolveAntigravityWebSearchGroundingURLs(from, originalRequestRawJSON, requestRawJSON) {
 		return responseRawJSON
 	}
-	// Rewrite calls are paced too; a TOS pause armed while one waits must stop it.
-	ctx = helps.WithAntigravityPostPaceGuard(ctx, func() error {
-		if antigravityInTOSPause(e.cfg, auth) {
-			return newAntigravityTOSPauseStatusErr()
-		}
-		return nil
-	})
+	// Rewrite calls are paced too; a TOS pause armed while one waits must stop it,
+	// and the bearer captured before generation is revalidated after the wait.
+	if e.pacingEnabled() {
+		ctx = helps.WithAntigravityPostPaceGuard(ctx, func() (string, error) {
+			if antigravityInTOSPause(e.cfg, auth) {
+				return "", newAntigravityTOSPauseStatusErr()
+			}
+			// The bearer was captured before generation; revalidate it after the wait.
+			token, _, errToken := e.ensureAccessToken(ctx, auth)
+			if errToken != nil {
+				return "", errToken
+			}
+			return token, nil
+		})
+	}
 	return helps.ResolveAntigravityGroundingURLsWithToken(ctx, e.cfg, auth, baseURL, accessToken, responseRawJSON)
 }
 
@@ -1208,6 +1224,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
+	httpClient = e.withPacedRedirects(httpClient, auth)
 	return httpClient.Do(httpReq)
 }
 

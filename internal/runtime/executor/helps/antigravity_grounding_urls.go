@@ -113,15 +113,19 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 
 	// The authenticated rewriteUri call is a client-driven upstream send, so it
 	// draws from the credential's pacing budget like generation requests.
-	if cfg != nil && auth != nil {
+	if cfg != nil && auth != nil && cfg.Antigravity.RateLimit.RPM > 0 {
 		if errPace := AcquireAntigravityPace(ctx, auth.ID, cfg.Antigravity.RateLimit.RPM); errPace != nil {
 			log.WithError(errPace).Debug("antigravity grounding url: pacing wait ended before rewriteUri request")
 			return rawURL
 		}
-		if errGuard := runAntigravityPostPaceGuard(ctx); errGuard != nil {
+		freshToken, errGuard := runAntigravityPostPaceGuard(ctx)
+		if errGuard != nil {
 			RefundAntigravityPace(auth.ID)
 			log.WithError(errGuard).Debug("antigravity grounding url: rewriteUri request skipped after pacing wait")
 			return rawURL
+		}
+		if freshToken = strings.TrimSpace(freshToken); freshToken != "" {
+			req.Header.Set("Authorization", "Bearer "+freshToken)
 		}
 	}
 	resp, errDo := client.Do(req)

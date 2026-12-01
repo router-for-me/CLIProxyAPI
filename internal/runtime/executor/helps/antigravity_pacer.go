@@ -2,6 +2,8 @@ package helps
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -59,18 +61,23 @@ func (r *pacerRegistry) get(authID string, rpm int) *antigravityPacer {
 	return p
 }
 
-// disable drains and releases the pacer of authID, if any, when pacing is turned
-// off by a config reload, so queued waiters are not left on the old rate while
-// new requests bypass the queue.
-func (r *pacerRegistry) disable(authID string) {
-	if authID == "" {
-		return
-	}
+// applyAll applies a reloaded rpm to every existing pacer: a positive rpm updates
+// each pacer in place, and rpm <= 0 drains them so no waiter stays queued at the
+// former rate. Only the reload owner calls it, so a request still running on a
+// replaced executor can never drain pacers created under the new configuration.
+func (r *pacerRegistry) applyAll(rpm int) {
 	r.mu.Lock()
-	p := r.pacers[authID]
+	pacers := make([]*antigravityPacer, 0, len(r.pacers))
+	for _, p := range r.pacers {
+		pacers = append(pacers, p)
+	}
 	r.mu.Unlock()
-	if p != nil {
-		p.drain()
+	for _, p := range pacers {
+		if rpm <= 0 {
+			p.drain()
+		} else {
+			p.setRPM(rpm)
+		}
 	}
 }
 
@@ -301,9 +308,6 @@ func (p *antigravityPacer) waitGranted(ctx context.Context, w *pacerWaiter) erro
 // credential failure.
 func AcquireAntigravityPace(ctx context.Context, authID string, rpm int) error {
 	if rpm <= 0 {
-		// Pacing was disabled (possibly by a reload): release any waiters queued
-		// under the former rate.
-		antigravityPacers.disable(authID)
 		return nil
 	}
 	p := antigravityPacers.get(authID, rpm)
@@ -327,18 +331,50 @@ type antigravityPostPaceGuardKey struct{}
 
 // WithAntigravityPostPaceGuard attaches a check that paced sends outside the
 // executor's own choke point (for example grounding rewrite calls) run right
-// after their permit is granted, to catch state that changed while queued, such
-// as a pool-wide TOS pause. A non-nil error cancels the send.
-func WithAntigravityPostPaceGuard(ctx context.Context, guard func() error) context.Context {
+// after their permit is granted, to catch state that changed while queued: a
+// non-nil error (such as a pool-wide TOS pause) cancels the send, and a non-empty
+// token replaces a bearer token that may have expired during the wait.
+func WithAntigravityPostPaceGuard(ctx context.Context, guard func() (string, error)) context.Context {
 	if guard == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, antigravityPostPaceGuardKey{}, guard)
 }
 
-func runAntigravityPostPaceGuard(ctx context.Context) error {
-	if guard, ok := ctx.Value(antigravityPostPaceGuardKey{}).(func() error); ok && guard != nil {
+func runAntigravityPostPaceGuard(ctx context.Context) (string, error) {
+	if guard, ok := ctx.Value(antigravityPostPaceGuardKey{}).(func() (string, error)); ok && guard != nil {
 		return guard()
 	}
-	return nil
+	return "", nil
+}
+
+// ApplyAntigravityPacingConfig propagates a (re)loaded rate to all existing
+// per-credential pacers. It is called by the configuration owner when a new
+// executor is built, never from the request path.
+func ApplyAntigravityPacingConfig(rpm int) {
+	antigravityPacers.applyAll(rpm)
+}
+
+// WithAntigravityPacedRedirects returns a copy of client whose redirect hook
+// acquires one pacing permit per followed hop, because http.Client replays the
+// request for same-origin 307/308 redirects and each hop is a physical send.
+func WithAntigravityPacedRedirects(client *http.Client, authID string, rpm int) *http.Client {
+	if client == nil || rpm <= 0 || authID == "" {
+		return client
+	}
+	copied := *client
+	previous := copied.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if errPace := AcquireAntigravityPace(req.Context(), authID, rpm); errPace != nil {
+			return errPace
+		}
+		if previous != nil {
+			return previous(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &copied
 }

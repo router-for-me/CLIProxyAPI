@@ -283,3 +283,32 @@ func TestAntigravityPacingHttpRequestRefundsPermitWhenTokenPreparationFails(t *t
 		t.Fatalf("permit was not refunded after a pre-send failure: %v", errAcquire)
 	}
 }
+
+func TestAntigravityPacingExecuteRevalidatesOAuthTokenAfterWaiting(t *testing.T) {
+	var sawAuth atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth.Store(r.Header.Get("Authorization"))
+		pacingOK(0, w)
+	}))
+	t.Cleanup(server.Close)
+	cfg := newIssue7882PooledConfig("1h", false)
+	cfg.Antigravity.RateLimit.RPM = 30
+	exec := NewAntigravityExecutor(cfg)
+	auth := newIssue7882Auth("pacing-execute-token", server.URL)
+	t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+	// The credential gets a newer access token while the request waits.
+	exec.paceAcquire = func(ctx context.Context, authID string, _ int) error {
+		auth.Metadata["access_token"] = "token-after-wait"
+		return nil
+	}
+	_, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-3-flash",
+		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
+	if errExec != nil {
+		t.Fatalf("Execute() error = %v", errExec)
+	}
+	if got, _ := sawAuth.Load().(string); got != "Bearer token-after-wait" {
+		t.Fatalf("Authorization = %q, want the OAuth token revalidated after the pacing wait", got)
+	}
+}
