@@ -520,3 +520,47 @@ func TestClaudeAccountGroupingProjectsSiblingCooldowns(t *testing.T) {
 		})
 	}
 }
+
+// TestClaudeAccountGroupingVerifyReleasesSiblingQuota checks that an operator verify which proves a shared credential quota available again releases the copy of that quota on every sibling, while a sibling's own auth failure is kept.
+func TestClaudeAccountGroupingVerifyReleasesSiblingQuota(t *testing.T) {
+	model := "claude-account-group-release-" + uuid.NewString()
+	manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+	reg := registry.GetGlobalRegistry()
+	verify := func(authID string) {
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            authID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+	}
+
+	// Account A: the standby holds only the quota copied from its sibling.
+	markAccountGroupQuota(manager, pool.aPrimary, true, model, time.Hour)
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	// Account B: the standby already failed authentication on its own token.
+	markAccountGroupFailure(manager, pool.bStandby, http.StatusUnauthorized, true, model)
+	_, _, authRetryAt := isAuthBlockedForModel(mustAccountGroupAuth(t, manager, pool.bStandby), model, time.Now())
+	markAccountGroupQuota(manager, pool.bPrimary, true, model, time.Hour)
+
+	verify(pool.aPrimary)
+	verify(pool.bPrimary)
+
+	for _, id := range []string{pool.aPrimary, pool.aStandby, pool.bPrimary} {
+		assertAccountGroupBlocked(t, manager, id, model, false)
+		if auth := mustAccountGroupAuth(t, manager, id); auth.Quota.Exceeded {
+			t.Fatalf("auth %q kept a quota after the shared quota was verified available: %+v", id, auth.Quota)
+		}
+		if reg.IsModelQuotaExceededForClient(id, model) || reg.IsModelSuspendedForClient(id, model) {
+			t.Fatalf("registry still treats %q as cooled for %q after the verify", id, model)
+		}
+	}
+	if blocked, reason, next := isAuthBlockedForModel(mustAccountGroupAuth(t, manager, pool.bStandby), model, time.Now()); !blocked || !next.Equal(authRetryAt) {
+		t.Fatalf("standby after the verify: blocked=%v reason=%v until %v, want blocked until its own auth retry at %v", blocked, reason, next, authRetryAt)
+	}
+	for _, path := range accountGroupPickPaths[:2] {
+		assertPickedExactly(t, pickedSet(t, manager, path, model, 8), pool.aPrimary, pool.bPrimary, pool.single)
+	}
+}
