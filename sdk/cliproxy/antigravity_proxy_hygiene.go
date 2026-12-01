@@ -3,10 +3,12 @@ package cliproxy
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -28,25 +30,48 @@ import (
 // credentials.
 const antigravityEgressBare = "\x00bare"
 
-// antigravityEnvProxyEndpoints evaluates the inherited process environment
-// (HTTPS_PROXY / HTTP_PROXY / NO_PROXY, exactly as net/http would) for each given
-// target URL and returns the canonical proxy endpoint per target, aligned with
-// targets; "" means that target is reached directly. It is a variable so tests
-// can stub it.
+// antigravityInheritedProxyFunc returns the proxy function that credentials
+// without an explicit proxy actually use: the executor's base transport, which
+// honors HTTPS_PROXY / HTTP_PROXY / NO_PROXY by default and any customization an
+// SDK embedder made to http.DefaultTransport. It is a variable so tests can stub
+// it.
+var antigravityInheritedProxyFunc = executor.AntigravityBaseTransportProxy
+
+// antigravityEnvProxyEndpoints evaluates the inherited transport's proxy function
+// for each given target URL and returns the canonical proxy endpoint per target,
+// aligned with targets; "" means that target is reached directly. It is a
+// variable so tests can stub it.
 var antigravityEnvProxyEndpoints = func(targets []string) []string {
 	endpoints := make([]string, len(targets))
+	proxyFn := antigravityInheritedProxyFunc()
+	if proxyFn == nil {
+		return endpoints
+	}
 	for i, target := range targets {
 		req, errReq := http.NewRequest(http.MethodGet, target, nil)
 		if errReq != nil {
 			continue
 		}
-		proxyURL, errProxy := http.ProxyFromEnvironment(req)
+		proxyURL, errProxy := proxyFn(req)
 		if errProxy != nil || proxyURL == nil {
 			continue
 		}
-		endpoints[i] = strings.ToLower(proxyURL.Scheme) + "://" + strings.ToLower(proxyURL.Host)
+		endpoints[i] = canonicalAntigravityProxyEndpoint(proxyURL.String())
 	}
 	return endpoints
+}
+
+// canonicalAntigravityProxyEndpoint reduces a proxy URL to "scheme://host:port"
+// (lower-cased, without userinfo or path) so the same proxy configured through a
+// per-account proxy_url, the global proxy-url or the environment lands in one
+// egress bucket. Unparseable values are returned trimmed.
+func canonicalAntigravityProxyEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	parsed, errParse := url.Parse(trimmed)
+	if errParse != nil || parsed.Host == "" {
+		return trimmed
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
 }
 
 // antigravityEgressTargets returns the upstream URLs a credential's requests
@@ -110,7 +135,7 @@ func collectAntigravityEgress(auths []*coreauth.Auth, cfg *config.Config) (bareI
 		var keys []string
 		switch {
 		case setting.Mode == proxyutil.ModeProxy:
-			keys = []string{"proxy:" + rawAuthProxy}
+			keys = []string{"proxy:" + canonicalAntigravityProxyEndpoint(rawAuthProxy)}
 		case setting.Mode == proxyutil.ModeDirect:
 			// Explicit "direct"/"none" bypasses every proxy, including the
 			// global and environment ones.
@@ -125,7 +150,7 @@ func collectAntigravityEgress(auths []*coreauth.Auth, cfg *config.Config) (bareI
 			// Key a concrete global proxy by its endpoint, exactly like a
 			// per-account proxy, so an account that explicitly sets the same URL
 			// is recognized as sharing it.
-			keys = []string{"proxy:" + strings.TrimSpace(globalProxyURL)}
+			keys = []string{"proxy:" + canonicalAntigravityProxyEndpoint(globalProxyURL)}
 		case globalMode == proxyutil.ModeDirect:
 			keys = []string{antigravityEgressBare}
 		default:

@@ -55,27 +55,20 @@ func AntigravityEgressTargets(cfg *config.Config, auth *cliproxyauth.Auth) []str
 	if ccpa := ResolveAntigravityCCPAFallbackBaseURL("", CustomAntigravityBaseURL(auth), aicodeBase, AntigravityDailyBaseURL); ccpa != "" {
 		targets = append(targets, ccpa)
 	}
+	// Periodic model discovery sends a credential-bearing request to the first
+	// model-probe endpoint (a configured base_urls list takes precedence).
+	if probes := cliproxyauth.AntigravityModelProbeBaseURLs(auth); len(probes) > 0 {
+		targets = appendAntigravityEgressTarget(targets, probes[0])
+	}
 	if antigravityCredentialRefreshes(auth) {
-		targets = append(targets, antigravity.TokenEndpoint)
+		targets = appendAntigravityEgressTarget(targets, antigravity.TokenEndpoint)
 	}
 	if AntigravityAICodeEndpointMode(cfg) == config.AntigravityAICodeEndpointModeV1Internal {
 		return targets
 	}
 	for _, usePreprod := range []bool{false, true} {
 		aicode, _ := ResolveAntigravityAICodeBaseURLWithPreprodForAuth(envURL, auth, usePreprod)
-		if aicode == "" {
-			continue
-		}
-		duplicate := false
-		for _, existing := range targets {
-			if existing == aicode {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			targets = append(targets, aicode)
-		}
+		targets = appendAntigravityEgressTarget(targets, aicode)
 	}
 	return targets
 }
@@ -88,4 +81,19 @@ func antigravityCredentialRefreshes(auth *cliproxyauth.Auth) bool {
 	}
 	refresh, _ := auth.Metadata["refresh_token"].(string)
 	return strings.TrimSpace(refresh) != ""
+}
+
+// appendAntigravityEgressTarget appends target unless it is empty or already
+// present (ignoring a trailing slash).
+func appendAntigravityEgressTarget(targets []string, target string) []string {
+	normalized := strings.TrimRight(strings.TrimSpace(target), "/")
+	if normalized == "" {
+		return targets
+	}
+	for _, existing := range targets {
+		if strings.TrimRight(existing, "/") == normalized {
+			return targets
+		}
+	}
+	return append(targets, target)
 }

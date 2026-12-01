@@ -1,6 +1,8 @@
 package cliproxy
 
 import (
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -363,4 +365,47 @@ func stubAntigravityEgressTargets(t *testing.T, byID map[string][]string) {
 		return byID[auth.ID]
 	}
 	t.Cleanup(func() { antigravityEgressTargets = orig })
+}
+
+func TestCollectAntigravityEgressCanonicalizesExplicitProxyWithEnvProxy(t *testing.T) {
+	orig := antigravityEnvProxyEndpoints
+	t.Cleanup(func() { antigravityEnvProxyEndpoints = orig })
+	antigravityEnvProxyEndpoints = func(targets []string) []string {
+		endpoints := make([]string, len(targets))
+		for i := range endpoints {
+			endpoints[i] = canonicalAntigravityProxyEndpoint("http://alice:pw@proxy.example:8080")
+		}
+		return endpoints
+	}
+	auths := []*coreauth.Auth{
+		{ID: "inherits", Provider: "antigravity"},
+		{ID: "explicit", Provider: "antigravity", ProxyURL: "http://alice:pw@Proxy.Example:8080/"},
+	}
+	_, counts := collectAntigravityEgress(auths, hygieneCfg(""))
+	if counts["proxy:http://proxy.example:8080"] != 2 {
+		t.Fatalf("inherited and explicit forms of one proxy must share a bucket: %v", counts)
+	}
+	for key := range counts {
+		if strings.Contains(key, "alice") || strings.Contains(key, "pw") {
+			t.Fatalf("egress keys must not carry proxy credentials: %q", key)
+		}
+	}
+}
+
+func TestAntigravityEnvProxyEndpointsUseRuntimeTransportProxy(t *testing.T) {
+	orig := antigravityInheritedProxyFunc
+	t.Cleanup(func() { antigravityInheritedProxyFunc = orig })
+	// An embedder disabled proxying on the default transport: the runtime connects
+	// directly regardless of HTTPS_PROXY, so every target is direct.
+	antigravityInheritedProxyFunc = func() func(*http.Request) (*url.URL, error) { return nil }
+	if got := antigravityEnvProxyEndpoints([]string{"https://daily-cloudcode-pa.googleapis.com"}); got[0] != "" {
+		t.Fatalf("a nil runtime proxy function means direct egress, got %q", got[0])
+	}
+	// A custom proxy function on the runtime transport is honored as-is.
+	antigravityInheritedProxyFunc = func() func(*http.Request) (*url.URL, error) {
+		return func(*http.Request) (*url.URL, error) { return url.Parse("http://custom-proxy:3128") }
+	}
+	if got := antigravityEnvProxyEndpoints([]string{"https://daily-cloudcode-pa.googleapis.com"}); got[0] != "http://custom-proxy:3128" {
+		t.Fatalf("the runtime transport proxy must be used, got %q", got[0])
+	}
 }

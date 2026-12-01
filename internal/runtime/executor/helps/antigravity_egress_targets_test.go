@@ -92,3 +92,22 @@ func TestAntigravityEgressTargetsIncludeOAuthHostForRefreshableCredentials(t *te
 		}
 	}
 }
+
+func TestAntigravityEgressTargetsIncludeFirstModelProbeEndpoint(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", "")
+	auth := &cliproxyauth.Auth{}
+	probes := cliproxyauth.AntigravityModelProbeBaseURLs(auth)
+	if len(probes) == 0 {
+		t.Fatal("expected a default model probe endpoint")
+	}
+	found := false
+	for _, target := range AntigravityEgressTargets(nil, auth) {
+		if strings.TrimRight(target, "/") == strings.TrimRight(probes[0], "/") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the first model-probe endpoint %q must be an egress target", probes[0])
+	}
+}
