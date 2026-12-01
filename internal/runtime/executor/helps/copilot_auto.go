@@ -15,9 +15,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 	"github.com/tiktoken-go/tokenizer"
 )
 
@@ -176,7 +178,7 @@ func NewCopilotAutoRouter(turns *CopilotTurnLinks) *CopilotAutoRouter {
 func (r *CopilotAutoRouter) Plan(
 	ctx context.Context, owner, credential, sessionID string, catalog *copilot.Catalog, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	countOnly bool, preview *CopilotAutoPlan, commit bool, now func() time.Time,
-	selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error), use func(*CopilotAutoPlan, bool) error,
+	selectModel func(copilot.AutoRequest, *copilot.PlanLookup) (copilot.AutoSelection, error), use func(*CopilotAutoPlan, bool) error,
 ) error {
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	tier := copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName)
@@ -303,7 +305,11 @@ func (r *CopilotAutoRouter) Plan(
 	}
 	if plan == nil || plan.turn.scope != scope || plan.parent != parent || !plan.ValidAt(now()) {
 		var err error
-		plan, err = active.advance(tier, input, users, scope, stable, now, selectModel)
+		requestID := logging.GetRequestID(ctx)
+		if requestID == "" {
+			requestID = metadataString(opts.Metadata, cliproxyexecutor.RequestIDMetadataKey)
+		}
+		plan, err = active.advance(requestID, tier, input, users, scope, stable, now, selectModel)
 		if err != nil {
 			return err
 		}
@@ -374,7 +380,7 @@ func copilotAutoRequestKey(scope uuid.UUID, stable bool, input CopilotTurnInput,
 	return uuid.Nil
 }
 
-func (active *CopilotAutoPlan) advance(tier string, input CopilotTurnInput, users []copilotAutoUser, scope uuid.UUID, stable bool, now func() time.Time, selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error)) (*CopilotAutoPlan, error) {
+func (active *CopilotAutoPlan) advance(requestID, tier string, input CopilotTurnInput, users []copilotAutoUser, scope uuid.UUID, stable bool, now func() time.Time, selectModel func(copilot.AutoRequest, *copilot.PlanLookup) (copilot.AutoSelection, error)) (*CopilotAutoPlan, error) {
 	// Every response keeps the policy and user window at its own branch tip.
 	var s copilotAutoState
 	if active != nil {
@@ -389,59 +395,76 @@ func (active *CopilotAutoPlan) advance(tier string, input CopilotTurnInput, user
 		session = uuid.New()
 	}
 	var selection *copilot.AutoSelection
-	switch {
-	case tier != copilot.Balance:
-		candidate, err := selectModel(copilot.AutoRequest{SessionID: session.String(), Tier: tier, Prompt: users[len(users)-1].text})
+	if tier == copilot.Balance && fresh && (s.remaining > 0 || (s.anchor == nil && active.selection.RL.StateToken == "")) {
+		selection = active.selection
+		s.remaining = max(0, s.remaining-1)
+		s.turnsSinceAnchor = turns
+	} else {
+		request := copilot.AutoRequest{SessionID: session.String(), Tier: tier}
+		if tier != copilot.Balance {
+			request.Prompt = users[len(users)-1].text
+		} else {
+			request.Fusion = true
+			window := copilotAutoHistoryWindow
+			if active != nil && active.selection.RL.StateToken != "" {
+				request.RL.StateToken = active.selection.RL.StateToken
+				if !fresh && s.remaining > 0 {
+					advance := false
+					request.RL.Advance = &advance
+				}
+			} else if s.anchor != nil {
+				currentWindow := s.window
+				request.Drift = &copilot.AutoDrift{Intent: "drift_check", TurnsSinceAnchor: turns, SkipWindow: &currentWindow, Anchor: s.anchor}
+				window = s.policy.ContextWindow
+			} else {
+				request.Drift = &copilot.AutoDrift{Intent: "anchor"}
+			}
+			request.Prompt, request.HasImage = copilotAutoPrompt(users, window)
+		}
+		var lookup *copilot.PlanLookup
+		var started time.Time
+		if requestID != "" && log.IsLevelEnabled(log.DebugLevel) {
+			lookup = &copilot.PlanLookup{}
+			started = time.Now()
+		}
+		candidate, err := selectModel(request, lookup)
+		var driftDistance *float64
+		if lookup != nil && lookup.Attempts > 0 {
+			elapsed := time.Since(started)
+			defer func() {
+				logCopilotPlanLookup(requestID, request, *lookup, elapsed, &candidate, selection, driftDistance, err)
+			}()
+		}
 		if err != nil {
 			return nil, err
 		}
 		selection = &candidate
-	case fresh && (s.remaining > 0 || (s.anchor == nil && active.selection.RL.StateToken == "")):
-		selection = active.selection
-		s.remaining = max(0, s.remaining-1)
-		s.turnsSinceAnchor = turns
-	default:
-		request := copilot.AutoRequest{SessionID: session.String(), Tier: tier, Fusion: true}
-		window := copilotAutoHistoryWindow
-		if active != nil && active.selection.RL.StateToken != "" {
-			request.RL.StateToken = active.selection.RL.StateToken
-			if !fresh && s.remaining > 0 {
-				advance := false
-				request.RL.Advance = &advance
+		if tier == copilot.Balance {
+			s.policy = candidate.Policy
+			if fresh && request.Drift != nil && request.Drift.Intent == "drift_check" && candidate.RL.StateToken == "" && candidate.Scores != nil &&
+				active.selection.ExpiresAt.After(now().Add(copilotAutoRefreshLead)) {
+				distance := candidate.Policy.DriftDistance(*s.anchor, *candidate.Scores)
+				driftDistance = &distance
 			}
-		} else if s.anchor != nil {
-			currentWindow := s.window
-			request.Drift = &copilot.AutoDrift{Intent: "drift_check", TurnsSinceAnchor: turns, SkipWindow: &currentWindow, Anchor: s.anchor}
-			window = s.policy.ContextWindow
-		} else {
-			request.Drift = &copilot.AutoDrift{Intent: "anchor"}
-		}
-		request.Prompt, request.HasImage = copilotAutoPrompt(users, window)
-		candidate, err := selectModel(request)
-		if err != nil {
-			return nil, err
-		}
-		s.policy = candidate.Policy
-		if fresh && request.Drift != nil && request.Drift.Intent == "drift_check" && candidate.RL.StateToken == "" && candidate.Scores != nil &&
-			active.selection.ExpiresAt.After(now().Add(copilotAutoRefreshLead)) && !candidate.Policy.Escalates(*s.anchor, *candidate.Scores) {
-			selection = active.selection
-			// The current window is the next interval to skip. A stable
-			// check advertises the expanded window at the following lookup.
-			s.remaining, s.turnsSinceAnchor = s.window, turns
-			expanded := float64(s.window) * s.policy.BackoffCoefficient
-			s.window = s.policy.MaxSkip
-			if expanded < float64(s.window) {
-				s.window = int(expanded)
-			}
-		} else {
-			selection = &candidate
-			s.window, s.remaining, s.turnsSinceAnchor = 0, 0, 0
-			s.anchor = candidate.Scores
-			if candidate.RL.StateToken != "" {
-				s.anchor = nil
-				s.remaining = candidate.RL.SkipTurns
-			} else if s.anchor != nil {
-				s.window, s.remaining = candidate.Policy.InitialSkip, candidate.Policy.AnchorSkip
+			if driftDistance != nil && *driftDistance < candidate.Policy.EscalateThreshold {
+				selection = active.selection
+				// The current window is the next interval to skip. A stable
+				// check advertises the expanded window at the following lookup.
+				s.remaining, s.turnsSinceAnchor = s.window, turns
+				expanded := float64(s.window) * s.policy.BackoffCoefficient
+				s.window = s.policy.MaxSkip
+				if expanded < float64(s.window) {
+					s.window = int(expanded)
+				}
+			} else {
+				s.window, s.remaining, s.turnsSinceAnchor = 0, 0, 0
+				s.anchor = candidate.Scores
+				if candidate.RL.StateToken != "" {
+					s.anchor = nil
+					s.remaining = candidate.RL.SkipTurns
+				} else if s.anchor != nil {
+					s.window, s.remaining = candidate.Policy.InitialSkip, candidate.Policy.AnchorSkip
+				}
 			}
 		}
 	}

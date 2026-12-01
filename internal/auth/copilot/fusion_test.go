@@ -39,7 +39,7 @@ func TestCopilotFusionPlanValidation(t *testing.T) {
 			if tc.path != "" {
 				_ = doc.Set(tc.path, tc.value)
 			}
-			sel, ok := parseFusionPlan(doc.Bytes(), tc.header, HydraFusion, catalog, now)
+			sel, ok := parseFusionPlan(doc.Bytes(), tc.header, HydraFusion, catalog, now, nil)
 			if ok != tc.valid || (ok && (sel.SessionToken != "grant" || sel.Plan.Steps[0].Effort != tc.effort)) {
 				t.Fatalf("valid=%t, selection=%+v", ok, sel)
 			}
