@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -215,5 +217,35 @@ func TestIsStaleRefreshWriteResolvesLegacyClaudeTokenKeys(t *testing.T) {
 		if got := IsStaleRefreshWrite(expecting, []byte(tc.stored)); got != tc.stale {
 			t.Errorf("%s: IsStaleRefreshWrite = %v, want %v", name, got, tc.stale)
 		}
+	}
+}
+
+// A store joins ErrStaleCredentialWrite with the failure to restore its local mirror; only a bare skip is not an error.
+func TestPersistStaleCredentialWriteWithRestoreFailureIsError(t *testing.T) {
+	errRestore := errors.New("restore auth mirror failed")
+	cases := map[string]struct {
+		saveErr error
+		wantErr bool
+	}{
+		"bare sentinel":           {saveErr: ErrStaleCredentialWrite},
+		"wrapped sentinel":        {saveErr: fmt.Errorf("store: %w", ErrStaleCredentialWrite)},
+		"sentinel joined alone":   {saveErr: errors.Join(ErrStaleCredentialWrite, nil)},
+		"joined restore failure":  {saveErr: errors.Join(ErrStaleCredentialWrite, errRestore), wantErr: true},
+		"wrapped restore failure": {saveErr: fmt.Errorf("store: %w", errors.Join(ErrStaleCredentialWrite, errRestore)), wantErr: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			auth := expectationTestAuth("claude-restore.json", "claude", "refresh-0")
+			manager, store := loadedExpectationManager(t, auth)
+			store.saveErr = tc.saveErr
+			current, _ := manager.GetByID(auth.ID)
+			errPersist := manager.persist(context.Background(), current)
+			if tc.wantErr && !errors.Is(errPersist, errRestore) {
+				t.Fatalf("persist error = %v, want the restore failure", errPersist)
+			}
+			if !tc.wantErr && errPersist != nil {
+				t.Fatalf("a skipped stale write surfaced as an error: %v", errPersist)
+			}
+		})
 	}
 }

@@ -1613,7 +1613,7 @@ func (m *Manager) saveToStore(ctx context.Context, store Store, auth *Auth) (boo
 	}
 	defer releaseFg()
 	_, err := store.Save(m.persistExpectation(ctx, auth), auth)
-	if errors.Is(err, ErrStaleCredentialWrite) {
+	if isStaleCredentialWriteOnly(err) {
 		log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Debugf("skipped saving %s (%s): another instance rotated the stored credential", auth.Provider, auth.ID)
 		return false, nil
 	}
