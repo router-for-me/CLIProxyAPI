@@ -263,7 +263,8 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
-	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
+	defer releaseTurn()
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 	// Credential retry rounds are owned by the conductor. Perform one upstream
@@ -975,7 +976,8 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
-	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
+	defer releaseTurn()
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 

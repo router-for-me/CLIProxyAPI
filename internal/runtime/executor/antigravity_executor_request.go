@@ -392,7 +392,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -710,7 +710,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	// rather than overwritten by freshly generated defaults.
 	helps.CanonicalizeAntigravitySessionIDDoc(doc)
 	helps.CanonicalizeAntigravityLabelsDoc(doc)
-	isAgent := geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, derivedSessionIDs...)
+	isAgent := geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, derivedSessionIDs...)
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -1744,12 +1744,15 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
-func resolveUserAgent(auth *cliproxyauth.Auth) string {
+func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
+		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	}
 	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
 }
 
-func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityLoadCodeAssistUserAgent(antigravityConfiguredUserAgent(auth))
+func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
@@ -1889,10 +1892,10 @@ func geminiToAntigravityDocForAuth(doc *ojson.Doc, selection cliproxyauth.Antigr
 }
 
 func geminiToAntigravityDocForAuthWithOptions(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings bool, derivedSessionIDs ...string) bool {
-	return geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, preserveSafetySettings, false, derivedSessionIDs...)
+	return geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, preserveSafetySettings, false, false, derivedSessionIDs...)
 }
 
-func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover bool, derivedSessionIDs ...string) bool {
+func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, derivedSessionIDs ...string) bool {
 	if doc == nil {
 		return false
 	}
@@ -1993,11 +1996,27 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 			}
 		}
 		if sessionID == "" {
-			sessionID = generateStableSessionIDDocForAuth(doc, authID)
+			if strict {
+				contents := doc.Get("request.contents")
+				if !contents.IsArray() {
+					contents = doc.Get("contents")
+				}
+				contents.ForEach(func(_, turn ojson.Result) bool {
+					role := turn.Get("role")
+					if (!role.Exists() || role.String() == "user") && turn.Get("parts").IsArray() {
+						sessionID = helps.HashAntigravitySessionID([]byte(fmt.Sprintf("strict:%q/%s", authID, turn.Get("parts").Raw)))
+						return false
+					}
+					return true
+				})
+			}
+			if sessionID == "" {
+				sessionID = generateStableSessionIDDocForAuth(doc, authID)
+			}
 		}
 		_ = doc.Set("request.sessionId", sessionID)
 		if isAntigravityAgentRequestType(reqType) {
-			helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover)
+			helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict)
 			if authID != "" {
 				if effectiveCascade := strings.TrimSpace(doc.Get("request.labels.cascade_id").String()); effectiveCascade != "" {
 					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
@@ -2014,7 +2033,11 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				if prefix == "" {
 					prefix = "agent"
 				}
-				_ = doc.Set("requestId", prefix+"/"+uuid.NewString())
+				if strict {
+					_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/1", prefix, sessionID, time.Now().UnixMilli(), uuid.NewString()))
+				} else {
+					_ = doc.Set("requestId", prefix+"/"+uuid.NewString())
+				}
 			}
 		}
 	}

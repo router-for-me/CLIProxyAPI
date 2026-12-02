@@ -524,6 +524,25 @@ func ValidateAntigravityAICodeEndpointMode(raw string) error {
 // Validate checks Antigravity provider settings before they are applied.
 func (cfg AntigravityConfig) Validate() error {
 	const prefix = "oauth.providers.antigravity."
+	switch cfg.RefreshMode {
+	case "", "proactive", "lazy":
+	default:
+		return fmt.Errorf("invalid %srefresh-mode %q", prefix, cfg.RefreshMode)
+	}
+	if cfg.RefreshLead != "" {
+		if d, errParse := time.ParseDuration(cfg.RefreshLead); errParse != nil || d <= 0 {
+			return fmt.Errorf("invalid %srefresh-lead %q", prefix, cfg.RefreshLead)
+		}
+	}
+	if cfg.GzipRequestMinBytes != nil && *cfg.GzipRequestMinBytes < -1 {
+		return fmt.Errorf("invalid %sgzip-request-min-bytes: minimum is -1", prefix)
+	}
+	switch cfg.UserAgentPlatform {
+	case "", "host", "aix/ppc64", "android/386", "android/amd64", "android/arm", "android/arm64", "darwin/amd64", "darwin/arm64", "dragonfly/amd64", "freebsd/386", "freebsd/amd64", "freebsd/arm", "freebsd/arm64", "illumos/amd64", "ios/amd64", "ios/arm64", "js/wasm", "linux/386", "linux/amd64", "linux/arm", "linux/arm64", "linux/loong64", "linux/mips", "linux/mips64", "linux/mips64le", "linux/mipsle", "linux/ppc64", "linux/ppc64le", "linux/riscv64", "linux/s390x", "netbsd/386", "netbsd/amd64", "netbsd/arm", "netbsd/arm64", "openbsd/386", "openbsd/amd64", "openbsd/arm", "openbsd/arm64", "openbsd/ppc64", "openbsd/riscv64", "plan9/386", "plan9/amd64", "plan9/arm", "solaris/amd64", "wasip1/wasm", "windows/386", "windows/amd64", "windows/arm64":
+	default:
+		return fmt.Errorf("invalid %suser-agent-platform %q: expected host or a Go OS/architecture pair", prefix, cfg.UserAgentPlatform)
+	}
+
 	switch raw := strings.TrimSpace(cfg.TOSPauseWindow); strings.ToLower(raw) {
 	case "", "0", "off", "false", "none", "disabled":
 	default:

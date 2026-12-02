@@ -178,7 +178,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
-	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || antigravityRefreshSettings(previousCfg) != antigravityRefreshSettings(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
@@ -4266,6 +4266,23 @@ func isTOSViolationResultError(err *Error) bool {
 	}
 	return statusCodeFromResult(err) == http.StatusForbidden &&
 		strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation")
+}
+
+type antigravityRefreshPolicy struct{ mode, lead string }
+
+func antigravityRefreshSettings(cfg *internalconfig.Config) antigravityRefreshPolicy {
+	if cfg == nil {
+		return antigravityRefreshPolicy{}
+	}
+	return antigravityRefreshPolicy{cfg.Antigravity.RefreshMode, cfg.Antigravity.RefreshLead}
+}
+
+func (m *Manager) antigravityRefreshPolicy(auth *Auth) antigravityRefreshPolicy {
+	if m == nil || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
+		return antigravityRefreshPolicy{}
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return antigravityRefreshSettings(cfg)
 }
 
 func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {

@@ -263,6 +263,11 @@ func (g *GeminiZeroOutputStreamGuard) postCommitErrorAction() GeminiZeroOutputSt
 // Observe inspects a raw upstream payload (before usage-metadata filtering) and decides
 // whether to buffer, flush/emit, or abort with a zero-output failure.
 func (g *GeminiZeroOutputStreamGuard) Observe(rawPayload []byte) ([][]byte, GeminiZeroOutputStreamAction, string) {
+	return g.ObserveWithEarlyUsage(rawPayload, false)
+}
+
+// ObserveWithEarlyUsage lets an upstream usage frame flush pending shells without disabling terminal failure checks.
+func (g *GeminiZeroOutputStreamGuard) ObserveWithEarlyUsage(rawPayload []byte, allowEarlyUsage bool) ([][]byte, GeminiZeroOutputStreamAction, string) {
 	if g == nil {
 		return nil, GeminiZeroOutputEmit, ""
 	}
@@ -288,7 +293,7 @@ func (g *GeminiZeroOutputStreamGuard) Observe(rawPayload []byte) ([][]byte, Gemi
 		return nil, GeminiZeroOutputContinue, g.abnormalFinishReason
 	}
 
-	if !g.emittedToOut && insp.FinishReason == "" && !insp.HasVisibleOutput && !insp.HasThoughtOutput && !insp.HasPromptBlock {
+	if !(allowEarlyUsage && insp.HasUsageMetadata) && !g.emittedToOut && insp.FinishReason == "" && !insp.HasVisibleOutput && !insp.HasThoughtOutput && !insp.HasPromptBlock {
 		if insp.HasCandidate || insp.HasUsageMetadata {
 			g.sawCandidateShell = true
 		}

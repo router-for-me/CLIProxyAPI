@@ -152,6 +152,7 @@ func (e *HTTPStatusError) ResponseBody() []byte {
 
 // AntigravityAuth handles Antigravity OAuth authentication
 type AntigravityAuth struct {
+	platform               string
 	httpClient             *http.Client
 	endpointMu             sync.RWMutex
 	endpointURL            string
@@ -1087,10 +1088,10 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 		cfg = &config.Config{}
 	}
 	if httpClient != nil {
-		return &AntigravityAuth{httpClient: httpClient}
+		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform}
 	}
 	return &AntigravityAuth{
-		httpClient: newAntigravityAuthHTTPClient(cfg),
+		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform,
 	}
 }
 
@@ -1137,11 +1138,11 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
-	return misc.AntigravityRequestUserAgent("")
+	return misc.AntigravityUserAgentForPlatform(o.platform)
 }
 
 func (o *AntigravityAuth) onboardUserAgent() string {
-	return misc.AntigravityOnboardUserUserAgent("")
+	return misc.AntigravityOnboardUserUserAgent(o.shortUserAgent())
 }
 
 func extractCloudaicompanionProject(data map[string]any) string {

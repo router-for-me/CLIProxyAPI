@@ -51,7 +51,7 @@ func isAntigravityVertexSearchRedirect(rawURL string) bool {
 		strings.HasPrefix(parsed.Path, "/grounding-api-redirect/")
 }
 
-func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
+func antigravityGroundingUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 	var configured string
 	if auth != nil {
 		if auth.Attributes != nil {
@@ -62,6 +62,9 @@ func antigravityGroundingUserAgent(auth *cliproxyauth.Auth) string {
 				configured = strings.TrimSpace(rawUA)
 			}
 		}
+	}
+	if configured == "" && len(cfgs) > 0 && cfgs[0] != nil {
+		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
 	}
 	return misc.AntigravityRequestUserAgent(configured)
 }
@@ -118,7 +121,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
 	defer cleanup()
-	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth), rawURL)
+	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)
 	}
@@ -313,7 +316,7 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 		)
 		if useRewriteURI {
 			client, cleanup = newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
-			userAgent = antigravityGroundingUserAgent(auth)
+			userAgent = antigravityGroundingUserAgent(auth, cfg)
 		} else {
 			client = NewProxyAwareHTTPClient(ctx, cfg, auth, 0)
 			client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
