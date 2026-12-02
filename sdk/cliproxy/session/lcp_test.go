@@ -2079,6 +2079,228 @@ func TestMerklePrefixMatcherCompactionSessionIDStableAcrossTurnGrowth(t *testing
 	})
 }
 
+func TestExtractCanonicalTurnsEmptyTextBesideGeminiToolPart(t *testing.T) {
+	t.Parallel()
+
+	withEmptyCall := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"text":"","functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	withoutEmptyCall := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+
+	turnsWithEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withEmptyCall)
+	turnsWithoutEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withoutEmptyCall)
+	if len(turnsWithEmpty) != 2 || len(turnsWithoutEmpty) != 2 {
+		t.Fatalf("turn counts mismatch: withEmpty=%d (%#v), withoutEmpty=%d (%#v)", len(turnsWithEmpty), turnsWithEmpty, len(turnsWithoutEmpty), turnsWithoutEmpty)
+	}
+	if len(turnsWithEmpty[1].Parts) != 1 || turnsWithEmpty[1].Parts[0].Kind != "tool:function_call" {
+		t.Fatalf("unexpected assistant parts with empty text: %#v", turnsWithEmpty[1].Parts)
+	}
+	if FastTurnFingerprint(turnsWithEmpty[1]) != FastTurnFingerprint(turnsWithoutEmpty[1]) {
+		t.Fatalf("empty text beside functionCall changed fingerprint: %s != %s", FastTurnFingerprint(turnsWithEmpty[1]), FastTurnFingerprint(turnsWithoutEmpty[1]))
+	}
+
+	withEmptyResp := []byte(`{"contents":[{"role":"user","parts":[{"text":"","functionResponse":{"name":"read_file","response":{"ok":true}}}]}]}`)
+	withoutEmptyResp := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}}}]}]}`)
+	respWithEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withEmptyResp)
+	respWithoutEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withoutEmptyResp)
+	if len(respWithEmpty) != 1 || len(respWithoutEmpty) != 1 {
+		t.Fatalf("functionResponse turn counts mismatch: withEmpty=%d withoutEmpty=%d", len(respWithEmpty), len(respWithoutEmpty))
+	}
+	if FastTurnFingerprint(respWithEmpty[0]) != FastTurnFingerprint(respWithoutEmpty[0]) {
+		t.Fatalf("empty text beside functionResponse changed fingerprint: %s != %s", FastTurnFingerprint(respWithEmpty[0]), FastTurnFingerprint(respWithoutEmpty[0]))
+	}
+
+	combined := []byte(`{"contents":[{"role":"model","parts":[{"text":"calling tool","functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	separate := []byte(`{"contents":[{"role":"model","parts":[{"text":"calling tool"},{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	combinedTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, combined)
+	separateTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, separate)
+	if len(combinedTurns) != 1 || len(combinedTurns[0].Parts) != 2 {
+		t.Fatalf("expected non-empty text and functionCall to both be preserved: %#v", combinedTurns)
+	}
+	if FastTurnFingerprint(combinedTurns[0]) != FastTurnFingerprint(separateTurns[0]) {
+		t.Fatalf("non-empty text beside functionCall differed from separate parts: %s != %s", FastTurnFingerprint(combinedTurns[0]), FastTurnFingerprint(separateTurns[0]))
+	}
+
+	sigOnlyEmptyText := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"","thoughtSignature":"sig-only"}]}]}`)
+	sigOnlyTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, sigOnlyEmptyText)
+	if len(sigOnlyTurns) != 1 {
+		t.Fatalf("empty text with only thoughtSignature should be dropped, got %#v", sigOnlyTurns)
+	}
+}
+
+func TestFastTurnFingerprintStripsVolatileThoughtSignatureMetadata(t *testing.T) {
+	t.Parallel()
+
+	baseCall := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	variants := []struct {
+		name    string
+		payload []byte
+	}{
+		{
+			name:    "camelCase thoughtSignature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-abc-123"}]}]}`),
+		},
+		{
+			name:    "snake_case thought_signature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thought_signature":"sig-xyz-456"}]}]}`),
+		},
+		{
+			name:    "extra_content google thoughtSignature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thoughtSignature":"sig-extra-1"}}}]}]}`),
+		},
+		{
+			name:    "extra_content google thought_signature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thought_signature":"sig-extra-2"}}}]}]}`),
+		},
+		{
+			name:    "empty text plus thoughtSignature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"text":"","functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-combo"}]}]}`),
+		},
+		{
+			name:    "duplicate thoughtSignature keys",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-dup-1","thoughtSignature":"sig-dup-2","thought_signature":"sig-dup-3"}]}]}`),
+		},
+	}
+
+	baseTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, baseCall)
+	if len(baseTurns) != 1 {
+		t.Fatalf("unexpected base turns: %#v", baseTurns)
+	}
+	baseFP := FastTurnFingerprint(baseTurns[0])
+
+	for _, tc := range variants {
+		turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, tc.payload)
+		if len(turns) != 1 {
+			t.Fatalf("%s: unexpected turn count %d: %#v", tc.name, len(turns), turns)
+		}
+		if got := FastTurnFingerprint(turns[0]); got != baseFP {
+			t.Fatalf("%s: fingerprint = %s, want %s (part=%#v)", tc.name, got, baseFP, turns[0].Parts)
+		}
+	}
+
+	// Verify >16 KiB tool call parts also strip volatile signature metadata before sampling/hashing.
+	largeArg := strings.Repeat("x", 20*1024)
+	largeUnsigned := []byte(fmt.Sprintf(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"write_file","args":{"content":%q}}}]}]}`, largeArg))
+	largeSigned := []byte(fmt.Sprintf(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"write_file","args":{"content":%q}},"thoughtSignature":"volatile-large-sig"}]}]}`, largeArg))
+	largeUnsignedTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, largeUnsigned)
+	largeSignedTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSigned)
+	if FastTurnFingerprint(largeUnsignedTurns[0]) != FastTurnFingerprint(largeSignedTurns[0]) {
+		t.Fatalf("large functionCall fingerprint changed with thoughtSignature")
+	}
+
+	// Verify Gemini functionResponse also strips volatile signature metadata.
+	respUnsigned := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}}}]}]}`)
+	respSigned := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}},"thoughtSignature":"resp-sig"}]}]}`)
+	if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, respUnsigned)[0]) !=
+		FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, respSigned)[0]) {
+		t.Fatalf("functionResponse fingerprint changed with thoughtSignature")
+	}
+
+	// Verify non-signature metadata under extra_content.google is preserved while signatures are stripped.
+	metaWithoutSig := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"trace_id":"keep-me"}}}]}]}`)
+	metaWithSig := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thought_signature":"drop-me","trace_id":"keep-me"}}}]}]}`)
+	metaFP := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, metaWithoutSig)[0])
+	if got := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, metaWithSig)[0]); got != metaFP {
+		t.Fatalf("extra_content non-signature metadata + signature mismatch: got %s, want %s", got, metaFP)
+	}
+	if metaFP == baseFP {
+		t.Fatalf("non-signature extra_content metadata was unexpectedly stripped")
+	}
+
+	// Verify OpenAI tool_calls extra_content.google.thought_signature is stripped.
+	openAIUnsigned := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`)
+	openAISigned := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"},"extra_content":{"google":{"thought_signature":"sig-openai"}}}]}]}`)
+	if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatOpenAI, openAIUnsigned)[0]) !=
+		FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatOpenAI, openAISigned)[0]) {
+		t.Fatalf("OpenAI tool_call fingerprint changed with extra_content.google.thought_signature")
+	}
+
+	// Verify Matcher prefix match succeeds without false fork when thoughtSignature is scrubbed on follow-up.
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	ns := "lcp:v1:gemini:test:sig"
+	turn1 := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-turn1"}]}]}`)
+	turn2 := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"content":"ok"}}}]}]}`)
+	matcher.Bind(ns, ExtractCanonicalTurns(sdktranslator.FormatGemini, turn1), "auth-1")
+	match, ok := matcher.Match(ns, ExtractCanonicalTurns(sdktranslator.FormatGemini, turn2))
+	if !ok || match.AuthID != "auth-1" || match.PrefixLength != 2 || match.IsFork {
+		t.Fatalf("expected non-fork prefix match of length 2 after signature scrubbing, got ok=%v match=%+v", ok, match)
+	}
+}
+
+func TestFastTurnFingerprintLargeSystemPromptVariableLengthTimestamp(t *testing.T) {
+	t.Parallel()
+
+	base := strings.Repeat("System prompt instructions for large context payload. ", 400) // > 16 KiB
+
+	// Tail timestamps with different byte lengths ("Z" vs ".123456Z" vs ".123456+08:00").
+	promptTail1 := base + "\nTimestamp: 2026-08-28T12:00:00Z\n"
+	promptTail2 := base + "\nTimestamp: 2026-08-28T12:00:00.123456Z\n"
+	promptTail3 := base + "\nTimestamp: 2026-08-28T12:00:00.123456+08:00\n"
+
+	for _, tc := range []struct {
+		name   string
+		format sdktranslator.Format
+		wrap   func(string) []byte
+	}{
+		{
+			name:   "openai",
+			format: sdktranslator.FormatOpenAI,
+			wrap: func(s string) []byte {
+				return []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q},{"role":"user","content":"hello"}]}`, s))
+			},
+		},
+		{
+			name:   "gemini",
+			format: sdktranslator.FormatGemini,
+			wrap: func(s string) []byte {
+				return []byte(fmt.Sprintf(`{"systemInstruction":{"parts":[{"text":%q}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`, s))
+			},
+		},
+	} {
+		t1 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail1))
+		t2 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail2))
+		t3 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail3))
+		if len(t1) != 2 || len(t2) != 2 || len(t3) != 2 {
+			t.Fatalf("%s: unexpected turn counts: %d %d %d", tc.name, len(t1), len(t2), len(t3))
+		}
+		if !t1[0].Parts[0].Sampled || !t2[0].Parts[0].Sampled || !t3[0].Parts[0].Sampled {
+			t.Fatalf("%s: expected large system prompts to be sampled", tc.name)
+		}
+		if t1[0].Parts[0].OriginalSize != t2[0].Parts[0].OriginalSize || t1[0].Parts[0].OriginalSize != t3[0].Parts[0].OriginalSize {
+			t.Fatalf("%s: normalized OriginalSize differed across variable-length timestamps: %d vs %d vs %d",
+				tc.name, t1[0].Parts[0].OriginalSize, t2[0].Parts[0].OriginalSize, t3[0].Parts[0].OriginalSize)
+		}
+		fp1 := FastTurnFingerprint(t1[0])
+		fp2 := FastTurnFingerprint(t2[0])
+		fp3 := FastTurnFingerprint(t3[0])
+		if fp1 != fp2 || fp1 != fp3 {
+			t.Fatalf("%s: large system prompt fingerprints differed across variable-length tail timestamps:\nfp1=%s (size=%d)\nfp2=%s (size=%d)\nfp3=%s (size=%d)",
+				tc.name, fp1, t1[0].Parts[0].OriginalSize, fp2, t2[0].Parts[0].OriginalSize, fp3, t3[0].Parts[0].OriginalSize)
+		}
+	}
+
+	// Head timestamps with different byte lengths should not shift sparseSample offsets either.
+	promptHead1 := "Timestamp: 2026-08-28T12:00:00Z\n" + base
+	promptHead2 := "Timestamp: 2026-08-28T12:00:00.987654321+08:00\n" + base
+	h1 := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, promptHead1)))
+	h2 := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, promptHead2)))
+	if FastTurnFingerprint(h1[0]) != FastTurnFingerprint(h2[0]) {
+		t.Fatalf("large system prompt fingerprints differed across variable-length head timestamps: size1=%d size2=%d",
+			h1[0].Parts[0].OriginalSize, h2[0].Parts[0].OriginalSize)
+	}
+
+	// Distinct normalized lengths with identical sparse samples (e.g. 20 KiB vs 24 KiB of 'A') must stay distinguishable.
+	sys20K := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, strings.Repeat("A", 20*1024))))
+	sys24K := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, strings.Repeat("A", 24*1024))))
+	if sys20K[0].Parts[0].Value != sys24K[0].Parts[0].Value {
+		t.Fatalf("expected identical sparse samples for repeated-char system prompts")
+	}
+	if FastTurnFingerprint(sys20K[0]) == FastTurnFingerprint(sys24K[0]) {
+		t.Fatalf("distinct normalized system prompt lengths collided in FastTurnFingerprint")
+	}
+	if EnvironmentDigest(sys20K) == EnvironmentDigest(sys24K) {
+		t.Fatalf("distinct normalized system prompt lengths collided in EnvironmentDigest")
+	}
+}
+
 func turnsFromTexts(values ...string) []CanonicalTurn {
 	turns := make([]CanonicalTurn, 0, len(values))
 	for _, value := range values {
