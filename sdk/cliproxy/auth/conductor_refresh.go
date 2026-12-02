@@ -172,7 +172,7 @@ func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
 }
 
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) {
+	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) || m.antigravityRefreshPolicy(a).mode == "lazy" {
 		return false
 	}
 	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) {
@@ -230,6 +230,9 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 
 	provider := strings.ToLower(a.Provider)
 	lead := ProviderRefreshLead(provider, a.Runtime)
+	if d, errParse := time.ParseDuration(m.antigravityRefreshPolicy(a).lead); errParse == nil && d > 0 {
+		lead = &d
+	}
 	if lead == nil {
 		return false
 	}
@@ -401,7 +404,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || m.shouldSkipAntigravityTOSRefresh(auth) {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		m.mu.Unlock()
 		return nil
 	}
@@ -489,7 +492,7 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
 		return nil, false
 	}
-	if m.shouldSkipAntigravityTOSRefresh(auth) {
+	if m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		return nil, false
 	}
 	job.running = true
@@ -1742,6 +1745,42 @@ var (
 	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
 )
 
+// SetLazyAntigravityCatalogResolver installs the service-owned, demand-only catalog discovery callback.
+func (m *Manager) SetLazyAntigravityCatalogResolver(f func(context.Context, string)) {
+	m.mu.Lock()
+	m.lazyAntigravityCatalog = f
+	m.mu.Unlock()
+}
+
+// EnsureLazyAntigravityCatalog may discover a cold catalog, but does not grant a route.
+// The caller must resolve the model through the normal registry after it returns.
+func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string) {
+	if m == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil || cfg.Home.Enabled || cfg.Antigravity.RefreshMode != "lazy" {
+		return
+	}
+	m.mu.RLock()
+	f := m.lazyAntigravityCatalog
+	m.mu.RUnlock()
+	if f != nil {
+		f(ctx, model)
+	}
+}
+
+type lazyCatalogRefreshKey struct{}
+
+// RefreshExpiredAntigravityForDiscovery rechecks the credential after acquiring the regular refresh lock.
+func (m *Manager) RefreshExpiredAntigravityForDiscovery(ctx context.Context, a *Auth) (*Auth, error) {
+	if a == nil || !strings.EqualFold(a.Provider, "antigravity") || m.antigravityRefreshPolicy(a).mode != "lazy" {
+		return nil, errors.New("not a lazy Antigravity credential")
+	}
+	ctx = context.WithValue(ctx, lazyCatalogRefreshKey{}, true)
+	return m.refreshAuthForRequestAtEpoch(ctx, a.ID, "", a.RegistrationEpoch)
+}
+
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
 	return m.refreshAuthForRequestAtVersion(ctx, id, failedAccessToken, registrationEpoch, 0)
 }
@@ -1823,6 +1862,20 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
+	}
+	if lazy, _ := ctx.Value(lazyCatalogRefreshKey{}).(bool); lazy {
+		if m.antigravityRefreshPolicy(auth).mode != "lazy" || auth.Disabled || auth.Status == StatusDisabled || hasAntigravityTOSViolation(auth) || hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn || hasDisabledInvalidGrantFailure(auth) {
+			return nil, errors.New("credential unavailable for lazy discovery")
+		}
+		if auth.HasValidAccessToken(time.Now()) {
+			return auth, nil
+		}
+		if auth.NextRefreshAfter.After(time.Now()) {
+			return nil, errors.New("credential refresh deferred")
+		}
+	}
+	if isBackgroundRefreshContext(ctx) && !forceRefresh && m.antigravityRefreshPolicy(auth).mode == "lazy" {
+		return nil, errors.New("antigravity background refresh disabled in lazy mode")
 	}
 	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {
 		return nil, errors.New("auth refresh skipped due to antigravity tos_violation")

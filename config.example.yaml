@@ -1356,6 +1356,14 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+      # refresh-mode: proactive                 # lazy refreshes on demand instead of in the background
+      # refresh-lead: 5m                        # optional lead before token expiry
+      # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
+      # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames
+      # user-agent-platform: darwin/arm64       # host or an explicit Go OS/architecture pair
+      # strict-hub-envelope: false              # generate session-scoped Hub request IDs
+      # Set connection-pool.reuse-within-turn to true to reuse one connection across legs without cross-turn pooling.
+      # Set connection-pool.share-with-probes to true to share an enabled credential pool with discovery.
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

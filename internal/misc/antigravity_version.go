@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -244,9 +245,18 @@ func antigravityEffectiveVersion() string {
 }
 
 // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
-func AntigravityUserAgent() string {
+func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") }
+
+func AntigravityUserAgentForPlatform(platform string) string {
 	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
-	metadata := "aidev_client; " + antigravityHubPlatform
+	platformLabel := antigravityHubPlatform
+	if platform == "host" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if osName, arch, ok := strings.Cut(platform, "/"); ok {
+		platformLabel = "os_type=" + osName + "; arch=" + arch
+	}
+	metadata := "aidev_client; " + platformLabel
 	if changelist != "" {
 		metadata += "; cl=" + changelist
 	}
