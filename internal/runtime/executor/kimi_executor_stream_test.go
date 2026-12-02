@@ -9,15 +9,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	openaihandlers "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -746,5 +751,305 @@ func TestKimiExecutorExecuteResponsesStream_CancelAfterTerminalBlankLinePublishe
 	}
 	if record.Detail.InputTokens != 14 || record.Detail.OutputTokens != 6 || record.Detail.TotalTokens != 20 {
 		t.Fatalf("unexpected usage detail: %+v", record.Detail)
+	}
+}
+
+func TestKimiExecutorExecuteResponsesStream_TruncatedEOFReturnsErrorAndPublishesFailure(t *testing.T) {
+	deltaSSE := "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"kept"}` + "\n\n"
+	completedNoBlankSSE := deltaSSE +
+		"event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}` + "\n"
+	completedEventHeaderOnlySSE := deltaSSE +
+		"event: response.completed\n" +
+		`data: {"response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}` + "\n\n"
+	completedDataBeforeEventSSE := deltaSSE +
+		`data: {"response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}` + "\n" +
+		"event: response.completed\n\n"
+	completedEventHeaderNoUsageSSE := deltaSSE +
+		"event: response.completed\n" +
+		`data: {"response":{"id":"resp-1","status":"completed"}}` + "\n\n"
+
+	tests := []struct {
+		name           string
+		responseFormat sdktranslator.Format
+		sse            string
+		wantErr        bool
+		expectUsage    bool
+		wantOutputSub  string
+	}{
+		{
+			name:           "passthrough_missing_terminal",
+			responseFormat: sdktranslator.FormatOpenAIResponse,
+			sse:            deltaSSE,
+			wantErr:        true,
+			expectUsage:    true,
+			wantOutputSub:  `"delta":"kept"`,
+		},
+		{
+			name:           "non_passthrough_missing_terminal",
+			responseFormat: sdktranslator.FormatOpenAI,
+			sse:            deltaSSE,
+			wantErr:        true,
+			expectUsage:    true,
+			wantOutputSub:  `"delta":"kept"`,
+		},
+		{
+			name:           "completed_without_trailing_blank_line_succeeds",
+			responseFormat: sdktranslator.FormatOpenAIResponse,
+			sse:            completedNoBlankSSE,
+			wantErr:        false,
+			expectUsage:    true,
+			wantOutputSub:  `"type":"response.completed"`,
+		},
+		{
+			name:           "completed_by_event_header_without_data_type_succeeds",
+			responseFormat: sdktranslator.FormatOpenAIResponse,
+			sse:            completedEventHeaderOnlySSE,
+			wantErr:        false,
+			expectUsage:    true,
+			wantOutputSub:  `"status":"completed"`,
+		},
+		{
+			name:           "completed_data_before_event_header_succeeds",
+			responseFormat: sdktranslator.FormatOpenAIResponse,
+			sse:            completedDataBeforeEventSSE,
+			wantErr:        false,
+			expectUsage:    true,
+			wantOutputSub:  `"status":"completed"`,
+		},
+		{
+			name:           "completed_by_event_header_without_usage_succeeds",
+			responseFormat: sdktranslator.FormatOpenAIResponse,
+			sse:            completedEventHeaderNoUsageSSE,
+			wantErr:        false,
+			expectUsage:    false,
+			wantOutputSub:  `"status":"completed"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := registerKimiUsageCapture(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.sse)
+			}))
+			defer server.Close()
+
+			exec := NewKimiExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{
+				ID:       capture.authID,
+				Provider: "kimi",
+				Attributes: map[string]string{
+					"api_key":  "test-key",
+					"base_url": server.URL,
+				},
+			}
+			result, errExecute := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "kimi-k2.5",
+				Payload: []byte(`{"model":"kimi-k2.5","input":"hi","stream":true}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatOpenAIResponse,
+				ResponseFormat: tc.responseFormat,
+				Stream:         true,
+			})
+			if errExecute != nil {
+				t.Fatalf("ExecuteStream() error = %v", errExecute)
+			}
+
+			var output bytes.Buffer
+			var streamErr error
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					streamErr = chunk.Err
+					continue
+				}
+				output.Write(chunk.Payload)
+			}
+			if !strings.Contains(output.String(), tc.wantOutputSub) {
+				t.Fatalf("delivered output missing %q: %q", tc.wantOutputSub, output.String())
+			}
+
+			if tc.wantErr {
+				if streamErr == nil {
+					t.Fatal("expected stream error on clean EOF before terminal event, got nil")
+				}
+				var truncErr cliproxyexecutor.StreamTruncatedError
+				if !errors.As(streamErr, &truncErr) || !truncErr.IsStreamTruncated() {
+					t.Fatalf("expected StreamTruncatedError, got %T (%v)", streamErr, streamErr)
+				}
+				if !errors.Is(streamErr, io.ErrUnexpectedEOF) {
+					t.Fatalf("expected error wrapping io.ErrUnexpectedEOF, got %v", streamErr)
+				}
+				record := waitKimiUsageRecord(t, capture)
+				if !record.Failed {
+					t.Fatalf("expected usage record Failed=true on truncated stream, got Failed=false")
+				}
+				return
+			}
+			if streamErr != nil {
+				t.Fatalf("unexpected stream error: %v", streamErr)
+			}
+			if tc.expectUsage {
+				record := waitKimiUsageRecord(t, capture)
+				if record.Failed {
+					t.Fatalf("expected completed stream to publish success, got Failed=true (%+v)", record.Fail)
+				}
+			}
+		})
+	}
+}
+
+type kimiResponsesResultHook struct {
+	cliproxyauth.NoopHook
+	mu      sync.Mutex
+	results []cliproxyauth.Result
+}
+
+func (h *kimiResponsesResultHook) OnResult(_ context.Context, result cliproxyauth.Result) {
+	h.mu.Lock()
+	h.results = append(h.results, result)
+	h.mu.Unlock()
+}
+
+func (h *kimiResponsesResultHook) snapshot() []cliproxyauth.Result {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]cliproxyauth.Result(nil), h.results...)
+}
+
+func TestKimiExecutorExecuteResponsesStream_RouteRecordsFailureOnCleanEOFWithoutTerminal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	deltaSSE := "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"kept"}` + "\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, deltaSSE)
+	}))
+	defer server.Close()
+
+	hook := &kimiResponsesResultHook{}
+	exec := NewKimiExecutor(&config.Config{})
+	manager := cliproxyauth.NewManager(nil, nil, hook)
+	manager.RegisterExecutor(exec)
+
+	auth := &cliproxyauth.Auth{
+		ID:       "kimi-responses-eof-" + t.Name(),
+		Provider: exec.Identifier(),
+		Status:   cliproxyauth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":  "test-key",
+			"base_url": server.URL,
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "kimi-k2.5"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	router := gin.New()
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	router.POST("/v1/responses", openaihandlers.NewOpenAIResponsesAPIHandler(base).Responses)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"kimi-k2.5","input":"hi","stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, `"delta":"kept"`) {
+		t.Fatalf("expected delivered delta in response body, got: %s", body)
+	}
+	if !strings.Contains(body, "event: error") {
+		t.Fatalf("expected SSE error event in response body, got: %s", body)
+	}
+
+	results := hook.snapshot()
+	if len(results) != 1 {
+		t.Fatalf("expected 1 execution result, got %d: %+v", len(results), results)
+	}
+	if results[0].Success {
+		t.Fatalf("expected execution result Success=false on truncated Responses stream, got %+v", results[0])
+	}
+	if results[0].CompletedResponse {
+		t.Fatalf("expected CompletedResponse=false, got %+v", results[0])
+	}
+	if results[0].Error == nil || !strings.Contains(results[0].Error.Message, "upstream stream closed before terminal event") {
+		t.Fatalf("expected truncated stream error message, got %+v", results[0].Error)
+	}
+}
+
+func TestKimiExecutorExecuteResponsesStream_ResponseFailedCleanEOFPreservesUpstreamError(t *testing.T) {
+	capture := registerKimiUsageCapture(t)
+	failedSSE := "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"kept"}` + "\n\n" +
+		"event: response.failed\n" +
+		`data: {"type":"response.failed","sequence_number":2,"response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"upstream boom"}}}` + "\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, failedSSE)
+	}))
+	defer server.Close()
+
+	exec := NewKimiExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		ID:       capture.authID,
+		Provider: "kimi",
+		Attributes: map[string]string{
+			"api_key":  "test-key",
+			"base_url": server.URL,
+		},
+	}
+	result, errExecute := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "kimi-k2.5",
+		Payload: []byte(`{"model":"kimi-k2.5","input":"hi","stream":true}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:         true,
+	})
+	if errExecute != nil {
+		t.Fatalf("ExecuteStream() error = %v", errExecute)
+	}
+
+	var output bytes.Buffer
+	var streamErr error
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+			continue
+		}
+		output.Write(chunk.Payload)
+	}
+	if !strings.Contains(output.String(), `"delta":"kept"`) || !strings.Contains(output.String(), `"type":"response.failed"`) {
+		t.Fatalf("expected delta and response.failed frames in output, got: %q", output.String())
+	}
+	if streamErr == nil {
+		t.Fatal("expected stream error after response.failed frame, got nil")
+	}
+	var truncErr cliproxyexecutor.StreamTruncatedError
+	if errors.As(streamErr, &truncErr) && truncErr.IsStreamTruncated() {
+		t.Fatalf("response.failed must not be classified as StreamTruncatedError, got %T (%v)", streamErr, streamErr)
+	}
+	if errors.Is(streamErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("response.failed must not wrap io.ErrUnexpectedEOF, got %v", streamErr)
+	}
+	if !strings.Contains(streamErr.Error(), "upstream boom") {
+		t.Fatalf("expected stream error to preserve upstream failure message, got %v", streamErr)
+	}
+
+	record := waitKimiUsageRecord(t, capture)
+	if !record.Failed {
+		t.Fatal("expected usage record Failed=true for response.failed stream")
+	}
+	if record.Fail.Code == usage.FailureStreamTruncatedCode {
+		t.Fatalf("expected non-truncated usage failure code, got %q", record.Fail.Code)
+	}
+	if !strings.Contains(record.Fail.Body, "upstream boom") {
+		t.Fatalf("expected usage failure body to preserve upstream failure message, got %q", record.Fail.Body)
 	}
 }
