@@ -1379,6 +1379,10 @@ oauth:
 
     # Devin provider behavior.
     # devin:
+    #   # When true, scope Devin daily/weekly usage quota cooldowns to the requested model rather
+    #   # than cooling down the entire credential across all sibling models (allows unmetered/free
+    #   # models to keep serving when metered quota is exhausted). Default: false.
+    #   model-level-cooling: false
     #   sensitive-words:             # optional: words to remove matching lines in system prompts
     #     - "API"
     #     - "proxy"

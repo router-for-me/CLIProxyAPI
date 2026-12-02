@@ -248,6 +248,10 @@ type SensitivePatternRule struct {
 
 // DevinConfig configures provider-wide Devin request behavior.
 type DevinConfig struct {
+	// ModelLevelCooling scopes Devin daily/weekly usage quota cooldowns to the requested model
+	// rather than cooling down the entire credential across all sibling models.
+	ModelLevelCooling bool `yaml:"model-level-cooling,omitempty" json:"model-level-cooling,omitempty"`
+
 	// SensitiveWords is a list of words to obfuscate with zero-width characters in system prompts and messages.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
 

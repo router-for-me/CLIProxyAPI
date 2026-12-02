@@ -1082,16 +1082,50 @@ func ClearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 // credential re-queries upstream status for early restoration (issue #6690).
 const devinQuotaRevalidateInterval = time.Hour
 
+// devinActiveModelQuotaNextRecoverAt returns the earliest recovery timestamp
+// among active model-scoped Devin daily/weekly quota exhaustion states
+// (used when devin.model-level-cooling is enabled).
+func devinActiveModelQuotaNextRecoverAt(a *Auth, now time.Time) (time.Time, bool) {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	for _, state := range a.ModelStates {
+		if state == nil || state.Status == StatusDisabled {
+			continue
+		}
+		if !state.Quota.Exceeded || strings.TrimSpace(state.Quota.Reason) != "quota" || !state.Quota.NextRecoverAt.After(now) {
+			continue
+		}
+		if !isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
+			continue
+		}
+		if earliest.IsZero() || state.Quota.NextRecoverAt.Before(earliest) {
+			earliest = state.Quota.NextRecoverAt
+		}
+	}
+	if earliest.IsZero() {
+		return time.Time{}, false
+	}
+	return earliest, true
+}
+
 // devinQuotaRevalidateAt returns the next quota revalidation instant for a
-// Devin auth under an active credential quota. Devin session tokens never
-// expire, so without this the auto-refresh loop would never re-observe quota
-// and early restoration could never be detected. It is scoped strictly to
-// the exhausted state; healthy credentials are unaffected.
+// Devin auth under an active credential quota or model-scoped Devin quota
+// exhaustion. Devin session tokens never expire, so without this the
+// auto-refresh loop would never re-observe quota and early restoration could
+// never be detected. It is scoped strictly to the exhausted state; healthy
+// credentials are unaffected.
 func devinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
 	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
 		return time.Time{}, false
 	}
-	if !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" || !a.Quota.NextRecoverAt.After(now) {
+	var recoverAt time.Time
+	if a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now) {
+		recoverAt = a.Quota.NextRecoverAt
+	} else if modelRecover, ok := devinActiveModelQuotaNextRecoverAt(a, now); ok {
+		recoverAt = modelRecover
+	} else {
 		return time.Time{}, false
 	}
 	since := a.LastRefreshedAt
@@ -1102,18 +1136,40 @@ func devinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
 		return now, true
 	}
 	next := since.Add(devinQuotaRevalidateInterval)
-	if next.After(a.Quota.NextRecoverAt) {
-		next = a.Quota.NextRecoverAt
+	if next.After(recoverAt) {
+		next = recoverAt
 	}
 	return next, true
 }
 
+// devinModelQuotaStateRestorable reports whether a model-scoped Devin
+// daily/weekly quota exhaustion state is eligible for early restoration by a
+// quota observation recorded at observedAt. Comparing against the model's own
+// UpdatedAt prevents unrelated sibling traffic (such as free-model successes)
+// from invalidating a valid quota restoration observation.
+func devinModelQuotaStateRestorable(state *ModelState, observedAt, now time.Time) bool {
+	if state == nil || state.Status == StatusDisabled {
+		return false
+	}
+	if !state.Quota.Exceeded || strings.TrimSpace(state.Quota.Reason) != "quota" || !state.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	if !isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
+		return false
+	}
+	if !state.UpdatedAt.IsZero() && observedAt.Before(state.UpdatedAt) {
+		return false
+	}
+	return true
+}
+
 // devinQuotaObservationRestored reports whether the refreshed auth carries a
 // newer Devin quota observation confirming daily and weekly quota are
-// available again while existing is under an active credential quota. The
-// observation must be strictly newer than both the stored snapshot and the
-// moment the exhausted state was last written, so a stale or replayed
-// refresh can never resurrect an exhausted credential.
+// available again while existing is under an active credential quota or
+// model-scoped Devin quota exhaustion. The observation must be strictly newer
+// than the stored snapshot and no older than the exhausted state being
+// restored, so a stale or replayed refresh can never resurrect an exhausted
+// credential or model.
 func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	if auth == nil || existing == nil {
 		return false
@@ -1121,27 +1177,35 @@ func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	if !strings.EqualFold(strings.TrimSpace(existing.Provider), "devin") {
 		return false
 	}
-	if !existing.Quota.Exceeded || existing.Quota.Reason != "credential_quota" || !existing.Quota.NextRecoverAt.After(now) {
-		return false
-	}
 	observedAt := auth.Quota.ObservedAt
 	if observedAt.IsZero() || observedAt.After(now) {
 		return false
 	}
-	if !observedAt.After(existing.Quota.ObservedAt) || !existing.UpdatedAt.IsZero() && observedAt.Before(existing.UpdatedAt) {
+	if !observedAt.After(existing.Quota.ObservedAt) {
 		return false
 	}
 	daily, okDaily := devinRemainingPercent(auth.Quota.Signals["daily_quota_remaining_percent"])
 	weekly, okWeekly := devinRemainingPercent(auth.Quota.Signals["weekly_quota_remaining_percent"])
-	return okDaily && okWeekly && daily > 0 && weekly > 0
+	if !okDaily || !okWeekly || daily <= 0 || weekly <= 0 {
+		return false
+	}
+	if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+		return existing.UpdatedAt.IsZero() || !observedAt.Before(existing.UpdatedAt)
+	}
+	for _, state := range existing.ModelStates {
+		if devinModelQuotaStateRestorable(state, observedAt, now) {
+			return true
+		}
+	}
+	return false
 }
 
-// applyDevinQuotaRestoration releases a Devin credential-wide quota cooldown
-// early when the refreshed auth carries an authoritative, newer observation
-// showing both usage quotas available again (issue #6690). It never touches
-// unauthorized failures, non-quota failure states, or model states whose
-// block is not the auth-level credential quota propagation; unrelated
-// cooldowns survive via aggregated availability recomputation.
+// applyDevinQuotaRestoration releases a Devin credential-wide or model-scoped
+// daily/weekly quota cooldown early when the refreshed auth carries an
+// authoritative, newer observation showing both usage quotas available again
+// (issues #6690, #8682). It never touches unauthorized failures, non-quota
+// failure states, independent shadow cooldowns, or unrelated model cooldowns;
+// surviving cooldowns remain governed by aggregated availability recomputation.
 func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 	if !devinQuotaObservationRestored(auth, existing, now) {
 		return false
@@ -1149,7 +1213,46 @@ func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 	if hasUnauthorizedAuthFailure(existing) {
 		return false
 	}
-	releaseCredentialQuota(auth, existing, now, true)
+	if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+		releaseCredentialQuota(auth, existing, now, true)
+		return true
+	}
+	observedAt := auth.Quota.ObservedAt
+	released := false
+	for model, state := range auth.ModelStates {
+		existingState := existing.ModelStates[model]
+		if existingState == nil {
+			existingState = state
+		}
+		if !devinModelQuotaStateRestorable(state, observedAt, now) || !devinModelQuotaStateRestorable(existingState, observedAt, now) {
+			continue
+		}
+		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
+			preservedSeq := shadow.cooldownRecordedSeq
+			*state = *shadow.cloneShallow()
+			state.cooldownRecordedSeq = preservedSeq
+			state.credentialQuotaPropagated = false
+			state.credentialQuotaShadow = nil
+			state.UpdatedAt = now
+			released = true
+			continue
+		}
+		resetModelState(state, now)
+		released = true
+	}
+	if !released {
+		return false
+	}
+	// Clear aggregated top-level quota before recomputing from remaining model
+	// states so releasing the last quota-blocked model does not leave a stale
+	// auth-level quota block behind (RecoveryStageAt / hasActiveQuotaBlock).
+	applyCooldownFields(&auth.Quota, QuotaState{})
+	updateAggregatedAvailability(auth, now)
+	if !auth.Unavailable && auth.Status == StatusError {
+		auth.Status = StatusActive
+		auth.StatusMessage = ""
+		auth.LastError = nil
+	}
 	return true
 }
 
