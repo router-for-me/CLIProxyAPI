@@ -3377,6 +3377,29 @@ func TestAntigravityAICodeCrossAliasCreditsFilterE2E(t *testing.T) {
 	}
 }
 
+// isolateAntigravityCreditsRefresh clears process-global credits refresh state
+// and local credits hints for auth before and after a test so repeated runs
+// (e.g. -count>1) start with clean state and no in-flight refresh leaks.
+func isolateAntigravityCreditsRefresh(t *testing.T, auth *cliproxyauth.Auth) {
+	t.Helper()
+	resetAntigravityCreditsRetryState()
+	cliproxyauth.EvictAntigravityCreditsHint(auth.ID)
+	t.Cleanup(func() {
+		waitForAntigravityCreditsRefreshForAuth(t, auth)
+		resetAntigravityCreditsRetryState()
+		cliproxyauth.EvictAntigravityCreditsHint(auth.ID)
+	})
+}
+
+// waitForAntigravityCreditsRefreshForAuth blocks until the background credits
+// refresh queued for auth, if any, has completed and stored its hint.
+func waitForAntigravityCreditsRefreshForAuth(t *testing.T, auth *cliproxyauth.Auth) {
+	t.Helper()
+	if value, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth)); ok {
+		waitForAntigravityCreditsRefresh(t, value.(*antigravityCreditsHintRefreshState))
+	}
+}
+
 func TestAntigravity403FallbackHonorsAICodeEnabledCreditsFilterE2E(t *testing.T) {
 	resetAntigravityAICodeCaches()
 	t.Cleanup(resetAntigravityAICodeCaches)
@@ -3455,6 +3478,7 @@ func TestAntigravity403FallbackHonorsAICodeEnabledCreditsFilterE2E(t *testing.T)
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	isolateAntigravityCreditsRefresh(t, auth)
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	ctx = cliproxyauth.WithAntigravityCredits(ctx)
 
@@ -3467,6 +3491,7 @@ func TestAntigravity403FallbackHonorsAICodeEnabledCreditsFilterE2E(t *testing.T)
 		ResponseFormat: sdktranslator.FormatGemini,
 	}
 	_, errExec := exec.Execute(ctx, auth, req, opts)
+	waitForAntigravityCreditsRefreshForAuth(t, auth)
 	var refusal interface{ StatusCode() int }
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
@@ -3576,6 +3601,7 @@ func TestAntigravity403FallbackHonorsOverrideAICodeEnabledCreditsEmptyE2E(t *tes
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	isolateAntigravityCreditsRefresh(t, auth)
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	paidCtx := cliproxyauth.WithAntigravityCredits(ctx)
 
@@ -3588,6 +3614,7 @@ func TestAntigravity403FallbackHonorsOverrideAICodeEnabledCreditsEmptyE2E(t *tes
 		ResponseFormat: sdktranslator.FormatGemini,
 	}
 	_, errExec := exec.Execute(paidCtx, auth, req, opts)
+	waitForAntigravityCreditsRefreshForAuth(t, auth)
 	var refusal interface{ StatusCode() int }
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
@@ -3703,6 +3730,7 @@ func TestAntigravity403FallbackHonorsFilterAICodeEnabledCreditsIndexZeroE2E(t *t
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	isolateAntigravityCreditsRefresh(t, auth)
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	ctx = cliproxyauth.WithAntigravityCredits(ctx)
 
@@ -3715,6 +3743,7 @@ func TestAntigravity403FallbackHonorsFilterAICodeEnabledCreditsIndexZeroE2E(t *t
 		ResponseFormat: sdktranslator.FormatGemini,
 	}
 	_, errExec := exec.Execute(ctx, auth, req, opts)
+	waitForAntigravityCreditsRefreshForAuth(t, auth)
 	var refusal interface{ StatusCode() int }
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
@@ -3987,6 +4016,7 @@ func TestAntigravity403FallbackPreservesConditionalExistPaidCreditsSuppressionE2
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	isolateAntigravityCreditsRefresh(t, auth)
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	ctx = cliproxyauth.WithAntigravityCredits(ctx)
 	cliproxyauth.StoreAntigravityModelCatalogFull(ctx, auth, map[string]string{"gemini-2.5-pro": "MODEL_GEMINI_25_PRO"}, nil, nil, nil, nil, &cliproxyauth.AntigravityAICodeCatalogMetadata{
@@ -4003,6 +4033,7 @@ func TestAntigravity403FallbackPreservesConditionalExistPaidCreditsSuppressionE2
 		ResponseFormat: sdktranslator.FormatGemini,
 	}
 	_, errExec := exec.Execute(ctx, auth, req, opts)
+	waitForAntigravityCreditsRefreshForAuth(t, auth)
 	var refusal interface{ StatusCode() int }
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
