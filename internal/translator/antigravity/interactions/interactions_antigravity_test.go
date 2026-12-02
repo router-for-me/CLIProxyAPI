@@ -2230,3 +2230,85 @@ func TestConvertAntigravityResponseToInteractions_FinishReasonStatusMapping(t *t
 		}
 	})
 }
+
+func TestConvertInteractionsRequestToAntigravity_AnthropicAliasesClaudeSignatureHandling(t *testing.T) {
+	nativeSig := testAntigravityInteractionsClaudeNativeSignature(t)
+	expectedSig, ok := signature.CompatibleAntigravityClaudeThinkingSignature(nativeSig)
+	if !ok {
+		t.Fatal("test Claude signature should be compatible with Antigravity Claude")
+	}
+
+	models := []string{
+		"claude-opus-5-5-high",
+		"fable-5",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom",
+		"anthropic/custom-gpt",
+	}
+	for _, model := range models {
+		t.Run(model+"/strips_unsigned_thought", func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
+					{"type": "thought", "summary": [{"type": "text", "text": "secret thought"}]},
+					{"type": "model_output", "content": [{"type": "text", "text": "hello"}]}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 1 || parts[0].Get("thought").Bool() || parts[0].Get("text").String() != "hello" {
+				t.Fatalf("model %q: expected unsigned thought to be stripped leaving hello, got: %s", model, string(out))
+			}
+		})
+
+		t.Run(model+"/inline_thought_signature_without_function_call_tag", func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "lookup"}]},
+					{"type": "thought", "summary": [{"type": "text", "text": "thinking"}], "signature": "` + expectedSig + `"},
+					{"type": "function_call", "name": "lookup", "call_id": "call_1", "arguments": {"q": "x"}}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 2 {
+				t.Fatalf("model %q: expected 2 model parts (thought + functionCall), got %d: %s", model, len(parts), string(out))
+			}
+			if !parts[0].Get("thought").Bool() || parts[0].Get("thoughtSignature").String() != expectedSig {
+				t.Fatalf("model %q: expected inline thoughtSignature on thought part, got: %s", model, parts[0].Raw)
+			}
+			if !parts[1].Get("functionCall").Exists() || parts[1].Get("thoughtSignature").Exists() {
+				t.Fatalf("model %q: expected functionCall without thoughtSignature, got: %s", model, parts[1].Raw)
+			}
+		})
+	}
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "provider:opus-4-6",
+			"input": [
+				{"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
+				{"type": "thought", "summary": [{"type": "text", "text": "secret thought"}]},
+				{"type": "model_output", "content": [{"type": "text", "text": "hello"}]}
+			]
+		}`)
+		out, errConvert := ConvertInteractionsRequestToAntigravity("provider:opus-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertInteractionsRequestToAntigravity(provider:opus-4-6) error = %v", errConvert)
+		}
+		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+		if len(parts) != 2 || !parts[0].Get("thought").Bool() {
+			t.Fatalf("expected provider:opus-4-6 to follow non-Claude branch matching executor, got: %s", string(out))
+		}
+	})
+}

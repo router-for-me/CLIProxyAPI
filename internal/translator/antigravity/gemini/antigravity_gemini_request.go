@@ -169,7 +169,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	rewriteGeminiFunctionNamesDocAt(reqDoc, "", functionNameMap)
 
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, reqDoc, "")
 	} else {
 		signature.SanitizeGeminiRequestThoughtSignaturesDoc(reqDoc, "contents")

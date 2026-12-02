@@ -2340,3 +2340,60 @@ func TestNormalizeAntigravitySystemInstruction_NullAndNonObject(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertGeminiRequestToAntigravity_AnthropicAliasesSanitizeUnsignedThoughts(t *testing.T) {
+	inputJSON := []byte(`{
+		"contents": [
+			{"role": "user", "parts": [{"text": "hi"}]},
+			{
+				"role": "model",
+				"parts": [
+					{"thought": true, "text": "secret thought"},
+					{"text": "hello"},
+					{"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "gemini_sig_123"}
+				]
+			}
+		]
+	}`)
+
+	models := []string{
+		"claude-opus-5-5-high",
+		"fable-5",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom",
+		"anthropic/custom-gpt",
+	}
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			out, errConvert := ConvertGeminiRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertGeminiRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 2 {
+				t.Fatalf("model %q: expected unsigned thought part to be stripped leaving 2 parts, got %d: %s", model, len(parts), string(out))
+			}
+			for _, part := range parts {
+				if part.Get("thought").Bool() {
+					t.Fatalf("model %q: unsigned thought part was not stripped: %s", model, part.Raw)
+				}
+				if part.Get("functionCall").Exists() && part.Get("thoughtSignature").Exists() {
+					t.Fatalf("model %q: functionCall thoughtSignature was not stripped: %s", model, part.Raw)
+				}
+			}
+		})
+	}
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		out, errConvert := ConvertGeminiRequestToAntigravity("provider:opus-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToAntigravity(provider:opus-4-6) error = %v", errConvert)
+		}
+		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+		if len(parts) != 3 || !parts[0].Get("thought").Bool() {
+			t.Fatalf("expected provider:opus-4-6 to follow non-Claude Gemini branch matching executor, got: %s", string(out))
+		}
+	})
+}
