@@ -3131,6 +3131,120 @@ func TestClaudeExecutor_CountTokensRebuildsMidSystemMessagesBeforeValidation(t *
 	}
 }
 
+func TestClaudeExecutor_CountTokensAllowsInPlaceSystemRoleForCustomBaseURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected upstream count_tokens request: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	executor := NewClaudeExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{
+		"api_key":  "key-123",
+		"base_url": server.URL,
+	}}
+
+	basePayload := []byte(`{
+		"system":"top",
+		"messages":[
+			{"role":"user","content":"one"},
+			{"role":"assistant","content":"two"}
+		]
+	}`)
+	baseResp, errBase := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "claude-sonnet-4-5",
+		Payload: basePayload,
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+	if errBase != nil {
+		t.Fatalf("baseline CountTokens() error = %v", errBase)
+	}
+	baseCount := ojson.GetBytes(baseResp.Payload, "input_tokens").Int()
+	if baseCount <= 0 {
+		t.Fatalf("baseline input_tokens = %d, want positive count", baseCount)
+	}
+
+	validCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "string content system turn",
+			payload: `{
+				"system":"top",
+				"messages":[
+					{"role":"user","content":"one"},
+					{"role":"system","content":"count me"},
+					{"role":"assistant","content":"two"}
+				]
+			}`,
+		},
+		{
+			name: "typed content block array system turn",
+			payload: `{
+				"system":"top",
+				"messages":[
+					{"role":"user","content":"one"},
+					{"role":"system","content":[{"type":"text","text":"count me too"}]},
+					{"role":"assistant","content":"two"}
+				]
+			}`,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, errCount := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-4-5",
+				Payload: []byte(tc.payload),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+			if errCount != nil {
+				t.Fatalf("CountTokens() error = %v", errCount)
+			}
+			got := ojson.GetBytes(resp.Payload, "input_tokens").Int()
+			if got <= baseCount {
+				t.Fatalf("input_tokens = %d, want > baseline %d; payload = %s", got, baseCount, resp.Payload)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name          string
+		payload       string
+		wantErrSubstr string
+	}{
+		{
+			name:          "unknown role still rejected",
+			payload:       `{"messages":[{"role":"tool","content":"hello"}]}`,
+			wantErrSubstr: "message role must be user, assistant, or system",
+		},
+		{
+			name:          "system turn with invalid content still rejected",
+			payload:       `{"messages":[{"role":"user","content":"one"},{"role":"system","content":42}]}`,
+			wantErrSubstr: "message content must be a string or array",
+		},
+		{
+			name:          "system turn with untyped content block still rejected",
+			payload:       `{"messages":[{"role":"user","content":"one"},{"role":"system","content":[{"text":"missing type"}]}]}`,
+			wantErrSubstr: "content blocks must be typed objects",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errCount := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-4-5",
+				Payload: []byte(tc.payload),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+			assertStatusErr(t, errCount, http.StatusBadRequest)
+			if !strings.Contains(errCount.Error(), tc.wantErrSubstr) {
+				t.Fatalf("error = %q, want substring %q", errCount.Error(), tc.wantErrSubstr)
+			}
+			requestErr, ok := errCount.(cliproxyexecutor.RequestScopedError)
+			if !ok || !requestErr.IsRequestScoped() {
+				t.Fatalf("error %T is not request-scoped", errCount)
+			}
+		})
+	}
+}
+
 func TestClaudeExecutor_ReusesUserIDAcrossModelsWhenCacheEnabled(t *testing.T) {
 	var userIDs []string
 	var requestModels []string
