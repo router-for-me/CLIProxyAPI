@@ -240,7 +240,8 @@ CLIPROXY_CODEX_DRAIN_SMOKE=1 go test ./internal/api -run '^TestDrainCodexClientR
 
 The fork runs in one place, as the model proxy on ai, and ai keeps it current.
 Fleet's `cliproxy-sync` job (`machines/ai/cliproxy-sync` in the fleet
-repository) checks every ten minutes, and `fleet proxy update` runs it at once.
+repository) checks on a timer, whose schedule its README gives, and
+`fleet proxy update` runs it at once.
 When `router-for-me/CLIProxyAPI:main` has a release tag that this fork's `main`
 lacks, the job, in one run:
 
