@@ -2046,7 +2046,9 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
 		return nil, "", sdkAuth.AntigravityProbeStatusBackendPermissionDenied, errDenied
 	}
-	if now := antigravityNow(); e.isInAICodeScopeCooldown(auth, now) {
+	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
+	licenseLocation := helps.AntigravityBusinessAICodeLocation(auth, aicodeBaseURL)
+	if now := antigravityNow(); licenseLocation == "" && e.isInAICodeScopeCooldown(auth, now) {
 		e.warnSignOutMissingAICodeScopeIfEnabled(probeCtx, auth, antigravityAICodeCacheKey(auth), selection.AICodeExperimentFlags, now)
 		return nil, "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errAICodeScopeMissing
 	}
@@ -2056,7 +2058,15 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 	// Bound only credential acquisition; keep probeCtx free of any post-connection timeout deadline.
 	tokenCtx, cancelToken := context.WithTimeout(probeCtx, antigravityCreditsHintRefreshTimeout)
 	defer cancelToken()
-	aicodeToken, errMint := e.ensureAICodeAccessTokenWithFlags(tokenCtx, auth, selection.AICodeExperimentFlags)
+	var (
+		aicodeToken string
+		errMint     error
+	)
+	if licenseLocation != "" {
+		aicodeToken = metaStringValue(auth.Metadata, "access_token")
+	} else {
+		aicodeToken, errMint = e.ensureAICodeAccessTokenWithFlags(tokenCtx, auth, selection.AICodeExperimentFlags)
+	}
 	if errMint != nil {
 		if errors.Is(errMint, errAICodeScopeMissing) {
 			return nil, "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errMint
@@ -2071,7 +2081,6 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 		return nil, "", sdkAuth.AntigravityProbeStatusTransientError, errors.New("empty aicode access token")
 	}
 
-	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
 	projectID := antigravityProjectIDFromAuth(auth)
 	quotaProject := helps.AntigravityAICodeQuotaProject(auth, nil, projectID)
 	userTier := resolveAntigravityUserTierWithSelection(auth, selection)
@@ -2087,6 +2096,8 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 		UserAgent:    resolveLoadCodeAssistUserAgent(auth, e.cfg),
 		AuthMode:     helps.AntigravityAuthMode(auth),
 		HTTPClient:   tracedClient,
+		Location:     licenseLocation,
+		UserTier:     userTier,
 	})
 	return quotaResp, userTier, status, errFetch
 }

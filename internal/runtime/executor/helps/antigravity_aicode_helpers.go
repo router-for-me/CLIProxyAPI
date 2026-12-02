@@ -75,6 +75,19 @@ func IsAntigravityBusinessAICodeHost(rawURL string) bool {
 	return strings.Contains(extractAntigravityLowerHostname(rawURL), "businessaicode")
 }
 
+// AntigravityBusinessAICodeLocation returns the credential's Gemini Enterprise
+// license location when baseURL is a Business AICode host, or "" otherwise.
+// With a location, v1alpha calls address the license resource
+// projects/{project}/locations/{location} and carry the credential's own OAuth
+// token: Business AICode rejects the downscoped auth/aicode token with
+// ACCESS_TOKEN_SCOPE_INSUFFICIENT.
+func AntigravityBusinessAICodeLocation(auth *cliproxyauth.Auth, baseURL string) string {
+	if !IsAntigravityBusinessAICodeHost(baseURL) {
+		return ""
+	}
+	return cliproxyauth.ResolveAntigravityAICodeLocation(auth)
+}
+
 // IsAntigravityPreprodAICodeHost reports whether rawURL targets a preprod
 // Google AICode host.
 func IsAntigravityPreprodAICodeHost(rawURL string) bool {

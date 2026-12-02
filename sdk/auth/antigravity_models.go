@@ -1341,6 +1341,11 @@ type AICodeProbeRequest struct {
 	RequestReason string
 	AuthMode      string
 	HTTPClient    *http.Client
+	// Location and UserTier name a Gemini Enterprise license on a Business
+	// AICode endpoint: fetchConfig and fetchQuotaStatus then address the license
+	// resource projects/{QuotaProject}/locations/{Location} with its tier.
+	Location string
+	UserTier string
 }
 
 // AICodeUpgradeSubscription holds subscription upgrade metadata from FetchLicenses.
@@ -1354,6 +1359,8 @@ type AICodeUpgradeSubscription struct {
 type AICodeLicense struct {
 	UserTier            string
 	TierDisplayName     string
+	ProjectID           string
+	Location            string
 	UpgradeSubscription *AICodeUpgradeSubscription
 }
 
@@ -1376,6 +1383,40 @@ func (r *AICodeLicensesResponse) PrimaryUserTier() string {
 		}
 	}
 	return strings.TrimSpace(r.UserTier)
+}
+
+// preferLicense moves the license held on project and location to the front,
+// so PrimaryUserTier reports its tier. Without such a license it does nothing.
+func (r *AICodeLicensesResponse) preferLicense(project, location string) {
+	project = antigravity.NormalizeQuotaProjectID(project)
+	location = antigravity.NormalizeBusinessAICodeLocation(location)
+	for i, lic := range r.Licenses {
+		if project != "" && location != "" &&
+			antigravity.NormalizeQuotaProjectID(lic.ProjectID) == project &&
+			antigravity.NormalizeBusinessAICodeLocation(lic.Location) == location {
+			r.Licenses[0], r.Licenses[i] = r.Licenses[i], r.Licenses[0]
+			if tier := strings.TrimSpace(lic.UserTier); tier != "" {
+				r.UserTier = tier
+			}
+			return
+		}
+	}
+}
+
+// aicodeLicenseResourcePath moves path onto the license resource named by req
+// and adds the license tier as entitlement.user_tier, which every Business
+// AICode endpoint binds (the global and us endpoints reject
+// entitlement.userTier). It returns path unchanged without a license location
+// on a Business AICode endpoint.
+func aicodeLicenseResourcePath(req AICodeProbeRequest, path string) string {
+	if strings.TrimSpace(req.Location) == "" || !isBusinessAICodeBaseURL(req.BaseURL) {
+		return path
+	}
+	resource := antigravity.BusinessAICodeResourcePath(req.QuotaProject, req.Location, path)
+	if tier := strings.TrimSpace(req.UserTier); resource != path && tier != "" {
+		resource += "?entitlement.user_tier=" + url.QueryEscape(tier)
+	}
+	return resource
 }
 
 // AICodeQuotaBucket represents a quota summary bucket from GET /v1alpha:fetchQuotaStatus.
@@ -1802,6 +1843,9 @@ func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLi
 	if parsed.PrimaryUserTier() == "" {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("AI Code FetchLicenses response is missing userTier")
 	}
+	if req.Location != "" {
+		parsed.preferLicense(req.QuotaProject, req.Location)
+	}
 	return parsed, AntigravityProbeStatusSuccess, nil
 }
 
@@ -1836,6 +1880,8 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 			lic := AICodeLicense{
 				UserTier:        userTier,
 				TierDisplayName: tierDisplayName,
+				ProjectID:       strings.TrimSpace(firstOJSONString(item, "projectId", "project_id")),
+				Location:        strings.TrimSpace(firstOJSONString(item, "location")),
 			}
 			if up := firstAntigravityField(item, "upgradeSubscription", "upgrade_subscription"); up.Exists() && up.IsObject() {
 				lic.UpgradeSubscription = &AICodeUpgradeSubscription{
@@ -1855,8 +1901,8 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 
 // FetchAICodeQuotaStatus invokes GET /v1alpha:fetchQuotaStatus to retrieve quota summary and credit balances.
 func FetchAICodeQuotaStatus(ctx context.Context, req AICodeProbeRequest) (*AICodeQuotaStatusResponse, AntigravityProbeStatus, error) {
-	path := AntigravityAICodeFetchQuotaStatusPath
-	if bareProject := antigravity.NormalizeQuotaProjectID(req.QuotaProject); bareProject != "" && isBusinessAICodeBaseURL(req.BaseURL) {
+	path := aicodeLicenseResourcePath(req, AntigravityAICodeFetchQuotaStatusPath)
+	if bareProject := antigravity.NormalizeQuotaProjectID(req.QuotaProject); path == AntigravityAICodeFetchQuotaStatusPath && bareProject != "" && isBusinessAICodeBaseURL(req.BaseURL) {
 		path += "?parent=" + url.QueryEscape("projects/"+bareProject)
 	}
 	data, status, errGet := doAICodeProbeGET(ctx, req, path)
@@ -2181,7 +2227,7 @@ func ParseAICodeClaimBankedQuotaReset(body []byte) (*AICodeClaimBankedQuotaReset
 // FetchAICodeConfig invokes GET /v1alpha:fetchConfig to discover available experiences,
 // models, and Mendel experiment flags.
 func FetchAICodeConfig(ctx context.Context, req AICodeProbeRequest) (*AICodeConfigResponse, AntigravityProbeStatus, error) {
-	data, status, errGet := doAICodeProbeGET(ctx, req, AntigravityAICodeFetchConfigPath)
+	data, status, errGet := doAICodeProbeGET(ctx, req, aicodeLicenseResourcePath(req, AntigravityAICodeFetchConfigPath))
 	if errGet != nil {
 		return nil, status, errGet
 	}

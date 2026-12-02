@@ -452,3 +452,23 @@ func TestShouldOmitAntigravityUserProjectHeader_PaygoAndEnterprise(t *testing.T)
 		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, cloudcode-pa) = false, want true")
 	}
 }
+
+func TestAntigravityBusinessAICodeLocation(t *testing.T) {
+	license := &cliproxyauth.Auth{Metadata: map[string]any{"aicode_location": "eu"}}
+	for _, tc := range []struct {
+		name    string
+		auth    *cliproxyauth.Auth
+		baseURL string
+		want    string
+	}{
+		{name: "regional business host", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com", want: "eu"},
+		{name: "global business host", auth: license, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: "eu"},
+		{name: "consumer host", auth: license, baseURL: antigravity.AICodeAPIEndpoint, want: ""},
+		{name: "no location", auth: &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "pj-1"}}, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
+		{name: "nil auth", auth: nil, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
+	} {
+		if got := AntigravityBusinessAICodeLocation(tc.auth, tc.baseURL); got != tc.want {
+			t.Errorf("%s: AntigravityBusinessAICodeLocation() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

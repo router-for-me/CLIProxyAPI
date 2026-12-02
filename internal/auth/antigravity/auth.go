@@ -2046,6 +2046,11 @@ func isBusinessAICodeGoogleHost(host string) bool {
 	if host == "businessaicode.googleapis.com" {
 		return true
 	}
+	// Regional endpoints such as businessaicode.eu.rep.googleapis.com.
+	if location, ok := strings.CutPrefix(strings.TrimSuffix(host, ".rep.googleapis.com"), "businessaicode."); ok &&
+		BusinessAICodeEndpointForLocation(location) == "https://"+host {
+		return true
+	}
 	return strings.HasSuffix(host, "-businessaicode.googleapis.com") ||
 		strings.HasSuffix(host, ".businessaicode.googleapis.com") ||
 		strings.HasSuffix(host, "-businessaicode.sandbox.googleapis.com")
