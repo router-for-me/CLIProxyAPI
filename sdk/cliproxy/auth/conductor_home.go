@@ -1674,13 +1674,20 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		}
 		pinnedAuthID = attemptedID
 	}
+	var preferredAuthID string
 	affinity, _ := m.Selector().(*SessionAffinitySelector)
-	if affinity != nil && affinity.rebindNeverForModel(selectionModel) {
-		if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
-			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
-				return nil, nil
+	if affinity != nil {
+		if affinity.rebindNeverForModel(selectionModel) {
+			if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
+				if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
+					return nil, nil
+				}
+				pinnedAuthID = boundAuthID
 			}
-			pinnedAuthID = boundAuthID
+		} else if pinnedAuthID == "" {
+			if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present && boundAuthID != "" {
+				preferredAuthID = boundAuthID
+			}
 		}
 	}
 	var candidates []creditsCandidateEntry
@@ -1757,7 +1764,20 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	sort.Slice(unknown, func(i, j int) bool {
 		return unknown[i].auth.ID < unknown[j].auth.ID
 	})
-	return append(known, unknown...), nil
+	ordered := append(known, unknown...)
+	if preferredAuthID != "" {
+		for i := range ordered {
+			if ordered[i].auth.ID == preferredAuthID {
+				if i > 0 {
+					preferred := ordered[i]
+					copy(ordered[1:i+1], ordered[0:i])
+					ordered[0] = preferred
+				}
+				break
+			}
+		}
+	}
+	return ordered, nil
 }
 
 type creditsCandidateEntry struct {
