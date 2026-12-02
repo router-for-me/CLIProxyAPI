@@ -2364,3 +2364,115 @@ func TestConvertInteractionsRequestToAntigravity_AnthropicAliasesClaudeSignature
 		}
 	})
 }
+
+func TestConvertAntigravityResponseToInteractionsStream_PreservesUpstreamResponseID(t *testing.T) {
+	t.Run("preserves_and_clones_responseId", func(t *testing.T) {
+		var param any
+		frame1 := []byte(`data: {"response":{"responseId":"resp_ag_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}}`)
+		buf := make([]byte, len(frame1))
+		copy(buf, frame1)
+
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, buf, &param)
+		// Overwrite caller buffer to verify the stored interaction ID is cloned.
+		for i := range buf {
+			buf[i] = 'Z'
+		}
+		frame2 := []byte(`data: {"response":{"responseId":"resp_ag_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}}`)
+		events = append(events, ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, frame2, &param)...)
+
+		created := findAntigravityInteractionsEventPayload(events, "interaction.created")
+		if got := ojson.GetBytesNoCopy(created, "interaction.id").String(); got != "resp_ag_stream_1" {
+			t.Fatalf("interaction.created id = %q, want resp_ag_stream_1; payload=%s", got, string(created))
+		}
+		statusUpdate := findAntigravityInteractionsEventPayload(events, "interaction.status_update")
+		if got := ojson.GetBytesNoCopy(statusUpdate, "interaction_id").String(); got != "resp_ag_stream_1" {
+			t.Fatalf("interaction.status_update interaction_id = %q, want resp_ag_stream_1; payload=%s", got, string(statusUpdate))
+		}
+		completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_ag_stream_1" {
+			t.Fatalf("interaction.completed id = %q, want resp_ag_stream_1; payload=%s", got, string(completed))
+		}
+	})
+
+	t.Run("missing_responseId_falls_back_to_generated_id", func(t *testing.T) {
+		var param any
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`), &param)
+		created := findAntigravityInteractionsEventPayload(events, "interaction.created")
+		got := ojson.GetBytesNoCopy(created, "interaction.id").String()
+		if !strings.HasPrefix(got, "interaction_") {
+			t.Fatalf("fallback interaction.id = %q, want interaction_ prefix", got)
+		}
+	})
+}
+
+func TestConvertAntigravityResponseToInteractions_FunctionCallStatusMapping(t *testing.T) {
+	tests := []struct {
+		name         string
+		finishReason string
+		wantStatus   string
+	}{
+		{name: "stop", finishReason: "STOP", wantStatus: "requires_action"},
+		{name: "empty", finishReason: "", wantStatus: "requires_action"},
+		{name: "max_tokens", finishReason: "MAX_TOKENS", wantStatus: "incomplete"},
+		{name: "safety", finishReason: "SAFETY", wantStatus: "failed"},
+		{name: "image_prohibited_content", finishReason: "IMAGE_PROHIBITED_CONTENT", wantStatus: "failed"},
+		{name: "other_not_requires_action", finishReason: "OTHER", wantStatus: "completed"},
+	}
+
+	for _, tc := range tests {
+		t.Run("non_stream/"+tc.name, func(t *testing.T) {
+			raw := []byte(`{"response":{"responseId":"resp_ag_fc","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]},"finishReason":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+			out := ConvertAntigravityResponseToInteractionsNonStream(context.Background(), "antigravity-test", nil, nil, raw, nil)
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != tc.wantStatus {
+				t.Fatalf("non-stream status = %q, want %q; payload=%s", got, tc.wantStatus, string(out))
+			}
+		})
+
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			var param any
+			chunk := []byte(`data: {"response":{"responseId":"resp_ag_fc","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]},"finishReason":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+			events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk, &param)
+			if tc.finishReason == "" {
+				events = append(events, ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, []byte("data: [DONE]"), &param)...)
+			}
+			completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+			if len(completed) == 0 {
+				t.Fatalf("interaction.completed not found; events=%q", events)
+			}
+			if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != tc.wantStatus {
+				t.Fatalf("stream interaction.status = %q, want %q; payload=%s", got, tc.wantStatus, string(completed))
+			}
+		})
+	}
+
+	t.Run("stream/partial_args_function_call_requires_action", func(t *testing.T) {
+		var param any
+		chunk1 := []byte(`data: {"response":{"responseId":"resp_ag_partial","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","partialArgs":[{"jsonPath":"$.q","stringValue":"x"}],"willContinue":true}}]}}]}}`)
+		chunk2 := []byte(`data: {"response":{"responseId":"resp_ag_partial","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","willContinue":false}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}}`)
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk1, &param)
+		events = append(events, ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk2, &param)...)
+		completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+		if len(completed) == 0 {
+			t.Fatalf("interaction.completed not found; events=%q", events)
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_ag_partial" {
+			t.Fatalf("interaction.id = %q, want resp_ag_partial; payload=%s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "requires_action" {
+			t.Fatalf("interaction.status = %q, want requires_action; payload=%s", got, string(completed))
+		}
+	})
+
+	t.Run("stream/ignored_orphan_nameless_partial_args_stays_completed", func(t *testing.T) {
+		var param any
+		chunk := []byte(`data: {"response":{"responseId":"resp_ag_orphan","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"x"}],"willContinue":true}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk, &param)
+		completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+		if len(completed) == 0 {
+			t.Fatalf("interaction.completed not found; events=%q", events)
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "completed" {
+			t.Fatalf("interaction.status = %q, want completed for ignored orphan partialArgs; payload=%s", got, string(completed))
+		}
+	})
+}
