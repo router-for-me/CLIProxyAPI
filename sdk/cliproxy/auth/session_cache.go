@@ -448,6 +448,20 @@ func (c *SessionCache) GetAndRefreshWithState(sessionID string) (string, bool, b
 // session IDs, bound auth ID, and cross-account history flag while refreshing
 // TTL for every identifier of the same logical session.
 func (c *SessionCache) GetAndRefreshWithBinding(sessionID string) (string, []string, string, bool, bool) {
+	return c.GetAndRefreshWithBindingTTL(sessionID, 0)
+}
+
+// GetAndRefreshTTL is GetAndRefresh with a per-call TTL. The refresh never
+// shortens the current expiration, so a request that expects a shorter upstream
+// prompt cache cannot drop a binding whose longer-lived cache is still warm.
+func (c *SessionCache) GetAndRefreshTTL(sessionID string, ttl time.Duration) (string, bool) {
+	_, _, authID, _, ok := c.GetAndRefreshWithBindingTTL(sessionID, ttl)
+	return authID, ok
+}
+
+// GetAndRefreshWithBindingTTL is GetAndRefreshWithBinding with a per-call TTL
+// that never shortens the current expiration. Zero selects the fixed TTL.
+func (c *SessionCache) GetAndRefreshWithBindingTTL(sessionID string, ttl time.Duration) (string, []string, string, bool, bool) {
 	if c == nil || sessionID == "" {
 		return "", nil, "", false, false
 	}
@@ -465,7 +479,7 @@ func (c *SessionCache) GetAndRefreshWithBinding(sessionID string) (string, []str
 	}
 
 	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
-	c.replaceAliasGroupsLocked(entry.authID, now.Add(c.ttl), aliases, entry.binding, entry.crossAccount, entry)
+	c.replaceAliasGroupsLocked(entry.authID, extendedExpiry(entry.expiresAt, now, c.effectiveTTL(ttl)), aliases, entry.binding, entry.crossAccount, entry)
 	var aliasIDs []string
 	if len(entry.binding.aliasSessionIDs) > 0 {
 		aliasIDs = append([]string(nil), entry.binding.aliasSessionIDs...)
@@ -484,13 +498,20 @@ func (c *SessionCache) Set(sessionID, authID string) {
 
 // SetAliases binds multiple identifiers for one logical session to an auth ID.
 func (c *SessionCache) SetAliases(authID string, sessionIDs ...string) {
-	c.setAliases(authID, sessionBinding{}, false, sessionIDs...)
+	c.SetAliasesTTL(0, authID, sessionIDs...)
+}
+
+// SetAliasesTTL is SetAliases with a per-call TTL. Re-binding to the same auth
+// never shortens the current expiration; moving to another auth starts fresh
+// because the new credential has no warm prompt cache for the session.
+func (c *SessionCache) SetAliasesTTL(ttl time.Duration, authID string, sessionIDs ...string) {
+	c.setAliases(ttl, authID, sessionBinding{}, false, sessionIDs...)
 }
 
 // setSessionAliases records a real selection, including reuse of an existing binding.
 // Result-driven Touch calls preserve this order rather than becoming new selections.
 func (c *SessionCache) setSessionAliases(authID, provider, sessionID string, keys ...string) {
-	c.setAliases(authID, sessionBinding{sessionID: sessionID, provider: provider}, false, keys...)
+	c.setAliases(0, authID, sessionBinding{sessionID: sessionID, provider: provider}, false, keys...)
 }
 
 func (c *SessionCache) setSessionAliasesWithState(authID, provider, sessionID string, aliasSessionIDs []string, crossAccount bool, keys ...string) {
@@ -499,7 +520,7 @@ func (c *SessionCache) setSessionAliasesWithState(authID, provider, sessionID st
 		aliasSessionIDs: compactBindingAliasSessionIDs(sessionID, aliasSessionIDs),
 		provider:        provider,
 	}
-	c.setAliases(authID, binding, crossAccount, keys...)
+	c.setAliases(0, authID, binding, crossAccount, keys...)
 }
 
 type sessionAliasCandidate struct {
@@ -884,14 +905,18 @@ func (c *SessionCache) detachForeignPrimaryKeyLocked(primaryKey, canonicalSessio
 // eligible for group merge, and skipping any candidate alias already owned by
 // an unexpired binding with a different canonical session ID.
 func (c *SessionCache) setSessionAliasesPreserveForeignOwners(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, aliasCandidates []sessionAliasCandidate, callerScopes ...string) {
-	_ = c.setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false, callerScopes...)
+	_ = c.setSessionAliasesPreserveForeignOwnersGuarded(0, authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false, callerScopes...)
 }
 
 func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfEpoch(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, callerScopes ...string) bool {
-	return c.setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true, callerScopes...)
+	return c.setSessionAliasesPreserveForeignOwnersIfEpochTTL(0, authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, callerScopes...)
 }
 
-func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool, callerScopes ...string) bool {
+func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfEpochTTL(ttl time.Duration, authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, callerScopes ...string) bool {
+	return c.setSessionAliasesPreserveForeignOwnersGuarded(ttl, authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true, callerScopes...)
+}
+
+func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(ttl time.Duration, authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool, callerScopes ...string) bool {
 	if c == nil || authID == "" {
 		return false
 	}
@@ -917,19 +942,23 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, pro
 	binding.sessionID = canonicalSessionID
 	binding.provider = provider
 	binding.primaryKeySessionIDs = cloneStringMap(primaryKeySessionIDs)
-	c.setAliasesLocked(authID, binding, true, crossAccount, now, keys...)
+	c.setAliasesLocked(ttl, authID, binding, true, crossAccount, now, keys...)
 	return true
 }
 
 func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwners(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, aliasCandidates []sessionAliasCandidate, callerScopes ...string) {
-	_ = c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false, callerScopes...)
+	_ = c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(0, authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, nil, aliasCandidates, 0, nil, false, callerScopes...)
 }
 
 func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, callerScopes ...string) bool {
-	return c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true, callerScopes...)
+	return c.setAliasesWithCrossAccountPreserveForeignOwnersIfEpochTTL(0, authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, callerScopes...)
 }
 
-func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool, callerScopes ...string) bool {
+func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersIfEpochTTL(ttl time.Duration, authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, callerScopes ...string) bool {
+	return c.setAliasesWithCrossAccountPreserveForeignOwnersGuarded(ttl, authID, provider, canonicalSessionID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, minEpoch, guardedSessionIDs, true, callerScopes...)
+}
+
+func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(ttl time.Duration, authID, provider, canonicalSessionID, canonicalCacheKey string, crossAccount bool, primaryKeys []string, primaryKeySessionIDs map[string]string, aliasCandidates []sessionAliasCandidate, minEpoch uint64, guardedSessionIDs []string, checkEpoch bool, callerScopes ...string) bool {
 	if c == nil || authID == "" {
 		return false
 	}
@@ -955,7 +984,7 @@ func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(au
 	addedAliases.sessionID = canonicalSessionID
 	addedAliases.provider = provider
 	addedAliases.primaryKeySessionIDs = cloneStringMap(primaryKeySessionIDs)
-	c.setAliasesLocked(authID, addedAliases, false, crossAccount, now, keys...)
+	c.setAliasesLocked(ttl, authID, addedAliases, false, crossAccount, now, keys...)
 	if crossAccount {
 		c.markSessionIDsCrossAccountForProviderLocked(provider, addedAliases.callerScope, authID, now, append([]string{canonicalSessionID}, acceptedIdentityAliasIDs...)...)
 	}
@@ -1005,10 +1034,10 @@ func (c *SessionCache) collectAcceptedAliasesLocked(canonicalSessionID, provider
 }
 
 func (c *SessionCache) setAliasesWithCrossAccount(authID string, crossAccount bool, sessionIDs ...string) {
-	c.setAliases(authID, sessionBinding{}, crossAccount, sessionIDs...)
+	c.setAliases(0, authID, sessionBinding{}, crossAccount, sessionIDs...)
 }
 
-func (c *SessionCache) setAliases(authID string, binding sessionBinding, crossAccount bool, sessionIDs ...string) {
+func (c *SessionCache) setAliases(ttl time.Duration, authID string, binding sessionBinding, crossAccount bool, sessionIDs ...string) {
 	if c == nil || authID == "" {
 		return
 	}
@@ -1016,10 +1045,11 @@ func (c *SessionCache) setAliases(authID string, binding sessionBinding, crossAc
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
 	recordSelection := binding.sessionID != "" && binding.provider != ""
-	c.setAliasesLocked(authID, binding, recordSelection, crossAccount, c.now(), sessionIDs...)
+	c.setAliasesLocked(ttl, authID, binding, recordSelection, crossAccount, c.now(), sessionIDs...)
 }
 
-func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, recordSelection, crossAccount bool, now time.Time, sessionIDs ...string) {
+func (c *SessionCache) setAliasesLocked(ttl time.Duration, authID string, binding sessionBinding, recordSelection, crossAccount bool, now time.Time, sessionIDs ...string) {
+	expiresAt := now.Add(c.effectiveTTL(ttl))
 	aliases := mergeSessionAliases(nil, sessionIDs...)
 	previousGroups := make([]sessionEntry, 0, len(sessionIDs))
 	for _, sessionID := range sessionIDs {
@@ -1036,6 +1066,9 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 		}
 		previousGroups = append(previousGroups, entry)
 		aliases = mergeSessionAliases(aliases, entry.aliases...)
+		if entry.authID == authID && entry.expiresAt.After(expiresAt) {
+			expiresAt = entry.expiresAt
+		}
 	}
 	aliases = compactSessionAliases(aliases)
 	if len(aliases) == 0 {
@@ -1164,7 +1197,7 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 			}
 		}
 	}
-	c.replaceAliasGroupsLocked(authID, now.Add(c.ttl), aliases, binding, crossAccount, previousGroups...)
+	c.replaceAliasGroupsLocked(authID, expiresAt, aliases, binding, crossAccount, previousGroups...)
 	if recordSelection && c.releasedHistory != nil {
 		for _, sid := range bindingIdentitySessionIDs(binding) {
 			c.releasedHistory.delete(sessionHistoryKey(binding.provider, sid, binding.callerScope))
@@ -1193,6 +1226,22 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 	if crossAccount {
 		c.markSessionGroupsCrossAccountLocked(binding, authID, now)
 	}
+}
+
+func (c *SessionCache) effectiveTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return c.ttl
+	}
+	return ttl
+}
+
+// extendedExpiry returns now+ttl unless the current expiration is already later.
+func extendedExpiry(current, now time.Time, ttl time.Duration) time.Time {
+	next := now.Add(ttl)
+	if current.After(next) {
+		return current
+	}
+	return next
 }
 
 func sessionAffinityCacheKeyModel(cacheKey string) string {
@@ -1641,6 +1690,14 @@ func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, provider
 
 // Touch refreshes the expiration for a session binding if it currently matches expectedAuthID.
 func (c *SessionCache) Touch(sessionID, expectedAuthID string) bool {
+	if c == nil {
+		return false
+	}
+	return c.TouchTTL(sessionID, expectedAuthID, c.ttl)
+}
+
+// TouchTTL is Touch with a per-call TTL that never shortens the current expiration.
+func (c *SessionCache) TouchTTL(sessionID, expectedAuthID string, ttl time.Duration) bool {
 	if c == nil || sessionID == "" || expectedAuthID == "" {
 		return false
 	}
@@ -1653,7 +1710,7 @@ func (c *SessionCache) Touch(sessionID, expectedAuthID string) bool {
 		return false
 	}
 	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
-	c.replaceAliasGroupsLocked(expectedAuthID, now.Add(c.ttl), aliases, entry.binding, entry.crossAccount, entry)
+	c.replaceAliasGroupsLocked(expectedAuthID, extendedExpiry(entry.expiresAt, now, c.effectiveTTL(ttl)), aliases, entry.binding, entry.crossAccount, entry)
 	return true
 }
 
