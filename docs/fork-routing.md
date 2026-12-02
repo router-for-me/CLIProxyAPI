@@ -236,28 +236,25 @@ CLIPROXY_CODEX_DRAIN_SMOKE=1 go test ./internal/api -run '^TestDrainCodexClientR
 ```
 
 
-## Fork sync and releases
+## Fork sync
 
-`.github/workflows/pd-sync-release.yml` runs every six hours, on main pushes and
-by manual dispatch. A scheduled run first checks whether upstream has a newer
-release tag or `main` has unreleased commits; with neither, it stops before
-setting up Go. PRs run the same verification script. Sync merges the newest
-release tag on `router-for-me/CLIProxyAPI:main` (upstream tags most days; its
-main between tags is often mid-change), verifies, then stages the entire release
-before pushing the merge. It never resets or force-pushes custom commits. A
-failure creates or updates the fork's failure issue and action summary. The
-previous published release remains available. When the newest tag conflicts,
-the run still verifies and releases main as it is, so a just-merged fix ships,
-and then fails. Publication uploads all assets to a draft before marking it latest.
-Unchanged commits do not produce duplicate releases. The upstream tag release
-workflow is restricted to the upstream repository so fork tags cannot publish
-partial upstream-style releases.
+The fork runs in one place, as the model proxy on ai, and ai keeps it current.
+Fleet's `cliproxy-sync` job (`machines/ai/cliproxy-sync` in the fleet
+repository) checks every ten minutes, and `fleet proxy update` runs it at once.
+When `router-for-me/CLIProxyAPI:main` has a release tag that this fork's `main`
+lacks, the job, in one run:
 
-A workflow-changing upstream merge requires a repository `SYNC_TOKEN` secret,
-with Contents and Workflows write access to **PDiTO/CLIProxyAPI**. Only the push
-step receives it. Other publishing uses the built-in repository token. Without
-that secret a workflow-changing push fails visibly and keeps the last release.
-Create/renew the secret through GitHub's secret UI; never commit it.
+1. merges the newest release tag into `main` in its own clone on ai (upstream
+   tags most days; its main between tags is often mid-change);
+2. runs `.github/scripts/pd-verify.sh`, twice if the first run fails, because
+   upstream's tests flake;
+3. builds the Linux binary with `.github/scripts/pd-build-release.sh`;
+4. pushes the merge to this repository's `main`;
+5. swaps the build into the running proxy once it can drain, keeping the
+   previous build for rollback.
+
+It never resets or force-pushes `main`. GitHub Actions doesn't run here: the
+fork has no sync workflow and publishes no releases.
 
 ### Verification
 
@@ -272,7 +269,7 @@ merge base of HEAD and `upstream/main`):
 - A failing test blocks when the fork owns it, meaning upstream's package has no
   test of that name, or when it fails again on the fork while passing three
   reruns on upstream. Tests that fail on upstream too, and tests that pass
-  every rerun, are listed in the run summary without blocking.
+  every rerun, are listed in its output without blocking.
 - Each rerun is a fresh `go test -count=1` process, because some upstream tests
   leave global state behind and fail a second run in one process.
 
@@ -290,39 +287,27 @@ to the same lines. To keep them rare:
 - Don't edit upstream comments, `config.example.yaml` or `.gitignore`. This
   document stays tracked without a `.gitignore` exception.
 
-### Automatic conflict resolution
+### Conflicts
 
-The `cliproxy-fork-sync` job on ai (in the fleet repository) checks hourly.
-When the latest sync run on main failed and main lacks upstream's newest tag, it
-merges the tag on a `sync/upstream-<tag>` branch in its own clone. If the merge
-conflicts or verification fails, Claude Code resolves it under the rules above.
-The job then refuses the result if conflict markers remain, if any `pd-` script
-or workflow changed, if it edited an upstream test file that main didn't already
-edit or if a fork test was deleted, and it runs `pd-verify.sh` itself. It opens a PR and merges it
-once the PR's checks pass. That push runs this workflow, which releases it. A
-result it refuses is left for a person, and `fleet status ai` says why.
+When the merge conflicts, or verification fails on a failure the fork causes,
+the job starts a T3 thread on ai in its clone, with the rules above. The agent
+resolves the merge and runs `fleet proxy update`, which ships it. The job
+refuses the result if the merge isn't committed, conflict markers remain, a
+`pd-` script changed, an upstream test file was edited that `main` didn't
+already edit, or a fork test was deleted, and it runs `pd-verify.sh` itself.
+While the thread runs, the job leaves the clone alone; `fleet status ai` links
+the thread. `fleet proxy update --retry` drops an unfinished attempt and starts
+over.
 
-Tags are `pd-v<upstream-version>-<UTC YYYYMMDDHHMMSS>-<12-char fork SHA>`.
-The timestamp precedes the hash so consecutive builds of one upstream version
-sort chronologically. Assets are:
-
-- `CLIProxyAPI_<full-tag>_linux_amd64.tar.gz`
-- `checksums.txt`
-- `routing-capabilities.json`
-- `release-metadata.json`
-
-The archive contains `cli-proxy-api`, `config.example.yaml`, both upstream
-READMEs, LICENSE and the two metadata files. Metadata preserves the upstream
-repository, base tag, upstream commit, fork commit and build time. The Linux
-amd64 build uses CGO disabled for portability; dynamic shared-library plugins
-are unavailable. Other upstream executors and WebSocket support remain built in.
-
-Use only `github:PDiTO/CLIProxyAPI` in mise, with `version_prefix = "pd-v"`,
-`version_regex = "^pd-v[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]{14}-[0-9a-f]+$"` and
-`asset_pattern = "CLIProxyAPI_*_linux_amd64.tar.gz"`. The GitHub backend supports
-these options and uses explicit asset patterns without platform autodetection.
-Never fall back to the upstream binary when a fork update fails. Fleet owns
-minimum release age, staging, rollback, restart deferral and deployment.
+Builds are named `<upstream-version>-<UTC YYYYMMDDHHMMSS>-<12-char fork SHA>`,
+so consecutive builds of one upstream version sort chronologically. Each holds
+`cli-proxy-api`, `config.example.yaml`, both upstream READMEs, LICENSE,
+`routing-capabilities.json` and `release-metadata.json`. Metadata preserves the
+upstream repository, base tag, upstream commit, fork commit and build time. The
+Linux amd64 build uses CGO disabled for portability; dynamic shared-library
+plugins are unavailable. Other upstream executors and WebSocket support remain
+built in. Never fall back to the upstream binary when a fork update fails.
+Fleet owns staging, rollback, restart deferral and deployment.
 
 The fork also carries one small upstream fix: Claude setup-token flags use the
 metadata writers' existing lock. It does not change the Home protocol or require
