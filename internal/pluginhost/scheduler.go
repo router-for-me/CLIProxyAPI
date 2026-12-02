@@ -1,11 +1,15 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
@@ -362,9 +366,16 @@ func normalizeSchedulerResponse(resp pluginapi.SchedulerPickResponse, req plugin
 		if resp.RejectReason == "" {
 			resp.RejectReason = "scheduler rejected candidate selection"
 		}
+		resp.RejectHTTPStatus = normalizeSchedulerRejectHTTPStatus(resp.RejectHTTPStatus)
+		resp.RejectRetryAfterSeconds = normalizeSchedulerRejectRetryAfterSeconds(resp.RejectRetryAfterSeconds)
+		resp.RejectBody = normalizeSchedulerRejectBody(resp.RejectBody)
 		resp.ExcludeCandidates = nil
 		return resp, true, ""
 	}
+
+	resp.RejectHTTPStatus = 0
+	resp.RejectRetryAfterSeconds = 0
+	resp.RejectBody = nil
 
 	hasAuthID := resp.AuthID != ""
 	hasDelegate := resp.DelegateBuiltin != ""
@@ -382,6 +393,36 @@ func normalizeSchedulerResponse(resp pluginapi.SchedulerPickResponse, req plugin
 		return pluginapi.SchedulerPickResponse{}, false, "unknown delegate"
 	}
 	return resp, true, ""
+}
+
+func normalizeSchedulerRejectHTTPStatus(status int) int {
+	if status < http.StatusBadRequest || status > 599 {
+		return 0
+	}
+	return status
+}
+
+func normalizeSchedulerRejectRetryAfterSeconds(seconds int) int {
+	if seconds <= 0 {
+		return 0
+	}
+	return seconds
+}
+
+func normalizeSchedulerRejectBody(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return nil
+	}
+	parsed := ojson.ParseBytes(trimmed)
+	if !parsed.IsObject() {
+		return nil
+	}
+	var compact bytes.Buffer
+	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
+		return json.RawMessage(compact.Bytes())
+	}
+	return json.RawMessage(bytes.Clone(trimmed))
 }
 
 func normalizeExcludedCandidates(candidates []string) []string {

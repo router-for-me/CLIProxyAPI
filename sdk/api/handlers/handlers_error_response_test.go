@@ -946,3 +946,40 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
 	}
 }
+
+type explicitSchedulerRejectStubError struct {
+	base       *coreauth.Error
+	body       string
+	retryAfter string
+}
+
+func (e *explicitSchedulerRejectStubError) Error() string                      { return e.body }
+func (e *explicitSchedulerRejectStubError) Unwrap() error                      { return e.base }
+func (e *explicitSchedulerRejectStubError) StatusCode() int                    { return e.base.HTTPStatus }
+func (e *explicitSchedulerRejectStubError) IsExplicitSchedulerRejection() bool { return true }
+func (e *explicitSchedulerRejectStubError) SafeResponseHeaders() http.Header {
+	if e.retryAfter == "" {
+		return nil
+	}
+	return http.Header{"Retry-After": []string{e.retryAfter}}
+}
+
+func TestEnrichAuthSelectionError_LeavesExplicitSchedulerRejectionUntouched(t *testing.T) {
+	err := &explicitSchedulerRejectStubError{
+		base: &coreauth.Error{
+			Code:       "auth_unavailable",
+			Message:    "Plan quota exhausted",
+			HTTPStatus: http.StatusTooManyRequests,
+		},
+		body:       `{"error":{"code":"usage_limit_reached","type":"usage_limit_reached","message":"Plan quota exhausted"}}`,
+		retryAfter: "3600",
+	}
+
+	if isAuthSelectionUnavailable(err) {
+		t.Fatal("isAuthSelectionUnavailable() = true, want false for explicit scheduler rejection")
+	}
+	out := enrichAuthSelectionError(err, []string{"codex"}, "synthetic-quota-model")
+	if out != err {
+		t.Fatalf("enrichAuthSelectionError() modified explicit scheduler rejection: got %T (%v)", out, out)
+	}
+}

@@ -603,6 +603,129 @@ func TestSchedulerPickResponseUnmarshalJSONOverwritesExistingFields(t *testing.T
 	}
 }
 
+func TestSchedulerPickResponseRejectDetailsJSON(t *testing.T) {
+	const wantBody = `{"error":{"code":"usage_limit_reached","type":"usage_limit_reached","message":"Plan quota exhausted","resets_at":1893456000,"resets_in_seconds":3600}}`
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "snake_case",
+			payload: `{
+				"handled": true,
+				"reject": true,
+				"reject_code": "usage_limit_reached",
+				"reject_reason": "Plan quota exhausted",
+				"reject_http_status": 429,
+				"reject_retry_after_seconds": 3600,
+				"reject_body": { "error": { "code": "usage_limit_reached", "type": "usage_limit_reached", "message": "Plan quota exhausted", "resets_at": 1893456000, "resets_in_seconds": 3600 } }
+			}`,
+		},
+		{
+			name: "pascal_case",
+			payload: `{
+				"Handled": true,
+				"Reject": true,
+				"RejectCode": "usage_limit_reached",
+				"RejectReason": "Plan quota exhausted",
+				"RejectHTTPStatus": 429,
+				"RejectRetryAfterSeconds": 3600,
+				"RejectBody": { "error": { "code": "usage_limit_reached", "type": "usage_limit_reached", "message": "Plan quota exhausted", "resets_at": 1893456000, "resets_in_seconds": 3600 } }
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp SchedulerPickResponse
+			if errUnmarshal := json.Unmarshal([]byte(tc.payload), &resp); errUnmarshal != nil {
+				t.Fatalf("json.Unmarshal() error = %v", errUnmarshal)
+			}
+			if !resp.Handled || !resp.Reject {
+				t.Fatalf("Handled/Reject = (%v, %v), want (true, true)", resp.Handled, resp.Reject)
+			}
+			if resp.RejectHTTPStatus != http.StatusTooManyRequests {
+				t.Fatalf("RejectHTTPStatus = %d, want 429", resp.RejectHTTPStatus)
+			}
+			if resp.RejectRetryAfterSeconds != 3600 {
+				t.Fatalf("RejectRetryAfterSeconds = %d, want 3600", resp.RejectRetryAfterSeconds)
+			}
+			if string(resp.RejectBody) != wantBody {
+				t.Fatalf("RejectBody = %s, want %s", string(resp.RejectBody), wantBody)
+			}
+
+			// Round-trip via json.Marshal -> json.Unmarshal preserves all fields.
+			raw, errMarshal := json.Marshal(resp)
+			if errMarshal != nil {
+				t.Fatalf("json.Marshal() error = %v", errMarshal)
+			}
+			var roundTripped SchedulerPickResponse
+			if errRoundTrip := json.Unmarshal(raw, &roundTripped); errRoundTrip != nil {
+				t.Fatalf("round-trip json.Unmarshal() error = %v", errRoundTrip)
+			}
+			if roundTripped.RejectHTTPStatus != 429 || roundTripped.RejectRetryAfterSeconds != 3600 || string(roundTripped.RejectBody) != wantBody {
+				t.Fatalf("round-tripped = %#v", roundTripped)
+			}
+		})
+	}
+
+	// Round-trip when RejectBody is nil (marshals as null) must succeed.
+	nilBodyRaw, errMarshal := json.Marshal(SchedulerPickResponse{Handled: true, AuthID: "auth-1"})
+	if errMarshal != nil {
+		t.Fatalf("json.Marshal(nil RejectBody) error = %v", errMarshal)
+	}
+	var nilBodyResp SchedulerPickResponse
+	if errUnmarshal := json.Unmarshal(nilBodyRaw, &nilBodyResp); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(nil RejectBody) error = %v", errUnmarshal)
+	}
+	if nilBodyResp.RejectBody != nil {
+		t.Fatalf("RejectBody = %s, want nil", string(nilBodyResp.RejectBody))
+	}
+
+	// Overwriting with explicit zero/null clears existing values; omitting preserves them.
+	existing := SchedulerPickResponse{
+		RejectHTTPStatus:        http.StatusTooManyRequests,
+		RejectRetryAfterSeconds: 60,
+		RejectBody:              json.RawMessage(`{"error":{"type":"old"}}`),
+	}
+	if errUnmarshal := json.Unmarshal([]byte(`{"reject":true}`), &existing); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(omitted) error = %v", errUnmarshal)
+	}
+	if existing.RejectHTTPStatus != 429 || existing.RejectRetryAfterSeconds != 60 || len(existing.RejectBody) == 0 {
+		t.Fatalf("omitted fields were not preserved: %#v", existing)
+	}
+	if errUnmarshal := json.Unmarshal([]byte(`{"reject_http_status":0,"reject_retry_after_seconds":0,"reject_body":null}`), &existing); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(clear) error = %v", errUnmarshal)
+	}
+	if existing.RejectHTTPStatus != 0 || existing.RejectRetryAfterSeconds != 0 || existing.RejectBody != nil {
+		t.Fatalf("cleared fields = %#v, want zero/nil", existing)
+	}
+
+	// Non-object reject_body payloads are dropped without invalidating the scheduling decision.
+	for _, payload := range []string{
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":"plain-string"}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":[1,2,3]}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":123}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":true}`,
+	} {
+		resp := SchedulerPickResponse{RejectBody: json.RawMessage(`{"error":{"type":"stale"}}`)}
+		if errUnmarshal := json.Unmarshal([]byte(payload), &resp); errUnmarshal != nil {
+			t.Fatalf("json.Unmarshal(%s) error = %v, want nil", payload, errUnmarshal)
+		}
+		if !resp.Handled || !resp.Reject || resp.RejectHTTPStatus != http.StatusTooManyRequests || resp.RejectBody != nil {
+			t.Fatalf("json.Unmarshal(%s) = %#v, want Handled=true Reject=true Status=429 Body=nil", payload, resp)
+		}
+	}
+
+	// Irrelevant non-object reject_body on a normal auth selection must not break picking.
+	var selectedResp SchedulerPickResponse
+	if errUnmarshal := json.Unmarshal([]byte(`{"handled":true,"auth_id":"auth-1","reject_body":[]}`), &selectedResp); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(auth pick with invalid reject_body) error = %v", errUnmarshal)
+	}
+	if !selectedResp.Handled || selectedResp.Reject || selectedResp.AuthID != "auth-1" || selectedResp.RejectBody != nil {
+		t.Fatalf("selectedResp = %#v, want Handled=true AuthID=auth-1 RejectBody=nil", selectedResp)
+	}
+}
+
 func TestModelRouteTypesExposeRoutingFields(t *testing.T) {
 	request := ModelRouteRequest{
 		Plugin:         Metadata{Name: "router-plugin"},

@@ -396,7 +396,7 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
-	if coreauth.IsTerminalAuthError(errMsg.Error) {
+	if coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsExplicitSchedulerRejection(errMsg.Error) {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
@@ -843,7 +843,7 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 			status = code
 			errText = http.StatusText(status)
 		}
-		if isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) && (status <= 0 || status >= http.StatusInternalServerError) {
+		if !coreauth.HasExplicitSchedulerHTTPStatus(errMsg.Error) && isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) && (status <= 0 || status >= http.StatusInternalServerError) {
 			status = http.StatusTooManyRequests
 			errText = http.StatusText(status)
 		}
