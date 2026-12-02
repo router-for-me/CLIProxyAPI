@@ -436,6 +436,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
 	var interceptErr *interfaces.ErrorMessage
 	req, opts, interceptErr = h.applyRequestInterceptorsBeforeAuth(ctx, entryProtocol, originalRequestedModel, lifecycle.requestID(), req, opts, execOptions.SkipInterceptorPluginID)
+	if interceptErr == nil {
+		// Validate the payload after before-auth request interceptors have rewritten it.
+		interceptErr = validateHTTPResponsesContinuation(ctx, entryProtocol, opts.Alt, true, providers, req.Payload)
+	}
 	if interceptErr != nil {
 		lifecycle.completeError(ctx, interceptErr)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
