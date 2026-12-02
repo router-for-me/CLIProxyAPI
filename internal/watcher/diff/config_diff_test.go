@@ -949,6 +949,15 @@ func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
 	}
 }
 
+func TestBuildConfigChangeDetails_DevinModelLevelCooling(t *testing.T) {
+	oldCfg := &config.Config{}
+	newCfg := &config.Config{
+		Devin: config.DevinConfig{ModelLevelCooling: true},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "devin.model-level-cooling: false -> true")
+}
+
 func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
 	ruleA := config.RequestScopedErrorRule{Status: 400, Match: []string{"err_a"}, Action: "stop"}
 	ruleB := config.RequestScopedErrorRule{Status: 500, Match: []string{"err_b"}, Action: "continue"}

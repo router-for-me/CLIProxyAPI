@@ -662,6 +662,58 @@ func TestConvertAntigravityResponseToInteractionsStream_TrailingThoughtSignature
 	}
 }
 
+func TestConvertAntigravityResponseToInteractions_CamelCaseExtraContentThoughtSignature(t *testing.T) {
+	t.Run("helper_extracts_camelCase_and_snake_case", func(t *testing.T) {
+		snakePart := ojson.Parse(`{"extra_content":{"google":{"thought_signature":"sig-123"}}}`)
+		camelPart := ojson.Parse(`{"extra_content":{"google":{"thoughtSignature":"sig-123"}}}`)
+		if got := antigravityThoughtSignature(snakePart); got != "sig-123" {
+			t.Fatalf("snake_case antigravityThoughtSignature = %q, want sig-123", got)
+		}
+		if got := antigravityThoughtSignature(camelPart); got != "sig-123" {
+			t.Fatalf("camelCase antigravityThoughtSignature = %q, want sig-123", got)
+		}
+	})
+
+	t.Run("non_stream_emits_thought_step", func(t *testing.T) {
+		raw := []byte(`{
+			"response": {
+				"candidates": [{
+					"content": {
+						"role": "model",
+						"parts": [
+							{"functionCall": {"name": "lookup", "id": "call_1", "args": {"q": "x"}}, "extra_content": {"google": {"thoughtSignature": "sig-camel-fc"}}}
+						]
+					}
+				}]
+			}
+		}`)
+		out := ConvertAntigravityResponseToInteractionsNonStream(context.Background(), "gemini-3.8-flash-high", nil, nil, raw, nil)
+		steps := ojson.GetBytesNoCopy(out, "steps").Array()
+		if len(steps) != 2 {
+			t.Fatalf("expected 2 steps (thought, function_call), got %d: %s", len(steps), string(out))
+		}
+		if steps[0].Get("type").String() != "thought" || steps[0].Get("signature").String() != "sig-camel-fc" {
+			t.Fatalf("step[0] expected thought with signature sig-camel-fc, got: %s", steps[0].Raw)
+		}
+	})
+
+	t.Run("stream_emits_thought_signature_delta", func(t *testing.T) {
+		var param any
+		chunk := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"","extra_content":{"google":{"thoughtSignature":"sig-camel-stream"}}}]}}]}}`)
+		out := ConvertAntigravityResponseToInteractions(context.Background(), "gemini-3.8-flash-high", nil, nil, chunk, &param)
+		foundSig := false
+		for _, frame := range out {
+			if bytes.Contains(frame, []byte("thought_signature")) && bytes.Contains(frame, []byte("sig-camel-stream")) {
+				foundSig = true
+				break
+			}
+		}
+		if !foundSig {
+			t.Fatalf("expected thought_signature delta in stream output, got: %v", string(bytes.Join(out, []byte("\n"))))
+		}
+	})
+}
+
 func TestConvertInteractionsRequestToAntigravity_InterleavedModelTurnSteps(t *testing.T) {
 	inputJSON := []byte(`{
 		"model": "gemini-3.8-flash-high",
@@ -2227,6 +2279,200 @@ func TestConvertAntigravityResponseToInteractions_FinishReasonStatusMapping(t *t
 		}
 		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "incomplete" {
 			t.Fatalf("split-frame interaction.status = %q, want incomplete. Payload: %s", got, string(completed))
+		}
+	})
+}
+
+func TestConvertInteractionsRequestToAntigravity_AnthropicAliasesClaudeSignatureHandling(t *testing.T) {
+	nativeSig := testAntigravityInteractionsClaudeNativeSignature(t)
+	expectedSig, ok := signature.CompatibleAntigravityClaudeThinkingSignature(nativeSig)
+	if !ok {
+		t.Fatal("test Claude signature should be compatible with Antigravity Claude")
+	}
+
+	models := []string{
+		"claude-opus-5-5-high",
+		"fable-5",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom",
+		"anthropic/custom-gpt",
+	}
+	for _, model := range models {
+		t.Run(model+"/strips_unsigned_thought", func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
+					{"type": "thought", "summary": [{"type": "text", "text": "secret thought"}]},
+					{"type": "model_output", "content": [{"type": "text", "text": "hello"}]}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 1 || parts[0].Get("thought").Bool() || parts[0].Get("text").String() != "hello" {
+				t.Fatalf("model %q: expected unsigned thought to be stripped leaving hello, got: %s", model, string(out))
+			}
+		})
+
+		t.Run(model+"/inline_thought_signature_without_function_call_tag", func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "lookup"}]},
+					{"type": "thought", "summary": [{"type": "text", "text": "thinking"}], "signature": "` + expectedSig + `"},
+					{"type": "function_call", "name": "lookup", "call_id": "call_1", "arguments": {"q": "x"}}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 2 {
+				t.Fatalf("model %q: expected 2 model parts (thought + functionCall), got %d: %s", model, len(parts), string(out))
+			}
+			if !parts[0].Get("thought").Bool() || parts[0].Get("thoughtSignature").String() != expectedSig {
+				t.Fatalf("model %q: expected inline thoughtSignature on thought part, got: %s", model, parts[0].Raw)
+			}
+			if !parts[1].Get("functionCall").Exists() || parts[1].Get("thoughtSignature").Exists() {
+				t.Fatalf("model %q: expected functionCall without thoughtSignature, got: %s", model, parts[1].Raw)
+			}
+		})
+	}
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "provider:opus-4-6",
+			"input": [
+				{"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
+				{"type": "thought", "summary": [{"type": "text", "text": "secret thought"}]},
+				{"type": "model_output", "content": [{"type": "text", "text": "hello"}]}
+			]
+		}`)
+		out, errConvert := ConvertInteractionsRequestToAntigravity("provider:opus-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertInteractionsRequestToAntigravity(provider:opus-4-6) error = %v", errConvert)
+		}
+		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+		if len(parts) != 2 || !parts[0].Get("thought").Bool() {
+			t.Fatalf("expected provider:opus-4-6 to follow non-Claude branch matching executor, got: %s", string(out))
+		}
+	})
+}
+
+func TestConvertAntigravityResponseToInteractionsStream_PreservesUpstreamResponseID(t *testing.T) {
+	t.Run("preserves_and_clones_responseId", func(t *testing.T) {
+		var param any
+		frame1 := []byte(`data: {"response":{"responseId":"resp_ag_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}}`)
+		buf := make([]byte, len(frame1))
+		copy(buf, frame1)
+
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, buf, &param)
+		// Overwrite caller buffer to verify the stored interaction ID is cloned.
+		for i := range buf {
+			buf[i] = 'Z'
+		}
+		frame2 := []byte(`data: {"response":{"responseId":"resp_ag_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}}`)
+		events = append(events, ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, frame2, &param)...)
+
+		created := findAntigravityInteractionsEventPayload(events, "interaction.created")
+		if got := ojson.GetBytesNoCopy(created, "interaction.id").String(); got != "resp_ag_stream_1" {
+			t.Fatalf("interaction.created id = %q, want resp_ag_stream_1; payload=%s", got, string(created))
+		}
+		statusUpdate := findAntigravityInteractionsEventPayload(events, "interaction.status_update")
+		if got := ojson.GetBytesNoCopy(statusUpdate, "interaction_id").String(); got != "resp_ag_stream_1" {
+			t.Fatalf("interaction.status_update interaction_id = %q, want resp_ag_stream_1; payload=%s", got, string(statusUpdate))
+		}
+		completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_ag_stream_1" {
+			t.Fatalf("interaction.completed id = %q, want resp_ag_stream_1; payload=%s", got, string(completed))
+		}
+	})
+
+	t.Run("missing_responseId_falls_back_to_generated_id", func(t *testing.T) {
+		var param any
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`), &param)
+		created := findAntigravityInteractionsEventPayload(events, "interaction.created")
+		got := ojson.GetBytesNoCopy(created, "interaction.id").String()
+		if !strings.HasPrefix(got, "interaction_") {
+			t.Fatalf("fallback interaction.id = %q, want interaction_ prefix", got)
+		}
+	})
+}
+
+func TestConvertAntigravityResponseToInteractions_FunctionCallStatusMapping(t *testing.T) {
+	tests := []struct {
+		name         string
+		finishReason string
+		wantStatus   string
+	}{
+		{name: "stop", finishReason: "STOP", wantStatus: "requires_action"},
+		{name: "empty", finishReason: "", wantStatus: "requires_action"},
+		{name: "max_tokens", finishReason: "MAX_TOKENS", wantStatus: "incomplete"},
+		{name: "safety", finishReason: "SAFETY", wantStatus: "failed"},
+		{name: "image_prohibited_content", finishReason: "IMAGE_PROHIBITED_CONTENT", wantStatus: "failed"},
+		{name: "other_not_requires_action", finishReason: "OTHER", wantStatus: "completed"},
+	}
+
+	for _, tc := range tests {
+		t.Run("non_stream/"+tc.name, func(t *testing.T) {
+			raw := []byte(`{"response":{"responseId":"resp_ag_fc","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]},"finishReason":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+			out := ConvertAntigravityResponseToInteractionsNonStream(context.Background(), "antigravity-test", nil, nil, raw, nil)
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != tc.wantStatus {
+				t.Fatalf("non-stream status = %q, want %q; payload=%s", got, tc.wantStatus, string(out))
+			}
+		})
+
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			var param any
+			chunk := []byte(`data: {"response":{"responseId":"resp_ag_fc","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]},"finishReason":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+			events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk, &param)
+			if tc.finishReason == "" {
+				events = append(events, ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, []byte("data: [DONE]"), &param)...)
+			}
+			completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+			if len(completed) == 0 {
+				t.Fatalf("interaction.completed not found; events=%q", events)
+			}
+			if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != tc.wantStatus {
+				t.Fatalf("stream interaction.status = %q, want %q; payload=%s", got, tc.wantStatus, string(completed))
+			}
+		})
+	}
+
+	t.Run("stream/partial_args_function_call_requires_action", func(t *testing.T) {
+		var param any
+		chunk1 := []byte(`data: {"response":{"responseId":"resp_ag_partial","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","partialArgs":[{"jsonPath":"$.q","stringValue":"x"}],"willContinue":true}}]}}]}}`)
+		chunk2 := []byte(`data: {"response":{"responseId":"resp_ag_partial","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","willContinue":false}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}}`)
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk1, &param)
+		events = append(events, ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk2, &param)...)
+		completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+		if len(completed) == 0 {
+			t.Fatalf("interaction.completed not found; events=%q", events)
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_ag_partial" {
+			t.Fatalf("interaction.id = %q, want resp_ag_partial; payload=%s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "requires_action" {
+			t.Fatalf("interaction.status = %q, want requires_action; payload=%s", got, string(completed))
+		}
+	})
+
+	t.Run("stream/ignored_orphan_nameless_partial_args_stays_completed", func(t *testing.T) {
+		var param any
+		chunk := []byte(`data: {"response":{"responseId":"resp_ag_orphan","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"x"}],"willContinue":true}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+		events := ConvertAntigravityResponseToInteractions(context.Background(), "antigravity-test", nil, nil, chunk, &param)
+		completed := findAntigravityInteractionsEventPayload(events, "interaction.completed")
+		if len(completed) == 0 {
+			t.Fatalf("interaction.completed not found; events=%q", events)
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "completed" {
+			t.Fatalf("interaction.status = %q, want completed for ignored orphan partialArgs; payload=%s", got, string(completed))
 		}
 	})
 }

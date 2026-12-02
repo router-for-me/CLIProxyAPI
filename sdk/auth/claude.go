@@ -213,6 +213,12 @@ waitForCallback:
 	if tokenStorage.OrganizationName != "" {
 		metadata["organization_name"] = tokenStorage.OrganizationName
 	}
+	if tokenStorage.OrganizationType != "" {
+		metadata["organization_type"] = tokenStorage.OrganizationType
+	}
+	if tokenStorage.RateLimitTier != "" {
+		metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
+	}
 	if tokenStorage.RefreshExpire != "" {
 		metadata[claude.RefreshTokenExpiresAtMetadataKey] = tokenStorage.RefreshExpire
 	}

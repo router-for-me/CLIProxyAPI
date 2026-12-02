@@ -45,6 +45,7 @@ type antigravityToInteractionsStreamState struct {
 	ToolNameMap      map[string]string
 	ActiveToolCall   *antigravityInteractionsToolCall
 	LastFinishReason string
+	HasFunctionCall  bool
 	ToolIDs          antigravityInteractionsToolIDs
 	UnsupportedMedia bool
 }
@@ -107,6 +108,9 @@ func ConvertAntigravityResponseToInteractions(ctx context.Context, modelName str
 			continue
 		}
 		if !st.Started {
+			if rid := antigravityResponseID(root); rid != "" {
+				st.ID = strings.Clone(rid)
+			}
 			out = appendAntigravityInteractionsCreated(out, st, modelName)
 			out = appendAntigravityInteractionsStatusUpdate(out, st)
 			st.Started = true
@@ -154,24 +158,28 @@ func ConvertAntigravityResponseToInteractionsNonStream(ctx context.Context, mode
 	root := unwrapAntigravityResponse(util.ParseGJSONBytesNoCopy(rawJSON))
 	root = restoreInteractionsFunctionNames(root, util.DisambiguatedToolNameMap(originalRequestRawJSON))
 	outDoc := ojson.NewDoc([]byte(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`))
-	id := root.Get("responseId").String()
+	id := antigravityResponseID(root)
 	if id == "" {
 		id = newAntigravityInteractionsID("interaction")
 	}
 	_ = outDoc.Set("id", id)
-	_ = outDoc.Set("status", interactionsStatusFromAntigravityFinishReason(antigravityFinishReason(root)))
 	_ = outDoc.Set("model", modelName)
 	var steps [][]byte
 	var toolIDs antigravityInteractionsToolIDs
 	var unsupportedMedia bool
+	hasFunctionCall := false
 	root.Get("candidates.0.content.parts").ForEach(func(_, part ojson.Result) bool {
 		for _, step := range antigravityPartToInteractionsSteps(part, len(steps), &toolIDs, &unsupportedMedia) {
 			if len(step) > 0 {
+				if ojson.GetBytesNoCopy(step, "type").String() == "function_call" {
+					hasFunctionCall = true
+				}
 				steps = append(steps, step)
 			}
 		}
 		return true
 	})
+	_ = outDoc.Set("status", interactionsStatusFromAntigravityFinishReason(antigravityFinishReason(root), hasFunctionCall))
 	if len(steps) > 0 {
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "steps", steps)
 	}
@@ -279,7 +287,7 @@ func appendAntigravityInteractionsCompleted(out [][]byte, st *antigravityToInter
 	now := time.Now().UTC().Format(time.RFC3339)
 	completedDoc := ojson.NewDoc([]byte(`{"interaction":{"id":"","status":"completed","usage":{},"created":"","updated":"","service_tier":"standard","object":"interaction","model":""},"event_type":"interaction.completed"}`))
 	_ = completedDoc.Set("interaction.id", st.ID)
-	_ = completedDoc.Set("interaction.status", interactionsStatusFromAntigravityFinishReason(st.LastFinishReason))
+	_ = completedDoc.Set("interaction.status", interactionsStatusFromAntigravityFinishReason(st.LastFinishReason, st.HasFunctionCall))
 	_ = completedDoc.Set("interaction.created", now)
 	_ = completedDoc.Set("interaction.updated", now)
 	_ = completedDoc.Set("interaction.model", modelName)
@@ -313,6 +321,7 @@ func appendAntigravityInteractionsStepStart(out [][]byte, st *antigravityToInter
 	_ = stepStartDoc.Set("index", st.ActiveStepIndex)
 	_ = stepStartDoc.Set("step.type", stepType)
 	if stepType == "function_call" {
+		st.HasFunctionCall = true
 		st.StepID = st.ToolIDs.claim(antigravityFunctionPartID(part), st.ActiveStepIndex)
 		_ = stepStartDoc.Set("step.id", st.StepID)
 		_ = stepStartDoc.Set("step.call_id", st.StepID)
@@ -489,6 +498,13 @@ func appendAntigravityInteractionsArgumentsDelta(out [][]byte, st *antigravityTo
 	return append(out, translatorcommon.SSEEventData("step.delta", deltaDoc.Bytes()))
 }
 
+func antigravityResponseID(root ojson.Result) string {
+	if id := strings.TrimSpace(root.Get("responseId").String()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(root.Get("response_id").String())
+}
+
 func antigravityFinishReason(root ojson.Result) string {
 	if fr := strings.TrimSpace(root.Get("candidates.0.finishReason").String()); fr != "" {
 		return fr
@@ -496,11 +512,16 @@ func antigravityFinishReason(root ojson.Result) string {
 	return strings.TrimSpace(root.Get("candidates.0.finish_reason").String())
 }
 
-func interactionsStatusFromAntigravityFinishReason(finishReason string) string {
+func interactionsStatusFromAntigravityFinishReason(finishReason string, hasFunctionCall bool) string {
 	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
+	case "", "STOP":
+		if hasFunctionCall {
+			return "requires_action"
+		}
+		return "completed"
 	case "MAX_TOKENS":
 		return "incomplete"
-	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
 		return "failed"
 	default:
 		return "completed"
@@ -931,7 +952,7 @@ func antigravityFunctionPartID(part ojson.Result) string {
 }
 
 func antigravityThoughtSignature(part ojson.Result) string {
-	for _, path := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
+	for _, path := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thoughtSignature", "extra_content.google.thought_signature"} {
 		if signature := strings.TrimSpace(part.Get(path).String()); signature != "" {
 			return signature
 		}

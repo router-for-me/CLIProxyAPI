@@ -938,7 +938,7 @@ func injectEnabledCreditTypesDoc(doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
-	return doc.SetRawBytes("enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`)) == nil
+	return helps.InjectAntigravityPaidCreditDoc(doc)
 }
 
 func classifyAntigravity429(body []byte) antigravity429Category {
@@ -2084,7 +2084,7 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 		BaseURL:      aicodeBaseURL,
 		AccessToken:  aicodeToken,
 		QuotaProject: quotaProject,
-		UserAgent:    resolveLoadCodeAssistUserAgent(auth),
+		UserAgent:    resolveLoadCodeAssistUserAgent(auth, e.cfg),
 		AuthMode:     helps.AntigravityAuthMode(auth),
 		HTTPClient:   tracedClient,
 	})
@@ -2484,7 +2484,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		return nil
 	}
 
-	userAgent := resolveLoadCodeAssistUserAgent(auth)
+	userAgent := resolveLoadCodeAssistUserAgent(auth, e.cfg)
 	loadReqDoc := ojson.NewDocString("{}")
 	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
 	_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)

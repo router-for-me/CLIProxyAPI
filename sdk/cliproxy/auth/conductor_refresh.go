@@ -172,7 +172,7 @@ func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
 }
 
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) {
+	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) || m.antigravityRefreshPolicy(a).mode == "lazy" {
 		return false
 	}
 	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) {
@@ -230,6 +230,9 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 
 	provider := strings.ToLower(a.Provider)
 	lead := ProviderRefreshLead(provider, a.Runtime)
+	if d, errParse := time.ParseDuration(m.antigravityRefreshPolicy(a).lead); errParse == nil && d > 0 {
+		lead = &d
+	}
 	if lead == nil {
 		return false
 	}
@@ -401,7 +404,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || m.shouldSkipAntigravityTOSRefresh(auth) {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		m.mu.Unlock()
 		return nil
 	}
@@ -489,7 +492,7 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
 		return nil, false
 	}
-	if m.shouldSkipAntigravityTOSRefresh(auth) {
+	if m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		return nil, false
 	}
 	job.running = true
@@ -1079,16 +1082,50 @@ func ClearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 // credential re-queries upstream status for early restoration (issue #6690).
 const devinQuotaRevalidateInterval = time.Hour
 
+// devinActiveModelQuotaNextRecoverAt returns the earliest recovery timestamp
+// among active model-scoped Devin daily/weekly quota exhaustion states
+// (used when devin.model-level-cooling is enabled).
+func devinActiveModelQuotaNextRecoverAt(a *Auth, now time.Time) (time.Time, bool) {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	for _, state := range a.ModelStates {
+		if state == nil || state.Status == StatusDisabled {
+			continue
+		}
+		if !state.Quota.Exceeded || strings.TrimSpace(state.Quota.Reason) != "quota" || !state.Quota.NextRecoverAt.After(now) {
+			continue
+		}
+		if !isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
+			continue
+		}
+		if earliest.IsZero() || state.Quota.NextRecoverAt.Before(earliest) {
+			earliest = state.Quota.NextRecoverAt
+		}
+	}
+	if earliest.IsZero() {
+		return time.Time{}, false
+	}
+	return earliest, true
+}
+
 // devinQuotaRevalidateAt returns the next quota revalidation instant for a
-// Devin auth under an active credential quota. Devin session tokens never
-// expire, so without this the auto-refresh loop would never re-observe quota
-// and early restoration could never be detected. It is scoped strictly to
-// the exhausted state; healthy credentials are unaffected.
+// Devin auth under an active credential quota or model-scoped Devin quota
+// exhaustion. Devin session tokens never expire, so without this the
+// auto-refresh loop would never re-observe quota and early restoration could
+// never be detected. It is scoped strictly to the exhausted state; healthy
+// credentials are unaffected.
 func devinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
 	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
 		return time.Time{}, false
 	}
-	if !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" || !a.Quota.NextRecoverAt.After(now) {
+	var recoverAt time.Time
+	if a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now) {
+		recoverAt = a.Quota.NextRecoverAt
+	} else if modelRecover, ok := devinActiveModelQuotaNextRecoverAt(a, now); ok {
+		recoverAt = modelRecover
+	} else {
 		return time.Time{}, false
 	}
 	since := a.LastRefreshedAt
@@ -1099,18 +1136,40 @@ func devinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
 		return now, true
 	}
 	next := since.Add(devinQuotaRevalidateInterval)
-	if next.After(a.Quota.NextRecoverAt) {
-		next = a.Quota.NextRecoverAt
+	if next.After(recoverAt) {
+		next = recoverAt
 	}
 	return next, true
 }
 
+// devinModelQuotaStateRestorable reports whether a model-scoped Devin
+// daily/weekly quota exhaustion state is eligible for early restoration by a
+// quota observation recorded at observedAt. Comparing against the model's own
+// UpdatedAt prevents unrelated sibling traffic (such as free-model successes)
+// from invalidating a valid quota restoration observation.
+func devinModelQuotaStateRestorable(state *ModelState, observedAt, now time.Time) bool {
+	if state == nil || state.Status == StatusDisabled {
+		return false
+	}
+	if !state.Quota.Exceeded || strings.TrimSpace(state.Quota.Reason) != "quota" || !state.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	if !isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
+		return false
+	}
+	if !state.UpdatedAt.IsZero() && observedAt.Before(state.UpdatedAt) {
+		return false
+	}
+	return true
+}
+
 // devinQuotaObservationRestored reports whether the refreshed auth carries a
 // newer Devin quota observation confirming daily and weekly quota are
-// available again while existing is under an active credential quota. The
-// observation must be strictly newer than both the stored snapshot and the
-// moment the exhausted state was last written, so a stale or replayed
-// refresh can never resurrect an exhausted credential.
+// available again while existing is under an active credential quota or
+// model-scoped Devin quota exhaustion. The observation must be strictly newer
+// than the stored snapshot and no older than the exhausted state being
+// restored, so a stale or replayed refresh can never resurrect an exhausted
+// credential or model.
 func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	if auth == nil || existing == nil {
 		return false
@@ -1118,27 +1177,35 @@ func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	if !strings.EqualFold(strings.TrimSpace(existing.Provider), "devin") {
 		return false
 	}
-	if !existing.Quota.Exceeded || existing.Quota.Reason != "credential_quota" || !existing.Quota.NextRecoverAt.After(now) {
-		return false
-	}
 	observedAt := auth.Quota.ObservedAt
 	if observedAt.IsZero() || observedAt.After(now) {
 		return false
 	}
-	if !observedAt.After(existing.Quota.ObservedAt) || !existing.UpdatedAt.IsZero() && observedAt.Before(existing.UpdatedAt) {
+	if !observedAt.After(existing.Quota.ObservedAt) {
 		return false
 	}
 	daily, okDaily := devinRemainingPercent(auth.Quota.Signals["daily_quota_remaining_percent"])
 	weekly, okWeekly := devinRemainingPercent(auth.Quota.Signals["weekly_quota_remaining_percent"])
-	return okDaily && okWeekly && daily > 0 && weekly > 0
+	if !okDaily || !okWeekly || daily <= 0 || weekly <= 0 {
+		return false
+	}
+	if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+		return existing.UpdatedAt.IsZero() || !observedAt.Before(existing.UpdatedAt)
+	}
+	for _, state := range existing.ModelStates {
+		if devinModelQuotaStateRestorable(state, observedAt, now) {
+			return true
+		}
+	}
+	return false
 }
 
-// applyDevinQuotaRestoration releases a Devin credential-wide quota cooldown
-// early when the refreshed auth carries an authoritative, newer observation
-// showing both usage quotas available again (issue #6690). It never touches
-// unauthorized failures, non-quota failure states, or model states whose
-// block is not the auth-level credential quota propagation; unrelated
-// cooldowns survive via aggregated availability recomputation.
+// applyDevinQuotaRestoration releases a Devin credential-wide or model-scoped
+// daily/weekly quota cooldown early when the refreshed auth carries an
+// authoritative, newer observation showing both usage quotas available again
+// (issues #6690, #8682). It never touches unauthorized failures, non-quota
+// failure states, independent shadow cooldowns, or unrelated model cooldowns;
+// surviving cooldowns remain governed by aggregated availability recomputation.
 func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 	if !devinQuotaObservationRestored(auth, existing, now) {
 		return false
@@ -1146,7 +1213,46 @@ func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 	if hasUnauthorizedAuthFailure(existing) {
 		return false
 	}
-	releaseCredentialQuota(auth, existing, now, true)
+	if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+		releaseCredentialQuota(auth, existing, now, true)
+		return true
+	}
+	observedAt := auth.Quota.ObservedAt
+	released := false
+	for model, state := range auth.ModelStates {
+		existingState := existing.ModelStates[model]
+		if existingState == nil {
+			existingState = state
+		}
+		if !devinModelQuotaStateRestorable(state, observedAt, now) || !devinModelQuotaStateRestorable(existingState, observedAt, now) {
+			continue
+		}
+		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
+			preservedSeq := shadow.cooldownRecordedSeq
+			*state = *shadow.cloneShallow()
+			state.cooldownRecordedSeq = preservedSeq
+			state.credentialQuotaPropagated = false
+			state.credentialQuotaShadow = nil
+			state.UpdatedAt = now
+			released = true
+			continue
+		}
+		resetModelState(state, now)
+		released = true
+	}
+	if !released {
+		return false
+	}
+	// Clear aggregated top-level quota before recomputing from remaining model
+	// states so releasing the last quota-blocked model does not leave a stale
+	// auth-level quota block behind (RecoveryStageAt / hasActiveQuotaBlock).
+	applyCooldownFields(&auth.Quota, QuotaState{})
+	updateAggregatedAvailability(auth, now)
+	if !auth.Unavailable && auth.Status == StatusError {
+		auth.Status = StatusActive
+		auth.StatusMessage = ""
+		auth.LastError = nil
+	}
 	return true
 }
 
@@ -1742,6 +1848,42 @@ var (
 	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
 )
 
+// SetLazyAntigravityCatalogResolver installs the service-owned, demand-only catalog discovery callback.
+func (m *Manager) SetLazyAntigravityCatalogResolver(f func(context.Context, string)) {
+	m.mu.Lock()
+	m.lazyAntigravityCatalog = f
+	m.mu.Unlock()
+}
+
+// EnsureLazyAntigravityCatalog may discover a cold catalog, but does not grant a route.
+// The caller must resolve the model through the normal registry after it returns.
+func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string) {
+	if m == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil || cfg.Home.Enabled || cfg.Antigravity.RefreshMode != "lazy" {
+		return
+	}
+	m.mu.RLock()
+	f := m.lazyAntigravityCatalog
+	m.mu.RUnlock()
+	if f != nil {
+		f(ctx, model)
+	}
+}
+
+type lazyCatalogRefreshKey struct{}
+
+// RefreshExpiredAntigravityForDiscovery rechecks the credential after acquiring the regular refresh lock.
+func (m *Manager) RefreshExpiredAntigravityForDiscovery(ctx context.Context, a *Auth) (*Auth, error) {
+	if a == nil || !strings.EqualFold(a.Provider, "antigravity") || m.antigravityRefreshPolicy(a).mode != "lazy" {
+		return nil, errors.New("not a lazy Antigravity credential")
+	}
+	ctx = context.WithValue(ctx, lazyCatalogRefreshKey{}, true)
+	return m.refreshAuthForRequestAtEpoch(ctx, a.ID, "", a.RegistrationEpoch)
+}
+
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
 	return m.refreshAuthForRequestAtVersion(ctx, id, failedAccessToken, registrationEpoch, 0)
 }
@@ -1823,6 +1965,20 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
+	}
+	if lazy, _ := ctx.Value(lazyCatalogRefreshKey{}).(bool); lazy {
+		if m.antigravityRefreshPolicy(auth).mode != "lazy" || auth.Disabled || auth.Status == StatusDisabled || hasAntigravityTOSViolation(auth) || hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn || hasDisabledInvalidGrantFailure(auth) {
+			return nil, errors.New("credential unavailable for lazy discovery")
+		}
+		if auth.HasValidAccessToken(time.Now()) {
+			return auth, nil
+		}
+		if auth.NextRefreshAfter.After(time.Now()) {
+			return nil, errors.New("credential refresh deferred")
+		}
+	}
+	if isBackgroundRefreshContext(ctx) && !forceRefresh && m.antigravityRefreshPolicy(auth).mode == "lazy" {
+		return nil, errors.New("antigravity background refresh disabled in lazy mode")
 	}
 	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {
 		return nil, errors.New("auth refresh skipped due to antigravity tos_violation")

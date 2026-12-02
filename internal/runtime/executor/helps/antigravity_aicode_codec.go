@@ -658,6 +658,41 @@ type V1InternalCreditsStagedState struct {
 	SuppressedInitialPaidCredits bool
 }
 
+func paidAntigravityCreditTypes(creditTypes ojson.Result) *ojson.Doc {
+	credits := ojson.NewDocString("[]")
+	if creditTypes.IsArray() {
+		credits = ojson.NewDocString(creditTypes.Raw)
+		if filtered, changed, remaining := filterValidCreditTypesArray(creditTypes); changed {
+			if remaining {
+				credits = filtered
+			} else {
+				credits = ojson.NewDocString("[]")
+			}
+		}
+	}
+	if !hasGoogleOneAICreditType(creditTypes) {
+		_ = credits.Set("-1", "GOOGLE_ONE_AI")
+	}
+	return credits
+}
+
+// InjectAntigravityPaidCreditDoc retains validated caller credit types before adding the paid fallback.
+func InjectAntigravityPaidCreditDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	return doc.SetRawBytes("enabledCreditTypes", paidAntigravityCreditTypes(initialAntigravityCreditTypes(doc)).Bytes()) == nil
+}
+
+func initialAntigravityCreditTypes(doc *ojson.Doc) ojson.Result {
+	for _, path := range []string{"enabledCreditTypes", "enabled_credit_types", "request.enabledCreditTypes", "request.enabled_credit_types"} {
+		if val := doc.Get(path); val.Exists() && val.Type != ojson.Null && val.Raw != "" {
+			return val
+		}
+	}
+	return ojson.Result{}
+}
+
 // StageAntigravityV1InternalCreditsDoc moves top-level enabledCreditTypes
 // (and snake_case aliases) into request.enabledCreditTypes, mirrors
 // GOOGLE_ONE_AI credits onto request.aicode.enabledCredits using the exact same
@@ -674,14 +709,7 @@ func StageAntigravityV1InternalCreditsDoc(doc *ojson.Doc, experience ...string) 
 	if doc == nil {
 		return staged
 	}
-	var chosen ojson.Result
-	for _, path := range []string{"enabledCreditTypes", "enabled_credit_types", "request.enabledCreditTypes", "request.enabled_credit_types"} {
-		val := doc.Get(path)
-		if val.Exists() && val.Type != ojson.Null && val.Raw != "" {
-			chosen = val
-			break
-		}
-	}
+	chosen := initialAntigravityCreditTypes(doc)
 	_ = doc.Delete("enabledCreditTypes")
 	_ = doc.Delete("enabled_credit_types")
 	_ = doc.Delete("request.enabled_credit_types")
@@ -1061,6 +1089,7 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 		effectiveExp = trimmedExp
 	}
 	hasGoogleOneCredit := AntigravityDocHasInitialPaidCredits(doc)
+	creditTypes := initialAntigravityCreditTypes(doc)
 
 	// Canonicalize credit signaling onto request.enabledCreditTypes (and delete
 	// top-level/snake_case copies) so user Payload.Filter/Override rules targeting
@@ -1072,7 +1101,8 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 		_ = doc.Delete("request.aicode.enabled_credits")
 	}
 	if hasGoogleOneCredit {
-		_ = doc.SetRawBytes("request.enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`))
+		credits := paidAntigravityCreditTypes(creditTypes)
+		_ = doc.SetRawBytes("request.enabledCreditTypes", credits.Bytes())
 		staged.StagedEnabledCredits = true
 		staged.StagedEnabledCreditsRaw = doc.Get("request.enabledCreditTypes").Raw
 	} else {

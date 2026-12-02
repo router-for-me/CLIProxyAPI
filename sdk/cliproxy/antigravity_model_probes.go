@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"strings"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -10,6 +11,7 @@ import (
 // antigravityModelRefreshRequest captures publication ownership at admission.
 // A queued successor must not adopt a later epoch from an external publisher.
 type antigravityModelRefreshRequest struct {
+	onDemand      bool
 	ctx           context.Context
 	auth          *coreauth.Auth
 	provider      string
@@ -23,6 +25,61 @@ type antigravityHintPersistRequest struct {
 	endpoint string
 	hints    antigravityModelCapabilityHints
 	cancel   context.CancelFunc
+}
+
+// ensureLazyAntigravityCatalog performs ordinary fenced catalog discovery on actual model demand.
+// Only a verified upstream catalog may publish a route, including dynamically assigned model names.
+func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string) {
+	if s == nil || s.coreManager == nil || ctx == nil || ctx.Err() != nil || pluginHostHasAuthModelProvider(s.pluginHost, "antigravity") {
+		return
+	}
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	s.cfgMu.RUnlock()
+	if cfg == nil || cfg.Home.Enabled || cfg.Antigravity.RefreshMode != "lazy" {
+		return
+	}
+	model = strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if model == "" {
+		return
+	}
+	now := antigravityNowFunc()
+	for _, a := range s.coreManager.List() {
+		if ctx.Err() != nil {
+			return
+		}
+		if a == nil || !strings.EqualFold(a.Provider, "antigravity") || isAntigravityAuthDisabled(a) || a.RequiresSignIn || coreauth.HasUnauthorizedAuthFailure(a) || coreauth.HasAntigravityTOSViolation(a) || isAntigravityTokenTerminallySuppressed(a) {
+			continue
+		}
+		reg := GlobalModelRegistry()
+		if !reg.ClientSupportsModel(a.ID, model) {
+			// A current published catalog is authoritative even for a negative lookup. On cold
+			// start, an unrecognized name can still be supplied by the upstream dynamic catalog.
+			key := s.antigravityCapabilityKey(a)
+			epoch := reg.ClientRegistrationEpoch(a.ID)
+			antigravityCapabilityMu.RLock()
+			entry := antigravityCapabilityCache[key]
+			published := entry.hints.ModelIDs != nil && entry.appliedEpoch == epoch && entry.appliedRevision == entry.hints.revision && now.Before(entry.expiresAt)
+			antigravityCapabilityMu.RUnlock()
+			if published {
+				continue
+			}
+		}
+		if !a.HasValidAccessToken(now) {
+			updated, errRefresh := s.coreManager.RefreshExpiredAntigravityForDiscovery(ctx, a)
+			if errRefresh != nil || updated == nil {
+				continue
+			}
+			a = updated
+		}
+		if shouldSkipAntigravityModelProbe(a, now) {
+			continue
+		}
+		s.executeAntigravityModelRefresh(&antigravityModelRefreshRequest{onDemand: true, ctx: ctx, auth: a, provider: "antigravity", registryEpoch: reg.ClientRegistrationEpoch(a.ID)})
+		if reg.ClientSupportsModel(a.ID, model) {
+			return
+		}
+	}
 }
 
 // queueAntigravityModelRefresh coalesces registration and periodic probes into
@@ -39,6 +96,10 @@ func (s *Service) queueAntigravityModelRefresh(ctx context.Context, auth *coreau
 		return
 	}
 	s.cfgMu.RLock()
+	if s.cfg != nil && s.cfg.Antigravity.RefreshMode == "lazy" {
+		s.cfgMu.RUnlock()
+		return
+	}
 	lifetime := s.antigravityContext
 	s.cfgMu.RUnlock()
 	if lifetime != nil && lifetime.Err() != nil {
@@ -101,6 +162,10 @@ func (s *Service) executeAntigravityModelRefresh(request *antigravityModelRefres
 	probeCtx, cancel := context.WithCancel(request.ctx)
 	defer cancel()
 	s.cfgMu.RLock()
+	if !request.onDemand && s.cfg != nil && s.cfg.Antigravity.RefreshMode == "lazy" {
+		s.cfgMu.RUnlock()
+		return
+	}
 	lifetime := s.antigravityContext
 	s.cfgMu.RUnlock()
 	if lifetime != nil {
