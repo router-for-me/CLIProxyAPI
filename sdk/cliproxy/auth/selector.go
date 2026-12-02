@@ -2007,7 +2007,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 		}
 		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
-			bind(cachedAuthID, false, crossAccount)
+			// The binding stays on its credential, so this request's switch is not recorded in it.
+			bind(cachedAuthID, false, cachedCrossAccount)
 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
 			return auth, nil
 		}
@@ -2143,7 +2144,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				if opts.Metadata != nil && crossAccount {
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
-				bind(cachedAuthID, false, crossAccount)
+				// The binding stays on its credential, so this request's switch is not recorded in it.
+				bind(cachedAuthID, false, fallbackXA)
 				entry.Infof("session-affinity: fallback cache hit but auth transiently unavailable, failover without rebinding | session=%s fallback=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, auth.ID, provider, model)
 				return auth, nil
 			}
@@ -2743,14 +2745,26 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		bindAuthID = preservedAuthID
 	}
 	mirrorAG := agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
+	if !mirrorAG && agNamespace != "" && preservedAuthID != "" {
+		// Prevalidated calls omit unavailable credentials from auths; preserve the shared AG mirror anyway.
+		if lcpProvider == "antigravity" || matchedNamespace == agNamespace {
+			mirrorAG = true
+		} else if match.SessionID != "" {
+			if agBinding, okAGBinding := s.matcher.PeekLatestSessionBindingInNamespace(agNamespace, match.SessionID); okAGBinding && agBinding.AuthID == bindAuthID {
+				mirrorAG = true
+			}
+		}
+	}
 	var (
 		bindRes     cliproxysession.MerklePrefixBindResult
 		boundOK     bool
 		primaryGen  uint64
 		agMirrorGen uint64
 	)
+	// A transient failover leaves the prefix on its credential; only an earlier switch is kept.
+	bindingCrossAccount := matchedCrossAccount || (crossAccount && preservedAuthID == "")
 	preferredBindSessionID := ""
-	if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && crossAccount) {
+	if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && bindingCrossAccount) {
 		primaryTargetNS := namespace
 		if mirrorAG && matchedNamespace == agNamespace {
 			primaryTargetNS = agNamespace
@@ -2776,11 +2790,12 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			}
 		}
 	}
-	if !boundOK && opts.Metadata != nil {
+	// Do not let a transient failover success touch or create LCP bindings for the failover credential.
+	if (!boundOK || preservedAuthID != "") && opts.Metadata != nil {
 		opts.Metadata[lcpSkipOnResultTouchMetadataKey] = true
 	}
 	if bindRes.SessionID != "" {
-		if crossAccount {
+		if bindingCrossAccount {
 			s.matcher.MarkCrossAccountFingerprints(namespace, fingerprints)
 			s.matcher.MarkCrossAccountSession(namespace, bindRes.SessionID)
 			if mirrorAG {
@@ -3442,14 +3457,22 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		fallbackKey = sessionAffinityCacheKey(ns, fallbackID, nsModel, callerScope)
 	}
 	if res.Success {
-		s.cache.Touch(cacheKey, res.AuthID)
-		for _, aliasKey := range aliasKeys {
-			s.cache.Touch(aliasKey, res.AuthID)
+		servedByBound := s.cache.Touch(cacheKey, res.AuthID)
+		for idx, aliasKey := range aliasKeys {
+			touched := s.cache.Touch(aliasKey, res.AuthID)
+			if touched && idx < len(aliasIDs) {
+				aliasID := aliasIDs[idx]
+				if cliproxysession.IsVerifiedAntigravityFNVAlias(primaryID, aliasID) ||
+					cliproxysession.IsVerifiedAntigravityFNVAlias(aliasID, primaryID) {
+					servedByBound = true
+				}
+			}
 		}
-		if fallbackKey != "" {
-			s.cache.Touch(fallbackKey, res.AuthID)
+		if fallbackKey != "" && s.cache.Touch(fallbackKey, res.AuthID) {
+			servedByBound = true
 		}
-		if isCrossAccountFailoverMetadata(res.Options.Metadata) {
+		// A failover that left the binding on its own credential is not an account switch of the session.
+		if servedByBound && isCrossAccountFailoverMetadata(res.Options.Metadata) {
 			markKeys := make([]string, 0, 2+len(aliasKeys))
 			markKeys = append(markKeys, cacheKey)
 			markSessionIDs := make([]string, 0, 1+len(aliasIDs))
