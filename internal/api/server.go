@@ -51,6 +51,10 @@ type Server struct {
 	// draining makes /healthz report 503 so load balancers withdraw this instance.
 	draining atomic.Bool
 
+	// drained is set once the drain budget was spent or deliberately skipped, so Stop
+	// does not wait for in-flight requests a second time.
+	drained atomic.Bool
+
 	// muxBaseListener is the shared TCP listener used to serve both HTTP and Redis protocol traffic.
 	listenerMu      sync.Mutex
 	muxBaseListener net.Listener
@@ -458,6 +462,15 @@ func (s *Server) Draining() bool {
 	return s != nil && s.draining.Load()
 }
 
+// MarkDrained makes Stop close immediately instead of waiting server.shutdown-timeout.
+// Drain calls it once its own wait is over; call it directly when draining was skipped on
+// purpose, so an explicit zero timeout is not replaced by the configured one.
+func (s *Server) MarkDrained() {
+	if s != nil {
+		s.drained.Store(true)
+	}
+}
+
 // Drain stops accepting connections and waits up to timeout for in-flight HTTP requests,
 // including streams, to finish. Established Redis-protocol connections, which Home uses to
 // collect usage, stay open until Stop. Drain does not force-close anything; Stop does.
@@ -480,6 +493,7 @@ func (s *Server) Drain(ctx context.Context, timeout time.Duration) error {
 	drainCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	errShutdown := s.server.Shutdown(drainCtx)
+	s.MarkDrained()
 	if errShutdown != nil && !errors.Is(errShutdown, http.ErrServerClosed) {
 		return errShutdown
 	}
@@ -525,14 +539,15 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	// Close the HTTP server. With a positive server.shutdown-timeout, drain
 	// in-flight requests for up to that many seconds first; otherwise close
-	// immediately without graceful draining.
+	// immediately without graceful draining. A server that Drain already handled
+	// closes immediately too: its budget is spent.
 	var errCloseServer error
 	if s.server != nil {
 		drainTimeout := 0
 		if cfg := s.getConfig(); cfg != nil {
 			drainTimeout = cfg.ShutdownTimeoutSeconds
 		}
-		if drainTimeout > 0 {
+		if drainTimeout > 0 && !s.drained.Load() {
 			// Bound the drain by the configured timeout even when the caller's
 			// context is more generous: shutdown must never hang longer than the
 			// operator chose. A tighter caller deadline still wins via parent ctx.

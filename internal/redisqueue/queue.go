@@ -25,6 +25,8 @@ type queue struct {
 	mu               sync.Mutex
 	items            []queueItem
 	head             int
+	delivering       int
+	forwarded        bool
 	subscribers      map[uint64]chan []byte
 	nextSubscriberID uint64
 }
@@ -95,6 +97,21 @@ func PopOldest(count int) [][]byte {
 	return global.popOldest(count)
 }
 
+// PopOldestForDelivery is PopOldest for a forwarder that hands the payloads to another
+// process. They stay counted by PendingUsageDeliveries until DeliveryDone reports them.
+func PopOldestForDelivery(count int) [][]byte {
+	if !Enabled() || count <= 0 {
+		return nil
+	}
+	return global.popOldestForDelivery(count)
+}
+
+// DeliveryDone reports that count payloads from PopOldestForDelivery were delivered or put
+// back with Enqueue.
+func DeliveryDone(count int) {
+	global.deliveryDone(count)
+}
+
 func SubscribeUsage() (<-chan []byte, func()) {
 	return global.subscribe(usageSubscriberBuffer, []byte(usageSupportRefreshPayload))
 }
@@ -103,8 +120,10 @@ func SubscribeErrors() (<-chan []byte, func()) {
 	return errorGlobal.subscribe(errorSubscriberBuffer, nil)
 }
 
-// PendingUsageDeliveries returns usage payloads buffered for connected subscribers that
-// they have not read yet.
+// PendingUsageDeliveries returns usage payloads that are still on their way out of this
+// process: taken by a forwarder that has not reported them, buffered for connected
+// subscribers, and queued for a forwarder. Queued payloads count only once a forwarder has
+// polled with PopOldestForDelivery; without one nothing would deliver them.
 func PendingUsageDeliveries() int {
 	return global.pendingSubscriberPayloads()
 }
@@ -112,7 +131,11 @@ func PendingUsageDeliveries() int {
 func (q *queue) pendingSubscriberPayloads() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	pending := 0
+	pending := q.delivering
+	if q.forwarded {
+		q.pruneLocked(time.Now())
+		pending += len(q.items) - q.head
+	}
 	for _, subscriber := range q.subscribers {
 		pending += len(subscriber)
 	}
@@ -132,6 +155,8 @@ func (q *queue) clear() {
 	}
 	q.items = nil
 	q.head = 0
+	q.delivering = 0
+	q.forwarded = false
 	q.subscribers = nil
 	q.mu.Unlock()
 
@@ -213,12 +238,31 @@ func (q *queue) unsubscribe(id uint64) {
 }
 
 func (q *queue) popOldest(count int) [][]byte {
-	now := time.Now()
-
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.popOldestLocked(count)
+}
 
-	q.pruneLocked(now)
+func (q *queue) popOldestForDelivery(count int) [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.forwarded = true
+	out := q.popOldestLocked(count)
+	q.delivering += len(out)
+	return out
+}
+
+func (q *queue) deliveryDone(count int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.delivering -= count
+	if q.delivering < 0 {
+		q.delivering = 0
+	}
+}
+
+func (q *queue) popOldestLocked(count int) [][]byte {
+	q.pruneLocked(time.Now())
 	available := len(q.items) - q.head
 	if available <= 0 {
 		q.items = nil

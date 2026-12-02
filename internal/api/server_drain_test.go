@@ -134,3 +134,40 @@ func TestDrainFinishesInFlightStreamAndRejectsNewConnections(t *testing.T) {
 		t.Fatalf("established RESP connection closed by Drain: %v", errRead)
 	}
 }
+
+// A drained server spent its budget: Stop must not wait server.shutdown-timeout again.
+func TestStopClosesImmediatelyAfterDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		drain func(*Server)
+	}{
+		{name: "drain timed out", drain: func(srv *Server) {
+			if errDrain := srv.Drain(context.Background(), 100*time.Millisecond); !errors.Is(errDrain, context.DeadlineExceeded) {
+				t.Fatalf("Drain() = %v, want deadline exceeded while a request is stuck", errDrain)
+			}
+		}},
+		{name: "drain skipped", drain: func(srv *Server) { srv.MarkDrained() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newShutdownTestServer(t)
+			fx.server.getConfig().ShutdownTimeoutSeconds = 30
+
+			reqDone := startSlowRequest(t, fx.addr)
+			<-fx.reqStarted
+			tc.drain(fx.server)
+
+			stopStart := time.Now()
+			if errStop := fx.server.Stop(context.Background()); errStop != nil {
+				t.Fatalf("Stop() = %v", errStop)
+			}
+			if waited := time.Since(stopStart); waited > 5*time.Second {
+				t.Fatalf("Stop() waited %s after the drain, want an immediate close", waited)
+			}
+			select {
+			case <-reqDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("stuck request was not closed by Stop")
+			}
+		})
+	}
+}

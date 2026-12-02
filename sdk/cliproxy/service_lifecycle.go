@@ -258,9 +258,14 @@ func (s *Service) Run(ctx context.Context) error {
 // 503, waits delay for load balancers to withdraw this instance, stops accepting
 // connections, and waits up to timeout for in-flight requests and streams. It then waits
 // briefly for their usage records to reach Home. Cancel the Run context afterwards.
-// A zero timeout skips draining.
+// A zero timeout skips draining and makes the final stop immediate, even when
+// server.shutdown-timeout is set.
 func (s *Service) Drain(ctx context.Context, delay, timeout time.Duration) {
-	if s == nil || s.server == nil || timeout <= 0 {
+	if s == nil || s.server == nil {
+		return
+	}
+	if timeout <= 0 {
+		s.server.MarkDrained()
 		return
 	}
 	if ctx == nil {
