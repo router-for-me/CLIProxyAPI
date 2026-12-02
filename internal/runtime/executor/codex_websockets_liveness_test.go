@@ -258,7 +258,8 @@ func TestCodexWebsocketRawConnRenewsDeadlineOnPing(t *testing.T) {
 	}
 	resCh := make(chan readResult, 1)
 	go func() {
-		_, payload, errRead := readCodexWebsocketMessage(context.Background(), nil, client, nil)
+		frame, errRead := readCodexWebsocketMessage(context.Background(), nil, client, nil)
+		payload := frame.payload
 		resCh <- readResult{payload: payload, err: errRead}
 	}()
 

@@ -2,10 +2,45 @@ package management
 
 import (
 	"encoding/json"
+	"maps"
+	"net/http"
 	"testing"
 
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+func TestDesktopEventRateLimitHeaders(t *testing.T) {
+	headers := http.Header{
+		"Anthropic-Ratelimit-Requests-Limit":              {"020"},
+		"Anthropic-Ratelimit-Input-Tokens-Remaining":      {"0"},
+		"Anthropic-Ratelimit-Tokens-Reset":                {"2026-12-02T12:30:00Z"},
+		"Anthropic-Ratelimit-Unified-Fallback":            {"available"},
+		"Anthropic-Ratelimit-Unified-Fallback-Percentage": {"0.50"},
+		"Anthropic-Ratelimit-Unified-5h-Status":           {"allowed"},
+		"Retry-After":                                     {"15"}, "Set-Cookie": {"private"},
+		"X-Ratelimit-Bad": {"15\r\n"}, "X-Ratelimit-Bad\nName": {"bad"},
+	}
+	event := desktopEventFromRecord(coreusage.Record{Provider: "claude", Failed: true, ResponseHeaders: headers})
+	headers.Set("Retry-After", "99")
+	data, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Headers map[string]string `json:"rate_limit_headers"`
+	}
+	if err = json.Unmarshal(data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"anthropic-ratelimit-requests-limit": "020", "anthropic-ratelimit-input-tokens-remaining": "0",
+		"anthropic-ratelimit-tokens-reset": "2026-12-02T12:30:00Z", "anthropic-ratelimit-unified-fallback": "available",
+		"anthropic-ratelimit-unified-fallback-percentage": "0.50", "retry-after": "15",
+	}
+	if !maps.Equal(payload.Headers, want) {
+		t.Fatalf("attempt rate_limit_headers = %v, want %v", payload.Headers, want)
+	}
+}
 
 func TestDesktopEventBillingFields(t *testing.T) {
 	for _, tc := range []struct{ upstream, want string }{

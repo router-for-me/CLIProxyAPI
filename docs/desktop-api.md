@@ -164,6 +164,10 @@ The legacy setting name is retained for existing configurations.
   `null` before the first lookup, when the account reports none (Claude: not
   eligible), and for other providers.
 - `observed_at`: time of the latest usage snapshot, else `null`.
+- `rate_limit_headers` holds the latest batch of rate-limit headers received
+  from a model attempt, including stream metadata. Its receipt time is
+  `rate_limit_headers_observed_at` (UTC RFC3339). Both are optional. The entire
+  reading is replaced together and remains available after a limit resets.
 - `next_pick`: the credential the strategy would choose for a new conversation
   within its provider. Rotating strategies (`round-robin`) mark none.
   Config-file credentials are ranked but not listed, so a provider may have no
@@ -330,6 +334,11 @@ upstream attempt, successful or failed:
  "cache_creation_tokens":0,"session_id":"claude:ac980658-…"}
 ```
 
+- `rate_limit_headers` maps lower-case header names to raw string values from
+  this attempt's upstream response. It includes `retry-after`, `x-ratelimit-*`,
+  `anthropic-ratelimit-requests-*`, `anthropic-ratelimit-tokens-*`,
+  `anthropic-ratelimit-*-tokens-*`, `anthropic-ratelimit-unified-fallback`
+  and `anthropic-ratelimit-unified-fallback-percentage`. It is omitted when empty.
 - `upstream_id`: optional provider response ID: Claude `message.id`,
   OpenAI/Codex `response.id` or chat completion `id`, Gemini `responseId`.
   Join it to Claude Code `message.id` or Codex `response_id` in local logs.

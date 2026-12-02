@@ -6,12 +6,35 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
-	maxQuotaSignalHeaders = 64
-	maxQuotaSignalValue   = 512
+	maxQuotaSignalHeaders  = 64
+	maxQuotaSignalValue    = 512
+	maxRateLimitHeaderName = 128 // Bound names in open-ended provider header families.
 )
+
+func sameRateLimitCredential(a, b *Auth) bool {
+	return a.Provider == b.Provider && !CredentialsChanged(a, b) &&
+		authMetadataString(a, "account_id") == authMetadataString(b, "account_id")
+}
+
+// observeRateLimitHeaders retains raw limits from a single upstream batch.
+func (a *Auth) observeRateLimitHeaders(receipt logging.ResponseHeadersReceipt) bool {
+	previous := a.RateLimitReading
+	if receipt.ReceivedAt.Before(previous.ObservedAt) || (receipt.ReceivedAt.Equal(previous.ObservedAt) && receipt.Sequence <= previous.sequence) {
+		return false
+	}
+	raw := RateLimitHeaders(receipt.Batch)
+	if len(raw) == 0 {
+		return false
+	}
+	a.RateLimitReading = RateLimitReading{Headers: raw, ObservedAt: receipt.ReceivedAt, sequence: receipt.Sequence}
+	return true
+}
 
 // ProviderSupportsQuotaObservation reports whether the named provider emits a
 // passive credential-level quota snapshot understood by collectQuotaSignals.
@@ -159,17 +182,48 @@ func sanitizePersistedClaudeCooldownSignals(raw map[string]string) map[string]st
 
 // collectQuotaSignals builds the bounded snapshot for a single response.
 func collectQuotaSignals(provider string, headers http.Header) map[string]string {
+	return collectSignalHeaders(headers, func(key string) string {
+		name := http.CanonicalHeaderKey(strings.TrimSpace(key))
+		if isQuotaSignalHeaderForProvider(provider, name) {
+			return name
+		}
+		return ""
+	}, strings.TrimSpace)
+}
+
+// RateLimitHeaders selects the raw upstream rate-limit fields shared by desktop request and credential payloads.
+func RateLimitHeaders(headers http.Header) map[string]string {
+	return collectSignalHeaders(headers, rateLimitHeaderName, func(value string) string { return value })
+}
+
+func rateLimitHeaderName(key string) string {
+	if len(key) > maxRateLimitHeaderName || !httpguts.ValidHeaderFieldName(key) || strings.HasSuffix(key, "-") {
+		return ""
+	}
+	name := strings.ToLower(key)
+	if name == "retry-after" || strings.HasPrefix(name, "x-ratelimit-") {
+		return name
+	}
+	field, ok := strings.CutPrefix(name, "anthropic-ratelimit-")
+	if ok && (field == "unified-fallback" || field == "unified-fallback-percentage" ||
+		strings.HasPrefix(field, "requests-") || strings.HasPrefix(field, "tokens-") || strings.Contains(field, "-tokens-")) {
+		return name
+	}
+	return ""
+}
+
+func collectSignalHeaders(headers http.Header, selectName, normalizeValue func(string) string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
 	names := make([]string, 0, len(headers))
 	values := make(map[string]string, len(headers))
 	for key, headerValues := range headers {
-		canonicalKey := http.CanonicalHeaderKey(strings.TrimSpace(key))
-		if !isQuotaSignalHeaderForProvider(provider, canonicalKey) || len(headerValues) == 0 {
+		canonicalKey := selectName(key)
+		if canonicalKey == "" || len(headerValues) == 0 {
 			continue
 		}
-		value := strings.TrimSpace(headerValues[len(headerValues)-1])
+		value := normalizeValue(headerValues[len(headerValues)-1])
 		if !validQuotaSignalValue(value) {
 			continue
 		}
@@ -204,7 +258,7 @@ func collectQuotaSignals(provider string, headers http.Header) map[string]string
 // Observed values reach the plain-text upstream request log, so a value
 // containing CR/LF could otherwise forge a header line there.
 func validQuotaSignalValue(value string) bool {
-	if value == "" || len(value) > maxQuotaSignalValue {
+	if len(value) > maxQuotaSignalValue || strings.TrimSpace(value) == "" {
 		return false
 	}
 	for _, char := range value {

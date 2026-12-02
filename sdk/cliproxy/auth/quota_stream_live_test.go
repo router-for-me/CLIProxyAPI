@@ -12,6 +12,38 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
+type streamEndRegistrationProbe struct {
+	context.Context
+	registered bool
+}
+
+func (p *streamEndRegistrationProbe) Done() <-chan struct{} {
+	p.registered = true
+	return nil
+}
+
+func TestRawStreamReceiptLeavesQuotaEndUnregistered(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: "raw-only", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &streamEndRegistrationProbe{Context: t.Context()}
+	ctx := m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(t.Context()), request, a, nil)
+	queued := logging.StampResponseHeaders()
+	newer := logging.StampResponseHeaders()
+	logging.MergeResponseHeaderBatch(ctx, nil, http.Header{"Retry-After": {"5"}}, newer)
+	logging.MergeResponseHeaderBatch(ctx, nil, http.Header{"Retry-After": {"326"}}, queued)
+	current, _ := m.GetByID(a.ID)
+	if request.registered || current.RateLimitReading.Headers["retry-after"] != "5" || !current.RateLimitReading.ObservedAt.Equal(newer.At) {
+		t.Fatal("a later-delivered raw-only receipt must preserve the newer reading and leave quota response end unregistered")
+	}
+	logging.SetResponseHeaders(ctx, nil)
+	if !request.registered {
+		t.Fatal("an empty transport header snapshot must still register response end")
+	}
+}
+
 func TestStreamQuotaVisibleBeforeCompletion(t *testing.T) {
 	for _, provider := range []string{"claude", "codex-http", "codex-websocket"} {
 		t.Run(provider, func(t *testing.T) {

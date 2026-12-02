@@ -3,13 +3,16 @@ package executor
 import (
 	"context"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -223,6 +226,41 @@ func shouldParseCodexRetryAfterHeader(statusCode int) bool {
 	default:
 		return false
 	}
+}
+
+func codexFrameHeaders(ctx context.Context, payload []byte, quota http.Header, stamp logging.ResponseHeaderStamp) http.Header {
+	batch := quota
+	switch helps.CodexResponseEventType(payload) {
+	case "error", "response.failed":
+		if raw := cliproxyauth.RateLimitHeaders(parseCodexWebsocketErrorHeaders(payload)); len(raw) != 0 {
+			batch = make(http.Header, len(quota)+len(raw))
+			maps.Copy(batch, quota)
+			for name, value := range raw {
+				batch.Set(name, value)
+			}
+		}
+	}
+	logging.MergeResponseHeaderBatch(ctx, quota, batch, stamp)
+	return batch
+}
+
+func recordCodexWebsocketFrame(ctx context.Context, cfg *config.Config, payload []byte, stamp logging.ResponseHeaderStamp) http.Header {
+	headers := codexFrameHeaders(ctx, payload, helps.ParseCodexQuotaEventHeaders(payload), stamp)
+	helps.AppendAPIWebsocketResponse(ctx, cfg, payload)
+	return headers
+}
+
+func codexSSEFailureContext(ctx context.Context, payload []byte) context.Context {
+	return codexUsageContext(ctx, codexFrameHeaders(ctx, payload, nil, logging.ResponseHeaderStamp{}))
+}
+
+// codexUsageContext snapshots the initial attempt for usage and leaves connection observers attached to the socket.
+func codexUsageContext(ctx context.Context, headers http.Header) context.Context {
+	initial := logging.GetResponseHeaders(ctx)
+	ctx = logging.WithFreshResponseHeadersHolder(logging.WithResponseHeadersReceiptObserver(ctx, nil))
+	logging.SetResponseHeaders(ctx, initial)
+	logging.MergeResponseHeaders(ctx, headers)
+	return ctx
 }
 
 func parseCodexWebsocketErrorHeaders(payload []byte) http.Header {

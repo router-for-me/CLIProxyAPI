@@ -230,6 +230,9 @@ func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
 	err := m.persist(ctx, saved)
 	m.mu.Lock()
 	mergeAuthSaveDelta(auth, before, saved, true)
+	if len(auth.RateLimitReading.Headers) != 0 && !sameRateLimitCredential(before, auth) {
+		auth.RateLimitReading = RateLimitReading{}
+	}
 	return err
 }
 
@@ -244,7 +247,7 @@ func mergeAuthSaveDelta(target, before, after *Auth, preserveConcurrent bool) {
 	for i := 0; i < dst.NumField(); i++ {
 		field := dst.Type().Field(i)
 		switch field.Name {
-		case "ID", "RegistrationEpoch", "CredentialVersion", "Generation",
+		case "ID", "RegistrationEpoch", "CredentialVersion", "Generation", "RateLimitReading",
 			"RejectedAccessToken", "RejectedSIWCAccessToken",
 			"RejectedRefreshToken", "RejectedSIWCRefreshToken", "RenewalWarnedRefreshToken",
 			"RequiresSignIn", "RefreshError", "RenewalEventAt",

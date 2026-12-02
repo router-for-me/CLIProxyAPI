@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -55,6 +56,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		followupCtx = coreusage.WithHomeSelection(ctx, reusedSelection)
 		writerFollowupCtx = coreusage.WithHomeSelection(streamCtx, reusedSelection)
 	}
+	followupCtx = logging.WithResponseHeadersReceiptObserver(followupCtx, nil)
 	out := make(chan cliproxyexecutor.StreamChunk)
 	// This first frame was successfully written by ExecuteStream before handoff.
 	log.Infof("codex websockets: request forwarded session=%s auth=%s url=%s event=response.create", sess.sessionID, auth.ID, initial.wsURL)
@@ -808,10 +810,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	}()
 	go func() {
 		reporter := initialReporter
+		responseCtx := codexUsageContext(ctx, nil)
 		var terminalError error
 		finish := func(err error) {
 			terminalError = err
-			reporter.PublishFailure(ctx, err)
+			reporter.PublishFailure(responseCtx, err)
 		}
 		defer close(out)
 		defer func() {
@@ -823,7 +826,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			// Match HTTP accounting: a client cancellation is not an upstream failure.
 			if ctx.Err() == nil && terminalError != nil {
 				if firstResponse || responseActive {
-					reporter.PublishFailure(ctx, terminalError)
+					reporter.PublishFailure(responseCtx, terminalError)
 				}
 				// pending owns creates already handed to the socket, including partial
 				// writes. Unsent queued input is not a provider attempt.
@@ -837,7 +840,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					abandoned := helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					abandoned.ObserveUpstreamTransport("websocket")
 					abandoned.SetTranslatedReasoningEffort(prepared.clientBody, prepared.to.String())
-					abandoned.PublishFailure(ctx, terminalError)
+					abandoned.PublishFailure(logging.WithFreshResponseHeadersHolder(followupCtx), terminalError)
 				}
 			}
 			sess.clearActive(conn, readCh)
@@ -856,7 +859,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		// A business rejection followed by EOF with nothing outstanding stays terminal.
 		terminalBusinessRejection := false
 		for {
-			kind, payload, errRead := readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
+			frame, errRead := readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
+			kind, payload := frame.msgType, frame.payload
 			if errRead != nil {
 				terminalError = errRead
 				preserveClassification := false
@@ -1017,6 +1021,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if !wasFirstResponse {
+					responseCtx = logging.WithFreshResponseHeadersHolder(followupCtx)
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.ObserveUpstreamTransport("websocket")
 					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
@@ -1025,8 +1030,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				outputItems = make(map[int64][]byte)
 				outputFallback = nil
 			}
-			observeCodexTokenEvent(reporter, payload)
-			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
+			frameHeaders := recordCodexWebsocketFrame(ctx, e.cfg, payload, frame.stamp)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			// Steering acknowledgements, pending notifications and failures are opaque:
 			// preserve their IDs, input, sequence numbers and event types byte-for-byte.
@@ -1071,6 +1075,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			metadataMu.Lock()
 			isInitialResponse := firstResponse
 			metadataMu.Unlock()
+			var credentialFailure error
 			if !isInitialResponse && (eventType == "error" || eventType == "response.failed") {
 				var credentialErr error
 				if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
@@ -1083,14 +1088,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// Account health is independent of which queued request failed.
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
-					finish(credentialErr)
-					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
-						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
-					}
-					return
+					credentialFailure = credentialErr
 				}
 			}
-			eventPrepared, eventReporter := current, reporter
+			eventPrepared, eventReporter, eventCtx := current, reporter, responseCtx
 			if !isInitialResponse && (eventType == "response.failed" || eventType == "error") {
 				failedID := ojson.GetBytesNoCopy(payload, "response.id").String()
 				if failedID == "" {
@@ -1105,6 +1106,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if len(pending) > 0 && !currentFailure && !ambiguous {
 					eventPrepared, pending = pending[0], pending[1:]
 					delete(attemptedCreates, eventPrepared)
+					eventCtx = logging.WithFreshResponseHeadersHolder(followupCtx)
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					eventReporter.ObserveUpstreamTransport("websocket")
 					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
@@ -1116,6 +1118,19 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				metadataMu.Unlock()
 				wakeWriter()
+				eventReporter.SetUpstreamID(failedID)
+				if credentialFailure != nil {
+					if !ambiguous {
+						observeCodexTokenEvent(eventReporter, payload)
+						logging.MergeResponseHeaders(eventCtx, frameHeaders)
+						eventReporter.PublishFailure(eventCtx, credentialFailure)
+					}
+					finish(credentialFailure)
+					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+						send(cliproxyexecutor.StreamChunk{Err: credentialFailure})
+					}
+					return
+				}
 				if ambiguous {
 					// Without a response ID, assigning this failure could corrupt
 					// either request. Preserve the event and fail the socket without
@@ -1128,6 +1143,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return
 				}
 			}
+			observeCodexTokenEvent(eventReporter, payload)
+			logging.MergeResponseHeaders(eventCtx, frameHeaders)
 			restoreMultiAgent := !eventPrepared.multiAgentV2Conflict && (eventPrepared.optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgent)
 			// Parse and invalidate replay for every rejected request, using the
@@ -1144,7 +1161,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if replayErr != nil {
 				terminalError = replayErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_clear_error", replayErr)
-				eventReporter.PublishFailure(ctx, replayErr)
+				eventReporter.PublishFailure(eventCtx, replayErr)
 				send(cliproxyexecutor.StreamChunk{Err: replayErr})
 				return
 			}
@@ -1152,7 +1169,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				var status interface{ StatusCode() int }
 				terminalBusinessRejection = errors.As(terminalErr, &status) && status.StatusCode() == http.StatusBadRequest
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", terminalErr)
-				eventReporter.PublishFailure(ctx, terminalErr)
+				eventReporter.PublishFailure(eventCtx, terminalErr)
 				if isInitialResponse {
 					terminalError = terminalErr
 					send(cliproxyexecutor.StreamChunk{Err: terminalErr})
@@ -1198,11 +1215,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					cacheCodexReasoningReplayFromCompleted(current.replayScope, payload)
 				}
 				if detail, ok := helps.ParseCodexUsageWithOutputItems(payload, outputItems, outputFallback); ok {
-					reporter.Publish(ctx, detail)
+					reporter.Publish(responseCtx, detail)
 				} else {
-					reporter.EnsurePublished(ctx)
+					reporter.EnsurePublished(responseCtx)
 				}
-				publishCodexImageToolUsageWithOutputItems(ctx, reporter, current.clientBody, payload, outputItems, outputFallback)
+				publishCodexImageToolUsageWithOutputItems(responseCtx, reporter, current.clientBody, payload, outputItems, outputFallback)
 				if e.duplexStateObserver != nil {
 					e.duplexStateObserver("terminal_pending", false)
 				}

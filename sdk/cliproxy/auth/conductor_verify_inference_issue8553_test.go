@@ -358,7 +358,7 @@ func TestVerifyInference_RacingNewerCooldownOrDisableNotSuperseded_Issue8553(t *
 		}
 	})
 
-	t.Run("cross-model racing newer credential_quota for unseen verify model keeps cooldown", func(t *testing.T) {
+	t.Run("fallback keeps a newer cross-model credential_quota", func(t *testing.T) {
 		ctx := WithSkipPersist(context.Background())
 		m := NewManager(nil, &RoundRobinSelector{}, nil)
 		exec := &issue7737VerifyExecutor{id: "claude"}
@@ -383,7 +383,7 @@ func TestVerifyInference_RacingNewerCooldownOrDisableNotSuperseded_Issue8553(t *
 				CredentialScope: true,
 				ExecutionSeq:    m.nextExecutionSeq(),
 			})
-			return &cliproxyexecutor.StreamResult{Chunks: issue7737CompletedStream()}, nil
+			return nil, &Error{Code: "not_implemented", HTTPStatus: http.StatusNotImplemented}
 		}
 
 		updated, errVerify := m.VerifyInference(ctx, authID, "claude-model-a")

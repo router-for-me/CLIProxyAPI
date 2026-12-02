@@ -96,7 +96,8 @@ type Auth struct {
 	// Metadata stores runtime mutable provider state (e.g. tokens, cookies).
 	Metadata map[string]any `json:"metadata,omitempty"`
 	// Quota captures recent quota information for load balancers.
-	Quota QuotaState `json:"quota"`
+	Quota            QuotaState       `json:"quota"`
+	RateLimitReading RateLimitReading `json:"-"`
 	// LastError stores the last failure encountered while executing or refreshing.
 	LastError *Error `json:"last_error,omitempty"`
 	// CreatedAt is the creation timestamp in UTC.
@@ -386,6 +387,13 @@ type QuotaState struct {
 	cooldownEvaluated bool
 }
 
+// RateLimitReading is the last incoming batch containing raw rate limits for this credential.
+type RateLimitReading struct {
+	Headers    map[string]string
+	ObservedAt time.Time
+	sequence   uint64
+}
+
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
@@ -539,6 +547,7 @@ func (a *Auth) Clone() *Auth {
 	}
 	copyAuth := *a
 	copyAuth.Quota = a.Quota.Clone()
+	copyAuth.RateLimitReading.Headers = cloneSignals(a.RateLimitReading.Headers)
 	if a.LastError != nil {
 		copyAuth.LastError = a.LastError.Clone()
 	}

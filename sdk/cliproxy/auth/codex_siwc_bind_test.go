@@ -71,6 +71,9 @@ func TestBindCodexSIWCPreservesLatestDiskAndRebinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, access := range []string{"bound", "rebound"} {
+		m.mu.Lock()
+		m.auths[base.ID].RateLimitReading = RateLimitReading{Headers: map[string]string{"retry-after": "2"}, ObservedAt: time.Now()}
+		m.mu.Unlock()
 		got, err := m.BindCodexSIWC(context.Background(), base.ID, base.RegistrationEpoch, "account", bindingTokens(access))
 		if err != nil {
 			t.Fatal(err)
@@ -87,6 +90,9 @@ func TestBindCodexSIWCPreservesLatestDiskAndRebinds(t *testing.T) {
 		}
 		if got.CredentialVersion <= base.CredentialVersion || got.Generation <= base.Generation {
 			t.Fatal("binding did not advance versions")
+		}
+		if len(got.RateLimitReading.Headers) != 0 || !got.RateLimitReading.ObservedAt.IsZero() {
+			t.Fatal("binding retained the previous credential's headers")
 		}
 		raw, _ := os.ReadFile(path)
 		if !strings.Contains(string(raw), "9007199254740993") {

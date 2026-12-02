@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -32,7 +33,7 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			activeFailure, ambiguous := scenario.activeFailure, scenario.ambiguous
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				c, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"X-Ratelimit-Limit-Requests": {"100"}})
 				if err != nil {
 					t.Error(err)
 					return
@@ -48,7 +49,10 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 					return ojson.GetBytes(p, "prompt_cache_key").String()
 				}
 				write := func(kind, id, key string) {
-					p := fmt.Sprintf(`{"type":%q,"response":{"id":%q,"prompt_cache_key":%q,"output":[],"error":{"type":"invalid_request_error","message":"rejected"}}}`, kind, id, key)
+					p := fmt.Sprintf(`{"type":%q,"response":{"id":%q,"prompt_cache_key":%q,"output":[],"error":{"type":"invalid_request_error","message":"rejected","headers":{"Retry-After":"326"}}}}`, kind, id, key)
+					if kind == "response.failed" && !activeFailure {
+						p = fmt.Sprintf(`{"type":"error","status":400,"response_id":%q,"headers":{"Retry-After":"326"},"response":{"id":%q,"prompt_cache_key":%q},"error":{"type":"invalid_request_error","message":"rejected"}}`, id, id, key)
+					}
 					if e := c.WriteMessage(websocket.TextMessage, []byte(p)); e != nil {
 						t.Error(e)
 					}
@@ -85,7 +89,8 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			request := func(key string) []byte {
 				return []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","prompt_cache_key":%q,"input":[]}`, key))
 			}
-			result, err := exec.ExecuteStream(ctx, credential, core.Request{Model: "gpt-6-astra", Payload: request("first-key")}, core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}})
+			capture := registerIssue8223UsageCapture(t, credential.ID)
+			result, err := exec.ExecuteStream(logging.WithResponseHeadersHolder(ctx), credential, core.Request{Model: "gpt-6-astra", Payload: request("first-key")}, core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,6 +106,17 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 				}
 				kind := ojson.GetBytes(chunk.Payload, "type").String()
 				id := ojson.GetBytes(chunk.Payload, "response.id").String()
+				if !ambiguous && (kind == "error" || kind == "response.failed" || kind == "response.completed") {
+					rec := waitIssue8223UsageRecord(t, capture)
+					wantHandshake := map[string]string{"first": "100"}[id]
+					wantRetry := map[string]string{"error": "326", "response.failed": "326"}[kind]
+					if h := rec.ResponseHeaders; h.Get("X-Ratelimit-Limit-Requests") != wantHandshake || h.Get("Retry-After") != wantRetry {
+						t.Errorf("%s %s handshake/retry = %q/%q, want %q/%q", kind, id, h.Get("X-Ratelimit-Limit-Requests"), h.Get("Retry-After"), wantHandshake, wantRetry)
+					}
+					if rec.UpstreamID != id {
+						t.Errorf("%s recorded upstream ID %q, want %q", kind, rec.UpstreamID, id)
+					}
+				}
 				if !sent && id == "first" && ((activeFailure && kind == "response.created") || (!activeFailure && kind == "response.completed")) {
 					sent = true
 					if !activeFailure {
@@ -108,7 +124,7 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 					}
 					input <- core.WebsocketInput{Payload: request("good-key")}
 				}
-				if kind == "response.failed" {
+				if kind == "error" || kind == "response.failed" {
 					failed = true
 					if ambiguous {
 						continue

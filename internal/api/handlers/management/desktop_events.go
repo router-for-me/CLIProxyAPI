@@ -47,6 +47,7 @@ type desktopRequestEvent struct {
 	Stream                  bool                       `json:"stream"`
 	Failed                  bool                       `json:"failed"`
 	StatusCode              int                        `json:"status_code,omitempty"`
+	RateLimitHeaders        map[string]string          `json:"rate_limit_headers,omitempty"`
 	Error                   string                     `json:"error,omitempty"`
 	LatencyMs               int64                      `json:"latency_ms"`
 	TTFTMs                  int64                      `json:"ttft_ms,omitempty"`
@@ -120,7 +121,8 @@ func desktopEventFromRecord(record coreusage.Record) desktopRequestEvent {
 		SessionKind:         record.SessionKind,
 		DownstreamTransport: record.DownstreamTransport, UpstreamTransport: record.UpstreamTransport, TransportFallbackReason: record.TransportFallbackReason,
 		Stream: record.Stream, Failed: record.Failed, StatusCode: record.StatusCode,
-		LatencyMs: record.Latency.Milliseconds(), TTFTMs: record.TTFT.Milliseconds(),
+		RateLimitHeaders: coreauth.RateLimitHeaders(record.ResponseHeaders),
+		LatencyMs:        record.Latency.Milliseconds(), TTFTMs: record.TTFT.Milliseconds(),
 		InputTokens: record.Detail.InputTokens, Output: record.Detail.OutputTokens, Cached: record.Detail.CachedTokens,
 		CacheWrite:      record.Detail.CacheCreationTokens,
 		RequestSettings: record.RequestSettings, Purpose: record.Purpose,

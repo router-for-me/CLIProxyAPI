@@ -886,6 +886,12 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
 	}
+	// A store can adopt a newer credential while merging a save.
+	if existing.RegistrationEpoch == auth.RegistrationEpoch && sameRateLimitCredential(existing, auth) {
+		auth.RateLimitReading = existing.RateLimitReading
+	} else {
+		auth.RateLimitReading = RateLimitReading{}
+	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone

@@ -1942,7 +1942,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		responseHeaders, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -2646,15 +2646,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.UpdatedAt = now
 
 		if !result.SkipQuotaObservation {
-			// Stamp the headers' arrival, not the result: a stream that ends after a newer 429 must not
-			// replace that 429's snapshot with its own older one.
-			observedAt := internallogging.GetResponseHeadersReceivedAt(ctx)
-			if observedAt.IsZero() {
-				observedAt = now
-			}
-			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, observedAt)
+			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, receivedAt)
 			if modelState != nil {
-				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, observedAt)
+				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, receivedAt)
 			}
 		}
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -360,6 +361,36 @@ func TestIssue7600CodexWebsocketsExecuteStreamPreservesOverloadRetryAfter(t *tes
 	}
 }
 
+func TestCodexStreamErrorFrameUsageHeaders(t *testing.T) {
+	sse := codexSSEServer(issue7600CapturedOverload326)
+	defer sse.Close()
+	ws := codexWebsocketServer(t, issue7600CapturedOverload326)
+	defer ws.Close()
+	capture := registerIssue8223UsageCapture(t, t.Name())
+	req, opts := codexTestRequest()
+	for _, buffering := range []bool{false, true} {
+		cfg := codexBufferingConfig(buffering)
+		for server, exec := range map[*httptest.Server]issue6258StreamExecutor{sse: NewCodexExecutor(cfg), ws: NewCodexWebsocketsExecutor(cfg)} {
+			auth := codexTestAuth(server.URL)
+			auth.ID = t.Name()
+			result, _ := exec.ExecuteStream(logging.WithResponseHeadersHolder(context.Background()), auth, req, opts)
+			if result != nil {
+				drainChunks(result)
+			}
+			if rec := waitIssue8223UsageRecord(t, capture); !rec.Failed || rec.ResponseHeaders.Get("Retry-After") != "326" || rec.ResponseHeaders.Get("Retry-After-Ms") != "" {
+				t.Errorf("%T buffering=%t Retry-After=%q Retry-After-Ms=%q", exec, buffering, rec.ResponseHeaders.Get("Retry-After"), rec.ResponseHeaders.Get("Retry-After-Ms"))
+			}
+		}
+	}
+	auth := codexTestAuth(sse.URL)
+	auth.ID = t.Name()
+	opts.Stream = false
+	_, _ = NewCodexExecutor(&config.Config{}).Execute(logging.WithResponseHeadersHolder(t.Context()), auth, req, opts)
+	if rec := waitIssue8223UsageRecord(t, capture); !rec.Failed || rec.ResponseHeaders.Get("Retry-After") != "326" {
+		t.Errorf("nonstreaming SSE Retry-After=%q", rec.ResponseHeaders.Get("Retry-After"))
+	}
+}
+
 func TestIssue7600CodexSSEBootstrapConflictingHeadersPreservesTopLevelRetryAfter(t *testing.T) {
 	conflicting := `{"type":"error","headers":{"retry-after":"326"},"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"1"}},"sequence_number":3}`
 	server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, conflicting)
@@ -448,6 +479,12 @@ func TestIssue7600ManagerAppliesNestedOverloadCooldownInsteadOf60sFallback(t *te
 	updated, ok := manager.GetByID(auth.ID)
 	if !ok || updated == nil {
 		t.Fatal("expected auth to remain registered")
+	}
+	if got := updated.RateLimitReading.Headers["retry-after"]; got != "326" || updated.RateLimitReading.ObservedAt.Before(before) {
+		t.Errorf("credential Retry-After = %q, received during attempt = %t", got, !updated.RateLimitReading.ObservedAt.Before(before))
+	}
+	if got := updated.Quota.Signals["retry-after"]; got != "" {
+		t.Errorf("normalized Retry-After = %q", got)
 	}
 	state := updated.ModelStates[model]
 	if state == nil || !state.Unavailable {

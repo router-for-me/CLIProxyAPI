@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestQuotaStateObserveResponseHeadersKeepsProviderScopedSignals(t *testing.T) {
@@ -165,6 +168,232 @@ func TestCooldownEqualityIgnoresObservationSignals(t *testing.T) {
 	}
 	if !cooldownQuotaEqual(base, observed) {
 		t.Fatal("observation-only quota signals changed cooldown equality")
+	}
+}
+
+// Deliver the late frame between separate holder lookups during result processing.
+type lateHeaderContext struct {
+	context.Context
+	reads int
+}
+
+func (c *lateHeaderContext) Value(key any) any {
+	v := c.Context.Value(key)
+	if v != nil {
+		c.reads++
+		if c.reads == 2 {
+			internallogging.MergeResponseHeaders(c.Context, http.Header{"X-Codex-Primary-Used-Percent": {"60"}})
+		}
+	}
+	return v
+}
+
+func TestQuotaReceiptDuringFirstByteTimeout(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: "late-headers", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := internallogging.WithFreshResponseHeadersHolder(context.Background())
+	internallogging.SetResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"50"}})
+	at := internallogging.GetResponseHeadersReceivedAt(ctx)
+	m.MarkResult(&lateHeaderContext{Context: ctx}, Result{AuthID: a.ID, Provider: a.Provider, Model: "model", Error: newFirstByteTimeoutError(time.Second)})
+	got, _ := m.GetByID(a.ID)
+	for _, q := range []QuotaState{got.Quota, got.ModelStates["model"].Quota} {
+		if q.Signals["X-Codex-Primary-Used-Percent"] != "50" || !q.ObservedAt.Equal(at) {
+			t.Fatalf("completion lost the initial receipt: %+v", q)
+		}
+	}
+}
+
+func TestQuotaReceiptInterleavedCodexStreams(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: "codex-streams", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(remaining string) context.Context {
+		ctx := m.observeStreamQuota(internallogging.WithFreshResponseHeadersHolder(t.Context()), t.Context(), a, nil)
+		internallogging.SetResponseHeaders(ctx, http.Header{"X-Ratelimit-Remaining-Requests": {remaining}})
+		return ctx
+	}
+	first := start("50")
+	firstAt := internallogging.GetResponseHeadersReceivedAt(first)
+	secondAt := internallogging.GetResponseHeadersReceivedAt(start("0"))
+	internallogging.MergeResponseHeaders(first, http.Header{"X-Codex-Primary-Used-Percent": {"80"}})
+	check := func() {
+		t.Helper()
+		got, _ := m.GetByID(a.ID)
+		if got.RateLimitReading.Headers["x-ratelimit-remaining-requests"] != "0" || !got.RateLimitReading.ObservedAt.Equal(secondAt) {
+			t.Fatalf("raw %v at %s, first %s, second %s, frame %s", got.RateLimitReading.Headers, got.RateLimitReading.ObservedAt, firstAt, secondAt, internallogging.GetResponseHeadersReceivedAt(first))
+		}
+	}
+	check()
+	m.MarkResult(first, Result{AuthID: a.ID, Provider: a.Provider, Success: true})
+	check()
+	if got := internallogging.GetResponseHeaders(first).Get("X-Ratelimit-Remaining-Requests"); got != "50" {
+		t.Fatalf("first attempt header = %q", got)
+	}
+}
+
+func TestQuotaReceiptCompactError(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	const id, model = "compact-receipt", "compact-model"
+	registerIssue7732Auth(t, m, id, "codex", "initial", model)
+	var received time.Time
+	exec := &issue6865Executor{id: "codex", nextToken: "renewed"}
+	exec.executeFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+		if len(internallogging.GetResponseHeaders(ctx)) != 0 {
+			t.Fatal("attempt inherited headers")
+		}
+		status, delay := http.StatusUnauthorized, "1"
+		if authAccessToken(auth) == exec.nextToken {
+			status, delay = http.StatusBadRequest, "3"
+		}
+		internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {delay}})
+		received = internallogging.GetResponseHeadersReceivedAt(ctx)
+		got, _ := m.GetByID(id)
+		if got.RateLimitReading.Headers["retry-after"] != delay || !got.RateLimitReading.ObservedAt.Equal(received) {
+			t.Error("raw headers missing at receipt")
+		}
+		return cliproxyexecutor.Response{}, compactTestStatusError{code: status, msg: http.StatusText(status)}
+	}
+	countCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	exec.countFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+		internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"9"}})
+		cancel()
+		retry := time.Second
+		return cliproxyexecutor.Response{}, customStatusError{code: http.StatusTooManyRequests, msg: "count limited", retryAfter: &retry}
+	}
+	m.RegisterExecutor(exec)
+	req := cliproxyexecutor.Request{Model: model}
+	if _, err := m.Execute(t.Context(), []string{"codex"}, req, cliproxyexecutor.Options{Alt: "responses/compact"}); statusCodeFromError(err) != http.StatusBadRequest {
+		t.Fatalf("compact error = %v", err)
+	}
+	got, _ := m.GetByID(id)
+	if got.RateLimitReading.Headers["retry-after"] != "3" || !got.RateLimitReading.ObservedAt.Equal(received) || got.Unavailable || !got.Quota.ObservedAt.IsZero() || !got.Quota.ResponseEndedAt.IsZero() {
+		t.Fatalf("unexpected compact/count state: %+v", got.Quota)
+	}
+	if _, err := m.ExecuteCount(countCtx, []string{"codex"}, req, cliproxyexecutor.Options{}); err != context.Canceled {
+		t.Fatalf("count error = %v", err)
+	}
+	got, _ = m.GetByID(id)
+	if got.RateLimitReading.Headers["retry-after"] != "3" || !got.RateLimitReading.ObservedAt.Equal(received) {
+		t.Fatal("canceled count replaced the model attempt's raw receipt")
+	}
+	exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+		internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"5"}})
+		got, _ := m.GetByID(id)
+		if got.RateLimitReading.Headers["retry-after"] != "5" {
+			t.Error("verification stream receipt was not recorded")
+		}
+		return nil, compactTestStatusError{code: http.StatusNotImplemented, msg: "stream unsupported"}
+	}
+	verified, err := m.VerifyInference(t.Context(), id, model)
+	if statusCodeFromError(err) != http.StatusBadRequest || verified.RateLimitReading.Headers["retry-after"] != "3" {
+		t.Fatalf("verification fallback did not report its rate limit: %v", err)
+	}
+}
+
+func TestQuotaReceiptCredentialUpdates(t *testing.T) {
+	for _, kind := range []string{"config priority", "OAuth file replacement", "OAuth refresh", "Codex disk renewal", "Codex replacement during save", "Codex replacement during completion"} {
+		t.Run(kind, func(t *testing.T) {
+			diskUpdate := strings.HasPrefix(kind, "Codex ")
+			m := NewManager(nil, nil, nil)
+			a := &Auth{ID: "config-key", Provider: "named", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey, AttributeAPIKey: "test"}}
+			path := filepath.Join(t.TempDir(), "claude.json")
+			if diskUpdate {
+				a = &Auth{ID: "disk-grant", Provider: "codex", Metadata: map[string]any{"access_token": "test-access", "refresh_token": "initial"}}
+			} else if kind != "config priority" {
+				a = reloginSnapshot(t, path, "initial", time.Now())
+			}
+			base, err := m.Register(t.Context(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := m.observeStreamQuota(internallogging.WithFreshResponseHeadersHolder(t.Context()), t.Context(), base, nil)
+			internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"2"}})
+			at := internallogging.GetResponseHeadersReceivedAt(ctx)
+			next := base.Clone()
+			switch kind {
+			case "config priority":
+				next.Attributes["priority"] = "10"
+			case "OAuth file replacement":
+				next = reloginSnapshot(t, path, "replacement", time.Now())
+			case "OAuth refresh":
+				next.Metadata["access_token"] = "refreshed"
+			case "Codex disk renewal", "Codex replacement during save", "Codex replacement during completion":
+				disk := map[string]any{"access_token": "replacement-access", "refresh_token": "disk-grant"}
+				next.Metadata["refresh_token"] = disk["refresh_token"]
+				next.Metadata["access_token"] = "renewed-access"
+				if strings.HasPrefix(kind, "Codex replacement") {
+					m.SetStore(&simpleCodexDiskStore{path: path})
+					if err := codex.WriteJSONFileAtomic(path, disk); err != nil {
+						t.Fatal(err)
+					}
+					disk = base.Metadata
+				}
+				next.CodexRefreshPatch = codex.NewCredentialRefreshPatchWithDiskBaseline(base.Metadata, disk, next.Metadata, true, false)
+			}
+			if kind == "Codex replacement during completion" {
+				m.MarkResult(ctx, Result{AuthID: base.ID, Provider: base.Provider, Success: true})
+				next, _ = m.GetByID(base.ID)
+			} else if kind == "OAuth refresh" || diskUpdate {
+				next, err = m.UpdateRefreshedAuth(t.Context(), base, next)
+			} else {
+				next, err = m.Update(t.Context(), next)
+			}
+			if err != nil || next == nil {
+				t.Fatalf("update: %v", err)
+			}
+			if strings.HasPrefix(kind, "Codex replacement") && authAccessToken(next) != "replacement-access" {
+				t.Fatal("save did not adopt the disk credential")
+			}
+			if kind != "config priority" {
+				if len(next.RateLimitReading.Headers) != 0 || !next.RateLimitReading.ObservedAt.IsZero() {
+					t.Error("replacement inherited previous credential's receipt")
+				}
+				internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"8"}})
+				m.MarkResult(ctx, Result{AuthID: base.ID, Provider: base.Provider, AccessToken: authAccessToken(base), CredentialVersion: base.CredentialVersion, RegistrationEpoch: base.RegistrationEpoch, Success: true})
+				got, _ := m.GetByID(base.ID)
+				if len(got.RateLimitReading.Headers) != 0 {
+					t.Fatal("old attempt wrote raw limits after replacement")
+				}
+			} else if next.RateLimitReading.Headers["retry-after"] != "2" || !next.RateLimitReading.ObservedAt.Equal(at) {
+				t.Fatal("credential update discarded its latest receipt")
+			}
+		})
+	}
+}
+
+func TestNamedAPIKeyStreamRateLimitObservation(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: "custom", Provider: "named", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := m.observeStreamQuota(internallogging.WithFreshResponseHeadersHolder(t.Context()), t.Context(), a, nil)
+	internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"1"}})
+	received := internallogging.GetResponseHeadersReceivedAt(ctx)
+	got, _ := m.GetByID(a.ID)
+	if got.RateLimitReading.Headers["retry-after"] != "1" || !got.RateLimitReading.ObservedAt.Equal(received) || !got.Quota.ObservedAt.IsZero() {
+		t.Fatalf("stream receipt = %+v", got.Quota)
+	}
+	got.RateLimitReading.Headers["retry-after"] = "changed"
+	independent, _ := m.GetByID(a.ID)
+	independent.observeRateLimitHeaders(internallogging.ResponseHeadersReceipt{Batch: http.Header{"Retry-After": {"old"}}, ReceivedAt: received.Add(-time.Second)})
+	if independent.RateLimitReading.Headers["retry-after"] != "1" {
+		t.Fatalf("cloning or an older receipt changed the reading: %+v", independent.Quota)
+	}
+	original := internallogging.ResponseHeadersReceipt{Batch: internallogging.GetResponseHeaders(ctx), ReceivedAt: received, Sequence: independent.RateLimitReading.sequence}
+	receipt := original
+	receipt.Batch = http.Header{"X-Ratelimit-Remaining-Requests": {"0"}}
+	receipt.Sequence++ // A later batch in the same clock tick.
+	independent.observeRateLimitHeaders(receipt)
+	independent.observeRateLimitHeaders(original)
+	if len(independent.RateLimitReading.Headers) != 1 || independent.RateLimitReading.Headers["x-ratelimit-remaining-requests"] != "0" {
+		t.Fatalf("equal-time receipts out of order: %+v", independent.RateLimitReading)
 	}
 }
 

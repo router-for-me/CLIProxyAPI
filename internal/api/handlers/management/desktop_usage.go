@@ -368,6 +368,10 @@ func (h *Handler) usageWindowsPayloadForManager(now time.Time, manager *coreauth
 			credential["cooldown_until"] = until.UTC()
 		}
 		credential["observed_at"] = nil
+		if len(auth.RateLimitReading.Headers) > 0 {
+			credential["rate_limit_headers"] = auth.RateLimitReading.Headers
+			credential["rate_limit_headers_observed_at"] = auth.RateLimitReading.ObservedAt.UTC()
+		}
 		if observedAt := latestQuotaSnapshot(auth.Quota); !observedAt.IsZero() {
 			credential["observed_at"] = observedAt.UTC()
 		}

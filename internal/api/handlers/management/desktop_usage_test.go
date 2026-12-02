@@ -16,8 +16,11 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/resetcredits"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type desktopUsageResponse struct {
@@ -39,7 +42,10 @@ type desktopUsageResponse struct {
 			Success int64  `json:"success"`
 			Failed  int64  `json:"failed"`
 		} `json:"api_key"`
-		Plan *struct {
+
+		RateHeaders  map[string]string `json:"rate_limit_headers"`
+		RateObserved *time.Time        `json:"rate_limit_headers_observed_at"`
+		Plan         *struct {
 			Label      string   `json:"label"`
 			Multiplier *float64 `json:"multiplier"`
 		} `json:"plan"`
@@ -167,6 +173,65 @@ func TestGetUsageWindowsShapeAndNextPick(t *testing.T) {
 	}
 	if !picks["codex-a"] {
 		t.Fatalf("sole available codex credential should be next pick: %v", picks)
+	}
+}
+
+type usageHeadersExecutor struct {
+	refreshRecordExecutor
+	headers    http.Header
+	receivedAt time.Time
+	err        error
+}
+
+func (e *usageHeadersExecutor) Execute(ctx context.Context, _ *coreauth.Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	logging.SetResponseHeaders(ctx, e.headers)
+	e.receivedAt = logging.GetResponseHeadersReceivedAt(ctx)
+	return cliproxyexecutor.Response{}, e.err
+}
+
+func TestGetUsageWindowsRateLimitHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		provider, header, value string
+		attrs                   map[string]string
+	}{
+		{"custom-route", "X-RateLimit-Reset-Requests", "6m0s", map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindAPIKey}},
+		{"claude", "Anthropic-Ratelimit-Unified-Fallback-Percentage", "0.20", map[string]string{"runtime_only": "true"}},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			h := newDesktopUsageHandler(t, "round-robin")
+			const id = "rate-header-credential"
+			registerAuthForLookupTest(t, h.authManager, &coreauth.Auth{ID: id, Provider: tc.provider, Attributes: tc.attrs})
+			const model = "usage-header-model"
+			registry.GetGlobalRegistry().RegisterClient(id, tc.provider, []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			exec := &usageHeadersExecutor{refreshRecordExecutor: refreshRecordExecutor{provider: tc.provider}, headers: http.Header{tc.header: {tc.value}, "Authorization": {"private"}}, err: statusError{http.StatusBadRequest}}
+			h.authManager.RegisterExecutor(exec)
+			req := cliproxyexecutor.Request{Model: model}
+			if _, err := h.authManager.Execute(t.Context(), []string{tc.provider}, req, cliproxyexecutor.Options{Alt: "responses/compact"}); err == nil {
+				t.Fatal("expected compact error")
+			}
+			received := exec.receivedAt
+			// A later response can report subscription status without a rate-limit reading.
+			exec.headers, exec.err = http.Header{"Anthropic-Ratelimit-Unified-Status": {"allowed"}}, nil
+			if _, err := h.authManager.Execute(t.Context(), []string{tc.provider}, req, cliproxyexecutor.Options{}); err != nil {
+				t.Fatal(err)
+			}
+			payload := decodeDesktopUsage(t, serveDesktop(t, h.GetUsageWindows, http.MethodGet, "", "127.0.0.1:1"))
+			for _, credential := range payload.Credentials {
+				if credential.ID != id {
+					if credential.RateHeaders != nil || credential.RateObserved != nil {
+						t.Fatalf("reading attributed to %s", credential.ID)
+					}
+					continue
+				}
+				want := map[string]string{strings.ToLower(tc.header): tc.value}
+				if !maps.Equal(credential.RateHeaders, want) || credential.RateObserved == nil || !credential.RateObserved.Equal(received) || len(credential.Windows) != 0 {
+					t.Fatalf("headers=%v observed=%v windows=%v, want %v at %v without windows", credential.RateHeaders, credential.RateObserved, credential.Windows, want, received)
+				}
+				return
+			}
+			t.Fatalf("missing credential %s", id)
+		})
 	}
 }
 

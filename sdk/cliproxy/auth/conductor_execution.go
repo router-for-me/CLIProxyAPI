@@ -1423,7 +1423,10 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			var preRefreshExecErr error
-			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
+			execute := func() (cliproxyexecutor.Response, error) {
+				return executor.Execute(m.observeAttemptHeaders(execCtx, nil, auth, execOpts.Headers), auth, execReq, execOpts)
+			}
+			resp, errExec := execute()
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			durationExec := time.Since(startExec)
@@ -1443,7 +1446,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
-					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+					resp, errExec = execute()
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					durationRetry := time.Since(startRetry)
@@ -4201,7 +4204,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		}
 	}
 	verifyRefreshCtx := func(base context.Context) context.Context {
-		return m.withExecutionAuthRefresh(base, executionAuthRefreshOptions{
+		ctx := m.withExecutionAuthRefresh(base, executionAuthRefreshOptions{
 			expectedEpoch:   regEpoch,
 			expectedVersion: &credVersion,
 			onAuthUpdated: func(updated *Auth) {
@@ -4210,6 +4213,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				}
 			},
 		})
+		return m.observeAttemptHeaders(ctx, nil, auth, opts.Headers)
 	}
 
 	for {
@@ -4231,6 +4235,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 			rerr := resultErrorFromError(errStream)
 			if rerr != nil && rerr.HTTPStatus == http.StatusNotImplemented {
 				opts.Stream = false
+				execCtx = m.newUpstreamAttemptContext(execCtx)
 				for {
 					activeVerifyAuth.Store(auth)
 					resp, errExec := executor.Execute(verifyRefreshCtx(execCtx), auth, req, opts)
