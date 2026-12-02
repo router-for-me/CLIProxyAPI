@@ -1781,6 +1781,11 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CanonicalizesUnchanged
 			checkDrop: "extra_content.google.thought_signature",
 		},
 		{
+			name:      "extra_content.google.thoughtSignature",
+			partJSON:  `{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"` + canonicalSig + `"}}}`,
+			checkDrop: "extra_content.google.thoughtSignature",
+		},
+		{
 			name:      "canonical thoughtSignature with extra thought_signature",
 			partJSON:  `{"text":"reasoning","thought":true,"thoughtSignature":"` + canonicalSig + `","thought_signature":"stale"}`,
 			checkDrop: "thought_signature",
@@ -1859,6 +1864,109 @@ func TestSanitizeAntigravityClaudeGeminiRequestSignatures_PrunesEmptyExtraConten
 		}
 		if got := p1.Get("extra_content.sibling").String(); got != "keep" {
 			t.Fatalf("p1 extra_content.sibling = %q, want keep; part=%s", got, p1.Raw)
+		}
+	})
+}
+
+func TestSanitizeAntigravityClaudeGeminiRequestSignatures_CamelCaseExtraContentThoughtSignature(t *testing.T) {
+	nativeSig := testAntigravityGeminiClaudeSignature(t)
+	canonicalSig, ok := signature.CompatibleAntigravityClaudeThinkingSignature(nativeSig)
+	if !ok {
+		t.Fatal("test Claude signature should be compatible with Antigravity Claude")
+	}
+
+	t.Run("strips_from_function_call_and_prunes_empty_shell", func(t *testing.T) {
+		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"functionCall":{"name":"fn","args":{}},"extra_content":{"google":{"thoughtSignature":"sig-fc"}}}]}]}}`)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
+		part := ojson.GetBytesNoCopy(output, "request.contents.1.parts.0")
+
+		if part.Get("extra_content").Exists() {
+			t.Fatalf("extra_content.google.thoughtSignature should be stripped and empty shell pruned; part=%s", part.Raw)
+		}
+		if part.Get("thoughtSignature").Exists() {
+			t.Fatalf("functionCall part should not retain thoughtSignature; part=%s", part.Raw)
+		}
+	})
+
+	t.Run("preserves_non_empty_sibling_fields_on_strip", func(t *testing.T) {
+		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"fn1","args":{}},"extra_content":{"google":{"thoughtSignature":"sig-fc","other":"keep"}}},{"text":"answer","extra_content":{"google":{"thoughtSignature":"sig-text"},"sibling":"keep"}}]}]}}`)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
+
+		p0 := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
+		if p0.Get("extra_content.google.thoughtSignature").Exists() {
+			t.Fatalf("p0 extra_content.google.thoughtSignature should be removed; part=%s", p0.Raw)
+		}
+		if got := p0.Get("extra_content.google.other").String(); got != "keep" {
+			t.Fatalf("p0 extra_content.google.other = %q, want keep; part=%s", got, p0.Raw)
+		}
+
+		p1 := ojson.GetBytesNoCopy(output, "request.contents.0.parts.1")
+		if p1.Get("extra_content.google").Exists() {
+			t.Fatalf("p1 empty extra_content.google should be pruned; part=%s", p1.Raw)
+		}
+		if got := p1.Get("extra_content.sibling").String(); got != "keep" {
+			t.Fatalf("p1 extra_content.sibling = %q, want keep; part=%s", got, p1.Raw)
+		}
+	})
+
+	t.Run("canonicalizes_thought_part_and_prunes_empty_shell", func(t *testing.T) {
+		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"` + canonicalSig + `"}}}]}]}}`)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
+		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
+
+		if got := part.Get("thoughtSignature").String(); got != canonicalSig {
+			t.Fatalf("thoughtSignature = %q, want %q; part=%s", got, canonicalSig, part.Raw)
+		}
+		if part.Get("extra_content").Exists() {
+			t.Fatalf("empty extra_content shell should be pruned; part=%s", part.Raw)
+		}
+	})
+
+	t.Run("dual_alias_empty_camel_preserves_valid_snake_thought_part", func(t *testing.T) {
+		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"","thought_signature":"` + canonicalSig + `"}}}]}]}}`)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
+		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
+
+		if got := part.Get("text").String(); got != "reasoning" {
+			t.Fatalf("thought text = %q, want reasoning; output=%s", got, output)
+		}
+		if got := part.Get("thoughtSignature").String(); got != canonicalSig {
+			t.Fatalf("thoughtSignature = %q, want %q; part=%s", got, canonicalSig, part.Raw)
+		}
+		if part.Get("extra_content").Exists() {
+			t.Fatalf("empty extra_content shell should be pruned; part=%s", part.Raw)
+		}
+	})
+
+	t.Run("dual_alias_empty_snake_falls_back_to_valid_camel_thought_part", func(t *testing.T) {
+		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thought_signature":"","thoughtSignature":"` + canonicalSig + `"}}}]}]}}`)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
+		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
+
+		if got := part.Get("text").String(); got != "reasoning" {
+			t.Fatalf("thought text = %q, want reasoning; output=%s", got, output)
+		}
+		if got := part.Get("thoughtSignature").String(); got != canonicalSig {
+			t.Fatalf("thoughtSignature = %q, want %q; part=%s", got, canonicalSig, part.Raw)
+		}
+		if part.Get("extra_content").Exists() {
+			t.Fatalf("empty extra_content shell should be pruned; part=%s", part.Raw)
+		}
+	})
+
+	t.Run("dual_alias_prefers_non_empty_snake_over_camel", func(t *testing.T) {
+		inputJSON := []byte(`{"project":"","model":"claude-opus-5-5-high","request":{"contents":[{"role":"model","parts":[{"text":"reasoning","thought":true,"extra_content":{"google":{"thoughtSignature":"invalid-camel","thought_signature":"` + canonicalSig + `"}}}]}]}}`)
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-5-5-high", inputJSON)
+		part := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0")
+
+		if got := part.Get("text").String(); got != "reasoning" {
+			t.Fatalf("thought text = %q, want reasoning; output=%s", got, output)
+		}
+		if got := part.Get("thoughtSignature").String(); got != canonicalSig {
+			t.Fatalf("thoughtSignature = %q, want %q; part=%s", got, canonicalSig, part.Raw)
+		}
+		if part.Get("extra_content").Exists() {
+			t.Fatalf("empty extra_content shell should be pruned; part=%s", part.Raw)
 		}
 	})
 }

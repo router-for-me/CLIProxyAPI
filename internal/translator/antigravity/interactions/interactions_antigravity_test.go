@@ -662,6 +662,58 @@ func TestConvertAntigravityResponseToInteractionsStream_TrailingThoughtSignature
 	}
 }
 
+func TestConvertAntigravityResponseToInteractions_CamelCaseExtraContentThoughtSignature(t *testing.T) {
+	t.Run("helper_extracts_camelCase_and_snake_case", func(t *testing.T) {
+		snakePart := ojson.Parse(`{"extra_content":{"google":{"thought_signature":"sig-123"}}}`)
+		camelPart := ojson.Parse(`{"extra_content":{"google":{"thoughtSignature":"sig-123"}}}`)
+		if got := antigravityThoughtSignature(snakePart); got != "sig-123" {
+			t.Fatalf("snake_case antigravityThoughtSignature = %q, want sig-123", got)
+		}
+		if got := antigravityThoughtSignature(camelPart); got != "sig-123" {
+			t.Fatalf("camelCase antigravityThoughtSignature = %q, want sig-123", got)
+		}
+	})
+
+	t.Run("non_stream_emits_thought_step", func(t *testing.T) {
+		raw := []byte(`{
+			"response": {
+				"candidates": [{
+					"content": {
+						"role": "model",
+						"parts": [
+							{"functionCall": {"name": "lookup", "id": "call_1", "args": {"q": "x"}}, "extra_content": {"google": {"thoughtSignature": "sig-camel-fc"}}}
+						]
+					}
+				}]
+			}
+		}`)
+		out := ConvertAntigravityResponseToInteractionsNonStream(context.Background(), "gemini-3.8-flash-high", nil, nil, raw, nil)
+		steps := ojson.GetBytesNoCopy(out, "steps").Array()
+		if len(steps) != 2 {
+			t.Fatalf("expected 2 steps (thought, function_call), got %d: %s", len(steps), string(out))
+		}
+		if steps[0].Get("type").String() != "thought" || steps[0].Get("signature").String() != "sig-camel-fc" {
+			t.Fatalf("step[0] expected thought with signature sig-camel-fc, got: %s", steps[0].Raw)
+		}
+	})
+
+	t.Run("stream_emits_thought_signature_delta", func(t *testing.T) {
+		var param any
+		chunk := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"","extra_content":{"google":{"thoughtSignature":"sig-camel-stream"}}}]}}]}}`)
+		out := ConvertAntigravityResponseToInteractions(context.Background(), "gemini-3.8-flash-high", nil, nil, chunk, &param)
+		foundSig := false
+		for _, frame := range out {
+			if bytes.Contains(frame, []byte("thought_signature")) && bytes.Contains(frame, []byte("sig-camel-stream")) {
+				foundSig = true
+				break
+			}
+		}
+		if !foundSig {
+			t.Fatalf("expected thought_signature delta in stream output, got: %v", string(bytes.Join(out, []byte("\n"))))
+		}
+	})
+}
+
 func TestConvertInteractionsRequestToAntigravity_InterleavedModelTurnSteps(t *testing.T) {
 	inputJSON := []byte(`{
 		"model": "gemini-3.8-flash-high",
