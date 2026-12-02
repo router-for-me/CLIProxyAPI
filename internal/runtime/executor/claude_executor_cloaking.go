@@ -303,6 +303,148 @@ func computeFingerprint(messageText, version string) string {
 	return hex.EncodeToString(h[:])[:3]
 }
 
+// rewriteClaudeBillingHeaderVersion rewrites cc_version=<ver>.<fp> in an
+// x-anthropic-billing-header string to targetVersion and recomputes its 3-char
+// build fingerprint, but only when the incoming fingerprint can be reproduced
+// from messageText and the incoming version.
+func rewriteClaudeBillingHeaderVersion(billingText, messageText, targetVersion string) (string, bool) {
+	targetVersion = strings.TrimSpace(targetVersion)
+	if targetVersion == "" || !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
+		return billingText, false
+	}
+	const key = "cc_version="
+	searchFrom := len("x-anthropic-billing-header:")
+	keyIdx := -1
+	for searchFrom < len(billingText) {
+		rel := strings.Index(billingText[searchFrom:], key)
+		if rel < 0 {
+			break
+		}
+		candidate := searchFrom + rel
+		prev := billingText[candidate-1]
+		if prev == ':' || prev == ';' || prev == ' ' || prev == '\t' {
+			keyIdx = candidate
+			break
+		}
+		searchFrom = candidate + len(key)
+	}
+	if keyIdx < 0 {
+		return billingText, false
+	}
+	valStart := keyIdx + len(key)
+	valEnd := valStart
+	for valEnd < len(billingText) {
+		ch := billingText[valEnd]
+		if ch == ';' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			break
+		}
+		valEnd++
+	}
+	rawVal := billingText[valStart:valEnd]
+	dot := strings.LastIndexByte(rawVal, '.')
+	if dot <= 0 || len(rawVal)-dot-1 != 3 {
+		return billingText, false
+	}
+	clientVersion := rawVal[:dot]
+	clientFP := rawVal[dot+1:]
+	if !isClaudeBillingSemver(clientVersion) || !isLowerHexString(clientFP, 3) {
+		return billingText, false
+	}
+	if clientVersion == targetVersion {
+		return billingText, false
+	}
+	if computeFingerprint(messageText, clientVersion) != clientFP {
+		return billingText, false
+	}
+	targetFP := computeFingerprint(messageText, targetVersion)
+	return billingText[:valStart] + targetVersion + "." + targetFP + billingText[valEnd:], true
+}
+
+func isClaudeBillingSemver(version string) bool {
+	parts := strings.Split(version, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLowerHexString(value string, length int) bool {
+	if len(value) != length {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// rewriteClaudeBillingHeaderVersionDoc aligns an existing x-anthropic-billing-header
+// block's cc_version and fingerprint with targetVersion when stabilize-device-profile
+// pins a confirmed native client to a different software version.
+func rewriteClaudeBillingHeaderVersionDoc(doc *ojson.Doc, targetVersion string, allowSignedRewrite bool) error {
+	if doc == nil || strings.TrimSpace(targetVersion) == "" {
+		return nil
+	}
+	system := doc.Get("system")
+	var isStringSystem bool
+	var billingText string
+	switch {
+	case system.IsArray():
+		first := doc.Get("system.0.text")
+		if first.Type != ojson.String {
+			return nil
+		}
+		billingText = first.String()
+	case system.Type == ojson.String:
+		isStringSystem = true
+		billingText = system.String()
+	default:
+		return nil
+	}
+	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
+		return nil
+	}
+	if !allowSignedRewrite && claudeBillingRawHasCCHDigits(billingText) {
+		return nil
+	}
+	msgText := claudeBillingFingerprintMessageTextDoc(doc)
+	updated, changed := rewriteClaudeBillingHeaderVersion(billingText, msgText, targetVersion)
+	if !changed {
+		return nil
+	}
+	if isStringSystem {
+		// Normalize string-form billing system into a single text block array so
+		// downstream CCH placeholder insertion and signing operate on system.0.text
+		// instead of prepending a duplicate billing block.
+		block := buildTextBlock(updated, nil)
+		systemArray := make([]byte, 0, len(block)+2)
+		systemArray = append(systemArray, '[')
+		systemArray = append(systemArray, block...)
+		systemArray = append(systemArray, ']')
+		if errSet := doc.SetRawBytes("system", systemArray); errSet != nil {
+			return fmt.Errorf("rewrite Claude billing header version: %w", errSet)
+		}
+		return nil
+	}
+	if errSet := doc.Set("system.0.text", updated); errSet != nil {
+		return fmt.Errorf("rewrite Claude billing header version: %w", errSet)
+	}
+	return nil
+}
+
 // generateBillingHeader creates the x-anthropic-billing-header text block that
 // Claude Code prepends to its system prompt. cch is present only on signed paths.
 func generateBillingHeader(cchSigning bool, version, messageText, entrypoint, workload string, isSubagent bool, prevReq, promptID string, turnOrigin ...string) string {
