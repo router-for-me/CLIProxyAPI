@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -105,6 +106,9 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
+	}
+	if endpoint := openAICompatRawEndpointPath(opts); endpoint != "" {
+		return e.executeRawEndpoint(ctx, auth, req, opts, endpoint)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
@@ -356,10 +360,283 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	return resp, nil
 }
 
+// openAICompatRawEndpointPath returns the upstream endpoint (relative to the
+// provider base-url) declared for a plugin data-plane request, or "" when the
+// request must take the normal translation path. The endpoint comes only from
+// Options.Metadata[PluginUpstreamPathMetadataKey], which core sets solely for
+// model executions issued while a plugin serves one of its registered
+// data-plane routes; the inbound request path is never inspected, so a native
+// route can never be mistaken for a raw passthrough. The endpoint must still be
+// a clean path that cannot alter the base-url host.
+func openAICompatRawEndpointPath(opts cliproxyexecutor.Options) string {
+	if openAICompatImageEndpointPath(opts) != "" {
+		return ""
+	}
+	if len(opts.Metadata) == 0 {
+		return ""
+	}
+	endpoint, _ := opts.Metadata[cliproxyexecutor.PluginUpstreamPathMetadataKey].(string)
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" || !openAICompatSafeEndpoint(endpoint) {
+		return ""
+	}
+	return endpoint
+}
+
+// openAICompatSafeEndpoint reports whether endpoint is a clean absolute path
+// that cannot change the host, scheme or path root when appended to a base URL.
+func openAICompatSafeEndpoint(endpoint string) bool {
+	if !strings.HasPrefix(endpoint, "/") {
+		return false
+	}
+	if strings.ContainsAny(endpoint, "@%\\") || strings.Contains(endpoint, "..") || strings.Contains(endpoint, "//") {
+		return false
+	}
+	for i := 0; i < len(endpoint); i++ {
+		if endpoint[i] < 0x20 || endpoint[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyOpenAICompatRawURL ensures the final request URL keeps the base URL's
+// scheme and host, so credentials are never sent to another origin.
+func verifyOpenAICompatRawURL(baseURL, finalURL string) error {
+	base, err := neturl.Parse(baseURL)
+	if err != nil {
+		return fmt.Errorf("invalid provider baseURL")
+	}
+	final, err := neturl.Parse(finalURL)
+	if err != nil {
+		return fmt.Errorf("invalid upstream request path")
+	}
+	if final.Scheme != base.Scheme || final.Host != base.Host || final.User != nil {
+		return fmt.Errorf("upstream request path escapes provider baseURL")
+	}
+	return nil
+}
+
+// openAICompatRawResolveModel rewrites only the top-level "model" string of a
+// JSON object body to the resolved upstream model id (alias resolution, not
+// protocol translation). Bodies that are not JSON objects, or have no string
+// "model" field, are returned unchanged.
+func openAICompatRawResolveModel(payload []byte, baseModel string) []byte {
+	baseModel = strings.TrimSpace(baseModel)
+	if baseModel == "" {
+		return payload
+	}
+	trimmed := bytes.TrimLeft(payload, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return payload
+	}
+	current := ojson.GetBytes(payload, "model")
+	if current.Type != ojson.String || current.String() == baseModel {
+		return payload
+	}
+	doc := ojson.NewDoc(payload)
+	if !helps.SetStringIfDifferentDoc(doc, "model", baseModel) {
+		return payload
+	}
+	return doc.Bytes()
+}
+
+// openAICompatRawPayload prepares the body for a declared upstream path. The
+// top-level model alias is resolved to the upstream model id, then the operator's
+// payload rules run exactly once on the final body - the same ordering the
+// translated paths use. Multipart bodies cannot be described by payload rules,
+// so only their "model" form field is rewritten.
+func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel, endpoint string) []byte {
+	original := req.Payload
+	contentType := opts.Headers.Get("Content-Type")
+	if openAICompatIsMultipart(contentType) {
+		if rewritten, ok := openAICompatResolveMultipartModel(original, contentType, baseModel); ok {
+			return rewritten
+		}
+		return original
+	}
+	payload := openAICompatRawResolveModel(original, baseModel)
+	trimmed := bytes.TrimLeft(payload, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return payload
+	}
+	doc := ojson.NewDoc(payload)
+	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
+	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai", "openai", "", doc, original, requestedModel, endpoint, opts.Headers)
+	return doc.Bytes()
+}
+
+// openAICompatIsMultipart reports whether contentType describes a multipart body.
+func openAICompatIsMultipart(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "multipart/")
+}
+
+// openAICompatResolveMultipartModel rewrites the "model" form field of a
+// multipart body so a route that declares a multipart endpoint receives the
+// upstream model id instead of the client-facing alias. The boundary is kept.
+func openAICompatResolveMultipartModel(payload []byte, contentType, baseModel string) ([]byte, bool) {
+	baseModel = strings.TrimSpace(baseModel)
+	if baseModel == "" || len(payload) == 0 {
+		return payload, false
+	}
+	mediaType, params, errParse := mime.ParseMediaType(contentType)
+	if errParse != nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "multipart/") {
+		return payload, false
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return payload, false
+	}
+	reader := multipart.NewReader(bytes.NewReader(payload), boundary)
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if errBoundary := writer.SetBoundary(boundary); errBoundary != nil {
+		return payload, false
+	}
+	changed := false
+	for {
+		part, errNext := reader.NextPart()
+		if errNext == io.EOF {
+			break
+		}
+		if errNext != nil {
+			return payload, false
+		}
+		raw, errRead := io.ReadAll(part)
+		_ = part.Close()
+		if errRead != nil {
+			return payload, false
+		}
+		header := part.Header
+		if part.FormName() == "model" {
+			raw = []byte(baseModel)
+			changed = true
+			header.Del("Content-Length")
+		}
+		dst, errCreate := writer.CreatePart(header)
+		if errCreate != nil {
+			return payload, false
+		}
+		if _, errWrite := dst.Write(raw); errWrite != nil {
+			return payload, false
+		}
+	}
+	if errClose := writer.Close(); errClose != nil {
+		return payload, false
+	}
+	if !changed {
+		return payload, false
+	}
+	return buf.Bytes(), true
+}
+
+// executeRawEndpoint proxies a caller-supplied upstream path verbatim: the
+// payload is sent unchanged apart from resolving the top-level model alias to
+// the upstream model id, and the upstream response is returned unchanged. No
+// request/response translation and no chat-specific payload rewrites apply.
+func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, endpoint string) (resp cliproxyexecutor.Response, err error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+
+	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	defer reporter.TrackFailure(ctx, &err)
+
+	baseURL, apiKey := e.resolveCredentials(auth)
+	if baseURL == "" {
+		err = statusErr{code: http.StatusUnauthorized, msg: "missing provider baseURL"}
+		return resp, err
+	}
+
+	payload := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
+
+	url := strings.TrimSuffix(baseURL, "/") + endpoint
+	if errURL := verifyOpenAICompatRawURL(baseURL, url); errURL != nil {
+		err = statusErr{code: http.StatusBadRequest, msg: errURL.Error()}
+		return resp, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return resp, err
+	}
+	if len(opts.Query) > 0 {
+		httpReq.URL.RawQuery = opts.Query.Encode()
+	}
+	contentType := strings.TrimSpace(opts.Headers.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	ensureOpenAICompatUserAgent(httpReq, opts.Headers)
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
+	var authID, authLabel, authType, authValue string
+	if auth != nil {
+		authID = auth.ID
+		authLabel = auth.Label
+		authType, authValue = auth.AccountInfo()
+	}
+	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+		URL:       httpReq.URL.String(),
+		Method:    http.MethodPost,
+		Headers:   httpReq.Header.Clone(),
+		Body:      payload,
+		Provider:  e.Identifier(),
+		AuthID:    authID,
+		AuthLabel: authLabel,
+		AuthType:  authType,
+		AuthValue: authValue,
+	})
+
+	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpResp, err := httpClient.Do(httpReq)
+	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return resp, err
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("openai compat executor: close response body error: %v", errClose)
+		}
+	}()
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+
+	body, errRead := io.ReadAll(httpResp.Body)
+	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
+	if errRead != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+		err = errRead
+		return resp, err
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
+		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, body)
+		return resp, err
+	}
+
+	reporter.ObserveResponseModel(body)
+	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	reporter.EnsurePublished(ctx)
+	resp = cliproxyexecutor.Response{Payload: body, Headers: httpResp.Header.Clone()}
+	return resp, nil
+}
+
 func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
+	}
+	if endpoint := openAICompatRawEndpointPath(opts); endpoint != "" {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming is not supported on upstream path " + endpoint}
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)

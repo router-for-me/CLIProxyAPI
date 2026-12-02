@@ -127,6 +127,36 @@ func nativeInteractionsExecutionError() *interfaces.ErrorMessage {
 // router selected a built-in provider, it skips model->provider resolution and uses the router's
 // provider (with an optional target model); otherwise it falls back to the registry-based path.
 func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions) ([]string, string, *interfaces.ErrorMessage) {
+	providers, normalizedModel, errMsg := h.providersForExecutionUnfiltered(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
+	if errMsg != nil || strings.TrimSpace(execOptions.UpstreamPath) == "" {
+		return providers, normalizedModel, errMsg
+	}
+	// Only the OpenAI-compatible executor understands a declared upstream path.
+	// Another executor would silently translate the payload and post it to its
+	// own endpoint, so refuse rather than route it somewhere else.
+	if routeDecision.ExecutorPluginID != "" {
+		return nil, "", pluginUpstreamPathUnsupportedError(originalRequestedModel)
+	}
+	filtered := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(provider)), "openai-compatible-") {
+			filtered = append(filtered, provider)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, "", pluginUpstreamPathUnsupportedError(originalRequestedModel)
+	}
+	return filtered, normalizedModel, nil
+}
+
+func pluginUpstreamPathUnsupportedError(modelName string) *interfaces.ErrorMessage {
+	return &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      fmt.Errorf("a declared upstream path requires an openai-compatibility provider for model %q", strings.TrimSpace(modelName)),
+	}
+}
+
+func (h *BaseAPIHandler) providersForExecutionUnfiltered(modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions) ([]string, string, *interfaces.ErrorMessage) {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
 	if forcedProvider != "" {
 		if routeDecision.ExecutorPluginID != "" {
