@@ -11,6 +11,77 @@ import (
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
+func TestAutoAntigravityLicenseProbeFollowsCatalogRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		routeFlag   string
+		denyLegacy  bool
+		wantLicense bool
+	}{
+		{name: "verified legacy"},
+		{name: "denied legacy", denyLegacy: true},
+		{name: "jetski", routeFlag: "use-aicode-jetski-endpoint", wantLicense: true},
+		{name: "migration", routeFlag: "enable-inference-traffic-migration", wantLicense: true},
+		{name: "preprod", routeFlag: "use-aicode-preprod-endpoint", wantLicense: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAntigravityAICodeProbeCaches()
+			t.Cleanup(resetAntigravityAICodeProbeCaches)
+			var licenseCalls atomic.Int32
+			alpha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case sdkauth.AntigravityAICodeFetchConfigPath:
+					extra := ""
+					if tc.routeFlag != "" {
+						extra = fmt.Sprintf(`,{"name":%q,"boolValue":true}`, tc.routeFlag)
+					}
+					_, _ = fmt.Fprintf(w, `{"experimentConfig":{"experimentFlags":[{"name":"use-aicode-fetch-licenses","boolValue":true}%s]},"agySurfaceConfig":{"agentExperiences":{"experienceNames":["example"]}},"availableExperiences":[{"name":"example","model":{"modelId":"alpha-model"},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M18"}}]}`, extra)
+				case sdkauth.AntigravityAICodeFetchLicensesPath:
+					licenseCalls.Add(1)
+					w.WriteHeader(http.StatusForbidden)
+				default:
+					t.Errorf("unexpected AICode request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(alpha.Close)
+			t.Setenv("AICODE_ENDPOINT_URL", alpha.URL)
+			legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.denyLegacy {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"models":{"legacy-model":{}}}`)
+			}))
+			t.Cleanup(legacy.Close)
+			token := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, `{"access_token":"alpha-token","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+			}))
+			t.Cleanup(token.Close)
+			old := antigravityAICodeTokenEndpoint
+			antigravityAICodeTokenEndpoint = token.URL
+			t.Cleanup(func() { antigravityAICodeTokenEndpoint = old })
+			auth := antigravityTestAuth("auto-license-"+tc.name, legacy.URL)
+			auth.Metadata["refresh_token"] = "fixture-grant"
+			svc := &Service{cfg: &config.Config{}}
+			got := svc.probeAntigravityModelCapabilityHints(t.Context(), auth, svc.cfg, config.AntigravityAICodeEndpointModeAuto,
+				[]string{legacy.URL}, "direct", "broad-token", "catalog-test", "cache", "route", "snapshot")
+			if calls := licenseCalls.Load(); (calls == 1) != tc.wantLicense || calls > 1 {
+				t.Fatalf("fetchLicenses calls = %d, want call = %t", calls, tc.wantLicense)
+			}
+			if tc.denyLegacy || tc.wantLicense {
+				if got.status != sdkauth.AntigravityProbeStatusForbidden || got.hints.ModelIDs != nil {
+					t.Fatalf("denial must not yield a catalog: %+v", got)
+				}
+				return
+			}
+			if _, ok := got.hints.ModelIDs["legacy-model"]; !ok || len(got.hints.ModelIDs) != 1 || got.status != sdkauth.AntigravityProbeStatusSuccess || got.hints.aicodeUserTier != "" || !got.hints.aicodeFlagsLoaded {
+				t.Fatalf("expected only verified legacy models and no license tier: %+v", got)
+			}
+		})
+	}
+}
+
 func TestExplicitAntigravityCatalogPrefersV1AlphaWithoutPolicyFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
