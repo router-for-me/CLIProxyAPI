@@ -719,6 +719,11 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 
 	items, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(structuredContent)
 	if unsupportedType != "" {
+		// A string output that merely parses as JSON (e.g. a GitHub directory listing with "type":"file") is plain text.
+		if output.Type == ojson.String {
+			_ = toolMessageDoc.Set("content", output.String())
+			return nil, nil
+		}
 		return nil, &translatorcommon.UnsupportedPartError{Type: unsupportedType}
 	}
 	if hasFile || (structuredContent.IsObject() && hasImage) {
@@ -796,7 +801,7 @@ func setCustomToolCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.R
 		structuredContent = ojson.Parse(output.String())
 	}
 	_, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(structuredContent)
-	if unsupportedType != "" {
+	if unsupportedType != "" && output.Type != ojson.String {
 		return nil, &translatorcommon.UnsupportedPartError{Type: unsupportedType}
 	}
 	if hasFile || (structuredContent.IsObject() && (hasImage || badImageType != "")) || (hasImage && !invalidTextOrImage) {

@@ -258,6 +258,7 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_PreservesCustomToo
 		{name: "plain text", output: `"plain output"`, expected: "plain output"},
 		{name: "text content array", output: `[{"type":"input_text","text":"done"}]`, expected: "done"},
 		{name: "invalid image array", output: `[{"type":"input_image","detail":"low"}]`, expected: ""},
+		{name: "stringified directory listing", output: `"[{\"type\":\"file\",\"name\":\"a.go\"}]"`, expected: `[{"type":"file","name":"a.go"}]`},
 	}
 
 	for _, tt := range tests {
@@ -326,6 +327,7 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_KeepsNonImageToolO
 		{name: "non-string image URL", output: `[{"type":"input_image","image_url":123}]`},
 		{name: "non-string image detail", output: `[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":123}]`},
 		{name: "non-string text in image array", output: `[{"type":"input_text","text":123},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]`},
+		{name: "directory listing with file entries", output: `[{"type":"file","name":".gitignore","path":".gitignore","size":194},{"type":"dir","name":"src","path":"src"}]`},
 	}
 
 	for _, tt := range tests {
