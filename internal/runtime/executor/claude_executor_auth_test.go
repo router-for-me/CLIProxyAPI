@@ -88,6 +88,8 @@ func TestClaudeExecutorPrepareRequestAuthPopulatesCredentialIdentity(t *testing.
 		profile.Account.Email = "user@example.com"
 		profile.Organization.UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 		profile.Organization.Name = "Example Org"
+		profile.Organization.OrganizationType = " claude_max "
+		profile.Organization.RateLimitTier = " default_claude_max_20x "
 		return profile, nil
 	}
 	auth := &cliproxyauth.Auth{
@@ -114,6 +116,12 @@ func TestClaudeExecutorPrepareRequestAuthPopulatesCredentialIdentity(t *testing.
 	}
 	if got := prepared.Metadata["organization_uuid"]; got != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
 		t.Fatalf("organization_uuid = %#v, want upstream profile organization", got)
+	}
+	if got := prepared.Metadata["organization_type"]; got != "claude_max" {
+		t.Fatalf("organization_type = %#v, want claude_max", got)
+	}
+	if got := prepared.Metadata["rate_limit_tier"]; got != "default_claude_max_20x" {
+		t.Fatalf("rate_limit_tier = %#v, want default_claude_max_20x", got)
 	}
 	if executor.ShouldPrepareRequestAuth(prepared) {
 		t.Fatal("ShouldPrepareRequestAuth() = true after identity was populated")
@@ -343,4 +351,132 @@ func TestClaudeExecutorPrepareRequestAuthEmptyAccountUUIDInProfileFallback(t *te
 	if executor.ShouldPrepareRequestAuth(prepared) {
 		t.Fatal("ShouldPrepareRequestAuth() = true after identity was populated")
 	}
+}
+
+func TestClaudeExecutorRefreshSyncsAndClearsPlanMetadata(t *testing.T) {
+	t.Run("authoritative profile downgrade clears stale rate_limit_tier", func(t *testing.T) {
+		executor := NewClaudeExecutor(&config.Config{})
+		executor.oauthTokenRefresher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error) {
+			return &claudeauth.ClaudeTokenData{
+				AccessToken:      "new-access",
+				RefreshToken:     "new-refresh",
+				Email:            "user@example.com",
+				AccountUUID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+				OrganizationUUID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+				OrganizationName: "Example Org",
+				OrganizationType: "claude_pro",
+				RateLimitTier:    "",
+				ProfileResolved:  true,
+				Expire:           "2099-01-01T00:00:00Z",
+			}, nil
+		}
+		origStorage := &claudeauth.ClaudeTokenStorage{
+			OrganizationType: "claude_max",
+			RateLimitTier:    "default_claude_max_20x",
+		}
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-downgrade",
+			Provider: "claude",
+			Storage:  origStorage,
+			Attributes: map[string]string{
+				"organization_type": "claude_max",
+				"rate_limit_tier":   "default_claude_max_20x",
+			},
+			Metadata: map[string]any{
+				"type":              "claude",
+				"refresh_token":     "old-refresh",
+				"organization_type": "claude_max",
+				"rate_limit_tier":   "default_claude_max_20x",
+			},
+		}
+
+		refreshed, errRefresh := executor.Refresh(context.Background(), auth)
+		if errRefresh != nil {
+			t.Fatalf("Refresh() error = %v", errRefresh)
+		}
+		if got := refreshed.Metadata["organization_type"]; got != "claude_pro" {
+			t.Fatalf("Metadata[organization_type] = %#v, want claude_pro", got)
+		}
+		if got, exists := refreshed.Metadata["rate_limit_tier"]; exists {
+			t.Fatalf("Metadata[rate_limit_tier] = %#v, want deleted after authoritative profile omitted it", got)
+		}
+		if got := refreshed.Attributes["organization_type"]; got != "claude_pro" {
+			t.Fatalf("Attributes[organization_type] = %q, want claude_pro", got)
+		}
+		if got, exists := refreshed.Attributes["rate_limit_tier"]; exists {
+			t.Fatalf("Attributes[rate_limit_tier] = %q, want deleted", got)
+		}
+		updatedStorage, okStorage := refreshed.Storage.(*claudeauth.ClaudeTokenStorage)
+		if !okStorage || updatedStorage == nil {
+			t.Fatalf("refreshed.Storage = %T, want *claudeauth.ClaudeTokenStorage", refreshed.Storage)
+		}
+		if updatedStorage.OrganizationType != "claude_pro" || updatedStorage.RateLimitTier != "" {
+			t.Fatalf("updatedStorage plan = %q/%q, want claude_pro/empty", updatedStorage.OrganizationType, updatedStorage.RateLimitTier)
+		}
+		if origStorage.OrganizationType != "claude_max" || origStorage.RateLimitTier != "default_claude_max_20x" {
+			t.Fatalf("origStorage was mutated in place: %#v", origStorage)
+		}
+	})
+
+	t.Run("transient profile failure preserves cached plan metadata", func(t *testing.T) {
+		executor := NewClaudeExecutor(&config.Config{})
+		executor.oauthTokenRefresher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error) {
+			return &claudeauth.ClaudeTokenData{
+				AccessToken:     "new-access",
+				RefreshToken:    "new-refresh",
+				ProfileResolved: false,
+				Expire:          "2099-01-01T00:00:00Z",
+			}, nil
+		}
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-profile-fail",
+			Provider: "claude",
+			Metadata: map[string]any{
+				"type":              "claude",
+				"refresh_token":     "old-refresh",
+				"organization_type": "claude_max",
+				"rate_limit_tier":   "default_claude_max_20x",
+			},
+		}
+
+		refreshed, errRefresh := executor.Refresh(context.Background(), auth)
+		if errRefresh != nil {
+			t.Fatalf("Refresh() error = %v", errRefresh)
+		}
+		if refreshed.Metadata["organization_type"] != "claude_max" || refreshed.Metadata["rate_limit_tier"] != "default_claude_max_20x" {
+			t.Fatalf("cached plan metadata was not preserved on profile failure: %#v", refreshed.Metadata)
+		}
+	})
+
+	t.Run("token response plan updates when profile lookup fails", func(t *testing.T) {
+		executor := NewClaudeExecutor(&config.Config{})
+		executor.oauthTokenRefresher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error) {
+			return &claudeauth.ClaudeTokenData{
+				AccessToken:      "new-access",
+				RefreshToken:     "new-refresh",
+				OrganizationType: "claude_pro",
+				RateLimitTier:    "default_claude_pro",
+				ProfileResolved:  false,
+				Expire:           "2099-01-01T00:00:00Z",
+			}, nil
+		}
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-token-fallback",
+			Provider: "claude",
+			Metadata: map[string]any{
+				"type":              "claude",
+				"refresh_token":     "old-refresh",
+				"organization_type": "claude_max",
+				"rate_limit_tier":   "default_claude_max_20x",
+			},
+		}
+
+		refreshed, errRefresh := executor.Refresh(context.Background(), auth)
+		if errRefresh != nil {
+			t.Fatalf("Refresh() error = %v", errRefresh)
+		}
+		if refreshed.Metadata["organization_type"] != "claude_pro" || refreshed.Metadata["rate_limit_tier"] != "default_claude_pro" {
+			t.Fatalf("token response plan metadata was not applied: %#v", refreshed.Metadata)
+		}
+	})
 }

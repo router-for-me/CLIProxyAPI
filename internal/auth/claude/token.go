@@ -41,6 +41,12 @@ type ClaudeTokenStorage struct {
 	// OrganizationName is the display name returned by OAuth.
 	OrganizationName string `json:"organization_name,omitempty"`
 
+	// OrganizationType identifies the Anthropic organization plan type returned by OAuth.
+	OrganizationType string `json:"organization_type,omitempty"`
+
+	// RateLimitTier identifies the Anthropic rate-limit tier returned by OAuth.
+	RateLimitTier string `json:"rate_limit_tier,omitempty"`
+
 	// DeviceIDs contains the single device identity assigned to this credential.
 	DeviceIDs []string `json:"claude_device_ids,omitempty"`
 

@@ -513,6 +513,43 @@ func StoreMetadataString(metadata *map[string]any, key, value string) {
 	(*metadata)[key] = value
 }
 
+// SyncMetadataString writes a trimmed string metadata entry under the metadata
+// lock, or deletes the key when value is empty/whitespace. Use this when an
+// authoritative upstream response omits an optional field so stale values are
+// removed instead of being mixed with newly resolved fields.
+func SyncMetadataString(metadata *map[string]any, key, value string) {
+	if metadata == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(value)
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if trimmed == "" {
+		if *metadata != nil {
+			delete(*metadata, key)
+		}
+		return
+	}
+	if *metadata == nil {
+		*metadata = make(map[string]any)
+	}
+	(*metadata)[key] = trimmed
+}
+
+// DeleteMetadataKey deletes a metadata entry under the metadata lock.
+func DeleteMetadataKey(metadata *map[string]any, key string) {
+	if metadata == nil {
+		return
+	}
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if *metadata != nil {
+		delete(*metadata, key)
+	}
+}
+
 // StoreMetadataValue writes an arbitrary metadata entry under the metadata lock,
 // initializing the map when needed.
 func StoreMetadataValue(metadata *map[string]any, key string, value any) {

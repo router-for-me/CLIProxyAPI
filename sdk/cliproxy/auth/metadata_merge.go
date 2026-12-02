@@ -58,6 +58,13 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				continue
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "organization_type", "rate_limit_tier":
+				// These describe the current upstream OAuth plan, not operator policy.
+				continue
+			}
+		}
 		if strings.EqualFold(strings.TrimSpace(k), "portal") && targetHadOAuthProvider {
 			continue
 		}
