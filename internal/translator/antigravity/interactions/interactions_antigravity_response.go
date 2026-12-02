@@ -931,7 +931,7 @@ func antigravityFunctionPartID(part ojson.Result) string {
 }
 
 func antigravityThoughtSignature(part ojson.Result) string {
-	for _, path := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
+	for _, path := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thoughtSignature", "extra_content.google.thought_signature"} {
 		if signature := strings.TrimSpace(part.Get(path).String()); signature != "" {
 			return signature
 		}
