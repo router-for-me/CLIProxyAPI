@@ -157,6 +157,11 @@ type Config struct {
 	// Devin configures provider-wide Devin request behavior.
 	Devin DevinConfig `yaml:"devin" json:"devin"`
 
+	// GoogleAIPlan configures the Google AI plan (Google AI Ultra) per-user-quota
+	// provider sign-in: the OAuth client credentials of the Google-approved app
+	// and endpoint overrides for sandbox deployments.
+	GoogleAIPlan GoogleAIPlanConfig `yaml:"google-ai-plan" json:"google-ai-plan"`
+
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 

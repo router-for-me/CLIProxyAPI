@@ -113,6 +113,10 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				excluded = entry.ExcludedModels
 			}
 		}
+	case constant.GoogleAIPlan:
+		// Google publishes a fixed model list for the plan; there is no models.list
+		// on the per-user-quota route.
+		models = registry.GetGoogleAIPlanModels()
 	case "vertex":
 		// Vertex AI Gemini supports the same model identifiers as Gemini.
 		models = registry.GetGeminiVertexModels()

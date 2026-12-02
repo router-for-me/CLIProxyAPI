@@ -13,7 +13,8 @@ import (
 func init() {
 	sdktranslator.RegisterRequestEnvelope(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatInteractions, func(ctx context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
 		replay, _ := ctx.Value(common.DevinReasoningReplayKey{}).(bool)
-		req.Body, req.Err = convertOpenAIResponsesRequestToInteractions(req.Model, req.Body, req.Stream, replay)
+		replayPlan, _ := ctx.Value(common.GoogleAIPlanThoughtReplayKey{}).(bool)
+		req.Body, req.Err = convertOpenAIResponsesRequestToInteractions(req.Model, req.Body, req.Stream, replay, replayPlan)
 		return req
 	})
 	translator.Register(

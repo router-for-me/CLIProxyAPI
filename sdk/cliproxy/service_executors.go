@@ -388,6 +388,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewGeminiExecutor(cfg))
 	case constant.GeminiInteractions:
 		s.registerExecutor(executor.NewGeminiInteractionsExecutor(cfg))
+	case constant.GoogleAIPlan:
+		s.registerExecutor(executor.NewGoogleAIPlanExecutor(cfg))
 	case "vertex":
 		s.registerExecutor(executor.NewGeminiVertexExecutor(cfg))
 	case "aistudio":

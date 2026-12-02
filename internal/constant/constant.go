@@ -10,6 +10,10 @@ const (
 	// GeminiInteractions represents the native Google Interactions API provider identifier.
 	GeminiInteractions = "gemini-interactions"
 
+	// GoogleAIPlan represents the Google AI plan (Google AI Ultra) per-user-quota
+	// Interactions provider identifier.
+	GoogleAIPlan = "google-ai-plan"
+
 	// Codex represents the OpenAI Codex provider identifier.
 	Codex = "codex"
 

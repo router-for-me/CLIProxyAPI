@@ -11,12 +11,12 @@ import (
 )
 
 func ConvertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
-	return convertOpenAIResponsesRequestToInteractions(modelName, inputRawJSON, stream, false)
+	return convertOpenAIResponsesRequestToInteractions(modelName, inputRawJSON, stream, false, false)
 }
 
 // convertOpenAIResponsesRequestToInteractions also reports a file, audio or video
 // part Interactions cannot receive when it leaves a user turn with nothing to send.
-func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON []byte, stream, replayDevin bool) ([]byte, error) {
+func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON []byte, stream, replayDevin, replayGoogleAIPlan bool) ([]byte, error) {
 	var drops translatorcommon.UserTurnDrops
 	root := util.ParseGJSONBytesNoCopy(inputRawJSON)
 	outDoc := ojson.NewDocString(`{"model":"","input":[]}`)
@@ -40,7 +40,7 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	forAntigravity := isAntigravityModel(model)
 	forDevin := isDevinModel(model) || !forAntigravity
 	if input := root.Get("input"); input.Exists() {
-		setResponsesInputOnInteractionsDoc(outDoc, input, forAntigravity, replayDevin, &drops)
+		setResponsesInputOnInteractionsDoc(outDoc, input, forAntigravity, replayDevin, replayGoogleAIPlan, &drops)
 	}
 	appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
@@ -237,20 +237,20 @@ func interactionsThinkingEffort(root ojson.Result) string {
 	return ""
 }
 
-func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, forAntigravity, replayDevin bool, drops *translatorcommon.UserTurnDrops) {
+func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, forAntigravity, replayDevin, replayGoogleAIPlan bool, drops *translatorcommon.UserTurnDrops) {
 	functionNamesByCallID := make(map[string]string)
 	items := make([][]byte, 0)
 	if input.Type == ojson.String {
 		items = append(items, interactionsTextStep("user_input", input.String()))
 	} else if input.IsArray() {
 		input.ForEach(func(_, item ojson.Result) bool {
-			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayDevin, drops); converted != nil {
+			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayDevin, replayGoogleAIPlan, drops); converted != nil {
 				items = append(items, converted)
 			}
 			return true
 		})
 	} else if input.IsObject() {
-		if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity, replayDevin, drops); converted != nil {
+		if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity, replayDevin, replayGoogleAIPlan, drops); converted != nil {
 			items = append(items, converted)
 		}
 	}
@@ -269,7 +269,7 @@ func responsesUserTurnDrops(role string, drops *translatorcommon.UserTurnDrops) 
 	return nil
 }
 
-func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID map[string]string, forAntigravity, replayDevin bool, drops *translatorcommon.UserTurnDrops) []byte {
+func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID map[string]string, forAntigravity, replayDevin, replayGoogleAIPlan bool, drops *translatorcommon.UserTurnDrops) []byte {
 	switch item.Get("type").String() {
 	case "message":
 		stepType := "user_input"
@@ -306,7 +306,7 @@ func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID m
 	case "function_call_output", "custom_tool_call_output":
 		return responsesFunctionOutputToInteractions(item, functionNamesByCallID, forAntigravity)
 	case "reasoning":
-		return responsesReasoningToInteractions(item, replayDevin)
+		return responsesReasoningToInteractions(item, replayDevin, replayGoogleAIPlan)
 	case "input_text", "output_text", "text":
 		stepType := "user_input"
 		if item.Get("type").String() == "output_text" {
@@ -551,7 +551,7 @@ func responsesFunctionOutputToInteractions(item ojson.Result, functionNamesByCal
 }
 
 // responsesReasoningToInteractions restores supported signatures on tool-call turns.
-func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byte {
+func responsesReasoningToInteractions(item ojson.Result, replayDevin, replayGoogleAIPlan bool) []byte {
 	content := item.Get("encrypted_content")
 	if content.Type != ojson.String {
 		return nil
@@ -563,6 +563,12 @@ func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byt
 	// Replay only that shape: Devin rejects a request whose signature it cannot verify.
 	gemini := replayDevin && !strings.Contains(sig, "#") && signature.IsGeminiVertexBareTinkSignature(sig)
 	if !openAI && !gemini && !strings.HasPrefix(sig, "sealed.v1.") {
+		// Google AI plan route: replay the thought signatures the Interactions
+		// response direction emits as reasoning encrypted_content, so replayed
+		// function calls keep their signed thought steps upstream.
+		if replayGoogleAIPlan {
+			return responsesReasoningPlanThought(item)
+		}
 		return nil
 	}
 	var texts []string
@@ -580,6 +586,29 @@ func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byt
 	} else if gemini {
 		_ = stepDoc.Set("signature_type", "gemini")
 	}
+	_ = stepDoc.Set("signature", sig)
+	return stepDoc.Bytes()
+}
+
+// responsesReasoningPlanThought replays a Responses reasoning item on the Google AI
+// plan route: encrypted_content carries the Interactions thought signature an
+// earlier turn produced; without it Google rejects replayed function calls.
+func responsesReasoningPlanThought(item ojson.Result) []byte {
+	// The Interactions endpoint only accepts Gemini thought signatures; the shared
+	// route sanitizer drops anything else, so validate the same way here.
+	sig, ok := signature.CompatibleSignatureForProviderBlock(signature.SignatureProviderGemini, item.Get("encrypted_content").String(), signature.SignatureBlockKindGeminiModelPart)
+	if !ok || sig == "" {
+		return nil
+	}
+	var texts []string
+	item.Get("summary").ForEach(func(_, part ojson.Result) bool {
+		if t := part.Get("text").String(); t != "" {
+			texts = append(texts, t)
+		}
+		return true
+	})
+	stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
+	_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
 	_ = stepDoc.Set("signature", sig)
 	return stepDoc.Bytes()
 }
