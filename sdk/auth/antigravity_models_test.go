@@ -971,6 +971,89 @@ func TestParseAntigravityModelDetailsField48AndThinkingLevelMax(t *testing.T) {
 	}
 }
 
+func TestParseAntigravityModelThinkingLevel100(t *testing.T) {
+	body := []byte(`{
+		"models": {
+			"gemini-4-neon-low": {
+				"model": "MODEL_PLACEHOLDER_M534",
+				"thinkingLevel": 1
+			},
+			"gemini-4-neon-medium": {
+				"model": "MODEL_PLACEHOLDER_M533",
+				"thinkingLevel": 2
+			},
+			"gemini-4-neon-high": {
+				"model": "MODEL_PLACEHOLDER_M532",
+				"thinkingLevel": 3
+			},
+			"gemini-4-neon-xhigh": {
+				"model": "MODEL_PLACEHOLDER_M535",
+				"displayName": "Gemini 4 Neon (XHigh)",
+				"maxTokens": 1048576,
+				"maxOutputTokens": 262144,
+				"supportsThinking": true,
+				"thinkingLevel": 100
+			},
+			"gemini-4-hydrogen-xhigh": {
+				"model": "MODEL_PLACEHOLDER_M528",
+				"thinkingLevel": 100
+			},
+			"gemini-4-hydrogen-tiered-xhigh": {
+				"model": "MODEL_PLACEHOLDER_M531",
+				"thinkingLevel": 100
+			},
+			"gemini-pro-orchestrator-neon": {
+				"model": "MODEL_PLACEHOLDER_M537",
+				"thinkingLevel": 100
+			},
+			"gemini-flash-worker-agy": {
+				"model": "MODEL_PLACEHOLDER_M669",
+				"thinking_level": 100
+			}
+		}
+	}`)
+
+	hints, ok := ParseAntigravityModelCapabilityHints(body)
+	if !ok {
+		t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
+	}
+
+	for _, tc := range []struct {
+		id   string
+		want string
+	}{
+		{"gemini-4-neon-low", "low"},
+		{"gemini-4-neon-medium", "medium"},
+		{"gemini-4-neon-high", "high"},
+		{"gemini-4-neon-xhigh", "xhigh"},
+		{"gemini-4-hydrogen-xhigh", "xhigh"},
+		{"gemini-4-hydrogen-tiered-xhigh", "xhigh"},
+		{"gemini-pro-orchestrator-neon", "xhigh"},
+		{"gemini-flash-worker-agy", "xhigh"},
+	} {
+		if got := hints.ModelThinkingLevels[tc.id]; got != tc.want {
+			t.Fatalf("ModelThinkingLevels[%s] = %q, want %q", tc.id, got, tc.want)
+		}
+	}
+
+	for _, raw := range []any{int(100), int32(100), int64(100), float64(100)} {
+		if got := NormalizeAntigravityThinkingLevel(raw); got != "xhigh" {
+			t.Fatalf("NormalizeAntigravityThinkingLevel(%#v) = %q, want xhigh", raw, got)
+		}
+	}
+
+	serialized := BuildPersistedAntigravityCapabilityHints("proj-level-100", AntigravityModelBaseURLDaily, hints)
+	parsed, okParse := ParsePersistedAntigravityCapabilityHints(map[string]any{
+		AntigravityPersistedHintsMetaKey: serialized,
+	}, "proj-level-100", AntigravityModelBaseURLDaily)
+	if !okParse {
+		t.Fatal("ParsePersistedAntigravityCapabilityHints() = false, want true")
+	}
+	if got := parsed.ModelThinkingLevels["gemini-4-neon-xhigh"]; got != "xhigh" {
+		t.Fatalf("persisted ModelThinkingLevels[gemini-4-neon-xhigh] = %q, want xhigh", got)
+	}
+}
+
 func TestParseAntigravityModelCapabilityHints_TieredModelIDsAndDisabledFiltering(t *testing.T) {
 	t.Run("tieredModelIds camelCase and snake_case parse clone and persist round-trip", func(t *testing.T) {
 		for name, raw := range map[string]string{
