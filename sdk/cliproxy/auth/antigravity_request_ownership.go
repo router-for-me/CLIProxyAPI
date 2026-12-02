@@ -256,6 +256,8 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 	bound := hasAntigravityBoundRequestMaterial(req.Payload) || hasAntigravityBoundRequestMaterial(opts.OriginalRequest)
 	attempts := requestAttemptedAuthsFromContext(ctx)
 	attempts.boundRequestMaterial = bound
+	attempts.antigravityKeepalive = cliproxysession.IsAntigravityPromptCacheKeepalivePayload(req.Payload) ||
+		cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest)
 	attempts.allowOrdinaryFailover = !bound
 	return ctx
 }
@@ -324,7 +326,36 @@ func LockAntigravityRequestCredential(ctx context.Context) {
 	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
 		attempts.mu.Lock()
 		attempts.allowOrdinaryFailover = false
+		attempts.credentialLocked = true
 		attempts.mu.Unlock()
+	}
+}
+
+// finalizeAntigravityRequestCredentialAttempt releases a pre-attempt credential
+// commitment when Antigravity rejects a late target variant locally before any
+// upstream call, and locks the committed credential otherwise.
+func finalizeAntigravityRequestCredentialAttempt(ctx context.Context, provider string, auth *Auth, err error) {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil || auth == nil {
+		return
+	}
+	provider = canonicalSchedulingProvider(provider)
+	if provider != "antigravity" {
+		return
+	}
+	_, targetRejected := errors.AsType[antigravityTargetRejectedError](err)
+	unattemptedLocalReject := err != nil && targetRejected && !hasUpstreamExecutionAttempt(err)
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if unattemptedLocalReject && !attempts.credentialLocked && !attempts.antigravityKeepalive &&
+		attempts.provider == provider && attempts.credential != nil && attempts.credential.ID == auth.ID {
+		attempts.provider = ""
+		attempts.credential = nil
+		delete(attempts.antigravityCredentials, auth.ID)
+		return
+	}
+	if attempts.credential != nil {
+		attempts.credentialLocked = true
 	}
 }
 

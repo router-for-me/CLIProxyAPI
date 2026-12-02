@@ -1165,6 +1165,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		}
 		streamResult, errStream = validateStreamResult(streamResult, errStream)
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+		finalizeAntigravityRequestCredentialAttempt(ctx, provider, auth, errStream)
 		if errStream != nil {
 			abandonAttempt(streamResult)
 			recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errStream)
