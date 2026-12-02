@@ -596,7 +596,7 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 	common.AttachDefaultSafetySettingsDoc(outDoc, "request.safetySettings")
 	summaryCfg := thinking.ExtractSummaryConfig(rawJSON, "openai")
 	out := thinking.ApplySummaryConfig(outDoc.Bytes(), "antigravity", summaryCfg)
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		out = gemini.SanitizeAntigravityClaudeGeminiRequestSignatures(modelName, out)
 	}
 	finalDoc := ojson.NewDoc(out)

@@ -28,7 +28,7 @@ func convertInteractionsRequestToAntigravity(modelName string, inputRawJSON []by
 	}
 	copyInteractionsSystemToAntigravityDoc(outDoc, root)
 	copyInteractionsGenerationConfigToAntigravityDoc(outDoc, root)
-	isClaude := strings.Contains(strings.ToLower(modelName), "claude")
+	isClaude := util.IsClaudeModel(modelName)
 	contentItems := translatorcommon.NewRawArrayItems(root.Get("input.#").Int())
 	errInput := appendInteractionsInputToAntigravity(&contentItems, root.Get("input"), isClaude)
 	contentItems = translatorcommon.MergeAdjacentGeminiUserContents(contentItems)
