@@ -2279,6 +2279,13 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 	}
 }
 
+func antigravityAutoSelectsAICode(cfg *sdkauth.AICodeConfigResponse) bool {
+	jetski, _ := cfg.BoolFlag(coreauth.AntigravityAICodeFlagUseJetskiEndpoint)
+	migrate, _ := cfg.BoolFlag(coreauth.AntigravityAICodeFlagEnableInferenceTrafficMigration)
+	preprod, _ := cfg.BoolFlag(coreauth.AntigravityAICodeFlagUsePreprodEndpoint)
+	return jetski || migrate || preprod
+}
+
 func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode, proxyURL, userAgent string) (*sdkauth.AICodeConfigResponse, *sdkauth.AICodeLicensesResponse, string, antigravityAICodeProbeOutcome, antigravityAICodeLicenseOutcome) {
 	if auth == nil || skipAntigravityAICodeProbeForTOS(auth, cfg) {
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
@@ -2450,7 +2457,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	var licensesResp *sdkauth.AICodeLicensesResponse
 	licenseOutcome := antigravityAICodeLicenseNotAttempted
 	fetchLicensesFlag, _ := cfgResp.BoolFlag(antigravityAICodeFlagUseFetchLicenses)
-	if mode == internalconfig.AntigravityAICodeEndpointModeV1Alpha || fetchLicensesFlag {
+	if mode == internalconfig.AntigravityAICodeEndpointModeV1Alpha || (fetchLicensesFlag && antigravityAutoSelectsAICode(cfgResp)) {
 		licResp, licStatus, errLic := sdkauth.FetchAICodeLicenses(ctx, probeReq)
 		if errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil {
 			switch licStatus {
@@ -2597,24 +2604,19 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	}
 	if aicodeOutcome == antigravityAICodeProbeSuccess && cfgResp != nil {
 		merged := sdkauth.MergeAICodeConfigIntoCapabilityHints(sdkauth.AntigravityModelCapabilityHints{}, cfgResp, licensesResp, true)
-		if !explicit {
-			jetski, _ := cfgResp.BoolFlag(coreauth.AntigravityAICodeFlagUseJetskiEndpoint)
-			migrate, _ := cfgResp.BoolFlag(coreauth.AntigravityAICodeFlagEnableInferenceTrafficMigration)
-			preprod, _ := cfgResp.BoolFlag(coreauth.AntigravityAICodeFlagUsePreprodEndpoint)
-			if !jetski && !migrate && !preprod {
-				// Auto stays on v1internal unless the upstream flags select v1alpha.
-				// Do not grant a model on a route that never listed it.
-				if v1internalStatus != sdkauth.AntigravityProbeStatusSuccess || v1internalHints.ModelIDs == nil {
-					return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusTransientError}
-				}
-				alphaMeta := merged
-				merged = v1internalHints
-				merged.AICodeExperiences = alphaMeta.AICodeExperiences
-				merged.AICodeSurfaceConfig = alphaMeta.AICodeSurfaceConfig
-				merged.AICodeExperimentFlags = alphaMeta.AICodeExperimentFlags
-				merged.AICodeFlagsLoaded = alphaMeta.AICodeFlagsLoaded
-				merged.AICodeUserTier = alphaMeta.AICodeUserTier
+		if !explicit && !antigravityAutoSelectsAICode(cfgResp) {
+			// Auto stays on v1internal unless the upstream flags select v1alpha.
+			// Do not grant a model on a route that never listed it.
+			if v1internalStatus != sdkauth.AntigravityProbeStatusSuccess || v1internalHints.ModelIDs == nil {
+				return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusTransientError}
 			}
+			alphaMeta := merged
+			merged = v1internalHints
+			merged.AICodeExperiences = alphaMeta.AICodeExperiences
+			merged.AICodeSurfaceConfig = alphaMeta.AICodeSurfaceConfig
+			merged.AICodeExperimentFlags = alphaMeta.AICodeExperimentFlags
+			merged.AICodeFlagsLoaded = alphaMeta.AICodeFlagsLoaded
+			merged.AICodeUserTier = alphaMeta.AICodeUserTier
 		}
 		out := convertSDKCapabilityHints(merged)
 		out.aicodeFreshlyValidated = true
