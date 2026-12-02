@@ -1111,3 +1111,110 @@ func TestHomeDispatchSessionIDsAliasesMessageHashTurn2InsteadOfParent(t *testing
 		t.Fatalf("turn 2 parentSessionID = %q, want empty (message-hash continuation must not be treated as subagent)", parent2)
 	}
 }
+
+func TestProviderFromSourceFormatSeparatesAntigravityFromGemini(t *testing.T) {
+	cases := []struct {
+		format sdktranslator.Format
+		want   string
+	}{
+		{format: sdktranslator.FormatAntigravity, want: "antigravity"},
+		{format: sdktranslator.FormatGemini, want: "google"},
+		{format: sdktranslator.FormatClaude, want: "claude"},
+		{format: sdktranslator.FormatInteractions, want: "devin"},
+		{format: sdktranslator.FormatOpenAI, want: "openai"},
+	}
+	for _, tc := range cases {
+		if got := providerFromSourceFormat(tc.format); got != tc.want {
+			t.Errorf("providerFromSourceFormat(%q) = %q, want %q", tc.format, got, tc.want)
+		}
+	}
+}
+
+func TestResolveHomeDispatchSessionFormatAntigravityUsesWildcardLCPNamespace(t *testing.T) {
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	defer selector.Stop()
+	manager := NewManager(nil, selector, nil)
+
+	const callerScope = "caller-home-ag-wildcard"
+	turn1Body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn 1 inspect"}]},{"role":"model","parts":[{"text":"ack 1"}]},{"role":"user","parts":[{"text":"turn 2 plan"}]}]}}`)
+	turn2Body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn 1 inspect"}]},{"role":"model","parts":[{"text":"ack 1"}]},{"role":"user","parts":[{"text":"turn 2 plan"}]},{"role":"model","parts":[{"text":"ack 2"}]},{"role":"user","parts":[{"text":"turn 3 switch model"}]}]}}`)
+
+	// Turn 1 uses FormatAntigravity without preset SessionAffinityProviderMetadataKey.
+	turn1Opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		OriginalRequest: turn1Body,
+		Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey:    callerScope,
+			cliproxyexecutor.RequestedModelMetadataKey: "gemini-3-flash",
+		},
+	}
+	res1 := manager.resolveHomeDispatchSession(turn1Opts)
+	if res1.sessionID == "" {
+		t.Fatal("turn 1 resolveHomeDispatchSession returned empty sessionID")
+	}
+	if gotProv := sessionMetadataString(turn1Opts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey); gotProv != "antigravity" {
+		t.Fatalf("turn 1 inferred provider = %q, want antigravity", gotProv)
+	}
+
+	agWildcardNS := lcpAffinityNamespace("antigravity", "gemini-3-flash", turn1Opts.Metadata)
+	geminiModelNS := lcpAffinityNamespace("gemini", "gemini-3-flash", turn1Opts.Metadata)
+	if agWildcardNS != "lcp:v1::antigravity::*::"+callerScope {
+		t.Fatalf("agWildcardNS = %q, want lcp:v1::antigravity::*::%s", agWildcardNS, callerScope)
+	}
+	fps1, minLen1, tail1, env1 := selector.matcher.PrepareExt(cliproxysession.ExtractCanonicalTurns(turn1Opts.SourceFormat, turn1Opts.OriginalRequest))
+	if _, okAG := selector.matcher.PeekFingerprintsWithContext(agWildcardNS, fps1, tail1, env1, minLen1); !okAG {
+		t.Fatalf("expected FormatAntigravity home dispatch to bind wildcard namespace %q", agWildcardNS)
+	}
+	if _, okGem := selector.matcher.PeekFingerprintsWithContext(geminiModelNS, fps1, tail1, env1, minLen1); okGem {
+		t.Fatalf("FormatAntigravity home dispatch must not bind gemini namespace %q", geminiModelNS)
+	}
+
+	// Bind execution result to auth-ag-home-1 on Model A.
+	auth1 := &Auth{ID: "auth-ag-home-1", Provider: "antigravity", Status: StatusActive}
+	manager.reportHomeResult(context.Background(), Result{
+		AuthID:   auth1.ID,
+		Provider: "antigravity",
+		Model:    "gemini-3-flash",
+		Options:  turn1Opts,
+		Success:  true,
+	}, auth1)
+
+	// Turn 2 switches models (claude-sonnet-4-6) still using FormatAntigravity without preset provider.
+	// Wildcard antigravity::* namespace must match Turn 1's binding and session ID.
+	turn2Opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatAntigravity,
+		OriginalRequest: turn2Body,
+		Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey:    callerScope,
+			cliproxyexecutor.RequestedModelMetadataKey: "claude-sonnet-4-6",
+		},
+	}
+	res2 := manager.resolveHomeDispatchSession(turn2Opts)
+	if res2.matchedLCPAuthID != auth1.ID {
+		t.Fatalf("turn 2 matchedLCPAuthID = %q, want %q via antigravity::* wildcard namespace", res2.matchedLCPAuthID, auth1.ID)
+	}
+	if res2.sessionID != res1.sessionID {
+		t.Fatalf("turn 2 sessionID = %q, want %q", res2.sessionID, res1.sessionID)
+	}
+	if gotProv := sessionMetadataString(turn2Opts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey); gotProv != "antigravity" {
+		t.Fatalf("turn 2 inferred provider = %q, want antigravity", gotProv)
+	}
+
+	// Confirm FormatGemini remains model-scoped under gemini and does not share antigravity::*.
+	gemOpts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatGemini,
+		OriginalRequest: []byte(`{"contents":[{"role":"user","parts":[{"text":"gemini-only turn"}]}]}`),
+		Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey:             "caller-home-gemini-only",
+			cliproxyexecutor.SessionAffinityProviderMetadataKey: "gemini",
+			cliproxyexecutor.RequestedModelMetadataKey:          "gemini-2.5-pro",
+		},
+	}
+	gemRes := manager.resolveHomeDispatchSession(gemOpts)
+	if gemRes.sessionID == "" {
+		t.Fatal("FormatGemini resolveHomeDispatchSession returned empty sessionID")
+	}
+	if gotProv := sessionMetadataString(gemOpts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey); gotProv != "gemini" {
+		t.Fatalf("FormatGemini inferred provider = %q, want gemini", gotProv)
+	}
+}

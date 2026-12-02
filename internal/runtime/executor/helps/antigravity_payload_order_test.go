@@ -28,6 +28,11 @@ func TestOrderAntigravityAgentPayload(t *testing.T) {
 			want: `{"request":{"labels":{},"x-z":{},"generation_config":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH","thinkingBudget":1,"x-z":2,"x-a":3},"x-z":0,"response_json_schema":{"type":"object","maxLength":4,"x-z":{},"additionalProperties":{"type":"string","description":"nested"},"x-a":{}},"x-a":0},"x-a":{}}}`,
 		},
 		{
+			name: "Hub 2.36.0 trajectory_source and thinkingBudget ranked ahead of extensions",
+			raw:  `{"request":{"labels":{"used_claude":"false","x-ext":"1","trajectory_source":"CORTEX","trajectory_id":"t1","cascade_id":"c1"},"generationConfig":{"thinkingConfig":{"x-z":2,"thinkingBudget":4096,"thinkingLevel":"HIGH","includeThoughts":true}}}}`,
+			want: `{"request":{"labels":{"cascade_id":"c1","trajectory_id":"t1","trajectory_source":"CORTEX","used_claude":"false","x-ext":"1"},"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH","thinkingBudget":4096,"x-z":2}}}}`,
+		},
+		{
 			name: "schema positions, map entries and scalar array order",
 			raw:  `{"request":{"generation_config":{"response_json_schema":{"anyOf":[{"description":"first","type":"string"},{"items":[{"minimum":1,"type":"number"},false],"type":"array"}],"required":["z","type"],"properties":{"z":true,"type":{"enum":[3,1,2],"type":"integer"}},"type":"object"}}}}`,
 			want: `{"request":{"generation_config":{"response_json_schema":{"type":"object","properties":{"type":{"type":"integer","enum":[3,1,2]},"z":true},"required":["z","type"],"anyOf":[{"type":"string","description":"first"},{"type":"array","items":[{"type":"number","minimum":1},false]}]}}}}`,

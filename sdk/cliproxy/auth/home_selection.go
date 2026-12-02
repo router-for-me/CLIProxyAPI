@@ -158,6 +158,7 @@ type HomeDispatchSelection struct {
 	CanonicalSessionID         string
 	ParentSessionID            string
 	sessionAffinityProvider    string
+	sessionAffinityCallerScope string
 	sessionAffinityModel       string
 	lcpAffinitySessionID       string
 	lcpAccessGeneration        uint64
@@ -208,6 +209,9 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 	}
 	if selection.lcpAffinitySessionID != "" {
 		meta[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = selection.lcpAffinitySessionID
+		if selection.sessionAffinityCallerScope != "" {
+			meta[cliproxyexecutor.CallerScopeMetadataKey] = selection.sessionAffinityCallerScope
+		}
 		if selection.sessionAffinityProvider != "" {
 			meta[cliproxyexecutor.SessionAffinityProviderMetadataKey] = selection.sessionAffinityProvider
 		}

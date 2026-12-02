@@ -206,7 +206,7 @@ func TestAICodeControlPlaneFetchHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("plain 403 PERMISSION_DENIED returns Forbidden", func(t *testing.T) {
+	t.Run("plain 403 PERMISSION_DENIED returns BackendPermissionDenied", func(t *testing.T) {
 		const errBody = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`
 		client := &http.Client{
 			Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -221,8 +221,8 @@ func TestAICodeControlPlaneFetchHelpers(t *testing.T) {
 			AccessToken: "denied-tok",
 			HTTPClient:  client,
 		})
-		if status != AntigravityProbeStatusForbidden || errFetch == nil {
-			t.Fatalf("status=%v err=%v, want Forbidden", status, errFetch)
+		if status != AntigravityProbeStatusBackendPermissionDenied || errFetch == nil {
+			t.Fatalf("status=%v err=%v, want BackendPermissionDenied", status, errFetch)
 		}
 	})
 
@@ -435,15 +435,19 @@ func TestFetchAICodeQuotaStatusBusinessParentAndStringInt64Credits(t *testing.T)
 		cases := []struct {
 			name            string
 			baseURL         string
+			authMode        string
 			quotaProject    string
 			wantUserProject string
 			wantParent      string
 		}{
-			{name: "business bare project", baseURL: antigravity.BusinessAICodeAPIEndpoint, quotaProject: "my-project", wantUserProject: "my-project", wantParent: "projects/my-project"},
-			{name: "business already prefixed", baseURL: antigravity.BusinessAICodeAPIEndpoint, quotaProject: "projects/my-project", wantUserProject: "my-project", wantParent: "projects/my-project"},
-			{name: "business empty quota project", baseURL: antigravity.BusinessAICodeAPIEndpoint, quotaProject: "", wantUserProject: "", wantParent: ""},
-			{name: "business prefix only", baseURL: antigravity.BusinessAICodeAPIEndpoint, quotaProject: "projects/", wantUserProject: "", wantParent: ""},
-			{name: "personal aicode omits parent and strips prefix", baseURL: antigravity.AICodeAPIEndpoint, quotaProject: "projects/my-project", wantUserProject: "my-project", wantParent: ""},
+			{name: "business enterprise bare project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "my-project", wantUserProject: "my-project", wantParent: "projects/my-project"},
+			{name: "business enterprise already prefixed", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "projects/my-project", wantUserProject: "my-project", wantParent: "projects/my-project"},
+			{name: "business paygo omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_agent_platform_paygo", quotaProject: "my-project", wantUserProject: "", wantParent: "projects/my-project"},
+			{name: "business consumer omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "personal_consumer", quotaProject: "my-project", wantUserProject: "", wantParent: "projects/my-project"},
+			{name: "business unspecified auth_mode omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "", quotaProject: "my-project", wantUserProject: "", wantParent: "projects/my-project"},
+			{name: "business empty quota project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "", wantUserProject: "", wantParent: ""},
+			{name: "business prefix only", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "projects/", wantUserProject: "", wantParent: ""},
+			{name: "personal aicode omits parent and strips prefix", baseURL: antigravity.AICodeAPIEndpoint, authMode: "personal_consumer", quotaProject: "projects/my-project", wantUserProject: "my-project", wantParent: ""},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -498,6 +502,7 @@ func TestFetchAICodeQuotaStatusBusinessParentAndStringInt64Credits(t *testing.T)
 				}
 				resp, status, errFetch := FetchAICodeQuotaStatus(context.Background(), AICodeProbeRequest{
 					BaseURL:      tc.baseURL,
+					AuthMode:     tc.authMode,
 					AccessToken:  "tok",
 					QuotaProject: tc.quotaProject,
 					HTTPClient:   client,
@@ -680,9 +685,10 @@ func TestClaimAICodeBankedQuotaResetProbe(t *testing.T) {
 
 func TestParseGoogleInBandRPCErrorAndHTTP200Detection(t *testing.T) {
 	cases := []struct {
-		name       string
-		body       string
-		wantStatus AntigravityProbeStatus
+		name             string
+		body             string
+		wantStatus       AntigravityProbeStatus
+		wantAICodeStatus AntigravityProbeStatus
 	}{
 		{
 			name:       "object 401 UNAUTHENTICATED",
@@ -690,8 +696,13 @@ func TestParseGoogleInBandRPCErrorAndHTTP200Detection(t *testing.T) {
 			wantStatus: AntigravityProbeStatusUnauthorized,
 		},
 		{
-			name:       "array-wrapped 403 PERMISSION_DENIED",
+			name:       "array-wrapped 403 PERMISSION_DENIED on HTTP 200 stays Forbidden (not backend 403 fallback)",
 			body:       `[{"error":{"code":403,"status":"PERMISSION_DENIED","message":"forbidden"}}]`,
+			wantStatus: AntigravityProbeStatusForbidden,
+		},
+		{
+			name:       "array-wrapped 403 TOS_VIOLATION",
+			body:       `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}]`,
 			wantStatus: AntigravityProbeStatusForbidden,
 		},
 		{
@@ -728,20 +739,25 @@ func TestParseGoogleInBandRPCErrorAndHTTP200Detection(t *testing.T) {
 				}),
 			}
 
+			wantAICode := tc.wantAICodeStatus
+			if wantAICode == 0 {
+				wantAICode = tc.wantStatus
+			}
+
 			// 1. doAICodeProbeGET (via FetchAICodeConfig)
 			if _, gotStatus, errCfg := FetchAICodeConfig(context.Background(), AICodeProbeRequest{
 				AccessToken: "tok",
 				HTTPClient:  client,
-			}); errCfg == nil || gotStatus != tc.wantStatus {
-				t.Fatalf("FetchAICodeConfig HTTP 200 in-band error = (status=%v, err=%v), want status=%v and non-nil err", gotStatus, errCfg, tc.wantStatus)
+			}); errCfg == nil || gotStatus != wantAICode {
+				t.Fatalf("FetchAICodeConfig HTTP 200 in-band error = (status=%v, err=%v), want status=%v and non-nil err", gotStatus, errCfg, wantAICode)
 			}
 
 			// 2. ClaimAICodeBankedQuotaReset
 			if _, gotStatus, errClaim := ClaimAICodeBankedQuotaReset(context.Background(), AICodeProbeRequest{
 				AccessToken: "tok",
 				HTTPClient:  client,
-			}, "rst-1", ""); errClaim == nil || gotStatus != tc.wantStatus {
-				t.Fatalf("ClaimAICodeBankedQuotaReset HTTP 200 in-band error = (status=%v, err=%v), want status=%v and non-nil err", gotStatus, errClaim, tc.wantStatus)
+			}, "rst-1", ""); errClaim == nil || gotStatus != wantAICode {
+				t.Fatalf("ClaimAICodeBankedQuotaReset HTTP 200 in-band error = (status=%v, err=%v), want status=%v and non-nil err", gotStatus, errClaim, wantAICode)
 			}
 
 			// 3. FetchAntigravityAvailableModels
@@ -772,7 +788,7 @@ func TestParseGoogleInBandRPCErrorAndHTTP200Detection(t *testing.T) {
 	})
 
 	t.Run("HTTP 200 with only ACCESS_TOKEN_SCOPE_INSUFFICIENT details falls back to 403", func(t *testing.T) {
-		const scopeOnlyBody = `{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
+		const scopeOnlyBody = `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
 		client := &http.Client{
 			Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
 				return &http.Response{
@@ -820,7 +836,7 @@ func TestParseGoogleInBandRPCErrorAndHTTP200Detection(t *testing.T) {
 
 		// Non-2xx HTTP 400 with ACCESS_TOKEN_SCOPE_INSUFFICIENT also preserves HTTP 400
 		// even when the JSON body has only details and no explicit code/status.
-		for _, body := range []string{errBody, `{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`} {
+		for _, body := range []string{errBody, `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`} {
 			http400Client := &http.Client{
 				Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
 					return &http.Response{
@@ -1152,15 +1168,15 @@ func TestParseAICodeConfigAndLicensesRejectMalformedContainers(t *testing.T) {
 		})
 	}
 
-	// Null, absent, empty, and all-disabled catalogs remain valid.
-	if cfg, ok := ParseAICodeConfig([]byte(`{"experimentConfig":null,"availableModels":null,"availableExperiences":[],"agySurfaceConfig":null}`)); !ok || cfg == nil {
-		t.Fatalf("ParseAICodeConfig(nulls/empty) = (%+v, %v), want valid", cfg, ok)
+	// Empty successful responses do not replace a verified catalog.
+	if cfg, ok := ParseAICodeConfig([]byte(`{"experimentConfig":null,"availableModels":null,"availableExperiences":[],"agySurfaceConfig":null}`)); ok || cfg != nil {
+		t.Fatalf("ParseAICodeConfig(nulls/empty) = (%+v, %v), want invalid", cfg, ok)
 	}
 	if cfg, ok := ParseAICodeConfig([]byte(`{"availableExperiences":[{"name":"x","model":null,"disabled":true,"surfaceConfig":null}],"availableModels":[{"modelId":"m","disabled":true}]}`)); !ok || cfg == nil {
 		t.Fatalf("ParseAICodeConfig(all-disabled/null fields) = (%+v, %v), want valid", cfg, ok)
 	}
-	if lic, ok := ParseAICodeLicenses([]byte(`{"licenses":null}`)); !ok || lic == nil {
-		t.Fatalf("ParseAICodeLicenses(null) = (%+v, %v), want valid", lic, ok)
+	if lic, ok := ParseAICodeLicenses([]byte(`{"licenses":null}`)); ok || lic != nil {
+		t.Fatalf("ParseAICodeLicenses(null) = (%+v, %v), want invalid", lic, ok)
 	}
 }
 
@@ -1511,6 +1527,523 @@ func TestParseAICodeConfigSnakeCaseAndCamelCaseParity(t *testing.T) {
 			t.Run("reject/"+tc.name, func(t *testing.T) {
 				if cfg, ok := ParseAICodeConfig([]byte(tc.payload)); ok || cfg != nil {
 					t.Fatalf("ParseAICodeConfig(%s) = (%+v, %v), want (nil, false)", tc.payload, cfg, ok)
+				}
+			})
+		}
+	})
+}
+
+func TestAICodeHub2360ControlPlaneRequiredFieldsCatalogGatesAnd403Classification(t *testing.T) {
+	t.Run("FetchAICodeLicenses requires non-empty userTier", func(t *testing.T) {
+		for _, body := range []string{`{"licenses":[]}`, `{"licenses":[{"tierDisplayName":"Pro"}]}`, `{}`} {
+			client := &http.Client{
+				Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			}
+			resp, status, errFetch := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+				AccessToken: "tok",
+				HTTPClient:  client,
+			})
+			if errFetch == nil || resp != nil || status == AntigravityProbeStatusSuccess {
+				t.Fatalf("FetchAICodeLicenses(%s) = (resp=%+v, status=%v, err=%v), want error", body, resp, status, errFetch)
+			}
+		}
+	})
+
+	t.Run("FetchAICodeQuotaStatus requires quotaSummary on consumer response without business buckets", func(t *testing.T) {
+		for _, body := range []string{
+			`{}`,
+			`{"availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"100"}]}`,
+		} {
+			client := &http.Client{
+				Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			}
+			resp, status, errFetch := FetchAICodeQuotaStatus(context.Background(), AICodeProbeRequest{
+				AccessToken: "tok",
+				HTTPClient:  client,
+			})
+			if errFetch == nil || resp != nil || status == AntigravityProbeStatusSuccess {
+				t.Fatalf("FetchAICodeQuotaStatus(consumer %s) = (resp=%+v, status=%v, err=%v), want missing quotaSummary error", body, resp, status, errFetch)
+			}
+		}
+	})
+
+	t.Run("ValidateAICodeConfigCatalog and BuildAICodeCatalogHints enforce all 4 Hub 2.36.0 gates", func(t *testing.T) {
+		gateCases := []struct {
+			name    string
+			payload string
+			wantErr bool
+		}{
+			{
+				name: "gate1_missing_agySurfaceConfig",
+				payload: `{
+					"availableExperiences": [
+						{"name": "exp-agent", "model": {"modelId": "gemini-4-carbon-high"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M660"}}
+					]
+				}`,
+				wantErr: true,
+			},
+			{
+				name: "gate2_empty_availableExperiences",
+				payload: `{
+					"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-agent"], "defaultExperience": "exp-agent"}},
+					"availableExperiences": []
+				}`,
+				wantErr: true,
+			},
+			{
+				name: "gate3_zero_experiences_with_surfaceConfig",
+				payload: `{
+					"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-agent"], "defaultExperience": "exp-agent"}},
+					"availableExperiences": [
+						{"name": "exp-agent", "model": {"modelId": "gemini-4-carbon-high"}}
+					]
+				}`,
+				wantErr: true,
+			},
+			{
+				name: "gate4_unknown_or_unspecified_model_enum",
+				payload: `{
+					"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-agent"], "defaultExperience": "exp-agent"}},
+					"availableExperiences": [
+						{"name": "exp-agent", "model": {"modelId": "gemini-4-carbon-high"}, "surfaceConfig": {"clientModelEnumName": "MODEL_UNSPECIFIED"}}
+					]
+				}`,
+				wantErr: true,
+			},
+			{
+				name: "gate4_agent_experience_disabled",
+				payload: `{
+					"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-agent"], "defaultExperience": "exp-agent"}},
+					"availableExperiences": [
+						{"name": "exp-agent", "model": {"modelId": "gemini-4-carbon-high"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M660", "disabled": true}}
+					]
+				}`,
+				wantErr: true,
+			},
+			{
+				name: "all_4_gates_pass",
+				payload: `{
+					"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-agent"], "defaultExperience": "exp-agent"}},
+					"availableExperiences": [
+						{"name": "exp-agent", "model": {"modelId": "gemini-4-carbon-high"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M660", "disabled": false}}
+					]
+				}`,
+				wantErr: false,
+			},
+		}
+		for _, tc := range gateCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, ok := ParseAICodeConfig([]byte(tc.payload))
+				if !ok || cfg == nil {
+					t.Fatalf("ParseAICodeConfig(%s) failed", tc.name)
+				}
+				errVal := ValidateAICodeConfigCatalog(cfg)
+				if (errVal != nil) != tc.wantErr {
+					t.Fatalf("ValidateAICodeConfigCatalog(%s) err = %v, wantErr = %v", tc.name, errVal, tc.wantErr)
+				}
+				hints, errBuild := BuildAICodeCatalogHints(cfg, nil)
+				if (errBuild != nil) != tc.wantErr {
+					t.Fatalf("BuildAICodeCatalogHints(%s) err = %v, wantErr = %v", tc.name, errBuild, tc.wantErr)
+				}
+				if !tc.wantErr {
+					if _, hasModel := hints.ModelIDs["gemini-4-carbon-high"]; !hasModel {
+						t.Fatalf("BuildAICodeCatalogHints missing gemini-4-carbon-high: %+v", hints.ModelIDs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("403 LOCATION_NOT_ELIGIBLE and zero-ErrorInfo PERMISSION_DENIED are not classified as Forbidden ban", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			body       string
+			wantStatus AntigravityProbeStatus
+		}{
+			{
+				name:       "location_not_eligible",
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`,
+				wantStatus: AntigravityProbeStatusLocationNotEligible,
+			},
+			{
+				name:       "zero_errorinfo_permission_denied",
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"backend denied"}}`,
+				wantStatus: AntigravityProbeStatusBackendPermissionDenied,
+			},
+			{
+				name:       "tos_violation_stays_forbidden",
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
+				wantStatus: AntigravityProbeStatusForbidden,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{
+					Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusForbidden,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+						}, nil
+					}),
+				}
+				_, status, errFetch := FetchAICodeConfig(context.Background(), AICodeProbeRequest{
+					AccessToken: "tok",
+					HTTPClient:  client,
+				})
+				if errFetch == nil || status != tc.wantStatus {
+					t.Fatalf("FetchAICodeConfig(%s) = (status=%v, err=%v), want status=%v", tc.name, status, errFetch, tc.wantStatus)
+				}
+			})
+		}
+	})
+
+	t.Run("doAICodeProbeRequest omits X-Goog-User-Project per Hub 2.36.0 rules", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			authMode string
+			baseURL  string
+			wantHdr  string
+		}{
+			{name: "paygo", authMode: "business_agent_platform_paygo", baseURL: antigravity.AICodeAPIEndpoint, wantHdr: ""},
+			{name: "enterprise_cloudcode_pa", authMode: "business_licensed_enterprise", baseURL: "https://daily-cloudcode-pa.googleapis.com", wantHdr: ""},
+			{name: "rep_googleapis", authMode: "", baseURL: "https://us-central1.rep.googleapis.com", wantHdr: ""},
+			{name: "aiplatform", authMode: "", baseURL: "https://aiplatform.googleapis.com", wantHdr: ""},
+		} {
+			var seenProj string
+			client := &http.Client{
+				Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+					seenProj = req.Header.Get("X-Goog-User-Project")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"licenses":[{"userTier":"g1-pro-tier"}]}`)),
+					}, nil
+				}),
+			}
+			_, _, _ = FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+				BaseURL:      tc.baseURL,
+				AccessToken:  "tok",
+				QuotaProject: "proj-1",
+				AuthMode:     tc.authMode,
+				HTTPClient:   client,
+			})
+			if seenProj != tc.wantHdr {
+				t.Fatalf("%s X-Goog-User-Project = %q, want %q", tc.name, seenProj, tc.wantHdr)
+			}
+		}
+	})
+
+	t.Run("Gate 4 validates MODEL_ enum structure, FetchAICodeLicenses enforces string userTier, and FetchAICodeQuotaStatus requires non-empty buckets", func(t *testing.T) {
+		// A well-formed enum does not need to exist in an older descriptor.
+		for _, goodEnum := range []string{"MODEL_PLACEHOLDER_M18", "MODEL_GEMINI_2_5_FLASH", "MODEL_CLAUDE_SONNET_4_6", "MODEL_GEMINI_9_FLASH", "MODEL_PLACEHOLDER_M9999"} {
+			payload := `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"` + goodEnum + `"}}]}`
+			cfg, ok := ParseAICodeConfig([]byte(payload))
+			if !ok || cfg == nil {
+				t.Fatalf("ParseAICodeConfig(%s) failed", goodEnum)
+			}
+			if errVal := ValidateAICodeConfigCatalog(cfg); errVal != nil {
+				t.Fatalf("ValidateAICodeConfigCatalog(%s) = %v, want nil", goodEnum, errVal)
+			}
+		}
+		for _, badEnum := range []string{
+			"MODEL_UNSPECIFIED",
+			"MODEL_",
+			"MODEL_FUTURE-DASH",
+			"MODEL_FUTURE.lower",
+			"MODEL_FUTURE_模型",
+			"MODEL_PLACEHOLDER_m18",
+			"model_placeholder_m18",
+			" MODEL_PLACEHOLDER_M18 ",
+			"MODEL_PLACEHOLDER_M18 ",
+			" MODEL_PLACEHOLDER_M18",
+			`\tMODEL_PLACEHOLDER_M18\n`,
+			" MODEL_GEMINI_2_5_FLASH ",
+		} {
+			for _, payload := range []string{
+				`{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"` + badEnum + `"}}]}`,
+				`{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","model":{"modelId":"gemini-3-flash"},"surface_config":{"client_model_enum_name":"` + badEnum + `"}}]}`,
+				`{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-a"]}},"availableExperiences":[{"name":"exp-a","client_model_enum_name":"` + badEnum + `","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{}}]}`,
+			} {
+				cfg, ok := ParseAICodeConfig([]byte(payload))
+				if !ok || cfg == nil {
+					t.Fatalf("ParseAICodeConfig(%q) failed", badEnum)
+				}
+				if errVal := ValidateAICodeConfigCatalog(cfg); errVal == nil {
+					t.Fatalf("ValidateAICodeConfigCatalog(%q) = nil, want error (payload=%s)", badEnum, payload)
+				}
+			}
+		}
+
+		// FetchAICodeLicenses must reject non-string or blank userTier.
+		for _, badLic := range []string{`{"licenses":[{"userTier":123}]}`, `{"licenses":[{"userTier":"   "}]}`, `{"licenses":[{"userTier":true}]}`} {
+			client := &http.Client{
+				Transport: aicodeProbeRoundTripper(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(badLic)),
+					}, nil
+				}),
+			}
+			if _, status, errLic := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{AccessToken: "tok", HTTPClient: client}); errLic == nil || status != AntigravityProbeStatusTransientError {
+				t.Fatalf("FetchAICodeLicenses(%s) = (status=%v, err=%v), want TransientError", badLic, status, errLic)
+			}
+		}
+
+		// FetchAICodeQuotaStatus must reject groups with zero buckets when quotaSummary is absent.
+		emptyGroupsClient := &http.Client{
+			Transport: aicodeProbeRoundTripper(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"groups":[{"displayName":"empty","buckets":[]}]}`)),
+				}, nil
+			}),
+		}
+		if _, status, errQ := FetchAICodeQuotaStatus(context.Background(), AICodeProbeRequest{AccessToken: "tok", HTTPClient: emptyGroupsClient}); errQ == nil || status != AntigravityProbeStatusTransientError {
+			t.Fatalf("FetchAICodeQuotaStatus(empty buckets) = (status=%v, err=%v), want TransientError", status, errQ)
+		}
+	})
+
+	t.Run("classifyAICodeProbeStatus enforces strict 06 §19.3 and structured-reason precedence", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			httpStatus int
+			body       string
+			want       AntigravityProbeStatus
+		}{
+			{
+				name:       "strict_denial_overrides_quoted_scope_and_location",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "hard_billing_g1_credits_after_location_not_eligible_wins",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "hard_billing_enterprise_quota_after_location_not_eligible_wins",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_400_zero_errorinfo_permission_denied_is_not_backend_permission_denied",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"bad request"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_403_blank_status_is_not_backend_permission_denied",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"message":"denied without status"}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_200_inband_code_7_zero_errorinfo_permission_denied_is_not_backend_permission_denied",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":7,"status":"PERMISSION_DENIED","message":"backend denied"}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_403_lowercase_permission_denied_is_not_backend_permission_denied",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"permission_denied","message":"lowercase"}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_403_padded_permission_denied_is_not_backend_permission_denied",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":" PERMISSION_DENIED ","message":"padded"}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_403_account_suspended_beats_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_403_prepaid_balance_exceeded_beats_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXCEEDED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_403_non_errorinfo_invalid_scope_ignored_and_falls_back",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"INVALID_SCOPE"}]}}`,
+				want:       AntigravityProbeStatusBackendPermissionDenied,
+			},
+			{
+				name:       "http_200_inband_code_13_permission_denied_is_not_backend_permission_denied",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":13,"status":"PERMISSION_DENIED","message":"internal"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_403_debuginfo_detail_scope_text_ignored_and_falls_back",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","detail":"backend trace: ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				want:       AntigravityProbeStatusBackendPermissionDenied,
+			},
+			{
+				name:       "http_403_gemini_enterprise_quota_exceeded_beats_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_403_project_disabled_beats_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PROJECT_DISABLED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_429_account_suspended_is_strict_denial_not_rate_limit",
+				httpStatus: http.StatusTooManyRequests,
+				body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_429_prepaid_balance_exceeded_is_strict_denial_not_rate_limit",
+				httpStatus: http.StatusTooManyRequests,
+				body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXCEEDED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_200_inband_resource_exhausted_account_suspended_is_strict_denial",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":8,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_200_inband_429_insufficient_credits_is_strict_denial",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_CREDITS"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_429_plain_resource_exhausted_remains_rate_limited",
+				httpStatus: http.StatusTooManyRequests,
+				body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota temporarily exhausted"}}`,
+				want:       AntigravityProbeStatusRateLimited,
+			},
+			{
+				name:       "http_401_access_token_expired_remains_unauthorized",
+				httpStatus: http.StatusUnauthorized,
+				body:       `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:       AntigravityProbeStatusUnauthorized,
+			},
+			{
+				name:       "http_500_with_scope_text_is_not_scope_insufficient",
+				httpStatus: http.StatusInternalServerError,
+				body:       `{"error":{"code":500,"status":"INTERNAL","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_200_inband_500_with_scope_text_is_not_scope_insufficient",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":500,"status":"INTERNAL","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_403_typeless_detail_scope_reason_ignored_and_falls_back",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				want:       AntigravityProbeStatusBackendPermissionDenied,
+			},
+			{
+				name:       "http_403_wire_with_inner_401_access_token_expired_is_strict_denial",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_200_inband_401_access_token_expired_remains_unauthorized",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:       AntigravityProbeStatusUnauthorized,
+			},
+			{
+				name:       "http_500_wire_with_inner_403_scope_errorinfo_is_transient_not_forbidden",
+				httpStatus: http.StatusInternalServerError,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				want:       AntigravityProbeStatusTransientError,
+			},
+			{
+				name:       "http_400_unstructured_invalid_argument_scope_text_is_not_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"invalid payload mentioning ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_200_inband_400_unstructured_scope_text_is_not_scope_insufficient",
+				httpStatus: http.StatusOK,
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"echoed ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_400_raw_text_scope_is_not_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `plain text ACCESS_TOKEN_SCOPE_INSUFFICIENT`,
+				want:       AntigravityProbeStatusError,
+			},
+			{
+				name:       "http_403_oauth_invalid_scope_is_not_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":"invalid_scope"}`,
+				want:       AntigravityProbeStatusForbidden,
+			},
+			{
+				name:       "http_400_oauth_invalid_scope_is_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":"invalid_scope"}`,
+				want:       AntigravityProbeStatusScopeInsufficient,
+			},
+			{
+				name:       "http_400_structured_errorinfo_scope_is_scope_insufficient",
+				httpStatus: http.StatusBadRequest,
+				body:       `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				want:       AntigravityProbeStatusScopeInsufficient,
+			},
+			{
+				name:       "http_403_unstructured_message_scope_is_scope_insufficient",
+				httpStatus: http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				want:       AntigravityProbeStatusScopeInsufficient,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{
+					Transport: aicodeProbeRoundTripper(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: tc.httpStatus,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+						}, nil
+					}),
+				}
+				_, status, errCfg := FetchAICodeConfig(context.Background(), AICodeProbeRequest{AccessToken: "tok", HTTPClient: client})
+				if errCfg == nil || status != tc.want {
+					t.Fatalf("FetchAICodeConfig(%s) = (status=%v, err=%v), want status=%v", tc.name, status, errCfg, tc.want)
 				}
 			})
 		}

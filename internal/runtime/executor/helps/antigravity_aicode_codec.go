@@ -5,9 +5,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"golang.org/x/net/http/httpguts"
 )
 
 // AntigravityAICodeFallbackCreditExperience is the fallback AICode experience ID
@@ -99,6 +102,89 @@ func isGoogleOneAICreditItem(item ojson.Result) bool {
 	default:
 		return false
 	}
+}
+
+// isNonCreditTypeUpgradeEnumItem reports whether item represents Hub 2.36.0
+// UserTier.UpgradeType GOOGLE_ONE_HELIUM (4), which is NOT a Credit.CreditType
+// and must never be emitted into enabledCreditTypes or aicode.enabledCredits.
+func isNonCreditTypeUpgradeEnumItem(item ojson.Result) bool {
+	switch item.Type {
+	case ojson.String:
+		trimmed := strings.TrimSpace(item.String())
+		return strings.EqualFold(trimmed, "GOOGLE_ONE_HELIUM") || trimmed == "4"
+	case ojson.Number:
+		if n, ok := antigravity.ParseExactJSONInt64(item); ok && n == 4 {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func filterValidCreditTypesArray(res ojson.Result) (*ojson.Doc, bool, bool) {
+	if !res.Exists() || !res.IsArray() {
+		return nil, false, false
+	}
+	arrDoc := ojson.NewDocString("[]")
+	removed := false
+	kept := 0
+	for _, item := range res.Array() {
+		if isNonCreditTypeUpgradeEnumItem(item) {
+			removed = true
+			continue
+		}
+		if raw := strings.TrimSpace(item.Raw); raw != "" {
+			_ = arrDoc.SetRawBytes("-1", []byte(raw))
+			kept++
+		}
+	}
+	if !removed {
+		return nil, false, false
+	}
+	if kept == 0 {
+		return nil, true, false
+	}
+	return arrDoc, true, true
+}
+
+var antigravityAllCreditFieldPaths = []string{
+	"enabledCreditTypes",
+	"enabled_credit_types",
+	"request.enabledCreditTypes",
+	"request.enabled_credit_types",
+	"aicode.enabledCredits",
+	"aicode.enabled_credits",
+	"request.aicode.enabledCredits",
+	"request.aicode.enabled_credits",
+}
+
+// ValidateAntigravityFinalCreditTypesDoc performs read-only post-finalization
+// validation on doc, rejecting any credit field containing Hub 2.36.0
+// UserTier.UpgradeType GOOGLE_ONE_HELIUM (4) without mutating user-configured
+// payload rules.
+func ValidateAntigravityFinalCreditTypesDoc(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	for _, path := range antigravityAllCreditFieldPaths {
+		val := doc.Get(path)
+		if !val.Exists() || val.Type == ojson.Null {
+			continue
+		}
+		if val.IsArray() {
+			for _, item := range val.Array() {
+				if isNonCreditTypeUpgradeEnumItem(item) {
+					return fmt.Errorf("antigravity request rejected: %s must not contain non-CreditType upgrade enum GOOGLE_ONE_HELIUM (4)", path)
+				}
+			}
+			continue
+		}
+		if isNonCreditTypeUpgradeEnumItem(val) {
+			return fmt.Errorf("antigravity request rejected: %s must not contain non-CreditType upgrade enum GOOGLE_ONE_HELIUM (4)", path)
+		}
+	}
+	return nil
 }
 
 func hasGoogleOneAICreditType(res ojson.Result) bool {
@@ -351,6 +437,11 @@ var aicodeGenerationConfigFieldAliases = [][2]string{
 	{"responseMimeType", "response_mime_type"},
 	{"responseSchema", "response_schema"},
 	{"responseJsonSchema", "response_json_schema"},
+	{"presencePenalty", "presence_penalty"},
+	{"frequencyPenalty", "frequency_penalty"},
+	{"responseLogprobs", "response_logprobs"},
+	{"responseModalities", "response_modalities"},
+	{"mediaResolution", "media_resolution"},
 }
 
 func canonicalizeAICodeThinkingConfigAtDoc(doc *ojson.Doc, genConfigPath string) {
@@ -599,12 +690,25 @@ func StageAntigravityV1InternalCreditsDoc(doc *ojson.Doc, experience ...string) 
 	}
 	if chosen.Exists() && chosen.Type != ojson.Null && chosen.Raw != "" {
 		rawBytes := []byte(chosen.Raw)
-		_ = doc.SetRawBytes("request.enabledCreditTypes", rawBytes)
-		staged.StagedRaw = doc.Get("request.enabledCreditTypes").Raw
-		if hasGoogleOneAICreditType(chosen) {
-			_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(`["GOOGLE_ONE_AI"]`))
-			staged.StagedEnabledCredits = true
-			staged.StagedAICodeRaw = doc.Get("request.aicode.enabledCredits").Raw
+		hasEffective := true
+		if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(chosen); changed {
+			if hasRemaining {
+				rawBytes = filteredDoc.Bytes()
+			} else {
+				hasEffective = false
+			}
+		}
+		if hasEffective {
+			_ = doc.SetRawBytes("request.enabledCreditTypes", rawBytes)
+			effectiveECT := doc.Get("request.enabledCreditTypes")
+			staged.StagedRaw = effectiveECT.Raw
+			if hasGoogleOneAICreditType(effectiveECT) {
+				_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(`["GOOGLE_ONE_AI"]`))
+				staged.StagedEnabledCredits = true
+				staged.StagedAICodeRaw = doc.Get("request.aicode.enabledCredits").Raw
+			}
+		} else {
+			_ = doc.Delete("request.enabledCreditTypes")
 		}
 	}
 	if len(experience) > 0 {
@@ -722,6 +826,12 @@ func resolveV1InternalEffectiveCredits(ctx context.Context, doc *ojson.Doc, omit
 	// Standalone framing without staging metadata inspects only request.enabledCreditTypes.
 	if staged == nil {
 		if isNonEmptyJSONArray(reqECT) {
+			if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(reqECT); changed {
+				if hasRemaining {
+					return ojson.ParseBytes(filteredDoc.Bytes()), true
+				}
+				return ojson.Result{}, false
+			}
 			return reqECT, true
 		}
 		return ojson.Result{}, false
@@ -839,7 +949,7 @@ func SuppressAntigravityV1InternalPaidCreditsDoc(doc *ojson.Doc) *ojson.Doc {
 	if !needsEdit {
 		return doc
 	}
-	out := ojson.NewDoc(bytes.Clone(doc.Bytes()))
+	out := ojson.NewDoc(doc.Bytes())
 	for _, path := range v1InternalCreditFieldPaths {
 		filteredDoc, changed, hasRemaining := stripGoogleOneAICreditsFromArray(out.Get(path))
 		if !changed {
@@ -876,7 +986,7 @@ func frameAntigravityV1InternalDoc(ctx context.Context, doc *ojson.Doc, omitCred
 	if !needsFrame {
 		return doc
 	}
-	framed := ojson.NewDoc(bytes.Clone(doc.Bytes()))
+	framed := ojson.NewDoc(doc.Bytes())
 	effectiveCredits, hasCredits := resolveV1InternalEffectiveCredits(ctx, framed, omitCredits, staged)
 	StripAntigravityAICodeOnlyFieldsDoc(framed)
 	_ = framed.Delete("request.enabledCreditTypes")
@@ -915,7 +1025,12 @@ func aicodeHasExplicitNonEmptyCredits(aicodeObj ojson.Result) bool {
 		return false
 	}
 	if res.IsArray() {
-		return len(res.Array()) > 0
+		for _, item := range res.Array() {
+			if !isNonCreditTypeUpgradeEnumItem(item) {
+				return true
+			}
+		}
+		return false
 	}
 	return strings.TrimSpace(res.Raw) != ""
 }
@@ -953,10 +1068,32 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 	_ = doc.Delete("enabledCreditTypes")
 	_ = doc.Delete("enabled_credit_types")
 	_ = doc.Delete("request.enabled_credit_types")
+	if doc.Get("request.aicode.enabled_credits").Exists() {
+		_ = doc.Delete("request.aicode.enabled_credits")
+	}
 	if hasGoogleOneCredit {
 		_ = doc.SetRawBytes("request.enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`))
 		staged.StagedEnabledCredits = true
 		staged.StagedEnabledCreditsRaw = doc.Get("request.enabledCreditTypes").Raw
+	} else {
+		if existingECT := doc.Get("request.enabledCreditTypes"); existingECT.Exists() {
+			if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(existingECT); changed {
+				if hasRemaining {
+					_ = doc.SetRawBytes("request.enabledCreditTypes", filteredDoc.Bytes())
+				} else {
+					_ = doc.Delete("request.enabledCreditTypes")
+				}
+			}
+		}
+		if existingAICodeEC := doc.Get("request.aicode.enabledCredits"); existingAICodeEC.Exists() {
+			if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(existingAICodeEC); changed {
+				if hasRemaining {
+					_ = doc.SetRawBytes("request.aicode.enabledCredits", filteredDoc.Bytes())
+				} else {
+					_ = doc.Delete("request.aicode.enabledCredits")
+				}
+			}
+		}
 	}
 
 	if effectiveExp == "" && hasGoogleOneCredit && !opts.DisableCreditFallback {
@@ -1034,15 +1171,24 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		if trimmedExp != "" {
 			_ = out.Set("aicode.experience", trimmedExp)
 		}
-		if trimmedTier != "" {
+		if opts.Staged == nil && trimmedTier != "" {
 			_ = out.Set("entitlement.userTier", trimmedTier)
 		}
-		if opts.BusinessMode {
+		if opts.Staged == nil && opts.BusinessMode {
 			if formattedParent := FormatAntigravityBusinessParent(opts.Parent); formattedParent != "" {
 				_ = out.Set("parent", formattedParent)
 			}
 		}
 		return out, extraHeaders, nil
+	}
+
+	if errLabels := ValidateAntigravityRequestLabelsDoc(v1InternalDoc); errLabels != nil {
+		return nil, nil, errLabels
+	}
+	if !opts.CreditsFiltered {
+		if errCredits := ValidateAntigravityFinalCreditTypesDoc(v1InternalDoc); errCredits != nil {
+			return nil, nil, errCredits
+		}
 	}
 
 	existingAICode := v1InternalDoc.Get("request.aicode")
@@ -1173,16 +1319,22 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 	if errValidate := validateAICodeThinkingConfigDoc(out); errValidate != nil {
 		return nil, nil, errValidate
 	}
+	if errEnums := applyAICodeRequestEnumsDoc(out, "", false); errEnums != nil {
+		return nil, nil, errEnums
+	}
+	if errCredits := ValidateAntigravityFinalCreditTypesDoc(out); errCredits != nil {
+		return nil, nil, errCredits
+	}
 
 	// Attach entitlement.userTier without overwriting a user-configured tier.
 	existingEnt := v1InternalDoc.Get("request.entitlement")
-	if !existingEnt.Exists() || !existingEnt.IsObject() {
+	if opts.Staged == nil && !existingEnt.IsObject() {
 		existingEnt = v1InternalDoc.Get("entitlement")
 	}
 	if existingEnt.Exists() && existingEnt.IsObject() {
 		_ = out.SetRawBytes("entitlement", []byte(existingEnt.Raw))
 	}
-	if trimmedTier != "" {
+	if opts.Staged == nil && trimmedTier != "" {
 		if existingTier := out.Get("entitlement.userTier"); !existingTier.Exists() || strings.TrimSpace(existingTier.String()) == "" {
 			_ = out.Set("entitlement.userTier", trimmedTier)
 		}
@@ -1194,15 +1346,21 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		parentVal := ""
 		if reqParent := v1InternalDoc.Get("request.parent"); reqParent.Type == ojson.String && strings.TrimSpace(reqParent.String()) != "" {
 			parentVal = FormatAntigravityBusinessParent(reqParent.String())
-		} else if topParent := v1InternalDoc.Get("parent"); topParent.Type == ojson.String && strings.TrimSpace(topParent.String()) != "" {
-			parentVal = FormatAntigravityBusinessParent(topParent.String())
-		} else if strings.TrimSpace(opts.Parent) != "" {
-			parentVal = FormatAntigravityBusinessParent(opts.Parent)
+		} else if opts.Staged == nil {
+			if topParent := v1InternalDoc.Get("parent"); topParent.Type == ojson.String && strings.TrimSpace(topParent.String()) != "" {
+				parentVal = FormatAntigravityBusinessParent(topParent.String())
+			} else {
+				parentVal = FormatAntigravityBusinessParent(opts.Parent)
+			}
 		}
 		if parentVal != "" {
 			_ = out.Set("parent", parentVal)
 		}
-		applyBusinessAICodeLabelsDoc(out, extraHeaders)
+		fallbackReqID := aicodeCorrelationID(v1InternalDoc.Get("requestId"))
+		if fallbackReqID == "" {
+			fallbackReqID = aicodeCorrelationID(v1InternalDoc.Get("request.requestId"))
+		}
+		applyBusinessAICodeLabelsDoc(out, fallbackReqID, extraHeaders)
 	}
 
 	// Belt-and-suspenders guard against protojson oneof inference collision.
@@ -1211,6 +1369,76 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 	}
 
 	return out, extraHeaders, nil
+}
+
+var aicodeRequestEnums = []struct {
+	paths []string
+	names []string
+}{
+	{
+		[]string{"toolConfig.functionCallingConfig.mode", "toolConfig.function_calling_config.mode"},
+		[]string{"MODE_UNSPECIFIED", "AUTO", "ANY", "NONE"},
+	},
+	{
+		[]string{
+			"generationConfig.thinkingConfig.thinkingLevel", "generationConfig.thinkingConfig.thinking_level",
+			"generationConfig.thinking_config.thinkingLevel", "generationConfig.thinking_config.thinking_level",
+		},
+		[]string{"THINKING_LEVEL_UNSPECIFIED", "LOW", "MEDIUM", "HIGH", "MINIMAL"},
+	},
+}
+
+// NormalizeAntigravityAICodeRequestEnumsDoc converts supported enum inputs to
+// ProtoJSON names before user payload rules. Unsupported values are rejected
+// instead of being silently replaced with another mode or level.
+func NormalizeAntigravityAICodeRequestEnumsDoc(doc *ojson.Doc) error {
+	return applyAICodeRequestEnumsDoc(doc, "request.", true)
+}
+
+func applyAICodeRequestEnumsDoc(doc *ojson.Doc, prefix string, normalize bool) error {
+	if doc == nil {
+		return nil
+	}
+	for _, enum := range aicodeRequestEnums {
+		for _, path := range enum.paths {
+			value := doc.Get(prefix + path)
+			if !value.Exists() || value.Type == ojson.Null {
+				continue
+			}
+			name := ""
+			if code, ok := aicodeNumberedEnum(value); ok && code >= 0 && code < int64(len(enum.names)) {
+				name = enum.names[code]
+			} else if value.Type == ojson.String {
+				for _, candidate := range enum.names {
+					if strings.EqualFold(strings.TrimSpace(value.Str), candidate) {
+						name = candidate
+						break
+					}
+				}
+			}
+			if name == "" {
+				return fmt.Errorf("unsupported aicode enum at %s", path)
+			}
+			if normalize && value.String() != name {
+				_ = doc.Set(prefix+path, name)
+			}
+		}
+	}
+	return nil
+}
+
+func aicodeNumberedEnum(value ojson.Result) (int64, bool) {
+	switch value.Type {
+	case ojson.Number:
+		return antigravity.ParseExactJSONInt64(value)
+	case ojson.String:
+		trimmed := strings.TrimSpace(value.Str)
+		if isPureASCIIInteger(trimmed) {
+			code, errParse := strconv.ParseInt(trimmed, 10, 64)
+			return code, errParse == nil
+		}
+	}
+	return 0, false
 }
 
 func hasAICodeThinkingBudget(res ojson.Result) bool {
@@ -1233,58 +1461,542 @@ func validateAICodeThinkingConfigDoc(out *ojson.Doc) error {
 	return nil
 }
 
-func applyBusinessAICodeLabelsDoc(out *ojson.Doc, extraHeaders http.Header) {
+func aicodeCorrelationID(value ojson.Result) string {
+	if value.Type != ojson.String || !httpguts.ValidHeaderFieldValue(value.Str) {
+		return ""
+	}
+	return strings.TrimSpace(value.Str)
+}
+
+func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extraHeaders http.Header) {
 	if out == nil {
 		return
 	}
-	labelsRes := out.Get("labels")
-	if !labelsRes.Exists() || !labelsRes.IsObject() {
-		return
-	}
-	newLabels := ojson.NewDocString("{}")
-	kept := 0
-	labelsRes.ForEach(func(k, v ojson.Result) bool {
-		key := k.String()
-		switch key {
-		case "prompt_id":
-			if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
-				extraHeaders.Set("X-Aicode-Prompt-Id", val)
+	if labelsRes := out.Get("labels"); labelsRes.Exists() && labelsRes.IsObject() {
+		newLabels := ojson.NewDocString("{}")
+		kept := 0
+		labelsRes.ForEach(func(k, v ojson.Result) bool {
+			key := k.String()
+			switch key {
+			case "prompt_id":
+				if extraHeaders != nil {
+					if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+						extraHeaders.Set("X-Aicode-Prompt-Id", val)
+					}
+				}
+				return true
+			case "request_id":
+				if extraHeaders != nil {
+					if val := aicodeCorrelationID(v); val != "" {
+						extraHeaders.Set("X-Aicode-Request-Id", val)
+					}
+				}
+				return true
+			case "trajectory_id":
+				if extraHeaders != nil {
+					if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+						extraHeaders.Set("X-Aicode-Trajectory-Id", val)
+					}
+				}
+				return true
+			default:
+				escaped := escapeAICodeOJSONKey(key)
+				if v.Type == ojson.String {
+					_ = newLabels.Set(escaped, strings.ToLower(v.String()))
+				} else if v.Raw != "" {
+					_ = newLabels.SetRawBytes(escaped, []byte(v.Raw))
+				}
+				kept++
+				return true
 			}
-			return true
-		case "request_id":
-			if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
-				extraHeaders.Set("X-Aicode-Request-Id", val)
-			}
-			return true
-		case "trajectory_id":
-			if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
-				extraHeaders.Set("X-Aicode-Trajectory-Id", val)
-			}
-			return true
-		default:
-			escaped := escapeAICodeOJSONKey(key)
-			if v.Type == ojson.String {
-				_ = newLabels.Set(escaped, strings.ToLower(v.String()))
-			} else if v.Raw != "" {
-				_ = newLabels.SetRawBytes(escaped, []byte(v.Raw))
-			}
-			kept++
-			return true
+		})
+		if kept > 0 {
+			_ = out.SetRawBytes("labels", newLabels.Bytes())
+		} else {
+			_ = out.Delete("labels")
 		}
-	})
-	if kept > 0 {
-		_ = out.SetRawBytes("labels", newLabels.Bytes())
-	} else {
-		_ = out.Delete("labels")
+	}
+	if extraHeaders != nil && extraHeaders.Get("X-Aicode-Request-Id") == "" {
+		if reqID := strings.TrimSpace(fallbackRequestID); reqID != "" && httpguts.ValidHeaderFieldValue(fallbackRequestID) {
+			extraHeaders.Set("X-Aicode-Request-Id", reqID)
+		}
 	}
 }
 
-var aicodeFlatResponseFields = []string{
-	"candidates",
-	"promptFeedback",
-	"usageMetadata",
-	"modelVersion",
-	"responseId",
+// NormalizeAntigravityAICodeSafetySettingsDoc validates and normalizes
+// request.safetySettings enum values into canonical ProtoJSON names BEFORE
+// FinalizePayloadDoc so Vertex vs AICode HarmCategory enum number collisions
+// (e.g. Vertex 2 vs AICode 10 for HARM_CATEGORY_DANGEROUS_CONTENT) cannot
+// corrupt safety filters and user Payload.Override rules applied later remain
+// the final semantic barrier.
+//
+// Vertex HarmCategory values that have no equivalent in the AICode proto schema
+// (5..10: CIVIC_INTEGRITY, IMAGE_HATE, IMAGE_DANGEROUS_CONTENT, IMAGE_HARASSMENT,
+// IMAGE_SEXUALLY_EXPLICIT, JAILBREAK) or unknown categories return an explicit
+// error instead of silently remapping.
+func NormalizeAntigravityAICodeSafetySettingsDoc(doc *ojson.Doc) error {
+	return normalizeAntigravitySafetySettingsDoc(doc, false)
+}
+
+// NormalizeAntigravityNativeSafetySettingsDoc decodes numeric categories only for
+// an explicitly identified native AICode producer. Shared category names also
+// preserve their meaning if the request is later framed for v1internal.
+func NormalizeAntigravityNativeSafetySettingsDoc(doc *ojson.Doc) error {
+	if doc != nil {
+		canonicalizeAICodeFieldAliasesDoc(doc, "request.safetySettings", "request.safety_settings", "safetySettings", "safety_settings")
+	}
+	return normalizeAntigravitySafetySettingsDoc(doc, true)
+}
+
+func normalizeAntigravitySafetySettingsDoc(doc *ojson.Doc, nativeCategory bool) error {
+	if doc == nil {
+		return nil
+	}
+	settings := doc.Get("request.safetySettings")
+	if !settings.Exists() || settings.Type == ojson.Null || !settings.IsArray() {
+		return nil
+	}
+	for idx, item := range settings.Array() {
+		if !item.IsObject() {
+			continue
+		}
+		prefix := fmt.Sprintf("request.safetySettings.%d.", idx)
+		if cat := item.Get("category"); cat.Exists() && cat.Type != ojson.Null {
+			canonical, errCat := normalizeAICodeSafetyCategory(cat, nativeCategory)
+			if errCat != nil {
+				return fmt.Errorf("aicode safetySettings[%d].category: %w", idx, errCat)
+			}
+			_ = doc.Set(prefix+"category", canonical)
+		}
+		if thr := item.Get("threshold"); thr.Exists() && thr.Type != ojson.Null {
+			canonical, changed, errThr := normalizeAICodeSafetyThreshold(thr)
+			if errThr != nil {
+				return fmt.Errorf("aicode safetySettings[%d].threshold: %w", idx, errThr)
+			}
+			if changed {
+				_ = doc.Set(prefix+"threshold", canonical)
+			}
+		}
+		if mtd := item.Get("method"); mtd.Exists() && mtd.Type != ojson.Null {
+			canonical, changed, errMtd := normalizeAICodeSafetyMethod(mtd)
+			if errMtd != nil {
+				return fmt.Errorf("aicode safetySettings[%d].method: %w", idx, errMtd)
+			}
+			if changed {
+				_ = doc.Set(prefix+"method", canonical)
+			}
+		}
+	}
+	return nil
+}
+
+func isPureASCIIInteger(s string) bool {
+	if s == "" {
+		return false
+	}
+	start := 0
+	if s[0] == '-' || s[0] == '+' {
+		if len(s) == 1 {
+			return false
+		}
+		start = 1
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// VertexHarmCategoryEnumName maps a numeric Vertex aiplatform_master_content.proto
+// HarmCategory enum value (0..10) to its exact ProtoJSON name.
+func VertexHarmCategoryEnumName(code int64) (string, bool) {
+	switch code {
+	case 0:
+		return "HARM_CATEGORY_UNSPECIFIED", true
+	case 1:
+		return "HARM_CATEGORY_HATE_SPEECH", true
+	case 2:
+		return "HARM_CATEGORY_DANGEROUS_CONTENT", true
+	case 3:
+		return "HARM_CATEGORY_HARASSMENT", true
+	case 4:
+		return "HARM_CATEGORY_SEXUALLY_EXPLICIT", true
+	case 5:
+		return "HARM_CATEGORY_CIVIC_INTEGRITY", true
+	case 6:
+		return "HARM_CATEGORY_IMAGE_HATE", true
+	case 7:
+		return "HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT", true
+	case 8:
+		return "HARM_CATEGORY_IMAGE_HARASSMENT", true
+	case 9:
+		return "HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT", true
+	case 10:
+		return "HARM_CATEGORY_JAILBREAK", true
+	default:
+		return "", false
+	}
+}
+
+func isAICodeRepresentableHarmCategory(name string) bool {
+	switch name {
+	case "HARM_CATEGORY_UNSPECIFIED",
+		"HARM_CATEGORY_HARASSMENT",
+		"HARM_CATEGORY_HATE_SPEECH",
+		"HARM_CATEGORY_SEXUALLY_EXPLICIT",
+		"HARM_CATEGORY_DANGEROUS_CONTENT":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeAICodeSafetyCategory(cat ojson.Result, nativeCategory bool) (string, error) {
+	switch cat.Type {
+	case ojson.Number:
+		v, ok := antigravity.ParseExactJSONInt64(cat)
+		if !ok {
+			return "", fmt.Errorf("invalid numeric HarmCategory %q", strings.TrimSpace(cat.Raw))
+		}
+		return normalizeAICodeNumericSafetyCategory(v, nativeCategory)
+	case ojson.String:
+		trimmed := strings.TrimSpace(cat.Str)
+		if trimmed == "" {
+			return "", fmt.Errorf("empty HarmCategory")
+		}
+		if isPureASCIIInteger(trimmed) {
+			v, errParse := strconv.ParseInt(trimmed, 10, 64)
+			if errParse != nil {
+				return "", fmt.Errorf("invalid numeric HarmCategory %q", trimmed)
+			}
+			return normalizeAICodeNumericSafetyCategory(v, nativeCategory)
+		}
+		upper := strings.ToUpper(trimmed)
+		if !isAICodeRepresentableHarmCategory(upper) {
+			return "", fmt.Errorf("HarmCategory %q is not representable in aicode schema", trimmed)
+		}
+		return upper, nil
+	default:
+		return "", fmt.Errorf("unsupported HarmCategory JSON value %q", strings.TrimSpace(cat.Raw))
+	}
+}
+
+func normalizeAICodeNumericSafetyCategory(value int64, nativeCategory bool) (string, error) {
+	if nativeCategory {
+		switch value {
+		case 0:
+			return "HARM_CATEGORY_UNSPECIFIED", nil
+		case 7:
+			return "HARM_CATEGORY_HARASSMENT", nil
+		case 8:
+			return "HARM_CATEGORY_HATE_SPEECH", nil
+		case 9:
+			return "HARM_CATEGORY_SEXUALLY_EXPLICIT", nil
+		case 10:
+			return "HARM_CATEGORY_DANGEROUS_CONTENT", nil
+		default:
+			return "", fmt.Errorf("unknown native AICode HarmCategory enum value %d", value)
+		}
+	}
+	vertexName, ok := VertexHarmCategoryEnumName(value)
+	if !ok {
+		return "", fmt.Errorf("unknown Vertex HarmCategory enum value %d", value)
+	}
+	if !isAICodeRepresentableHarmCategory(vertexName) {
+		return "", fmt.Errorf("Vertex HarmCategory %s (%d) is not representable in aicode schema", vertexName, value)
+	}
+	return vertexName, nil
+}
+
+func normalizeAICodeSafetyThreshold(thr ojson.Result) (string, bool, error) {
+	switch thr.Type {
+	case ojson.Number:
+		v, ok := antigravity.ParseExactJSONInt64(thr)
+		if !ok {
+			return "", false, fmt.Errorf("invalid numeric HarmBlockThreshold %q", strings.TrimSpace(thr.Raw))
+		}
+		name, okEnum := vertexHarmBlockThresholdEnumName(v)
+		if !okEnum {
+			return "", false, fmt.Errorf("unknown HarmBlockThreshold enum value %d", v)
+		}
+		return name, true, nil
+	case ojson.String:
+		trimmed := strings.TrimSpace(thr.Str)
+		if isPureASCIIInteger(trimmed) {
+			v, errParse := strconv.ParseInt(trimmed, 10, 64)
+			if errParse != nil {
+				return "", false, fmt.Errorf("invalid numeric HarmBlockThreshold %q", trimmed)
+			}
+			name, okEnum := vertexHarmBlockThresholdEnumName(v)
+			if !okEnum {
+				return "", false, fmt.Errorf("unknown HarmBlockThreshold enum value %d", v)
+			}
+			return name, true, nil
+		}
+		return trimmed, false, nil
+	default:
+		return "", false, fmt.Errorf("unsupported HarmBlockThreshold JSON value %q", strings.TrimSpace(thr.Raw))
+	}
+}
+
+func normalizeAICodeSafetyMethod(mtd ojson.Result) (string, bool, error) {
+	switch mtd.Type {
+	case ojson.Number:
+		v, ok := antigravity.ParseExactJSONInt64(mtd)
+		if !ok {
+			return "", false, fmt.Errorf("invalid numeric HarmBlockMethod %q", strings.TrimSpace(mtd.Raw))
+		}
+		name, okEnum := vertexHarmBlockMethodEnumName(v)
+		if !okEnum {
+			return "", false, fmt.Errorf("unknown HarmBlockMethod enum value %d", v)
+		}
+		return name, true, nil
+	case ojson.String:
+		trimmed := strings.TrimSpace(mtd.Str)
+		if isPureASCIIInteger(trimmed) {
+			v, errParse := strconv.ParseInt(trimmed, 10, 64)
+			if errParse != nil {
+				return "", false, fmt.Errorf("invalid numeric HarmBlockMethod %q", trimmed)
+			}
+			name, okEnum := vertexHarmBlockMethodEnumName(v)
+			if !okEnum {
+				return "", false, fmt.Errorf("unknown HarmBlockMethod enum value %d", v)
+			}
+			return name, true, nil
+		}
+		return trimmed, false, nil
+	default:
+		return "", false, fmt.Errorf("unsupported HarmBlockMethod JSON value %q", strings.TrimSpace(mtd.Raw))
+	}
+}
+
+func vertexHarmBlockThresholdEnumName(code int64) (string, bool) {
+	switch code {
+	case 0:
+		return "HARM_BLOCK_THRESHOLD_UNSPECIFIED", true
+	case 1:
+		return "BLOCK_LOW_AND_ABOVE", true
+	case 2:
+		return "BLOCK_MEDIUM_AND_ABOVE", true
+	case 3:
+		return "BLOCK_ONLY_HIGH", true
+	case 4:
+		return "BLOCK_NONE", true
+	case 5:
+		return "OFF", true
+	default:
+		return "", false
+	}
+}
+
+func vertexHarmBlockMethodEnumName(code int64) (string, bool) {
+	switch code {
+	case 0:
+		return "HARM_BLOCK_METHOD_UNSPECIFIED", true
+	case 1:
+		return "SEVERITY", true
+	case 2:
+		return "PROBABILITY", true
+	default:
+		return "", false
+	}
+}
+
+// MapAICodeFinishReasonToVertex maps a numeric google.internal.cloud.aicode.v1main
+// Candidate.FinishReason enum value to the corresponding Vertex AI
+// aiplatform_master_content.proto FinishReason number, applying the Hub 2.36.0
+// +1 shift for values 10..15 (skipping Vertex 10 = MODEL_ARMOR).
+func MapAICodeFinishReasonToVertex(code int64) int64 {
+	if code >= 0 && code <= 9 {
+		return code
+	}
+	if code >= 10 && code <= 15 {
+		return code + 1
+	}
+	return 0
+}
+
+// NormalizeAICodeFinishReason converts a numeric aicode Candidate.FinishReason
+// enum value into its canonical ProtoJSON FinishReason name.
+func NormalizeAICodeFinishReason(code int64) string {
+	switch code {
+	case 1:
+		return "STOP"
+	case 2:
+		return "MAX_TOKENS"
+	case 3:
+		return "SAFETY"
+	case 4:
+		return "RECITATION"
+	case 5:
+		return "OTHER"
+	case 6:
+		return "BLOCKLIST"
+	case 7:
+		return "PROHIBITED_CONTENT"
+	case 8:
+		return "SPII"
+	case 9:
+		return "MALFORMED_FUNCTION_CALL"
+	case 10:
+		return "IMAGE_SAFETY"
+	case 11:
+		return "IMAGE_PROHIBITED_CONTENT"
+	case 12:
+		return "IMAGE_RECITATION"
+	case 13:
+		return "IMAGE_OTHER"
+	case 14:
+		return "UNEXPECTED_TOOL_CALL"
+	case 15:
+		return "NO_IMAGE"
+	default:
+		return "FINISH_REASON_UNSPECIFIED"
+	}
+}
+
+func normalizeAICodeCandidateFinishReasonsDoc(respDoc *ojson.Doc) {
+	if respDoc == nil {
+		return
+	}
+	candidates := respDoc.Get("candidates")
+	if !candidates.Exists() || !candidates.IsArray() {
+		return
+	}
+	for idx, cand := range candidates.Array() {
+		if !cand.IsObject() {
+			continue
+		}
+		prefix := fmt.Sprintf("candidates.%d.", idx)
+		canonicalizeAICodeFieldAliasesDoc(respDoc, prefix+"finishReason", prefix+"finish_reason")
+		normalizeAICodeSafetyRatingsDoc(respDoc, prefix)
+		fr := respDoc.Get(prefix + "finishReason")
+		switch fr.Type {
+		case ojson.Number:
+			name := "FINISH_REASON_UNSPECIFIED"
+			if code, ok := antigravity.ParseExactJSONInt64(fr); ok {
+				name = NormalizeAICodeFinishReason(code)
+			}
+			_ = respDoc.Set(prefix+"finishReason", name)
+		case ojson.String:
+			trimmed := strings.TrimSpace(fr.Str)
+			if isPureASCIIInteger(trimmed) {
+				name := "FINISH_REASON_UNSPECIFIED"
+				if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
+					name = NormalizeAICodeFinishReason(code)
+				}
+				_ = respDoc.Set(prefix+"finishReason", name)
+			}
+		}
+	}
+}
+
+// MapAICodeBlockReasonToVertex maps a numeric aicode/businessaicode
+// PromptFeedback.BlockReason enum value to the corresponding Vertex AI
+// aiplatform_master BlockedReason number, applying the Hub 2.36.0 5 -> 6 shift
+// for IMAGE_SAFETY (skipping Vertex 5 = MODEL_ARMOR).
+func MapAICodeBlockReasonToVertex(code int64) int64 {
+	if code >= 0 && code <= 4 {
+		return code
+	}
+	if code == 5 {
+		return 6
+	}
+	return 0
+}
+
+// NormalizeAICodeBlockReason converts a numeric aicode/businessaicode
+// PromptFeedback.BlockReason enum value into its canonical ProtoJSON name.
+func NormalizeAICodeBlockReason(code int64) string {
+	switch code {
+	case 1:
+		return "SAFETY"
+	case 2:
+		return "OTHER"
+	case 3:
+		return "BLOCKLIST"
+	case 4:
+		return "PROHIBITED_CONTENT"
+	case 5:
+		return "IMAGE_SAFETY"
+	default:
+		return "BLOCKED_REASON_UNSPECIFIED"
+	}
+}
+
+func normalizeAICodePromptFeedbackBlockReasonDoc(respDoc *ojson.Doc) {
+	if respDoc == nil {
+		return
+	}
+	pf := respDoc.Get("promptFeedback")
+	if !pf.Exists() || !pf.IsObject() {
+		return
+	}
+	canonicalizeAICodeFieldAliasesDoc(respDoc, "promptFeedback.blockReason", "promptFeedback.block_reason")
+	normalizeAICodeSafetyRatingsDoc(respDoc, "promptFeedback.")
+	br := respDoc.Get("promptFeedback.blockReason")
+	switch br.Type {
+	case ojson.Number:
+		name := "BLOCKED_REASON_UNSPECIFIED"
+		if code, ok := antigravity.ParseExactJSONInt64(br); ok {
+			name = NormalizeAICodeBlockReason(code)
+		}
+		_ = respDoc.Set("promptFeedback.blockReason", name)
+	case ojson.String:
+		trimmed := strings.TrimSpace(br.Str)
+		if isPureASCIIInteger(trimmed) {
+			name := "BLOCKED_REASON_UNSPECIFIED"
+			if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
+				name = NormalizeAICodeBlockReason(code)
+			}
+			_ = respDoc.Set("promptFeedback.blockReason", name)
+		}
+	}
+}
+
+func normalizeAICodeSafetyRatingsDoc(doc *ojson.Doc, prefix string) {
+	path := prefix + "safetyRatings"
+	canonicalizeAICodeFieldAliasesDoc(doc, path, prefix+"safety_ratings")
+	values := doc.Get(path)
+	if !values.IsArray() {
+		return
+	}
+	for idx, rating := range values.Array() {
+		code, ok := aicodeNumberedEnum(rating.Get("category"))
+		if !ok {
+			continue
+		}
+		// AICode 7..10 overlap unrelated Vertex numbers. Translate only
+		// recognized categories and preserve unknown values without guessing.
+		var vertexCode int64
+		switch code {
+		case 0:
+			vertexCode = 0
+		case 7:
+			vertexCode = 3
+		case 8:
+			vertexCode = 1
+		case 9:
+			vertexCode = 4
+		case 10:
+			vertexCode = 2
+		default:
+			continue
+		}
+		if name, found := VertexHarmCategoryEnumName(vertexCode); found {
+			_ = doc.Set(fmt.Sprintf("%s.%d.category", path, idx), name)
+		}
+	}
+}
+
+var aicodeFlatResponseFields = [][2]string{
+	{"candidates", "candidates"},
+	{"promptFeedback", "prompt_feedback"},
+	{"usageMetadata", "usage_metadata"},
+	{"modelVersion", "model_version"},
+	{"responseId", "response_id"},
 }
 
 // FromAICodeGenerateContentPayload converts a flat v1alpha GenerateContentResponse
@@ -1309,7 +2021,7 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 
 	hasFlatField := false
 	for _, field := range aicodeFlatResponseFields {
-		if root.Get(field).Exists() {
+		if antigravityFieldAlias(root, field[0], field[1]).Exists() {
 			hasFlatField = true
 			break
 		}
@@ -1321,10 +2033,12 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 
 	respDoc := ojson.NewDocString("{}")
 	for _, field := range aicodeFlatResponseFields {
-		if val := root.Get(field); val.Exists() && val.Raw != "" {
-			_ = respDoc.SetRawBytes(field, []byte(val.Raw))
+		if val := antigravityFieldAlias(root, field[0], field[1]); val.Exists() && val.Raw != "" {
+			_ = respDoc.SetRaw(field[0], val.Raw)
 		}
 	}
+	normalizeAICodeCandidateFinishReasonsDoc(respDoc)
+	normalizeAICodePromptFeedbackBlockReasonDoc(respDoc)
 
 	outDoc := ojson.NewDocString("{}")
 	_ = outDoc.SetRawBytes("response", respDoc.Bytes())

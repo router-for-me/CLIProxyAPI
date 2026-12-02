@@ -268,16 +268,16 @@ func TestResolveAntigravityAICodeBaseURLWithPreprod(t *testing.T) {
 		}
 	}
 
-	// ResolveAntigravityAICodeBaseURLForAuth / WithPreprodForAuth scan all raw candidates and skip invalid HTTP/CRLF entries.
+	// Invalid administrator endpoints and URL metadata are not accepted.
 	skipAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 	}
-	if base, biz := ResolveAntigravityAICodeBaseURLForAuth("", skipAuth); base != "https://businessaicode.googleapis.com" || !biz {
-		t.Fatalf("ResolveAntigravityAICodeBaseURLForAuth(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, true)", base, biz)
+	if base, biz := ResolveAntigravityAICodeBaseURLForAuth("", skipAuth); base != antigravity.AICodeAPIEndpoint || biz {
+		t.Fatalf("metadata overrode the default endpoint: (%q, %v)", base, biz)
 	}
-	if base, preprod := ResolveAntigravityAICodeBaseURLWithPreprodForAuth("", skipAuth, true); base != "https://businessaicode.googleapis.com" || preprod {
-		t.Fatalf("ResolveAntigravityAICodeBaseURLWithPreprodForAuth(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, false)", base, preprod)
+	if base, preprod := ResolveAntigravityAICodeBaseURLWithPreprodForAuth("", skipAuth, true); base != antigravity.AICodePreprodAPIEndpoint || !preprod {
+		t.Fatalf("metadata overrode the preprod endpoint: (%q, %v)", base, preprod)
 	}
 	crlfAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"base_url": "https://businessaicode.googleapis.com\r\n"},
@@ -420,5 +420,35 @@ func TestAntigravityAICodeCacheKeyBindingIsolation(t *testing.T) {
 	keyRefresh := AntigravityAICodeCacheKey(refreshAuth, "grant-scope-1")
 	if !strings.Contains(keyRefresh, "|refresh:") || keyRefresh == keyGrant1 {
 		t.Fatalf("refresh_token key = %q, want refresh: binding distinct from grant key %q", keyRefresh, keyGrant1)
+	}
+}
+
+func TestShouldOmitAntigravityUserProjectHeader_PaygoAndEnterprise(t *testing.T) {
+	paygoAuth := &cliproxyauth.Auth{
+		ID:       "paygo-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"auth_mode": AntigravityAuthModeBusinessAgentPlatformPaygo},
+	}
+	for _, target := range []string{
+		"https://businessaicode.googleapis.com/v1alpha:generateContent",
+		"https://aicode.googleapis.com/v1alpha:generateContent",
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+		"https://proxy.example.com/v1alpha:generateContent",
+	} {
+		if !ShouldOmitAntigravityUserProjectHeader(paygoAuth, target) {
+			t.Fatalf("ShouldOmitAntigravityUserProjectHeader(paygo, %q) = false, want true", target)
+		}
+	}
+
+	enterpriseAuth := &cliproxyauth.Auth{
+		ID:       "enterprise-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"auth_mode": AntigravityAuthModeBusinessLicensedEnterprise},
+	}
+	if ShouldOmitAntigravityUserProjectHeader(enterpriseAuth, "https://businessaicode.googleapis.com/v1alpha:generateContent") {
+		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, businessaicode) = true, want false")
+	}
+	if !ShouldOmitAntigravityUserProjectHeader(enterpriseAuth, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent") {
+		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, cloudcode-pa) = false, want true")
 	}
 }

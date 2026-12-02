@@ -103,21 +103,24 @@ func responsesToolSourcesFromGetter(get func(string) ojson.Result, includeClient
 		}
 	}
 	appendSource(get("tools"), 0)
-	if input := get("input"); input.Exists() && input.IsArray() {
+	input := get("input")
+	hasInputArray := input.Exists() && input.IsArray()
+	if hasInputArray {
 		input.ForEach(func(_, item ojson.Result) bool {
 			if item.Get("type").String() == "additional_tools" {
 				appendSource(item.Get("tools"), 1)
 			}
 			return true
 		})
-		if includeClientToolSearch {
-			input.ForEach(func(_, item ojson.Result) bool {
-				if item.Get("type").String() == ResponsesToolSearchOutputType && IsResponsesClientToolSearchItem(item) {
-					appendSource(item.Get("tools"), ResponsesDiscoveredToolPriority)
-				}
-				return true
-			})
-		}
+	}
+	appendSource(get("additional_tools"), 1)
+	if hasInputArray && includeClientToolSearch {
+		input.ForEach(func(_, item ojson.Result) bool {
+			if item.Get("type").String() == ResponsesToolSearchOutputType && IsResponsesClientToolSearchItem(item) {
+				appendSource(item.Get("tools"), ResponsesDiscoveredToolPriority)
+			}
+			return true
+		})
 	}
 	return sources
 }

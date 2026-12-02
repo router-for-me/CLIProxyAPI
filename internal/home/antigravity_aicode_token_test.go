@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 )
 
 func TestGetAntigravityAICodeToken(t *testing.T) {
@@ -32,7 +33,7 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 		var seenKey string
 		client, _ := newRedisCommandTestClient(t, handleGET(func(key string) string {
 			seenKey = key
-			return respBulk(`{"access_token":"downscoped-home-tok","expires_in":3599,"verified_grant_scope":"grant-scope-abc"}`)
+			return respBulk(`{"access_token":"downscoped-home-tok","expires_in":3599,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-scope-abc"}`)
 		}))
 
 		tok, exp, err := client.GetAntigravityAICodeToken(context.Background(), "auth-idx-1", "grant-scope-abc", "sha256-deadbeef")
@@ -58,7 +59,7 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 		var clampKey string
 		clientClamp, _ := newRedisCommandTestClient(t, handleGET(func(key string) string {
 			clampKey = key
-			return respBulk(`{"access_token":"clamped-tok","expires_in":999999999999,"verified_access_token_sha256":"sha256-clamp"}`)
+			return respBulk(`{"access_token":"clamped-tok","expires_in":999999999999,"scope":"https://www.googleapis.com/auth/aicode","verified_access_token_sha256":"sha256-clamp"}`)
 		}))
 		tokClamped, expClamped, errClamp := clientClamp.GetAntigravityAICodeToken(context.Background(), "auth-idx-clamp", "", "sha256-clamp")
 		if ojson.Get(clampKey, "grant_scope").Exists() {
@@ -70,8 +71,8 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 		if errClamp != nil {
 			t.Fatalf("clamped GetAntigravityAICodeToken() error = %v", errClamp)
 		}
-		if tokClamped != "clamped-tok" || expClamped != maxHomeAICodeTokenExpiresInSeconds {
-			t.Fatalf("clamped = (%q, %d), want (%q, %d)", tokClamped, expClamped, "clamped-tok", maxHomeAICodeTokenExpiresInSeconds)
+		if tokClamped != "clamped-tok" || expClamped != antigravity.AICodeTokenMaxTTLSeconds {
+			t.Fatalf("clamped = (%q, %d), want (%q, %d)", tokClamped, expClamped, "clamped-tok", antigravity.AICodeTokenMaxTTLSeconds)
 		}
 	})
 
@@ -172,7 +173,7 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 			name  string
 			reply string
 		}{
-			{name: "json_scope_insufficient", reply: respBulk(`{"error":{"type":"scope_insufficient","message":"missing auth/aicode"}}`)},
+			{name: "json_scope_insufficient", reply: respBulk(`{"error":{"type":"scope_insufficient","message":"credential lacks auth/aicode scope"}}`)},
 			{name: "json_unsupported_type", reply: respBulk(`{"error":{"type":"unsupported_type","message":"unknown type"}}`)},
 			{name: "json_legacy_unsupported_message", reply: respBulk(`{"error":{"type":"invalid_request","message":"unsupported type"}}`)},
 			{name: "resp_legacy_unsupported_error", reply: "-ERR unsupported type\r\n"},
@@ -187,6 +188,26 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 					t.Fatalf("err = %v, want ErrAntigravityAICodeScopeInsufficient", err)
 				}
 			})
+		}
+	})
+
+	t.Run("decodes Home invalid grant fixture", func(t *testing.T) {
+		// Matches the exact GET aicode-token error encoded by Home.
+		const fixture = `{"error":{"type":"invalid_aicode_token","message":"aicode token exchange returned an invalid access token or lifetime"}}`
+		client, _ := newRedisCommandTestClient(t, handleGET(func(string) string { return respBulk(fixture) }))
+		tok, exp, err := client.GetAntigravityAICodeToken(t.Context(), "auth-idx", "grant-scope", "")
+		if tok != "" || exp != 0 || !errors.Is(err, antigravity.ErrInvalidAICodeToken) {
+			t.Fatalf("decoded (%q, %d, %v), want invalid token error", tok, exp, err)
+		}
+	})
+
+	t.Run("decodes Home policy denial as terminal", func(t *testing.T) {
+		const fixture = `{"error":{"type":"aicode_policy_denied","message":"aicode token denied by upstream policy"}}`
+		client, _ := newRedisCommandTestClient(t, handleGET(func(string) string { return respBulk(fixture) }))
+		tok, exp, err := client.GetAntigravityAICodeToken(t.Context(), "auth-idx", "grant-scope", "")
+		var stop interface{ IsRequestStop() bool }
+		if tok != "" || exp != 0 || !errors.Is(err, ErrAntigravityAICodePolicyDenied) || !errors.As(err, &stop) || !stop.IsRequestStop() {
+			t.Fatalf("decoded (%q, %d, %v), want terminal policy denial", tok, exp, err)
 		}
 	})
 
@@ -211,17 +232,13 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves transient errors and rejects invalid payloads without mapping to scope insufficient", func(t *testing.T) {
+	t.Run("preserves transient errors and invalid JSON without mapping to scope insufficient", func(t *testing.T) {
 		cases := []struct {
 			name       string
 			reply      string
 			wantSubstr string
 		}{
 			{name: "transient_refresh_unavailable", reply: respBulk(`{"error":{"type":"refresh_temporarily_unavailable","message":"upstream 503"}}`), wantSubstr: "refresh_temporarily_unavailable"},
-			{name: "empty_access_token", reply: respBulk(`{"access_token":"","expires_in":3600}`), wantSubstr: "empty"},
-			{name: "zero_expires_in", reply: respBulk(`{"access_token":"tok","expires_in":0}`), wantSubstr: "expires_in"},
-			{name: "negative_expires_in", reply: respBulk(`{"access_token":"tok","expires_in":-10}`), wantSubstr: "expires_in"},
-			{name: "missing_expires_in", reply: respBulk(`{"access_token":"tok"}`), wantSubstr: "expires_in"},
 			{name: "invalid_json", reply: respBulk(`not-json`), wantSubstr: "invalid"},
 		}
 		for _, tc := range cases {
@@ -238,6 +255,96 @@ func TestGetAntigravityAICodeToken(t *testing.T) {
 				}
 				if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSubstr)) {
 					t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("GetAntigravityAICodeTokenWithForceRefresh forwards rejected token SHA-256 fingerprint and force_refresh without leaking raw token", func(t *testing.T) {
+		var seenKey string
+		client, _ := newRedisCommandTestClient(t, handleGET(func(key string) string {
+			seenKey = key
+			return respBulk(`{"access_token":"reminted-home-tok","expires_in":3599,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-scope-force"}`)
+		}))
+		const rejectedSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		tok, exp, err := client.GetAntigravityAICodeTokenWithForceRefresh(context.Background(), "auth-idx-force", "grant-scope-force", "sha256-obs", rejectedSHA256)
+		if err != nil {
+			t.Fatalf("GetAntigravityAICodeTokenWithForceRefresh() error = %v", err)
+		}
+		if tok != "reminted-home-tok" || exp != 3599 {
+			t.Fatalf("got (%q, %d), want (reminted-home-tok, 3599)", tok, exp)
+		}
+		if !ojson.Get(seenKey, "force_refresh").Bool() {
+			t.Fatalf("force_refresh = false, want true (key=%s)", seenKey)
+		}
+		if got := ojson.Get(seenKey, "rejected_aicode_token_sha256").String(); got != rejectedSHA256 {
+			t.Fatalf("rejected_aicode_token_sha256 = %q, want %q (key=%s)", got, rejectedSHA256, seenKey)
+		}
+
+		// Normal GetAntigravityAICodeToken must omit force_refresh and rejected_aicode_token_sha256.
+		var normalKey string
+		clientNormal, _ := newRedisCommandTestClient(t, handleGET(func(key string) string {
+			normalKey = key
+			return respBulk(`{"access_token":"normal-home-tok","expires_in":3599,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-scope-normal"}`)
+		}))
+		if _, _, errNormal := clientNormal.GetAntigravityAICodeToken(context.Background(), "auth-idx-normal", "grant-scope-normal", "sha256-obs"); errNormal != nil {
+			t.Fatalf("GetAntigravityAICodeToken() error = %v", errNormal)
+		}
+		if ojson.Get(normalKey, "force_refresh").Exists() || ojson.Get(normalKey, "rejected_aicode_token_sha256").Exists() {
+			t.Fatalf("normal aicode-token request unexpectedly included force refresh fields: %s", normalKey)
+		}
+	})
+
+	t.Run("distinguishes missing scope from malformed grant fields", func(t *testing.T) {
+		validCases := []struct {
+			name  string
+			reply string
+		}{
+			{name: "exact_single_aicode_scope", reply: respBulk(`{"access_token":"scoped-ok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-ok"}`)},
+			{name: "exact_single_aicode_scope_padded", reply: respBulk(`{"access_token":"scoped-pad","expires_in":3600,"scope":"  https://www.googleapis.com/auth/aicode  ","verified_grant_scope":"grant-ok"}`)},
+		}
+		for _, tc := range validCases {
+			t.Run("valid/"+tc.name, func(t *testing.T) {
+				client, _ := newRedisCommandTestClient(t, handleGET(func(string) string { return tc.reply }))
+				tok, exp, errValid := client.GetAntigravityAICodeToken(context.Background(), "auth-idx-s", "grant-ok", "hash-ok")
+				if errValid != nil || tok == "" || exp != 3600 {
+					t.Fatalf("GetAntigravityAICodeToken(%s) = (%q, %d, %v), want valid token", tc.name, tok, exp, errValid)
+				}
+			})
+		}
+
+		invalidCases := []struct {
+			name    string
+			reply   string
+			wantErr error
+		}{
+			{name: "missing_scope", reply: respBulk(`{"access_token":"no-scope-tok","expires_in":3600,"verified_grant_scope":"grant-bad"}`), wantErr: ErrAntigravityAICodeScopeInsufficient},
+			{name: "null_scope", reply: respBulk(`{"access_token":"null-scope-tok","expires_in":3600,"scope":null,"verified_grant_scope":"grant-bad"}`), wantErr: ErrAntigravityAICodeScopeInsufficient},
+			{name: "empty_scope", reply: respBulk(`{"access_token":"empty-scope-tok","expires_in":3600,"scope":"","verified_grant_scope":"grant-bad"}`), wantErr: ErrAntigravityAICodeScopeInsufficient},
+			{name: "whitespace_scope", reply: respBulk(`{"access_token":"ws-scope-tok","expires_in":3600,"scope":"   \t ","verified_grant_scope":"grant-bad"}`), wantErr: ErrAntigravityAICodeScopeInsufficient},
+			{name: "multi_scope", reply: respBulk(`{"access_token":"broad-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform","verified_grant_scope":"grant-bad"}`), wantErr: ErrAntigravityAICodeScopeInsufficient},
+			{name: "wrong_scope", reply: respBulk(`{"access_token":"wrong-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform","verified_grant_scope":"grant-bad"}`), wantErr: ErrAntigravityAICodeScopeInsufficient},
+			{name: "non_string_scope_number", reply: respBulk(`{"access_token":"bad-type","expires_in":3600,"scope":123,"verified_grant_scope":"grant-bad"}`), wantErr: nil},
+			{name: "non_string_scope_array", reply: respBulk(`{"access_token":"bad-arr","expires_in":3600,"scope":["https://www.googleapis.com/auth/aicode"],"verified_grant_scope":"grant-bad"}`), wantErr: nil},
+			{name: "empty_access_token", reply: respBulk(`{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "missing_access_token", reply: respBulk(`{"expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "zero_expires_in", reply: respBulk(`{"access_token":"tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "negative_expires_in", reply: respBulk(`{"access_token":"tok","expires_in":-10,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "missing_expires_in", reply: respBulk(`{"access_token":"tok","scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "string_expiry", reply: respBulk(`{"access_token":"tok","expires_in":"3600","scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "fractional_expiry", reply: respBulk(`{"access_token":"tok","expires_in":3600.5,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "boolean_expiry", reply: respBulk(`{"access_token":"tok","expires_in":true,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+			{name: "non_integer_token_type", reply: respBulk(`{"access_token":"tok","expires_in":36e2,"scope":"https://www.googleapis.com/auth/aicode","verified_grant_scope":"grant-bad"}`), wantErr: antigravity.ErrInvalidAICodeToken},
+		}
+		for _, tc := range invalidCases {
+			t.Run("invalid/"+tc.name, func(t *testing.T) {
+				client, _ := newRedisCommandTestClient(t, handleGET(func(string) string { return tc.reply }))
+				tok, exp, errInvalid := client.GetAntigravityAICodeToken(context.Background(), "auth-idx-s", "grant-bad", "hash-bad")
+				if errInvalid == nil || tok != "" || exp != 0 || (tc.wantErr != nil && !errors.Is(errInvalid, tc.wantErr)) {
+					t.Fatalf("GetAntigravityAICodeToken(%s) = (%q, %d, %v), want rejection with %v", tc.name, tok, exp, errInvalid, tc.wantErr)
+				}
+				if tc.wantErr == nil && errors.Is(errInvalid, ErrAntigravityAICodeScopeInsufficient) {
+					t.Fatal("invalid scope type was treated as a scope denial")
 				}
 			})
 		}

@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -371,5 +372,30 @@ func TestExpandRecognizedResponsesCompactionCapsules_PreservesForeign(t *testing
 	badOpts := cliproxyexecutor.Options{}
 	if errBad := ExpandRecognizedResponsesCompactionCapsules(&badReq, &badOpts); errBad == nil {
 		t.Fatal("expected error for corrupted CPA compaction capsule, got nil")
+	}
+}
+
+func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) {
+	seen := make(map[string]bool)
+	check := func(id string) {
+		t.Helper()
+		if id == "" || seen[id] {
+			t.Fatalf("missing or duplicate compaction ID: %q", id)
+		}
+		seen[id] = true
+	}
+	for range 32 {
+		response := ojson.ParseBytes(BuildAntigravityCompactionResponse("model", "capsule", 0, 0, 0))
+		check(response.Get("id").String())
+		check(response.Get("output.0.id").String())
+		frames := BuildAntigravityCompactionStreamChunks("model", "capsule", 0, 0, 0)
+		created := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[0], []byte("\n"), 3)[1])).Get("response.id").String()
+		added := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[2], []byte("\n"), 3)[1])).Get("item.id").String()
+		check(created)
+		check(added)
+		completed := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[4], []byte("\n"), 3)[1]))
+		if completed.Get("response.id").String() != created || completed.Get("response.output.0.id").String() != added {
+			t.Fatal("streamed compaction IDs changed before completion")
+		}
 	}
 }
