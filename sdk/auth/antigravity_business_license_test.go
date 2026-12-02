@@ -48,6 +48,12 @@ func TestAICodeProbesAddressTheBusinessLicenseResource(t *testing.T) {
 			wantURL: "https://businessaicode.googleapis.com/v1alpha:fetchConfig",
 		},
 		{
+			name:     "another business endpoint ignores the location",
+			baseURL:  antigravity.BusinessAICodeAPIEndpoint,
+			location: "eu",
+			wantURL:  "https://businessaicode.googleapis.com/v1alpha:fetchConfig",
+		},
+		{
 			name:     "consumer endpoint ignores a location",
 			baseURL:  antigravity.AICodeAPIEndpoint,
 			location: "eu",
@@ -100,9 +106,10 @@ func TestAICodeProbesAddressTheBusinessLicenseResource(t *testing.T) {
 	})
 }
 
-func TestFetchAICodeLicensesPrefersTheRequestedLicense(t *testing.T) {
+func TestFetchAICodeLicensesSelectsTheRequestedLicense(t *testing.T) {
 	const body = `{"licenses":[
 		{"userTier":"us-tier","projectId":"pj-1","location":"us"},
+		{"userTier":"other-project-tier","projectId":"pj-2","location":"eu"},
 		{"userTier":"gcp-ge-standard-tier","projectId":"pj-1","location":"eu"}
 	]}`
 	for _, tc := range []struct {
@@ -110,7 +117,6 @@ func TestFetchAICodeLicensesPrefersTheRequestedLicense(t *testing.T) {
 	}{
 		{name: "requested license", location: "eu", want: "gcp-ge-standard-tier"},
 		{name: "no location keeps the first license", location: "", want: "us-tier"},
-		{name: "unknown location keeps the first license", location: "global", want: "us-tier"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var seenURL string
@@ -130,8 +136,58 @@ func TestFetchAICodeLicensesPrefersTheRequestedLicense(t *testing.T) {
 			if got := resp.PrimaryUserTier(); got != tc.want {
 				t.Fatalf("PrimaryUserTier() = %q, want %q", got, tc.want)
 			}
-			if len(resp.Licenses) != 2 || resp.Licenses[0].ProjectID != "pj-1" {
-				t.Fatalf("Licenses = %+v, want both licenses with their project", resp.Licenses)
+			if len(resp.Licenses) != 3 {
+				t.Fatalf("Licenses = %+v, want all three licenses", resp.Licenses)
+			}
+		})
+	}
+
+	t.Run("no license on the requested project and location", func(t *testing.T) {
+		var seenURL string
+		resp, status, errFetch := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+			BaseURL:      "https://businessaicode.eu.rep.googleapis.com",
+			AccessToken:  "tok",
+			QuotaProject: "pj-1",
+			Location:     "eu",
+			HTTPClient: businessLicenseProbeClient(t, &seenURL, `{"licenses":[
+				{"userTier":"us-tier","projectId":"pj-1","location":"us"},
+				{"userTier":"other-project-tier","projectId":"pj-2","location":"eu"}
+			]}`),
+		})
+		if errFetch == nil || status != AntigravityProbeStatusForbidden {
+			t.Fatalf("FetchAICodeLicenses = (tier=%q, status=%v, err=%v), want a forbidden status and no license", resp.PrimaryUserTier(), status, errFetch)
+		}
+	})
+}
+
+func TestAICodeLicenseProbeNamesItsProjectWithoutAuthMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, baseURL, wantHeader string
+	}{
+		{name: "license endpoint", baseURL: "https://businessaicode.eu.rep.googleapis.com", wantHeader: "pj-1"},
+		{name: "another endpoint keeps the auth mode policy", baseURL: antigravity.BusinessAICodeAPIEndpoint, wantHeader: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seenHeader []string
+			client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+				seenHeader = req.Header.Values("X-Goog-User-Project")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"licenses":[{"userTier":"gcp-ge-standard-tier","projectId":"pj-1","location":"eu"}]}`)),
+				}, nil
+			})}
+			if _, _, errFetch := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+				BaseURL:      tc.baseURL,
+				AccessToken:  "tok",
+				QuotaProject: "pj-1",
+				Location:     "eu",
+				HTTPClient:   client,
+			}); errFetch != nil && tc.wantHeader != "" {
+				t.Fatalf("FetchAICodeLicenses error: %v", errFetch)
+			}
+			if got := strings.Join(seenHeader, ","); got != tc.wantHeader {
+				t.Fatalf("X-Goog-User-Project = %q, want %q", got, tc.wantHeader)
 			}
 		})
 	}

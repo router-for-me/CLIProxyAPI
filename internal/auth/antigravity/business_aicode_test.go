@@ -40,6 +40,31 @@ func TestBusinessAICodeEndpointForLocation(t *testing.T) {
 	}
 }
 
+func TestIsBusinessAICodeEndpointForLocation(t *testing.T) {
+	cases := []struct {
+		location, rawURL string
+		want             bool
+	}{
+		{"eu", "https://businessaicode.eu.rep.googleapis.com", true},
+		{"EU", "https://BusinessAICode.eu.rep.googleapis.com/v1alpha:fetchLicenses", true},
+		{"global", "https://businessaicode.googleapis.com/v1alpha:generateContent", true},
+		{"eu", "https://businessaicode.googleapis.com", false},
+		{"eu", "https://businessaicode.us.rep.googleapis.com", false},
+		{"eu", "https://businessaicode.example.com", false},
+		{"eu", "https://businessaicode.eu.rep.googleapis.com.example.com", false},
+		{"eu", "https://businessaicode.eu.rep.googleapis.com:8443", false},
+		{"eu", "https://user@businessaicode.eu.rep.googleapis.com", false},
+		{"eu", "http://businessaicode.eu.rep.googleapis.com", false},
+		{"", "https://businessaicode.googleapis.com", false},
+		{"eu.x", "https://businessaicode.eu.x.rep.googleapis.com", false},
+	}
+	for _, tc := range cases {
+		if got := IsBusinessAICodeEndpointForLocation(tc.location, tc.rawURL); got != tc.want {
+			t.Errorf("IsBusinessAICodeEndpointForLocation(%q, %q) = %v, want %v", tc.location, tc.rawURL, got, tc.want)
+		}
+	}
+}
+
 func TestBusinessAICodeResourcePath(t *testing.T) {
 	cases := []struct {
 		project, location, path, want string
@@ -61,16 +86,15 @@ func TestBusinessAICodeResourcePath(t *testing.T) {
 	}
 }
 
+// A regional Business AICode host keeps the v8.1.12 header policy: only a
+// license request on its own endpoint names its project regardless of auth mode.
 func TestShouldOmitAntigravityUserProjectHeaderOnRegionalBusinessHost(t *testing.T) {
 	cases := []struct {
 		authMode, targetURL string
 		wantOmit            bool
 	}{
-		{"business_licensed_enterprise", "https://businessaicode.eu.rep.googleapis.com/v1alpha:fetchLicenses", false},
-		{"business_licensed_enterprise", "https://businessaicode.us.rep.googleapis.com/v1alpha:fetchLicenses", false},
-		{"business_licensed_enterprise", "https://aiplatform.eu.rep.googleapis.com/v1/x", true},
-		{"business_licensed_enterprise", "https://businessaicode.global.rep.googleapis.com/v1alpha:fetchLicenses", true},
-		{"business_licensed_enterprise", "https://cloudcode-pa.googleapis.com/v1internal:generateContent", true},
+		{"business_licensed_enterprise", "https://businessaicode.eu.rep.googleapis.com/v1alpha:generateContent", true},
+		{"business_licensed_enterprise", "https://businessaicode.googleapis.com/v1alpha:generateContent", false},
 		{"", "https://businessaicode.eu.rep.googleapis.com/v1alpha:fetchLicenses", true},
 		{"business_agent_platform_paygo", "https://businessaicode.eu.rep.googleapis.com/v1alpha:fetchLicenses", true},
 	}

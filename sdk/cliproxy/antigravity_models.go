@@ -997,7 +997,13 @@ func antigravityCatalogScopeDenied(auth *coreauth.Auth, mode string) bool {
 	}
 	value, exists := auth.Metadata["aicode_scope_granted"]
 	granted, _ := value.(bool)
-	return exists && !granted
+	if !exists || granted {
+		return false
+	}
+	// A Gemini Enterprise license is called with the credential's own OAuth
+	// token, so it does not need the downscoped AICode scope.
+	baseURL, _ := resolveAntigravityAICodeProbeBaseURL(auth)
+	return helps.AntigravityBusinessAICodeLocation(auth, baseURL) == ""
 }
 
 func (s *Service) cachedAntigravityHintsForKey(auth *coreauth.Auth, endpoint, routeFingerprint, key, aicodeMode string) antigravityModelCapabilityHints {
@@ -2383,7 +2389,8 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 		retried401 = true
 		if licenseLocation != "" {
-			// The credential's own OAuth token is renewed by its refresh, not here.
+			// The credential's own OAuth token is renewed by its refresh, not here;
+			// the caller treats this as a broad-bearer 401.
 			return false, antigravityAICodeProbeAuthError
 		}
 		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
@@ -2605,6 +2612,12 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	}
 
 	cfgResp, licensesResp, resolvedAICodeEndpoint, aicodeOutcome, licenseOutcome := s.probeAntigravityAICodeControlPlane(ctx, auth, cfg, aicodeMode, proxyURL, userAgent)
+	if aicodeOutcome == antigravityAICodeProbeAuthError && helps.AntigravityBusinessAICodeLocation(auth, aicodeTargetBaseURL) != "" {
+		// A license is called with the credential's own OAuth token, so its 401
+		// is a broad-bearer failure: keep the catalog, back off this token only
+		// and let a refreshed token retry at once.
+		return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusAuthError, broadBearerAuthError: true}
+	}
 	antigravityCapabilityMu.RLock()
 	previouslyDenied := antigravityCapabilityCache[cacheKey].hints.strictAICodeDenial
 	antigravityCapabilityMu.RUnlock()

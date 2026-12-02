@@ -462,7 +462,12 @@ func TestAntigravityBusinessAICodeLocation(t *testing.T) {
 		want    string
 	}{
 		{name: "regional business host", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com", want: "eu"},
-		{name: "global business host", auth: license, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: "eu"},
+		{name: "regional business host with a path", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com/v1alpha:generateContent", want: "eu"},
+		{name: "global business host for an eu license", auth: license, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
+		{name: "other regional business host", auth: license, baseURL: "https://businessaicode.us.rep.googleapis.com", want: ""},
+		{name: "non-Google host naming businessaicode", auth: license, baseURL: "https://businessaicode.example.com", want: ""},
+		{name: "non-Google host with the license host as prefix", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com.example.com", want: ""},
+		{name: "plain http", auth: license, baseURL: "http://businessaicode.eu.rep.googleapis.com", want: ""},
 		{name: "consumer host", auth: license, baseURL: antigravity.AICodeAPIEndpoint, want: ""},
 		{name: "no location", auth: &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "pj-1"}}, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
 		{name: "nil auth", auth: nil, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},

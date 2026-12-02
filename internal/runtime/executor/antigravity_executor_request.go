@@ -832,7 +832,12 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		businessMode = helps.IsAntigravityBusinessAICodeHost(aicodeBaseURL)
 		experience := helps.AntigravityAICodeExperienceWithSelection(auth, selection)
 		userTier := resolveAntigravityUserTierWithSelection(auth, selection)
-		quotaProject = helps.AntigravityAICodeQuotaProject(auth, reqOpts.headers, projectID)
+		quotaHeaders := reqOpts.headers
+		if licenseLocation != "" {
+			// A license is addressed by the credential's own project, never by an inbound header.
+			quotaHeaders = nil
+		}
+		quotaProject = helps.AntigravityAICodeQuotaProject(auth, quotaHeaders, projectID)
 		businessParent := ""
 		if businessMode {
 			businessParent = helps.FormatAntigravityBusinessParent(quotaProject)

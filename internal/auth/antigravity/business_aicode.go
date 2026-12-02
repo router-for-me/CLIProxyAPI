@@ -32,6 +32,19 @@ func BusinessAICodeEndpointForLocation(location string) string {
 	}
 }
 
+// IsBusinessAICodeEndpointForLocation reports whether rawURL is on the
+// Business AICode endpoint that BusinessAICodeEndpointForLocation derives for
+// location: HTTPS, no user info and the exact host, with any path.
+func IsBusinessAICodeEndpointForLocation(location, rawURL string) bool {
+	endpoint := BusinessAICodeEndpointForLocation(location)
+	if endpoint == "" {
+		return false
+	}
+	parsed, errParse := url.Parse(strings.TrimSpace(rawURL))
+	return errParse == nil && parsed.Scheme == "https" && parsed.User == nil &&
+		"https://"+strings.ToLower(parsed.Host) == endpoint
+}
+
 // BusinessAICodeResourcePath moves a collection-level v1alpha path such as
 // "/v1alpha:generateContent" onto the license resource
 // "/v1alpha/projects/{project}/locations/{location}:generateContent". It

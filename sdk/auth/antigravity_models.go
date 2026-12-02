@@ -1341,9 +1341,12 @@ type AICodeProbeRequest struct {
 	RequestReason string
 	AuthMode      string
 	HTTPClient    *http.Client
-	// Location and UserTier name a Gemini Enterprise license on a Business
-	// AICode endpoint: fetchConfig and fetchQuotaStatus then address the license
-	// resource projects/{QuotaProject}/locations/{Location} with its tier.
+	// Location and UserTier name a Gemini Enterprise license. On the Business
+	// AICode endpoint of Location, every call names QuotaProject in
+	// X-Goog-User-Project, and fetchConfig and fetchQuotaStatus address the
+	// license resource projects/{QuotaProject}/locations/{Location} with its
+	// tier. fetchLicenses then reports only the license on QuotaProject and
+	// Location.
 	Location string
 	UserTier string
 }
@@ -1385,31 +1388,34 @@ func (r *AICodeLicensesResponse) PrimaryUserTier() string {
 	return strings.TrimSpace(r.UserTier)
 }
 
-// preferLicense moves the license held on project and location to the front,
-// so PrimaryUserTier reports its tier. Without such a license it does nothing.
-func (r *AICodeLicensesResponse) preferLicense(project, location string) {
+// selectLicense moves the license held on project and location to the front,
+// so PrimaryUserTier reports its tier. It reports false when no license with a
+// tier matches both.
+func (r *AICodeLicensesResponse) selectLicense(project, location string) bool {
 	project = antigravity.NormalizeQuotaProjectID(project)
 	location = antigravity.NormalizeBusinessAICodeLocation(location)
+	if project == "" || location == "" {
+		return false
+	}
 	for i, lic := range r.Licenses {
-		if project != "" && location != "" &&
-			antigravity.NormalizeQuotaProjectID(lic.ProjectID) == project &&
+		tier := strings.TrimSpace(lic.UserTier)
+		if tier != "" && antigravity.NormalizeQuotaProjectID(lic.ProjectID) == project &&
 			antigravity.NormalizeBusinessAICodeLocation(lic.Location) == location {
 			r.Licenses[0], r.Licenses[i] = r.Licenses[i], r.Licenses[0]
-			if tier := strings.TrimSpace(lic.UserTier); tier != "" {
-				r.UserTier = tier
-			}
-			return
+			r.UserTier = tier
+			return true
 		}
 	}
+	return false
 }
 
 // aicodeLicenseResourcePath moves path onto the license resource named by req
 // and adds the license tier as entitlement.user_tier, which every Business
 // AICode endpoint binds (the global and us endpoints reject
-// entitlement.userTier). It returns path unchanged without a license location
-// on a Business AICode endpoint.
+// entitlement.userTier). It returns path unchanged unless req.BaseURL is the
+// Business AICode endpoint of req.Location.
 func aicodeLicenseResourcePath(req AICodeProbeRequest, path string) string {
-	if strings.TrimSpace(req.Location) == "" || !isBusinessAICodeBaseURL(req.BaseURL) {
+	if !antigravity.IsBusinessAICodeEndpointForLocation(req.Location, req.BaseURL) {
 		return path
 	}
 	resource := antigravity.BusinessAICodeResourcePath(req.QuotaProject, req.Location, path)
@@ -1781,8 +1787,10 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 	if includeAPIClient {
 		httpReq.Header.Set("X-Goog-Api-Client", antigravity.AICodeGoogAPIClientHeader())
 	}
+	// A Gemini Enterprise license call always names the license project.
 	if quotaProject := antigravity.NormalizeQuotaProjectID(req.QuotaProject); quotaProject != "" &&
-		!antigravity.ShouldOmitAntigravityUserProjectHeader(req.AuthMode, baseURL+path) {
+		(antigravity.IsBusinessAICodeEndpointForLocation(req.Location, baseURL) ||
+			!antigravity.ShouldOmitAntigravityUserProjectHeader(req.AuthMode, baseURL+path)) {
 		httpReq.Header.Set("X-Goog-User-Project", quotaProject)
 	}
 	if reason := strings.TrimSpace(req.RequestReason); reason != "" && !strings.ContainsAny(reason, "\r\n") {
@@ -1843,8 +1851,10 @@ func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLi
 	if parsed.PrimaryUserTier() == "" {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("AI Code FetchLicenses response is missing userTier")
 	}
-	if req.Location != "" {
-		parsed.preferLicense(req.QuotaProject, req.Location)
+	if req.Location != "" && !parsed.selectLicense(req.QuotaProject, req.Location) {
+		// Another license's tier would address the wrong license resource.
+		return nil, AntigravityProbeStatusForbidden, fmt.Errorf("aicode fetchLicenses: no license for project %q in location %q",
+			antigravity.NormalizeQuotaProjectID(req.QuotaProject), req.Location)
 	}
 	return parsed, AntigravityProbeStatusSuccess, nil
 }
