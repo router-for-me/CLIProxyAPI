@@ -19,6 +19,10 @@ import (
 
 func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	// The Messages API has no previous_response_id; translation would drop it.
+	if errReplay := helps.RejectUnforwardedResponsesContinuation(ctx, opts, req.Payload); errReplay != nil {
+		return resp, errReplay
+	}
 	if errExpand := expandClaudeResponsesCompaction(&req, &opts); errExpand != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 	}

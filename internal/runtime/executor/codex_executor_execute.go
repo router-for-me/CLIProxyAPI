@@ -104,6 +104,10 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if opts.Alt == "responses/compact" {
 		return e.executeCompact(ctx, auth, req, opts)
 	}
+	// Only the compact route forwards previous_response_id; the rest drop it.
+	if errReplay := helps.RejectUnforwardedResponsesContinuation(ctx, opts, req.Payload); errReplay != nil {
+		return resp, errReplay
+	}
 	if isCodexOpenAIImageRequest(opts) {
 		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsules(&req, &opts); errExpand != nil {
 			return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}

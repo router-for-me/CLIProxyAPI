@@ -28,6 +28,10 @@ func (e *XAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth
 	if xaiInputHasItemType(req.Payload, "compaction_trigger") {
 		return e.executeCompactionTriggerStream(ctx, auth, req, opts)
 	}
+	// The Responses stream below deletes previous_response_id before sending.
+	if errReplay := helps.RejectUnforwardedResponsesContinuation(ctx, opts, req.Payload); errReplay != nil {
+		return nil, errReplay
+	}
 
 	token, _ := xaiCreds(auth)
 	baseURL := xaiChatBaseURL(auth)
