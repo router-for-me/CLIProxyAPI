@@ -4,7 +4,8 @@ name: Fork sync, verify and release
 
 on:
   schedule:
-    - cron: '37 */6 * * *'
+    - cron: '42 */6 * * *'
+    - cron: '42 1 * * *'  # temporary: check the schedule fires
   workflow_dispatch:
   push:
     branches: [main]
