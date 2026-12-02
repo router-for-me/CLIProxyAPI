@@ -852,7 +852,7 @@ func TestPluginDisplayFieldsEscapeHTML(t *testing.T) {
 
 	fields := pluginConfigFields([]pluginapi.ConfigField{{
 		Name:        `<img src=x onerror=alert(1)>`,
-		Type:        pluginapi.ConfigFieldTypeEnum,
+		Type:        `<enum>`,
 		Default:     "safe & sound",
 		EnumValues:  []string{`<fast>`, `safe & sound`},
 		Description: `"quoted" 'single' <b>mode</b>`,
@@ -860,14 +860,17 @@ func TestPluginDisplayFieldsEscapeHTML(t *testing.T) {
 	if len(fields) != 1 {
 		t.Fatalf("fields len = %d, want 1", len(fields))
 	}
-	if fields[0].Name != html.EscapeString(`<img src=x onerror=alert(1)>`) {
-		t.Fatalf("field name = %q, want escaped", fields[0].Name)
+	if fields[0].Name != `<img src=x onerror=alert(1)>` {
+		t.Fatalf("field name = %q, want original name", fields[0].Name)
 	}
-	if fields[0].EnumValues[0] != html.EscapeString(`<fast>`) || fields[0].EnumValues[1] != html.EscapeString(`safe & sound`) {
-		t.Fatalf("enum values = %#v, want escaped values", fields[0].EnumValues)
+	if fields[0].Type != `<enum>` {
+		t.Fatalf("field type = %q, want <enum>", fields[0].Type)
 	}
-	if fields[0].Default != html.EscapeString(`safe & sound`) {
-		t.Fatalf("field default = %#v, want escaped default", fields[0].Default)
+	if fields[0].EnumValues[0] != `<fast>` || fields[0].EnumValues[1] != `safe & sound` {
+		t.Fatalf("enum values = %#v, want original values", fields[0].EnumValues)
+	}
+	if fields[0].Default != `safe & sound` {
+		t.Fatalf("field default = %#v, want original default", fields[0].Default)
 	}
 
 	nested := pluginConfigFields([]pluginapi.ConfigField{
@@ -892,15 +895,15 @@ func TestPluginDisplayFieldsEscapeHTML(t *testing.T) {
 	if !ok {
 		t.Fatalf("nested default type = %T, want map[string]any", nested[0].Default)
 	}
-	if nestedDefault["tier"] != html.EscapeString(`<img src=x onerror=alert(1)>`) {
-		t.Fatalf("nested default tier = %#v, want escaped", nestedDefault["tier"])
+	if nestedDefault["tier"] != `<img src=x onerror=alert(1)>` {
+		t.Fatalf("nested default tier = %#v, want original value", nestedDefault["tier"])
 	}
 	options, ok := nestedDefault["options"].([]any)
 	if !ok || len(options) != 4 {
 		t.Fatalf("nested options = %#v, want []any with 4 items", nestedDefault["options"])
 	}
-	if options[0] != html.EscapeString(`<b>x</b>`) || options[1] != float64(2) || options[2] != true || options[3] != nil {
-		t.Fatalf("nested options = %#v, want escaped string and preserved non-strings", options)
+	if options[0] != `<b>x</b>` || options[1] != float64(2) || options[2] != true || options[3] != nil {
+		t.Fatalf("nested options = %#v, want original values", options)
 	}
 	if nested[1].Default != float64(3) {
 		t.Fatalf("numeric default = %#v, want preserved", nested[1].Default)

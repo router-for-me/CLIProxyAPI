@@ -496,10 +496,10 @@ func pluginConfigFields(fields []pluginapi.ConfigField) []pluginConfigFieldInfo 
 	out := make([]pluginConfigFieldInfo, 0, len(fields))
 	for _, field := range fields {
 		out = append(out, pluginConfigFieldInfo{
-			Name:        htmlsanitize.String(field.Name),
-			Type:        htmlsanitize.String(string(field.Type)),
-			Default:     htmlsanitize.JSONValue(field.Default),
-			EnumValues:  htmlsanitize.Strings(field.EnumValues),
+			Name:        field.Name,
+			Type:        string(field.Type),
+			Default:     field.Default,
+			EnumValues:  append([]string{}, field.EnumValues...),
 			Description: htmlsanitize.String(field.Description),
 		})
 	}
