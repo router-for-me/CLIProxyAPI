@@ -1082,7 +1082,8 @@ func disableAntigravityPublicCompactionToolExecutionDoc(doc *ojson.Doc) {
 	}
 	tools := doc.Get("request.tools")
 	hasTools := tools.IsArray() && len(tools.Array()) > 0
-	if hasTools || doc.Get("request.toolConfig").Exists() {
+	if hasTools || doc.Get("request.toolConfig").Exists() || doc.Get("request.tool_config").Exists() {
+		_ = doc.Delete("request.tool_config")
 		_ = doc.SetRaw("request.toolConfig", `{"functionCallingConfig":{"mode":"NONE"}}`)
 	}
 }
