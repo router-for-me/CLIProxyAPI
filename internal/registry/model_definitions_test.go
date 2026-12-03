@@ -73,6 +73,22 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 	}
 }
 
+func TestModelTableDecisionsDeclaration(t *testing.T) {
+	model := LookupStaticModelInfoByChannel("gpt-6-luna-decisions", "copilot")
+	if model == nil || !model.SupportsDecisions {
+		t.Fatal("missing Decisions declaration in the Copilot model table")
+	}
+	raw, err := json.Marshal(model)
+	if err != nil || strings.Contains(string(raw), "supports_decisions") {
+		t.Fatalf("ordinary model serialization: %s, %v", raw, err)
+	}
+	before := *model
+	before.SupportsDecisions = false
+	if !modelSectionChanged([]*ModelInfo{&before}, []*ModelInfo{model}) {
+		t.Fatal("catalog refresh ignored the Decisions declaration")
+	}
+}
+
 func TestGetStaticModelDefinitionsByChannelSupportsGeminiInteractions(t *testing.T) {
 	models := GetStaticModelDefinitionsByChannel("gemini-interactions")
 	if len(models) == 0 {
