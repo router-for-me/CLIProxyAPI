@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -722,5 +724,114 @@ func TestResponsesWebsocketAuthManagerEarlyCompletionRecordsCredentialSuccess(t 
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for AuthManager recordExecutionResult on early WS completion")
+	}
+}
+
+func TestForwardResponsesWebsocketClosedDataWithCanceledContextPreservesClientCancel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	closeErr := &websocket.CloseError{Code: websocket.CloseNormalClosure, Text: "done"}
+	for range 100 {
+		ctx, cancelCtx := context.WithCancelCause(context.Background())
+		cancelCtx(closeErr)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(ctx)
+
+		// Both data (closed) and ctx.Done() are simultaneously ready on entry.
+		dataCh := make(chan []byte)
+		close(dataCh)
+		errCh := make(chan *interfaces.ErrorMessage)
+		close(errCh)
+
+		var gotCancelArg any
+		cancelFn := func(params ...interface{}) {
+			if len(params) > 0 {
+				gotCancelArg = params[0]
+			}
+		}
+
+		_, _, _, errMsg, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+			c,
+			nil,
+			cancelFn,
+			dataCh,
+			errCh,
+			nil,
+			"sess-closed-data-race",
+			responsesWebsocketForwardOptions{
+				clientDisconnected: func() bool { return true },
+			},
+		)
+		if errMsg != nil {
+			t.Fatalf("errMsg = %+v, want nil (must not turn client disconnect into 408 stream-closed error)", errMsg)
+		}
+		if !errors.Is(errFwd, closeErr) {
+			t.Fatalf("errFwd = %v, want %v", errFwd, closeErr)
+		}
+		cancelErr, _ := gotCancelArg.(error)
+		if !errors.Is(cancelErr, context.Canceled) {
+			t.Fatalf("cancel arg = %v, want context.Canceled", gotCancelArg)
+		}
+	}
+}
+
+func TestReadResponsesWebsocketInputServerCloseDoesNotMarkClientDisconnected(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	serverConnCh := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		serverConnCh <- conn
+	}))
+	defer srv.Close()
+
+	clientConn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if errDial != nil {
+		t.Fatalf("dial failed: %v", errDial)
+	}
+	defer closeTestCloser(t, "client websocket conn", clientConn)
+	serverConn := <-serverConnCh
+	defer closeTestCloser(t, "server websocket conn", serverConn)
+
+	socketCtx, cancelSocket := context.WithCancelCause(context.Background())
+	defer cancelSocket(nil)
+	writer := newResponsesWebsocketWriter(serverConn)
+	var epoch atomic.Uint64
+	var clientDisconnected atomic.Bool
+
+	_, inputDone := readResponsesWebsocketInput(
+		socketCtx,
+		cancelSocket,
+		serverConn,
+		func([]byte) error { return nil },
+		newResponsesLocalInterrupt(),
+		writer,
+		nil,
+		&epoch,
+		&clientDisconnected,
+	)
+
+	// Simulate keepalive ping failure: server cancels socketCtx and closes conn locally.
+	errPing := errors.New("ping write failed")
+	cancelSocket(errPing)
+	_, errClose := writer.closeWithoutError()
+	if errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+		t.Fatalf("closeWithoutError: %v", errClose)
+	}
+
+	select {
+	case <-inputDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("readResponsesWebsocketInput did not exit after server close")
+	}
+
+	if clientDisconnected.Load() {
+		t.Fatal("clientDisconnected = true after server-initiated close, want false")
+	}
+	if !errors.Is(context.Cause(socketCtx), errPing) {
+		t.Fatalf("socketCtx cause = %v, want %v", context.Cause(socketCtx), errPing)
 	}
 }

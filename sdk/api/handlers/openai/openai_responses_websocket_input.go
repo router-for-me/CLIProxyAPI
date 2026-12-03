@@ -159,7 +159,7 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 		for {
 			kind, payload, errRead := conn.ReadMessage()
 			if errRead != nil {
-				if clientDisconnected != nil {
+				if clientDisconnected != nil && ctx.Err() == nil && (writer == nil || !writer.closing.Load()) {
 					clientDisconnected.Store(true)
 				}
 				cancel(errRead)

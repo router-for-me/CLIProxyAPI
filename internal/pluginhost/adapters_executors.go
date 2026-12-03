@@ -1508,6 +1508,12 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
+			if mapped.Err != nil {
+				// Release delivery support before sending the error chunk so an immediate
+				// AuthManager retry onto an executor without early cancellation cannot
+				// transiently observe StreamDeliverySupported == true.
+				stopDeliverySupport()
+			}
 			chunkIsTerminal := mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered &&
 				helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
 			select {

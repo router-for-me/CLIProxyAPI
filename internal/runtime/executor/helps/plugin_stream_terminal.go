@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -42,25 +43,58 @@ func ObservePluginExecutorTerminalChunk(payload []byte, lineBuf *[]byte) bool {
 }
 
 // IsPluginExecutorTerminalChunk reports whether chunk carries a terminal streaming event
-// across Gemini, OpenAI, Responses, Claude, or Interactions formats.
+// across Gemini, OpenAI, Responses, Claude, or Interactions formats in a single pass.
 func IsPluginExecutorTerminalChunk(chunk []byte) bool {
-	if IsGeminiTerminalStreamChunk(chunk) {
-		return true
-	}
-	for _, line := range bytes.Split(chunk, []byte("\n")) {
-		payload := JSONPayload(line)
+	var fieldsBuf [7]ojson.Result
+	remaining := chunk
+	for len(remaining) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(remaining, '\n'); idx >= 0 {
+			line = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			line = remaining
+			remaining = nil
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if bytes.Equal(trimmed, []byte("data: [DONE]")) || bytes.Equal(trimmed, []byte("[DONE]")) {
+			return true
+		}
+		payload := JSONPayload(trimmed)
 		if len(payload) == 0 {
 			continue
 		}
-		for _, field := range []string{"type", "event_type"} {
-			switch ojson.GetBytesNoCopy(payload, field).String() {
-			case "interaction.complete", "interaction.completed", "interaction.done":
-				return true
-			}
+		fields := ojson.GetManyBytesNoCopy(
+			fieldsBuf[:0],
+			payload,
+			"type",
+			"event_type",
+			"interaction.status",
+			"choices.0.finish_reason",
+			"response.choices.0.finish_reason",
+			"candidates.0.finishReason",
+			"response.candidates.0.finishReason",
+		)
+		switch fields[0].String() {
+		case "response.completed", "response.incomplete", "response.done", "message_stop",
+			"interaction.complete", "interaction.completed", "interaction.done":
+			return true
 		}
-		switch ojson.GetBytesNoCopy(payload, "interaction.status").String() {
+		switch fields[1].String() {
+		case "interaction.complete", "interaction.completed", "interaction.done":
+			return true
+		}
+		switch fields[2].String() {
 		case "completed", "incomplete":
 			return true
+		}
+		for i := 3; i < 7; i++ {
+			if fields[i].Exists() && strings.TrimSpace(fields[i].String()) != "" {
+				return true
+			}
 		}
 	}
 	return false
