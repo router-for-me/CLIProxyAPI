@@ -598,7 +598,8 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 				if seconds <= (1<<63-1)/int64(time.Second) {
 					delay = (time.Duration(seconds) * time.Second).String()
 				}
-				message += " (reset after " + delay + ")"
+				// The pool deadline may be a local backoff, not an upstream quota reset.
+				message += " (retry after " + delay + ")"
 			}
 		}
 	}
