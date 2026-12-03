@@ -178,6 +178,9 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: %w", errWeight)
 	}
 
+	hadExplicitPath := auth.Attributes != nil && strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != ""
+	hadEmptyFileName := strings.TrimSpace(auth.FileName) == ""
+
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -251,9 +254,12 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceObjectStore
 
-	if strings.TrimSpace(auth.FileName) == "" {
+	if hadEmptyFileName {
 		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
 			auth.FileName = fileName
+			if !hadExplicitPath {
+				auth.ID = fileName
+			}
 		} else {
 			auth.FileName = filepath.Base(path)
 		}

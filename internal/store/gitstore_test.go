@@ -2318,8 +2318,8 @@ func TestGitTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
 	if savedPath != wantPath {
 		t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
 	}
-	if auth.FileName != "step-4dfe33e3.json" {
-		t.Fatalf("auth.FileName = %q, want step-4dfe33e3.json", auth.FileName)
+	if auth.FileName != "step-4dfe33e3.json" || auth.ID != "step-4dfe33e3.json" {
+		t.Fatalf("auth.FileName/ID = %q/%q, want step-4dfe33e3.json", auth.FileName, auth.ID)
 	}
 	assertRemoteTreePath(t, remoteDir, "master", "auths/step-4dfe33e3.json", true)
 
@@ -2327,12 +2327,12 @@ func TestGitTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
 	if errList != nil {
 		t.Fatalf("List() error = %v", errList)
 	}
-	if len(listed) != 1 || listed[0].FileName != "step-4dfe33e3.json" {
-		t.Fatalf("List() = %#v, want 1 item with FileName step-4dfe33e3.json", listed)
+	if len(listed) != 1 || listed[0].ID != "step-4dfe33e3.json" || listed[0].FileName != "step-4dfe33e3.json" {
+		t.Fatalf("List() = %#v, want 1 item with ID/FileName step-4dfe33e3.json", listed)
 	}
 
-	if errDelete := store.Delete(context.Background(), auth.ID); errDelete != nil {
-		t.Fatalf("Delete(%q) error = %v", auth.ID, errDelete)
+	if errDelete := store.Delete(context.Background(), "step-4dfe33e3"); errDelete != nil {
+		t.Fatalf("Delete(%q) error = %v", "step-4dfe33e3", errDelete)
 	}
 	assertRemoteTreePath(t, remoteDir, "master", "auths/step-4dfe33e3.json", false)
 }

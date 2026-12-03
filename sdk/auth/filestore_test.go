@@ -677,6 +677,9 @@ func TestFileTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
 			if auth.FileName != tt.wantFileName {
 				t.Fatalf("auth.FileName = %q, want %q", auth.FileName, tt.wantFileName)
 			}
+			if auth.ID != tt.wantFileName {
+				t.Fatalf("auth.ID = %q, want %q", auth.ID, tt.wantFileName)
+			}
 			if got := auth.Attributes[cliproxyauth.AttributePath]; got != wantPath {
 				t.Fatalf("AttributePath = %q, want %q", got, wantPath)
 			}
@@ -694,6 +697,9 @@ func TestFileTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
 			wantListedFileName := tt.wantFileName
 			if runtime.GOOS == "windows" {
 				wantListedFileName = strings.ToLower(wantListedFileName)
+			}
+			if listed[0].ID != wantListedFileName {
+				t.Fatalf("listed[0].ID = %q, want %q", listed[0].ID, wantListedFileName)
 			}
 			if listed[0].FileName != wantListedFileName {
 				t.Fatalf("listed[0].FileName = %q, want %q", listed[0].FileName, wantListedFileName)

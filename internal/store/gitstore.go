@@ -321,6 +321,9 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	hadExplicitPath := auth.Attributes != nil && strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != ""
+	hadEmptyFileName := strings.TrimSpace(auth.FileName) == ""
+
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -398,9 +401,12 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceGit
 
-	if strings.TrimSpace(auth.FileName) == "" {
+	if hadEmptyFileName {
 		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
 			auth.FileName = fileName
+			if !hadExplicitPath {
+				auth.ID = fileName
+			}
 		} else {
 			auth.FileName = filepath.Base(path)
 		}

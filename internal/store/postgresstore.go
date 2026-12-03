@@ -247,6 +247,9 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("postgres store: %w", errWeight)
 	}
 
+	hadExplicitPath := auth.Attributes != nil && strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != ""
+	hadEmptyFileName := strings.TrimSpace(auth.FileName) == ""
+
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -320,9 +323,12 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourcePostgres
 
-	if strings.TrimSpace(auth.FileName) == "" {
+	if hadEmptyFileName {
 		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
 			auth.FileName = fileName
+			if !hadExplicitPath {
+				auth.ID = fileName
+			}
 		} else {
 			auth.FileName = filepath.Base(path)
 		}
