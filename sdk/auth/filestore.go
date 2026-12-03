@@ -83,6 +83,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 		return "", fmt.Errorf("auth filestore: %w", errWeight)
 	}
 
+	origFileName := strings.TrimSpace(auth.FileName)
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -163,8 +164,15 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	auth.Attributes[cliproxyauth.AttributeSource] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceFile
 
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+	baseDir := s.baseDirSnapshot()
+	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, baseDir, origFileName); legacyPath != "" {
+		_ = os.Remove(legacyPath)
+	}
+
+	if fileName := strings.TrimSpace(auth.FileName); fileName == "" {
+		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, baseDir, auth.ID)
+	} else if !filepath.IsAbs(fileName) && strings.HasSuffix(strings.ToLower(path), ".json") && !strings.HasSuffix(strings.ToLower(fileName), ".json") {
+		auth.FileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 	}
 
 	return path, nil
@@ -249,14 +257,14 @@ func (s *FileTokenStore) Delete(ctx context.Context, id string) error {
 }
 
 func (s *FileTokenStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
-		return id, nil
+	exactPath, fallbackJSONPath, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
+	if err != nil {
+		return "", fmt.Errorf("auth filestore: %w", err)
 	}
-	dir := s.baseDirSnapshot()
-	if dir == "" {
-		return "", fmt.Errorf("auth filestore: directory not configured")
+	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" {
+		return exactPath, nil
 	}
-	return filepath.Join(dir, id), nil
+	return fallbackJSONPath, nil
 }
 
 func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Auth, error) {
@@ -456,6 +464,7 @@ func (s *FileTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error
 		}
 	}
 	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
+		fileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 		if filepath.IsAbs(fileName) {
 			return fileName, nil
 		}
@@ -464,17 +473,19 @@ func (s *FileTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error
 		}
 		return fileName, nil
 	}
-	if auth.ID == "" {
+	id := strings.TrimSpace(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("auth filestore: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	id = cliproxyauth.EnsureAuthJSONFileName(id)
+	if filepath.IsAbs(id) {
+		return id, nil
 	}
 	dir := s.baseDirSnapshot()
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, auth.ID), nil
+	return filepath.Join(dir, id), nil
 }
 
 func (s *FileTokenStore) labelFor(metadata map[string]any) string {

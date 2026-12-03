@@ -3364,6 +3364,11 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		// keep the session bound to its original credential.
 		return
 	}
+	if !res.Success && isHomeLCPPreserveCrossAccountPinMetadata(res.Options.Metadata) {
+		// Already cross-account bound on Antigravity: keep the binding intact
+		// so upstream failures cannot trigger a second cross-account failover.
+		return
+	}
 
 	// LCP bindings are independent from explicit harness bindings. A successful
 	// extension is recorded as a new sequence while credential-attributed failures
@@ -3435,7 +3440,8 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 						if target.generation == 0 {
 							continue
 						}
-						if !s.matcher.RemoveFingerprintsBefore(target.namespace, fingerprints, res.AuthID, target.generation) && res.Options.Metadata != nil {
+						s.matcher.RemoveFingerprintsBefore(target.namespace, fingerprints, res.AuthID, target.generation)
+						if res.Options.Metadata != nil {
 							isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 							if !isFork && lcpSessionID != "" {
 								s.matcher.UnbindSessionBefore(target.namespace, lcpSessionID, res.AuthID, target.generation)

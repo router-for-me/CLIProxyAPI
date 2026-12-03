@@ -1079,14 +1079,49 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 type claudeRateLimitError struct {
 	statusErr
 	credentialScoped bool
+	headers          http.Header
 }
 
-func (e claudeRateLimitError) IsCredentialScoped() bool {
+// Headers returns a copy of the upstream anthropic-ratelimit-* response headers
+// so header passthrough can forward them on a 429. Other upstream headers are
+// omitted; Retry-After remains governed by the trusted-deadline pipeline.
+func (e *claudeRateLimitError) Headers() http.Header {
+	if e == nil || len(e.headers) == 0 {
+		return nil
+	}
+	return e.headers.Clone()
+}
+
+func (e *claudeRateLimitError) IsCredentialScoped() bool {
+	if e == nil {
+		return false
+	}
 	return e.credentialScoped
 }
 
-func (e claudeRateLimitError) IsRequestScoped() bool {
+func (e *claudeRateLimitError) IsRequestScoped() bool {
 	return false
+}
+
+// extractClaudeRateLimitHeaders copies only headers whose name starts
+// case-insensitively with "anthropic-ratelimit-" and carry at least one value.
+// It returns nil when no matching headers are present.
+func extractClaudeRateLimitHeaders(headers http.Header) http.Header {
+	var out http.Header
+	for name, values := range headers {
+		trimmed := strings.TrimSpace(name)
+		if len(values) == 0 || !strings.HasPrefix(strings.ToLower(trimmed), "anthropic-ratelimit-") {
+			continue
+		}
+		if out == nil {
+			out = make(http.Header)
+		}
+		canonical := http.CanonicalHeaderKey(trimmed)
+		for _, value := range values {
+			out.Add(canonical, value)
+		}
+	}
+	return out
 }
 
 // classifyClaudeUpstreamError promotes upstream refusals that no other credential
@@ -1111,13 +1146,21 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
-			return claudeRateLimitError{statusErr: err, credentialScoped: true}
+			return &claudeRateLimitError{
+				statusErr:        err,
+				credentialScoped: true,
+				headers:          extractClaudeRateLimitHeaders(headers),
+			}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
 			return claudeEntitlementError{err}
 		}
 		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
-		return claudeRateLimitError{statusErr: err, credentialScoped: false}
+		return &claudeRateLimitError{
+			statusErr:        err,
+			credentialScoped: false,
+			headers:          extractClaudeRateLimitHeaders(headers),
+		}
 	}
 	return err
 }
