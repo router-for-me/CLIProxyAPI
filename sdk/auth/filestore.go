@@ -253,14 +253,37 @@ func (s *FileTokenStore) Delete(ctx context.Context, id string) error {
 }
 
 func (s *FileTokenStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
+	id = strings.TrimSpace(id)
+	if filepath.IsAbs(id) {
 		return id, nil
 	}
 	dir := s.baseDirSnapshot()
+	if strings.ContainsRune(id, os.PathSeparator) {
+		if dir != "" {
+			if candidate := filepath.Join(dir, filepath.FromSlash(id)); fileExists(candidate) {
+				return candidate, nil
+			}
+			if ensured := ensureJSONFileName(id); ensured != id {
+				if candidate := filepath.Join(dir, filepath.FromSlash(ensured)); fileExists(candidate) {
+					return candidate, nil
+				}
+			}
+		}
+		return id, nil
+	}
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, id), nil
+	candidate := filepath.Join(dir, filepath.FromSlash(id))
+	if ensured := ensureJSONFileName(id); ensured != id && !fileExists(candidate) {
+		return filepath.Join(dir, filepath.FromSlash(ensured)), nil
+	}
+	return candidate, nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Auth, error) {

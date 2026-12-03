@@ -651,10 +651,22 @@ func (s *PostgresStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 }
 
 func (s *PostgresStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
+	id = strings.TrimSpace(id)
+	if filepath.IsAbs(id) {
 		return id, nil
 	}
-	return filepath.Join(s.authDir, filepath.FromSlash(id)), nil
+	if strings.ContainsRune(id, os.PathSeparator) {
+		if candidate := filepath.Join(s.authDir, filepath.FromSlash(id)); fileExists(candidate) {
+			return candidate, nil
+		}
+		if ensured := ensureJSONFileName(id); ensured != id {
+			if candidate := filepath.Join(s.authDir, filepath.FromSlash(ensured)); fileExists(candidate) {
+				return candidate, nil
+			}
+		}
+		return id, nil
+	}
+	return resolveStoreDeleteCandidate(s.authDir, id), nil
 }
 
 func (s *PostgresStore) relativeAuthID(path string) (string, error) {

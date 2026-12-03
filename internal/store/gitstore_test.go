@@ -2330,4 +2330,9 @@ func TestGitTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
 	if len(listed) != 1 || listed[0].FileName != "step-4dfe33e3.json" {
 		t.Fatalf("List() = %#v, want 1 item with FileName step-4dfe33e3.json", listed)
 	}
+
+	if errDelete := store.Delete(context.Background(), auth.ID); errDelete != nil {
+		t.Fatalf("Delete(%q) error = %v", auth.ID, errDelete)
+	}
+	assertRemoteTreePath(t, remoteDir, "master", "auths/step-4dfe33e3.json", false)
 }

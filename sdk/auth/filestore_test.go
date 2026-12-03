@@ -698,6 +698,13 @@ func TestFileTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
 			if listed[0].FileName != wantListedFileName {
 				t.Fatalf("listed[0].FileName = %q, want %q", listed[0].FileName, wantListedFileName)
 			}
+
+			if errDelete := store.Delete(context.Background(), tt.id); errDelete != nil {
+				t.Fatalf("Delete(%q) error = %v", tt.id, errDelete)
+			}
+			if _, errStat := os.Stat(wantPath); !os.IsNotExist(errStat) {
+				t.Fatalf("saved auth %q still exists after Delete(%q): %v", wantPath, tt.id, errStat)
+			}
 		})
 	}
 }

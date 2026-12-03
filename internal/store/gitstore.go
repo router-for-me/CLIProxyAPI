@@ -597,14 +597,33 @@ func (s *GitTokenStore) guardWatcherAuthRemovalLocked(message string, relPaths [
 }
 
 func (s *GitTokenStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
+	id = strings.TrimSpace(id)
+	if filepath.IsAbs(id) {
 		return id, nil
 	}
 	dir := s.baseDirSnapshot()
+	if strings.ContainsRune(id, os.PathSeparator) {
+		if dir != "" {
+			if candidate := filepath.Join(dir, filepath.FromSlash(id)); fileExists(candidate) {
+				return candidate, nil
+			}
+			if ensured := ensureJSONFileName(id); ensured != id {
+				if candidate := filepath.Join(dir, filepath.FromSlash(ensured)); fileExists(candidate) {
+					return candidate, nil
+				}
+			}
+		}
+		return id, nil
+	}
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, id), nil
+	return resolveStoreDeleteCandidate(dir, id), nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func (s *GitTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, error) {

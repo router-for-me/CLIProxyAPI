@@ -605,6 +605,17 @@ func ensureJSONFileName(name string) string {
 	return name + ".json"
 }
 
+func resolveStoreDeleteCandidate(dir, id string) string {
+	rel := filepath.FromSlash(strings.TrimSpace(id))
+	candidate := filepath.Join(dir, rel)
+	if ensured := ensureJSONFileName(id); ensured != strings.TrimSpace(id) {
+		if _, err := os.Stat(candidate); errors.Is(err, fs.ErrNotExist) {
+			return filepath.Join(dir, filepath.FromSlash(ensured))
+		}
+	}
+	return candidate
+}
+
 func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
