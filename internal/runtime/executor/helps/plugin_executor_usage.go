@@ -103,16 +103,126 @@ func ObservePluginExecutorStreamTTFT(protocol string, reporter *UsageReporter, p
 		return
 	}
 	reporter.RecordFirstPacket()
+	if reporter.IsTTFTSet() && reporter.responseModelFinal.Load() {
+		return
+	}
+
+	var observeFn func(*UsageReporter, []byte)
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "claude":
-		ObserveClaudeTokenEvent(reporter, payload)
+		observeFn = ObserveClaudeTokenEvent
 	case "gemini", "antigravity", "interactions", "interactions-response":
-		ObserveGeminiTokenEvent(reporter, payload)
+		observeFn = ObserveGeminiTokenEvent
 	case "codex", "openai-response":
-		ObserveResponsesTokenEvent(reporter, payload)
+		observeFn = ObserveResponsesTokenEvent
 	default:
-		ObserveChatTokenEvent(reporter, payload)
+		observeFn = ObserveChatTokenEvent
 	}
+
+	observePluginExecutorStreamEvents(payload, func(eventPayload []byte) bool {
+		observeFn(reporter, eventPayload)
+		return reporter.IsTTFTSet() && reporter.responseModelFinal.Load()
+	})
+}
+
+func observePluginExecutorStreamEvents(payload []byte, observe func(eventPayload []byte) bool) {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return
+	}
+	if bytes.IndexAny(trimmed, "\r\n") < 0 {
+		if bytes.HasPrefix(trimmed, []byte("data:")) || trimmed[0] == '{' || bytes.Equal(trimmed, []byte("[DONE]")) {
+			observe(trimmed)
+		}
+		return
+	}
+	if trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && ojson.ValidBytes(trimmed) {
+		observe(trimmed)
+		return
+	}
+
+	var eventData []byte
+	flushEventData := func() bool {
+		if len(eventData) == 0 {
+			return false
+		}
+		stop := observe(eventData)
+		eventData = eventData[:0]
+		return stop
+	}
+
+	remaining := payload
+	for len(remaining) > 0 {
+		var rawLine []byte
+		rawLine, remaining = nextStreamLine(remaining)
+
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			if flushEventData() {
+				return
+			}
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("data:")) {
+			dataVal := bytes.TrimSpace(line[len("data:"):])
+			if len(dataVal) == 0 {
+				continue
+			}
+			if bytes.Equal(dataVal, []byte("[DONE]")) {
+				if flushEventData() {
+					return
+				}
+				if observe(dataVal) {
+					return
+				}
+				continue
+			}
+			if len(eventData) == 0 && ojson.ValidBytes(dataVal) {
+				if observe(dataVal) {
+					return
+				}
+				continue
+			}
+			if len(eventData) > 0 {
+				eventData = append(eventData, '\n')
+			}
+			eventData = append(eventData, dataVal...)
+			continue
+		}
+		if line[0] == '{' || bytes.Equal(line, []byte("[DONE]")) {
+			if flushEventData() {
+				return
+			}
+			if observe(line) {
+				return
+			}
+			continue
+		}
+
+		// Ignore non-data SSE fields (standard fields like event/id/retry,
+		// extension fields like x-trace: 1, or colonless field names) without
+		// truncating an in-progress multiline data event.
+		if len(eventData) > 0 && ojson.ValidBytes(eventData) && flushEventData() {
+			return
+		}
+	}
+
+	flushEventData()
+}
+
+func nextStreamLine(remaining []byte) (line, rest []byte) {
+	idx := bytes.IndexAny(remaining, "\r\n")
+	if idx < 0 {
+		return remaining, nil
+	}
+	line = remaining[:idx]
+	if remaining[idx] == '\r' && idx+1 < len(remaining) && remaining[idx+1] == '\n' {
+		return line, remaining[idx+2:]
+	}
+	return line, remaining[idx+1:]
 }
 
 func parseClaudePayloadUsage(payload []byte) usage.Detail {

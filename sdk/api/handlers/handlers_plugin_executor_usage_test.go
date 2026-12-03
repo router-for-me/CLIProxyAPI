@@ -911,6 +911,81 @@ func TestHandlerPluginExecutorPublishesNonZeroTTFTStream(t *testing.T) {
 	}
 }
 
+func TestHandlerPluginExecutorPublishesTTFTOnCoalescedInitAndDeltaChunk(t *testing.T) {
+	targetPluginID := "custom-ttft-coalesced-stream-plugin"
+	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
+	registerUsagePluginForTest(t, "test-plugin-executor-ttft-coalesced-stream", plugin)
+
+	originalModel := "codex-5.2"
+	firstChunkDelivered := make(chan struct{})
+	beforeExec := time.Now()
+	var maxFirstChunkTTFT time.Duration
+
+	mockHost := &mockPluginUsageHost{
+		streamFunc: func(ctx context.Context, pluginID string, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			streamStart := time.Now()
+			chunks := make(chan coreexecutor.StreamChunk)
+			go func() {
+				defer close(chunks)
+				advanceMonotonicClock()
+				chunks <- coreexecutor.StreamChunk{Payload: []byte(
+					"event: response.created\n" +
+						"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n" +
+						"event: response.output_text.delta\n" +
+						"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n",
+				)}
+				<-firstChunkDelivered
+				maxFirstChunkTTFT = time.Since(beforeExec)
+				// Ensure the second chunk arrives strictly past maxFirstChunkTTFT so
+				// any delayed TTFT sampling on the second chunk is caught deterministically.
+				for time.Since(streamStart) <= maxFirstChunkTTFT {
+					runtime.Gosched()
+				}
+				chunks <- coreexecutor.StreamChunk{Payload: []byte(
+					"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n",
+				)}
+				chunks <- coreexecutor.StreamChunk{Payload: []byte("data: [DONE]\n\n")}
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	mockHost.hasRouters = true
+	mockHost.route = func(ctx context.Context, req pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: targetPluginID}, true
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(mockHost)
+
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", originalModel, []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, originalModel)), "")
+	firstSeen := false
+	for range dataChan {
+		if !firstSeen {
+			firstSeen = true
+			close(firstChunkDelivered)
+		}
+	}
+	if !firstSeen {
+		close(firstChunkDelivered)
+	}
+	for err := range errChan {
+		if err != nil {
+			t.Fatalf("stream error = %+v", err)
+		}
+	}
+
+	record := plugin.waitRecord(t)
+	if record.TTFT <= 0 {
+		t.Fatalf("record.TTFT = %v, want > 0", record.TTFT)
+	}
+	if record.TTFT > maxFirstChunkTTFT {
+		t.Fatalf("record.TTFT = %v, want <= %v (must reflect delta inside first coalesced chunk, not later chunk)", record.TTFT, maxFirstChunkTTFT)
+	}
+	if record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 5 || record.Detail.TotalTokens != 15 {
+		t.Fatalf("record.Detail = %+v, want input=10 output=5 total=15", record.Detail)
+	}
+}
+
 func TestHandlerPluginExecutorPublishesFirstPacketFallbackTTFTStream(t *testing.T) {
 	targetPluginID := "custom-ttft-fallback-stream-plugin"
 	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
