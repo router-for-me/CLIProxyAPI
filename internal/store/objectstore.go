@@ -252,7 +252,11 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceObjectStore
 
 	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
+			auth.FileName = fileName
+		} else {
+			auth.FileName = filepath.Base(path)
+		}
 	}
 
 	if err = s.uploadAuth(ctx, path); err != nil {
@@ -587,10 +591,18 @@ func (s *ObjectTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, err
 	if fileName == "" {
 		return "", fmt.Errorf("object store: auth %s missing filename", auth.ID)
 	}
-	if !strings.HasSuffix(strings.ToLower(fileName), ".json") {
-		fileName += ".json"
+	return filepath.Join(s.authDir, ensureJSONFileName(fileName)), nil
+}
+
+func ensureJSONFileName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
 	}
-	return filepath.Join(s.authDir, fileName), nil
+	if strings.HasSuffix(strings.ToLower(name), ".json") {
+		return name
+	}
+	return name + ".json"
 }
 
 func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {

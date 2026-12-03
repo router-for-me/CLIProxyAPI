@@ -1104,3 +1104,43 @@ func TestListPluginsExposesOAuthProviderEntriesWithFallbackAndSanitization(t *te
 		t.Fatalf("entry[1] = %#v, want fallback to Metadata.Name and Metadata.Logo", p.OAuthProviderEntries[1])
 	}
 }
+
+func TestCandidatePluginRecordPathEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
+	authDir := t.TempDir()
+	h := NewHandler(&config.Config{AuthDir: authDir}, "", nil)
+
+	tests := []struct {
+		name   string
+		record *coreauth.Auth
+		want   string
+	}{
+		{
+			name:   "empty fileName and extensionless id",
+			record: &coreauth.Auth{ID: "350086000118450207"},
+			want:   filepath.Join(authDir, "350086000118450207.json"),
+		},
+		{
+			name:   "empty fileName and json id",
+			record: &coreauth.Auth{ID: "step-4dfe33e3.json"},
+			want:   filepath.Join(authDir, "step-4dfe33e3.json"),
+		},
+		{
+			name:   "explicit fileName kept",
+			record: &coreauth.Auth{ID: "raw-id", FileName: "xiaoyiwork-raw-id.json"},
+			want:   filepath.Join(authDir, "xiaoyiwork-raw-id.json"),
+		},
+		{
+			name:   "explicit path attribute kept",
+			record: &coreauth.Auth{ID: "raw-id", Attributes: map[string]string{coreauth.AttributePath: filepath.Join(authDir, "attr.json")}},
+			want:   filepath.Join(authDir, "attr.json"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := h.candidatePluginRecordPath(tt.record); got != tt.want {
+				t.Fatalf("candidatePluginRecordPath() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

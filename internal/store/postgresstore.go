@@ -321,7 +321,11 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourcePostgres
 
 	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
+			auth.FileName = fileName
+		} else {
+			auth.FileName = filepath.Base(path)
+		}
 	}
 
 	relID, err := s.relativeAuthID(path)
@@ -635,13 +639,15 @@ func (s *PostgresStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 		}
 		return filepath.Join(s.authDir, fileName), nil
 	}
-	if auth.ID == "" {
+	id := strings.TrimSpace(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("postgres store: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	fileName := ensureJSONFileName(id)
+	if filepath.IsAbs(fileName) {
+		return fileName, nil
 	}
-	return filepath.Join(s.authDir, filepath.FromSlash(auth.ID)), nil
+	return filepath.Join(s.authDir, filepath.FromSlash(fileName)), nil
 }
 
 func (s *PostgresStore) resolveDeletePath(id string) (string, error) {

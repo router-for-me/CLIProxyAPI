@@ -164,7 +164,11 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceFile
 
 	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
+			auth.FileName = fileName
+		} else {
+			auth.FileName = filepath.Base(path)
+		}
 	}
 
 	return path, nil
@@ -464,17 +468,30 @@ func (s *FileTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error
 		}
 		return fileName, nil
 	}
-	if auth.ID == "" {
+	id := strings.TrimSpace(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("auth filestore: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	fileName := ensureJSONFileName(id)
+	if filepath.IsAbs(fileName) {
+		return fileName, nil
 	}
 	dir := s.baseDirSnapshot()
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, auth.ID), nil
+	return filepath.Join(dir, fileName), nil
+}
+
+func ensureJSONFileName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(name), ".json") {
+		return name
+	}
+	return name + ".json"
 }
 
 func (s *FileTokenStore) labelFor(metadata map[string]any) string {

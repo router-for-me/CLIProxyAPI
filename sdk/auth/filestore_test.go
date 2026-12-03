@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -635,5 +636,68 @@ func TestFileTokenStoreSaveReplacesAuthFileAtomically(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != fileName {
 		t.Fatalf("unexpected files left in auth dir: %v", entries)
+	}
+}
+
+func TestFileTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
+	tests := []struct {
+		name         string
+		id           string
+		wantFileName string
+	}{
+		{name: "extensionless id appends json", id: "350086000118450207", wantFileName: "350086000118450207.json"},
+		{name: "hyphenated id appends json", id: "step-4dfe33e3", wantFileName: "step-4dfe33e3.json"},
+		{name: "lowercase json preserved", id: "already.json", wantFileName: "already.json"},
+		{name: "uppercase json preserved", id: "UPPER.JSON", wantFileName: "UPPER.JSON"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			store := NewFileTokenStore()
+			store.SetBaseDir(baseDir)
+
+			auth := &cliproxyauth.Auth{
+				ID:       tt.id,
+				Provider: "xiaoyiwork",
+				Metadata: map[string]any{
+					"type":         "xiaoyiwork",
+					"access_token": "tok-" + tt.id,
+				},
+			}
+
+			savedPath, errSave := store.Save(context.Background(), auth)
+			if errSave != nil {
+				t.Fatalf("Save() error = %v", errSave)
+			}
+			wantPath := filepath.Join(baseDir, tt.wantFileName)
+			if savedPath != wantPath {
+				t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
+			}
+			if auth.FileName != tt.wantFileName {
+				t.Fatalf("auth.FileName = %q, want %q", auth.FileName, tt.wantFileName)
+			}
+			if got := auth.Attributes[cliproxyauth.AttributePath]; got != wantPath {
+				t.Fatalf("AttributePath = %q, want %q", got, wantPath)
+			}
+			if _, errStat := os.Stat(wantPath); errStat != nil {
+				t.Fatalf("stat %q: %v", wantPath, errStat)
+			}
+
+			listed, errList := store.List(context.Background())
+			if errList != nil {
+				t.Fatalf("List() error = %v", errList)
+			}
+			if len(listed) != 1 {
+				t.Fatalf("List() len = %d, want 1", len(listed))
+			}
+			wantListedFileName := tt.wantFileName
+			if runtime.GOOS == "windows" {
+				wantListedFileName = strings.ToLower(wantListedFileName)
+			}
+			if listed[0].FileName != wantListedFileName {
+				t.Fatalf("listed[0].FileName = %q, want %q", listed[0].FileName, wantListedFileName)
+			}
+		})
 	}
 }

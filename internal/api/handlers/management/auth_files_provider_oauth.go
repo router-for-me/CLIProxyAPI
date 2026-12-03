@@ -1893,7 +1893,13 @@ func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
 			return p
 		}
 	}
-	name := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	name := strings.TrimSpace(record.FileName)
+	if name == "" {
+		name = strings.TrimSpace(record.ID)
+		if name != "" && !strings.HasSuffix(strings.ToLower(name), ".json") {
+			name += ".json"
+		}
+	}
 	if name == "" {
 		return ""
 	}

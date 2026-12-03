@@ -399,7 +399,11 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceGit
 
 	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+		if fileName := ensureJSONFileName(auth.ID); fileName != "" {
+			auth.FileName = fileName
+		} else {
+			auth.FileName = filepath.Base(path)
+		}
 	}
 
 	messageID := auth.ID
@@ -684,17 +688,19 @@ func (s *GitTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 		}
 		return fileName, nil
 	}
-	if auth.ID == "" {
+	id := strings.TrimSpace(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("auth filestore: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	fileName := ensureJSONFileName(id)
+	if filepath.IsAbs(fileName) {
+		return fileName, nil
 	}
 	dir := s.baseDirSnapshot()
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, auth.ID), nil
+	return filepath.Join(dir, fileName), nil
 }
 
 func (s *GitTokenStore) labelFor(metadata map[string]any) string {

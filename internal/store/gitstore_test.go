@@ -2291,3 +2291,43 @@ func assertRemoteBranchContents(t *testing.T, remoteDir, branch, wantContents st
 		t.Fatalf("remote branch %s contents = %q, want %q", branch, contents, wantContents)
 	}
 }
+
+func TestGitTokenStoreSaveEnsuresJSONExtensionWhenFileNameEmpty(t *testing.T) {
+	root := t.TempDir()
+	remoteDir := setupGitRemoteRepository(t, root, "master",
+		testBranchSpec{name: "master", contents: "init\n"},
+	)
+	repoDir := filepath.Join(root, "workspace")
+	authDir := filepath.Join(repoDir, "auths")
+	store := NewGitTokenStore(remoteDir, "", "", "")
+	store.SetBaseDir(authDir)
+	if errEnsure := store.EnsureRepository(); errEnsure != nil {
+		t.Fatalf("EnsureRepository: %v", errEnsure)
+	}
+
+	auth := &cliproxyauth.Auth{
+		ID:       "step-4dfe33e3",
+		Provider: "step",
+		Metadata: map[string]any{"type": "step", "access_token": "tok-step"},
+	}
+	savedPath, errSave := store.Save(context.Background(), auth)
+	if errSave != nil {
+		t.Fatalf("Save() error = %v", errSave)
+	}
+	wantPath := filepath.Join(authDir, "step-4dfe33e3.json")
+	if savedPath != wantPath {
+		t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
+	}
+	if auth.FileName != "step-4dfe33e3.json" {
+		t.Fatalf("auth.FileName = %q, want step-4dfe33e3.json", auth.FileName)
+	}
+	assertRemoteTreePath(t, remoteDir, "master", "auths/step-4dfe33e3.json", true)
+
+	listed, errList := store.List(context.Background())
+	if errList != nil {
+		t.Fatalf("List() error = %v", errList)
+	}
+	if len(listed) != 1 || listed[0].FileName != "step-4dfe33e3.json" {
+		t.Fatalf("List() = %#v, want 1 item with FileName step-4dfe33e3.json", listed)
+	}
+}
