@@ -57,6 +57,29 @@ const credentialQuotaErrorCode = ErrorCodeCredentialQuota
 // ErrorCodeHomeExecutorPluginUnavailable identifies a local Home executor selection failure.
 const ErrorCodeHomeExecutorPluginUnavailable = "home_executor_plugin_unavailable"
 
+// ErrorCodeAntigravityTOSPoolPaused identifies the local protective 503 error
+// emitted while the Antigravity credential pool is paused after a TOS_VIOLATION.
+const ErrorCodeAntigravityTOSPoolPaused = "antigravity_tos_pool_paused"
+
+// ErrorCodeAlternateTokenUnauthorized identifies a 401 produced by a
+// downscoped/alternate bearer token (such as an Antigravity v1alpha aicode
+// token) rather than the primary OAuth access_token. MarkResult must not
+// condemn Auth.RejectedAccessToken, trigger primary-OAuth refresh, or apply
+// account-level credential cooldown for it.
+const ErrorCodeAlternateTokenUnauthorized = "alternate_token_unauthorized"
+
+// ErrorCodeUnclassifiedUnauthorized identifies a 401 whose error body could not
+// be safely inspected or confirmed as a refreshable auth-token failure (such as
+// a truncated >4096B body or malformed JSON). Manager must neither trigger
+// OAuth refresh nor cool down / disable the credential for it.
+const ErrorCodeUnclassifiedUnauthorized = "unclassified_unauthorized"
+
+// ErrorCodeTerminalUnauthorized marks a non-refreshable account-level 401
+// denial (e.g. Antigravity API_KEY_INVALID, BILLING_DISABLED) that must still
+// fail over and cool the credential without condemning its OAuth access token
+// or triggering synchronous, verification, or background OAuth refreshes.
+const ErrorCodeTerminalUnauthorized = "terminal_unauthorized"
+
 func isHomeExecutorPluginUnavailableError(err error) bool {
 	authErr, ok := errors.AsType[*Error](err)
 	return ok && authErr != nil && authErr.Code == ErrorCodeHomeExecutorPluginUnavailable
@@ -506,6 +529,9 @@ func withTrustedRetryAfter(err error, retryAfter *time.Duration) error {
 	}
 	if marked, ok := err.(*upstreamExecutionAttemptError); ok && marked != nil {
 		return markUpstreamExecutionAttemptWithProviderAndID(withTrustedRetryAfter(unwrapUpstreamExecutionAttempt(err), retryAfter), upstreamAttemptProviderFromError(err), marked.attemptID)
+	}
+	if marked, ok := err.(*attemptProviderError); ok && marked != nil && marked.cause != nil {
+		return markAttemptProvider(withTrustedRetryAfter(marked.cause, retryAfter), marked.provider)
 	}
 	if bootstrap, ok := err.(*streamBootstrapError); ok && bootstrap != nil {
 		wrapped := withTrustedRetryAfter(bootstrap.cause, retryAfter)

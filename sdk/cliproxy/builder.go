@@ -252,6 +252,9 @@ func (b *Builder) Build() (*Service, error) {
 	if errValidate := b.cfg.ValidateCredentialWeights(); errValidate != nil {
 		return nil, fmt.Errorf("cliproxy: validate credential weights: %w", errValidate)
 	}
+	if errValidate := b.cfg.Antigravity.Validate(); errValidate != nil {
+		return nil, fmt.Errorf("cliproxy: validate Antigravity configuration: %w", errValidate)
+	}
 	b.cfg.NormalizePluginsConfig()
 	if errResolvePluginsDir := b.cfg.ResolvePluginsDir(); errResolvePluginsDir != nil && b.cfg.Plugins.Enabled {
 		return nil, fmt.Errorf("cliproxy: %w", errResolvePluginsDir)
@@ -341,6 +344,7 @@ func (b *Builder) Build() (*Service, error) {
 		appliedRoutingState:   appliedRoutingState,
 		serverOptions:         append([]api.ServerOption(nil), b.serverOptions...),
 	}
+	coreManager.SetLazyAntigravityCatalogResolver(service.ensureLazyAntigravityCatalog)
 	service.proxyPoolPublisher = helps.RegisterProxyPoolPublisher()
 	helps.AdvanceProxyPoolGeneration(service.proxyPoolPublisher, service.cfg)
 	if b.postAuthHook != nil {

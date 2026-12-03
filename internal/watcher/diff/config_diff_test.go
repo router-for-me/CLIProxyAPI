@@ -822,22 +822,25 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	newCfg := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     " ./data/kv.db ",
+			Disabled:            true,
+			Path:                " ./data/kv.db ",
+			ThoughtSignatureTTL: " 48h ",
 		},
 	}
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "kv-store.disabled: false -> true")
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
+	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     "./data/kv.db",
+			Disabled:            true,
+			Path:                "./data/kv.db",
+			ThoughtSignatureTTL: "48h",
 		},
 	}
 	if unchanged := BuildConfigChangeDetails(newCfg, samePathTrimmed); len(unchanged) != 0 {
-		t.Fatalf("whitespace-only path difference produced changes: %v", unchanged)
+		t.Fatalf("whitespace-only path or TTL difference produced changes: %v", unchanged)
 	}
 }
 
@@ -944,6 +947,15 @@ func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
 	if noDiff := BuildConfigChangeDetails(emptyA, emptyB); len(noDiff) != 0 {
 		t.Fatalf("expected no diff between nil and empty SensitivePatternsReplace slices, got %v", noDiff)
 	}
+}
+
+func TestBuildConfigChangeDetails_DevinModelLevelCooling(t *testing.T) {
+	oldCfg := &config.Config{}
+	newCfg := &config.Config{
+		Devin: config.DevinConfig{ModelLevelCooling: true},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "devin.model-level-cooling: false -> true")
 }
 
 func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {

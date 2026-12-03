@@ -72,11 +72,17 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			return nil, errCtx
 		}
 
+		if errOwnership := verifyAntigravityRequestCredential(callCtx, auth.Provider, auth, false); errOwnership != nil {
+			return nil, errOwnership
+		}
 		id := strings.TrimSpace(auth.ID)
 		if opts.ephemeral || id == "" || (m.HomeEnabled() && auth.RegistrationEpoch == 0) {
 			updated, errRefresh := refresh(callCtx, auth)
 			if errRefresh != nil {
 				return nil, errRefresh
+			}
+			if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, auth, updated); errOwnership != nil {
+				return nil, errOwnership
 			}
 			if updated != nil && opts.onAuthUpdated != nil {
 				opts.onAuthUpdated(updated.Clone())
@@ -115,6 +121,9 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			if errRefresh != nil {
 				return nil, errRefresh
 			}
+			if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, auth, updated); errOwnership != nil {
+				return nil, errOwnership
+			}
 			if updated != nil && opts.onAuthUpdated != nil {
 				opts.onAuthUpdated(updated.Clone())
 			}
@@ -137,6 +146,9 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			return nil, errVerifyCredentialSuperseded
 		}
 
+		if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, auth, latest); errOwnership != nil {
+			return nil, errOwnership
+		}
 		base := latest.Clone()
 		updated, errRefresh := refresh(callCtx, base.Clone())
 		if errRefresh != nil {
@@ -150,6 +162,10 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 				return nil, errCtx
 			}
 			return latest, nil
+		}
+
+		if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, base, updated); errOwnership != nil {
+			return nil, errOwnership
 		}
 
 		now := time.Now()
@@ -215,6 +231,9 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			if len(projections) > 0 {
 				registry.GetGlobalRegistry().ApplyClientModelProjections(id, regEpoch, saved.Generation, projections)
 			}
+		}
+		if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, auth, saved); errOwnership != nil {
+			return nil, errOwnership
 		}
 		if opts.onAuthUpdated != nil {
 			opts.onAuthUpdated(saved.Clone())

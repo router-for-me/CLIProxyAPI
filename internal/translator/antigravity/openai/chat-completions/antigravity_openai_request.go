@@ -1,5 +1,5 @@
 // Package openai provides request translation functionality for OpenAI to Antigravity API compatibility.
-// It converts OpenAI Chat Completions requests into Antigravity compatible JSON using gjson/sjson only.
+// It converts OpenAI Chat Completions requests into Antigravity compatible JSON using moego/ojson.
 package chat_completions
 
 import (
@@ -23,7 +23,7 @@ const antigravityFunctionThoughtSignature = "skip_thought_signature_validator"
 const antigravityOpenAIWebSearchSystemInstruction = "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
 
 // ConvertOpenAIRequestToAntigravity converts an OpenAI Chat Completions request (raw JSON)
-// into a complete Antigravity request JSON. All JSON construction uses sjson and lookups use ojson.
+// into a complete Antigravity request JSON. JSON construction and lookups use moego/ojson.
 //
 // Parameters:
 //   - modelName: The name of the model to use for the request
@@ -157,6 +157,9 @@ func allowsAntigravityOpenAIWebSearch(payload []byte) bool {
 
 func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte, sourceTool ojson.Result) ([]byte, error) {
 	chatBody, errConvert := convertOpenAIRequestToAntigravityChat(model, payload)
+	if errConvert != nil {
+		return chatBody, errConvert
+	}
 	outDoc := ojson.NewDoc(chatBody)
 	_ = outDoc.Set("requestType", "web_search")
 	_ = outDoc.Set("request.generationConfig.candidateCount", 1)
@@ -181,12 +184,13 @@ func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte, source
 		_ = outDoc.Delete("request.toolConfig")
 	}
 	gemini.NormalizeAntigravityRequestDoc(outDoc)
-	return outDoc.Bytes(), errConvert
+	return outDoc.Bytes(), nil
 }
 
 func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
+	var sawToolMessage bool
 	functionNameMap := util.SanitizedFunctionNameMap(rawJSON)
 	// Base envelope (no default thinkingConfig)
 	outDoc := ojson.NewDoc([]byte(`{"project":"","request":{"contents":[]},"model":"gemini-2.5-pro"}`))
@@ -296,10 +300,10 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 		arr := messages.Array()
 		systemParts := make([][]byte, 0, 2)
 		contentItems := make([][]byte, 0, len(arr))
-		contentCanMergeWithToolResponse := make([]bool, 0, len(arr))
-		appendContent := func(content []byte, canMerge bool) {
-			contentItems = append(contentItems, content)
-			contentCanMergeWithToolResponse = append(contentCanMergeWithToolResponse, canMerge)
+		usedToolCallIDs := make(map[string]struct{})
+		nextToolCallSuffix := make(map[string]int)
+		appendContent := func(role string, parts [][]byte) {
+			contentItems = append(contentItems, antigravityOpenAIContent(role, parts))
 		}
 
 		hasEncounteredConversation := false
@@ -307,6 +311,11 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 			m := arr[i]
 			role := m.Get("role").String()
 			content := m.Get("content")
+			if role == "tool" {
+				// A tool message is consumed only by its preceding assistant turn.
+				sawToolMessage = true
+				continue
+			}
 
 			if (role == "system" || role == "developer") && len(arr) > 1 && !hasEncounteredConversation {
 				// system -> request.systemInstruction as a user message style
@@ -336,31 +345,31 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 							}
 						case "image_url":
 							// Only a base64 data URL can be inlined; a remote URL has no equivalent here.
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", item.Get("image_url.url").String()); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								drops.Drop("image_url")
 							}
 						case "video_url":
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", item.Get("video_url.url").String()); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("video_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								drops.Drop("video_url")
 							}
 						case "file":
 							filename := item.Get("file.filename").String()
 							fileData := item.Get("file.file_data").String()
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
-								log.Warn("Invalid file data or unknown file name extension in user message, skip")
+								log.Warn("Missing or invalid file data in user message, skip")
 								drops.Drop("file")
 							}
 						case "input_audio":
 							audioData := item.Get("input_audio.data").String()
 							if audioData != "" {
 								mimeType := antigravityOpenAIAudioMIMEType(item.Get("input_audio.format").String())
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, audioData))
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, audioData))
 							} else {
 								drops.Drop("input_audio")
 							}
@@ -370,15 +379,15 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 				// Whitespace-only text is forwarded but never keeps an emptied turn alive.
 				drops.EndTurn(translatorcommon.CountSendableGeminiParts(partItems))
 				if len(partItems) > 0 {
-					appendContent(antigravityOpenAIContent("user", partItems), role == "user")
+					appendContent("user", partItems)
 				}
 			} else if role == "assistant" {
 				hasEncounteredConversation = true
 				partItems := make([][]byte, 0, 4)
 				if reasoningContent := m.Get("reasoning_content"); reasoningContent.Type == ojson.String && reasoningContent.String() != "" {
-					part := antigravityOpenAITextPart(reasoningContent.String())
-					part, _ = ojson.SetBytes(part, "thought", true)
-					partItems = append(partItems, part)
+					partDoc := ojson.NewDocString(`{"text":"","thought":true}`)
+					_ = partDoc.Set("text", reasoningContent.String())
+					partItems = append(partItems, partDoc.Bytes())
 				}
 				if content.Type == ojson.String && content.String() != "" {
 					partItems = append(partItems, antigravityOpenAITextPart(content.String()))
@@ -390,8 +399,8 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 								partItems = append(partItems, antigravityOpenAITextPart(text))
 							}
 						case "image_url":
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", item.Get("image_url.url").String()); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							}
 						}
 					}
@@ -399,32 +408,31 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 
 				tcs := m.Get("tool_calls")
 				if tcs.IsArray() {
-					type assistantToolCall struct {
-						rawID string
-						id    string
-						name  string
-					}
-					toolCalls := make([]assistantToolCall, 0)
-					usedToolCallIDs := make(map[string]struct{})
+					var toolCalls []antigravityOpenAIAssistantToolCall
 					for _, tc := range tcs.Array() {
 						if tc.Get("type").String() != "function" {
 							continue
 						}
+						functionName := util.MapSanitizedFunctionName(functionNameMap, tc.Get("function.name").String())
+						if functionName == "" {
+							continue
+						}
 						rawID := tc.Get("id").String()
-						baseID := util.SanitizeClaudeToolID(rawID)
+						if strings.TrimSpace(rawID) == "" {
+							rawID = ""
+						}
+						baseID := "call_missing"
+						if rawID != "" {
+							baseID = util.SanitizeClaudeToolID(rawID)
+						}
 						functionID := baseID
-						suffix := 1
 						for {
 							if _, exists := usedToolCallIDs[functionID]; !exists {
 								usedToolCallIDs[functionID] = struct{}{}
 								break
 							}
-							functionID = fmt.Sprintf("%s_%d", baseID, suffix)
-							suffix++
-						}
-						functionName := util.MapSanitizedFunctionName(functionNameMap, tc.Get("function.name").String())
-						if functionName == "" {
-							continue
+							nextToolCallSuffix[baseID]++
+							functionID = fmt.Sprintf("%s_%d", baseID, nextToolCallSuffix[baseID])
 						}
 						functionArgs := tc.Get("function.arguments").String()
 						trimmedArgs := strings.TrimSpace(functionArgs)
@@ -440,39 +448,25 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 						}
 						_ = partDoc.Set("thoughtSignature", antigravityFunctionThoughtSignature)
 						partItems = append(partItems, partDoc.Bytes())
-						toolCalls = append(toolCalls, assistantToolCall{
+						toolCalls = append(toolCalls, antigravityOpenAIAssistantToolCall{
 							rawID: rawID,
 							id:    functionID,
 							name:  functionName,
 						})
 					}
 					if len(partItems) > 0 {
-						appendContent(antigravityOpenAIContent("model", partItems), false)
+						appendContent("model", partItems)
 					}
 
-					// Collect tool responses scoped to this assistant turn.
-					turnToolResponses := map[string]string{}
-					for j := i + 1; j < len(arr); j++ {
-						nextRole := arr[j].Get("role").String()
-						if nextRole == "assistant" {
-							break
-						}
-						if nextRole == "tool" {
-							callID := arr[j].Get("tool_call_id").String()
-							if callID != "" {
-								turnToolResponses[callID] = arr[j].Get("content").String()
-							}
-						}
-					}
-
+					responses := matchAntigravityOpenAIToolResponses(toolCalls, arr[i+1:])
 					responseParts := make([][]byte, 0, len(toolCalls))
-					for _, call := range toolCalls {
-						partDoc := ojson.NewDoc([]byte(`{"functionResponse":{"id":"","name":""}}`))
+					for index, call := range toolCalls {
+						partDoc := ojson.NewDocString(`{"functionResponse":{"id":"","name":""}}`)
 						_ = partDoc.Set("functionResponse.id", call.id)
 						_ = partDoc.Set("functionResponse.name", call.name)
-						response := turnToolResponses[call.rawID]
-						if response == "" {
-							response = "{}"
+						response := "{}"
+						if content := responses[index].Get("content"); content.Exists() {
+							response = content.String()
 						}
 						// Keep it as a string instead of parsing it into JSON.
 						// Parsing it as JSON, similar to reading a JSON file with readFile, may trigger an upstream 400 error.
@@ -480,17 +474,16 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 						responseParts = append(responseParts, partDoc.Bytes())
 					}
 					if len(responseParts) > 0 {
-						appendContent(antigravityOpenAIContent("user", responseParts), false)
+						appendContent("user", responseParts)
 					}
 				} else if len(partItems) > 0 {
-					appendContent(antigravityOpenAIContent("model", partItems), false)
+					appendContent("model", partItems)
 				}
 			}
 		}
 		if len(systemParts) > 0 {
 			_ = outDoc.SetRawBytes("request.systemInstruction", antigravityOpenAIContent("user", systemParts))
 		}
-		contentItems = mergeAntigravityOpenAIToolResponseUserContents(contentItems, contentCanMergeWithToolResponse)
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", contentItems)
 	}
 
@@ -603,12 +596,22 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 	common.AttachDefaultSafetySettingsDoc(outDoc, "request.safetySettings")
 	summaryCfg := thinking.ExtractSummaryConfig(rawJSON, "openai")
 	out := thinking.ApplySummaryConfig(outDoc.Bytes(), "antigravity", summaryCfg)
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		out = gemini.SanitizeAntigravityClaudeGeminiRequestSignatures(modelName, out)
 	}
 	finalDoc := ojson.NewDoc(out)
+	mergeAntigravityOpenAIUserContents(finalDoc)
 	gemini.NormalizeAntigravityRequestDoc(finalDoc)
-	return finalDoc.Bytes(), drops.Err()
+	if errMedia := gemini.ValidateAntigravityGeminiMedia(finalDoc.Get("request")); errMedia != nil {
+		return finalDoc.Bytes(), errMedia
+	}
+	if errDrop := drops.Err(); errDrop != nil {
+		return finalDoc.Bytes(), errDrop
+	}
+	if sawToolMessage && !finalDoc.Get("request.contents.0").Exists() {
+		return finalDoc.Bytes(), &translatorcommon.UnsupportedPartError{Type: "orphaned tool message"}
+	}
+	return finalDoc.Bytes(), nil
 }
 
 func antigravityOpenAITextPart(text string) []byte {
@@ -617,53 +620,113 @@ func antigravityOpenAITextPart(text string) []byte {
 	return part
 }
 
-func antigravityOpenAIInlineDataPart(mimeType, data string) []byte {
-	partDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = partDoc.Set("inlineData.mimeType", mimeType)
-	_ = partDoc.Set("inlineData.data", data)
-	return partDoc.Bytes()
+type antigravityOpenAIAssistantToolCall struct {
+	rawID string
+	id    string
+	name  string
 }
 
-func mergeAntigravityOpenAIToolResponseUserContents(contents [][]byte, canMerge []bool) [][]byte {
-	if len(contents) <= 1 {
-		return contents
+func matchAntigravityOpenAIToolResponses(calls []antigravityOpenAIAssistantToolCall, following []ojson.Result) []ojson.Result {
+	if len(calls) == 0 {
+		return nil
 	}
-	merged := make([][]byte, 0, len(contents))
-	for i := 0; i < len(contents); i++ {
-		content := contents[i]
-		if ojson.GetBytesNoCopy(content, "role").String() != "user" ||
-			!translatorcommon.ContentHasGeminiFunctionResponse(content) {
-			merged = append(merged, content)
+	var results []ojson.Result
+	byID := make(map[string][]int)
+	for _, message := range following {
+		role := message.Get("role").String()
+		if role == "assistant" {
+			break
+		}
+		if role != "tool" {
 			continue
 		}
-
-		j := i + 1
-		partCount := len(ojson.GetBytesNoCopy(content, "parts").Array())
-		for j < len(contents) && j < len(canMerge) && canMerge[j] {
-			partCount += len(ojson.GetBytesNoCopy(contents[j], "parts").Array())
-			j++
+		id := message.Get("tool_call_id").String()
+		if strings.TrimSpace(id) == "" {
+			id = ""
 		}
-		if j == i+1 {
-			merged = append(merged, content)
+		byID[id] = append(byID[id], len(results))
+		results = append(results, message)
+	}
+
+	responses := make([]ojson.Result, len(calls))
+	knownIDs := make(map[string]struct{}, len(calls))
+	// Match explicit IDs first. Repeated IDs consume their results in source order.
+	for i, call := range calls {
+		if call.rawID == "" {
 			continue
 		}
+		knownIDs[call.rawID] = struct{}{}
+		if queue := byID[call.rawID]; len(queue) != 0 {
+			responses[i] = results[queue[0]]
+			byID[call.rawID] = queue[1:]
+		}
+	}
 
-		parts := make([][]byte, 0, partCount)
-		for _, current := range contents[i:j] {
-			for _, part := range ojson.GetBytesNoCopy(current, "parts").Array() {
-				parts = append(parts, []byte(part.Raw))
+	// A missing ID on either side permits positional matching, but a result
+	// with an unrelated explicit ID must never replace a named call's result.
+	var unknownIDs []int
+	for index, result := range results {
+		id := result.Get("tool_call_id").String()
+		if _, known := knownIDs[id]; !known && strings.TrimSpace(id) != "" {
+			unknownIDs = append(unknownIDs, index)
+		}
+	}
+	missingIDs := byID[""]
+	for i, call := range calls {
+		if responses[i].Exists() {
+			continue
+		}
+		switch {
+		case call.rawID == "" && len(unknownIDs) > 0 && (len(missingIDs) == 0 || unknownIDs[0] < missingIDs[0]):
+			responses[i] = results[unknownIDs[0]]
+			unknownIDs = unknownIDs[1:]
+		case len(missingIDs) > 0:
+			responses[i] = results[missingIDs[0]]
+			missingIDs = missingIDs[1:]
+		}
+	}
+	return responses
+}
+
+func mergeAntigravityOpenAIUserContents(doc *ojson.Doc) {
+	const path = "request.contents"
+	contents := doc.Get(path).Array()
+	var merged [][]byte
+	for i := 0; i < len(contents); {
+		start := i
+		i++
+		if contents[start].Get("role").String() == "user" {
+			for i < len(contents) && contents[i].Get("role").String() == "user" {
+				i++
 			}
 		}
-		contentDoc := ojson.NewDoc(content)
-		if errSet := contentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(parts)); errSet != nil {
-			merged = append(merged, contents[i:j]...)
-			i = j - 1
+		if i == start+1 {
+			if merged != nil {
+				merged = append(merged, []byte(contents[start].Raw))
+			}
 			continue
 		}
-		merged = append(merged, contentDoc.Bytes())
-		i = j - 1
+		if merged == nil {
+			merged = make([][]byte, 0, len(contents))
+			for _, content := range contents[:start] {
+				merged = append(merged, []byte(content.Raw))
+			}
+		}
+		var responses, otherParts [][]byte
+		for _, content := range contents[start:i] {
+			for _, part := range content.Get("parts").Array() {
+				if translatorcommon.GeminiPartFunctionResponse(part).Exists() {
+					responses = append(responses, []byte(part.Raw))
+				} else {
+					otherParts = append(otherParts, []byte(part.Raw))
+				}
+			}
+		}
+		merged = append(merged, antigravityOpenAIContent("user", append(responses, otherParts...)))
 	}
-	return merged
+	if merged != nil {
+		translatorcommon.SetRawArrayItemsDoc(doc, path, merged)
+	}
 }
 
 func antigravityOpenAIContent(role string, parts [][]byte) []byte {

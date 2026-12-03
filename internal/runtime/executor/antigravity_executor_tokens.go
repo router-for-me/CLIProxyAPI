@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
@@ -38,6 +41,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		return cliproxyexecutor.Response{}, errPrepare
 	}
 	auth = prepared.auth
+	ctx = cache.WithSignatureCacheScope(ctx, antigravitySignatureCacheScope(auth))
 	cliproxyauth.NotifyAccessTokenFingerprint(ctx, auth)
 	if strings.TrimSpace(prepared.token) == "" {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
@@ -52,9 +56,16 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	e.obfuscateSensitiveWordsDoc(doc)
 	helps.PrepareAntigravityClaudeStructuredOutputDoc(selection.ID, doc)
 	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
+	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
-	if _, errReplay := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc); errReplay != nil {
+	changedReplay, errReplay := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
+	if errReplay != nil {
 		return cliproxyexecutor.Response{}, errReplay
+	}
+	if changedReplay {
+		// Scrub again after reasoning replay in case a cached replay entry restored a
+		// thoughtSignature whose ownership lease has expired or was never recorded.
+		scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	}
 	ensureAntigravityGeminiLeadingUserContentDoc(selection.ID, doc)
 
@@ -62,21 +73,26 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		_ = doc.Set("request.model", formatAntigravityCountTokensModel(selection.ID))
 		_, isClaudeModel := antigravitySchemaSanitizationFlags(selection.ID)
 		helps.CapAntigravityMaxOutputTokensDoc(doc, selection.MaxOutputTokens, isClaudeModel)
+	} else if selection.ID != baseModel {
+		_ = doc.Set("request.model", formatAntigravityCountTokensModel(selection.ID))
 	} else {
-		populateAntigravityCountTokensModelDoc(doc, baseModel)
+		populateAntigravityCountTokensModelDoc(doc, selection.ID)
 	}
 
 	_ = doc.Delete("project")
 	_ = doc.Delete("model")
 	_ = doc.Delete("request.safetySettings")
+	_ = doc.Delete("request.safety_settings")
 	_ = doc.Delete("request.toolConfig")
+	_ = doc.Delete("request.tool_config")
 	_ = doc.Delete("request.labels")
 	_ = doc.Delete("request.sessionId")
+	_ = doc.Delete("request.session_id")
 	_ = doc.Delete("request.stream")
 	sanitizeAntigravityRequestSchemasForModelIfNeededDoc(selection.ID, doc)
 
 	base := resolveAntigravityRequestBaseURL(auth)
-	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient := withAntigravityUserProjectRedirectGuard(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth)
 
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -93,9 +109,20 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		requestURL.WriteString(url.QueryEscape(opts.Alt))
 	}
 
+	helps.StripAntigravityAICodeOnlyFieldsDoc(doc)
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), selection.ID, to.String(), "request", prepared.originalTranslated, req, opts, baseModel))
 	helps.FinalizePayloadDoc(ctx, doc)
-	payload := helps.SerializeAntigravityPayload(doc, false)
+	if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
+		return cliproxyexecutor.Response{}, errLabels
+	}
+	wireDoc := helps.FrameAntigravityV1InternalCountTokensDoc(doc)
+	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, wireDoc); errOwnership != nil {
+		return cliproxyexecutor.Response{}, errOwnership
+	}
+	if errProject := validateAntigravityUpstreamProjectDoc(wireDoc); errProject != nil {
+		return cliproxyexecutor.Response{}, errProject
+	}
+	payload := helps.SerializeAntigravityPayload(wireDoc, false)
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), bytes.NewReader(payload))
 	if errReq != nil {
 		return cliproxyexecutor.Response{}, errReq
@@ -103,15 +130,20 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	// No httpReq.Close: keep the shared Antigravity connection pool usable.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+prepared.token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
+	helps.ForwardAntigravityNativeHeaders(httpReq.Header, opts.Headers)
 	var attrs map[string]string
 	if auth != nil {
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), requestURL.String()) {
+		httpReq.Header.Del("X-Goog-User-Project")
+	}
+	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       requestURL.String(),
@@ -143,6 +175,11 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	}
 	helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
 	if errRead != nil {
+		if httpResp.StatusCode == http.StatusPaymentRequired && ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) {
+			err402 := e.applyAntigravityUpstreamError(ctx, auth, selection.ID, false, antigravityReasoningReplayScope{}, httpResp.StatusCode, httpResp.Header, antigravityReadErrFallbackBody(bodyBytes, errRead))
+			helps.RecordAPIResponseError(ctx, e.cfg, err402)
+			return cliproxyexecutor.Response{}, err402
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		return cliproxyexecutor.Response{}, errRead
 	}
@@ -180,6 +217,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		}
 	}
 
+	logAntigravityUpstreamDiagnostics(auth, statusCode, httpResp.Header, bodyBytes)
 	if statusCode == http.StatusTooManyRequests {
 		if err429 := e.applyAntigravity429StateWithEvictAll(ctx, auth, selection.ID, false, httpResp.Header, bodyBytes, true); err429 != nil {
 			return cliproxyexecutor.Response{}, err429
@@ -188,6 +226,14 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	switch statusCode {
 	case http.StatusForbidden:
 		e.applyAntigravityForbiddenState(e.cfg, auth, bodyBytes)
+	case http.StatusPaymentRequired:
+		_, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, bodyBytes)
+		if !(policyReqTerm && !policyCredTerm) {
+			if !antigravityCoolingDisabled(auth, e.cfg) {
+				markAntigravityCreditsPermanentlyDisabled(auth)
+			}
+			closeAntigravityAuthIdleTransports(auth)
+		}
 	case http.StatusUnauthorized:
 		closeAntigravityAuthIdleTransports(auth)
 	}

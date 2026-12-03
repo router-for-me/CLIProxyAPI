@@ -62,9 +62,9 @@ const (
 // /v1/messages request from the "cli" entrypoint, in wire order, excluding the
 // leading claude-code-20250219.
 //
-// redact-thinking-2026-02-12 belongs here because cloaked requests always claim
-// cc_entrypoint=cli; the "sdk-cli" entrypoint omits it. It is still dropped for
-// requests that carry thinking.display, see claudeThinkingDisplaySet.
+// redact-thinking-2026-02-12 is emitted for cc_entrypoint=cli and omitted for
+// cc_entrypoint=sdk-cli. It is also dropped for requests that carry
+// thinking.display, see claudeThinkingDisplaySet.
 var claudeCodeCLIConstantBetas = []string{
 	"interleaved-thinking-2025-05-14",
 	claudeRedactThinkingBeta,
@@ -177,6 +177,10 @@ func isManagedClaudeBeta(beta string) bool {
 // An empty body keeps the optimistic role=system default, matching the cloaking
 // policy for unknown and future model IDs.
 func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool) string {
+	return claudeCodeCLIBetasForEntrypoint(body, requested, oauthToken, config.ClaudeCloakEntrypointCLI)
+}
+
+func claudeCodeCLIBetasForEntrypoint(body []byte, requested map[string]bool, oauthToken bool, entrypoint string) string {
 	betas := make([]string, 0, len(claudeCodeCLIConstantBetas)+len(claudeCodeTrailingBetas)+12)
 	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 	isQuotaProbe := helps.IsClaudeQuotaProbeRequest(body)
@@ -191,7 +195,7 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if requested[claudeContext1MBeta] {
 		betas = append(betas, claudeContext1MBeta)
 	}
-	redactThinking := !claudeThinkingDisplaySet(body)
+	redactThinking := !claudeThinkingDisplaySet(body) && !strings.EqualFold(strings.TrimSpace(entrypoint), config.ClaudeCloakEntrypointSDKCLI)
 	for _, beta := range claudeCodeCLIConstantBetas {
 		if beta == claudeRedactThinkingBeta && !redactThinking {
 			continue
@@ -1210,6 +1214,36 @@ func applyClaudeHeadersWithNativeProfile(
 	helperProfile bool,
 	sessionIDs ...string,
 ) error {
+	return applyClaudeHeadersWithDeviceProfile(
+		r,
+		auth,
+		apiKey,
+		stream,
+		extraBetas,
+		body,
+		cfg,
+		incomingHeaders,
+		confirmedClaudeCode,
+		helperProfile,
+		nil,
+		sessionIDs...,
+	)
+}
+
+func applyClaudeHeadersWithDeviceProfile(
+	r *http.Request,
+	auth *cliproxyauth.Auth,
+	apiKey string,
+	stream bool,
+	extraBetas []string,
+	body []byte,
+	cfg *config.Config,
+	incomingHeaders http.Header,
+	confirmedClaudeCode bool,
+	helperProfile bool,
+	resolvedProfile *helps.ClaudeDeviceProfile,
+	sessionIDs ...string,
+) error {
 	if r == nil {
 		return nil
 	}
@@ -1231,7 +1265,7 @@ func applyClaudeHeadersWithNativeProfile(
 	credentialUsesBearer := claudeCredentialUsesOAuth(auth, apiKey)
 	useAPIKey := !credentialUsesBearer
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
-	wirePolicy, _ := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
+	wirePolicy, cloakSettings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
 	if wirePolicy.Uncloak {
 		confirmedClaudeCode = false
 		helperProfile = false
@@ -1278,7 +1312,11 @@ func applyClaudeHeadersWithNativeProfile(
 
 	baseBetas := incomingBetas
 	if !preserveCallerFingerprint {
-		baseBetas = claudeCodeCLIBetas(body, requestedMap, useOAuthBetas)
+		cloakEntrypoint := config.ClaudeCloakEntrypointCLI
+		if wirePolicy.Cloak && !confirmedClaudeCode && cloakSettings.entrypoint != "" {
+			cloakEntrypoint = cloakSettings.entrypoint
+		}
+		baseBetas = claudeCodeCLIBetasForEntrypoint(body, requestedMap, useOAuthBetas, cloakEntrypoint)
 		if countTokens {
 			baseBetas = claudeCountTokensBetasForCredential(useOAuthBetas)
 			if advisorNeeded {
@@ -1647,10 +1685,14 @@ func applyClaudeHeadersWithNativeProfile(
 		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, true, true)
 	} else if stabilizeDeviceProfile {
 		if confirmedClaudeCode {
-			var errDeviceProfile error
-			deviceProfile, errDeviceProfile = helps.ResolveClaudeDeviceProfileRequired(r.Context(), auth, apiKey, incomingHeaders, cfg)
-			if errDeviceProfile != nil {
-				return errDeviceProfile
+			if resolvedProfile != nil {
+				deviceProfile = *resolvedProfile
+			} else {
+				var errDeviceProfile error
+				deviceProfile, errDeviceProfile = helps.ResolveClaudeDeviceProfileRequired(r.Context(), auth, apiKey, incomingHeaders, cfg)
+				if errDeviceProfile != nil {
+					return errDeviceProfile
+				}
 			}
 			helps.ApplyClaudeDeviceProfileHeaders(r, deviceProfile, helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"))
 		} else {
@@ -1658,6 +1700,11 @@ func applyClaudeHeadersWithNativeProfile(
 		}
 	} else {
 		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, confirmedClaudeCode)
+	}
+	if wirePolicy.Cloak && !confirmedClaudeCode && cloakSettings.entrypoint != "" {
+		if currentUA := r.Header.Get("User-Agent"); currentUA != "" {
+			r.Header.Set("User-Agent", helps.ClaudeUserAgentWithEntrypoint(currentUA, cloakSettings.entrypoint))
+		}
 	}
 	var attrs map[string]string
 	if auth != nil {

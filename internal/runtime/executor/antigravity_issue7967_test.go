@@ -82,11 +82,11 @@ func TestIssue7967NormalizesCountTokensStructuredOutputInstruction(t *testing.T)
 }
 
 func TestIssue7967GeneratesSlashDelimitedFallbackRequestID(t *testing.T) {
-	doc := ojson.NewDocString(`{"requestType":"custom","request":{"contents":[]}}`)
+	doc := ojson.NewDocString(`{"requestType":"plan","request":{"contents":[]}}`)
 	geminiToAntigravityDocForAuth(doc, cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}, "project", nil)
 
 	requestID := doc.Get("requestId").String()
-	if !strings.HasPrefix(requestID, "custom/") || strings.Contains(requestID, "agent-") {
-		t.Fatalf("requestId = %q, want slash-delimited custom/<uuid> fallback", requestID)
+	if !strings.HasPrefix(requestID, "plan/") || strings.Contains(requestID, "agent-") {
+		t.Fatalf("requestId = %q, want slash-delimited plan/<uuid> fallback", requestID)
 	}
 }

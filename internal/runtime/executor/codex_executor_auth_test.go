@@ -48,6 +48,11 @@ func startCodexMockOAuthServers(t *testing.T, idToken string) (proxyURL string, 
 	t.Helper()
 
 	mockAuthServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain the POST before closing the connection to avoid a Windows TCP reset.
+		if _, errRead := io.Copy(io.Discard, r.Body); errRead != nil {
+			t.Errorf("read mock OAuth request: %v", errRead)
+			return
+		}
 		respBody := map[string]any{
 			"access_token":  "new-mock-access-token",
 			"refresh_token": "new-mock-refresh-token",

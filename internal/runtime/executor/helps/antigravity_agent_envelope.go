@@ -1,6 +1,8 @@
 package helps
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,65 +12,1105 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
+const maxAntigravityPinnedIDsPerSession = 64
+
 type antigravityAgentSession struct {
-	cascade, trajectory string
-	mu                  sync.Mutex
-	lastMillis          int64
+	cascade, trajectory    string
+	mu                     sync.Mutex
+	lastMillis             int64
+	usedClaude             bool
+	usedClaudeConservative bool
+	conservativeKnown      bool
+	usedNonGeminiModel     bool
+	// activePinCount, ownedIDs, ownedIDOrder, current emitted IDs, primaryKey,
+	// and aliasKeys are protected strictly by antigravityAgentOwnershipMu (never
+	// session.mu) and bind active-session ID ownership and alias reachability
+	// to this session's lifetime in antigravityAgentSessions.
+	activePinCount int
+	ownedIDs       map[string]struct{}
+	ownedIDOrder   []string
+	lastCascade    string
+	lastTrajectory string
+	lastRoot       string
+	lastParent     string
+	primaryKey     antigravityAgentSessionKey
+	aliasKeys      map[antigravityAgentSessionKey]struct{}
 }
 
 type antigravityAgentSessionKey struct {
-	authID, sessionID, homeScope string
-	epoch                        uint64
+	authID, sessionID, homeScope, grantScope string
+	epoch                                    uint64
 }
 
-var antigravityAgentSessions = cache.NewBoundedLRU[antigravityAgentSessionKey, *antigravityAgentSession](4096, nil)
+type antigravityAgentOwnerScope struct {
+	authID, homeScope, grantScope string
+	epoch                         uint64
+}
 
-// ApplyAntigravityAgentEnvelope correlates request and label IDs within the active credential-scoped session.
-func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string) {
-	key := antigravityAgentSessionKey{sessionID: sessionID}
-	if auth != nil {
-		key.authID = auth.ID
-		key.homeScope = auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute]
-		if key.homeScope == "" {
-			key.epoch = auth.RegistrationEpoch
+type antigravityActiveOwnerEntry struct {
+	owner    antigravityAgentOwnerScope
+	refCount int
+}
+
+type antigravityAgentCascadeRemapKey struct {
+	owner      antigravityAgentOwnerScope
+	rawCascade string
+}
+
+var (
+	antigravityAgentSessions       = newAntigravityAgentSessionsLRU(4096)
+	antigravityAgentSessionAliases = newAntigravityAgentSessionAliasesLRU(16384)
+	antigravityAgentOwnershipMu    sync.Mutex
+	antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+	antigravityAgentIDOwners       = cache.NewBoundedLRU[string, antigravityAgentOwnerScope](8192, nil)
+	antigravityAgentCascadeRemaps  = cache.NewBoundedLRU[antigravityAgentCascadeRemapKey, string](8192, nil)
+)
+
+func newAntigravityAgentSessionsLRU(capacity int) *cache.BoundedLRU[antigravityAgentSessionKey, *antigravityAgentSession] {
+	return cache.NewBoundedLRU[antigravityAgentSessionKey, *antigravityAgentSession](capacity, onAntigravityAgentSessionEvictLocked)
+}
+
+func newAntigravityAgentSessionAliasesLRU(capacity int) *cache.BoundedLRU[antigravityAgentSessionKey, *antigravityAgentSession] {
+	return cache.NewBoundedLRU[antigravityAgentSessionKey, *antigravityAgentSession](capacity, onAntigravityAgentSessionAliasEvictLocked)
+}
+
+func onAntigravityAgentSessionAliasEvictLocked(aliasKey antigravityAgentSessionKey, evicted *antigravityAgentSession) {
+	if evicted != nil && evicted.aliasKeys != nil {
+		delete(evicted.aliasKeys, aliasKey)
+	}
+}
+
+// onAntigravityAgentSessionEvictLocked runs synchronously inside
+// antigravityAgentSessions.GetOrAdd while antigravityAgentOwnershipMu is held.
+func onAntigravityAgentSessionEvictLocked(_ antigravityAgentSessionKey, evicted *antigravityAgentSession) {
+	if evicted == nil {
+		return
+	}
+	if evicted.activePinCount > 0 {
+		evicted.activePinCount--
+	}
+	if evicted.activePinCount == 0 {
+		releaseAntigravityActiveSessionOwnersLocked(evicted)
+		releaseAntigravityAgentSessionAliasesLocked(evicted)
+	}
+}
+
+func isCurrentAntigravitySessionIDLocked(session *antigravityAgentSession, id string) bool {
+	if session == nil || id == "" {
+		return false
+	}
+	return id == session.lastCascade ||
+		id == session.lastTrajectory ||
+		id == session.lastRoot ||
+		id == session.lastParent
+}
+
+func evictOldestNonCurrentPinnedIDLocked(session *antigravityAgentSession) bool {
+	if session == nil || len(session.ownedIDs) == 0 {
+		return false
+	}
+	evictID := ""
+	evictIdx := -1
+	for idx, candidate := range session.ownedIDOrder {
+		if _, exists := session.ownedIDs[candidate]; !exists {
+			continue
+		}
+		if isCurrentAntigravitySessionIDLocked(session, candidate) {
+			continue
+		}
+		evictID = candidate
+		evictIdx = idx
+		break
+	}
+	if evictID == "" {
+		for candidate := range session.ownedIDs {
+			if !isCurrentAntigravitySessionIDLocked(session, candidate) {
+				evictID = candidate
+				break
+			}
 		}
 	}
-	session := antigravityAgentSessions.GetOrAdd(key, func() *antigravityAgentSession {
-		return &antigravityAgentSession{cascade: uuid.NewString(), trajectory: uuid.NewString()}
-	})
-	// Distinguish parallel requests for the same history even within one millisecond.
-	session.mu.Lock()
-	stamp := max(time.Now().UnixMilli(), session.lastMillis+1)
-	session.lastMillis = stamp
-	session.mu.Unlock()
-
-	turns, results := antigravityAgentProgress(doc.Get("request.contents"))
-	lastStep := turns + results
-	if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-		_ = doc.Set("requestId", fmt.Sprintf("agent/%s/%d/%s/%d", session.cascade, stamp, session.trajectory, lastStep+1))
+	if evictID == "" {
+		return false
 	}
+	delete(session.ownedIDs, evictID)
+	if evictIdx >= 0 {
+		session.ownedIDOrder = append(session.ownedIDOrder[:evictIdx], session.ownedIDOrder[evictIdx+1:]...)
+	}
+	if entry, ok := antigravityActiveSessionOwners[evictID]; ok {
+		entry.refCount--
+		if entry.refCount <= 0 {
+			delete(antigravityActiveSessionOwners, evictID)
+		} else {
+			antigravityActiveSessionOwners[evictID] = entry
+		}
+	}
+	return true
+}
+
+func pinAntigravityActiveSessionOwnerLocked(session *antigravityAgentSession, id string, ownerScope antigravityAgentOwnerScope) {
+	if session == nil || session.activePinCount <= 0 || id == "" {
+		return
+	}
+	if session.ownedIDs != nil {
+		if _, already := session.ownedIDs[id]; already {
+			return
+		}
+	}
+	if existing, ok := antigravityActiveSessionOwners[id]; ok && existing.owner != ownerScope {
+		return
+	}
+	if len(session.ownedIDs) >= maxAntigravityPinnedIDsPerSession {
+		if !evictOldestNonCurrentPinnedIDLocked(session) {
+			return
+		}
+	}
+	if existing, ok := antigravityActiveSessionOwners[id]; ok {
+		existing.refCount++
+		antigravityActiveSessionOwners[id] = existing
+	} else {
+		antigravityActiveSessionOwners[id] = antigravityActiveOwnerEntry{
+			owner:    ownerScope,
+			refCount: 1,
+		}
+	}
+	if session.ownedIDs == nil {
+		session.ownedIDs = make(map[string]struct{}, 4)
+	}
+	session.ownedIDs[id] = struct{}{}
+	session.ownedIDOrder = append(session.ownedIDOrder, id)
+}
+
+func releaseAntigravityActiveSessionOwnersLocked(session *antigravityAgentSession) {
+	if session == nil || len(session.ownedIDs) == 0 {
+		return
+	}
+	for id := range session.ownedIDs {
+		if entry, ok := antigravityActiveSessionOwners[id]; ok {
+			entry.refCount--
+			if entry.refCount <= 0 {
+				delete(antigravityActiveSessionOwners, id)
+			} else {
+				antigravityActiveSessionOwners[id] = entry
+			}
+		}
+	}
+	session.ownedIDs = nil
+	session.ownedIDOrder = nil
+}
+
+func releaseAntigravityAgentSessionAliasesLocked(session *antigravityAgentSession) {
+	if session == nil || len(session.aliasKeys) == 0 {
+		return
+	}
+	aliasKeys := session.aliasKeys
+	session.aliasKeys = nil
+	for aliasKey := range aliasKeys {
+		if current, ok := antigravityAgentSessionAliases.Peek(aliasKey); ok && current == session {
+			antigravityAgentSessionAliases.Delete(aliasKey)
+		}
+	}
+}
+
+type antigravityJSONMember struct {
+	key       string
+	valRaw    string
+	valResult ojson.Result
+	updated   bool
+}
+
+func isAntigravityPayloadContainerKey(key string) bool {
+	switch key {
+	case "request", "labels", "metadata", "forkSource", "fork_source", "aicode", "entitlement",
+		"toolConfig", "tool_config",
+		"functionCallingConfig", "function_calling_config",
+		"generationConfig", "generation_config",
+		"thinkingConfig", "thinking_config":
+		return true
+	default:
+		return false
+	}
+}
+
+// DeduplicateAntigravityPayloadObjectKeysDoc structurally removes duplicate
+// object keys (strict first-wins, matching session/info.go routing and
+// keepalive detection) across Antigravity request payload containers
+// (root object, request, labels, and nested config containers) before envelope
+// mutation, service_account stripping, and FinalizePayloadDoc. All object
+// reconstructions are performed strictly via *ojson.Doc writes. When no
+// duplicate or escaped container keys exist, doc is left untouched.
+func DeduplicateAntigravityPayloadObjectKeysDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	root := doc.Get("@this")
+	if !root.IsObject() {
+		return
+	}
+	deduped, changed := deduplicateAntigravityJSONObjectDoc(root, 0)
+	if !changed || deduped == nil {
+		return
+	}
+	*doc = *deduped
+}
+
+func deduplicateAntigravityJSONObjectDoc(obj ojson.Result, depth int) (*ojson.Doc, bool) {
+	if !obj.IsObject() {
+		return nil, false
+	}
+	var (
+		members    []antigravityJSONMember
+		seen       map[string]struct{}
+		hasDup     bool
+		hasEscaped bool
+		changed    bool
+		malformed  bool
+	)
+	obj.ForEach(func(k, v ojson.Result) bool {
+		rawVal := strings.TrimSpace(v.Raw)
+		if rawVal == "" {
+			malformed = true
+			return false
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 8)
+		}
+		if _, exists := seen[k.Str]; exists {
+			// First-wins: drop trailing duplicates so routing, keepalive,
+			// service_account stripping, and failover inspect the same key.
+			hasDup = true
+			return true
+		}
+		if strings.IndexByte(k.Raw, '\\') >= 0 {
+			hasEscaped = true
+		}
+		seen[k.Str] = struct{}{}
+		members = append(members, antigravityJSONMember{
+			key:       k.Str,
+			valRaw:    rawVal,
+			valResult: v,
+		})
+		return true
+	})
+	if malformed {
+		return nil, false
+	}
+	if depth < 3 {
+		for i := range members {
+			if !members[i].valResult.IsObject() || !isAntigravityPayloadContainerKey(members[i].key) {
+				continue
+			}
+			if childDoc, childChanged := deduplicateAntigravityJSONObjectDoc(members[i].valResult, depth+1); childChanged && childDoc != nil {
+				members[i].valRaw = childDoc.String()
+				members[i].updated = true
+				changed = true
+			}
+		}
+	}
+	if !hasDup && !hasEscaped && !changed {
+		return nil, false
+	}
+	if !hasDup && !hasEscaped {
+		updated := ojson.NewDocString(obj.Raw)
+		for i := range members {
+			if !members[i].updated {
+				continue
+			}
+			if errSet := updated.SetRaw(":"+ojson.Escape(members[i].key), members[i].valRaw); errSet != nil {
+				return nil, false
+			}
+		}
+		return updated, true
+	}
+	rebuilt := ojson.NewDocString("{}")
+	for i := range members {
+		if errSet := rebuilt.SetRaw(":"+ojson.Escape(members[i].key), members[i].valRaw); errSet != nil {
+			return nil, false
+		}
+	}
+	return rebuilt, true
+}
+
+// IsAntigravityAnthropicModel reports whether model identifies an Anthropic
+// model in Antigravity Hub 2.36.0 (matching model_config.InferAPIProviderFromModelName).
+func IsAntigravityAnthropicModel(model string) bool {
+	return util.IsClaudeModel(model)
+}
+
+// getFirstWinsAntigravityObjectField returns the value of the first matching
+// literal key in obj without falling through to later duplicate sibling keys.
+func getFirstWinsAntigravityObjectField(obj ojson.Result, targetKey string) ojson.Result {
+	if !obj.IsObject() {
+		return ojson.Result{}
+	}
+	var found ojson.Result
+	obj.ForEach(func(k, v ojson.Result) bool {
+		if k.Str == targetKey {
+			found = v
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// getFirstWinsAntigravityJSONPath walks keys level-by-level through nested JSON
+// objects, stopping strictly at the first matching key at every level.
+func getFirstWinsAntigravityJSONPath(root ojson.Result, keys ...string) ojson.Result {
+	cur := root
+	for _, key := range keys {
+		cur = getFirstWinsAntigravityObjectField(cur, key)
+		if !cur.Exists() {
+			return ojson.Result{}
+		}
+	}
+	return cur
+}
+
+func isAntigravityKeepaliveLabelsObject(labels ojson.Result) bool {
+	if !labels.IsObject() {
+		return false
+	}
+	var (
+		keepaliveVal, reqIDVal ojson.Result
+		gotKeepalive, gotReqID bool
+	)
+	labels.ForEach(func(k, v ojson.Result) bool {
+		switch k.Str {
+		case "prompt_cache_keep_alive":
+			if !gotKeepalive {
+				keepaliveVal = v
+				gotKeepalive = true
+			}
+		case "request_id":
+			if !gotReqID {
+				reqIDVal = v
+				gotReqID = true
+			}
+		}
+		return !(gotKeepalive && gotReqID)
+	})
+	if gotKeepalive && strings.EqualFold(strings.TrimSpace(keepaliveVal.String()), "true") {
+		return true
+	}
+	return gotReqID && strings.Contains(reqIDVal.String(), "-keepalive-")
+}
+
+func antigravityRawEnvelopeLabelValueDoc(doc *ojson.Doc, key string) string {
+	if doc == nil {
+		return ""
+	}
+	root := doc.Get("@this")
+	if !root.IsObject() {
+		return ""
+	}
+	if val := getFirstWinsAntigravityJSONPath(root, "request", "labels", key); val.Type == ojson.String {
+		if trimmed := strings.TrimSpace(val.Str); trimmed != "" {
+			return trimmed
+		}
+	}
+	if val := getFirstWinsAntigravityJSONPath(root, "labels", key); val.Type == ojson.String {
+		if trimmed := strings.TrimSpace(val.Str); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// ShouldPromoteAntigravitySubagentRequestTypeDoc reports whether doc carries a
+// subagent cascade hierarchy (non-empty root_cascade_id or parent_cascade_id
+// differing from the raw cascade_id before colon sanitization), matching native
+// Hub 2.35.2 promotion of agent -> custom_agent.
+func ShouldPromoteAntigravitySubagentRequestTypeDoc(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	cascadeID := antigravityRawEnvelopeLabelValueDoc(doc, "cascade_id")
+	rootCascadeID := antigravityRawEnvelopeLabelValueDoc(doc, "root_cascade_id")
+	parentCascadeID := antigravityRawEnvelopeLabelValueDoc(doc, "parent_cascade_id")
+	return (rootCascadeID != "" && rootCascadeID != cascadeID) ||
+		(parentCascadeID != "" && parentCascadeID != cascadeID)
+}
+
+// IsAntigravityPromptCacheKeepaliveDoc reports whether doc represents a
+// 270-second Antigravity prompt-cache keepalive ping using strict level-by-level
+// first-wins key lookup matching outbound payload deduplication.
+func IsAntigravityPromptCacheKeepaliveDoc(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	root := doc.Get("@this")
+	if !root.IsObject() {
+		return false
+	}
+	var (
+		reqObj, topLabels ojson.Result
+		gotReq, gotLabels bool
+	)
+	root.ForEach(func(k, v ojson.Result) bool {
+		switch k.Str {
+		case "request":
+			if !gotReq {
+				reqObj = v
+				gotReq = true
+			}
+		case "labels":
+			if !gotLabels {
+				topLabels = v
+				gotLabels = true
+			}
+		}
+		return !(gotReq && gotLabels)
+	})
+	if gotReq && isAntigravityKeepaliveLabelsObject(getFirstWinsAntigravityObjectField(reqObj, "labels")) {
+		return true
+	}
+	return gotLabels && isAntigravityKeepaliveLabelsObject(topLabels)
+}
+
+// ApplyAntigravityAgentEnvelopeWithOptions correlates request and label IDs within the
+// active credential-scoped session, remapping foreign native cascade/trajectory IDs on
+// cross-account failover and enforcing request.sessionId == HashAntigravitySessionID(effectiveCascade).
+func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover bool, strict ...bool) {
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover, len(strict) > 0 && strict[0])
+}
+
+// ApplyAntigravityAgentEnvelope preserves the default cold-turn identity behavior.
+func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailoverOpt ...bool) {
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, len(forceFailoverOpt) > 0 && forceFailoverOpt[0], false)
+}
+
+func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover, strict bool) {
+	if doc == nil {
+		return
+	}
+	// Ensure duplicate object keys (e.g. duplicate request or duplicate
+	// cascade_id inside labels) are collapsed before reading or mutating fields.
+	DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+
+	key := antigravityAgentSessionKey{sessionID: sessionID}
+	if auth != nil {
+		key.authID = strings.TrimSpace(auth.ID)
+		key.homeScope = strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute])
+		if key.homeScope == "" {
+			key.epoch = auth.RegistrationEpoch
+			if key.epoch == 0 {
+				key.grantScope = antigravityAgentGrantScope(auth)
+			}
+		}
+	}
+	if strict && key.authID != "" {
+		key.grantScope = cliproxyauth.AntigravityAuthGrantFingerprint(auth)
+		if key.grantScope == "" {
+			key.grantScope = antigravityAgentGrantScope(auth)
+		}
+	}
+	newSessionID := func(kind string) string {
+		if strict && key.authID != "" && key.sessionID != "" && !forceFailover {
+			grant := key.grantScope
+			if grant == "" && key.homeScope == "" {
+				return uuid.NewString()
+			}
+			identity := fmt.Sprintf("%q/%q/%q/%q/%q", key.authID, key.homeScope, grant, key.sessionID, kind)
+			return uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
+		}
+		return uuid.NewString()
+	}
+	ownerScope := antigravityAgentOwnerScope{
+		authID:     key.authID,
+		homeScope:  key.homeScope,
+		grantScope: key.grantScope,
+		epoch:      key.epoch,
+	}
+	hasCredIdentity := ownerScope.authID != ""
+	isKeepalive := IsAntigravityPromptCacheKeepaliveDoc(doc)
+	model := strings.ToLower(modelName)
+	isAnthropic := IsAntigravityAnthropicModel(modelName)
+	contents := doc.Get("request.contents")
+	hasPriorModelTurn := antigravityContentsHasPriorModelTurn(contents)
+	incomingUsedClaude := strings.EqualFold(strings.TrimSpace(doc.Get("request.labels.used_claude").String()), "true")
+	rawIncomingConservative := strings.TrimSpace(doc.Get("request.labels.used_claude_conservative").String())
+	hasIncomingConservative := rawIncomingConservative != ""
+	incomingUsedClaudeConservative := strings.EqualFold(rawIncomingConservative, "true")
+	incomingUsedNonGemini := strings.EqualFold(strings.TrimSpace(doc.Get("request.labels.used_non_gemini_model").String()), "true")
+
+	rawIncomingCascade := doc.Get("request.labels.cascade_id").String()
+	rawIncomingRoot := doc.Get("request.labels.root_cascade_id").String()
+	rawIncomingParent := doc.Get("request.labels.parent_cascade_id").String()
+	rawIncomingTrajectory := doc.Get("request.labels.trajectory_id").String()
+	incomingCascade := strings.ReplaceAll(strings.TrimSpace(rawIncomingCascade), ":", "-")
+	incomingRoot := strings.ReplaceAll(strings.TrimSpace(rawIncomingRoot), ":", "-")
+	incomingParent := strings.ReplaceAll(strings.TrimSpace(rawIncomingParent), ":", "-")
+	incomingTrajectory := strings.ReplaceAll(strings.TrimSpace(rawIncomingTrajectory), ":", "-")
+
+	incomingIDs := make([]string, 0, 4)
+	appendUniqueID := func(id string) {
+		if id == "" {
+			return
+		}
+		for _, existing := range incomingIDs {
+			if existing == id {
+				return
+			}
+		}
+		incomingIDs = append(incomingIDs, id)
+	}
+	appendUniqueID(incomingCascade)
+	appendUniqueID(incomingTrajectory)
+	appendUniqueID(incomingRoot)
+	appendUniqueID(incomingParent)
+
+	turns, results := antigravityAgentProgress(contents)
+	lastStep := turns + results
+	reqTypePrefix := strings.TrimSpace(doc.Get("requestType").String())
+	if reqTypePrefix != "custom_agent" {
+		reqTypePrefix = "agent"
+	}
+
+	var (
+		cascade, trajectory    string
+		effectiveCascade       string
+		effectiveTrajectory    string
+		effectiveRoot          string
+		effectiveParent        string
+		stamp                  int64
+		usedClaude             bool
+		usedClaudeConservative bool
+		usedNonGemini          bool
+		idOwnerConflict        bool
+	)
+
+	// Perform session lookup, provenance latching, ownership verification,
+	// effective ID resolution/remapping, ownership claiming (for both accepted
+	// incoming IDs AND final emitted/proxy-generated IDs), FNV alias registration,
+	// and session state commit inside ONE atomic critical section under
+	// antigravityAgentOwnershipMu (strict lock order: antigravityAgentOwnershipMu ->
+	// session.mu). Keepalive pings remain strictly read-only.
+	antigravityAgentOwnershipMu.Lock()
+	var session *antigravityAgentSession
+	if isKeepalive {
+		stamp = time.Now().UnixMilli()
+		existingSession, ok := antigravityAgentSessions.Peek(key)
+		if !ok || existingSession == nil {
+			existingSession, ok = antigravityAgentSessionAliases.Peek(key)
+		}
+		if ok && existingSession != nil {
+			existingSession.mu.Lock()
+			cascade = existingSession.cascade
+			trajectory = existingSession.trajectory
+			usedClaude = existingSession.usedClaude || incomingUsedClaude || isAnthropic
+			legacyDefault := !existingSession.conservativeKnown && !hasIncomingConservative && hasPriorModelTurn
+			usedClaudeConservative = existingSession.usedClaudeConservative || incomingUsedClaudeConservative || usedClaude || legacyDefault
+			usedNonGemini = existingSession.usedNonGeminiModel || incomingUsedNonGemini || !strings.Contains(model, "gemini")
+			existingSession.mu.Unlock()
+		} else {
+			cascade = newSessionID("cascade")
+			trajectory = newSessionID("trajectory")
+			usedClaude = incomingUsedClaude || isAnthropic
+			legacyDefault := !hasIncomingConservative && hasPriorModelTurn
+			usedClaudeConservative = incomingUsedClaudeConservative || usedClaude || legacyDefault
+			usedNonGemini = incomingUsedNonGemini || !strings.Contains(model, "gemini")
+		}
+	} else {
+		var ok bool
+		session, ok = antigravityAgentSessions.Get(key)
+		if !ok || session == nil {
+			if aliased, okAlias := antigravityAgentSessionAliases.Get(key); okAlias && aliased != nil && aliased.activePinCount > 0 {
+				session = aliased
+				if primary, okPrimary := antigravityAgentSessions.Peek(session.primaryKey); okPrimary && primary == session {
+					antigravityAgentSessions.Get(session.primaryKey)
+				}
+			} else {
+				session = antigravityAgentSessions.GetOrAdd(key, func() *antigravityAgentSession {
+					return &antigravityAgentSession{
+						cascade:        newSessionID("cascade"),
+						trajectory:     newSessionID("trajectory"),
+						activePinCount: 1,
+						primaryKey:     key,
+					}
+				})
+			}
+		}
+		session.mu.Lock()
+		stamp = max(time.Now().UnixMilli(), session.lastMillis+1)
+		session.lastMillis = stamp
+		if incomingUsedClaude || isAnthropic {
+			session.usedClaude = true
+		}
+		if incomingUsedClaudeConservative || session.usedClaude {
+			session.usedClaudeConservative = true
+		} else if !session.conservativeKnown && !hasIncomingConservative && hasPriorModelTurn {
+			// Legacy multi-turn history arriving cold without used_claude_conservative
+			// defaults conservatively to "true" (Hub 2.36.0 02 §2 / 06 §17.5).
+			session.usedClaudeConservative = true
+		}
+		session.conservativeKnown = true
+		if incomingUsedNonGemini || !strings.Contains(model, "gemini") {
+			session.usedNonGeminiModel = true
+		}
+		cascade = session.cascade
+		trajectory = session.trajectory
+		usedClaude = session.usedClaude
+		usedClaudeConservative = session.usedClaudeConservative
+		usedNonGemini = session.usedNonGeminiModel
+	}
+
+	effectiveCascade = cascade
+	effectiveTrajectory = trajectory
+
+	if hasCredIdentity {
+		hasForeignOwner := false
+		ownedBySelf := false
+		for _, id := range incomingIDs {
+			var owner antigravityAgentOwnerScope
+			var ok bool
+			if active, okActive := antigravityActiveSessionOwners[id]; okActive {
+				owner = active.owner
+				ok = true
+			} else if isKeepalive {
+				owner, ok = antigravityAgentIDOwners.Peek(id)
+			} else {
+				owner, ok = antigravityAgentIDOwners.Get(id)
+			}
+			if ok {
+				if owner != ownerScope {
+					hasForeignOwner = true
+				} else {
+					ownedBySelf = true
+				}
+			}
+		}
+		if !hasForeignOwner && ((incomingCascade != "" && cascade == incomingCascade) || (incomingTrajectory != "" && trajectory == incomingTrajectory)) {
+			ownedBySelf = true
+		}
+		// Preserve Account A's own cascade when returning A->B->A even if forceFailover
+		// is set; only remap foreign or unowned IDs during failover.
+		idOwnerConflict = hasForeignOwner || (forceFailover && !ownedBySelf)
+	}
+
+	remapCascadeLocked := func(rawID string, avoid ...string) string {
+		if rawID == "" {
+			return ""
+		}
+		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScope, rawCascade: rawID}
+		if isKeepalive {
+			if remapped, ok := antigravityAgentCascadeRemaps.Peek(remapKey); ok && remapped != "" && remapped != rawID {
+				return remapped
+			}
+			return ""
+		}
+		if remapped, ok := antigravityAgentCascadeRemaps.Get(remapKey); ok && remapped != "" && remapped != rawID {
+			return remapped
+		}
+		for {
+			candidate := uuid.NewString()
+			if candidate == rawID {
+				continue
+			}
+			conflict := false
+			for _, bad := range avoid {
+				if bad != "" && candidate == bad {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
+					return candidate
+				})
+				return candidate
+			}
+		}
+	}
+
+	if idOwnerConflict {
+		if incomingCascade != "" {
+			if mapped := remapCascadeLocked(incomingCascade); mapped != "" {
+				effectiveCascade = mapped
+			} else if effectiveCascade == incomingCascade {
+				effectiveCascade = uuid.NewString()
+			}
+		}
+		effectiveRoot = effectiveCascade
+		if incomingRoot != "" && incomingRoot != incomingCascade {
+			if mapped := remapCascadeLocked(incomingRoot, effectiveCascade); mapped != "" {
+				effectiveRoot = mapped
+			} else {
+				for {
+					candidate := uuid.NewString()
+					if candidate != incomingRoot && candidate != effectiveCascade {
+						effectiveRoot = candidate
+						break
+					}
+				}
+			}
+		}
+		if incomingParent != "" {
+			switch incomingParent {
+			case incomingCascade:
+				effectiveParent = effectiveCascade
+			case incomingRoot:
+				effectiveParent = effectiveRoot
+			default:
+				if mapped := remapCascadeLocked(incomingParent, effectiveCascade); mapped != "" {
+					effectiveParent = mapped
+				} else {
+					for {
+						candidate := uuid.NewString()
+						if candidate != incomingParent && candidate != effectiveCascade {
+							effectiveParent = candidate
+							break
+						}
+					}
+				}
+			}
+		}
+		if incomingTrajectory != "" && effectiveTrajectory == incomingTrajectory {
+			effectiveTrajectory = uuid.NewString()
+		}
+	} else {
+		// Honor non-empty incoming native IDs and keep proxy-generated cascades
+		// distinct from incoming root/parent hierarchy IDs.
+		if incomingCascade != "" {
+			effectiveCascade = incomingCascade
+		} else if (incomingRoot != "" && effectiveCascade == incomingRoot) ||
+			(incomingParent != "" && effectiveCascade == incomingParent) {
+			for {
+				candidate := uuid.NewString()
+				if candidate != incomingRoot && candidate != incomingParent {
+					effectiveCascade = candidate
+					break
+				}
+			}
+		}
+		if incomingTrajectory != "" {
+			effectiveTrajectory = incomingTrajectory
+		}
+	}
+
+	if !isKeepalive {
+		currentRoot := effectiveRoot
+		if currentRoot == "" {
+			currentRoot = incomingRoot
+		}
+		if currentRoot == "" {
+			currentRoot = effectiveCascade
+		}
+		currentParent := effectiveParent
+		if currentParent == "" && !idOwnerConflict {
+			currentParent = incomingParent
+		}
+		if session != nil {
+			session.cascade = effectiveCascade
+			session.trajectory = effectiveTrajectory
+			session.mu.Unlock()
+			session.lastCascade = effectiveCascade
+			session.lastTrajectory = effectiveTrajectory
+			session.lastRoot = currentRoot
+			session.lastParent = currentParent
+		}
+		if hasCredIdentity {
+			claimOwnerLocked := func(id string) {
+				if id == "" {
+					return
+				}
+				antigravityAgentIDOwners.GetOrAdd(id, func() antigravityAgentOwnerScope {
+					return ownerScope
+				})
+				pinAntigravityActiveSessionOwnerLocked(session, id, ownerScope)
+			}
+			// Claim both accepted incoming IDs and all final emitted IDs (including
+			// proxy-generated and remapped UUIDs) so another account can never reuse
+			// Account A's emitted cascade or trajectory IDs without remapping.
+			if !idOwnerConflict {
+				for _, id := range incomingIDs {
+					claimOwnerLocked(id)
+				}
+			}
+			claimOwnerLocked(effectiveCascade)
+			claimOwnerLocked(effectiveTrajectory)
+			claimOwnerLocked(currentRoot)
+			claimOwnerLocked(currentParent)
+
+			// Bind verified FNV-1a sessionId alias keys to this session so a later
+			// turn carrying only request.sessionId == HashAntigravitySessionID(C)
+			// stays correlated on the exact same cascade and trajectory.
+			if session != nil && session.activePinCount > 0 && effectiveCascade != "" {
+				fnvSessionID := HashAntigravitySessionID([]byte(effectiveCascade))
+				bindAliasLocked := func(aliasSID string) {
+					if aliasSID == "" || aliasSID == key.sessionID {
+						return
+					}
+					aliasKey := key
+					aliasKey.sessionID = aliasSID
+					if existing, okAlias := antigravityAgentSessionAliases.Peek(aliasKey); okAlias && existing == session {
+						if session.aliasKeys == nil {
+							session.aliasKeys = make(map[antigravityAgentSessionKey]struct{}, 5)
+						}
+						session.aliasKeys[aliasKey] = struct{}{}
+						return
+					}
+					antigravityAgentSessionAliases.Delete(aliasKey)
+					antigravityAgentSessionAliases.GetOrAdd(aliasKey, func() *antigravityAgentSession {
+						return session
+					})
+					if session.aliasKeys == nil {
+						session.aliasKeys = make(map[antigravityAgentSessionKey]struct{}, 5)
+					}
+					session.aliasKeys[aliasKey] = struct{}{}
+				}
+				bindAliasLocked(fnvSessionID)
+				bindAliasLocked("session:" + fnvSessionID)
+				bindAliasLocked(ScopeAntigravitySessionIDForAuth(ownerScope.authID, fnvSessionID))
+				bindAliasLocked(formatAntigravitySessionIDForAuth("canonical-session", ownerScope.authID, fnvSessionID))
+				bindAliasLocked(formatAntigravitySessionIDForAuth("canonical-session", ownerScope.authID, "session:"+fnvSessionID))
+			}
+		}
+	}
+	antigravityAgentOwnershipMu.Unlock()
+
+	if idOwnerConflict {
+		// Cross-account failover or credential-ownership conflict: remap every native
+		// cascade/trajectory/request identifier to Account B's credential-scoped UUIDs
+		// so Account A's trajectory provenance never leaks onto Account B.
+		_ = doc.Set("request.labels.cascade_id", effectiveCascade)
+		_ = doc.Set("request.labels.root_cascade_id", effectiveRoot)
+		if incomingParent != "" {
+			_ = doc.Set("request.labels.parent_cascade_id", effectiveParent)
+		}
+		_ = doc.Set("request.labels.trajectory_id", effectiveTrajectory)
+		existingReqID := strings.TrimSpace(doc.Get("request.labels.request_id").String())
+		if _, kaSuffix, hasKA := strings.Cut(existingReqID, "-keepalive-"); hasKA {
+			_ = doc.Set("request.labels.request_id", effectiveTrajectory+"-keepalive-"+kaSuffix)
+		} else {
+			_ = doc.Set("request.labels.request_id", effectiveTrajectory+"-"+strconv.Itoa(turns))
+		}
+		_ = doc.Delete("request.labels." + ojson.Escape("X-Aicode-Request-Id"))
+		_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/%d", reqTypePrefix, effectiveCascade, stamp, effectiveTrajectory, lastStep+1))
+	} else {
+		// Write back trimmed/sanitized incoming labels so derived requestId segments
+		// match request.labels identically.
+		if incomingCascade != "" && rawIncomingCascade != effectiveCascade {
+			_ = doc.Set("request.labels.cascade_id", effectiveCascade)
+		}
+		if incomingTrajectory != "" && rawIncomingTrajectory != effectiveTrajectory {
+			_ = doc.Set("request.labels.trajectory_id", effectiveTrajectory)
+		}
+		if strings.TrimSpace(doc.Get("requestId").String()) == "" {
+			_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/%d", reqTypePrefix, effectiveCascade, stamp, effectiveTrajectory, lastStep+1))
+		}
+	}
+
 	setIfEmptyString := func(path, value string) {
 		if strings.TrimSpace(doc.Get(path).String()) == "" {
 			_ = doc.Set(path, value)
 		}
 	}
-	setIfEmptyString("request.labels.cascade_id", session.cascade)
-	setIfEmptyString("request.labels.root_cascade_id", session.cascade)
-	setIfEmptyString("request.labels.trajectory_id", session.trajectory)
-	setIfEmptyString("request.labels.request_id", session.trajectory+"-"+strconv.Itoa(turns))
+	setIfEmptyString("request.labels.cascade_id", effectiveCascade)
+	setIfEmptyString("request.labels.root_cascade_id", effectiveCascade)
+	setIfEmptyString("request.labels.trajectory_id", effectiveTrajectory)
+	fallbackRequestID := strings.TrimSpace(doc.Get("request.labels." + ojson.Escape("X-Aicode-Request-Id")).String())
+	if fallbackRequestID == "" {
+		fallbackRequestID = effectiveTrajectory + "-" + strconv.Itoa(turns)
+	}
+	setIfEmptyString("request.labels.request_id", fallbackRequestID)
 	setIfEmptyString("request.labels.last_step_index", strconv.Itoa(lastStep))
 	if modelEnum != "" {
 		_ = doc.Set("request.labels.model_enum", modelEnum)
 	} else {
 		_ = doc.Delete("request.labels.model_enum")
 	}
-	model := strings.ToLower(modelName)
-	_ = doc.Set("request.labels.used_claude", strconv.FormatBool(strings.Contains(model, "claude")))
-	_ = doc.Set("request.labels.used_claude_conservative", "false")
-	_ = doc.Set("request.labels.used_non_gemini_model", strconv.FormatBool(!strings.Contains(model, "gemini")))
+	_ = doc.Set("request.labels.used_claude", strconv.FormatBool(usedClaude))
+	_ = doc.Set("request.labels.used_claude_conservative", strconv.FormatBool(usedClaudeConservative))
+	_ = doc.Set("request.labels.used_non_gemini_model", strconv.FormatBool(usedNonGemini))
+	if hasCredIdentity || strings.TrimSpace(doc.Get("request.sessionId").String()) == "" {
+		_ = doc.Set("request.sessionId", HashAntigravitySessionID([]byte(effectiveCascade)))
+	}
+	sanitizeAntigravityAgentLabelsDoc(doc)
+}
+
+// isForbiddenAntigravityAgentLabelKey reports whether key is a Hub 2.36.0
+// internal remote-control or event-time telemetry label that must be scrubbed
+// from client-supplied request.labels before outbound emission.
+func isForbiddenAntigravityAgentLabelKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "via_remote_control",
+		"remote_control_transport",
+		"remote_control_user_agent",
+		"client_event_time_ms":
+		return true
+	default:
+		return false
+	}
+}
+
+// ScrubAntigravityForbiddenLabelsDoc removes Hub 2.36.0 forbidden internal
+// telemetry labels from request.labels on non-agent requests before
+// FinalizePayloadDoc.
+func ScrubAntigravityForbiddenLabelsDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	labels := doc.Get("request.labels")
+	if !labels.IsObject() {
+		return
+	}
+	var dropKeys []string
+	labels.ForEach(func(key, _ ojson.Result) bool {
+		if isForbiddenAntigravityAgentLabelKey(key.Str) {
+			dropKeys = append(dropKeys, key.Str)
+		}
+		return true
+	})
+	for _, key := range dropKeys {
+		log.Debugf("antigravity agent envelope: dropping forbidden internal telemetry label %q", key)
+		_ = doc.Delete("request.labels." + ojson.Escape(key))
+	}
+}
+
+// ValidateAntigravityRequestLabelsDoc checks the proto map<string,string> type
+// without removing, coercing, or logging any label values.
+func ValidateAntigravityRequestLabelsDoc(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	for _, path := range []string{"request.labels", "labels"} {
+		labels := doc.Get(path)
+		if !labels.Exists() || labels.Type == ojson.Null {
+			continue
+		}
+		if !labels.IsObject() {
+			return fmt.Errorf("antigravity %s must be an object of string values", path)
+		}
+		allStrings := true
+		labels.ForEach(func(_, value ojson.Result) bool {
+			allStrings = value.Type == ojson.String
+			return allStrings
+		})
+		if !allStrings {
+			return fmt.Errorf("antigravity %s values must be strings", path)
+		}
+	}
+	return nil
+}
+
+func sanitizeAntigravityAgentLabelsDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	labels := doc.Get("request.labels")
+	if !labels.IsObject() {
+		return
+	}
+	var dropKeys []string
+	type sanitizedValue struct {
+		key, val string
+	}
+	var cleanVals []sanitizedValue
+	labels.ForEach(func(key, value ojson.Result) bool {
+		if strings.Contains(key.Str, ":") || isForbiddenAntigravityAgentLabelKey(key.Str) {
+			dropKeys = append(dropKeys, key.Str)
+			return true
+		}
+		if value.Type == ojson.String && strings.Contains(value.Str, ":") {
+			replacement := "-"
+			if key.Str == "subagent_type" {
+				replacement = "_"
+			}
+			cleanVals = append(cleanVals, sanitizedValue{
+				key: key.Str,
+				val: strings.ReplaceAll(value.Str, ":", replacement),
+			})
+		}
+		return true
+	})
+	for _, key := range dropKeys {
+		if isForbiddenAntigravityAgentLabelKey(key) {
+			log.Debugf("antigravity agent envelope: dropping forbidden internal telemetry label %q", key)
+		} else {
+			log.Debugf("antigravity agent envelope: dropping label with invalid colon key %q", key)
+		}
+		_ = doc.Delete("request.labels." + ojson.Escape(key))
+	}
+	for _, item := range cleanVals {
+		log.Debugf("antigravity agent envelope: sanitizing label %q value containing colon", item.key)
+		_ = doc.Set("request.labels."+ojson.Escape(item.key), item.val)
+	}
+}
+
+// antigravityAgentGrantScope derives a hashed, refresh-stable credential scope
+// for Home-mode auths (RegistrationEpoch == 0) that lack antigravity_model_enum_scope.
+func antigravityAgentGrantScope(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	refreshToken := antigravityAuthMetaString(auth, "refresh_token")
+	if refreshToken == "" {
+		refreshToken = antigravityAuthMetaString(auth, "refreshToken")
+	}
+	projectID := antigravityAuthMetaString(auth, "project_id")
+	email := antigravityAuthMetaString(auth, "email")
+	if email == "" {
+		email = antigravityAuthAttrString(auth, "email")
+	}
+	email = strings.ToLower(email)
+	accountID := antigravityAuthMetaString(auth, "account_id")
+	if accountID == "" {
+		accountID = antigravityAuthAttrString(auth, "account_id")
+	}
+	accountID = strings.ToLower(accountID)
+	// Require an account-level identifier before omitting ephemeral tokens;
+	// project_id alone can be shared across distinct Google accounts.
+	if refreshToken != "" || email != "" || accountID != "" {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("stable:%q/%q/%q/%q", refreshToken, projectID, email, accountID)))
+		return "stable:" + hex.EncodeToString(sum[:])
+	}
+	accessToken := antigravityAuthMetaString(auth, "access_token")
+	if accessToken == "" {
+		accessToken = antigravityAuthMetaString(auth, "accessToken")
+	}
+	apiKey := antigravityAuthAttrString(auth, cliproxyauth.AttributeAPIKey)
+	if apiKey == "" {
+		apiKey = antigravityAuthMetaString(auth, "api_key")
+	}
+	if accessToken != "" || apiKey != "" || projectID != "" {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("ephemeral:%q/%q/%q", projectID, accessToken, apiKey)))
+		return "ephemeral:" + hex.EncodeToString(sum[:])
+	}
+	return ""
+}
+
+func antigravityAuthMetaString(auth *cliproxyauth.Auth, key string) string {
+	if auth == nil || auth.Metadata == nil {
+		return ""
+	}
+	value, _ := auth.Metadata[key].(string)
+	return strings.TrimSpace(value)
+}
+
+func antigravityAuthAttrString(auth *cliproxyauth.Auth, key string) string {
+	if auth == nil || auth.Attributes == nil {
+		return ""
+	}
+	return strings.TrimSpace(auth.Attributes[key])
+}
+
+func antigravityContentsHasPriorModelTurn(contents ojson.Result) bool {
+	found := false
+	contents.ForEach(func(_, content ojson.Result) bool {
+		role := strings.ToLower(strings.TrimSpace(content.Get("role").String()))
+		if role == "model" || role == "assistant" {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func antigravityAgentProgress(contents ojson.Result) (turns, results int) {

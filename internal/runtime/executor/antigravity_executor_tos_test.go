@@ -412,6 +412,14 @@ func TestAntigravityTOSPauseErrorIsRequestScoped(t *testing.T) {
 			if !errors.As(errCall, &requestErr) || !requestErr.IsRequestScoped() {
 				t.Fatalf("%s() error %T is not marked RequestScopedError (IsRequestScoped() == true): %v", tc.name, errCall, errCall)
 			}
+			type tosPoolPausedMarker interface {
+				IsAntigravityTOSPoolPaused() bool
+				ErrorCode() string
+			}
+			var poolMarker tosPoolPausedMarker
+			if !errors.As(errCall, &poolMarker) || !poolMarker.IsAntigravityTOSPoolPaused() || poolMarker.ErrorCode() != cliproxyauth.ErrorCodeAntigravityTOSPoolPaused {
+				t.Fatalf("%s() error %T missing dedicated TOS pool-pause marker/code: %v", tc.name, errCall, errCall)
+			}
 		})
 	}
 
@@ -420,6 +428,9 @@ func TestAntigravityTOSPauseErrorIsRequestScoped(t *testing.T) {
 		var requestErr cliproxyexecutor.RequestScopedError
 		if errors.As(plain, &requestErr) && requestErr.IsRequestScoped() {
 			t.Fatalf("plain statusErr unexpectedly reported IsRequestScoped() == true")
+		}
+		if plain.IsAntigravityTOSPoolPaused() || plain.ErrorCode() != "" {
+			t.Fatalf("plain statusErr unexpectedly reported TOS pool pause: paused=%v code=%q", plain.IsAntigravityTOSPoolPaused(), plain.ErrorCode())
 		}
 	})
 }

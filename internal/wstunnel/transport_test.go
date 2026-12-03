@@ -2,6 +2,7 @@ package wstunnel
 
 import (
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/http/httptest"
@@ -115,8 +116,17 @@ func TestPeerControl_OversizedMessagesUseWriterCloseWithoutFiniteDeadlines(t *te
 			client.SetCloseHandler(func(int, string) error { return nil })
 			written := make(chan struct{})
 			go func() {
-				// A close may interrupt the oversized sender before it finishes writing.
-				_ = client.WriteMessage(tc.messageType, make([]byte, tc.size))
+				// Send only enough of the declared frame to trigger the size guard.
+				// Unread trailing data can make Windows reset TCP before delivering Close.
+				payloadSize := tc.size
+				if tc.messageType == websocket.TextMessage {
+					payloadSize = MaxControlFrameBytes + 1
+				}
+				frame := make([]byte, 14+payloadSize)
+				frame[0] = 0x80 | byte(tc.messageType)
+				frame[1] = 0x80 | 127
+				binary.BigEndian.PutUint64(frame[2:10], uint64(tc.size))
+				_, _ = client.UnderlyingConn().Write(frame)
 				close(written)
 			}()
 			_, _, errRead := readTunnelTestMessage(client)

@@ -2245,3 +2245,72 @@ func TestUsageReporterApplyPluginExecutorAttribution(t *testing.T) {
 		t.Fatalf("unexpected PluginExecutorType values")
 	}
 }
+
+func TestUsageReporterIsHierarchyParentExcludesMessageHashAliases(t *testing.T) {
+	if isHierarchyParent("msg:1111111111111111", "msg:2222222222222222") {
+		t.Fatal("isHierarchyParent(msg:*, msg:*) = true, want false")
+	}
+	if !isHierarchyParent("claude:child-1", "claude:parent-1") {
+		t.Fatal("isHierarchyParent(claude:*, claude:*) = false, want true")
+	}
+
+	reporter := NewUsageReporter(context.Background(), "antigravity", "gemini-3.7-flash-high", nil)
+	reporter.SetSessionHierarchy("msg:1111111111111111", "msg:2222222222222222")
+	if reporter.parentSessionID != "" {
+		t.Fatalf("reporter.parentSessionID = %q, want empty for message-hash alias", reporter.parentSessionID)
+	}
+}
+
+func TestStripUsageMetadataContinuationNonTerminalGuard(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continuation_renames_usage_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := `{"candidates":[{"content":{"role":"model","parts":[{"text":"part"}]},"finishReason":"CONTINUATION","continuationToken":"tok-1"}],"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":7,"totalTokenCount":49}}`
+			prefix := ""
+			if wrapped {
+				raw = `{"response":` + raw + `}`
+				prefix = "response."
+			}
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if !changed {
+				t.Fatalf("StripUsageMetadataFromJSON(CONTINUATION) changed = false, want true; out=%s", out)
+			}
+			if ojson.GetBytes(out, prefix+"usageMetadata").Exists() {
+				t.Fatalf("StripUsageMetadataFromJSON(CONTINUATION) leaked usageMetadata: %s", out)
+			}
+			if got := ojson.GetBytes(out, prefix+"cpaUsageMetadata.promptTokenCount").Int(); got != 42 {
+				t.Fatalf("cpaUsageMetadata.promptTokenCount = %d, want 42; out=%s", got, out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("stop_preserves_usage_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":12,"totalTokenCount":54}}`
+			prefix := ""
+			if wrapped {
+				raw = `{"response":` + raw + `}`
+				prefix = "response."
+			}
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if changed {
+				t.Fatalf("StripUsageMetadataFromJSON(STOP) changed = true, want false; out=%s", out)
+			}
+			if !ojson.GetBytes(out, prefix+"usageMetadata").Exists() {
+				t.Fatalf("StripUsageMetadataFromJSON(STOP) stripped terminal usageMetadata: %s", out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("isStopChunkWithoutUsage_rejects_continuation_wrapped=%v", wrapped), func(t *testing.T) {
+			contRaw := `{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"tok-2"}]}`
+			stopRaw := `{"candidates":[{"finishReason":"STOP"}]}`
+			if wrapped {
+				contRaw = `{"response":` + contRaw + `}`
+				stopRaw = `{"response":` + stopRaw + `}`
+			}
+			if isStopChunkWithoutUsage([]byte(contRaw)) {
+				t.Fatalf("isStopChunkWithoutUsage(CONTINUATION) = true, want false")
+			}
+			if !isStopChunkWithoutUsage([]byte(stopRaw)) {
+				t.Fatalf("isStopChunkWithoutUsage(STOP) = false, want true")
+			}
+		})
+	}
+}

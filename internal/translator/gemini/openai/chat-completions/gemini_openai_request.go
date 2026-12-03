@@ -252,6 +252,9 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 							continue
 						}
 						partDoc := ojson.NewDocString(`{"functionCall":{"name":"","args":{}}}`)
+						if functionID != "" {
+							_ = partDoc.Set("functionCall.id", functionID)
+						}
 						_ = partDoc.Set("functionCall.name", functionName)
 						functionArgs := strings.TrimSpace(tc.Get("function.arguments").String())
 						if functionArgs != "" {
@@ -292,6 +295,9 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 					responseParts := make([][]byte, 0, len(toolCalls))
 					for _, call := range toolCalls {
 						partDoc := ojson.NewDocString(`{"functionResponse":{"name":"","response":{"result":""}}}`)
+						if call.id != "" {
+							_ = partDoc.Set("functionResponse.id", call.id)
+						}
 						_ = partDoc.Set("functionResponse.name", call.name)
 						response := turnToolResponses[call.id]
 						if response == "" {
@@ -599,11 +605,18 @@ func mergeGeminiOpenAIToolResponseUserContents(contents [][]byte, canMerge []boo
 			continue
 		}
 
+		// Place follow-up user parts before functionResponse parts so Vertex AI
+		// does not reject the turn with HTTP 400 "Requests ending with a model
+		// turn are not supported." while preserving relative part order within
+		// both groups.
 		parts := make([][]byte, 0, partCount)
-		for _, current := range contents[i:j] {
+		for _, current := range contents[i+1 : j] {
 			for _, part := range ojson.GetBytesNoCopy(current, "parts").Array() {
 				parts = append(parts, []byte(part.Raw))
 			}
+		}
+		for _, part := range ojson.GetBytesNoCopy(content, "parts").Array() {
+			parts = append(parts, []byte(part.Raw))
 		}
 		contentDoc := ojson.NewDoc(content)
 		if errSet := contentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(parts)); errSet != nil {

@@ -40,6 +40,9 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	functionNameMap := util.SanitizedFunctionNameMap(inputRawJSON)
 	reqDoc := ojson.NewDoc(inputRawJSON)
+	if errMedia := ValidateAntigravityGeminiMedia(reqDoc.Get("@this")); errMedia != nil {
+		return nil, errMedia
+	}
 	if reqDoc.Get("model").Exists() {
 		_ = reqDoc.Delete("model")
 	}
@@ -166,7 +169,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	rewriteGeminiFunctionNamesDocAt(reqDoc, "", functionNameMap)
 
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, reqDoc, "")
 	} else {
 		signature.SanitizeGeminiRequestThoughtSignaturesDoc(reqDoc, "contents")
@@ -283,7 +286,7 @@ func normalizeGeminiGenerationConfigResponseSchemaDocAt(doc *ojson.Doc, prefix s
 			oldPath := container + "." + schemaKey
 			if schema := doc.Get(oldPath); schema.Exists() {
 				targetPath := container + ".responseSchema"
-				if !doc.Get(targetPath).Exists() {
+				if !doc.Get(targetPath).Exists() && !doc.Get(container+".response_schema").Exists() {
 					_ = doc.SetRaw(targetPath, schema.Raw)
 				}
 				_ = doc.Delete(oldPath)
@@ -687,6 +690,7 @@ var antigravityClaudeGeminiThoughtSignaturePaths = [][]string{
 	{"function_response", "thoughtSignature"},
 	{"function_response", "thought_signature"},
 	{"extra_content", "google", "thought_signature"},
+	{"extra_content", "google", "thoughtSignature"},
 }
 
 type antigravityClaudeGeminiRawSignatureScan struct {
@@ -806,17 +810,39 @@ func hasKeyAtPath(value map[string]any, path ...string) bool {
 }
 
 func antigravityClaudeGeminiPartThoughtSignature(part map[string]any) (string, bool) {
+	fallback := ""
+	hasFallback := false
 	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
 		if value, ok := stringAtPath(part, path...); ok {
-			return value, true
+			if strings.TrimSpace(value) != "" {
+				return value, true
+			}
+			if !hasFallback {
+				fallback = value
+				hasFallback = true
+			}
 		}
 	}
-	return "", false
+	return fallback, hasFallback
 }
 
 func deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part map[string]any) {
 	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
 		deleteAtPath(part, path...)
+	}
+	pruneEmptyExtraContentGoogle(part)
+}
+
+func pruneEmptyExtraContentGoogle(part map[string]any) {
+	extraContent, ok := part["extra_content"].(map[string]any)
+	if !ok {
+		return
+	}
+	if google, okGoogle := extraContent["google"].(map[string]any); okGoogle && len(google) == 0 {
+		delete(extraContent, "google")
+	}
+	if len(extraContent) == 0 {
+		delete(part, "extra_content")
 	}
 }
 
@@ -905,7 +931,7 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 	byName := make(map[string][]int, len(collected))
 	var emptyNameIdxs []int
 	for idx, resp := range collected {
-		funcResp := resp.Get("functionResponse")
+		funcResp := translatorcommon.GeminiPartFunctionResponse(resp)
 		if id := funcResp.Get("id").String(); id != "" {
 			byID[id] = append(byID[id], idx)
 		}
@@ -1005,27 +1031,34 @@ func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
 	if data == "" {
 		return nil, false
 	}
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
+	mimeType := antigravityMediaMIMEType(inline)
+	if ValidateAntigravityMediaMIMEType(mimeType) != nil {
+		return nil, false
 	}
-	if mimeType == "" {
-		// Cloud Code Assist ignores inlineData without mimeType.
-		mimeType = "image/png"
+	return AntigravityInlineDataPart(mimeType, data), true
+}
+
+func functionResponseFieldKey(part ojson.Result) string {
+	if part.Get("functionResponse").Exists() {
+		return "functionResponse"
 	}
-	outDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = outDoc.Set("inlineData.mimeType", mimeType)
-	_ = outDoc.Set("inlineData.data", data)
-	return outDoc.Bytes(), true
+	if part.Get("function_response").Exists() {
+		return "function_response"
+	}
+	return ""
 }
 
 func attachInlineDataToFunctionResponse(response ojson.Result, images [][]byte) ojson.Result {
 	if len(images) == 0 {
 		return response
 	}
+	key := functionResponseFieldKey(response)
+	if key == "" {
+		key = "functionResponse"
+	}
 	targetDoc := ojson.NewDocString(response.Raw)
 	for _, img := range images {
-		_ = targetDoc.SetRawBytes("functionResponse.parts.-1", img)
+		_ = targetDoc.SetRawBytes(key+".parts.-1", img)
 	}
 	return util.ParseGJSONBytesNoCopy(targetDoc.Bytes())
 }
@@ -1040,7 +1073,7 @@ func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) ([]ojson.
 	leadingImages := make([][]byte, 0)
 	current := -1
 	parts.ForEach(func(_, part ojson.Result) bool {
-		if part.Get("functionResponse").Exists() {
+		if translatorcommon.GeminiPartFunctionResponse(part).Exists() {
 			responses = append(responses, part)
 			current = len(responses) - 1
 			if len(leadingImages) > 0 {
@@ -1070,16 +1103,21 @@ func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) ([]ojson.
 func parseFunctionResponseRaw(response ojson.Result, fallbackName string) string {
 	if response.IsObject() && ojson.Valid(response.Raw) {
 		raw := response.Raw
-		name := response.Get("functionResponse.name").String()
+		key := functionResponseFieldKey(response)
+		if key == "" {
+			key = "functionResponse"
+		}
+		name := response.Get(key + ".name").String()
 		if strings.TrimSpace(name) == "" && fallbackName != "" {
-			updated, _ := ojson.SetBytes([]byte(raw), "functionResponse.name", fallbackName)
-			raw = string(updated)
+			frDoc := ojson.NewDocString(raw)
+			_ = frDoc.Set(key+".name", fallbackName)
+			raw = frDoc.String()
 		}
 		return raw
 	}
 
 	log.Debugf("parse function response failed, using fallback")
-	funcResp := response.Get("functionResponse")
+	funcResp := translatorcommon.GeminiPartFunctionResponse(response)
 	if funcResp.Exists() {
 		frDoc := ojson.NewDoc([]byte(`{"functionResponse":{"name":"","response":{"result":""}}}`))
 		name := funcResp.Get("name").String()
@@ -1148,13 +1186,9 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 			allContentsAreObjects = false
 			return true
 		}
-		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
-			if part.Get("functionResponse").Exists() {
-				needsGrouping = true
-				return false
-			}
-			return true
-		})
+		if translatorcommon.GeminiPartsHaveFunctionResponse(content.Get("parts")) {
+			needsGrouping = true
+		}
 		return !needsGrouping
 	})
 	if contents.IsArray() && allContentsAreObjects && !needsGrouping {
@@ -1170,10 +1204,31 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 		contentItems = append(contentItems, deferredOtherContents...)
 		deferredOtherContents = nil
 	}
-	appendFunctionResponses := func(responses []ojson.Result, callNames []string) {
+	appendFunctionResponses := func(responses []ojson.Result, group *FunctionCallGroup) {
+		var callNameByID map[string]string
+		for idx, id := range group.CallIDs {
+			if id == "" || idx >= len(group.CallNames) {
+				continue
+			}
+			if callNameByID == nil {
+				callNameByID = make(map[string]string, len(group.CallIDs))
+			}
+			if _, exists := callNameByID[id]; !exists {
+				callNameByID[id] = group.CallNames[idx]
+			}
+		}
 		partItems := make([][]byte, 0, len(responses))
 		for responseIndex, response := range responses {
-			partRaw := parseFunctionResponseRaw(response, callNames[responseIndex])
+			fallbackName := ""
+			if callNameByID != nil {
+				if id := translatorcommon.GeminiPartFunctionResponse(response).Get("id").String(); id != "" {
+					fallbackName = callNameByID[id]
+				}
+			}
+			if fallbackName == "" && responseIndex < len(group.CallNames) {
+				fallbackName = group.CallNames[responseIndex]
+			}
+			partRaw := parseFunctionResponseRaw(response, fallbackName)
 			if partRaw != "" {
 				partItems = append(partItems, []byte(partRaw))
 			}
@@ -1210,7 +1265,7 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 				var groupResponses []ojson.Result
 				groupResponses, collectedResponses = selectGroupResponses(collectedResponses, group)
 
-				appendFunctionResponses(groupResponses, group.CallNames)
+				appendFunctionResponses(groupResponses, group)
 			}
 			if len(pendingGroups) == 0 {
 				// Any remaining responses in this turn have no preceding functionCall group
@@ -1233,14 +1288,14 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 			return true // Skip adding the original content; responses are merged and other parts preserved.
 		}
 
-		// If this is a model with function calls, create a new group
-		if role == "model" {
+		// If this is a model turn (or an untagged/non-user turn carrying function calls), create a new group
+		if role == "model" || (role != "user" && translatorcommon.GeminiPartsHaveFunctionCall(parts)) {
 			var callIDs []string
 			var callNames []string
 			parts.ForEach(func(_, part ojson.Result) bool {
-				if part.Get("functionCall").Exists() {
-					callIDs = append(callIDs, part.Get("functionCall.id").String())
-					callNames = append(callNames, part.Get("functionCall.name").String())
+				if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
+					callIDs = append(callIDs, fc.Get("id").String())
+					callNames = append(callNames, fc.Get("name").String())
 				}
 				return true
 			})
@@ -1287,10 +1342,10 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 	// Handle any remaining pending groups with remaining responses
 	for _, group := range pendingGroups {
 		if len(collectedResponses) >= group.ResponsesNeeded {
-			groupResponses := collectedResponses[:group.ResponsesNeeded]
-			collectedResponses = collectedResponses[group.ResponsesNeeded:]
+			groupResponses, remaining := selectGroupResponses(collectedResponses, group)
+			collectedResponses = remaining
 
-			appendFunctionResponses(groupResponses, group.CallNames)
+			appendFunctionResponses(groupResponses, group)
 		}
 	}
 	flushDeferredOtherContents()

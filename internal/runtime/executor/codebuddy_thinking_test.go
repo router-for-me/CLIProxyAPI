@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -55,8 +55,9 @@ func TestCodeBuddyClaudeThinkingScopeAndPayloadRules(t *testing.T) {
 				}
 				exec := NewCodeBuddyExecutor(cfg)
 				auth := &cliproxyauth.Auth{Attributes: map[string]string{"base_url": server.URL}, Metadata: map[string]any{"access_token": "test-token"}}
-				req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(payload)}
-				req.Payload, _ = ojson.SetBytes(req.Payload, "stream", streaming)
+				doc := ojson.NewDocString(payload)
+				_ = doc.Set("stream", streaming)
+				req := cliproxyexecutor.Request{Model: tc.model, Payload: doc.Bytes()}
 				opts := cliproxyexecutor.Options{SourceFormat: tc.format, OriginalRequest: req.Payload, Stream: streaming}
 				if streaming {
 					result, errStream := exec.ExecuteStream(context.Background(), auth, req, opts)
@@ -121,10 +122,10 @@ func TestCodeBuddyClaudeThinkingToolRoundTrip(t *testing.T) {
 			defer server.Close()
 			exec := NewCodeBuddyExecutor(&config.Config{})
 			auth := &cliproxyauth.Auth{Attributes: map[string]string{"base_url": server.URL}, Metadata: map[string]any{"access_token": "test-token"}}
-			payload := []byte(`{"model":"deepseek-v4.1-flash","max_tokens":128,"messages":[{"role":"user","content":"Read a.txt and b.txt, then check their sum."}],"tools":[{"name":"Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"Bash","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}]}`)
+			payload := ojson.NewDocString(`{"model":"deepseek-v4.1-flash","max_tokens":128,"messages":[{"role":"user","content":"Read a.txt and b.txt, then check their sum."}],"tools":[{"name":"Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"Bash","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}]}`)
+			_ = payload.Set("stream", streaming)
 			for index := range frames {
-				payload, _ = ojson.SetBytes(payload, "stream", streaming)
-				req := cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: payload}
+				req := cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: payload.Bytes()}
 				response := codeBuddyClaudeThinkingTestTurn(t, exec, auth, req, streaming)
 				body := <-bodies
 				assistants := ojson.GetBytes(body, `messages.#(role=="assistant")#`).Array()
@@ -154,7 +155,7 @@ func TestCodeBuddyClaudeThinkingToolRoundTrip(t *testing.T) {
 				if response.Get("stop_reason").String() != "tool_use" {
 					t.Fatalf("turn %d did not request tools: %s", index, response.Raw)
 				}
-				payload, _ = ojson.SetRawBytes(payload, "messages.-1", []byte(`{"role":"assistant","content":`+response.Get("content").Raw+`}`))
+				_ = payload.SetRaw("messages.-1", `{"role":"assistant","content":`+response.Get("content").Raw+`}`)
 				var results []map[string]any
 				for _, tool := range response.Get(`content.#(type=="tool_use")#`).Array() {
 					wantInput := map[string]string{"read-a": "a.txt", "read-b": "b.txt", "run-test": "echo 3"}[tool.Get("id").String()]
@@ -172,7 +173,7 @@ func TestCodeBuddyClaudeThinkingToolRoundTrip(t *testing.T) {
 					t.Fatalf("turn %d returned %d tools, want %d", index, len(results), wantTools)
 				}
 				resultJSON, _ := json.Marshal(map[string]any{"role": "user", "content": results})
-				payload, _ = ojson.SetRawBytes(payload, "messages.-1", resultJSON)
+				_ = payload.SetRawBytes("messages.-1", resultJSON)
 			}
 		})
 	}
@@ -192,32 +193,32 @@ func codeBuddyClaudeThinkingTestTurn(t *testing.T, exec *CodeBuddyExecutor, auth
 	if errStream != nil {
 		t.Fatal(errStream)
 	}
-	accumulator := newKimiThinkingReplayStreamAccumulator()
-	response := []byte(`{}`)
+	var accumulator helps.ClaudeContentStream
+	response := ojson.NewDocString(`{}`)
 	for chunk := range result.Chunks {
 		if chunk.Err != nil {
 			t.Fatal(chunk.Err)
 		}
-		accumulator.observe(chunk.Payload)
+		accumulator.ObserveSSE(chunk.Payload)
 		for _, line := range strings.Split(string(chunk.Payload), "\n") {
 			if !strings.HasPrefix(line, "data: ") {
 				continue
 			}
 			event := ojson.Parse(strings.TrimPrefix(line, "data: "))
 			if event.Get("type").String() == "message_delta" {
-				response, _ = ojson.SetBytes(response, "stop_reason", event.Get("delta.stop_reason").String())
+				_ = response.Set("stop_reason", event.Get("delta.stop_reason").String())
 				if usage := event.Get("usage"); usage.Exists() {
-					response, _ = ojson.SetRawBytes(response, "usage", []byte(usage.Raw))
+					_ = response.SetRaw("usage", usage.Raw)
 				}
 			}
 		}
 	}
-	content, complete := accumulator.content()
+	content, complete := accumulator.Content()
 	if !complete {
 		t.Fatal("Claude stream did not complete its content blocks")
 	}
-	response, _ = ojson.SetRawBytes(response, "content", content)
-	return ojson.ParseBytes(response)
+	_ = response.SetRawBytes("content", content)
+	return ojson.ParseBytes(response.Bytes())
 }
 
 func TestCodeBuddyClaudeThinkingCountTokens(t *testing.T) {

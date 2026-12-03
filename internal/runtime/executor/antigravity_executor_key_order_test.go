@@ -31,7 +31,7 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 	}`
 	const overrideContents = `[
 		{"parts":[{"text":"first  line\nsecond\tline"},{"text":"second"}],"role":"user"},
-		{"parts":[{"x-part-z":1,"thoughtSignature":"signature","x-part-a":2,
+		{"parts":[{"x-part-z":1,"thoughtSignature":"skip_thought_signature_validator","x-part-a":2,
 			"functionCall":{"args":{"z":900719925474099312345,"a":[{"y":-0,"x":"\u003c\/\\\""},1.200e+03]},"name":"tool","id":"call"}}],"role":"model"},
 		{"parts":[{"functionResponse":{"response":{"z":0,"a":{"z":2,"a":1}},"name":"tool","id":"call"}}],"role":"user"}
 	]`
@@ -192,11 +192,12 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 
 func assertAntigravityOrderedAgentBody(t *testing.T, body ojson.Result, expectsToolConfig bool) {
 	t.Helper()
-	assertAntigravityKeyOrder(t, body, "", "project", "requestId", "request", "model", "userAgent", "requestType", "x-root-z", "enabledCreditTypes", "x-root-a")
-	requestKeys := []string{"contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId", "x-request-z", "x-request-a"}
+	assertAntigravityKeyOrder(t, body, "", "project", "requestId", "request", "model", "userAgent", "requestType", "enabledCreditTypes", "x-root-z", "x-root-a")
+	requestKeys := []string{"contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"}
 	if expectsToolConfig {
 		requestKeys = append(requestKeys, "toolConfig")
 	}
+	requestKeys = append(requestKeys, "x-request-z", "x-request-a")
 	assertAntigravityKeyOrder(t, body, "request", requestKeys...)
 	assertAntigravityKeyOrder(t, body, "request.labels", "cascade_id", "last_step_index", "model_enum", "request_id", "root_cascade_id", "trajectory_id", "used_claude", "used_claude_conservative", "used_non_gemini_model", "x-label-z", "x-label-a")
 	assertAntigravityKeyOrder(t, body, "request.systemInstruction", "role", "parts")

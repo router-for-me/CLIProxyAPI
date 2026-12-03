@@ -411,7 +411,7 @@ func (m *Manager) isCodexAttemptFailure(err error, attempted map[string]struct{}
 }
 
 func isPreAdmissionContinuityError(err error) bool {
-	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) {
+	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) || IsExplicitSchedulerRejection(err) {
 		return false
 	}
 	if isSchedulerRejectError(err) {
@@ -737,7 +737,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 				continue
 			}
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allows(candidate, model) {
 			continue
 		}
 		if weightedSelection && authWeight(candidate) <= 0 {

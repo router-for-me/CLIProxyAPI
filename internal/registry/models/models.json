@@ -535,6 +535,13 @@
       }
     },
     {
+      "id": "gpt-6-luna-decisions",
+      "object": "model",
+      "owned_by": "copilot",
+      "type": "copilot",
+      "display_name": "GPT-6 Luna Decisions"
+    },
+    {
       "id": "gpt-6-sol",
       "object": "model",
       "owned_by": "copilot",

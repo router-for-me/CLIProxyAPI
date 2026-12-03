@@ -3,6 +3,7 @@ package chat_completions
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -408,18 +409,30 @@ func TestConvertClaudeResponseToOpenAI_StreamToolCallIndexIsZeroBased(t *testing
 	}
 	var streamedCalls []toolCallInfo
 
+	// Merge opening and argument delta chunks by tool call index, matching OpenAI client behavior.
 	for _, ev := range events {
 		chunks := ConvertClaudeResponseToOpenAI(ctx, "claude-opus-4-6", nil, nil, ev, &param)
 		for _, chunk := range chunks {
 			tc := ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0")
-			if tc.Exists() {
+			if !tc.Exists() {
+				continue
+			}
+			idx := tc.Get("index").Int()
+			if id := tc.Get("id").String(); id != "" {
 				streamedCalls = append(streamedCalls, toolCallInfo{
-					Index:     tc.Get("index").Int(),
-					ID:        tc.Get("id").String(),
-					Name:      tc.Get("function.name").String(),
-					Arguments: tc.Get("function.arguments").String(),
+					Index: idx,
+					ID:    id,
+					Name:  tc.Get("function.name").String(),
 				})
 			}
+			if len(streamedCalls) == 0 {
+				t.Fatalf("received argument delta before opening tool call chunk: %s", chunk)
+			}
+			last := &streamedCalls[len(streamedCalls)-1]
+			if last.Index != idx {
+				t.Fatalf("argument delta index = %d, want %d", idx, last.Index)
+			}
+			last.Arguments += tc.Get("function.arguments").String()
 		}
 	}
 
@@ -786,5 +799,222 @@ func TestConvertClaudeResponseToOpenAI_MultiHopFallbackAndStickyDefault(t *testi
 	stickyChunks := ConvertClaudeResponseToOpenAI(ctx, "claude-opus-5-5", nil, translatedDefaultReq, stickyStart, &stickyParam)
 	if len(stickyChunks) != 1 || ojson.GetBytesNoCopy(stickyChunks[0], "choices.0.delta.fallback.to.model").String() != "claude-opus-4-8" {
 		t.Fatalf("sticky default Chat start chunk = %s, want delta.fallback.to.model=claude-opus-4-8", string(stickyChunks[0]))
+	}
+}
+
+func TestConvertClaudeResponseToOpenAI_RestoresSanitizedToolNames(t *testing.T) {
+	ctx := context.Background()
+	longName := "mcp_server_namespace_" + strings.Repeat("longtoolname", 5)
+	sanitizedLongName := longName[:64]
+	originalReq := []byte(`{"model":"claude-sonnet-4-6","tools":[{"type":"function","function":{"name":"mcp.github.search_code","parameters":{"type":"object"}}},{"type":"function","function":{"name":"` + longName + `","parameters":{"type":"object"}}}]}`)
+
+	events := [][]byte{
+		[]byte(`data: {"type":"message_start","message":{"id":"msg_tool_restore","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}`),
+		[]byte(`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"mcp_github_search_code","input":{}}}`),
+		[]byte(`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"abc\"}"}}`),
+		[]byte(`data: {"type":"content_block_stop","index":0}`),
+		[]byte(`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_2","name":"` + sanitizedLongName + `","input":{}}}`),
+		[]byte(`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`),
+		[]byte(`data: {"type":"content_block_stop","index":1}`),
+		[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15}}`),
+		[]byte(`data: {"type":"message_stop"}`),
+	}
+
+	var param any
+	var streamNames []string
+	for _, ev := range events {
+		for _, chunk := range ConvertClaudeResponseToOpenAI(ctx, "claude-sonnet-4-6", originalReq, nil, ev, &param) {
+			if name := ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0.function.name"); name.Exists() {
+				streamNames = append(streamNames, name.String())
+			}
+		}
+	}
+	if len(streamNames) != 2 || streamNames[0] != "mcp.github.search_code" || streamNames[1] != longName {
+		t.Fatalf("stream restored tool names = %v, want [mcp.github.search_code %s]", streamNames, longName)
+	}
+
+	sseRaw := bytes.Join(events, []byte("\n"))
+	nonStreamOut := ConvertClaudeResponseToOpenAINonStream(ctx, "claude-sonnet-4-6", originalReq, nil, sseRaw, nil)
+	if got := ojson.GetBytesNoCopy(nonStreamOut, "choices.0.message.tool_calls.0.function.name").String(); got != "mcp.github.search_code" {
+		t.Fatalf("non-stream SSE tool_calls[0].function.name = %q, want mcp.github.search_code; output=%s", got, nonStreamOut)
+	}
+	if got := ojson.GetBytesNoCopy(nonStreamOut, "choices.0.message.tool_calls.1.function.name").String(); got != longName {
+		t.Fatalf("non-stream SSE tool_calls[1].function.name = %q, want %q; output=%s", got, longName, nonStreamOut)
+	}
+
+	nativeRaw := []byte(`{"id":"msg_tool_restore_native","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_1","name":"mcp_github_search_code","input":{"q":"abc"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}`)
+	nativeOut := ConvertClaudeResponseToOpenAINonStream(ctx, "claude-sonnet-4-6", originalReq, nil, nativeRaw, nil)
+	if got := ojson.GetBytesNoCopy(nativeOut, "choices.0.message.tool_calls.0.function.name").String(); got != "mcp.github.search_code" {
+		t.Fatalf("non-stream native tool_calls[0].function.name = %q, want mcp.github.search_code; output=%s", got, nativeOut)
+	}
+
+	t.Run("ignores tools without explicit function type", func(t *testing.T) {
+		reqWithUntyped := []byte(`{"model":"claude-sonnet-4-6","tools":[{"function":{"name":"mcp.search","parameters":{"type":"object"}}},{"type":"function","function":{"name":"mcp_search","parameters":{"type":"object"}}}]}`)
+		untypedEvents := [][]byte{
+			[]byte(`data: {"type":"message_start","message":{"id":"msg_untyped","model":"claude-sonnet-4-6","usage":{"input_tokens":5,"output_tokens":0}}}`),
+			[]byte(`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_u1","name":"mcp_search","input":{}}}`),
+			[]byte(`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`),
+			[]byte(`data: {"type":"content_block_stop","index":0}`),
+			[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}`),
+			[]byte(`data: {"type":"message_stop"}`),
+		}
+		var untypedParam any
+		var gotStreamName string
+		for _, ev := range untypedEvents {
+			for _, chunk := range ConvertClaudeResponseToOpenAI(ctx, "claude-sonnet-4-6", reqWithUntyped, nil, ev, &untypedParam) {
+				if name := ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0.function.name"); name.Exists() {
+					gotStreamName = name.String()
+				}
+			}
+		}
+		if gotStreamName != "mcp_search" {
+			t.Fatalf("stream tool name = %q, want mcp_search", gotStreamName)
+		}
+		gotNonStream := ConvertClaudeResponseToOpenAINonStream(ctx, "claude-sonnet-4-6", reqWithUntyped, nil, bytes.Join(untypedEvents, []byte("\n")), nil)
+		if got := ojson.GetBytesNoCopy(gotNonStream, "choices.0.message.tool_calls.0.function.name").String(); got != "mcp_search" {
+			t.Fatalf("non-stream tool name = %q, want mcp_search; output=%s", got, gotNonStream)
+		}
+	})
+}
+
+func TestConvertClaudeResponseToOpenAINonStream_HandlesErrorEvents(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		input []byte
+	}{
+		{
+			name:  "single SSE error event",
+			input: []byte(`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`),
+		},
+		{
+			name: "mid-stream SSE error event",
+			input: []byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-6\"}}\n" +
+				"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n"),
+		},
+		{
+			name:  "native JSON error payload",
+			input: []byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := ConvertClaudeResponseToOpenAINonStream(ctx, "claude-sonnet-4-6", nil, nil, tc.input, nil)
+			if got := ojson.GetBytesNoCopy(out, "error.message").String(); got != "Overloaded" {
+				t.Fatalf("error.message = %q, want Overloaded; output=%s", got, out)
+			}
+			if got := ojson.GetBytesNoCopy(out, "error.type").String(); got != "overloaded_error" {
+				t.Fatalf("error.type = %q, want overloaded_error; output=%s", got, out)
+			}
+			if ojson.GetBytesNoCopy(out, "choices").Exists() {
+				t.Fatalf("error response must not contain fabricated choices; output=%s", out)
+			}
+		})
+	}
+}
+
+func TestConvertClaudeResponseToOpenAI_StreamsToolArgumentsIncrementally(t *testing.T) {
+	ctx := context.Background()
+	var param any
+	convert := func(ev string) [][]byte {
+		return ConvertClaudeResponseToOpenAI(ctx, "claude-sonnet-5-5", nil, nil, []byte("data: "+ev), &param)
+	}
+
+	convert(`{"type":"message_start","message":{"id":"msg_inc","model":"claude-sonnet-5-5","usage":{"input_tokens":5,"output_tokens":0}}}`)
+
+	open := convert(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_inc","name":"write_file","input":{}}}`)
+	if len(open) != 1 {
+		t.Fatalf("content_block_start chunks = %d, want 1", len(open))
+	}
+	head := ojson.GetBytesNoCopy(open[0], "choices.0.delta.tool_calls.0")
+	if head.Get("index").Int() != 0 || head.Get("id").String() != "toolu_inc" || head.Get("type").String() != "function" || head.Get("function.name").String() != "write_file" {
+		t.Fatalf("opening tool call chunk = %s", open[0])
+	}
+	if args := head.Get("function.arguments"); !args.Exists() || args.String() != "" {
+		t.Fatalf("opening chunk arguments = %q (exists=%v), want empty string: %s", args.String(), args.Exists(), open[0])
+	}
+
+	if out := convert(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`); len(out) != 0 {
+		t.Fatalf("empty partial_json produced %d chunks, want 0", len(out))
+	}
+
+	fragments := []string{`{"path": "/tmp/a`, `.txt", "content": "a < b && c > 0\n`, `line two"}`}
+	var got strings.Builder
+	for _, fragment := range fragments {
+		ev := ojson.NewDoc([]byte(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`))
+		_ = ev.Set("delta.partial_json", fragment)
+		out := convert(ev.String())
+		if len(out) != 1 {
+			t.Fatalf("fragment %q produced %d chunks, want 1", fragment, len(out))
+		}
+		tc := ojson.GetBytesNoCopy(out[0], "choices.0.delta.tool_calls.0")
+		if tc.Get("index").Int() != 0 || tc.Get("id").Exists() || tc.Get("type").Exists() || tc.Get("function.name").Exists() {
+			t.Fatalf("argument delta chunk carries unexpected fields: %s", out[0])
+		}
+		if arg := tc.Get("function.arguments").String(); arg != fragment {
+			t.Fatalf("argument delta = %q, want %q", arg, fragment)
+		}
+		got.WriteString(tc.Get("function.arguments").String())
+	}
+	if want := strings.Join(fragments, ""); got.String() != want {
+		t.Fatalf("joined arguments = %q, want %q", got.String(), want)
+	}
+
+	if out := convert(`{"type":"content_block_stop","index":0}`); len(out) != 0 {
+		t.Fatalf("content_block_stop after streamed arguments produced %d chunks, want 0", len(out))
+	}
+}
+
+func TestConvertClaudeResponseToOpenAI_StreamToolCallWithoutArgumentsGetsEmptyObject(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		events []string
+	}{
+		{
+			name: "empty partial_json delta before stop",
+			events: []string{
+				`{"type":"message_start","message":{"id":"msg_noargs1","model":"claude-sonnet-5-5","usage":{"input_tokens":5,"output_tokens":0}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_noargs1","name":"list_files","input":{}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+		},
+		{
+			name: "no input_json_delta before stop",
+			events: []string{
+				`{"type":"message_start","message":{"id":"msg_noargs2","model":"claude-sonnet-5-5","usage":{"input_tokens":5,"output_tokens":0}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_noargs2","name":"list_files","input":{}}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var param any
+			var toolChunks [][]byte
+			for _, ev := range tc.events {
+				for _, chunk := range ConvertClaudeResponseToOpenAI(ctx, "claude-sonnet-5-5", nil, nil, []byte("data: "+ev), &param) {
+					if ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0").Exists() {
+						toolChunks = append(toolChunks, chunk)
+					}
+				}
+			}
+			if len(toolChunks) != 2 {
+				t.Fatalf("tool_calls chunks = %d, want 2 (opening + fallback {})", len(toolChunks))
+			}
+			var args strings.Builder
+			for _, chunk := range toolChunks {
+				args.WriteString(ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0.function.arguments").String())
+			}
+			if args.String() != "{}" {
+				t.Fatalf("arguments = %q, want {}", args.String())
+			}
+			stopTC := ojson.GetBytesNoCopy(toolChunks[1], "choices.0.delta.tool_calls.0")
+			if stopTC.Get("index").Int() != 0 || stopTC.Get("id").Exists() || stopTC.Get("type").Exists() || stopTC.Get("function.name").Exists() {
+				t.Fatalf("fallback {} chunk carries unexpected fields: %s", toolChunks[1])
+			}
+		})
 	}
 }

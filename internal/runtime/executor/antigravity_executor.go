@@ -19,6 +19,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -57,6 +58,9 @@ type AntigravityExecutor struct {
 	matcherMu     sync.RWMutex
 	lastWordsKey  string
 	cachedMatcher *helps.SensitiveWordMatcher
+
+	// unaryMaxResponseBytes overrides antigravityUnaryMaxResponseBytes when > 0 (used in tests).
+	unaryMaxResponseBytes int64
 }
 
 // NewAntigravityExecutor creates a new Antigravity executor instance.
@@ -296,6 +300,9 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	}
 
 	clone := base.Clone()
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	clone.Protocols = &protocols
 	clone.ForceAttemptHTTP2 = false
 	// Wipe TLSNextProto to prevent implicit HTTP/2 upgrade.
 	clone.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
@@ -489,11 +496,15 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 	// The refresh token is preferred over the access token because it stays stable
 	// across access-token rotation. Refresh requests also run before any access token
 	// exists, so this keeps their connection in the same credential pool.
-	if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")); refresh != "" {
-		return antigravityCredentialScope("refresh:", refresh)
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, key)); refresh != "" {
+			return antigravityCredentialScope("refresh:", refresh)
+		}
 	}
-	if access := strings.TrimSpace(metaStringValue(auth.Metadata, "access_token")); access != "" {
-		return antigravityCredentialScope("token:", access)
+	for _, key := range []string{"access_token", "accessToken"} {
+		if access := strings.TrimSpace(metaStringValue(auth.Metadata, key)); access != "" {
+			return antigravityCredentialScope("token:", access)
+		}
 	}
 	return ""
 }
@@ -504,6 +515,39 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 func antigravityCredentialScope(prefix, secret string) string {
 	digest := sha256.Sum256([]byte(secret))
 	return prefix + hex.EncodeToString(digest[:8])
+}
+
+// NewAntigravityProbeClient returns a borrowed, credential-scoped discovery client.
+// A nil result leaves discovery on its original isolated transport.
+func NewAntigravityProbeClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) *http.Client {
+	if cfg == nil || auth == nil || strings.TrimSpace(auth.ID) == "" || !cfg.Antigravity.ConnectionPool.ShareWithProbes || resolveAntigravityPoolSettings(cfg).shortMode {
+		return nil
+	}
+	// Preserve the inference transport provider, but never an execution-scoped proxy override.
+	ctx = cliproxyexecutor.WithoutRequestProxyURL(ctx)
+	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" && antigravityProxiedHTTP11Transport(auth, proxyURL, cfg) == nil {
+		return nil
+	}
+	return newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
+}
+
+// newAntigravityTurnClient owns only the optional turn-local pool. Borrowed pools
+// and caller-provided custom round trippers are never closed by this request.
+func newAntigravityTurnClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
+	client := newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
+	cleanup := func() {}
+	if cfg != nil && cfg.Antigravity.ConnectionPool.ReuseWithinTurn && resolveAntigravityPoolSettings(cfg).shortMode {
+		if base, ok := client.Transport.(*http.Transport); ok && base != nil && !base.DisableKeepAlives {
+			tr := base.Clone()
+			tr.MaxIdleConnsPerHost = 1
+			client.Transport = tr
+			cleanup = tr.CloseIdleConnections
+		}
+	}
+	if cfg != nil && cfg.Antigravity.GzipRequestMinBytes != nil && *cfg.Antigravity.GzipRequestMinBytes >= 0 {
+		client.Transport = helps.AntigravityGzipTransport{Base: client.Transport, MinBytes: *cfg.Antigravity.GzipRequestMinBytes}
+	}
+	return httptransport.Decorate(ctx, client), cleanup
 }
 
 // newAntigravityHTTPClient creates an HTTP client specifically for Antigravity,
@@ -572,6 +616,48 @@ func sanitizeAntigravityGeminiRequestSignatures(modelName string, rawJSON []byte
 	return normalizeAntigravityGeminiFunctionResponseRoles(rawJSON)
 }
 
+func isAntigravityCrossAccountFailover(opts cliproxyexecutor.Options, req cliproxyexecutor.Request) bool {
+	if opts.Metadata != nil {
+		if flag, ok := opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); ok && flag {
+			return true
+		}
+	}
+	if req.Metadata != nil {
+		if flag, ok := req.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); ok && flag {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravitySignatureOwnershipScope(auth *cliproxyauth.Auth) string {
+	return antigravitySignatureCacheScope(auth)
+}
+
+func recordAntigravityResponseThoughtSignatures(ctx context.Context, auth *cliproxyauth.Auth, payload []byte) {
+	helps.RecordAntigravityResponseThoughtSignaturesForScope(ctx, antigravitySignatureOwnershipScope(auth), payload)
+}
+
+func validateAntigravityRequestSignatureOwnership(ctx context.Context, doc *ojson.Doc) error {
+	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+		if errContext := ctx.Err(); errContext != nil {
+			return errContext
+		}
+		return statusErr{code: http.StatusBadRequest, msg: "Antigravity thought signature ownership could not be verified", requestScoped: true, requestStop: true}
+	}
+	return nil
+}
+
+func scrubAntigravityThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, auth *cliproxyauth.Auth, modelName string, opts cliproxyexecutor.Options, req cliproxyexecutor.Request) {
+	helps.ScrubForeignAntigravityThoughtSignaturesForScopeDoc(
+		ctx,
+		doc,
+		antigravitySignatureOwnershipScope(auth),
+		modelName,
+		isAntigravityCrossAccountFailover(opts, req),
+	)
+}
+
 func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.Doc) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return
@@ -584,14 +670,14 @@ func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.
 // after every contents rewrite, including reasoning replay. Claude targets are
 // left unchanged because the adapter rejects empty text parts.
 func ensureAntigravityGeminiLeadingUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if helps.IsAntigravityAnthropicModel(modelName) {
 		return payload
 	}
 	return helps.EnsureGeminiLeadingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiLeadingUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") {
+	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) {
 		return false
 	}
 	return helps.EnsureGeminiLeadingUserContentDoc(doc, "request.contents")
@@ -601,14 +687,14 @@ func ensureAntigravityGeminiLeadingUserContentDoc(modelName string, doc *ojson.D
 // if the final turn is a model turn. Claude targets are left unchanged because
 // the adapter rejects empty text parts.
 func ensureAntigravityGeminiTrailingUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if helps.IsAntigravityAnthropicModel(modelName) {
 		return payload
 	}
 	return helps.EnsureGeminiTrailingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") {
+	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) {
 		return false
 	}
 	return helps.EnsureGeminiTrailingUserContentDoc(doc, "request.contents")
@@ -619,7 +705,7 @@ func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.
 // so the request does not rely only on a synthetic empty user turn (#6530).
 // Claude targets are left unchanged.
 func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenBytes(payload) {
 		return payload
 	}
 	payload = helps.DropGeminiTrailingThoughtOnlyContent(payload, "request.contents")
@@ -627,7 +713,7 @@ func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte
 }
 
 func ensureAntigravityGeminiBoundaryUserContentDoc(modelName string, doc *ojson.Doc) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "claude") {
+	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenDoc(doc) {
 		return false
 	}
 	changed := helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "request.contents")
@@ -1004,11 +1090,11 @@ func shouldResolveAntigravityWebSearchGroundingURLs(from sdktranslator.Format, o
 	}
 }
 
-func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, originalRequestRawJSON, requestRawJSON, responseRawJSON []byte) []byte {
+func (e *AntigravityExecutor) resolveWebSearchGroundingURLs(ctx context.Context, auth *cliproxyauth.Auth, baseURL, accessToken string, from sdktranslator.Format, originalRequestRawJSON, requestRawJSON, responseRawJSON []byte) []byte {
 	if !shouldResolveAntigravityWebSearchGroundingURLs(from, originalRequestRawJSON, requestRawJSON) {
 		return responseRawJSON
 	}
-	return helps.ResolveAntigravityGroundingURLs(ctx, e.cfg, auth, responseRawJSON)
+	return helps.ResolveAntigravityGroundingURLsWithToken(ctx, e.cfg, auth, baseURL, accessToken, responseRawJSON)
 }
 
 func countClaudeThinkingBlocks(rawJSON []byte) int {
@@ -1100,7 +1186,8 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpReq.Close = false
 
 	// --- Whitelist: save only the headers we need from the original request ---
-	contentType := httpReq.Header.Get("Content-Type")
+	origHeaders := httpReq.Header
+	contentType := origHeaders.Get("Content-Type")
 
 	// Wipe ALL incoming headers without mutating the caller's header map or panicking on nil Header.
 	httpReq.Header = make(http.Header)
@@ -1109,6 +1196,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)
 	}
+	helps.ForwardAntigravityNativeHeaders(httpReq.Header, origHeaders)
 
 	// Inject Authorization: Bearer <token> and adopt any refreshed/newer auth snapshot.
 	effectiveAuth, errPrepare := e.prepareRequestWithAuth(httpReq, auth)
@@ -1120,7 +1208,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	}
 
 	// Content-Length is managed automatically by Go's http.Client from the Body
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 
 	if httpReq.URL != nil {
 		if host := strings.TrimSpace(httpReq.URL.Host); host != "" {
@@ -1132,9 +1220,18 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	if httpReq.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), httpReq.URL.String()) {
+		httpReq.Header.Del("X-Goog-User-Project")
+	}
+	antigravity.StripLocalAntigravityProjectHeader(httpReq.Header)
 
-	httpClient := helps.WithAntigravityHTTPClientTrace(newAntigravityHTTPClient(ctx, e.cfg, auth, 0), auth, "http_request")
+	httpClient := newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), e.cfg, auth, 0)
+	if e.cfg != nil && e.cfg.Antigravity.GzipRequestMinBytes != nil && *e.cfg.Antigravity.GzipRequestMinBytes >= 0 {
+		httpClient.Transport = helps.AntigravityGzipTransport{Base: httpClient.Transport, MinBytes: *e.cfg.Antigravity.GzipRequestMinBytes}
+	}
+	httpClient = helps.WithAntigravityHTTPClientTrace(httptransport.Decorate(ctx, httpClient), auth, "http_request")
 	installAntigravityHTTPRequestRedirectPolicy(httpClient, attrs)
+	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 	return httpClient.Do(httpReq)
 }
 
