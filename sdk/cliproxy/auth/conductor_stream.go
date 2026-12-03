@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
@@ -229,13 +230,39 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
 	go func() {
+		var failed bool
+		var sawCompleted bool
+		var sawIncomplete bool
+		var recordedSuccess bool
+		recordSuccess := func() {
+			if failed || recordedSuccess {
+				return
+			}
+			recordedSuccess = true
+			recordCtx := ctx
+			if recordCtx != nil && recordCtx.Err() != nil {
+				recordCtx = context.WithoutCancel(recordCtx)
+			}
+			m.recordExecutionResult(recordCtx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
+		}
+		defer func() {
+			if failed || recordedSuccess || ctx == nil || !sawCompleted {
+				return
+			}
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
+			// Reconcile early post-terminal cancellation (when downstream acknowledged
+			// delivery with nil after response.completed) so credential success accounting
+			// and CompletedResponse-gated quota recovery still run.
+			if deliveryErr, tracked := coreusage.WaitStreamDelivery(ctx); tracked && deliveryErr == nil {
+				recordSuccess()
+			}
+		}()
 		defer close(out)
 		if cancelAttempt != nil {
 			defer cancelAttempt()
 		}
-		var failed bool
-		var sawCompleted bool
-		var sawIncomplete bool
 		forward := true
 		var rewriter *StreamRewriter
 		if aliasResult.ForceMapping && strings.TrimSpace(aliasResult.OriginalAlias) != "" {
@@ -390,7 +417,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 			}
 		}
 		if !failed && (ctx == nil || ctx.Err() == nil) {
-			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
+			recordSuccess()
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}
