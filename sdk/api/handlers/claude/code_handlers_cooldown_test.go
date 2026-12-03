@@ -26,11 +26,11 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 		name       string
 		duration   time.Duration
 		header     string
-		resetAfter string
+		retryAfter string
 	}{
-		{name: "reported delay", duration: 8250 * time.Second, header: "8250", resetAfter: "2h17m30s"},
-		{name: "round up fractional second", duration: 60*time.Second + 100*time.Millisecond, header: "61", resetAfter: "1m1s"},
-		{name: "largest duration", duration: time.Duration(1<<63 - 1), header: "9223372037", resetAfter: "9223372037s"},
+		{name: "reported delay", duration: 8250 * time.Second, header: "8250", retryAfter: "2h17m30s"},
+		{name: "round up fractional second", duration: 60*time.Second + 100*time.Millisecond, header: "61", retryAfter: "1m1s"},
+		{name: "largest duration", duration: time.Duration(1<<63 - 1), header: "9223372037", retryAfter: "9223372037s"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
@@ -52,8 +52,8 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", got)
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "reset after "+tt.resetAfter) {
-				t.Fatalf("error.message = %q, want cooldown message with reset after %s", message, tt.resetAfter)
+			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "retry after "+tt.retryAfter) {
+				t.Fatalf("error.message = %q, want cooldown message with retry after %s", message, tt.retryAfter)
 			}
 		})
 	}
@@ -85,8 +85,8 @@ func TestClaudeCooldownMessageInCommittedStream(t *testing.T) {
 	}
 	_, event, _ := strings.Cut(body, "event: error\ndata: ")
 	message := ojson.Get(strings.TrimSpace(event), "error.message").String()
-	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "reset after 2h17m30s") {
-		t.Fatalf("SSE error.message = %q, want cooldown message with reset after 2h17m30s", message)
+	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "retry after 2h17m30s") {
+		t.Fatalf("SSE error.message = %q, want cooldown message with retry after 2h17m30s", message)
 	}
 }
 
@@ -98,13 +98,13 @@ func TestClaudeCooldownLeavesOrdinary429MessageUnchanged(t *testing.T) {
 	handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, nil))
 	handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
 		StatusCode: http.StatusTooManyRequests,
-		Error:      errors.New(`{"error":{"type":"rate_limit_error","message":"upstream quota exceeded"}}`),
+		Error:      errors.New(`{"error":{"type":"rate_limit_error","message":"upstream quota exceeded (reset after 5m)"}}`),
 		Addon:      http.Header{"Retry-After": {"300"}},
 	})
 	if got := recorder.Header().Get("Retry-After"); got != "300" {
 		t.Fatalf("Retry-After = %q, want passed-through 300", got)
 	}
-	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != "upstream quota exceeded" {
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != "upstream quota exceeded (reset after 5m)" {
 		t.Fatalf("error.message = %q, want original upstream message", got)
 	}
 }
@@ -123,7 +123,7 @@ func TestClaudeCooldownTrustedRetryAfterWinsOverPassthrough(t *testing.T) {
 	if got := recorder.Header().Get("Retry-After"); got != "61" {
 		t.Fatalf("Retry-After = %q, want trusted 61", got)
 	}
-	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); !strings.Contains(got, "reset after 1m1s") {
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); !strings.Contains(got, "retry after 1m1s") {
 		t.Fatalf("error.message = %q, want trusted retry delay", got)
 	}
 }
@@ -147,8 +147,8 @@ func TestClaudeCooldownSkipsZeroDelayAndOtherStatuses(t *testing.T) {
 				StatusCode: tt.status,
 				Error:      coreauth.NewModelCooldownError("claude-model", "claude", tt.duration),
 			})
-			if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); strings.Contains(got, "reset after") {
-				t.Fatalf("error.message = %q, want no reset hint", got)
+			if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); strings.Contains(got, "retry after") || strings.Contains(got, "reset after") {
+				t.Fatalf("error.message = %q, want no cooldown hint", got)
 			}
 		})
 	}
@@ -218,8 +218,8 @@ func TestClaudeCooldownMessagesRoute(t *testing.T) {
 				t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "reset after "+(time.Duration(seconds)*time.Second).String()) {
-				t.Fatalf("error.message = %q, want upstream cause and reset matching Retry-After %d", message, seconds)
+			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "retry after "+(time.Duration(seconds)*time.Second).String()) {
+				t.Fatalf("error.message = %q, want upstream cause and retry delay matching Retry-After %d", message, seconds)
 			}
 		})
 	}

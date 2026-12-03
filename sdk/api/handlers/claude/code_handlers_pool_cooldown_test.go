@@ -69,7 +69,7 @@ func (e *issue7521ClaudeExecutor) HttpRequest(_ context.Context, _ *coreauth.Aut
 	return nil, nil
 }
 
-func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
+func TestClaudeLastCredential429AppendsPoolRetryDelay(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const model = "issue-7521-claude-route-model"
@@ -156,7 +156,7 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 				t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
 			}
 			if seconds > int64((shortHint + 10*time.Second).Seconds()) {
-				t.Fatalf("Retry-After = %d, want pool deadline near %d rather than last attempt 10800", seconds, int64(shortHint.Seconds()))
+				t.Fatalf("Retry-After = %d, want pool retry delay near %d rather than last attempt 10800", seconds, int64(shortHint.Seconds()))
 			}
 			if gotTrace := rec.Header().Get("X-Upstream-Trace"); gotTrace != "trace-b" {
 				t.Fatalf("X-Upstream-Trace = %q, want trace-b preserved under passthrough-headers", gotTrace)
@@ -165,7 +165,7 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", gotType)
 			}
 			wantDelay := (time.Duration(seconds) * time.Second).String()
-			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (reset after " + wantDelay + ")"
+			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (retry after " + wantDelay + ")"
 			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
 				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 			}
