@@ -792,6 +792,9 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 
 	trimmedModel := strings.TrimSpace(modelID)
 	if getFirstWinsAntigravityObjectField(root, "request").IsObject() {
+		_ = srcDoc.Delete("contents")
+		_ = srcDoc.Delete("continuationToken")
+		_ = srcDoc.Delete("continuation_token")
 		_ = srcDoc.Delete("request.contents")
 		_ = srcDoc.Delete("request.continuation_token")
 		_ = srcDoc.Set("request.continuationToken", token)
