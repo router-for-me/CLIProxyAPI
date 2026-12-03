@@ -139,6 +139,21 @@ func LockAntigravityRequestCredential(ctx context.Context) {
 	}
 }
 
+type antigravityCredentialReplayErr struct {
+	error
+}
+
+func (e antigravityCredentialReplayErr) Unwrap() error {
+	return e.error
+}
+
 func antigravityCredentialReplayError() error {
-	return wrapRequestStopError(NewRequestScopedError("Antigravity request cannot be replayed with a different or unverified credential", http.StatusServiceUnavailable))
+	return wrapRequestStopError(antigravityCredentialReplayErr{
+		error: NewRequestScopedError("Antigravity request cannot be replayed with a different or unverified credential", http.StatusServiceUnavailable),
+	})
+}
+
+func isAntigravityCredentialReplayError(err error) bool {
+	_, ok := errors.AsType[antigravityCredentialReplayErr](err)
+	return ok
 }
