@@ -25,10 +25,6 @@ const requestBodyOverrideContextKey = "REQUEST_BODY_OVERRIDE"
 const responseBodyOverrideContextKey = "RESPONSE_BODY_OVERRIDE"
 const websocketTimelineOverrideContextKey = "WEBSOCKET_TIMELINE_OVERRIDE"
 
-type streamingRequestLoggerWithTimestamp interface {
-	LogStreamingRequestWithTimestamp(url, method string, headers map[string][]string, body []byte, requestID string, requestTimestamp time.Time) (logging.StreamingLogWriter, error)
-}
-
 type streamingLogWriterWithRequestTimestamp interface {
 	SetRequestTimestamp(timestamp time.Time)
 }
@@ -248,35 +244,19 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
 			} else if w.requestInfo != nil {
-				requestBody := w.currentCapturedRequestBody()
-				var (
-					streamWriter logging.StreamingLogWriter
-					err          error
+				streamWriter, err := w.logger.LogStreamingRequest(
+					w.requestInfo.URL,
+					w.requestInfo.Method,
+					w.requestInfo.Headers,
+					w.currentCapturedRequestBody(),
+					w.requestInfo.RequestID,
 				)
-				if loggerWithTimestamp, ok := w.logger.(streamingRequestLoggerWithTimestamp); ok {
-					streamWriter, err = loggerWithTimestamp.LogStreamingRequestWithTimestamp(
-						w.requestInfo.URL,
-						w.requestInfo.Method,
-						w.requestInfo.Headers,
-						requestBody,
-						w.requestInfo.RequestID,
-						w.requestInfo.Timestamp,
-					)
-				} else {
-					streamWriter, err = w.logger.LogStreamingRequest(
-						w.requestInfo.URL,
-						w.requestInfo.Method,
-						w.requestInfo.Headers,
-						requestBody,
-						w.requestInfo.RequestID,
-					)
-					if err == nil && streamWriter != nil && !w.requestInfo.Timestamp.IsZero() {
+				if err == nil && streamWriter != nil {
+					if !w.requestInfo.Timestamp.IsZero() {
 						if writerWithTimestamp, ok := streamWriter.(streamingLogWriterWithRequestTimestamp); ok {
 							writerWithTimestamp.SetRequestTimestamp(w.requestInfo.Timestamp)
 						}
 					}
-				}
-				if err == nil && streamWriter != nil {
 					chunkChan := make(chan []byte, 100) // Buffered channel for async writes
 					doneChan := make(chan struct{})
 					w.streamWriter = streamWriter

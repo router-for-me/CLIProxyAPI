@@ -106,11 +106,7 @@ type homeStreamingLogWriter struct {
 	firstChunkTS      time.Time
 }
 
-func newHomeStreamingLogWriter(url, method string, headers map[string][]string, body []byte, requestID string, requestTimestamp time.Time) *homeStreamingLogWriter {
-	if requestTimestamp.IsZero() {
-		requestTimestamp = time.Now()
-	}
-
+func newHomeStreamingLogWriter(url, method string, headers map[string][]string, body []byte, requestID string) *homeStreamingLogWriter {
 	requestHeaders := make(map[string][]string, len(headers))
 	for key, values := range headers {
 		headerValues := make([]string, len(values))
@@ -121,7 +117,7 @@ func newHomeStreamingLogWriter(url, method string, headers map[string][]string, 
 	writer := &homeStreamingLogWriter{
 		url:            url,
 		method:         method,
-		timestamp:      requestTimestamp,
+		timestamp:      time.Now(),
 		requestHeaders: requestHeaders,
 		requestBody:    append([]byte(nil), body...),
 		requestID:      strings.TrimSpace(requestID),

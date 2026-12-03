@@ -197,34 +197,8 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 //   - StreamingLogWriter: A writer for streaming response chunks
 //   - error: An error if logging initialization fails, nil otherwise
 func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[string][]string, body []byte, requestID string) (StreamingLogWriter, error) {
-	return l.logStreamingRequest(url, method, headers, body, requestID, time.Time{})
-}
-
-// LogStreamingRequestWithTimestamp initiates logging for a streaming request using the inbound request timestamp.
-// When requestTimestamp is zero, it falls back to the current time.
-//
-// Parameters:
-//   - url: The request URL
-//   - method: The HTTP method
-//   - headers: The request headers
-//   - body: The request body
-//   - requestID: Optional request ID for log file naming
-//   - requestTimestamp: When the inbound request was received
-//
-// Returns:
-//   - StreamingLogWriter: A writer for streaming response chunks
-//   - error: An error if logging initialization fails, nil otherwise
-func (l *FileRequestLogger) LogStreamingRequestWithTimestamp(url, method string, headers map[string][]string, body []byte, requestID string, requestTimestamp time.Time) (StreamingLogWriter, error) {
-	return l.logStreamingRequest(url, method, headers, body, requestID, requestTimestamp)
-}
-
-func (l *FileRequestLogger) logStreamingRequest(url, method string, headers map[string][]string, body []byte, requestID string, requestTimestamp time.Time) (StreamingLogWriter, error) {
 	if !l.enabled {
 		return &NoOpStreamingLogWriter{}, nil
-	}
-
-	if requestTimestamp.IsZero() {
-		requestTimestamp = time.Now()
 	}
 
 	if l.homeEnabled {
@@ -232,7 +206,7 @@ func (l *FileRequestLogger) logStreamingRequest(url, method string, headers map[
 		if client == nil || !client.HeartbeatOK() {
 			return &NoOpStreamingLogWriter{}, nil
 		}
-		return newHomeStreamingLogWriter(url, method, headers, body, requestID, requestTimestamp), nil
+		return newHomeStreamingLogWriter(url, method, headers, body, requestID), nil
 	}
 
 	// Ensure logs directory exists
@@ -268,7 +242,7 @@ func (l *FileRequestLogger) logStreamingRequest(url, method string, headers map[
 		logFilename:      filename,
 		url:              url,
 		method:           method,
-		timestamp:        requestTimestamp,
+		timestamp:        time.Now(),
 		requestHeaders:   requestHeaders,
 		requestBodyPath:  requestBodyPath,
 		responseBodyPath: responseBodyPath,

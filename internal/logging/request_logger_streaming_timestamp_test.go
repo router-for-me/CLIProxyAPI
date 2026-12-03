@@ -72,112 +72,12 @@ func assertTimestampNearNow(t *testing.T, tsStr string, before, after time.Time)
 	}
 }
 
-func TestFileRequestLogger_LogStreamingRequestWithTimestamp_LocalFile(t *testing.T) {
-	logsDir := t.TempDir()
-	logger := NewFileRequestLogger(true, logsDir, "", 0)
-
-	inboundTS := time.Date(2025, time.March, 14, 15, 9, 26, 535897932, time.UTC)
-	firstChunkTS := inboundTS.Add(4 * time.Second)
-
-	writer, errLog := logger.LogStreamingRequestWithTimestamp(
-		"/v1/chat/completions",
-		http.MethodPost,
-		map[string][]string{"Content-Type": {"application/json"}},
-		[]byte(`{"model":"gpt-5","stream":true}`),
-		"stream-ts-local",
-		inboundTS,
-	)
-	if errLog != nil {
-		t.Fatalf("LogStreamingRequestWithTimestamp error: %v", errLog)
-	}
-
-	if errStatus := writer.WriteStatus(http.StatusOK, map[string][]string{"Content-Type": {"text/event-stream"}}); errStatus != nil {
-		t.Fatalf("WriteStatus error: %v", errStatus)
-	}
-	writer.WriteChunkAsync([]byte("data: hello\n\n"))
-	writer.SetFirstChunkTimestamp(firstChunkTS)
-	if errResp := writer.WriteAPIResponse([]byte("upstream-chunk")); errResp != nil {
-		t.Fatalf("WriteAPIResponse error: %v", errResp)
-	}
-	if errClose := writer.Close(); errClose != nil {
-		t.Fatalf("Close error: %v", errClose)
-	}
-
-	logContent := readSingleLogFile(t, logsDir)
-	gotTS := extractRequestInfoTimestamp(t, logContent)
-	wantTS := inboundTS.Format(time.RFC3339Nano)
-	if gotTS != wantTS {
-		t.Fatalf("REQUEST INFO Timestamp = %q, want %q\nfull log:\n%s", gotTS, wantTS, logContent)
-	}
-	if !strings.Contains(logContent, "Timestamp: "+firstChunkTS.Format(time.RFC3339Nano)) {
-		t.Fatalf("API RESPONSE Timestamp missing %q:\n%s", firstChunkTS.Format(time.RFC3339Nano), logContent)
-	}
-}
-
-func TestFileRequestLogger_LogStreamingRequestWithTimestamp_Home(t *testing.T) {
-	original := currentHomeRequestLogClient
-	defer func() {
-		currentHomeRequestLogClient = original
-	}()
-
-	stub := &stubHomeRequestLogClient{heartbeatOK: true}
-	currentHomeRequestLogClient = func() homeRequestLogClient {
-		return stub
-	}
-
-	logger := NewFileRequestLogger(true, t.TempDir(), "", 0)
-	logger.SetHomeEnabled(true)
-
-	inboundTS := time.Date(2025, time.March, 14, 15, 9, 26, 123456789, time.UTC)
-	firstChunkTS := inboundTS.Add(3 * time.Second)
-
-	writer, errLog := logger.LogStreamingRequestWithTimestamp(
-		"/v1/responses",
-		http.MethodPost,
-		map[string][]string{"Content-Type": {"application/json"}},
-		[]byte(`{"input":"hello","stream":true}`),
-		"stream-ts-home",
-		inboundTS,
-	)
-	if errLog != nil {
-		t.Fatalf("LogStreamingRequestWithTimestamp error: %v", errLog)
-	}
-
-	if errStatus := writer.WriteStatus(http.StatusOK, map[string][]string{"Content-Type": {"text/event-stream"}}); errStatus != nil {
-		t.Fatalf("WriteStatus error: %v", errStatus)
-	}
-	writer.WriteChunkAsync([]byte("data: ok\n\n"))
-	writer.SetFirstChunkTimestamp(firstChunkTS)
-	if errResp := writer.WriteAPIResponse([]byte("upstream-home-chunk")); errResp != nil {
-		t.Fatalf("WriteAPIResponse error: %v", errResp)
-	}
-	if errClose := writer.Close(); errClose != nil {
-		t.Fatalf("Close error: %v", errClose)
-	}
-
-	if len(stub.pushed) != 1 {
-		t.Fatalf("home pushed records = %d, want 1", len(stub.pushed))
-	}
-	var got homeRequestLogPayload
-	if errUnmarshal := json.Unmarshal(stub.pushed[0], &got); errUnmarshal != nil {
-		t.Fatalf("unmarshal payload: %v", errUnmarshal)
-	}
-
-	gotTS := extractRequestInfoTimestamp(t, got.RequestLog)
-	wantTS := inboundTS.Format(time.RFC3339Nano)
-	if gotTS != wantTS {
-		t.Fatalf("home REQUEST INFO Timestamp = %q, want %q\nfull log:\n%s", gotTS, wantTS, got.RequestLog)
-	}
-	if !strings.Contains(got.RequestLog, "Timestamp: "+firstChunkTS.Format(time.RFC3339Nano)) {
-		t.Fatalf("home API RESPONSE Timestamp missing %q:\n%s", firstChunkTS.Format(time.RFC3339Nano), got.RequestLog)
-	}
-}
-
 func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 	inboundTS := time.Date(2025, time.April, 20, 8, 30, 0, 987654321, time.UTC)
+	firstChunkTS := inboundTS.Add(4 * time.Second)
 	wantTS := inboundTS.Format(time.RFC3339Nano)
 
-	t.Run("local file writer overrides timestamp and ignores zero", func(t *testing.T) {
+	t.Run("local file writer overrides timestamp, preserves first chunk timestamp, and ignores zero", func(t *testing.T) {
 		logsDir := t.TempDir()
 		logger := NewFileRequestLogger(true, logsDir, "", 0)
 
@@ -185,7 +85,7 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 			"/v1/chat/completions",
 			http.MethodPost,
 			map[string][]string{"Content-Type": {"application/json"}},
-			[]byte(`{"stream":true}`),
+			[]byte(`{"model":"gpt-5","stream":true}`),
 			"stream-setter-local",
 		)
 		if errLog != nil {
@@ -203,17 +103,25 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 			t.Fatalf("WriteStatus error: %v", errStatus)
 		}
 		writer.WriteChunkAsync([]byte("data: ok\n\n"))
+		writer.SetFirstChunkTimestamp(firstChunkTS)
+		if errResp := writer.WriteAPIResponse([]byte("upstream-chunk")); errResp != nil {
+			t.Fatalf("WriteAPIResponse error: %v", errResp)
+		}
 		if errClose := writer.Close(); errClose != nil {
 			t.Fatalf("Close error: %v", errClose)
 		}
 
-		gotTS := extractRequestInfoTimestamp(t, readSingleLogFile(t, logsDir))
+		logContent := readSingleLogFile(t, logsDir)
+		gotTS := extractRequestInfoTimestamp(t, logContent)
 		if gotTS != wantTS {
-			t.Fatalf("REQUEST INFO Timestamp = %q, want %q", gotTS, wantTS)
+			t.Fatalf("REQUEST INFO Timestamp = %q, want %q\nfull log:\n%s", gotTS, wantTS, logContent)
+		}
+		if !strings.Contains(logContent, "Timestamp: "+firstChunkTS.Format(time.RFC3339Nano)) {
+			t.Fatalf("API RESPONSE Timestamp missing %q:\n%s", firstChunkTS.Format(time.RFC3339Nano), logContent)
 		}
 	})
 
-	t.Run("home writer overrides timestamp and ignores zero", func(t *testing.T) {
+	t.Run("home writer overrides timestamp, preserves first chunk timestamp, and ignores zero", func(t *testing.T) {
 		original := currentHomeRequestLogClient
 		defer func() {
 			currentHomeRequestLogClient = original
@@ -231,7 +139,7 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 			"/v1/responses",
 			http.MethodPost,
 			map[string][]string{"Content-Type": {"application/json"}},
-			[]byte(`{"stream":true}`),
+			[]byte(`{"input":"hello","stream":true}`),
 			"stream-setter-home",
 		)
 		if errLog != nil {
@@ -249,6 +157,10 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 			t.Fatalf("WriteStatus error: %v", errStatus)
 		}
 		writer.WriteChunkAsync([]byte("data: ok\n\n"))
+		writer.SetFirstChunkTimestamp(firstChunkTS)
+		if errResp := writer.WriteAPIResponse([]byte("upstream-home-chunk")); errResp != nil {
+			t.Fatalf("WriteAPIResponse error: %v", errResp)
+		}
 		if errClose := writer.Close(); errClose != nil {
 			t.Fatalf("Close error: %v", errClose)
 		}
@@ -263,7 +175,10 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 
 		gotTS := extractRequestInfoTimestamp(t, got.RequestLog)
 		if gotTS != wantTS {
-			t.Fatalf("home REQUEST INFO Timestamp = %q, want %q", gotTS, wantTS)
+			t.Fatalf("home REQUEST INFO Timestamp = %q, want %q\nfull log:\n%s", gotTS, wantTS, got.RequestLog)
+		}
+		if !strings.Contains(got.RequestLog, "Timestamp: "+firstChunkTS.Format(time.RFC3339Nano)) {
+			t.Fatalf("home API RESPONSE Timestamp missing %q:\n%s", firstChunkTS.Format(time.RFC3339Nano), got.RequestLog)
 		}
 	})
 
@@ -274,9 +189,9 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 		nilHomeWriter.SetRequestTimestamp(inboundTS)
 
 		logger := NewFileRequestLogger(false, t.TempDir(), "", 0)
-		writer, errLog := logger.LogStreamingRequestWithTimestamp("/v1/responses", http.MethodPost, nil, nil, "stream-noop", inboundTS)
+		writer, errLog := logger.LogStreamingRequest("/v1/responses", http.MethodPost, nil, nil, "stream-noop")
 		if errLog != nil {
-			t.Fatalf("LogStreamingRequestWithTimestamp error: %v", errLog)
+			t.Fatalf("LogStreamingRequest error: %v", errLog)
 		}
 		setter, ok := writer.(interface{ SetRequestTimestamp(time.Time) })
 		if !ok {
@@ -290,37 +205,8 @@ func TestStreamingLogWriter_SetRequestTimestamp(t *testing.T) {
 	})
 }
 
-func TestFileRequestLogger_LogStreamingRequest_ZeroTimestampFallsBackToNow(t *testing.T) {
-	t.Run("local file via LogStreamingRequestWithTimestamp zero timestamp", func(t *testing.T) {
-		logsDir := t.TempDir()
-		logger := NewFileRequestLogger(true, logsDir, "", 0)
-
-		before := time.Now()
-		writer, errLog := logger.LogStreamingRequestWithTimestamp(
-			"/v1/chat/completions",
-			http.MethodPost,
-			map[string][]string{"Content-Type": {"application/json"}},
-			[]byte(`{"stream":true}`),
-			"stream-zero-local",
-			time.Time{},
-		)
-		after := time.Now()
-		if errLog != nil {
-			t.Fatalf("LogStreamingRequestWithTimestamp error: %v", errLog)
-		}
-
-		if errStatus := writer.WriteStatus(http.StatusOK, map[string][]string{"Content-Type": {"text/event-stream"}}); errStatus != nil {
-			t.Fatalf("WriteStatus error: %v", errStatus)
-		}
-		if errClose := writer.Close(); errClose != nil {
-			t.Fatalf("Close error: %v", errClose)
-		}
-
-		gotTS := extractRequestInfoTimestamp(t, readSingleLogFile(t, logsDir))
-		assertTimestampNearNow(t, gotTS, before, after)
-	})
-
-	t.Run("local file via legacy LogStreamingRequest", func(t *testing.T) {
+func TestFileRequestLogger_LogStreamingRequest_DefaultsToCurrentTime(t *testing.T) {
+	t.Run("local file writer defaults to current time", func(t *testing.T) {
 		logsDir := t.TempDir()
 		logger := NewFileRequestLogger(true, logsDir, "", 0)
 
@@ -330,7 +216,7 @@ func TestFileRequestLogger_LogStreamingRequest_ZeroTimestampFallsBackToNow(t *te
 			http.MethodPost,
 			map[string][]string{"Content-Type": {"application/json"}},
 			[]byte(`{"stream":true}`),
-			"stream-legacy-local",
+			"stream-default-local",
 		)
 		after := time.Now()
 		if errLog != nil {
@@ -348,7 +234,7 @@ func TestFileRequestLogger_LogStreamingRequest_ZeroTimestampFallsBackToNow(t *te
 		assertTimestampNearNow(t, gotTS, before, after)
 	})
 
-	t.Run("home via LogStreamingRequestWithTimestamp zero timestamp", func(t *testing.T) {
+	t.Run("home writer defaults to current time", func(t *testing.T) {
 		original := currentHomeRequestLogClient
 		defer func() {
 			currentHomeRequestLogClient = original
@@ -363,17 +249,16 @@ func TestFileRequestLogger_LogStreamingRequest_ZeroTimestampFallsBackToNow(t *te
 		logger.SetHomeEnabled(true)
 
 		before := time.Now()
-		writer, errLog := logger.LogStreamingRequestWithTimestamp(
+		writer, errLog := logger.LogStreamingRequest(
 			"/v1/responses",
 			http.MethodPost,
 			map[string][]string{"Content-Type": {"application/json"}},
 			[]byte(`{"stream":true}`),
-			"stream-zero-home",
-			time.Time{},
+			"stream-default-home",
 		)
 		after := time.Now()
 		if errLog != nil {
-			t.Fatalf("LogStreamingRequestWithTimestamp error: %v", errLog)
+			t.Fatalf("LogStreamingRequest error: %v", errLog)
 		}
 
 		if errStatus := writer.WriteStatus(http.StatusOK, map[string][]string{"Content-Type": {"text/event-stream"}}); errStatus != nil {
@@ -393,19 +278,5 @@ func TestFileRequestLogger_LogStreamingRequest_ZeroTimestampFallsBackToNow(t *te
 
 		gotTS := extractRequestInfoTimestamp(t, got.RequestLog)
 		assertTimestampNearNow(t, gotTS, before, after)
-	})
-
-	t.Run("newHomeStreamingLogWriter direct zero timestamp fallback", func(t *testing.T) {
-		before := time.Now()
-		writer := newHomeStreamingLogWriter("/v1/responses", http.MethodPost, nil, nil, "direct-zero-home", time.Time{})
-		after := time.Now()
-		defer func() {
-			_ = writer.Discard()
-		}()
-
-		if writer.timestamp.IsZero() {
-			t.Fatal("expected non-zero timestamp on homeStreamingLogWriter")
-		}
-		assertTimestampNearNow(t, writer.timestamp.Format(time.RFC3339Nano), before, after)
 	})
 }

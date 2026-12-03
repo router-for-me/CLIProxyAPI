@@ -61,8 +61,7 @@ func readSingleMiddlewareLogFile(t *testing.T, logsDir string) string {
 	return string(raw)
 }
 
-// legacyRequestLoggerDecorator intentionally implements only logging.RequestLogger
-// (without LogStreamingRequestWithTimestamp) to exercise the fallback path.
+// legacyRequestLoggerDecorator implements logging.RequestLogger by wrapping FileRequestLogger.
 type legacyRequestLoggerDecorator struct {
 	underlying     *logging.FileRequestLogger
 	streamingCalls int
@@ -79,6 +78,20 @@ func (l *legacyRequestLoggerDecorator) LogStreamingRequest(url, method string, h
 
 func (l *legacyRequestLoggerDecorator) IsEnabled() bool {
 	return l.underlying.IsEnabled()
+}
+
+// embeddedFileRequestLoggerDecorator anonymously embeds *logging.FileRequestLogger
+// and overrides LogStreamingRequest (for example, to redact request data).
+type embeddedFileRequestLoggerDecorator struct {
+	*logging.FileRequestLogger
+	streamingCalls int
+	redactedURL    string
+	redactedBody   []byte
+}
+
+func (l *embeddedFileRequestLoggerDecorator) LogStreamingRequest(_ string, method string, headers map[string][]string, _ []byte, requestID string) (logging.StreamingLogWriter, error) {
+	l.streamingCalls++
+	return l.FileRequestLogger.LogStreamingRequest(l.redactedURL, method, headers, l.redactedBody, requestID)
 }
 
 type orderRecordingStreamingWriter struct {
@@ -183,10 +196,6 @@ func TestResponseWriterWrapper_StreamingFallbackLoggerPreservesInboundTimestamp(
 		underlying := logging.NewFileRequestLogger(true, logsDir, "", 0)
 		decorator := &legacyRequestLoggerDecorator{underlying: underlying}
 
-		if _, ok := logging.RequestLogger(decorator).(streamingRequestLoggerWithTimestamp); ok {
-			t.Fatal("legacyRequestLoggerDecorator must not implement streamingRequestLoggerWithTimestamp")
-		}
-
 		inboundTS := time.Date(2025, time.January, 2, 3, 4, 5, 678901234, time.UTC)
 
 		recorder := httptest.NewRecorder()
@@ -218,6 +227,59 @@ func TestResponseWriterWrapper_StreamingFallbackLoggerPreservesInboundTimestamp(
 		}
 
 		logContent := readSingleMiddlewareLogFile(t, logsDir)
+		gotTS := extractRequestInfoTimestampFromLog(t, logContent)
+		wantTS := inboundTS.Format(time.RFC3339Nano)
+		if gotTS != wantTS {
+			t.Fatalf("REQUEST INFO Timestamp = %q, want %q\nfull log:\n%s", gotTS, wantTS, logContent)
+		}
+	})
+
+	t.Run("embedded FileRequestLogger decorator preserves LogStreamingRequest override and inbound timestamp", func(t *testing.T) {
+		logsDir := t.TempDir()
+		underlying := logging.NewFileRequestLogger(true, logsDir, "", 0)
+		decorator := &embeddedFileRequestLoggerDecorator{
+			FileRequestLogger: underlying,
+			redactedURL:       "/v1/responses?redacted=1",
+			redactedBody:      []byte(`{"redacted":true}`),
+		}
+
+		inboundTS := time.Date(2025, time.July, 8, 9, 10, 11, 222333444, time.UTC)
+
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses?secret=raw", nil)
+
+		wrapper := NewResponseWriterWrapper(c.Writer, decorator, &RequestInfo{
+			URL:       "/v1/responses?secret=raw",
+			Method:    http.MethodPost,
+			Headers:   map[string][]string{"Content-Type": {"application/json"}},
+			Body:      []byte(`{"secret":"must-be-redacted"}`),
+			RequestID: "mw-stream-ts-embedded",
+			Timestamp: inboundTS,
+		})
+		wrapper.ginContext = c
+		c.Writer = wrapper
+
+		wrapper.Header().Set("Content-Type", "text/event-stream")
+		wrapper.WriteHeader(http.StatusOK)
+		if _, errWrite := wrapper.Write([]byte("data: embedded\n\n")); errWrite != nil {
+			t.Fatalf("Write error: %v", errWrite)
+		}
+		if errFinalize := wrapper.Finalize(c); errFinalize != nil {
+			t.Fatalf("Finalize error: %v", errFinalize)
+		}
+
+		if decorator.streamingCalls != 1 {
+			t.Fatalf("embedded decorator.streamingCalls = %d, want 1", decorator.streamingCalls)
+		}
+
+		logContent := readSingleMiddlewareLogFile(t, logsDir)
+		if !strings.Contains(logContent, "URL: /v1/responses?redacted=1") {
+			t.Fatalf("expected redacted URL from embedded override in log:\n%s", logContent)
+		}
+		if !strings.Contains(logContent, `{"redacted":true}`) || strings.Contains(logContent, "must-be-redacted") {
+			t.Fatalf("expected redacted body from embedded override in log:\n%s", logContent)
+		}
 		gotTS := extractRequestInfoTimestampFromLog(t, logContent)
 		wantTS := inboundTS.Format(time.RFC3339Nano)
 		if gotTS != wantTS {
