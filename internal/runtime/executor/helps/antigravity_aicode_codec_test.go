@@ -107,7 +107,7 @@ func TestAICodeFlatRequestAndResponseDocRoundTrip(t *testing.T) {
 		}
 	})
 
-	t.Run("aicode experience + credits arm omits model and filters GOOGLE_ONE_AI", func(t *testing.T) {
+	t.Run("aicode experience + credits arm omits model and preserves valid non-paid credits alongside GOOGLE_ONE_AI", func(t *testing.T) {
 		inDoc := ojson.NewDoc(baseV1Internal)
 		_ = inDoc.SetRawBytes("enabledCreditTypes", []byte(`["OTHER_CREDIT","GOOGLE_ONE_AI"]`))
 		_ = inDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", "THINKING_LEVEL_UNSPECIFIED")
@@ -126,8 +126,8 @@ func TestAICodeFlatRequestAndResponseDocRoundTrip(t *testing.T) {
 			t.Fatalf("aicode.experience = %q, want chat-gemini-3.1-pro-low", got)
 		}
 		credits := flatDoc.Get("aicode.enabledCredits").Array()
-		if len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
-			t.Fatalf("aicode.enabledCredits = %v, want [GOOGLE_ONE_AI]", flatDoc.Get("aicode.enabledCredits").Raw)
+		if len(credits) != 2 || credits[0].String() != "OTHER_CREDIT" || credits[1].String() != "GOOGLE_ONE_AI" {
+			t.Fatalf(`aicode.enabledCredits = %v, want ["OTHER_CREDIT","GOOGLE_ONE_AI"]`, flatDoc.Get("aicode.enabledCredits").Raw)
 		}
 
 		// ThinkingConfig mutual exclusion: unspecified thinkingLevel deleted, thinkingBudget retained.
@@ -1370,15 +1370,26 @@ func TestCrossAliasCreditsFilterAndExperienceOverridePreservation(t *testing.T) 
 		}
 
 		// 4b) Filter: ["aicode.enabledCredits.0"] on 2-item array ["OTHER","GOOGLE_ONE_AI"]
-		// targets normalized ["GOOGLE_ONE_AI"] at index 0 identically to v1alpha and omits GOOGLE_ONE_AI.
+		// removes index 0 ("OTHER") identically to v1alpha and retains ["GOOGLE_ONE_AI"].
 		framedTwoCreditsIdx0 := runV1InternalCtx(t, withTwoCredits, &config.Config{Payload: config.PayloadConfig{
 			Filter: []config.PayloadFilterRule{{
 				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
 				Params: []string{"aicode.enabledCredits.0"},
 			}},
 		}})
-		if framedTwoCreditsIdx0.Get("enabledCreditTypes").Exists() {
-			t.Fatalf("v1internal framed doc leaked enabledCreditTypes under Filter[aicode.enabledCredits.0] on 2-item array: %s", framedTwoCreditsIdx0.String())
+		if got := framedTwoCreditsIdx0.Get("enabledCreditTypes").Raw; got != `["GOOGLE_ONE_AI"]` {
+			t.Fatalf(`v1internal enabledCreditTypes after Filter[aicode.enabledCredits.0] on 2-item array = %s, want ["GOOGLE_ONE_AI"]`, got)
+		}
+
+		// 4b2) Filter: ["aicode.enabledCredits.1"] on 2-item array removes GOOGLE_ONE_AI while keeping OTHER.
+		framedTwoCreditsIdx1 := runV1InternalCtx(t, withTwoCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.enabledCredits.1"},
+			}},
+		}})
+		if got := framedTwoCreditsIdx1.Get("enabledCreditTypes").Raw; got != `["OTHER"]` {
+			t.Fatalf(`v1internal enabledCreditTypes after Filter[aicode.enabledCredits.1] on 2-item array = %s, want ["OTHER"]`, got)
 		}
 
 		// 4c) Filter: ["enabledCreditTypes.1"] on 2-item array removes GOOGLE_ONE_AI while keeping OTHER.
@@ -1802,8 +1813,22 @@ func TestCrossAliasCreditsFilterAndExperienceOverridePreservation(t *testing.T) 
 
 		noPaid := ojson.NewDocString(`{"request":{"aicode":{"enabledCredits":["OTHER"]},"contents":[]}}`)
 		HoistAntigravityAICodeInitialCreditsDoc(noPaid)
-		if noPaid.Get("enabledCreditTypes").Exists() {
-			t.Fatalf("unexpected enabledCreditTypes hoisted for non-GOOGLE_ONE_AI credits: %s", noPaid.String())
+		if got := noPaid.Get("enabledCreditTypes").Raw; got != `["OTHER"]` {
+			t.Fatalf(`expected valid non-paid credits hoisted as ["OTHER"], got %s (doc=%s)`, got, noPaid.String())
+		}
+
+		// Merges valid non-paid aicode credits onto existing paid enabledCreditTypes.
+		paidPlusNonPaid := ojson.NewDocString(`{"enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"aicode":{"enabledCredits":[2,4]}}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(paidPlusNonPaid)
+		if got := paidPlusNonPaid.Get("enabledCreditTypes").Raw; got != `["GOOGLE_ONE_AI",2]` {
+			t.Fatalf(`expected ["GOOGLE_ONE_AI",2] after hoisting non-paid credits, got %s`, got)
+		}
+
+		// Non-CreditType GOOGLE_ONE_HELIUM / 4 is never hoisted.
+		heliumOnly := ojson.NewDocString(`{"request":{"aicode":{"enabledCredits":[4,"GOOGLE_ONE_HELIUM"]},"contents":[]}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(heliumOnly)
+		if heliumOnly.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("unexpected enabledCreditTypes hoisted for GOOGLE_ONE_HELIUM: %s", heliumOnly.String())
 		}
 
 		// Alias precedence between request.aicode and top-level aicode (both camelCase

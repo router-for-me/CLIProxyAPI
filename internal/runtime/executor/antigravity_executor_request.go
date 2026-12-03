@@ -520,10 +520,11 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 		_ = fbDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 	}
 	hadInitialPaidCredits := helps.AntigravityDocHasInitialPaidCredits(fbDoc)
+	fbUnfinalizedDoc := fbDoc
 	if built.fallbackSuppressPaidCredits {
-		fbDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbDoc)
+		fbUnfinalizedDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbDoc)
 	}
-	fbUnfinalizedBase := fbDoc.Bytes()
+	fbUnfinalizedBase := fbUnfinalizedDoc.Bytes()
 	fbStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(fbDoc, built.stagedExperienceForV1InternalDoc(fbDoc))
 	fbStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
 	helps.FinalizePayloadDoc(ctx, fbDoc)
@@ -533,6 +534,9 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 		fbIsAgent = !requestType.Exists() || isAntigravityAgentRequestType(requestType.String())
 	}
 	fbWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, fbDoc, fbStagedCredits)
+	if built.fallbackSuppressPaidCredits {
+		fbWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbWireDoc)
+	}
 	if errCredits := validateAntigravityPostFinalizeRequest(ctx, fbDoc, fbWireDoc); errCredits != nil {
 		return nil, nil, nil, errCredits
 	}
