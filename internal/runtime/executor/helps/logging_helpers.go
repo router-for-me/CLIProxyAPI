@@ -610,16 +610,18 @@ func appendChunkToAttempt(attempt *upstreamAttempt, data []byte, write func([]by
 	}
 	currentChunkIsSSEEvent := bytes.HasPrefix(data, []byte("event:"))
 	currentChunkIsSSEData := bytes.HasPrefix(data, []byte("data:"))
+	payload := data
 	if attempt.bodyHasContent {
 		separator := "\n\n"
 		if attempt.prevWasSSEEvent && currentChunkIsSSEData {
 			separator = "\n"
 		}
-		if !write([]byte(separator)) {
-			return
-		}
+		combined := make([]byte, len(separator)+len(data))
+		copy(combined, separator)
+		copy(combined[len(separator):], data)
+		payload = combined
 	}
-	if !write(data) {
+	if !write(payload) {
 		return
 	}
 	attempt.bodyHasContent = true
@@ -973,7 +975,7 @@ func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
 		return
 	}
 	if source, ok := apiWebsocketTimelineSource(ginCtx); ok {
-		if errAppend := source.AppendPart(data); errAppend == nil {
+		if errAppend := source.AppendEntry(data); errAppend == nil {
 			return
 		} else {
 			log.WithError(errAppend).Warn("failed to append api websocket timeline log part")

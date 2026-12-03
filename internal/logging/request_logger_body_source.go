@@ -11,29 +11,39 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// FileBodySource stores large log sections as ordered temp-file parts.
+const fileBodySourceFlushThreshold = 64 << 10
+
+// FileBodySource stores large log sections as ordered temp-file parts with
+// a bounded in-memory write-back buffer and zero resident file descriptors.
 type FileBodySource struct {
-	mu      sync.Mutex
-	dir     string
-	paths   []string
-	cleaned bool
+	mu                sync.Mutex
+	cond              *sync.Cond
+	baseDir           string
+	prefix            string
+	dir               string
+	paths             []string
+	appendBuf         bytes.Buffer
+	appendPath        string
+	appendFlushedSize int64
+	diskFlushCount    int64
+	activeOps         int
+	cleaned           bool
 }
 
 // NewFileBodySourceInDir creates a temp-backed source under baseDir.
+// Temp directory creation is deferred until the first disk flush or explicit part creation.
 func NewFileBodySourceInDir(baseDir string, prefix string) (*FileBodySource, error) {
 	prefix = sanitizeTempPrefix(prefix)
 	baseDir = strings.TrimSpace(baseDir)
 	if baseDir == "" {
 		return nil, fmt.Errorf("base directory is required")
 	}
-	if errMkdir := os.MkdirAll(baseDir, 0755); errMkdir != nil {
-		return nil, errMkdir
+	source := &FileBodySource{
+		baseDir: baseDir,
+		prefix:  prefix,
 	}
-	dir, errCreate := os.MkdirTemp(baseDir, "request-log-parts-"+prefix+"-*")
-	if errCreate != nil {
-		return nil, errCreate
-	}
-	return &FileBodySource{dir: dir}, nil
+	source.cond = sync.NewCond(&source.mu)
+	return source, nil
 }
 
 func sanitizeTempPrefix(prefix string) string {
@@ -63,19 +73,132 @@ func sanitizeTempPrefix(prefix string) string {
 	return out
 }
 
-// CreatePart creates one ordered detail log part.
-func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
-	if s == nil {
-		return nil, fmt.Errorf("file body source is nil")
+func (s *FileBodySource) ensureDirLocked() error {
+	if s.dir != "" {
+		return os.MkdirAll(s.dir, 0755)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.baseDir == "" {
+		return fmt.Errorf("base directory is required")
+	}
+	if errMkdir := os.MkdirAll(s.baseDir, 0755); errMkdir != nil {
+		return errMkdir
+	}
+	prefix := s.prefix
+	if prefix == "" {
+		prefix = "log"
+	}
+	dir, errCreate := os.MkdirTemp(s.baseDir, "request-log-parts-"+prefix+"-*")
+	if errCreate != nil {
+		return errCreate
+	}
+	s.dir = dir
+	return nil
+}
+
+func (s *FileBodySource) flushAppendBufLocked() (int, error) {
+	if s.appendBuf.Len() == 0 {
+		return 0, nil
+	}
+	if errDir := s.ensureDirLocked(); errDir != nil {
+		return 0, errDir
+	}
+
+	var (
+		file       *os.File
+		errOpen    error
+		created    bool
+		targetPath string
+	)
+	if s.appendPath == "" {
+		file, errOpen = os.CreateTemp(s.dir, "part-*.tmp")
+		if errOpen == nil {
+			created = true
+			targetPath = file.Name()
+		}
+	} else {
+		targetPath = s.appendPath
+		file, errOpen = os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	}
+	if errOpen != nil {
+		return 0, errOpen
+	}
+
+	payload := s.appendBuf.Bytes()
+	written, writeErr := file.Write(payload)
+	if writeErr == nil && written != len(payload) {
+		writeErr = io.ErrShortWrite
+	}
+	var (
+		flushedSize    int64
+		hasFlushedSize bool
+	)
+	if !created {
+		if info, errStat := file.Stat(); errStat == nil {
+			flushedSize = info.Size()
+			hasFlushedSize = true
+		}
+	}
+	if errClose := file.Close(); errClose != nil {
+		if writeErr == nil {
+			writeErr = errClose
+		}
+	}
+	s.diskFlushCount++
+
+	if created {
+		if written > 0 || writeErr == nil {
+			s.appendPath = targetPath
+			s.appendFlushedSize = int64(written)
+			s.paths = append(s.paths, targetPath)
+		} else {
+			_ = os.Remove(targetPath)
+		}
+	} else if hasFlushedSize {
+		s.appendFlushedSize = flushedSize
+	} else if written > 0 {
+		s.appendFlushedSize += int64(written)
+	}
+	if writeErr != nil {
+		if written > 0 {
+			s.appendBuf.Next(written)
+		}
+		return written, writeErr
+	}
+
+	if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
+		s.appendBuf = bytes.Buffer{}
+	} else {
+		s.appendBuf.Reset()
+	}
+	return written, nil
+}
+
+func (s *FileBodySource) rollbackAppendBufLocked(prevLen int, written int) {
+	if written > prevLen {
+		return
+	}
+	s.appendBuf.Truncate(prevLen - written)
+	if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
+		preserved := bytes.Clone(s.appendBuf.Bytes())
+		s.appendBuf = bytes.Buffer{}
+		if len(preserved) > 0 {
+			_, _ = s.appendBuf.Write(preserved)
+		}
+	}
+}
+
+func (s *FileBodySource) createPartLocked(prefix string) (*os.File, error) {
 	if s.cleaned {
 		return nil, fmt.Errorf("file body source has been cleaned")
 	}
+	if _, errFlush := s.flushAppendBufLocked(); errFlush != nil {
+		return nil, errFlush
+	}
+	s.appendPath = ""
+	s.appendFlushedSize = 0
 	prefix = sanitizeTempPrefix(prefix)
-	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
-		return nil, errMkdir
+	if errDir := s.ensureDirLocked(); errDir != nil {
+		return nil, errDir
 	}
 	file, errCreate := os.CreateTemp(s.dir, prefix+"-*.tmp")
 	if errCreate != nil {
@@ -85,16 +208,45 @@ func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
 	return file, nil
 }
 
+func (s *FileBodySource) finishActiveOp() {
+	s.mu.Lock()
+	s.activeOps--
+	if s.activeOps == 0 && s.cond != nil {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+// CreatePart creates one ordered detail log part.
+func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
+	if s == nil {
+		return nil, fmt.Errorf("file body source is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createPartLocked(prefix)
+}
+
 // AppendPart appends one complete ordered part to the source.
 func (s *FileBodySource) AppendPart(data []byte) error {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
 		return nil
 	}
-	file, errCreate := s.CreatePart("part")
+	if s == nil {
+		return fmt.Errorf("file body source is nil")
+	}
+	s.mu.Lock()
+	file, errCreate := s.createPartLocked("part")
 	if errCreate != nil {
+		s.mu.Unlock()
 		return errCreate
 	}
+	s.activeOps++
+	s.mu.Unlock()
+
+	defer s.finishActiveOp()
+
 	writeErr := writeLogPart(file, data, false)
 	if errClose := file.Close(); errClose != nil {
 		if writeErr == nil {
@@ -104,7 +256,8 @@ func (s *FileBodySource) AppendPart(data []byte) error {
 	return writeErr
 }
 
-// AppendBytes appends raw bytes to a single ordered part.
+// AppendBytes appends raw bytes to the buffered stream, flushing to disk once
+// the buffer reaches fileBodySourceFlushThreshold.
 func (s *FileBodySource) AppendBytes(data []byte) error {
 	if s == nil {
 		return fmt.Errorf("file body source is nil")
@@ -117,44 +270,60 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 	if s.cleaned {
 		return fmt.Errorf("file body source has been cleaned")
 	}
-	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
-		return errMkdir
-	}
-
-	var file *os.File
-	var errOpen error
-	if len(s.paths) == 0 {
-		file, errOpen = os.CreateTemp(s.dir, "part-*.tmp")
-		if errOpen == nil {
-			s.paths = append(s.paths, file.Name())
-		}
-	} else {
-		file, errOpen = os.OpenFile(s.paths[len(s.paths)-1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	}
-	if errOpen != nil {
-		return errOpen
-	}
-
-	_, writeErr := file.Write(data)
-	if errClose := file.Close(); errClose != nil {
-		if writeErr == nil {
-			writeErr = errClose
+	prevLen := s.appendBuf.Len()
+	_, _ = s.appendBuf.Write(data)
+	if s.appendBuf.Len() >= fileBodySourceFlushThreshold {
+		if written, errFlush := s.flushAppendBufLocked(); errFlush != nil {
+			s.rollbackAppendBufLocked(prevLen, written)
+			return errFlush
 		}
 	}
-	return writeErr
+	return nil
 }
 
-// HasPayload reports whether any detail parts were recorded.
+// AppendEntry appends one trimmed logical entry to the buffered stream using
+// the same newline framing as AppendPart followed by WriteTo.
+func (s *FileBodySource) AppendEntry(data []byte) error {
+	if s == nil {
+		return fmt.Errorf("file body source is nil")
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cleaned {
+		return fmt.Errorf("file body source has been cleaned")
+	}
+	prevLen := s.appendBuf.Len()
+	if prevLen > 0 || s.appendPath != "" {
+		_ = s.appendBuf.WriteByte('\n')
+	}
+	_, _ = s.appendBuf.Write(data)
+	if data[len(data)-1] != '\n' {
+		_ = s.appendBuf.WriteByte('\n')
+	}
+	if s.appendBuf.Len() >= fileBodySourceFlushThreshold {
+		if written, errFlush := s.flushAppendBufLocked(); errFlush != nil {
+			s.rollbackAppendBufLocked(prevLen, written)
+			return errFlush
+		}
+	}
+	return nil
+}
+
+// HasPayload reports whether any detail parts or buffered bytes were recorded.
 func (s *FileBodySource) HasPayload() bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.paths) > 0 && !s.cleaned
+	return !s.cleaned && (len(s.paths) > 0 || s.appendBuf.Len() > 0)
 }
 
-// Paths returns a copy of the ordered part paths.
+// Paths returns a copy of the ordered flushed part paths.
 func (s *FileBodySource) Paths() []string {
 	if s == nil {
 		return nil
@@ -166,15 +335,30 @@ func (s *FileBodySource) Paths() []string {
 	return out
 }
 
-// WriteTo merges all ordered parts into w.
+// WriteTo merges all ordered parts and any buffered tail into w.
 func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 	if s == nil || w == nil {
 		return 0, nil
 	}
+	s.mu.Lock()
+	if s.cleaned {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	paths := make([]string, len(s.paths))
+	copy(paths, s.paths)
+	pending := bytes.Clone(s.appendBuf.Bytes())
+	tailExtendsLast := s.appendPath != "" && len(s.paths) > 0 && s.paths[len(s.paths)-1] == s.appendPath
+	lastAppendSize := s.appendFlushedSize
+	s.activeOps++
+	s.mu.Unlock()
+
+	defer s.finishActiveOp()
+
 	var totalWritten int64
-	paths := s.Paths()
 	wrote := false
-	for _, path := range paths {
+	lastPartWritten := false
+	for idx, path := range paths {
 		file, errOpen := os.Open(path)
 		if errOpen != nil {
 			if os.IsNotExist(errOpen) {
@@ -192,7 +376,11 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 				return totalWritten, errWrite
 			}
 		}
-		n, errCopy := io.Copy(w, file)
+		var reader io.Reader = file
+		if tailExtendsLast && idx == len(paths)-1 {
+			reader = io.LimitReader(file, lastAppendSize)
+		}
+		n, errCopy := io.Copy(w, reader)
 		totalWritten += n
 		if errClose := file.Close(); errClose != nil {
 			log.WithError(errClose).Warn("failed to close log part file")
@@ -204,6 +392,23 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 			return totalWritten, errCopy
 		}
 		wrote = true
+		if idx == len(paths)-1 {
+			lastPartWritten = true
+		}
+	}
+	if len(pending) > 0 {
+		if wrote && !(tailExtendsLast && lastPartWritten) {
+			n, errWrite := io.WriteString(w, "\n")
+			totalWritten += int64(n)
+			if errWrite != nil {
+				return totalWritten, errWrite
+			}
+		}
+		n, errWrite := w.Write(pending)
+		totalWritten += int64(n)
+		if errWrite != nil {
+			return totalWritten, errWrite
+		}
 	}
 	return totalWritten, nil
 }
@@ -217,7 +422,8 @@ func (s *FileBodySource) Bytes() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Cleanup removes all temp detail parts and their directory.
+// Cleanup removes all temp detail parts and their directory after waiting
+// for any in-flight internal file operations to close their handles.
 func (s *FileBodySource) Cleanup() error {
 	if s == nil {
 		return nil
@@ -227,11 +433,22 @@ func (s *FileBodySource) Cleanup() error {
 		s.mu.Unlock()
 		return nil
 	}
-	paths := make([]string, len(s.paths))
-	copy(paths, s.paths)
+	s.cleaned = true
+	s.appendBuf = bytes.Buffer{}
+	s.appendPath = ""
+	s.appendFlushedSize = 0
+	paths := s.paths
 	dir := s.dir
 	s.paths = nil
-	s.cleaned = true
+	s.dir = ""
+	if s.activeOps > 0 {
+		if s.cond == nil {
+			s.cond = sync.NewCond(&s.mu)
+		}
+		for s.activeOps > 0 {
+			s.cond.Wait()
+		}
+	}
 	s.mu.Unlock()
 
 	var firstErr error
