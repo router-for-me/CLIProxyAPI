@@ -835,3 +835,130 @@ func TestReadResponsesWebsocketInputServerCloseDoesNotMarkClientDisconnected(t *
 		t.Fatalf("socketCtx cause = %v, want %v", context.Cause(socketCtx), errPing)
 	}
 }
+
+type authFragmentedTerminalStreamExecutor struct {
+	provider   string
+	streamDone chan struct{}
+}
+
+func (e *authFragmentedTerminalStreamExecutor) Identifier() string { return e.provider }
+
+func (*authFragmentedTerminalStreamExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, errors.New("not implemented")
+}
+
+func (e *authFragmentedTerminalStreamExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	chunks := make(chan coreexecutor.StreamChunk, 4)
+	stopSupport := usage.SupportStreamDelivery(ctx)
+	go func() {
+		defer close(e.streamDone)
+		defer func() {
+			defer stopSupport()
+			close(chunks)
+			_, _ = usage.WaitStreamDelivery(ctx)
+		}()
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":1,\"response\":{\"id\":\"resp_auth_frag_1\",\"status\":\"in_progress\",\"model\":\"auth-ws-frag-model\"}}\n\n"),
+		}
+		// Split the response.completed SSE JSON object across two stream chunks.
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte("event: response.completed\ndata: {\"type\":\"response."),
+		}
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte("completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_auth_frag_1\",\"status\":\"completed\",\"model\":\"auth-ws-frag-model\",\"output\":[],\"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"total_tokens\":50}}}\n\n"),
+		}
+		<-ctx.Done()
+	}()
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func (*authFragmentedTerminalStreamExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	return auth, nil
+}
+
+func (*authFragmentedTerminalStreamExecutor) CountTokens(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, errors.New("not implemented")
+}
+
+func (*authFragmentedTerminalStreamExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestResponsesWebsocketAuthManagerFragmentedTerminalEarlyCompletionRecordsSuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		provider = "auth-ws-frag-provider"
+		model    = "auth-ws-frag-model"
+		authID   = "auth-ws-frag-1"
+	)
+
+	hook := &authResultCaptureHook{results: make(chan coreauth.Result, 4)}
+	exec := &authFragmentedTerminalStreamExecutor{
+		provider:   provider,
+		streamDone: make(chan struct{}),
+	}
+	manager := coreauth.NewManager(nil, nil, hook)
+	manager.RegisterExecutor(exec)
+	if _, errReg := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       authID,
+		Provider: provider,
+		Status:   coreauth.StatusActive,
+	}); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket failed: %v", errDial)
+	}
+	defer closeTestCloser(t, "websocket conn", conn)
+	if errDeadline := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
+		t.Fatalf("set read deadline failed: %v", errDeadline)
+	}
+
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte("{\"type\":\"response.create\",\"model\":\""+model+"\",\"input\":[{\"role\":\"user\",\"content\":\"hi\"}]}")); errWrite != nil {
+		t.Fatalf("write response.create failed: %v", errWrite)
+	}
+	for {
+		_, data, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("read websocket event failed: %v", errRead)
+		}
+		if ojson.GetBytesNoCopy(data, "type").String() == "response.completed" {
+			break
+		}
+	}
+	if errCtrl := conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, "done"),
+		time.Now().Add(time.Second),
+	); errCtrl != nil {
+		t.Fatalf("write close control failed: %v", errCtrl)
+	}
+	closeTestCloser(t, "websocket conn", conn)
+
+	select {
+	case <-exec.streamDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor stream did not finish after fragmented response.completed")
+	}
+
+	select {
+	case res := <-hook.results:
+		if !res.Success || !res.CompletedResponse || res.AuthID != authID {
+			t.Fatalf("recorded auth result = %+v, want Success=true CompletedResponse=true AuthID=%q", res, authID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for AuthManager recordExecutionResult on fragmented WS completion")
+	}
+}

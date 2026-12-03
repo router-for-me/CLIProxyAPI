@@ -4833,6 +4833,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 
 		var sawCompleted bool
 		var sawIncomplete bool
+		var completionTracker streamCompletionTracker
 		var chunkErr error
 		if streamRes != nil && streamRes.Chunks != nil {
 		streamDrain:
@@ -4853,7 +4854,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 						sawIncomplete = true
 					}
 					if len(chunk.Payload) > 0 {
-						comp, incomp := streamPayloadCompletionFlags(chunk.Payload)
+						comp, incomp := completionTracker.Observe(chunk.Payload)
 						if comp {
 							sawCompleted = true
 						}
@@ -4861,6 +4862,14 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 							sawIncomplete = true
 						}
 					}
+				}
+			}
+			if comp, incomp := completionTracker.Flush(); comp || incomp {
+				if comp {
+					sawCompleted = true
+				}
+				if incomp {
+					sawIncomplete = true
 				}
 			}
 		}
