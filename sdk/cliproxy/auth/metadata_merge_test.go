@@ -557,3 +557,30 @@ func TestMergeExistingAuthMetadataPortalAttributionDeterministic(t *testing.T) {
 		t.Fatalf("expected stale portal to be skipped when target defines oauth_provider, got %#v", reloginTarget.Metadata["portal"])
 	}
 }
+
+func TestMergeExistingAuthMetadataClaudeDoesNotRestoreStalePlanTier(t *testing.T) {
+	target := &Auth{
+		Provider: "claude",
+		Metadata: map[string]any{
+			"email":        "user@example.com",
+			"access_token": "new-tok",
+		},
+	}
+	MergeExistingAuthMetadata(target, map[string]any{
+		"organization_type": "claude_max",
+		"rate_limit_tier":   "default_claude_max_20x",
+		"priority":          5,
+		"note":              "keep-note",
+		"prefix":            "team",
+	})
+
+	if _, exists := target.Metadata["organization_type"]; exists {
+		t.Fatalf("expected stale organization_type to be skipped on Claude relogin, got %#v", target.Metadata["organization_type"])
+	}
+	if _, exists := target.Metadata["rate_limit_tier"]; exists {
+		t.Fatalf("expected stale rate_limit_tier to be skipped on Claude relogin, got %#v", target.Metadata["rate_limit_tier"])
+	}
+	if target.Metadata["priority"] != 5 || target.Metadata["note"] != "keep-note" || target.Metadata["prefix"] != "team" {
+		t.Fatalf("expected operator metadata preserved, got %#v", target.Metadata)
+	}
+}

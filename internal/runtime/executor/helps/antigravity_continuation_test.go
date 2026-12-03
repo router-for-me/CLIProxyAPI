@@ -1,0 +1,206 @@
+package helps
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+)
+
+func TestAntigravityPendingContinuationReplayKey(t *testing.T) {
+	if got := AntigravityPendingContinuationReplayKey("scope-a", ""); got != "" {
+		t.Fatalf("empty token key = %q, want empty", got)
+	}
+	if got := AntigravityPendingContinuationReplayKey("scope-a", "   "); got != "" {
+		t.Fatalf("whitespace token key = %q, want empty", got)
+	}
+	k1 := AntigravityPendingContinuationReplayKey("scope-a", "tok-1")
+	k2 := AntigravityPendingContinuationReplayKey("  scope-a  ", "  tok-1  ")
+	if len(k1) != 64 || k1 != k2 {
+		t.Fatalf("trimmed keys mismatched or non-sha256: k1=%q k2=%q", k1, k2)
+	}
+	kOtherScope := AntigravityPendingContinuationReplayKey("scope-b", "tok-1")
+	if k1 == kOtherScope {
+		t.Fatalf("different auth scopes collided: %q", k1)
+	}
+	kOtherToken := AntigravityPendingContinuationReplayKey("scope-a", "tok-2")
+	if k1 == kOtherToken {
+		t.Fatalf("different tokens collided: %q", k1)
+	}
+}
+
+func TestAntigravityDocHasContents(t *testing.T) {
+	if AntigravityDocHasContents(nil) {
+		t.Fatal("nil doc should not have contents")
+	}
+	if AntigravityDocHasContents(ojson.NewDocString(`{"request":{"continuationToken":"tok-1"}}`)) {
+		t.Fatal("compact continuation doc without contents should return false")
+	}
+	if AntigravityDocHasContents(ojson.NewDocString(`{"request":{"contents":[]}}`)) {
+		t.Fatal("empty request.contents array should return false")
+	}
+	if !AntigravityDocHasContents(ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)) {
+		t.Fatal("non-empty request.contents should return true")
+	}
+	if !AntigravityDocHasContents(ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)) {
+		t.Fatal("non-empty top-level contents should return true")
+	}
+}
+
+func TestAntigravityContinuationStrictFirstWinsDuplicateRequest(t *testing.T) {
+	// Duplicate "request" objects: 1st lacks continuationToken and contents, 2nd carries continuationToken.
+	dupNoFirstToken := []byte(`{"request":{"labels":{"other":"1"}},"request":{"continuationToken":"ct-second","labels":{"cascade_id":"c-second"}}}`)
+	docNoFirstToken := ojson.NewDoc(dupNoFirstToken)
+
+	sessTok := cliproxysession.ExtractAntigravityContinuationTokenFromRequest(dupNoFirstToken)
+	docTok := ExtractAntigravityRequestContinuationTokenDoc(docNoFirstToken)
+	if sessTok != "" || docTok != "" {
+		t.Fatalf("duplicate request fell through to 2nd request: session=%q doc=%q, want both empty", sessTok, docTok)
+	}
+	if HasAntigravityContinuationTokenDoc(docNoFirstToken) {
+		t.Fatal("HasAntigravityContinuationTokenDoc fell through to 2nd duplicate request")
+	}
+	if HasAntigravityContinuationTokenBytes(dupNoFirstToken) {
+		t.Fatal("HasAntigravityContinuationTokenBytes fell through to 2nd duplicate request")
+	}
+	if _, ok := BuildCompactAntigravityContinuationPayload(dupNoFirstToken, "gemini-4-carbon-high"); ok {
+		t.Fatal("BuildCompactAntigravityContinuationPayload accepted token from 2nd duplicate request")
+	}
+
+	// Duplicate "request" objects: 1st has continuationToken without contents, 2nd has contents + different token.
+	dupFirstTokenOnly := []byte(`{"request":{"continuationToken":"ct-first","labels":{"cascade_id":"c-first"}},"request":{"continuationToken":"ct-second","contents":[{"role":"user","parts":[{"text":"second"}]}]}}`)
+	docFirstTokenOnly := ojson.NewDoc(dupFirstTokenOnly)
+
+	if gotSess := cliproxysession.ExtractAntigravityContinuationTokenFromRequest(dupFirstTokenOnly); gotSess != "ct-first" {
+		t.Fatalf("session.ExtractAntigravityContinuationTokenFromRequest = %q, want ct-first", gotSess)
+	}
+	if gotDoc := ExtractAntigravityRequestContinuationTokenDoc(docFirstTokenOnly); gotDoc != "ct-first" {
+		t.Fatalf("ExtractAntigravityRequestContinuationTokenDoc = %q, want ct-first", gotDoc)
+	}
+	if !HasAntigravityContinuationTokenDoc(docFirstTokenOnly) || !HasAntigravityContinuationTokenBytes(dupFirstTokenOnly) {
+		t.Fatal("expected HasAntigravityContinuationToken* to detect first-wins token")
+	}
+	if AntigravityDocHasContents(docFirstTokenOnly) {
+		t.Fatal("AntigravityDocHasContents fell through to 2nd duplicate request")
+	}
+	compact, okCompact := BuildCompactAntigravityContinuationPayload(dupFirstTokenOnly, "gemini-4-carbon-high")
+	if !okCompact {
+		t.Fatal("BuildCompactAntigravityContinuationPayload failed on first-wins compact continuation")
+	}
+	compactStr := string(compact)
+	if strings.Contains(compactStr, "ct-second") || strings.Contains(compactStr, `"contents"`) || strings.Count(compactStr, `"request":`) != 1 {
+		t.Fatalf("compact continuation retained 2nd duplicate request: %s", compactStr)
+	}
+	if got := ojson.GetBytesNoCopy(compact, "request.continuationToken").String(); got != "ct-first" {
+		t.Fatalf("compact continuationToken = %q, want ct-first", got)
+	}
+
+	// Duplicate flat top-level keys: 1st continuationToken & 1st labels must win in compact builder.
+	dupFlat := []byte(`{"continuationToken":"ct-flat-1","continuationToken":"ct-flat-2","labels":{"cascade_id":"c-flat-1"},"labels":{"cascade_id":"c-flat-2"}}`)
+	compactFlat, okFlat := BuildCompactAntigravityContinuationPayload(dupFlat, "gemini-4-carbon-high")
+	if !okFlat {
+		t.Fatal("BuildCompactAntigravityContinuationPayload failed on duplicate flat payload")
+	}
+	flatStr := string(compactFlat)
+	if strings.Contains(flatStr, "ct-flat-2") || strings.Contains(flatStr, "c-flat-2") {
+		t.Fatalf("flat compact continuation used trailing duplicate keys: %s", flatStr)
+	}
+	if got := ojson.GetBytesNoCopy(compactFlat, "request.continuationToken").String(); got != "ct-flat-1" {
+		t.Fatalf("flat compact continuationToken = %q, want ct-flat-1", got)
+	}
+	if got := ojson.GetBytesNoCopy(compactFlat, "request.labels.cascade_id").String(); got != "c-flat-1" {
+		t.Fatalf("flat compact cascade_id = %q, want c-flat-1", got)
+	}
+}
+
+func TestAntigravityContinuationUnicodeEscapedKeys(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		wantTok string
+	}{
+		{
+			name:    "nested unicode-escaped continuationToken",
+			payload: `{"request":{"\u0063ontinuationToken":"tok-1"}}`,
+			wantTok: "tok-1",
+		},
+		{
+			name:    "nested unicode-escaped request and continuation_token",
+			payload: `{"\u0072equest":{"\u0063ontinuation_token":"tok-2"}}`,
+			wantTok: "tok-2",
+		},
+		{
+			name:    "flat unicode-escaped continuationToken",
+			payload: `{"\u0063ontinuationToken":"tok-3"}`,
+			wantTok: "tok-3",
+		},
+		{
+			name:    "unicode escape in unrelated text without continuationToken",
+			payload: `{"request":{"contents":[{"role":"user","parts":[{"text":"\u0063hello"}]}]}}`,
+			wantTok: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.payload)
+			doc := ojson.NewDoc(raw)
+			wantHas := tc.wantTok != ""
+
+			if gotBytes := HasAntigravityContinuationTokenBytes(raw); gotBytes != wantHas {
+				t.Fatalf("HasAntigravityContinuationTokenBytes() = %v, want %v", gotBytes, wantHas)
+			}
+			if gotDoc := HasAntigravityContinuationTokenDoc(doc); gotDoc != wantHas {
+				t.Fatalf("HasAntigravityContinuationTokenDoc() = %v, want %v", gotDoc, wantHas)
+			}
+			if gotDocTok := ExtractAntigravityRequestContinuationTokenDoc(doc); gotDocTok != tc.wantTok {
+				t.Fatalf("ExtractAntigravityRequestContinuationTokenDoc() = %q, want %q", gotDocTok, tc.wantTok)
+			}
+			if gotSessTok := cliproxysession.ExtractAntigravityContinuationTokenFromRequest(raw); gotSessTok != tc.wantTok {
+				t.Fatalf("session.ExtractAntigravityContinuationTokenFromRequest() = %q, want %q", gotSessTok, tc.wantTok)
+			}
+		})
+	}
+}
+
+func TestIsAntigravityContinuationBudgetExhaustedErrorExactJSONIntCode(t *testing.T) {
+	for _, codeJSON := range []string{`3`, `"3"`, `11`, `"11"`, `400`, `"400"`} {
+		body := []byte(`{"error":{"code":` + codeJSON + `,"message":"max_output_tokens has already been exhausted"}}`)
+		if !IsAntigravityContinuationBudgetExhaustedError(http.StatusBadRequest, body) {
+			t.Fatalf("code=%s: IsAntigravityContinuationBudgetExhaustedError = false, want true", codeJSON)
+		}
+	}
+	for _, codeJSON := range []string{`3.00000000000000001`, `"3.00000000000000001"`, `3.5`, `"9"`, `"bogus"`} {
+		body := []byte(`{"error":{"code":` + codeJSON + `,"message":"max_output_tokens has already been exhausted"}}`)
+		if IsAntigravityContinuationBudgetExhaustedError(http.StatusBadRequest, body) {
+			t.Fatalf("code=%s: IsAntigravityContinuationBudgetExhaustedError = true, want false", codeJSON)
+		}
+	}
+}
+
+func TestAntigravityContinuationReadsSnakeCaseUsageAndMetadata(t *testing.T) {
+	prev := []byte(`{"promptTokenCount":12,"candidates_token_count":3,"thoughts_token_count":2,"candidates_tokens_details":[{"modality":"TEXT","token_count":3}]}`)
+	curr := []byte(`{"prompt_token_count":0,"candidatesTokenCount":4,"thoughtsTokenCount":1,"tool_use_prompt_token_count":2,"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":4}]}`)
+	merged := AccumulateAntigravityUsageMetadata(prev, curr)
+	for path, want := range map[string]int64{
+		"promptTokenCount": 0, "candidatesTokenCount": 7, "thoughtsTokenCount": 3,
+		"toolUsePromptTokenCount": 2, "totalTokenCount": 12, "candidatesTokensDetails.0.tokenCount": 7,
+	} {
+		if got := ojson.GetBytes(merged, path); !got.Exists() || got.Int() != want {
+			t.Errorf("%s = %s, want %d; usage = %s", path, got.Raw, want, merged)
+		}
+	}
+	frame := []byte(`{"response":{"candidates":[{"finish_reason":"CONTINUATION","continuation_token":"token","grounding_metadata":{"webSearchQueries":["example"]}}]}}`)
+	if token, boundary := ExtractAntigravityContinuationToken(frame); !boundary || token != "token" {
+		t.Fatalf("expected continuation, got %q, %t", token, boundary)
+	}
+	stripped := StripAntigravityIntermediateContinuationPayload(frame)
+	if ojson.GetBytes(stripped, "response.candidates.0.finish_reason").Exists() || ojson.GetBytes(stripped, "response.candidates.0.continuation_token").Exists() {
+		t.Fatalf("intermediate finish reason or token was not stripped: %s", stripped)
+	}
+	if !AntigravityContinuationFrameHasContent(stripped) {
+		t.Fatal("snake_case grounding metadata was not recognized as content")
+	}
+}

@@ -36,7 +36,7 @@ func TestManagerExecute_AntigravityCreditsRefreshesAndRetriesUnauthorized(t *tes
 	}
 	exec.executeFn = func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 		if !AntigravityCreditsRequested(ctx) {
-			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 		}
 		if authAccessToken(auth) == "initial-token" {
 			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}
@@ -99,7 +99,7 @@ func TestManagerExecute_AntigravityCreditsPropagatesCancellationDuringRefresh(t 
 	}
 	exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 		if !AntigravityCreditsRequested(ctx) {
-			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 		}
 		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}
 	}

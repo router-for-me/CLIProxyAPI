@@ -3131,6 +3131,120 @@ func TestClaudeExecutor_CountTokensRebuildsMidSystemMessagesBeforeValidation(t *
 	}
 }
 
+func TestClaudeExecutor_CountTokensAllowsInPlaceSystemRoleForCustomBaseURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected upstream count_tokens request: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	executor := NewClaudeExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{
+		"api_key":  "key-123",
+		"base_url": server.URL,
+	}}
+
+	basePayload := []byte(`{
+		"system":"top",
+		"messages":[
+			{"role":"user","content":"one"},
+			{"role":"assistant","content":"two"}
+		]
+	}`)
+	baseResp, errBase := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "claude-sonnet-4-5",
+		Payload: basePayload,
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+	if errBase != nil {
+		t.Fatalf("baseline CountTokens() error = %v", errBase)
+	}
+	baseCount := ojson.GetBytes(baseResp.Payload, "input_tokens").Int()
+	if baseCount <= 0 {
+		t.Fatalf("baseline input_tokens = %d, want positive count", baseCount)
+	}
+
+	validCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "string content system turn",
+			payload: `{
+				"system":"top",
+				"messages":[
+					{"role":"user","content":"one"},
+					{"role":"system","content":"count me"},
+					{"role":"assistant","content":"two"}
+				]
+			}`,
+		},
+		{
+			name: "typed content block array system turn",
+			payload: `{
+				"system":"top",
+				"messages":[
+					{"role":"user","content":"one"},
+					{"role":"system","content":[{"type":"text","text":"count me too"}]},
+					{"role":"assistant","content":"two"}
+				]
+			}`,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, errCount := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-4-5",
+				Payload: []byte(tc.payload),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+			if errCount != nil {
+				t.Fatalf("CountTokens() error = %v", errCount)
+			}
+			got := ojson.GetBytes(resp.Payload, "input_tokens").Int()
+			if got <= baseCount {
+				t.Fatalf("input_tokens = %d, want > baseline %d; payload = %s", got, baseCount, resp.Payload)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name          string
+		payload       string
+		wantErrSubstr string
+	}{
+		{
+			name:          "unknown role still rejected",
+			payload:       `{"messages":[{"role":"tool","content":"hello"}]}`,
+			wantErrSubstr: "message role must be user, assistant, or system",
+		},
+		{
+			name:          "system turn with invalid content still rejected",
+			payload:       `{"messages":[{"role":"user","content":"one"},{"role":"system","content":42}]}`,
+			wantErrSubstr: "message content must be a string or array",
+		},
+		{
+			name:          "system turn with untyped content block still rejected",
+			payload:       `{"messages":[{"role":"user","content":"one"},{"role":"system","content":[{"text":"missing type"}]}]}`,
+			wantErrSubstr: "content blocks must be typed objects",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errCount := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-4-5",
+				Payload: []byte(tc.payload),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+			assertStatusErr(t, errCount, http.StatusBadRequest)
+			if !strings.Contains(errCount.Error(), tc.wantErrSubstr) {
+				t.Fatalf("error = %q, want substring %q", errCount.Error(), tc.wantErrSubstr)
+			}
+			requestErr, ok := errCount.(cliproxyexecutor.RequestScopedError)
+			if !ok || !requestErr.IsRequestScoped() {
+				t.Fatalf("error %T is not request-scoped", errCount)
+			}
+		})
+	}
+}
+
 func TestClaudeExecutor_ReusesUserIDAcrossModelsWhenCacheEnabled(t *testing.T) {
 	var userIDs []string
 	var requestModels []string
@@ -5075,6 +5189,53 @@ func TestRelocateClaudeSystemPromptForCountTokensKeepsBlocksSeparate(t *testing.
 			assertClaudeMidConversationSystemMessage(t, out, 2, "second guidance", "")
 		})
 	}
+}
+
+func TestClaudeAdvisorDeclarationKeepsCallerSystemPlacementStable(t *testing.T) {
+	base := `{
+		"model": "claude-opus-5",
+		"system": [{"type": "text", "text": "caller guidance"}],
+		"tools": [{"type": "advisor_20260301", "name": "advisor"}],
+		"messages": [{"role": "user", "content": "hello"}]
+	}`
+	withAdvisorResult := `{
+		"model": "claude-opus-5",
+		"system": [{"type": "text", "text": "caller guidance"}],
+		"tools": [{"type": "advisor_20260301", "name": "advisor"}],
+		"messages": [
+			{"role": "user", "content": "hello"},
+			{"role": "assistant", "content": [{"type": "server_tool_use", "id": "srvtoolu_adv1", "name": "advisor", "input": {}}]},
+			{"role": "user", "content": [{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_adv1", "content": {"type": "advisor_redacted_result", "encrypted_content": "ciphertext123"}}]}
+		]
+	}`
+
+	for _, test := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "before advisor call", payload: base},
+		{name: "after advisor result", payload: withAdvisorResult},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			out := checkSystemInstructionsWithMode([]byte(test.payload), false)
+			if got := ojson.GetBytes(out, "messages.#").Int(); got != int64(len(ojson.GetBytes([]byte(test.payload), "messages").Array())) {
+				t.Fatalf("messages count changed with advisor declaration: got %d: %s", got, out)
+			}
+			if got := ojson.GetBytes(out, "system.2.text").String(); got != "caller guidance" {
+				t.Fatalf("system caller block = %q, want top-level caller guidance: %s", got, out)
+			}
+		})
+	}
+
+	t.Run("count tokens", func(t *testing.T) {
+		out := relocateClaudeSystemPromptForCountTokens([]byte(base), false)
+		if got := ojson.GetBytes(out, "messages.#").Int(); got != 1 {
+			t.Fatalf("count_tokens message count = %d, want 1 without system splice: %s", got, out)
+		}
+		if got := ojson.GetBytes(out, "system.0.text").String(); got != "caller guidance" {
+			t.Fatalf("count_tokens caller system = %q, want caller guidance in top-level system: %s", got, out)
+		}
+	})
 }
 
 func TestCheckSystemInstructionsWithMode_AdvisorToolResultPreservesTopLevelSystemAndKeepsMessagesIntact(t *testing.T) {
@@ -11125,5 +11286,61 @@ func TestClaudeExecutor_PayloadFilterRemovesPreservedThinkingInjection(t *testin
 	seenBody, _ := runClaudeExecutorCapture(t, cfg, "", false, "claude-haiku-5-5", preservedThinkingReplayPayload("claude-haiku-5-5"))
 	if ojson.GetBytes(seenBody, "thinking.block_binding").Exists() {
 		t.Fatalf("payload filter must remove injected block_binding: %s", seenBody)
+	}
+}
+
+func TestStripTranslatedDefaultMaxTokens_GeminiSnakeCaseAndInvalidValues_Issue8112(t *testing.T) {
+	translated := []byte(`{"model":"claude-sonnet-4-6","max_tokens":32000,"messages":[]}`)
+
+	cases := []struct {
+		name       string
+		original   string
+		wantExists bool
+	}{
+		{
+			name:       "snake_case generation_config.max_output_tokens keeps max_tokens",
+			original:   `{"generation_config":{"max_output_tokens":2048}}`,
+			wantExists: true,
+		},
+		{
+			name:       "mixed generationConfig.max_output_tokens keeps max_tokens",
+			original:   `{"generationConfig":{"max_output_tokens":2048}}`,
+			wantExists: true,
+		},
+		{
+			name:       "null maxOutputTokens strips default max_tokens",
+			original:   `{"generationConfig":{"maxOutputTokens":null}}`,
+			wantExists: false,
+		},
+		{
+			name:       "zero maxOutputTokens strips default max_tokens",
+			original:   `{"generationConfig":{"maxOutputTokens":0}}`,
+			wantExists: false,
+		},
+		{
+			name:       "zero maxOutputTokens with positive max_output_tokens keeps max_tokens",
+			original:   `{"generationConfig":{"maxOutputTokens":0,"max_output_tokens":2048}}`,
+			wantExists: true,
+		},
+		{
+			name:       "camel generationConfig with zero does not fall through to sibling generation_config",
+			original:   `{"generationConfig":{"maxOutputTokens":0},"generation_config":{"max_output_tokens":2048}}`,
+			wantExists: false,
+		},
+		{
+			name:       "non-numeric max_output_tokens strips default max_tokens",
+			original:   `{"generation_config":{"max_output_tokens":"2048"}}`,
+			wantExists: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := stripTranslatedDefaultMaxTokens(sdktranslator.FormatGemini, []byte(tc.original), translated)
+			gotExists := ojson.GetBytes(out, "max_tokens").Exists()
+			if gotExists != tc.wantExists {
+				t.Fatalf("max_tokens exists = %v, want %v; out=%s", gotExists, tc.wantExists, out)
+			}
+		})
 	}
 }

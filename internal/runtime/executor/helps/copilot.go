@@ -206,9 +206,10 @@ func NormalizeCopilotRequest(doc *ojson.Doc, route copilot.Route, from translato
 }
 
 func SetCopilotInferenceHeaders(header http.Header, route copilot.Route, root ojson.Result, initiator string, turn CopilotTurn) {
-	header.Set("User-Agent", copilot.CLIUserAgent+" client/sdk")
+	header.Set("User-Agent", copilot.CLIUserAgent+" client/github/cli")
 	header.Set("Editor-Version", copilot.CLIEditor)
 	header.Set("Copilot-Integration-Id", "copilot-developer-cli")
+	header.Set("Copilot-Harness-Id", "copilot-sdk")
 	header.Set("X-GitHub-Api-Version", "2026-08-01")
 	if root.Get("stream").Bool() {
 		header.Set("X-Stainless-Helper-Method", "stream")
@@ -223,7 +224,7 @@ func SetCopilotInferenceHeaders(header http.Header, route copilot.Route, root oj
 	header.Set("X-Agent-Task-Id", turn.task.String())
 	header.Set("X-Client-Session-Id", turn.session.String())
 	path := "messages"
-	if route.Format == translator.FormatOpenAIResponse {
+	if route.Format == translator.FormatOpenAIResponse || route.Format == translator.FormatOpenAIDecisions {
 		path = "input"
 	}
 	for _, item := range root.Get(path).Array() {

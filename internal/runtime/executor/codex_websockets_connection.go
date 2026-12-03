@@ -80,6 +80,12 @@ func writeWebsocketPayloadMessage(provider string, sess *codexWebsocketSession, 
 	payloadBytes := len(payload)
 	start := time.Now()
 	log.Debugf("%s websockets: write payload started session=%s session_object=%s bytes=%d", provider, sessionID, sessionKind, payloadBytes)
+	if payloadBytes > codexWebsocketWriteChunkSize {
+		if activity := helps.WebsocketActivity(conn); activity != nil {
+			activity.BeginDataTransfer()
+			defer activity.EndDataTransfer()
+		}
+	}
 	var errSend error
 	if sess != nil {
 		errSend = sess.writeMessage(conn, websocket.TextMessage, payload)
@@ -209,16 +215,40 @@ func frameCodexWebsocketRequestBody(body []byte) []byte {
 	return body
 }
 
+// extendCodexWebsocketReadDeadline updates the underlying net.Conn read deadline directly.
+// Using net.Conn.SetReadDeadline (which is documented safe for concurrent calls with active reads)
+// avoids invoking gorilla/websocket.Conn reader methods concurrently across goroutines.
+func extendCodexWebsocketReadDeadline(conn *websocket.Conn) {
+	if conn == nil {
+		return
+	}
+	underlying := conn.UnderlyingConn()
+	if underlying == nil {
+		return
+	}
+	_ = underlying.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+}
+
+func readCodexWebsocketDataMessage(conn *websocket.Conn) (int, []byte, error) {
+	msgType, reader, err := conn.NextReader()
+	if err != nil {
+		return msgType, nil, err
+	}
+	if activity := helps.WebsocketActivity(conn); activity != nil {
+		activity.BeginDataTransfer()
+		defer activity.EndDataTransfer()
+	}
+	payload, err := io.ReadAll(reader)
+	return msgType, payload, err
+}
+
 func readCodexWebsocketMessage(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead) (int, []byte, error) {
 	if sess == nil {
 		if conn == nil {
 			return 0, nil, fmt.Errorf("codex websockets executor: websocket conn is nil")
 		}
-		if helps.WebsocketActivity(conn) == nil {
-			_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
-		}
-		msgType, payload, errRead := conn.ReadMessage()
-		return msgType, payload, errRead
+		extendCodexWebsocketReadDeadline(conn)
+		return readCodexWebsocketDataMessage(conn)
 	}
 	if conn == nil {
 		return 0, nil, fmt.Errorf("codex websockets executor: websocket conn is nil")

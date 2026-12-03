@@ -36,6 +36,8 @@ func TestAntigravityExecutorCAQSTwoTurnReplay(t *testing.T) {
 			cache.SetSignatureBypassStrictMode(mode.strict)
 			for _, streaming := range []bool{false, true} {
 				t.Run(fmt.Sprintf("stream=%t", streaming), func(t *testing.T) {
+					cache.ClearAntigravityCredentialSignatures()
+					t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 					model := "claude-opus-5-5-high"
 					response := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"checked calculation","thoughtSignature":"` + sig + `"},{"text":"34113"}]},"finishReason":"STOP"}],"modelVersion":"claude-opus-5-5-high","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":3,"totalTokenCount":15}}}`)
 					requests := make(chan []byte, 2)

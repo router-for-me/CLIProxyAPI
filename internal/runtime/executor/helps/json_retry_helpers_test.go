@@ -3,6 +3,7 @@ package helps
 import (
 	"math"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -312,4 +313,181 @@ func TestParseRetryDelayWithHeaders_FallbackAndPrecedence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetryDelayTruncatedKeyAtEOF(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{
+			name: "unclosed retryDelay key at EOF",
+			raw:  `{"error":{"details":[{"retryDelay`,
+			want: true,
+		},
+		{
+			name: "unclosed quotaResetDelay key at EOF",
+			raw:  `{"error":{"details":[{"quotaResetDelay`,
+			want: true,
+		},
+		{
+			name: "unclosed quotaResetDelay key after comma and space at EOF",
+			raw:  `{"error":{"details":[{"a":1, "quotaResetDelay`,
+			want: true,
+		},
+		{
+			name: "unclosed retryDelay key after comma at EOF",
+			raw:  `{"error":{"details":[{"a":1,"retryDelay`,
+			want: true,
+		},
+		{
+			name: "truncated retryDelay array element after comma does not trigger",
+			raw:  `{"error":{"details":["diagnostic","retryDelay`,
+			want: false,
+		},
+		{
+			name: "truncated quotaResetDelay array element after comma does not trigger",
+			raw:  `{"error":{"details":["diagnostic", "quotaResetDelay`,
+			want: false,
+		},
+		{
+			name: "truncated retryDelay key after string containing bracket triggers",
+			raw:  `{"error":{"message":"unmatched [ bracket","retryDelay`,
+			want: true,
+		},
+		{
+			name: "unclosed retryDelay key after comma and newline at EOF",
+			raw:  "{\"error\":{\"details\":[{\"a\":1,\n  \"retryDelay",
+			want: true,
+		},
+		{
+			name: "truncated retryDelay value after colon does not trigger",
+			raw:  `{"error":{"message":"retryDelay`,
+			want: false,
+		},
+		{
+			name: "truncated quotaResetDelay value after colon does not trigger",
+			raw:  `{"error":{"message":"quotaResetDelay`,
+			want: false,
+		},
+		{
+			name: "unclosed retryDelay key with trailing whitespace at EOF",
+			raw:  "{\"error\":{\"details\":[{\"retryDelay  \n",
+			want: true,
+		},
+		{
+			name: "unclosed quotaResetDelay key with trailing whitespace at EOF",
+			raw:  "{\"error\":{\"details\":[{\"quotaResetDelay \r\n",
+			want: true,
+		},
+		{
+			name: "escaped retryDelay quote inside message at EOF does not trigger",
+			raw:  `{"error":{"message":"debug \"retryDelay`,
+			want: false,
+		},
+		{
+			name: "unrelated key with retryDelay prefix does not trigger",
+			raw:  `{"error":{"details":[{"retryDelayExtra":"2s"`,
+			want: false,
+		},
+		{
+			name: "null retryDelay followed by truncated quotaResetDelay triggers",
+			raw:  `{"error":{"details":[{"retryDelay":null,"quotaResetDelay":"999`,
+			want: true,
+		},
+		{
+			name: "valid retryDelay and null quotaResetDelay with truncated unrelated key stays false",
+			raw:  `{"error":{"details":[{"retryDelay":"2s","quotaResetDelay":null,"other":"trunc`,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExceedsAntigravityRetryDelayCeiling(nil, []byte(tc.raw), now); got != tc.want {
+				t.Fatalf("ExceedsAntigravityRetryDelayCeiling(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("large repeated-key input completes in single linear pass", func(t *testing.T) {
+		const repeats = 20000
+		var b strings.Builder
+		b.Grow(repeats*24 + 64)
+		b.WriteString(`{"error":{"details":[`)
+		for i := 0; i < repeats; i++ {
+			b.WriteString(`{"retryDelay":"2s"},`)
+		}
+		prefix := b.String()
+
+		benign := prefix + `{"other":"trunc`
+		if hasTruncatedRetryDelayKey(benign) {
+			t.Fatal("hasTruncatedRetryDelayKey(large benign repeated keys) = true, want false")
+		}
+
+		truncated := prefix + `{"quotaResetDelay":"999`
+		if !hasTruncatedRetryDelayKey(truncated) {
+			t.Fatal("hasTruncatedRetryDelayKey(large repeated keys + truncated tail) = false, want true")
+		}
+
+		unclosedKey := prefix + `{"retryDelay`
+		if !hasTruncatedRetryDelayKey(unclosedKey) {
+			t.Fatal("hasTruncatedRetryDelayKey(large repeated keys + unclosed key) = false, want true")
+		}
+	})
+}
+
+func TestParseRetryAfterHeaderDuration_RetryAfterMSPrecedence(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("retry-after-ms takes precedence over Retry-After", func(t *testing.T) {
+		hdr := http.Header{}
+		hdr.Set("Retry-After-Ms", "1500")
+		hdr.Set("Retry-After", "10")
+		d, errParse := ParseRetryDelayWithHeaders(hdr, nil, now)
+		if errParse != nil || d == nil {
+			t.Fatalf("ParseRetryDelayWithHeaders() = (%v, %v), want 1500ms", d, errParse)
+		}
+		if *d != 1500*time.Millisecond {
+			t.Fatalf("delay = %v, want 1500ms", *d)
+		}
+	})
+
+	t.Run("non-canonical lowercase retry-after-ms map key is honored", func(t *testing.T) {
+		hdr := http.Header{
+			"retry-after-ms": []string{"250"},
+			"Retry-After":    []string{"30"},
+		}
+		d := parseRetryAfterHeaderDuration(hdr, now, true)
+		if d == nil || *d != 250*time.Millisecond {
+			t.Fatalf("delay = %v, want 250ms", d)
+		}
+	})
+
+	t.Run("zero retry-after-ms respects allowZeroSeconds and falls back when disallowed", func(t *testing.T) {
+		hdr := http.Header{
+			"retry-after-ms": []string{"0"},
+			"Retry-After":    []string{"5"},
+		}
+		if d := parseRetryAfterHeaderDuration(hdr, now, true); d == nil || *d != 0 {
+			t.Fatalf("allowZero=true delay = %v, want 0", d)
+		}
+		if d := parseRetryAfterHeaderDuration(hdr, now, false); d == nil || *d != 5*time.Second {
+			t.Fatalf("allowZero=false delay = %v, want fallback 5s", d)
+		}
+	})
+
+	t.Run("invalid or negative retry-after-ms falls back to Retry-After", func(t *testing.T) {
+		for _, bad := range []string{"-100", "abc", "1.5"} {
+			hdr := http.Header{}
+			hdr.Set("Retry-After-Ms", bad)
+			hdr.Set("Retry-After", "7")
+			d := parseRetryAfterHeaderDuration(hdr, now, true)
+			if d == nil || *d != 7*time.Second {
+				t.Fatalf("retry-after-ms=%q delay = %v, want fallback 7s", bad, d)
+			}
+		}
+	})
 }

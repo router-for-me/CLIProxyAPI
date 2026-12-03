@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -101,6 +103,12 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if binding, _ := auth.Metadata[antigravity.LoginAccountBindingKey].(string); binding != "" && cliproxyauth.HasAuthCreationIntent(ctx) {
+		if errOwner := checkAntigravityFileLoginSave(ctx, path, binding, auth); errOwner != nil {
+			return "", errOwner
+		}
+	}
+
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)
 	}
@@ -137,23 +145,11 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 				if jsonEqual(existing, raw) {
 					break
 				}
-				file, errOpen := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
-				if errOpen != nil {
-					return "", fmt.Errorf("auth filestore: open existing failed: %w", errOpen)
-				}
-				if _, errWrite := file.Write(raw); errWrite != nil {
-					_ = file.Close()
-					return "", fmt.Errorf("auth filestore: write existing failed: %w", errWrite)
-				}
-				if errClose := file.Close(); errClose != nil {
-					return "", fmt.Errorf("auth filestore: close existing failed: %w", errClose)
-				}
-			} else if os.IsNotExist(errRead) {
-				if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
-					return "", fmt.Errorf("auth filestore: write file failed: %w", errWrite)
-				}
-			} else {
+			} else if !os.IsNotExist(errRead) {
 				return "", fmt.Errorf("auth filestore: read existing failed: %w", errRead)
+			}
+			if errWrite := misc.WriteFileAtomic(path, raw, 0o600); errWrite != nil {
+				return "", fmt.Errorf("auth filestore: write file failed: %w", errWrite)
 			}
 		default:
 			return "", fmt.Errorf("auth filestore: nothing to persist for %s", auth.ID)
@@ -172,6 +168,36 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	}
 
 	return path, nil
+}
+
+// checkAntigravityFileLoginSave runs under the store's save lock to recheck any
+// legacy identity proof against the credential being replaced.
+func checkAntigravityFileLoginSave(ctx context.Context, path, binding string, auth *cliproxyauth.Auth) error {
+	if proof, ok := ctx.Value(antigravityLegacyProofKey{}).(antigravityLegacyProof); ok {
+		existing, errRead := antigravity.ReadLoginCredentialFile(path)
+		existingBinding, hasBinding := existing[antigravity.LoginAccountBindingKey]
+		if errRead != nil || proof.id != auth.ID || proof.accessToken == "" ||
+			!strings.EqualFold(metadataStringValue(existing, "type"), "antigravity") ||
+			cliproxyauth.AntigravityAccessToken(&cliproxyauth.Auth{Metadata: existing}) != proof.accessToken ||
+			(hasBinding && existingBinding != "") {
+			return errAntigravityLoginRecovery
+		}
+		return nil
+	}
+	isCanonical := filepath.Base(path) == "antigravity-"+binding+".json"
+	if isCanonical {
+		// Ordinary login paths that save directly must not fork an email-named
+		// credential. Targeted recovery saves to the selected file instead.
+		if legacy := antigravity.CredentialFileName(metadataStringValue(auth.Metadata, "email")); legacy != "" {
+			if _, errStat := os.Lstat(filepath.Join(filepath.Dir(path), legacy)); !os.IsNotExist(errStat) {
+				return errAntigravityLoginRecovery
+			}
+		}
+	}
+	// Keep targeted recovery compatibility on the direct store path. Managed
+	// ordinary logins must have a matching binding or independently proven bearer.
+	managed, _ := ctx.Value(antigravityManagedSaveKey{}).(bool)
+	return antigravity.CheckLoginCredentialFile(path, auth.Metadata, !managed && !isCanonical)
 }
 
 // List enumerates all auth JSON files under the configured directory.

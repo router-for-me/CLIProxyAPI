@@ -469,3 +469,44 @@ api-keys:
 		t.Fatalf("ClaudeKey[0].Cloak.SensitivePatternsReplace = %#v", cfg.ClaudeKey)
 	}
 }
+
+func TestV8Validate_DevinModelLevelCooling(t *testing.T) {
+	v8YAML := []byte(`config-version: 8
+oauth:
+  providers:
+    devin:
+      model-level-cooling: true
+`)
+	if err := ValidateV8Config(v8YAML); err != nil {
+		t.Fatalf("ValidateV8Config() error = %v", err)
+	}
+	cfg, errParse := ParseConfigBytes(v8YAML)
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if !cfg.Devin.ModelLevelCooling {
+		t.Fatal("cfg.Devin.ModelLevelCooling = false, want true")
+	}
+	if cloned := cfg.CloneForRuntime(); cloned == nil || !cloned.Devin.ModelLevelCooling {
+		t.Fatalf("CloneForRuntime().Devin.ModelLevelCooling = false, want true")
+	}
+
+	legacyYAML := []byte(`devin:
+  model-level-cooling: true
+`)
+	legacyCfg, errLegacy := ParseConfigBytes(legacyYAML)
+	if errLegacy != nil {
+		t.Fatalf("ParseConfigBytes(legacy) error = %v", errLegacy)
+	}
+	if !legacyCfg.Devin.ModelLevelCooling {
+		t.Fatal("legacyCfg.Devin.ModelLevelCooling = false, want true")
+	}
+
+	defaultCfg, errDefault := ParseConfigBytes([]byte("config-version: 8\n"))
+	if errDefault != nil {
+		t.Fatalf("ParseConfigBytes(default) error = %v", errDefault)
+	}
+	if defaultCfg.Devin.ModelLevelCooling {
+		t.Fatal("defaultCfg.Devin.ModelLevelCooling = true, want false")
+	}
+}

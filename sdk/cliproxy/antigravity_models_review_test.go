@@ -137,3 +137,88 @@ func TestAntigravityRetrySchedulerPreservesJitterDeadlines(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityAICodeProbeBaseURLRejectsCleartextAndQuotaProjectParity(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+
+	unsafeAuth := &coreauth.Auth{
+		ID:         "probe-cleartext-business",
+		Provider:   "antigravity",
+		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
+		Metadata:   map[string]any{"project_id": "proj-valid"},
+	}
+	if urls := coreauth.AntigravityEffectiveModelProbeBaseURLs(unsafeAuth); len(urls) != 1 || urls[0] != antigravityModelBaseURLDaily {
+		t.Fatalf("CCPA probe URLs did not exclude http://businessaicode.googleapis.com: %v", urls)
+	}
+	baseURL, explicit := resolveAntigravityAICodeProbeBaseURL(unsafeAuth)
+	if explicit || baseURL != antigravityAICodeProdEndpoint {
+		t.Fatalf("resolveAntigravityAICodeProbeBaseURL(http businessaicode) = (%q, %v), want (%q, false)", baseURL, explicit, antigravityAICodeProdEndpoint)
+	}
+
+	safeAuth := &coreauth.Auth{
+		ID:         "probe-https-business",
+		Provider:   "antigravity",
+		Attributes: map[string]string{"base_url": "HTTPS://BUSINESSAICODE.GOOGLEAPIS.COM:443/"},
+	}
+	safeBase, safeExplicit := resolveAntigravityAICodeProbeBaseURL(safeAuth)
+	if !safeExplicit || safeBase != "https://businessaicode.googleapis.com" {
+		t.Fatalf("resolveAntigravityAICodeProbeBaseURL(https businessaicode) = (%q, %v), want (https://businessaicode.googleapis.com, true)", safeBase, safeExplicit)
+	}
+
+	// Invalid quota_project values are skipped consistently across probe quota header and route fingerprint.
+	cfgV1Alpha := &config.Config{}
+	cfgV1Alpha.Antigravity.AICodeEndpointMode = "v1alpha"
+	baseline := &coreauth.Auth{
+		ID:       "probe-quota-baseline",
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-clean-1"},
+	}
+	baselineFP := coreauth.AntigravitySnapshotRouteFingerprint(baseline, cfgV1Alpha)
+	for _, bad := range []string{"projects/", "projects/projects/p", "projects/ proj-a", "proj-a\r\n"} {
+		auth := &coreauth.Auth{
+			ID:         "probe-quota-skip",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"quota_project": bad},
+			Metadata:   map[string]any{"quota_project": bad, "project_id": "projects/proj-clean-1"},
+		}
+		if got := resolveAntigravityAICodeProbeQuotaProject(auth); got != "proj-clean-1" {
+			t.Fatalf("resolveAntigravityAICodeProbeQuotaProject(%q) = %q, want proj-clean-1", bad, got)
+		}
+		if gotFP := coreauth.AntigravitySnapshotRouteFingerprint(auth, cfgV1Alpha); gotFP != baselineFP {
+			t.Fatalf("AntigravitySnapshotRouteFingerprint(%q) mismatch: got %q, want %q", bad, gotFP, baselineFP)
+		}
+	}
+
+	// Invalid administrator URLs cannot fall through to credential metadata.
+	skipBaseAuth := &coreauth.Auth{
+		ID:         "probe-skip-http-to-meta",
+		Provider:   "antigravity",
+		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
+		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
+	}
+	if gotBase, gotExplicit := resolveAntigravityAICodeProbeBaseURL(skipBaseAuth); gotExplicit || gotBase != antigravityAICodeProdEndpoint {
+		t.Fatalf("credential metadata overrode the default route: (%q, %v)", gotBase, gotExplicit)
+	}
+	crlfBaseAuth := &coreauth.Auth{
+		ID:         "probe-crlf-only",
+		Provider:   "antigravity",
+		Attributes: map[string]string{"base_url": "https://businessaicode.googleapis.com\r\n"},
+	}
+	if gotBase, gotExplicit := resolveAntigravityAICodeProbeBaseURL(crlfBaseAuth); gotExplicit || gotBase != antigravityAICodeProdEndpoint {
+		t.Fatalf("resolveAntigravityAICodeProbeBaseURL(crlf only) = (%q, %v), want (%q, false)", gotBase, gotExplicit, antigravityAICodeProdEndpoint)
+	}
+
+	// Legacy Metadata["quotaProject"]-only auth computes identical quota project and routeFingerprint.
+	legacyQuotaAuth := &coreauth.Auth{
+		ID:       "probe-legacy-quotaProject",
+		Provider: "antigravity",
+		Metadata: map[string]any{"quotaProject": "projects/proj-clean-1"},
+	}
+	if got := resolveAntigravityAICodeProbeQuotaProject(legacyQuotaAuth); got != "proj-clean-1" {
+		t.Fatalf("resolveAntigravityAICodeProbeQuotaProject(quotaProject-only) = %q, want proj-clean-1", got)
+	}
+	if gotFP := coreauth.AntigravitySnapshotRouteFingerprint(legacyQuotaAuth, cfgV1Alpha); gotFP != baselineFP {
+		t.Fatalf("AntigravitySnapshotRouteFingerprint(quotaProject-only) = %q, want %q", gotFP, baselineFP)
+	}
+}

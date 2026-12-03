@@ -528,3 +528,56 @@ func TestAPIResponseAttemptsAreSeparated(t *testing.T) {
 		})
 	}
 }
+
+func TestSummarizeErrorBodyRedactsInlineSecrets(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		secrets     []string
+	}{
+		{
+			name:        "json error message",
+			contentType: "application/json",
+			body:        `{"error":{"message":"bad ya29.a0AfB_tok1 and 1//0gRef2 and sk-ant-0123456789abcdef1234 see https://accounts.google.com/appeal?plt=SECRET_PLT_JSON"}}`,
+			secrets:     []string{"ya29.a0AfB_tok1", "1//0gRef2", "sk-ant-0123456789abcdef1234", "SECRET_PLT_JSON"},
+		},
+		{
+			name:        "html title",
+			contentType: "text/html",
+			body:        `<html><head><title>Denied ya29.a0AfB_htmlTok ?plt=HTML_PLT_9</title></head></html>`,
+			secrets:     []string{"ya29.a0AfB_htmlTok", "HTML_PLT_9"},
+		},
+		{
+			name:        "plain text body",
+			contentType: "text/plain",
+			body:        `raw 1//0gPlainRef sk-proj-abcdef0123456789xyz &plt=PLAIN_PLT_7`,
+			secrets:     []string{"1//0gPlainRef", "sk-proj-abcdef0123456789xyz", "PLAIN_PLT_7"},
+		},
+		{
+			name:        "standalone plt value after whitespace",
+			contentType: "text/plain",
+			body:        `appeal denied: plt=PRIVATE_VALUE`,
+			secrets:     []string{"PRIVATE_VALUE"},
+		},
+		{
+			name:        "start-of-string plt value",
+			contentType: "text/plain",
+			body:        `plt=PRIVATE_VALUE`,
+			secrets:     []string{"PRIVATE_VALUE"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SummarizeErrorBody(tc.contentType, []byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("SummarizeErrorBody() leaked %q in %q", secret, got)
+				}
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("SummarizeErrorBody() = %q, want [REDACTED]", got)
+			}
+		})
+	}
+}

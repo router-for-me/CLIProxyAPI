@@ -24,6 +24,11 @@ func TestWebsocketActivityDirectionalProgress(t *testing.T) {
 					c := NewWebsocketActivityConn(local)
 					defer func() { _ = c.Close() }()
 					c.Start(30*time.Second, 10*time.Second)
+					c.BeginDataTransfer()
+					defer c.EndDataTransfer()
+					if err := c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
 					releasePong := make(chan struct{})
 					defer close(releasePong)
 					if pendingPong {
@@ -80,19 +85,34 @@ func TestWebsocketActivityPartialUpload(t *testing.T) {
 		c := NewWebsocketActivityConn(local)
 		defer func() { _ = c.Close() }()
 		c.Start(30*time.Second, 10*time.Second)
+		if err := c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		release := make(chan struct{})
 		defer close(release)
 		if err := c.QueuePong(func() error { <-release; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
-		go func() { _, err := c.Write(make([]byte, 4*16*1024)); done <- err }()
+		go func() {
+			c.BeginDataTransfer()
+			_, err := c.Write(make([]byte, 4*16*1024))
+			c.EndDataTransfer()
+			done <- err
+		}()
 		for range 4 {
 			time.Sleep(9 * time.Second)
 			if _, err := io.ReadFull(peer, make([]byte, 16*1024)); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, err := peer.Write([]byte("x")); done <- err }()
+		if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+			t.Fatalf("read after a progressing upload: %v", err)
 		}
 		if err := <-done; err != nil {
 			t.Fatal(err)

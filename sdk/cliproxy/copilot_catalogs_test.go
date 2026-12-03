@@ -409,6 +409,102 @@ func TestCopilotColdDiscoveryOutcomes(t *testing.T) {
 
 type copilotAccountTransport func(*coreauth.Auth) http.RoundTripper
 
+func TestCopilotAutoMetadataRefresh(t *testing.T) {
+	useCopilotTestModels(t)
+	const meta = `{"default_tier":"balance","tiers":[{"id":"balance","status":{"enabled":true}}]}`
+	for _, tc := range []struct {
+		name            string
+		status          int
+		previous, retry bool
+	}{
+		{"temporary outage", 503, true, true}, {"cold rate limit", 429, false, true},
+		{"forbidden", 403, true, false}, {"metadata absent", 404, true, false}, {"disabled", 200, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			r := newCopilotCatalogTestRefresher(t, m, &config.Config{})
+			now := time.Now()
+			old := copilot.NewCatalog(nil, now.Add(-copilot.CatalogMaxAge*3/4))
+			var initial *copilot.Catalog
+			if tc.previous {
+				var enabled copilot.AutoMetadata
+				if err := json.Unmarshal([]byte(meta), &enabled); err != nil {
+					t.Fatal(err)
+				}
+				initial = old.WithAuto(enabled)
+			}
+			a, err := m.Register(t.Context(), &coreauth.Auth{
+				ID: t.Name(), Provider: copilot.Provider, CopilotCatalog: initial,
+				Metadata: map[string]any{"access_token": "test-token", "base_url": "https://api.business.githubcopilot.com"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(a.ID) })
+			status, metaBody := tc.status, `{"auto":{"enabled":false}}`
+			m.SetRoundTripperProvider(copilotAccountTransport(func(*coreauth.Auth) http.RoundTripper {
+				return copilotCatalogTransport(func(req *http.Request) (*http.Response, error) {
+					code, body := 200, `{"data":[{"id":"live","model_picker_enabled":true,"supported_endpoints":["/chat/completions"]}]}`
+					if req.URL.Path == "/meta" {
+						code, body = status, metaBody
+					}
+					return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+				})
+			}))
+			refresh := func(at time.Time) {
+				t.Helper()
+				r.reconcileID(t.Context(), a.ID, at)
+				select {
+				case job := <-r.jobs:
+					if err := r.fetch(job); err != nil {
+						t.Fatal(err)
+					}
+					job.cancel()
+					r.finish(job, at)
+				default:
+					t.Fatal("expected catalog refresh")
+				}
+			}
+			refresh(now)
+			now = time.Now()
+			r.reconcileID(t.Context(), a.ID, now)
+			current, _ := m.GetByID(a.ID)
+			wantAuto := tc.previous && tc.retry
+			if _, ok := current.ActiveCopilotCatalog(now).Route("live"); !ok || !GlobalModelRegistry().ClientSupportsModel(a.ID, "copilot/live") ||
+				GlobalModelRegistry().ClientSupportsModel(a.ID, copilot.FusionStandardModel) != wantAuto || current.ActiveCopilotCatalog(now).HasTier(copilot.Balance) != wantAuto {
+				t.Fatal("refresh did not independently publish the model list and current Auto entitlement")
+			}
+			if current.ActiveCopilotCatalog(old.ExpiresAt()).HasTier(copilot.Balance) {
+				t.Fatal("a metadata failure extended the original entitlement")
+			}
+			r.reconcileID(t.Context(), a.ID, now.Add(copilotCatalogRetryDelay-time.Second))
+			if len(r.jobs) != 0 {
+				t.Fatal("retried before the backoff elapsed")
+			}
+			at := now.Add(copilotCatalogRetryDelay)
+			if tc.retry {
+				refresh(at)
+				current, _ = m.GetByID(a.ID)
+				if current.ActiveCopilotCatalog(at).HasTier(copilot.Balance) != wantAuto || current.ActiveCopilotCatalog(old.ExpiresAt()).HasTier(copilot.Balance) {
+					t.Fatal("a second metadata failure changed the original entitlement deadline")
+				}
+				at = at.Add(copilotCatalogRetryDelay)
+				status, metaBody = 200, `{"auto":`+meta+`}`
+				refresh(at)
+				r.reconcileID(t.Context(), a.ID, at)
+				if !GlobalModelRegistry().ClientSupportsModel(a.ID, copilot.FusionStandardModel) {
+					t.Fatal("successful retry did not publish Auto")
+				}
+			} else {
+				r.reconcileID(t.Context(), a.ID, at)
+				if len(r.jobs) != 0 {
+					t.Fatal("authoritative metadata response scheduled an early retry")
+				}
+			}
+		})
+	}
+}
+
 func (p copilotAccountTransport) RoundTripperFor(a *coreauth.Auth) http.RoundTripper { return p(a) }
 
 func TestCopilotDiscoveryIsolatedByAccount(t *testing.T) {
@@ -417,6 +513,9 @@ func TestCopilotDiscoveryIsolatedByAccount(t *testing.T) {
 	blocked, done := make(chan struct{}), make(chan struct{})
 	m.SetRoundTripperProvider(copilotAccountTransport(func(a *coreauth.Auth) http.RoundTripper {
 		return copilotCatalogTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/meta" {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody}, nil
+			}
 			if a.ID == "blocked" {
 				close(blocked)
 				<-req.Context().Done()

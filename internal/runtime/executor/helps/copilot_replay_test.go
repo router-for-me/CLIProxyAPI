@@ -57,7 +57,7 @@ func TestCopilotParallelParentsAcrossRoutes(t *testing.T) {
 					continue
 				}
 				src := batch(from, tc.ids, tc.prev)
-				input := ParseCopilotTurnInput([]byte(src), from)
+				input := ParseCopilotTurnInput([]byte(src), from, CopilotFixedModel)
 				got := links.Resolve("account", input, opts, to, ojson.Parse(batch(to, tc.ids, tc.prev)))
 				if (got == one) != tc.reuse || got == two {
 					t.Errorf("%s -> %s ids=%v previous=%s reused unexpected parent", from, to, tc.ids, tc.prev)
@@ -76,7 +76,7 @@ func TestCopilotRecycledChatIDsRequireCompletePairs(t *testing.T) {
 		want bool
 	}{{assistant + "," + result, true}, {assistant, false}, {assistant + "," + user + "," + result, false}, {assistant + "," + result + "," + result, false}} {
 		doc := ojson.NewDocString(`{"messages":[` + assistant + "," + result + "," + user + "," + tc.tail + "]}")
-		input := ParseCopilotTurnInput(doc.Bytes(), tr.FormatOpenAI)
+		input := ParseCopilotTurnInput(doc.Bytes(), tr.FormatOpenAI, CopilotFixedModel)
 		input.UniqueChatToolIDs(doc, false)
 		if (doc.Get("messages.3.tool_calls.0.id").String() == "tool:1") != tc.want {
 			t.Fatal("incorrect call ID rewrite")
@@ -92,6 +92,37 @@ func TestCopilotRecycledChatIDsRequireCompletePairs(t *testing.T) {
 			_ = doc.Set("messages.4.tool_call_id", "tool:0")
 			if _, ok = input.wireCalls(tr.FormatOpenAI, doc.Get("messages")); ok {
 				t.Fatal("accepted substituted result")
+			}
+		}
+	}
+}
+
+func TestCopilotFusionChatDraftReplayAcrossBatches(t *testing.T) {
+	links := NewCopilotTurnLinks()
+	opts := x.Options{Metadata: map[string]any{x.CanonicalSessionIDMetadataKey: "session"}}
+	public := ojson.NewDocString(`{"model":"m","messages":[{"role":"user","content":"Read both values"}]}`)
+	wire := public
+	for _, id := range []string{"a", "b"} {
+		capture := links.NewChatCapture("draft", opts, ojson.Parse(wire.String()))
+		capture.DraftTools = true
+		reply := ojson.NewDocString(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"function":{"name":"lookup","arguments":"{}"}}]}}]}`)
+		_ = reply.Set("choices.0.message.content", "draft-"+id)
+		_ = reply.Set("choices.0.message.reasoning_opaque", "opaque-"+id)
+		_ = reply.Set("choices.0.message.tool_calls.0.id", id)
+		_ = reply.Set("choices.0.message.tool_calls.0.extra_content.google.thought_signature", "signature-"+id)
+		visible := (FusionOutput{Body: reply.Bytes()}).ToolBody(tr.FormatOpenAI, false, capture.Observe)
+		if strings.Contains(string(visible), "draft-") || strings.Contains(string(visible), "opaque-") || strings.Contains(string(visible), "signature-") {
+			t.Fatalf("private tool state reached the client: %s", visible)
+		}
+		_ = public.SetRaw("messages.-1", ojson.GetBytesNoCopy(visible, "choices.0.message").Raw)
+		_ = public.Set("messages.-1", map[string]string{"role": "tool", "tool_call_id": id, "content": "done"})
+		wire = ojson.NewDoc(public.Bytes())
+		links.RestoreChatReplay(wire, "draft", opts, CopilotTurnInput{})
+	}
+	for _, msg := range wire.Get("messages").Array() {
+		if id := msg.Get("tool_calls.0.id").String(); id != "" {
+			if msg.Get("content").String() != "draft-"+id || msg.Get("reasoning_opaque").String() != "opaque-"+id || msg.Get("tool_calls.0.extra_content.google.thought_signature").String() != "signature-"+id {
+				t.Fatalf("tool batch %s lost its private state", id)
 			}
 		}
 	}

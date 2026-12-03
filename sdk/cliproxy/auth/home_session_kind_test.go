@@ -2,9 +2,13 @@ package auth
 
 import (
 	"context"
+	"hash/fnv"
 	"net/http"
+	"reflect"
+	"strconv"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -13,12 +17,14 @@ type sessionKindCaptureDispatcher struct {
 	headers         http.Header
 	sessionID       string
 	parentSessionID string
+	sessionAliases  []string
 }
 
-func (d *sessionKindCaptureDispatcher) RPopAuthWithSessionHierarchy(_ context.Context, _ string, sessionID, parentSessionID string, headers http.Header, _ int, _ string, _ *int, _ []string, _ string) ([]byte, error) {
+func (d *sessionKindCaptureDispatcher) RPopAuthWithSessionHierarchy(ctx context.Context, _ string, sessionID, parentSessionID string, headers http.Header, _ int, _ string, _ *int, _ []string, _ string) ([]byte, error) {
 	d.headers = headers.Clone()
 	d.sessionID = sessionID
 	d.parentSessionID = parentSessionID
+	d.sessionAliases = home.SessionAliasesFromContext(ctx)
 	return d.payload, nil
 }
 
@@ -55,5 +61,52 @@ func TestHomeDispatchPreservesForkAndCompactionKind(t *testing.T) {
 				t.Fatalf("caller headers mutated: %q", got)
 			}
 		})
+	}
+}
+
+func TestHomeDispatchForwardsAntigravitySessionAliases(t *testing.T) {
+	dispatcher := &sessionKindCaptureDispatcher{
+		fixtureHomeDispatcher: fixtureHomeDispatcher{
+			payload: []byte(`{"auth":{"id":"ag-a","provider":"antigravity"}}`),
+		},
+	}
+	manager := newHomeSelectionTestManager(t, dispatcher)
+	manager.RegisterExecutor(schedulerTestExecutor{provider: "antigravity"})
+
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("casc-C"))
+	sessS := strconv.FormatInt(int64(h.Sum64()), 10)
+	parentBody := []byte(`{"requestType":"agent","request":{"sessionId":"` + sessS + `","labels":{"cascade_id":"casc-C","root_cascade_id":"casc-C"},"contents":[{"role":"user","parts":[{"text":"plan"}]}]}}`)
+	opts := cliproxyexecutor.Options{OriginalRequest: parentBody}
+	opts.EnsureMetadata()
+	selection, errSelection := manager.pickHomeDispatchSelection(t.Context(), "gemini-pro-orchestrator", opts)
+	if errSelection != nil {
+		t.Fatal(errSelection)
+	}
+	selection.End("test_complete")
+
+	if dispatcher.sessionID != "session:casc-C" {
+		t.Fatalf("sessionID = %q, want %q", dispatcher.sessionID, "session:casc-C")
+	}
+	if dispatcher.parentSessionID != "" {
+		t.Fatalf("parentSessionID = %q, want empty", dispatcher.parentSessionID)
+	}
+	if want := []string{"session:" + sessS}; !reflect.DeepEqual(dispatcher.sessionAliases, want) {
+		t.Fatalf("sessionAliases = %#v, want %#v", dispatcher.sessionAliases, want)
+	}
+
+	// Subsequent request without distinct aliases must not leak prior ctx aliases.
+	plainOpts := cliproxyexecutor.Options{
+		OriginalRequest: []byte(`{"request":{"sessionId":"sess-plain","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+	}
+	plainOpts.EnsureMetadata()
+	staleCtx := home.WithSessionAliases(t.Context(), []string{"session:stale"})
+	plainSelection, errPlain := manager.pickHomeDispatchSelection(staleCtx, "gemini-pro-orchestrator", plainOpts)
+	if errPlain != nil {
+		t.Fatal(errPlain)
+	}
+	plainSelection.End("test_complete")
+	if len(dispatcher.sessionAliases) != 0 {
+		t.Fatalf("plain request leaked sessionAliases = %#v, want empty", dispatcher.sessionAliases)
 	}
 }

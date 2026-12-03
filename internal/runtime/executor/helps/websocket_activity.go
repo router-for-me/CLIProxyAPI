@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,6 +19,7 @@ type WebsocketActivityConn struct {
 	idle, heartbeat              time.Duration
 	last                         time.Time
 	timer                        *time.Timer
+	dataTransfers                atomic.Int32
 	closed, expired, pongRunning bool
 	queuedPong                   func() error
 }
@@ -48,6 +50,11 @@ func (c *WebsocketActivityConn) resetLocked() {
 	c.timer.Reset(max(0, time.Until(c.last.Add(timeout))))
 }
 
+// BeginDataTransfer and EndDataTransfer bracket a data message read or a
+// chunked upload. Reads and writes can overlap on the same connection.
+func (c *WebsocketActivityConn) BeginDataTransfer() { c.dataTransfers.Add(1) }
+func (c *WebsocketActivityConn) EndDataTransfer()   { c.dataTransfers.Add(-1) }
+
 func (c *WebsocketActivityConn) progress(n int, err error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -56,6 +63,11 @@ func (c *WebsocketActivityConn) progress(n int, err error) error {
 	}
 	if n > 0 {
 		c.last = time.Now()
+		// Keep a partial transfer alive even when it spans a full read deadline.
+		// Between messages the session decides whether a heartbeat may renew it.
+		if c.timer != nil && c.dataTransfers.Load() > 0 {
+			_ = c.Conn.SetReadDeadline(c.last.Add(c.idle))
+		}
 		c.resetLocked()
 	}
 	return err

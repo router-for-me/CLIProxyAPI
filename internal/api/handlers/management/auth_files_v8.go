@@ -408,7 +408,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "codex":
 		h.RequestCodexToken(c)
 	case "antigravity":
-		h.RequestAntigravityToken(c)
+		h.requestAntigravityToken(c, true)
 	case "kimi":
 		h.RequestKimiToken(c)
 	case "kimi-ai":

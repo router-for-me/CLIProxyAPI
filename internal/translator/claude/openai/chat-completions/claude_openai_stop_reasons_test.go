@@ -90,7 +90,7 @@ func TestChatTruncatedToolCallKeepsLengthFinishReason(t *testing.T) {
 				for _, output := range ConvertClaudeResponseToOpenAI(context.Background(), "claude-test", nil, nil, chunk, &param) {
 					parsed := util.ParseGJSONBytesNoCopy(output)
 					if args := parsed.Get("choices.0.delta.tool_calls.0.function.arguments"); args.Exists() {
-						streamArgs = args.String()
+						streamArgs += args.String()
 					}
 					if fr := parsed.Get("choices.0.finish_reason").String(); fr != "" {
 						streamFinish = fr
