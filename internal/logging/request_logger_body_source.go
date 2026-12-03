@@ -28,6 +28,8 @@ type FileBodySource struct {
 	diskFlushCount    int64
 	activeOps         int
 	cleaned           bool
+	flushWriteFn      func(*os.File, []byte) (int, error)
+	flushTruncateFn   func(string, int64) error
 }
 
 // NewFileBodySourceInDir creates a temp-backed source under baseDir.
@@ -95,12 +97,27 @@ func (s *FileBodySource) ensureDirLocked() error {
 	return nil
 }
 
-func (s *FileBodySource) flushAppendBufLocked() (int, error) {
+func (s *FileBodySource) writeFlushFile(file *os.File, payload []byte) (int, error) {
+	if s.flushWriteFn != nil {
+		return s.flushWriteFn(file, payload)
+	}
+	return file.Write(payload)
+}
+
+func (s *FileBodySource) truncateFlushFile(path string, size int64) error {
+	if s.flushTruncateFn != nil {
+		return s.flushTruncateFn(path, size)
+	}
+	return os.Truncate(path, size)
+}
+
+func (s *FileBodySource) flushAppendBufLocked(prevLen int) error {
 	if s.appendBuf.Len() == 0 {
-		return 0, nil
+		return nil
 	}
 	if errDir := s.ensureDirLocked(); errDir != nil {
-		return 0, errDir
+		s.rollbackAppendBufLocked(prevLen, 0)
+		return errDir
 	}
 
 	var (
@@ -120,33 +137,76 @@ func (s *FileBodySource) flushAppendBufLocked() (int, error) {
 		file, errOpen = os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	}
 	if errOpen != nil {
-		return 0, errOpen
+		s.rollbackAppendBufLocked(prevLen, 0)
+		return errOpen
+	}
+
+	var origSize int64
+	if !created {
+		if info, errStat := file.Stat(); errStat == nil {
+			origSize = info.Size()
+		} else {
+			origSize = s.appendFlushedSize
+		}
 	}
 
 	payload := s.appendBuf.Bytes()
-	written, writeErr := file.Write(payload)
+	written, writeErr := s.writeFlushFile(file, payload)
+	if written < 0 {
+		written = 0
+	}
 	if writeErr == nil && written != len(payload) {
 		writeErr = io.ErrShortWrite
 	}
+
 	var (
-		flushedSize    int64
-		hasFlushedSize bool
+		flushedSize     int64
+		hasFlushedSize  bool
+		removedNewEmpty bool
+		needsTruncate   bool
+		truncateTarget  int64
 	)
-	if !created {
+	if writeErr != nil && written > prevLen {
+		truncateTarget = origSize + int64(prevLen)
+		if created && truncateTarget == 0 {
+			removedNewEmpty = true
+		} else {
+			needsTruncate = true
+		}
+	}
+	if !removedNewEmpty && !needsTruncate && !created {
 		if info, errStat := file.Stat(); errStat == nil {
 			flushedSize = info.Size()
 			hasFlushedSize = true
 		}
 	}
-	if errClose := file.Close(); errClose != nil {
-		if writeErr == nil {
-			writeErr = errClose
-		}
+	if errClose := file.Close(); errClose != nil && writeErr == nil {
+		writeErr = errClose
 	}
 	s.diskFlushCount++
 
-	if created {
-		if written > 0 || writeErr == nil {
+	if removedNewEmpty {
+		_ = os.Remove(targetPath)
+	} else if needsTruncate {
+		if errTrunc := s.truncateFlushFile(targetPath, truncateTarget); errTrunc == nil {
+			flushedSize = truncateTarget
+			hasFlushedSize = true
+		} else if !created {
+			if info, errStat := os.Stat(targetPath); errStat == nil {
+				flushedSize = info.Size()
+				hasFlushedSize = true
+			}
+		}
+	}
+
+	if removedNewEmpty {
+		// Nothing registered; empty temp file was removed above.
+	} else if created {
+		if hasFlushedSize {
+			s.appendPath = targetPath
+			s.appendFlushedSize = flushedSize
+			s.paths = append(s.paths, targetPath)
+		} else if written > 0 || writeErr == nil {
 			s.appendPath = targetPath
 			s.appendFlushedSize = int64(written)
 			s.paths = append(s.paths, targetPath)
@@ -158,11 +218,13 @@ func (s *FileBodySource) flushAppendBufLocked() (int, error) {
 	} else if written > 0 {
 		s.appendFlushedSize += int64(written)
 	}
+
 	if writeErr != nil {
 		if written > 0 {
 			s.appendBuf.Next(written)
 		}
-		return written, writeErr
+		s.rollbackAppendBufLocked(prevLen, written)
+		return writeErr
 	}
 
 	if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
@@ -170,11 +232,16 @@ func (s *FileBodySource) flushAppendBufLocked() (int, error) {
 	} else {
 		s.appendBuf.Reset()
 	}
-	return written, nil
+	return nil
 }
 
 func (s *FileBodySource) rollbackAppendBufLocked(prevLen int, written int) {
 	if written > prevLen {
+		if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
+			s.appendBuf = bytes.Buffer{}
+		} else {
+			s.appendBuf.Reset()
+		}
 		return
 	}
 	s.appendBuf.Truncate(prevLen - written)
@@ -191,7 +258,7 @@ func (s *FileBodySource) createPartLocked(prefix string) (*os.File, error) {
 	if s.cleaned {
 		return nil, fmt.Errorf("file body source has been cleaned")
 	}
-	if _, errFlush := s.flushAppendBufLocked(); errFlush != nil {
+	if errFlush := s.flushAppendBufLocked(s.appendBuf.Len()); errFlush != nil {
 		return nil, errFlush
 	}
 	s.appendPath = ""
@@ -273,10 +340,7 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 	prevLen := s.appendBuf.Len()
 	_, _ = s.appendBuf.Write(data)
 	if s.appendBuf.Len() >= fileBodySourceFlushThreshold {
-		if written, errFlush := s.flushAppendBufLocked(); errFlush != nil {
-			s.rollbackAppendBufLocked(prevLen, written)
-			return errFlush
-		}
+		return s.flushAppendBufLocked(prevLen)
 	}
 	return nil
 }
@@ -305,10 +369,7 @@ func (s *FileBodySource) AppendEntry(data []byte) error {
 		_ = s.appendBuf.WriteByte('\n')
 	}
 	if s.appendBuf.Len() >= fileBodySourceFlushThreshold {
-		if written, errFlush := s.flushAppendBufLocked(); errFlush != nil {
-			s.rollbackAppendBufLocked(prevLen, written)
-			return errFlush
-		}
+		return s.flushAppendBufLocked(prevLen)
 	}
 	return nil
 }
