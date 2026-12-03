@@ -802,6 +802,69 @@ func AntigravityPayloadFiltersCredits(ctx context.Context) bool {
 		PayloadFiltersExactPath(ctx, "aicode.enabled_credits")
 }
 
+// AntigravityPayloadExplicitlyOverridesPaidCreditsDoc reports whether a matching
+// Payload.Override or Payload.OverrideRaw rule evaluated during the most recent
+// FinalizePayloadDoc call explicitly wrote GOOGLE_ONE_AI (or numeric 1) to a
+// credit container, credit array index, or request.aicode object in doc.
+// Overriding request.aicode to null or non-paid fields returns false, while
+// indexed overrides such as enabledCreditTypes.0 = "GOOGLE_ONE_AI" return true.
+func AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx context.Context, doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	root, overridden := payloadOverriddenPaths(ctx)
+	if len(overridden) == 0 {
+		return false
+	}
+	creditContainers := []string{
+		buildPayloadPath(root, "enabledCreditTypes"),
+		buildPayloadPath(root, "enabled_credit_types"),
+		buildPayloadPath(root, "aicode.enabledCredits"),
+		buildPayloadPath(root, "aicode.enabled_credits"),
+	}
+	aicodeTarget := buildPayloadPath(root, "aicode")
+	for _, recorded := range overridden {
+		if recorded == "" {
+			continue
+		}
+		if recorded == aicodeTarget {
+			aicodeObj := doc.Get(recorded)
+			if aicodeObj.Exists() && aicodeObj.IsObject() {
+				if hasGoogleOneAICreditType(aicodeObj.Get("enabledCredits")) ||
+					hasGoogleOneAICreditType(aicodeObj.Get("enabled_credits")) {
+					return true
+				}
+			}
+			continue
+		}
+		for _, container := range creditContainers {
+			if container == "" {
+				continue
+			}
+			if recorded == container {
+				if hasGoogleOneAICreditType(doc.Get(recorded)) {
+					return true
+				}
+				break
+			}
+			if strings.HasPrefix(recorded, container+".") {
+				if recorded == container+".-1" {
+					if arr := doc.Get(container); arr.Exists() && arr.IsArray() {
+						items := arr.Array()
+						if len(items) > 0 && isGoogleOneAICreditItem(items[len(items)-1]) {
+							return true
+						}
+					}
+				} else if isGoogleOneAICreditItem(doc.Get(recorded)) {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
 // FrameAntigravityV1InternalDoc performs structural v1internal transport framing
 // without mutating doc: it omits v1alpha-only protocol fields (parent,
 // entitlement, aicode) that do not exist in the v1internal protobuf schema, and
@@ -1167,11 +1230,11 @@ func resolveV1InternalEffectiveCredits(ctx context.Context, doc *ojson.Doc, omit
 		return ojson.Result{}, false
 	}
 
-	aicodeOverridden := PayloadOverridesPath(ctx, "aicode.enabledCredits") ||
-		PayloadOverridesPath(ctx, "aicode.enabled_credits") ||
+	aicodeOverridden := PayloadOverridesPathOrDescendant(ctx, "aicode.enabledCredits") ||
+		PayloadOverridesPathOrDescendant(ctx, "aicode.enabled_credits") ||
 		PayloadOverridesPath(ctx, "aicode")
-	ectOverridden := PayloadOverridesPath(ctx, "enabledCreditTypes") ||
-		PayloadOverridesPath(ctx, "enabled_credit_types")
+	ectOverridden := PayloadOverridesPathOrDescendant(ctx, "enabledCreditTypes") ||
+		PayloadOverridesPathOrDescendant(ctx, "enabled_credit_types")
 
 	if staged.StagedEnabledCredits || staged.StagedAICodeRaw != "" {
 		// Validated credits were mirrored onto request.aicode.enabledCredits
