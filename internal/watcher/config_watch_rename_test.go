@@ -259,7 +259,11 @@ func TestConfigWatchSharedDirMixedRelativeAndAbsolutePaths(t *testing.T) {
 		t.Fatalf("expected updated label v2@example.com, got %+v", updated.Auth)
 	}
 
-	if errRemove := os.Remove(credPath); errRemove != nil {
+	// A pending write event may still be reading the file, which blocks deletion on Windows.
+	w.authRescanMu.Lock()
+	errRemove := os.Remove(credPath)
+	w.authRescanMu.Unlock()
+	if errRemove != nil {
 		t.Fatalf("failed to remove auth file: %v", errRemove)
 	}
 	waitForAuthUpdate(t, queue, AuthUpdateActionDelete, "mixed-cred.json", 3*time.Second)
