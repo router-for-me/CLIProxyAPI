@@ -2584,11 +2584,13 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	previouslyDenied := antigravityCapabilityCache[cacheKey].hints.strictAICodeDenial
 	antigravityCapabilityMu.RUnlock()
 	switch aicodeOutcome {
-	case antigravityAICodeProbeStrictDenial, antigravityAICodeProbeLocationNotEligible, antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeProbeRateLimited, antigravityAICodeProbeAuthError, antigravityAICodeProbeScopeCooldown:
+	case antigravityAICodeProbeStrictDenial, antigravityAICodeProbeLocationNotEligible, antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeProbeAuthError, antigravityAICodeProbeScopeCooldown:
 		return antigravityModelCapabilityProbeResult{
 			hints:  antigravityModelCapabilityHints{strictAICodeDenial: true},
 			status: antigravityProbeStatusForbidden,
 		}
+	case antigravityAICodeProbeRateLimited:
+		return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusTransientError}
 	case antigravityAICodeProbeUnsupported:
 		if previouslyDenied {
 			return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusTransientError}
