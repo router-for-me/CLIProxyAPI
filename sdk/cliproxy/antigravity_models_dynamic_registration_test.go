@@ -4892,12 +4892,13 @@ func TestAntigravityStaleClearAbortsWhenAuthSwitchedBackToProxyA(t *testing.T) {
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatal(errShutdown)
 	}
+	kvPath := filepath.Join(t.TempDir(), "switchback-race.db")
 	t.Cleanup(func() {
 		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 			t.Error(errShutdown)
 		}
 	})
-	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "switchback-race.db")); errConfigure != nil {
+	if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 		t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 	}
 
@@ -5010,12 +5011,13 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatal(errShutdown)
 	}
+	kvPath := filepath.Join(t.TempDir(), "disable-fence-reenable.db")
 	t.Cleanup(func() {
 		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 			t.Error(errShutdown)
 		}
 	})
-	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "disable-fence-reenable.db")); errConfigure != nil {
+	if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 		t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 	}
 

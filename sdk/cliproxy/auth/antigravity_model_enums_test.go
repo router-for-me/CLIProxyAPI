@@ -1221,14 +1221,14 @@ func TestClearStaleRouteAntigravityModelEnumSnapshotWithStatus(t *testing.T) {
 			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 				t.Fatal(errShutdown)
 			}
-			t.Cleanup(func() {
-				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
-					t.Error(errShutdown)
-				}
-			})
-
 			if useKV {
-				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "force-clear.db")); errConfigure != nil {
+				kvPath := filepath.Join(t.TempDir(), "force-clear.db")
+				t.Cleanup(func() {
+					if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+						t.Error(errShutdown)
+					}
+				})
+				if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 					t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 				}
 			}
@@ -1329,13 +1329,14 @@ func TestClearStaleRouteAntigravityModelEnumSnapshotIfCurrent_AbortsOnProxySwitc
 			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 				t.Fatal(errShutdown)
 			}
-			t.Cleanup(func() {
-				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
-					t.Error(errShutdown)
-				}
-			})
 			if useKV {
-				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "proxy-switch-back.db")); errConfigure != nil {
+				kvPath := filepath.Join(t.TempDir(), "proxy-switch-back.db")
+				t.Cleanup(func() {
+					if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+						t.Error(errShutdown)
+					}
+				})
+				if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 					t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 				}
 			}
