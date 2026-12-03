@@ -43,9 +43,10 @@ var (
 type claudeContextKey string
 
 const (
-	claudeSessionIDContextKey       claudeContextKey = "cpa_claude_session_id"
-	claudeContinuityContextKey      claudeContextKey = "cpa_claude_continuity_ctx"
-	claudeIncomingHeadersContextKey claudeContextKey = "cpa_claude_incoming_headers"
+	claudeSessionIDContextKey        claudeContextKey = "cpa_claude_session_id"
+	claudeDatePinSessionIDContextKey claudeContextKey = "cpa_claude_date_pin_session_id"
+	claudeContinuityContextKey       claudeContextKey = "cpa_claude_continuity_ctx"
+	claudeIncomingHeadersContextKey  claudeContextKey = "cpa_claude_incoming_headers"
 )
 
 // WithIncomingHeaders attaches incoming HTTP headers to ctx.
@@ -97,6 +98,26 @@ func ClaudeSessionIDFromContext(ctx context.Context) string {
 		return ""
 	}
 	if val, ok := ctx.Value(claudeSessionIDContextKey).(string); ok {
+		return val
+	}
+	return ""
+}
+
+// WithClaudeDatePinSessionID attaches a credential-independent conversation session ID
+// used to keep session date pins stable across credential switches.
+func WithClaudeDatePinSessionID(ctx context.Context, sessionID string) context.Context {
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeDatePinSessionIDContextKey, sessionID)
+}
+
+// ClaudeDatePinSessionIDFromContext retrieves the date-pin session ID from ctx, if present.
+func ClaudeDatePinSessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val, ok := ctx.Value(claudeDatePinSessionIDContextKey).(string); ok {
 		return val
 	}
 	return ""

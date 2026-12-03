@@ -3722,6 +3722,12 @@ func ExtractSessionID(headers http.Header, payload []byte, metadata map[string]a
 	return primary
 }
 
+// ExtractSessionIDs returns both the primary and fallback session identifiers
+// extracted from headers, payload, and metadata.
+func ExtractSessionIDs(headers http.Header, payload []byte, metadata map[string]any) (string, string) {
+	return extractSessionIDs(headers, payload, metadata)
+}
+
 func extractConversationAlias(payload []byte) string {
 	if len(payload) == 0 {
 		return ""
