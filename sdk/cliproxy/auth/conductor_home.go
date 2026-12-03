@@ -1497,6 +1497,10 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			endScope()
 			return nil, &Error{Code: "unsupported_endpoint", Message: "Home did not confirm Decisions for the selected model. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
 		}
+		if logicalProvider == "codex" && !auth.AllowsCodexDecisions(thinking.ParseSuffix(dispatch.Model).ModelName) {
+			endScope()
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home selected a Codex credential or model not enabled for Decisions", HTTPStatus: http.StatusBadGateway}
+		}
 	}
 	executorKey := executorKeyFromAuth(&auth)
 	if logicalProvider == "" || executorKey == "" {
