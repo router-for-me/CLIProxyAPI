@@ -13,25 +13,29 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
+	log "github.com/sirupsen/logrus"
 )
 
-const modelID = "vibe-code"
+const defaultModelID = "vibe-code"
 
 type agentPrompter interface {
-	prompt(context.Context, string, func(string) error) (agentReply, error)
+	prompt(context.Context, string, promptOptions, func(agentChunk) error) (agentReply, error)
 }
 
 type openAIHandler struct {
-	token string
-	agent agentPrompter
-	slots chan struct{}
+	token   string
+	modelID string
+	agent   agentPrompter
+	slots   chan struct{}
 }
 
 type chatRequest struct {
-	Model         string        `json:"model"`
-	Messages      []chatMessage `json:"messages"`
-	Stream        bool          `json:"stream"`
-	StreamOptions struct {
+	Model               string        `json:"model"`
+	Messages            []chatMessage `json:"messages"`
+	Stream              bool          `json:"stream"`
+	MaxTokens           *int          `json:"max_tokens"`
+	MaxCompletionTokens *int          `json:"max_completion_tokens"`
+	StreamOptions       struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 }
@@ -59,13 +63,21 @@ type completion struct {
 	Usage   map[string]any   `json:"usage,omitempty"`
 }
 
+func (h *openAIHandler) exposedModelID() string {
+	if h.modelID != "" {
+		return h.modelID
+	}
+	return defaultModelID
+}
+
 func (h *openAIHandler) routes() http.Handler {
+	modelName := h.exposedModelID()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"object": "list",
 			"data": []map[string]any{
-				{"id": modelID, "object": "model", "created": 0, "owned_by": "mistral"},
+				{"id": modelName, "object": "model", "created": 0, "owned_by": "mistral"},
 			},
 		})
 	})
@@ -97,13 +109,14 @@ func (h *openAIHandler) chat(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	request, prompt, err := parseChatRequest(body)
+	request, prompt, opts, err := parseChatRequest(body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, invalidRequest(err.Error()))
 		return
 	}
-	if request.Model != modelID {
-		writeError(w, http.StatusNotFound, apiError{"The Vibe bridge model is vibe-code", "invalid_request_error", "model_not_found"})
+	modelName := h.exposedModelID()
+	if request.Model != modelName {
+		writeError(w, http.StatusNotFound, apiError{fmt.Sprintf("The Vibe bridge model is %s", modelName), "invalid_request_error", "model_not_found"})
 		return
 	}
 
@@ -116,31 +129,43 @@ func (h *openAIHandler) chat(w http.ResponseWriter, req *http.Request) {
 	}
 
 	response := completion{
-		ID: "chatcmpl-" + uuid.NewString(), Object: "chat.completion", Created: time.Now().Unix(), Model: modelID,
+		ID: "chatcmpl-" + uuid.NewString(), Object: "chat.completion", Created: time.Now().Unix(), Model: modelName,
 	}
 	if request.Stream {
-		h.stream(w, req.Context(), prompt, request.StreamOptions.IncludeUsage, response)
+		h.stream(w, req.Context(), prompt, opts, request.StreamOptions.IncludeUsage, response)
 		return
 	}
 	var text strings.Builder
-	reply, err := h.agent.prompt(req.Context(), prompt, func(delta string) error {
-		_, errWrite := text.WriteString(delta)
+	var reasoning strings.Builder
+	reply, err := h.agent.prompt(req.Context(), prompt, opts, func(chunk agentChunk) error {
+		if chunk.Kind == chunkThought {
+			_, errWrite := reasoning.WriteString(chunk.Text)
+			return errWrite
+		}
+		_, errWrite := text.WriteString(chunk.Text)
 		return errWrite
 	})
 	finish, err := finishReason(reply, err)
 	if err != nil {
+		if req.Context().Err() == nil {
+			log.WithError(err).Warn("Vibe ACP chat request failed")
+		}
 		status, problem := agentFailure(err)
 		writeError(w, status, problem)
 		return
 	}
+	message := map[string]string{"role": "assistant", "content": text.String()}
+	if reasoning.Len() > 0 {
+		message["reasoning_content"] = reasoning.String()
+	}
 	response.Choices = []map[string]any{{
-		"index": 0, "message": map[string]string{"role": "assistant", "content": text.String()}, "finish_reason": finish,
+		"index": 0, "message": message, "finish_reason": finish,
 	}}
 	response.Usage = openAIUsage(reply.Usage)
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (h *openAIHandler) stream(w http.ResponseWriter, ctx context.Context, prompt string, includeUsage bool, chunk completion) {
+func (h *openAIHandler) stream(w http.ResponseWriter, ctx context.Context, prompt string, opts promptOptions, includeUsage bool, chunk completion) {
 	chunk.Object = "chat.completion.chunk"
 	started := false
 	controller := http.NewResponseController(w)
@@ -164,22 +189,28 @@ func (h *openAIHandler) stream(w http.ResponseWriter, ctx context.Context, promp
 		w.Header().Set("Cache-Control", "no-cache")
 		return choice(map[string]string{"role": "assistant"}, nil)
 	}
-	reply, err := h.agent.prompt(ctx, prompt, func(delta string) error {
+	reply, err := h.agent.prompt(ctx, prompt, opts, func(delta agentChunk) error {
 		if !started {
 			if errStart := start(); errStart != nil {
 				return errStart
 			}
 		}
-		return choice(map[string]string{"content": delta}, nil)
+		if delta.Kind == chunkThought {
+			return choice(map[string]string{"reasoning_content": delta.Text}, nil)
+		}
+		return choice(map[string]string{"content": delta.Text}, nil)
 	})
 	finish, err := finishReason(reply, err)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
+		log.WithError(err).Warn("Vibe ACP streaming request failed")
 		status, problem := agentFailure(err)
 		if started {
-			_ = event(map[string]apiError{"error": problem})
+			if errEvent := event(map[string]apiError{"error": problem}); errEvent != nil {
+				log.WithError(errEvent).Debug("write streaming error event")
+			}
 		} else {
 			writeError(w, status, problem)
 		}
@@ -198,8 +229,13 @@ func (h *openAIHandler) stream(w http.ResponseWriter, ctx context.Context, promp
 			return
 		}
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	_ = controller.Flush()
+	if _, errDone := io.WriteString(w, "data: [DONE]\n\n"); errDone != nil {
+		log.WithError(errDone).Debug("write streaming DONE marker")
+		return
+	}
+	if errFlush := controller.Flush(); errFlush != nil {
+		log.WithError(errFlush).Debug("flush streaming DONE marker")
+	}
 }
 
 func finishReason(reply agentReply, err error) (string, error) {
@@ -220,10 +256,14 @@ func openAIUsage(usage *agentUsage) map[string]any {
 	if usage == nil {
 		return nil
 	}
+	total := usage.TotalTokens
+	if total == 0 && (usage.InputTokens > 0 || usage.OutputTokens > 0) {
+		total = usage.InputTokens + usage.OutputTokens
+	}
 	converted := map[string]any{
 		"prompt_tokens":     usage.InputTokens,
 		"completion_tokens": usage.OutputTokens,
-		"total_tokens":      usage.TotalTokens,
+		"total_tokens":      total,
 	}
 	if usage.CachedReadTokens > 0 {
 		converted["prompt_tokens_details"] = map[string]int{"cached_tokens": usage.CachedReadTokens}
@@ -237,13 +277,21 @@ func agentFailure(err error) (int, apiError) {
 		switch rpc.Code {
 		case -32000:
 			return http.StatusBadGateway, apiError{"Sign in with your Mistral account in the official Vibe CLI first", "server_error", "vibe_auth_required"}
+		case -32602:
+			return http.StatusBadRequest, apiError{"The Vibe ACP agent rejected the request parameters", "invalid_request_error", "invalid_request"}
 		case -31001:
 			if rpc.Data.Reason == "usage_limit" {
 				return http.StatusTooManyRequests, apiError{"The Vibe allowance is exhausted", "insufficient_quota", "insufficient_quota"}
 			}
-			return http.StatusTooManyRequests, apiError{"Vibe is rate limited", "rate_limit_error", "rate_limit_exceeded"}
+			return http.StatusTooManyRequests, apiError{"Vibe is rate limited or its allowance is exhausted", "rate_limit_error", "rate_limit_exceeded"}
+		case -31002:
+			return http.StatusBadGateway, apiError{"The Vibe configuration or selected model alias is invalid", "server_error", "vibe_configuration_error"}
+		case -31003:
+			return http.StatusBadRequest, apiError{"The conversation reached the Vibe turn or response limit", "invalid_request_error", "conversation_limit_exceeded"}
 		case -31004:
 			return http.StatusBadRequest, apiError{"The conversation exceeds the Vibe model's context window", "invalid_request_error", "context_length_exceeded"}
+		case -31005:
+			return http.StatusBadRequest, apiError{"The Vibe model declined to respond to the request", "invalid_request_error", "content_policy_violation"}
 		}
 	}
 	return http.StatusBadGateway, apiError{"The Vibe ACP agent could not complete the request", "server_error", "vibe_agent_error"}
@@ -265,5 +313,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(raw)
+	if _, errWrite := w.Write(raw); errWrite != nil {
+		log.WithError(errWrite).Debug("write JSON response")
+	}
 }

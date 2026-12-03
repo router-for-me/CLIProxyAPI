@@ -10,14 +10,32 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	log "github.com/sirupsen/logrus"
 )
 
 type vibeAgent struct {
 	binary string
 	model  string
+}
+
+type promptOptions struct {
+	MaxTokens int
+}
+
+type chunkKind uint8
+
+const (
+	chunkText chunkKind = iota
+	chunkThought
+)
+
+type agentChunk struct {
+	Kind chunkKind
+	Text string
 }
 
 type agentReply struct {
@@ -33,13 +51,19 @@ type agentUsage struct {
 }
 
 type acpError struct {
-	Code int `json:"code"`
-	Data struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
 		Reason string `json:"reason"`
 	} `json:"data"`
 }
 
-func (e *acpError) Error() string { return fmt.Sprintf("Vibe ACP error %d", e.Code) }
+func (e *acpError) Error() string {
+	if msg := strings.TrimSpace(e.Message); msg != "" {
+		return fmt.Sprintf("Vibe ACP error %d: %s", e.Code, msg)
+	}
+	return fmt.Sprintf("Vibe ACP error %d", e.Code)
+}
 
 type acpMessage struct {
 	ID     json.RawMessage `json:"id"`
@@ -55,37 +79,100 @@ type acpConnection struct {
 	next int
 }
 
-func (a *vibeAgent) prompt(ctx context.Context, text string, emit func(string) error) (agentReply, error) {
-	var reply agentReply
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	overflow := len(b.buf) + len(p) - b.max
+	if overflow > 0 {
+		b.buf = append(b.buf[:0], b.buf[overflow:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(string(b.buf))
+}
+
+func (a *vibeAgent) prompt(ctx context.Context, text string, opts promptOptions, emit func(agentChunk) error) (reply agentReply, err error) {
 	dir, err := os.MkdirTemp("", "vibe-bridge-")
 	if err != nil {
 		return reply, err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	defer func() {
+		if errRemove := os.RemoveAll(dir); errRemove != nil {
+			log.WithError(errRemove).WithField("dir", dir).Error("remove temporary Vibe workspace")
+		}
+	}()
+
 	cmd := exec.CommandContext(ctx, a.binary)
 	cmd.Dir = dir
-	cmd.Env = vibeEnvironment(os.Environ())
+	cmd.Env = vibeEnvironment(os.Environ(), a.model)
+	stderr := &tailBuffer{max: 8192}
+	cmd.Stderr = stderr
+
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return reply, err
 	}
-	defer func() { _ = in.Close() }()
-	cmd.Cancel = in.Close
+	var closeInOnce sync.Once
+	closeIn := func() {
+		closeInOnce.Do(func() {
+			if errClose := in.Close(); errClose != nil && !errors.Is(errClose, os.ErrClosed) {
+				log.WithError(errClose).Warn("close Vibe ACP stdin pipe")
+			}
+		})
+	}
+	defer closeIn()
+
+	cmd.Cancel = func() error {
+		closeIn()
+		return nil
+	}
 	cmd.WaitDelay = time.Second
+
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return reply, err
 	}
-	defer func() { _ = out.Close() }()
 	if err = cmd.Start(); err != nil {
+		if errClose := out.Close(); errClose != nil && !errors.Is(errClose, os.ErrClosed) {
+			log.WithError(errClose).Warn("close Vibe ACP stdout pipe after start failure")
+		}
 		return reply, fmt.Errorf("start vibe-acp: %w", err)
 	}
 	defer func() {
-		_ = in.Close()
+		closeIn()
 		// Give Vibe a chance to clean up its session after stdin closes.
-		kill := time.AfterFunc(time.Second, func() { _ = cmd.Process.Kill() })
+		kill := time.AfterFunc(time.Second, func() {
+			if errKill := cmd.Process.Kill(); errKill != nil && !errors.Is(errKill, os.ErrProcessDone) {
+				log.WithError(errKill).Warn("kill lingering Vibe ACP process")
+			}
+		})
 		defer kill.Stop()
-		_ = cmd.Wait()
+		if errWait := cmd.Wait(); errWait != nil && ctx.Err() == nil && err == nil {
+			log.WithError(errWait).Debug("Vibe ACP exited with non-zero status after prompt")
+		}
+		if err != nil && ctx.Err() == nil {
+			if detail := stderr.String(); detail != "" {
+				log.WithField("stderr", detail).Warn("Vibe ACP stderr output")
+			}
+		}
 	}()
 
 	scanner := bufio.NewScanner(out)
@@ -119,9 +206,11 @@ func (a *vibeAgent) prompt(ctx context.Context, text string, emit func(string) e
 	if session.ID == "" {
 		return reply, errors.New("Vibe did not return a session ID")
 	}
-	if a.model != "" {
+	if opts.MaxTokens > 0 {
 		err = rpc.call("session/set_config_option", map[string]string{
-			"sessionId": session.ID, "configId": "model", "value": a.model,
+			"sessionId": session.ID,
+			"configId":  "max_tokens",
+			"value":     strconv.Itoa(opts.MaxTokens),
 		}, nil, nil)
 		if err != nil {
 			return reply, err
@@ -144,9 +233,14 @@ func (a *vibeAgent) prompt(ctx context.Context, text string, emit func(string) e
 		if errDecode := json.Unmarshal(raw, &event); errDecode != nil {
 			return errors.New("invalid Vibe session update")
 		}
-		if event.SessionID == session.ID && event.Update.Kind == "agent_message_chunk" &&
-			event.Update.Content.Type == "text" && event.Update.Content.Text != "" {
-			return emit(event.Update.Content.Text)
+		if event.SessionID != session.ID || event.Update.Content.Type != "text" || event.Update.Content.Text == "" {
+			return nil
+		}
+		switch event.Update.Kind {
+		case "agent_message_chunk":
+			return emit(agentChunk{Kind: chunkText, Text: event.Update.Content.Text})
+		case "agent_thought_chunk":
+			return emit(agentChunk{Kind: chunkThought, Text: event.Update.Content.Text})
 		}
 		return nil
 	})
@@ -164,8 +258,9 @@ func (c *acpConnection) call(method string, params any, result any, update func(
 		if err := json.Unmarshal(c.out.Bytes(), &message); err != nil {
 			return errors.New("invalid JSON from Vibe ACP")
 		}
+		trimmedID := strings.TrimSpace(string(message.ID))
 		switch {
-		case message.Method != "" && len(message.ID) > 0 && string(message.ID) != "null":
+		case message.Method != "" && trimmedID != "" && trimmedID != "null":
 			if err := c.answerAgent(message); err != nil {
 				return err
 			}
@@ -173,7 +268,7 @@ func (c *acpConnection) call(method string, params any, result any, update func(
 			if err := update(message.Params); err != nil {
 				return err
 			}
-		case message.Method == "" && string(message.ID) == id:
+		case message.Method == "" && trimmedID == id:
 			if message.Error != nil {
 				return message.Error
 			}
@@ -211,22 +306,27 @@ func (c *acpConnection) answerAgent(message acpMessage) error {
 	return c.send(response)
 }
 
-func vibeEnvironment(parent []string) []string {
+func vibeEnvironment(parent []string, model string) []string {
 	env := make([]string, 0, len(parent)+7)
 	for _, entry := range parent {
 		name, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(name, "MISTRAL_API_KEY") || strings.EqualFold(name, "VIBE_BRIDGE_TOKEN") {
+		if strings.EqualFold(name, "MISTRAL_API_KEY") ||
+			strings.EqualFold(name, "VIBE_BRIDGE_TOKEN") ||
+			(model != "" && strings.EqualFold(name, "VIBE_ACTIVE_MODEL")) {
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env,
+	env = append(env,
 		`VIBE_DISABLED_TOOLS=["*"]`,
 		`VIBE_DISABLED_SKILLS=["*"]`,
 		"VIBE_ENABLE_MCP=false",
 		"VIBE_ENABLE_CONNECTORS=false",
 		"VIBE_ENABLE_AUTO_APPROVE=false",
-		"VIBE_DEFAULT_APPROVAL_POLICY=ask",
 		"VIBE_OUTSIDE_WORKDIR=deny",
 	)
+	if model != "" {
+		env = append(env, "VIBE_ACTIVE_MODEL="+model)
+	}
+	return env
 }
