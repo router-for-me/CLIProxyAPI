@@ -13,6 +13,8 @@ import (
 
 const fileBodySourceFlushThreshold = 64 << 10
 
+var fileBodySourceNewline = []byte{'\n'}
+
 // FileBodySource stores large log sections as ordered temp-file parts with
 // a bounded in-memory write-back buffer and zero resident file descriptors.
 type FileBodySource struct {
@@ -111,12 +113,21 @@ func (s *FileBodySource) truncateFlushFile(path string, size int64) error {
 	return os.Truncate(path, size)
 }
 
-func (s *FileBodySource) flushAppendBufLocked(prevLen int) error {
-	if s.appendBuf.Len() == 0 {
+func (s *FileBodySource) flushDirectLocked(extra ...[]byte) error {
+	prevLen := s.appendBuf.Len()
+	hasBytes := prevLen > 0
+	if !hasBytes {
+		for _, chunk := range extra {
+			if len(chunk) > 0 {
+				hasBytes = true
+				break
+			}
+		}
+	}
+	if !hasBytes {
 		return nil
 	}
 	if errDir := s.ensureDirLocked(); errDir != nil {
-		s.rollbackAppendBufLocked(prevLen, 0)
 		return errDir
 	}
 
@@ -137,7 +148,6 @@ func (s *FileBodySource) flushAppendBufLocked(prevLen int) error {
 		file, errOpen = os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	}
 	if errOpen != nil {
-		s.rollbackAppendBufLocked(prevLen, 0)
 		return errOpen
 	}
 
@@ -150,13 +160,35 @@ func (s *FileBodySource) flushAppendBufLocked(prevLen int) error {
 		}
 	}
 
-	payload := s.appendBuf.Bytes()
-	written, writeErr := s.writeFlushFile(file, payload)
-	if written < 0 {
-		written = 0
+	var (
+		totalWritten int
+		writeErr     error
+	)
+	writeSlice := func(chunk []byte) bool {
+		if len(chunk) == 0 {
+			return true
+		}
+		n, err := s.writeFlushFile(file, chunk)
+		if n < 0 {
+			n = 0
+		}
+		totalWritten += n
+		if err != nil {
+			writeErr = err
+			return false
+		}
+		if n != len(chunk) {
+			writeErr = io.ErrShortWrite
+			return false
+		}
+		return true
 	}
-	if writeErr == nil && written != len(payload) {
-		writeErr = io.ErrShortWrite
+	if writeSlice(s.appendBuf.Bytes()) {
+		for _, chunk := range extra {
+			if !writeSlice(chunk) {
+				break
+			}
+		}
 	}
 
 	var (
@@ -166,7 +198,7 @@ func (s *FileBodySource) flushAppendBufLocked(prevLen int) error {
 		needsTruncate   bool
 		truncateTarget  int64
 	)
-	if writeErr != nil && written > prevLen {
+	if writeErr != nil && totalWritten > prevLen {
 		truncateTarget = origSize + int64(prevLen)
 		if created && truncateTarget == 0 {
 			removedNewEmpty = true
@@ -206,59 +238,37 @@ func (s *FileBodySource) flushAppendBufLocked(prevLen int) error {
 			s.appendPath = targetPath
 			s.appendFlushedSize = flushedSize
 			s.paths = append(s.paths, targetPath)
-		} else if written > 0 || writeErr == nil {
+		} else if totalWritten > 0 || writeErr == nil {
 			s.appendPath = targetPath
-			s.appendFlushedSize = int64(written)
+			s.appendFlushedSize = int64(totalWritten)
 			s.paths = append(s.paths, targetPath)
 		} else {
 			_ = os.Remove(targetPath)
 		}
 	} else if hasFlushedSize {
 		s.appendFlushedSize = flushedSize
-	} else if written > 0 {
-		s.appendFlushedSize += int64(written)
+	} else if totalWritten > 0 {
+		s.appendFlushedSize += int64(totalWritten)
 	}
 
 	if writeErr != nil {
-		if written > 0 {
-			s.appendBuf.Next(written)
+		if totalWritten >= prevLen {
+			s.appendBuf.Reset()
+		} else if totalWritten > 0 {
+			s.appendBuf.Next(totalWritten)
 		}
-		s.rollbackAppendBufLocked(prevLen, written)
 		return writeErr
 	}
 
-	if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
-		s.appendBuf = bytes.Buffer{}
-	} else {
-		s.appendBuf.Reset()
-	}
+	s.appendBuf.Reset()
 	return nil
-}
-
-func (s *FileBodySource) rollbackAppendBufLocked(prevLen int, written int) {
-	if written > prevLen {
-		if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
-			s.appendBuf = bytes.Buffer{}
-		} else {
-			s.appendBuf.Reset()
-		}
-		return
-	}
-	s.appendBuf.Truncate(prevLen - written)
-	if s.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
-		preserved := bytes.Clone(s.appendBuf.Bytes())
-		s.appendBuf = bytes.Buffer{}
-		if len(preserved) > 0 {
-			_, _ = s.appendBuf.Write(preserved)
-		}
-	}
 }
 
 func (s *FileBodySource) createPartLocked(prefix string) (*os.File, error) {
 	if s.cleaned {
 		return nil, fmt.Errorf("file body source has been cleaned")
 	}
-	if errFlush := s.flushAppendBufLocked(s.appendBuf.Len()); errFlush != nil {
+	if errFlush := s.flushDirectLocked(); errFlush != nil {
 		return nil, errFlush
 	}
 	s.appendPath = ""
@@ -323,8 +333,9 @@ func (s *FileBodySource) AppendPart(data []byte) error {
 	return writeErr
 }
 
-// AppendBytes appends raw bytes to the buffered stream, flushing to disk once
-// the buffer reaches fileBodySourceFlushThreshold.
+// AppendBytes appends raw bytes to the buffered stream, flushing directly to disk
+// without staging oversized inputs in appendBuf once the combined size reaches
+// fileBodySourceFlushThreshold.
 func (s *FileBodySource) AppendBytes(data []byte) error {
 	if s == nil {
 		return fmt.Errorf("file body source is nil")
@@ -337,16 +348,17 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 	if s.cleaned {
 		return fmt.Errorf("file body source has been cleaned")
 	}
-	prevLen := s.appendBuf.Len()
-	_, _ = s.appendBuf.Write(data)
-	if s.appendBuf.Len() >= fileBodySourceFlushThreshold {
-		return s.flushAppendBufLocked(prevLen)
+	if len(data) < fileBodySourceFlushThreshold && s.appendBuf.Len()+len(data) < fileBodySourceFlushThreshold {
+		_, _ = s.appendBuf.Write(data)
+		return nil
 	}
-	return nil
+	return s.flushDirectLocked(data)
 }
 
 // AppendEntry appends one trimmed logical entry to the buffered stream using
-// the same newline framing as AppendPart followed by WriteTo.
+// the same newline framing as AppendPart followed by WriteTo, flushing directly
+// to disk without staging oversized entries in appendBuf once the combined size
+// reaches fileBodySourceFlushThreshold.
 func (s *FileBodySource) AppendEntry(data []byte) error {
 	if s == nil {
 		return fmt.Errorf("file body source is nil")
@@ -360,18 +372,38 @@ func (s *FileBodySource) AppendEntry(data []byte) error {
 	if s.cleaned {
 		return fmt.Errorf("file body source has been cleaned")
 	}
-	prevLen := s.appendBuf.Len()
-	if prevLen > 0 || s.appendPath != "" {
-		_ = s.appendBuf.WriteByte('\n')
+	needLeading := s.appendBuf.Len() > 0 || s.appendPath != ""
+	needTrailing := data[len(data)-1] != '\n'
+	incomingLen := len(data)
+	if needLeading {
+		incomingLen++
 	}
-	_, _ = s.appendBuf.Write(data)
-	if data[len(data)-1] != '\n' {
-		_ = s.appendBuf.WriteByte('\n')
+	if needTrailing {
+		incomingLen++
 	}
-	if s.appendBuf.Len() >= fileBodySourceFlushThreshold {
-		return s.flushAppendBufLocked(prevLen)
+	if incomingLen < fileBodySourceFlushThreshold && s.appendBuf.Len()+incomingLen < fileBodySourceFlushThreshold {
+		if needLeading {
+			_ = s.appendBuf.WriteByte('\n')
+		}
+		_, _ = s.appendBuf.Write(data)
+		if needTrailing {
+			_ = s.appendBuf.WriteByte('\n')
+		}
+		return nil
 	}
-	return nil
+	var extra [3][]byte
+	count := 0
+	if needLeading {
+		extra[count] = fileBodySourceNewline
+		count++
+	}
+	extra[count] = data
+	count++
+	if needTrailing {
+		extra[count] = fileBodySourceNewline
+		count++
+	}
+	return s.flushDirectLocked(extra[:count]...)
 }
 
 // HasPayload reports whether any detail parts or buffered bytes were recorded.

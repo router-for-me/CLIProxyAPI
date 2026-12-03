@@ -1107,6 +1107,148 @@ func TestFileBodySource_BoundaryAndCompatibility(t *testing.T) {
 	})
 }
 
+func newPartialWriteHook(limit int, injectErr error) func(*os.File, []byte) (int, error) {
+	remaining := limit
+	return func(file *os.File, payload []byte) (int, error) {
+		if remaining <= 0 {
+			return 0, injectErr
+		}
+		if len(payload) <= remaining {
+			n, err := file.Write(payload)
+			remaining -= n
+			return n, err
+		}
+		n, err := file.Write(payload[:remaining])
+		remaining -= n
+		if err != nil {
+			return n, err
+		}
+		return n, injectErr
+	}
+}
+
+func TestFileBodySource_OversizedAppendDoesNotStageInBuffer(t *testing.T) {
+	oversized := bytes.Repeat([]byte("M"), 2<<20) // 2 MiB
+
+	for _, mode := range []string{"AppendBytes", "AppendEntry"} {
+		t.Run(mode+"/empty buffer direct-writes caller slice without staging", func(t *testing.T) {
+			source, errSource := NewFileBodySourceInDir(t.TempDir(), "direct-empty")
+			if errSource != nil {
+				t.Fatalf("NewFileBodySourceInDir: %v", errSource)
+			}
+			defer func() {
+				if errCleanup := source.Cleanup(); errCleanup != nil {
+					t.Fatalf("Cleanup: %v", errCleanup)
+				}
+			}()
+
+			sawDirectSlice := false
+			source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
+				if len(payload) == len(oversized) && &payload[0] == &oversized[0] {
+					sawDirectSlice = true
+				}
+				return file.Write(payload)
+			}
+
+			if mode == "AppendBytes" {
+				if err := source.AppendBytes(oversized); err != nil {
+					t.Fatalf("AppendBytes(oversized): %v", err)
+				}
+			} else {
+				if err := source.AppendEntry(oversized); err != nil {
+					t.Fatalf("AppendEntry(oversized): %v", err)
+				}
+			}
+
+			if !sawDirectSlice {
+				t.Fatal("expected oversized input slice to be written directly without copying into appendBuf")
+			}
+			if source.appendBuf.Cap() != 0 {
+				t.Fatalf("appendBuf.Cap() = %d, want 0 when empty buffer receives oversized input", source.appendBuf.Cap())
+			}
+
+			got, errBytes := source.Bytes()
+			if errBytes != nil {
+				t.Fatalf("Bytes(): %v", errBytes)
+			}
+			want := oversized
+			if mode == "AppendEntry" {
+				want = append(bytes.Clone(oversized), '\n')
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Bytes() len=%d, want len=%d", len(got), len(want))
+			}
+		})
+
+		t.Run(mode+"/buffered prefix flushes with oversized input without growing appendBuf", func(t *testing.T) {
+			source, errSource := NewFileBodySourceInDir(t.TempDir(), "direct-prefixed")
+			if errSource != nil {
+				t.Fatalf("NewFileBodySourceInDir: %v", errSource)
+			}
+			defer func() {
+				if errCleanup := source.Cleanup(); errCleanup != nil {
+					t.Fatalf("Cleanup: %v", errCleanup)
+				}
+			}()
+
+			prefix := []byte("small-buffered-prefix")
+			if mode == "AppendBytes" {
+				if err := source.AppendBytes(prefix); err != nil {
+					t.Fatalf("AppendBytes(prefix): %v", err)
+				}
+			} else {
+				if err := source.AppendEntry(prefix); err != nil {
+					t.Fatalf("AppendEntry(prefix): %v", err)
+				}
+			}
+			capBefore := source.appendBuf.Cap()
+			if capBefore == 0 || capBefore >= fileBodySourceFlushThreshold {
+				t.Fatalf("unexpected initial appendBuf.Cap() = %d", capBefore)
+			}
+
+			sawDirectSlice := false
+			source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
+				if len(payload) == len(oversized) && &payload[0] == &oversized[0] {
+					sawDirectSlice = true
+				}
+				return file.Write(payload)
+			}
+
+			if mode == "AppendBytes" {
+				if err := source.AppendBytes(oversized); err != nil {
+					t.Fatalf("AppendBytes(oversized): %v", err)
+				}
+			} else {
+				if err := source.AppendEntry(oversized); err != nil {
+					t.Fatalf("AppendEntry(oversized): %v", err)
+				}
+			}
+
+			if !sawDirectSlice {
+				t.Fatal("expected oversized input slice to be written directly without staging")
+			}
+			if source.appendBuf.Cap() != capBefore {
+				t.Fatalf("appendBuf.Cap() grew from %d to %d during oversized append", capBefore, source.appendBuf.Cap())
+			}
+
+			got, errBytes := source.Bytes()
+			if errBytes != nil {
+				t.Fatalf("Bytes(): %v", errBytes)
+			}
+			var want []byte
+			if mode == "AppendBytes" {
+				want = append(bytes.Clone(prefix), oversized...)
+			} else {
+				want = append(append(bytes.Clone(prefix), '\n', '\n'), oversized...)
+				want = append(want, '\n')
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Bytes() len=%d, want len=%d", len(got), len(want))
+			}
+		})
+	}
+}
+
 func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 	errDiskFull := errors.New("simulated ENOSPC")
 	oversizedFailed := bytes.Repeat([]byte("F"), 2*fileBodySourceFlushThreshold+4096)
@@ -1139,13 +1281,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 
 			// Simulate ENOSPC after writing past prevLen into the newly appended chunk.
 			partialBytes := len(wantPrefix) + 4096
-			source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
-				n, err := file.Write(payload[:partialBytes])
-				if err != nil {
-					return n, err
-				}
-				return n, errDiskFull
-			}
+			source.flushWriteFn = newPartialWriteHook(partialBytes, errDiskFull)
 
 			var errAppend error
 			if mode == "AppendBytes" {
@@ -1209,13 +1345,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 				}
 			}()
 
-			source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
-				n, err := file.Write(payload[:4096])
-				if err != nil {
-					return n, err
-				}
-				return n, errDiskFull
-			}
+			source.flushWriteFn = newPartialWriteHook(4096, errDiskFull)
 
 			var errAppend error
 			if mode == "AppendBytes" {
@@ -1235,8 +1365,8 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 			if source.appendBuf.Len() != 0 {
 				t.Fatalf("appendBuf.Len() = %d, want 0", source.appendBuf.Len())
 			}
-			if source.appendBuf.Cap() > 2*fileBodySourceFlushThreshold {
-				t.Fatalf("appendBuf.Cap() = %d, want <= %d", source.appendBuf.Cap(), 2*fileBodySourceFlushThreshold)
+			if source.appendBuf.Cap() != 0 {
+				t.Fatalf("appendBuf.Cap() = %d, want 0", source.appendBuf.Cap())
 			}
 		})
 	}
@@ -1262,13 +1392,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 		}
 
 		partialBytes := len(bufferedPrefix) + 8192
-		source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
-			n, err := file.Write(payload[:partialBytes])
-			if err != nil {
-				return n, err
-			}
-			return n, errDiskFull
-		}
+		source.flushWriteFn = newPartialWriteHook(partialBytes, errDiskFull)
 
 		if err := source.AppendBytes(oversizedFailed); !errors.Is(err, errDiskFull) {
 			t.Fatalf("AppendBytes(oversizedFailed) err = %v, want %v", err, errDiskFull)
@@ -1290,7 +1414,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("partial write past prevLen still drops unwritten tail and shrinks buffer if truncate fails", func(t *testing.T) {
+	t.Run("partial write past prevLen still drops unwritten tail and keeps buffer capped if truncate fails", func(t *testing.T) {
 		source, errSource := NewFileBodySourceInDir(t.TempDir(), "partial-trunc-fail")
 		if errSource != nil {
 			t.Fatalf("NewFileBodySourceInDir: %v", errSource)
@@ -1307,13 +1431,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 		}
 
 		partialBytes := len(prefix) + 2048
-		source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
-			n, err := file.Write(payload[:partialBytes])
-			if err != nil {
-				return n, err
-			}
-			return n, errDiskFull
-		}
+		source.flushWriteFn = newPartialWriteHook(partialBytes, errDiskFull)
 		source.flushTruncateFn = func(string, int64) error {
 			return errors.New("simulated truncate failure")
 		}
@@ -1336,7 +1454,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("partial write within prevLen preserves remaining prevLen bytes and shrinks buffer", func(t *testing.T) {
+	t.Run("partial write within prevLen preserves remaining prevLen bytes and keeps buffer capped", func(t *testing.T) {
 		source, errSource := NewFileBodySourceInDir(t.TempDir(), "partial-within-prev")
 		if errSource != nil {
 			t.Fatalf("NewFileBodySourceInDir: %v", errSource)
@@ -1353,13 +1471,7 @@ func TestFileBodySource_PartialWriteFlushRollback(t *testing.T) {
 		}
 
 		const writtenWithinPrefix = 8
-		source.flushWriteFn = func(file *os.File, payload []byte) (int, error) {
-			n, err := file.Write(payload[:writtenWithinPrefix])
-			if err != nil {
-				return n, err
-			}
-			return n, errDiskFull
-		}
+		source.flushWriteFn = newPartialWriteHook(writtenWithinPrefix, errDiskFull)
 
 		if err := source.AppendBytes(oversizedFailed); !errors.Is(err, errDiskFull) {
 			t.Fatalf("AppendBytes(oversizedFailed) err = %v, want %v", err, errDiskFull)
