@@ -520,11 +520,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 		_ = fbDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 	}
 	hadInitialPaidCredits := helps.AntigravityDocHasInitialPaidCredits(fbDoc)
-	fbUnfinalizedDoc := fbDoc
-	if built.fallbackSuppressPaidCredits {
-		fbUnfinalizedDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbDoc)
-	}
-	fbUnfinalizedBase := fbUnfinalizedDoc.Bytes()
+	fbUnfinalizedBase := fbDoc.Bytes()
 	fbStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(fbDoc, built.stagedExperienceForV1InternalDoc(fbDoc))
 	fbStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
 	helps.FinalizePayloadDoc(ctx, fbDoc)
@@ -595,21 +591,10 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 		canonicalizeAntigravityToolConfigForValidatedDoc(ccpaBaseDoc)
 		_ = ccpaBaseDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 	}
-	if built.fallbackSuppressPaidCredits {
-		ccpaBaseDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(ccpaBaseDoc)
+	contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, ccpaBaseDoc, continuationToken, modelID)
+	if errCont != nil {
+		return nil, nil, nil, errCont
 	}
-	contDoc := helps.BuildAntigravityContinuationDoc(ccpaBaseDoc, continuationToken)
-	contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-	helps.FinalizePayloadDoc(ctx, contDoc)
-	if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-		return nil, nil, nil, statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
-	}
-	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
-	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-		return nil, nil, nil, errCredits
-	}
-	contPayload := helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
 	reqOpts := antigravityRequestOptionsFromContext(ctx)
 	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, built.fallbackBaseURL)
 	path := antigravityGeneratePath
@@ -633,6 +618,34 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 		return nil, nil, nil, errReq
 	}
 	return httpReq, contPayload, ccpaBaseDoc, nil
+}
+
+func buildContinuationV1InternalPayload(
+	ctx context.Context,
+	built antigravityBuiltRequest,
+	baseDoc *ojson.Doc,
+	continuationToken string,
+	modelID string,
+) ([]byte, error) {
+	contDoc := helps.BuildAntigravityContinuationDoc(baseDoc, continuationToken)
+	helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
+	helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
+	hadInitialPaidCredits := helps.AntigravityDocHasInitialPaidCredits(contDoc)
+	contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
+	contStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
+	helps.FinalizePayloadDoc(ctx, contDoc)
+	if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+	}
+	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
+	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
+	if contStagedCredits.SuppressedInitialPaidCredits && !helps.AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx, contDoc) {
+		contWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contWireDoc)
+	}
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
+		return nil, errCredits
+	}
+	return helps.SerializeAntigravityPayload(contWireDoc, legIsAgent), nil
 }
 
 func (e *AntigravityExecutor) buildRequestForModelDocRouted(

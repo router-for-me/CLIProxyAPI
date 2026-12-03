@@ -1147,31 +1147,15 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						usingAICode = false
 					} else {
-						contDoc := helps.BuildAntigravityContinuationDoc(leg1BaseDoc, legContinuationToken)
-						helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
-						helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
-						if built.fallbackSuppressPaidCredits {
-							contDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contDoc)
-						}
-						contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-						helps.FinalizePayloadDoc(ctx, contDoc)
-						if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-							streamErr = statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+						contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, legContinuationToken, selection.ID)
+						if errCont != nil {
+							streamErr = errCont
 							stopDeliverySupport()
 							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 							return
 						}
-						legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
-						contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-						if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-							streamErr = errCredits
-							stopDeliverySupport()
-							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
-							return
-						}
-						currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+						currentLegPayload = contPayload
 					}
 					currentLeg++
 					legAttempt = 0

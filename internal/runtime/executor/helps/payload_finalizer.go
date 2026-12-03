@@ -219,3 +219,44 @@ func PayloadFiltersExactPath(ctx context.Context, path string) bool {
 func PayloadOverridesPath(ctx context.Context, path string) bool {
 	return payloadFinalizerPathsMatch(ctx, path, true, true)
 }
+
+// PayloadOverridesPathOrDescendant reports whether a matching Payload.Override
+// or Payload.OverrideRaw rule evaluated during the most recent FinalizePayloadDoc
+// call on ctx targeted path, an ancestor container of path, or a descendant
+// path under path (such as an array index like "enabledCreditTypes.0").
+func PayloadOverridesPathOrDescendant(ctx context.Context, path string) bool {
+	if PayloadOverridesPath(ctx, path) {
+		return true
+	}
+	root, paths := payloadOverriddenPaths(ctx)
+	path = strings.TrimSpace(path)
+	if path == "" || len(paths) == 0 {
+		return false
+	}
+	target := buildPayloadPath(root, path)
+	if target == "" {
+		return false
+	}
+	prefix := target + "."
+	for _, recorded := range paths {
+		if strings.HasPrefix(recorded, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func payloadOverriddenPaths(ctx context.Context) (string, []string) {
+	if ctx == nil {
+		return "", nil
+	}
+	state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState)
+	if !ok || state == nil {
+		return "", nil
+	}
+	state.mu.RLock()
+	root := state.root
+	paths := append([]string(nil), state.overriddenPaths...)
+	state.mu.RUnlock()
+	return root, paths
+}
