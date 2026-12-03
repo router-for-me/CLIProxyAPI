@@ -7702,3 +7702,365 @@ func TestAICodeV1InternalOnlyThinkingLevelRouting(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdateAntigravityCreditsBalanceViaAICode_AuthScopeLocationCacheUpdates(t *testing.T) {
+	makeAuth := func(id string) *cliproxyauth.Auth {
+		return &cliproxyauth.Auth{
+			ID:                id,
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-" + id,
+				"refresh_token": "rt-" + id,
+				"project_id":    "proj-" + id,
+				"paid_tier":     "g1-pro-tier",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+	}
+
+	const scope403Body = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
+	const location403Body = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Location is not eligible","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"CN"}}]}}`
+	const auth401Body = `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Request had invalid authentication credentials."}}`
+
+	t.Run("auth_error_401_evicts_rejected_aicode_token", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		t.Cleanup(resetAntigravityAICodeCaches)
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+
+		var quotaCalls atomic.Int32
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-stale-401-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+				quotaCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(auth401Body)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+		exec := NewAntigravityExecutor(cfg)
+		auth := makeAuth("quota-401-evict")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		done := exec.updateAntigravityCreditsBalanceViaAICode(
+			ctx,
+			auth,
+			cliproxyauth.AntigravityModelSelection{},
+			false,
+			func() bool { return true },
+			func(fn func()) { fn() },
+			func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+				t.Fatal("401 auth error must not publish credits")
+			},
+		)
+		if !done {
+			t.Fatal("401 auth error must not fall back to loadCodeAssist")
+		}
+		if quotaCalls.Load() != 1 {
+			t.Fatalf("quotaCalls = %d, want 1", quotaCalls.Load())
+		}
+		cacheKey := antigravityAICodeCacheKey(auth)
+		if cached, ok := getFreshAICodeCachedToken(cacheKey, "", antigravityNow()); ok || cached != "" {
+			t.Fatalf("rejected aicode token was not evicted from cache: got=(%q, %v)", cached, ok)
+		}
+	})
+
+	t.Run("auth_error_401_preserves_newer_cached_token", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		t.Cleanup(resetAntigravityAICodeCaches)
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+
+		cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+		exec := NewAntigravityExecutor(cfg)
+		auth := makeAuth("quota-401-cas")
+		cacheKey := antigravityAICodeCacheKey(auth)
+		setAICodeCachedToken(cacheKey, "aicode-older-401-tok", antigravityNow().Add(time.Hour))
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+				// Simulate a concurrent refresh replacing the cached token while the probe is in flight.
+				setAICodeCachedToken(cacheKey, "aicode-newer-tok", antigravityNow().Add(time.Hour))
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(auth401Body)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+		done := exec.updateAntigravityCreditsBalanceViaAICode(
+			ctx,
+			auth,
+			cliproxyauth.AntigravityModelSelection{},
+			false,
+			func() bool { return true },
+			func(fn func()) { fn() },
+			func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+				t.Fatal("401 auth error must not publish credits")
+			},
+		)
+		if !done {
+			t.Fatal("401 auth error must not fall back to loadCodeAssist")
+		}
+		if cached, ok := getFreshAICodeCachedToken(cacheKey, "", antigravityNow()); !ok || cached != "aicode-newer-tok" {
+			t.Fatalf("newer cached aicode token was clobbered: got=(%q, %v), want (aicode-newer-tok, true)", cached, ok)
+		}
+	})
+
+	t.Run("scope_insufficient_403_marks_scope_cooldown", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		t.Cleanup(resetAntigravityAICodeCaches)
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-scope-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(scope403Body)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+		exec := NewAntigravityExecutor(cfg)
+		auth := makeAuth("quota-403-scope")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		done := exec.updateAntigravityCreditsBalanceViaAICode(
+			ctx,
+			auth,
+			cliproxyauth.AntigravityModelSelection{},
+			false,
+			func() bool { return true },
+			func(fn func()) { fn() },
+			func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+				t.Fatal("scope refusal must not publish credits")
+			},
+		)
+		if !done {
+			t.Fatal("scope refusal must not fall back to loadCodeAssist")
+		}
+		if !exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
+			t.Fatal("expected AICode scope cooldown to be armed after 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+		}
+	})
+
+	t.Run("location_not_eligible_403_marks_location_blocked", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		t.Cleanup(resetAntigravityAICodeCaches)
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-loc-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(location403Body)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+		exec := NewAntigravityExecutor(cfg)
+		auth := makeAuth("quota-403-loc")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		done := exec.updateAntigravityCreditsBalanceViaAICode(
+			ctx,
+			auth,
+			cliproxyauth.AntigravityModelSelection{},
+			false,
+			func() bool { return true },
+			func(fn func()) { fn() },
+			func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+				t.Fatal("location refusal must not publish credits")
+			},
+		)
+		if !done {
+			t.Fatal("location refusal must not fall back to loadCodeAssist")
+		}
+		if !exec.isAICodeLocationBlocked(auth) {
+			t.Fatal("expected AICode location block to be armed after 403 LOCATION_NOT_ELIGIBLE")
+		}
+		aicodeLocationBlockedMu.Lock()
+		entry, ok := aicodeLocationBlockedCache.Get(antigravityAICodeCacheKey(auth))
+		aicodeLocationBlockedMu.Unlock()
+		if !ok || entry.detectedLocation != "CN" {
+			t.Fatalf("location block entry = (%+v, %v), want detectedLocation=CN", entry, ok)
+		}
+	})
+
+	t.Run("stale_task_fence_blocks_cache_mutations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			statusCode int
+			body       string
+		}{
+			{name: "auth_401", statusCode: http.StatusUnauthorized, body: auth401Body},
+			{name: "scope_403", statusCode: http.StatusForbidden, body: scope403Body},
+			{name: "location_403", statusCode: http.StatusForbidden, body: location403Body},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetAntigravityAICodeCaches()
+				t.Cleanup(resetAntigravityAICodeCaches)
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+
+				cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+				exec := NewAntigravityExecutor(cfg)
+				auth := makeAuth("quota-stale-" + tc.name)
+				cacheKey := antigravityAICodeCacheKey(auth)
+				setAICodeCachedToken(cacheKey, "aicode-fenced-tok", antigravityNow().Add(time.Hour))
+
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() != "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus" {
+						t.Fatalf("unexpected URL: %s", req.URL.String())
+					}
+					return &http.Response{
+						StatusCode: tc.statusCode,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+					}, nil
+				})
+
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+				done := exec.updateAntigravityCreditsBalanceViaAICode(
+					ctx,
+					auth,
+					cliproxyauth.AntigravityModelSelection{},
+					false,
+					func() bool { return false },
+					func(func()) { /* superseded task fence drops mutations */ },
+					func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+						t.Fatal("superseded task must not publish credits")
+					},
+				)
+				if !done {
+					t.Fatal("refusal must still stop without falling back to loadCodeAssist")
+				}
+				if cached, ok := getFreshAICodeCachedToken(cacheKey, "", antigravityNow()); !ok || cached != "aicode-fenced-tok" {
+					t.Fatalf("superseded task mutated cached aicode token: got=(%q, %v)", cached, ok)
+				}
+				if exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
+					t.Fatal("superseded task must not arm scope cooldown")
+				}
+				if exec.isAICodeLocationBlocked(auth) {
+					t.Fatal("superseded task must not arm location block")
+				}
+			})
+		}
+	})
+
+	t.Run("pre_existing_scope_and_location_blocks_do_not_refresh_cache_entries", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		t.Cleanup(resetAntigravityAICodeCaches)
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+
+		cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+		exec := NewAntigravityExecutor(cfg)
+
+		// Pre-armed location block must short-circuit without hitting network or advancing block generation.
+		authLoc := makeAuth("quota-pre-loc")
+		exec.markAICodeLocationBlocked(authLoc, "CN")
+		genBefore := exec.aicodeLocationBlockedGeneration(authLoc)
+
+		var runCalls atomic.Int32
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("unexpected network call when cache is already armed: %s", req.URL.String())
+			return nil, nil
+		})
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		doneLoc := exec.updateAntigravityCreditsBalanceViaAICode(
+			ctx,
+			authLoc,
+			cliproxyauth.AntigravityModelSelection{},
+			false,
+			func() bool { return true },
+			func(fn func()) {
+				runCalls.Add(1)
+				fn()
+			},
+			func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+				t.Fatal("pre-blocked location must not publish credits")
+			},
+		)
+		if !doneLoc {
+			t.Fatal("pre-blocked location must not fall back to loadCodeAssist")
+		}
+		if genAfter := exec.aicodeLocationBlockedGeneration(authLoc); genAfter != genBefore {
+			t.Fatalf("location block generation advanced from %d to %d on short-circuit", genBefore, genAfter)
+		}
+		if runCalls.Load() != 0 {
+			t.Fatalf("runIfCurrentTask called %d times on pre-blocked location, want 0", runCalls.Load())
+		}
+
+		// Pre-armed scope cooldown must short-circuit without hitting network or re-marking scope missing.
+		authScope := makeAuth("quota-pre-scope")
+		exec.markAICodeScopeMissing(authScope, antigravityNow())
+		doneScope := exec.updateAntigravityCreditsBalanceViaAICode(
+			ctx,
+			authScope,
+			cliproxyauth.AntigravityModelSelection{},
+			false,
+			func() bool { return true },
+			func(fn func()) {
+				runCalls.Add(1)
+				fn()
+			},
+			func(*antigravityCreditsBalance, cliproxyauth.AntigravityCreditsHint) {
+				t.Fatal("pre-cooled scope must not publish credits")
+			},
+		)
+		if !doneScope {
+			t.Fatal("pre-cooled scope must not fall back to loadCodeAssist")
+		}
+		if runCalls.Load() != 0 {
+			t.Fatalf("runIfCurrentTask called %d times on pre-cooled scope, want 0", runCalls.Load())
+		}
+	})
+}
