@@ -2076,7 +2076,10 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	case http.StatusForbidden:
 		return true
 	case http.StatusUnauthorized:
-		return isTerminalUnauthorizedError(err) || isInvalidGrantError(err)
+		if isAntigravityRevokedGrantError(err) {
+			return false
+		}
+		return isTerminalUnauthorizedError(err)
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
 	default:
