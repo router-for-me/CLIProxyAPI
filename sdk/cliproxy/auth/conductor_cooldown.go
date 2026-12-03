@@ -1333,7 +1333,11 @@ func blockingAccountWindows(auth *Auth, now time.Time) []QuotaWindow {
 		}
 	}
 	collect(auth.Quota.LookupWindows)
-	collect(signalWindows(auth.Provider, auth.Quota.Signals, now))
+	headerWindows := signalWindows(auth.Provider, auth.Quota.Signals, now)
+	for i := range headerWindows {
+		headerWindows[i].ObservedAt = auth.Quota.ObservedAt
+	}
+	collect(headerWindows)
 	collect(signalWindows(auth.Provider, auth.Quota.cooldownSignals, now))
 	if len(byKey) == 0 {
 		return nil

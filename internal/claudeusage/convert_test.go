@@ -64,6 +64,10 @@ func TestWindowsFromUsage(t *testing.T) {
 	a.Quota.ObserveLookupForProvider("claude", legacy, now)
 	want := coreauth.QuotaWindows(a, now)
 	a.Quota.LookupSignals = nil
+	// ObserveQuotaLookupWindows stamps stored windows with the lookup time.
+	for i := range windows {
+		windows[i].ObservedAt = now
+	}
 	a.Quota.LookupWindows = windows
 	if got := coreauth.QuotaWindows(a, now); !reflect.DeepEqual(got, want) {
 		t.Fatalf("normalized windows = %+v, want %+v", got, want)

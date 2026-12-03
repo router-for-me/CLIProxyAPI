@@ -161,10 +161,10 @@ The legacy setting name is retained for existing configurations.
       "next_pick": true,
       "can_refresh": true,
       "windows": [
-        {"key": "five_hour", "label": "5-hour", "used_percent": 12, "resets_at": "2026-10-25T18:00:00Z", "status": "allowed", "disabled_reason": null, "duration_seconds": 18000, "scoped": false, "reset_cadence": "on_use"},
-        {"key": "seven_day", "label": "Weekly", "used_percent": 41, "resets_at": "2026-10-29T09:00:00Z", "status": "allowed_warning", "disabled_reason": null, "duration_seconds": 604800, "scoped": false, "reset_cadence": "fixed"},
-        {"key": "seven_day_fable", "label": "Weekly · Fable", "used_percent": 100, "resets_at": "2026-10-30T09:00:00Z", "status": "rejected", "disabled_reason": null, "duration_seconds": 604800, "scoped": true, "reset_cadence": "fixed"},
-        {"key": "overage", "label": "Overage", "used_percent": null, "resets_at": null, "status": "rejected", "disabled_reason": "org_level_disabled", "duration_seconds": null, "scoped": true, "reset_cadence": null}
+        {"key": "five_hour", "label": "5-hour", "used_percent": 12, "resets_at": "2026-10-25T18:00:00Z", "status": "allowed", "disabled_reason": null, "duration_seconds": 18000, "scoped": false, "reset_cadence": "on_use", "observed_at": "2026-10-25T12:00:00Z"},
+        {"key": "seven_day", "label": "Weekly", "used_percent": 41, "resets_at": "2026-10-29T09:00:00Z", "status": "allowed_warning", "disabled_reason": null, "duration_seconds": 604800, "scoped": false, "reset_cadence": "fixed", "observed_at": "2026-10-25T11:52:00Z"},
+        {"key": "seven_day_fable", "label": "Weekly · Fable", "used_percent": 100, "resets_at": "2026-10-30T09:00:00Z", "status": "rejected", "disabled_reason": null, "duration_seconds": 604800, "scoped": true, "reset_cadence": "fixed", "observed_at": "2026-10-25T12:00:00Z"},
+        {"key": "overage", "label": "Overage", "used_percent": null, "resets_at": null, "status": "rejected", "disabled_reason": "org_level_disabled", "duration_seconds": null, "scoped": true, "reset_cadence": null, "observed_at": "2026-10-25T12:00:00Z"}
       ]
     }
   ]
@@ -225,6 +225,16 @@ The legacy setting name is retained for existing configurations.
   `member_zero_credit_limit`. The list is open-ended. A status-only
   `rejected` overage window doesn't say whether extra usage is off or capped;
   this field does.
+  `observed_at`: when this window's reading was taken (RFC 3339 UTC), else `null`.
+  Claude and Codex merge response headers with the slower usage lookup, so one
+  credential's windows can carry different times. The credential-level
+  `observed_at` is the newest snapshot time and can be newer than every
+  window's. A spent window that a partial lookup omits keeps its earlier time.
+  When a lookup's higher `used_percent` is kept over a newer header for the
+  same period, the window carries the lookup's time. `null` means unknown:
+  Devin windows, or a spent Claude or Codex window carried over from a
+  cooldown that recorded no time. For Devin, use the credential's
+  `observed_at`; for Claude and Codex it may be newer than the reading.
   An unstarted `on_use` window has `resets_at: null`. Codex and Antigravity
   can report a reset a full window away before the window starts. Credentials
   without reported windows return `[]`.

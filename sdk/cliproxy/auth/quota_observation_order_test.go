@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -112,12 +113,15 @@ func TestObserveQuotaLookupWindows(t *testing.T) {
 			}
 		})
 	}
-	recorded, err = manager.ObserveQuotaLookupWindows(t.Context(), auth.ID, windows, now.Add(-time.Second), func(*Auth) (bool, error) {
+	olderAt := now.Add(-time.Second)
+	recorded, err = manager.ObserveQuotaLookupWindows(t.Context(), auth.ID, windows, olderAt, func(*Auth) (bool, error) {
 		return true, nil
 	})
+	wantWindows := slices.Clone(windows)
+	wantWindows[0].ObservedAt = olderAt
 	current, _ = manager.GetByID(auth.ID)
 	if !recorded || err != nil || len(published) != 2 || !reflect.DeepEqual(current.Quota, published[1]) ||
-		!current.Quota.LookedUpAt.Equal(now) || !reflect.DeepEqual(current.Quota.LookupWindows, windows) {
+		!current.Quota.LookedUpAt.Equal(now) || !reflect.DeepEqual(current.Quota.LookupWindows, wantWindows) {
 		t.Fatalf("accepted older lookup: recorded=%t, err=%v, publications=%d, quota=%+v", recorded, err, len(published), current.Quota)
 	}
 

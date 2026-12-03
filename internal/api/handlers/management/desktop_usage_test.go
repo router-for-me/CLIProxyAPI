@@ -53,6 +53,7 @@ type desktopUsageResponse struct {
 			Key         string     `json:"key"`
 			Label       string     `json:"label"`
 			UsedPercent *float64   `json:"used_percent"`
+			ObservedAt  *time.Time `json:"observed_at"`
 			ResetsAt    *time.Time `json:"resets_at"`
 			Status      *string    `json:"status"`
 			Duration    *int64     `json:"duration_seconds"`
@@ -144,6 +145,9 @@ func TestGetUsageWindowsShapeAndNextPick(t *testing.T) {
 				t.Fatalf("windows = %+v", credential.Windows)
 			}
 			fiveHour, weekly := credential.Windows[0], credential.Windows[1]
+			if weekly.ObservedAt == nil || !weekly.ObservedAt.Equal(*credential.ObservedAt) {
+				t.Fatalf("weekly observed_at = %v, want %v", weekly.ObservedAt, credential.ObservedAt)
+			}
 			if fiveHour.Key != "five_hour" || weekly.Key != "seven_day" || weekly.Label != "Weekly" {
 				t.Fatalf("window order/keys = %+v", credential.Windows)
 			}

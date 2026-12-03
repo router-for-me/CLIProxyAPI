@@ -25,6 +25,7 @@ func mergeQuotaWindows(response []QuotaWindow, observedAt time.Time, lookup []Qu
 			sameQuotaPeriod(window, previous) && *previous.UsedPercent > *window.UsedPercent {
 			percent := *previous.UsedPercent
 			window.UsedPercent = &percent
+			window.ObservedAt = previous.ObservedAt
 		}
 		byKey[window.Key] = window
 	}

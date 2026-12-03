@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,8 +47,12 @@ func TestAntigravitySummarySupersedesNewerCatalogSnapshot(t *testing.T) {
 		t.Fatalf("stale credential error = %v, want %v", err, coreauth.ErrQuotaLookupCredentialChanged)
 	}
 	current, _ := manager.GetByID(auth.ID)
-	if !reflect.DeepEqual(current.Quota.LookupWindows, summary) || !current.Quota.LookedUpAt.Equal(catalogAt) {
-		t.Fatalf("stored quota = %+v, want summary windows with timestamp %s", current.Quota, catalogAt)
+	wantSummary := slices.Clone(summary)
+	for i := range wantSummary {
+		wantSummary[i].ObservedAt = summaryAt
+	}
+	if !reflect.DeepEqual(current.Quota.LookupWindows, wantSummary) || !current.Quota.LookedUpAt.Equal(catalogAt) {
+		t.Fatalf("stored quota = %+v, want summary observed at %s and lookup at %s", current.Quota, summaryAt, catalogAt)
 	}
 }
 

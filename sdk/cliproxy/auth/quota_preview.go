@@ -103,6 +103,12 @@ func (m *Manager) ObserveQuotaLookupWindows(ctx context.Context, authID string, 
 			return false, nil
 		}
 		auth.Quota.LookupWindows = retainQuotaWindows(windows)
+		// A blocker carried into a later lookup keeps this reading's timestamp.
+		for i := range auth.Quota.LookupWindows {
+			if auth.Quota.LookupWindows[i].ObservedAt.IsZero() {
+				auth.Quota.LookupWindows[i].ObservedAt = lookedUpAt
+			}
+		}
 		auth.Quota.LookupSignals = nil
 		if lookedUpAt.After(auth.Quota.LookedUpAt) {
 			auth.Quota.LookedUpAt = lookedUpAt

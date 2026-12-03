@@ -35,6 +35,7 @@ type desktopUsageWindow struct {
 	Key         string     `json:"key"`
 	Label       string     `json:"label"`
 	UsedPercent *float64   `json:"used_percent"`
+	ObservedAt  *time.Time `json:"observed_at"`
 	ResetsAt    *time.Time `json:"resets_at"`
 	Status      *string    `json:"status"`
 	// DisabledReason is the provider's raw reason the window is unavailable; null when none.
@@ -464,6 +465,10 @@ func desktopWindows(auth *coreauth.Auth, now time.Time) []desktopUsageWindow {
 		if window.Duration > 0 {
 			seconds := int64(window.Duration / time.Second)
 			item.DurationSeconds = &seconds
+		}
+		if !window.ObservedAt.IsZero() {
+			observedAt := window.ObservedAt.UTC()
+			item.ObservedAt = &observedAt
 		}
 		if !window.ResetsAt.IsZero() {
 			resetsAt := window.ResetsAt.UTC()
