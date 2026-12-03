@@ -9,7 +9,7 @@ func (a *Auth) SupportsCodexUltrafast() bool {
 
 // HasCodexUltrafast reports whether an enabled ProMax account is present.
 func (m *Manager) HasCodexUltrafast() bool {
-	if m == nil {
+	if m == nil || m.HomeEnabled() {
 		return false
 	}
 	m.mu.RLock()

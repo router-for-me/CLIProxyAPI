@@ -21,10 +21,24 @@ func TestCodexServiceTier(t *testing.T) {
 			}
 			if tc.plan != "promax" {
 				_ = doc.Set("service_tier", "ultrafast")
-				if err := ValidateCodexServiceTier(doc.Bytes(), a); err == nil {
-					t.Fatal("configured ultrafast was not rejected")
+				err := ValidateCodexServiceTier(doc.Bytes(), a)
+				status, ok := err.(interface {
+					StatusCode() int
+					IsRequestScoped() bool
+				})
+				if !ok || status.StatusCode() != 400 || !status.IsRequestScoped() {
+					t.Fatalf("unexpected error: %v", err)
 				}
 			}
 		})
+	}
+}
+
+func TestCodexServiceTierAPIKeyPassthrough(t *testing.T) {
+	a := &auth.Auth{Provider: "codex", Attributes: map[string]string{"api_key": "test"}}
+	doc := ojson.NewDocString(`{"service_tier":"ultrafast"}`)
+	NormalizeCodexServiceTierDoc(doc, a)
+	if doc.Get("service_tier").String() != "ultrafast" || ValidateCodexServiceTier(doc.Bytes(), a) != nil {
+		t.Fatal("API-key tier changed or rejected")
 	}
 }

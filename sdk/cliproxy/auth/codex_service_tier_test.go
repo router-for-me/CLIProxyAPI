@@ -5,8 +5,24 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
+
+func TestHasCodexUltrafastIsConservativeInHome(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	_, err := m.Register(WithSkipPersist(context.Background()), &Auth{ID: "promax-home-check", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "promax", "auth_kind": "oauth"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.HasCodexUltrafast() {
+		t.Fatal("local ProMax not detected")
+	}
+	m.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
+	if m.HasCodexUltrafast() {
+		t.Fatal("Home must not advertise without remote evidence")
+	}
+}
 
 func TestUltrafastPrefersProMaxAndFallsBack(t *testing.T) {
 	model := "ultrafast-" + uuid.NewString()

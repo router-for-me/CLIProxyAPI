@@ -1,14 +1,37 @@
 package models
 
-import "testing"
+import (
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"testing"
+)
 
 func TestUltrafastCatalogAvailability(t *testing.T) {
+	raw, _ := registry.GetCodexClientModelsSnapshot()
 	for _, available := range []bool{false, true} {
-		response := map[string]any{"models": []map[string]any{{"slug": "gpt-6.1-sol", "service_tiers": []any{map[string]any{"id": "priority"}}}}}
-		ApplyUltrafastAvailability(response, available)
-		tiers := response["models"].([]map[string]any)[0]["service_tiers"].([]any)
-		if got := len(tiers) == 2; got != available {
-			t.Fatalf("available=%v, tiers=%v", available, tiers)
+		var data codexClientModelsPayload
+		if err := json.Unmarshal(raw, &data); err != nil {
+			t.Fatal(err)
+		}
+		ApplyUltrafastAvailability(map[string]any{"models": data.Models}, available)
+		seen := map[string]bool{}
+		for _, model := range data.Models {
+			slug, _ := model["slug"].(string)
+			if slug != "gpt-6.2-sol" && slug != "gpt-5.5" {
+				continue
+			}
+			seen[slug] = true
+			found := false
+			for _, item := range model["service_tiers"].([]any) {
+				tier, _ := item.(map[string]any)
+				found = found || tier["id"] == "ultrafast"
+			}
+			if found != available {
+				t.Fatalf("%s: available=%v, found=%v", slug, available, found)
+			}
+		}
+		if len(seen) != 2 {
+			t.Fatalf("missing catalog models: %v", seen)
 		}
 	}
 }
