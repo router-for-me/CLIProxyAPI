@@ -370,8 +370,12 @@ func BuildAntigravityAuthWithTier(tokenResp *AntigravityTokenResponse, email, pr
 	if projectID != "" {
 		metadata["project_id"] = projectID
 	}
+	if scope := strings.TrimSpace(tokenResp.Scope); scope != "" {
+		metadata["scope"] = scope
+		metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
+	}
 	paidTierID = strings.TrimSpace(paidTierID)
-	if paidTierID != "" {
+	if paidTierID != "" && !strings.EqualFold(paidTierID, "free-tier") {
 		metadata["paid_tier"] = paidTierID
 	}
 
