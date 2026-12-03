@@ -282,6 +282,11 @@ func AntigravityAuthMode(auth *cliproxyauth.Auth) string {
 	return ""
 }
 
+func isVerifiedAntigravityPaidTier(tier string) bool {
+	t := strings.TrimSpace(tier)
+	return t != "" && !strings.EqualFold(t, "free-tier")
+}
+
 // AntigravityAICodeUserTier selects a verified paid entitlement.userTier value
 // strictly from aicode_user_tier or paid_tier credential attributes/metadata.
 // Per Hub 2.36.0's paidTier.id hard gate, neither generic user_tier nor
@@ -291,12 +296,12 @@ func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
 		return ""
 	}
 	for _, key := range []string{"aicode_user_tier", "paid_tier"} {
-		if v := antigravityAuthAttrString(auth, key); v != "" {
+		if v := antigravityAuthAttrString(auth, key); isVerifiedAntigravityPaidTier(v) {
 			return v
 		}
 	}
 	for _, key := range []string{"aicode_user_tier", "paid_tier"} {
-		if v := antigravityAuthMetaString(auth, key); v != "" {
+		if v := antigravityAuthMetaString(auth, key); isVerifiedAntigravityPaidTier(v) {
 			return v
 		}
 	}
@@ -311,15 +316,15 @@ func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
 func AntigravityAICodeUserTierWithSelection(auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) string {
 	if auth != nil {
 		for _, key := range []string{"aicode_user_tier", "paid_tier"} {
-			if v := antigravityAuthAttrString(auth, key); v != "" {
+			if v := antigravityAuthAttrString(auth, key); isVerifiedAntigravityPaidTier(v) {
 				return v
 			}
 		}
-		if v := antigravityAuthMetaString(auth, "aicode_user_tier"); v != "" {
+		if v := antigravityAuthMetaString(auth, "aicode_user_tier"); isVerifiedAntigravityPaidTier(v) {
 			return v
 		}
 	}
-	if tier := strings.TrimSpace(selection.AICodeUserTier); tier != "" {
+	if tier := strings.TrimSpace(selection.AICodeUserTier); isVerifiedAntigravityPaidTier(tier) {
 		return tier
 	}
 	return AntigravityAICodeUserTier(auth)
