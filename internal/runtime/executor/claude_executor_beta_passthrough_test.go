@@ -39,7 +39,7 @@ func TestApplyClaudeHeaders_ForwardsUnmanagedCallerBetas(t *testing.T) {
 	if !strings.Contains(betas, "future-feature-2030-01-01") {
 		t.Fatalf("Anthropic-Beta = %q, want unmanaged caller beta forwarded", betas)
 	}
-	if !strings.Contains(betas, "prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24") {
+	if !strings.Contains(betas, "prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24") {
 		t.Fatalf("Anthropic-Beta = %q, want fable-5-1 per-turn-control right after prompt-caching-scope", betas)
 	}
 }
@@ -73,7 +73,7 @@ func TestApplyClaudeHeaders_PreservesNativeGatewayHintsOnly(t *testing.T) {
 	}{
 		{name: "confirmed main", requestClass: "main", confirmed: true},
 		{name: "confirmed auxiliary", requestClass: "auxiliary", confirmed: true},
-		{name: "unconfirmed caller", requestClass: "main"},
+		{name: "unconfirmed caller", requestClass: "auxiliary"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
@@ -94,10 +94,19 @@ func TestApplyClaudeHeaders_PreservesNativeGatewayHintsOnly(t *testing.T) {
 			}
 			for key, values := range incoming {
 				got := req.Header.Get(key)
-				if tt.confirmed && got != values[0] {
-					t.Errorf("%s = %q, want %q", key, got, values[0])
+				if tt.confirmed {
+					if got != values[0] {
+						t.Errorf("%s = %q, want %q", key, got, values[0])
+					}
+					continue
 				}
-				if !tt.confirmed && got != "" {
+				if strings.EqualFold(key, "x-claude-code-request-class") {
+					if got != "main" {
+						t.Errorf("unconfirmed caller %s = %q, want authoritative main", key, got)
+					}
+					continue
+				}
+				if got != "" {
 					t.Errorf("unconfirmed caller forwarded %s = %q", key, got)
 				}
 			}

@@ -24,11 +24,12 @@ const AntigravityAICodeFallbackCreditExperience = "chat-gemini-3.1-pro-low"
 // enabledCreditTypes and aicode.* without re-evaluating rules or silently
 // dropping aicode fields or paid credits.
 type AICodeStagedState struct {
-	StagedAICode            bool
-	StagedExperience        string
-	StagedCreditFallback    bool
-	StagedEnabledCredits    bool
-	StagedEnabledCreditsRaw string
+	StagedAICode                  bool
+	StagedExperience              string
+	StagedCreditFallback          bool
+	StagedEnabledCredits          bool
+	StagedEnabledCreditsRaw       string
+	StagedAICodeEnabledCreditsRaw string
 }
 
 // AICodeFramingOptions configures structural v1alpha framing for
@@ -229,20 +230,33 @@ func resolveCanonicalAICodeField(reqObj, topObj ojson.Result, field string) ojso
 	return ojson.Result{}
 }
 
+func resolveAICodeInitialCredits(doc *ojson.Doc) ojson.Result {
+	if doc == nil {
+		return ojson.Result{}
+	}
+	reqAICode := doc.Get("request.aicode")
+	topAICode := doc.Get("aicode")
+	if canon := resolveCanonicalAICodeField(reqAICode, topAICode, "enabledCredits"); canon.Exists() {
+		if canon.Type == ojson.Null || canon.Raw == "" {
+			return ojson.Result{}
+		}
+		return canon
+	}
+	if alias := resolveCanonicalAICodeField(reqAICode, topAICode, "enabled_credits"); alias.Exists() {
+		if alias.Type == ojson.Null || alias.Raw == "" {
+			return ojson.Result{}
+		}
+		return alias
+	}
+	return ojson.Result{}
+}
+
 // hasAICodeInitialPaidCredits mirrors CanonicalizeAntigravityAICodeRequestDoc
 // 1:1 (exact-key merge of top-level aicode into request.aicode, followed by
 // canonical enabledCredits over snake_case enabled_credits) so v1internal
 // credit hoisting and v1alpha canonicalization agree on every alias combination.
 func hasAICodeInitialPaidCredits(doc *ojson.Doc) bool {
-	reqAICode := doc.Get("request.aicode")
-	topAICode := doc.Get("aicode")
-	if canon := resolveCanonicalAICodeField(reqAICode, topAICode, "enabledCredits"); canon.Exists() && canon.Type != ojson.Null && canon.Raw != "" {
-		return hasGoogleOneAICreditType(canon)
-	}
-	if alias := resolveCanonicalAICodeField(reqAICode, topAICode, "enabled_credits"); alias.Exists() && alias.Type != ojson.Null && alias.Raw != "" {
-		return hasGoogleOneAICreditType(alias)
-	}
-	return false
+	return hasGoogleOneAICreditType(resolveAICodeInitialCredits(doc))
 }
 
 // AntigravityDocHasInitialPaidCredits reports whether an unfinalized
@@ -604,13 +618,43 @@ var aicodeOnlyFieldPaths = []string{
 	"aicode", "request.aicode",
 }
 
-// HoistAntigravityAICodeInitialCreditsDoc preserves initial GOOGLE_ONE_AI
-// credits carried solely under request.aicode or top-level aicode
-// (enabledCredits / enabled_credits with CanonicalizeAntigravityAICodeRequestDoc
-// precedence) by normalizing them into enabledCreditTypes BEFORE
-// StripAntigravityAICodeOnlyFieldsDoc deletes v1alpha-only aicode containers.
+func normalizeAICodeCreditItemsForHoist(res ojson.Result) ojson.Result {
+	valid := filteredValidCreditsResult(res)
+	if !isNonEmptyJSONArray(valid) {
+		return ojson.Result{}
+	}
+	arrDoc := ojson.NewDocString("[]")
+	count := 0
+	for _, item := range valid.Array() {
+		raw := strings.TrimSpace(item.Raw)
+		if raw == "" {
+			continue
+		}
+		if creditItemCanonicalKey(item) == "__GOOGLE_ONE_AI__" {
+			_ = arrDoc.Set("-1", "GOOGLE_ONE_AI")
+		} else {
+			_ = arrDoc.SetRawBytes("-1", []byte(raw))
+		}
+		count++
+	}
+	if count == 0 {
+		return ojson.Result{}
+	}
+	return ojson.ParseBytes(arrDoc.Bytes())
+}
+
+// HoistAntigravityAICodeInitialCreditsDoc preserves validated initial credits
+// (both GOOGLE_ONE_AI and valid non-paid credit types) carried under
+// request.aicode or top-level aicode (enabledCredits / enabled_credits with
+// CanonicalizeAntigravityAICodeRequestDoc precedence) by merging them into
+// enabledCreditTypes BEFORE StripAntigravityAICodeOnlyFieldsDoc deletes
+// v1alpha-only aicode containers.
 func HoistAntigravityAICodeInitialCreditsDoc(doc *ojson.Doc) {
-	if doc == nil || hasV1InternalInitialPaidCredits(doc) || !hasAICodeInitialPaidCredits(doc) {
+	if doc == nil {
+		return
+	}
+	aicodeCredits := normalizeAICodeCreditItemsForHoist(resolveAICodeInitialCredits(doc))
+	if !isNonEmptyJSONArray(aicodeCredits) {
 		return
 	}
 	for _, path := range []string{"enabledCreditTypes", "enabled_credit_types", "request.enabledCreditTypes", "request.enabled_credit_types"} {
@@ -619,12 +663,15 @@ func HoistAntigravityAICodeInitialCreditsDoc(doc *ojson.Doc) {
 			continue
 		}
 		if val.IsArray() {
-			_ = doc.Set(path+".-1", "GOOGLE_ONE_AI")
+			merged := mergeValidCreditArrays(val, aicodeCredits)
+			if isNonEmptyJSONArray(merged) {
+				_ = doc.SetRawBytes(path, []byte(merged.Raw))
+			}
 			return
 		}
 		break
 	}
-	_ = doc.SetRawBytes("enabledCreditTypes", []byte(`["GOOGLE_ONE_AI"]`))
+	_ = doc.SetRawBytes("enabledCreditTypes", []byte(aicodeCredits.Raw))
 }
 
 // StripAntigravityAICodeOnlyFieldsDoc removes v1alpha-only fields (parent,
@@ -694,49 +741,44 @@ func initialAntigravityCreditTypes(doc *ojson.Doc) ojson.Result {
 }
 
 // StageAntigravityV1InternalCreditsDoc moves top-level enabledCreditTypes
-// (and snake_case aliases) into request.enabledCreditTypes, mirrors
-// GOOGLE_ONE_AI credits onto request.aicode.enabledCredits using the exact same
-// normalized ["GOOGLE_ONE_AI"] slice as StageAntigravityAICodeDefaultsDoc,
-// optionally stages a non-empty resolved experience onto
-// request.aicode.experience, and deletes top-level and snake_case copies BEFORE
-// FinalizePayloadDoc so user Payload.Filter and Payload.Override rules
-// (including Exist: ["aicode.experience"] conditions and index filters like
-// aicode.enabledCredits.0) evaluate identically across direct v1internal,
-// continuation, and 403 v1alpha -> v1internal fallback paths before
-// FrameAntigravityV1InternalDocForContext strips request.aicode.
+// (and snake_case aliases) into request.enabledCreditTypes, mirrors the exact
+// same validated credit types array onto request.aicode.enabledCredits as
+// StageAntigravityAICodeDefaultsDoc, optionally stages a non-empty resolved
+// experience onto request.aicode.experience, and deletes top-level and
+// snake_case copies BEFORE FinalizePayloadDoc so user Payload.Filter and
+// Payload.Override rules (including Exist: ["aicode.experience"] conditions and
+// index filters like aicode.enabledCredits.0) evaluate identically across
+// direct v1internal, continuation, and 403 v1alpha -> v1internal fallback paths
+// before FrameAntigravityV1InternalDocForContext strips request.aicode.
 func StageAntigravityV1InternalCreditsDoc(doc *ojson.Doc, experience ...string) V1InternalCreditsStagedState {
 	var staged V1InternalCreditsStagedState
 	if doc == nil {
 		return staged
 	}
 	chosen := initialAntigravityCreditTypes(doc)
+	initialAICodeEC := resolveAICodeInitialCredits(doc)
 	_ = doc.Delete("enabledCreditTypes")
 	_ = doc.Delete("enabled_credit_types")
 	_ = doc.Delete("request.enabled_credit_types")
 	if doc.Get("request.aicode.enabled_credits").Exists() {
 		_ = doc.Delete("request.aicode.enabled_credits")
 	}
-	if chosen.Exists() && chosen.Type != ojson.Null && chosen.Raw != "" {
-		rawBytes := []byte(chosen.Raw)
-		hasEffective := true
-		if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(chosen); changed {
-			if hasRemaining {
-				rawBytes = filteredDoc.Bytes()
-			} else {
-				hasEffective = false
-			}
-		}
-		if hasEffective {
-			_ = doc.SetRawBytes("request.enabledCreditTypes", rawBytes)
-			effectiveECT := doc.Get("request.enabledCreditTypes")
-			staged.StagedRaw = effectiveECT.Raw
-			if hasGoogleOneAICreditType(effectiveECT) {
-				_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(`["GOOGLE_ONE_AI"]`))
-				staged.StagedEnabledCredits = true
-				staged.StagedAICodeRaw = doc.Get("request.aicode.enabledCredits").Raw
-			}
-		} else {
-			_ = doc.Delete("request.enabledCreditTypes")
+	merged := mergeValidCreditArrays(chosen, initialAICodeEC)
+	if isNonEmptyJSONArray(merged) {
+		_ = doc.SetRawBytes("request.enabledCreditTypes", []byte(merged.Raw))
+		effectiveECT := doc.Get("request.enabledCreditTypes")
+		staged.StagedRaw = effectiveECT.Raw
+		_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(effectiveECT.Raw))
+		staged.StagedEnabledCredits = hasGoogleOneAICreditType(effectiveECT)
+		staged.StagedAICodeRaw = doc.Get("request.aicode.enabledCredits").Raw
+	} else if chosen.Exists() && chosen.Type != ojson.Null && chosen.Raw != "" && !chosen.IsArray() {
+		// Preserve non-array scalars so read-only post-finalization validation can reject them.
+		_ = doc.SetRawBytes("request.enabledCreditTypes", []byte(chosen.Raw))
+		staged.StagedRaw = doc.Get("request.enabledCreditTypes").Raw
+	} else {
+		_ = doc.Delete("request.enabledCreditTypes")
+		if existingEC := doc.Get("request.aicode.enabledCredits"); existingEC.Exists() && (existingEC.IsArray() || existingEC.Type == ojson.Null) {
+			_ = doc.Delete("request.aicode.enabledCredits")
 		}
 	}
 	if len(experience) > 0 {
@@ -758,6 +800,69 @@ func AntigravityPayloadFiltersCredits(ctx context.Context) bool {
 		PayloadFiltersExactPath(ctx, "enabled_credit_types") ||
 		PayloadFiltersExactPath(ctx, "aicode.enabledCredits") ||
 		PayloadFiltersExactPath(ctx, "aicode.enabled_credits")
+}
+
+// AntigravityPayloadExplicitlyOverridesPaidCreditsDoc reports whether a matching
+// Payload.Override or Payload.OverrideRaw rule evaluated during the most recent
+// FinalizePayloadDoc call explicitly wrote GOOGLE_ONE_AI (or numeric 1) to a
+// credit container, credit array index, or request.aicode object in doc.
+// Overriding request.aicode to null or non-paid fields returns false, while
+// indexed overrides such as enabledCreditTypes.0 = "GOOGLE_ONE_AI" return true.
+func AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx context.Context, doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	root, overridden := payloadOverriddenPaths(ctx)
+	if len(overridden) == 0 {
+		return false
+	}
+	creditContainers := []string{
+		buildPayloadPath(root, "enabledCreditTypes"),
+		buildPayloadPath(root, "enabled_credit_types"),
+		buildPayloadPath(root, "aicode.enabledCredits"),
+		buildPayloadPath(root, "aicode.enabled_credits"),
+	}
+	aicodeTarget := buildPayloadPath(root, "aicode")
+	for _, recorded := range overridden {
+		if recorded == "" {
+			continue
+		}
+		if recorded == aicodeTarget {
+			aicodeObj := doc.Get(recorded)
+			if aicodeObj.Exists() && aicodeObj.IsObject() {
+				if hasGoogleOneAICreditType(aicodeObj.Get("enabledCredits")) ||
+					hasGoogleOneAICreditType(aicodeObj.Get("enabled_credits")) {
+					return true
+				}
+			}
+			continue
+		}
+		for _, container := range creditContainers {
+			if container == "" {
+				continue
+			}
+			if recorded == container {
+				if hasGoogleOneAICreditType(doc.Get(recorded)) {
+					return true
+				}
+				break
+			}
+			if strings.HasPrefix(recorded, container+".") {
+				if recorded == container+".-1" {
+					if arr := doc.Get(container); arr.Exists() && arr.IsArray() {
+						items := arr.Array()
+						if len(items) > 0 && isGoogleOneAICreditItem(items[len(items)-1]) {
+							return true
+						}
+					}
+				} else if isGoogleOneAICreditItem(doc.Get(recorded)) {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
 }
 
 // FrameAntigravityV1InternalDoc performs structural v1internal transport framing
@@ -837,6 +942,266 @@ func mergeAICodeCreditsWithNonPaid(reqECT, aicodeEC ojson.Result) ojson.Result {
 	return ojson.ParseBytes(arrDoc.Bytes())
 }
 
+func filteredValidCreditsResult(res ojson.Result) ojson.Result {
+	if !res.Exists() || !res.IsArray() {
+		return ojson.Result{}
+	}
+	if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(res); changed {
+		if hasRemaining {
+			return ojson.ParseBytes(filteredDoc.Bytes())
+		}
+		return ojson.Result{}
+	}
+	if isNonEmptyJSONArray(res) {
+		return res
+	}
+	return ojson.Result{}
+}
+
+func mergeValidCreditArrays(primary, secondary ojson.Result) ojson.Result {
+	p := filteredValidCreditsResult(primary)
+	s := filteredValidCreditsResult(secondary)
+	if isNonEmptyJSONArray(p) && isNonEmptyJSONArray(s) {
+		return mergeAICodeCreditsWithNonPaid(p, s)
+	}
+	if isNonEmptyJSONArray(p) {
+		return p
+	}
+	if isNonEmptyJSONArray(s) {
+		return s
+	}
+	return ojson.Result{}
+}
+
+func stripPaidCreditsResult(res ojson.Result) ojson.Result {
+	if !isNonEmptyJSONArray(res) {
+		return ojson.Result{}
+	}
+	if filteredDoc, changed, hasRemaining := stripGoogleOneAICreditsFromArray(res); changed {
+		if hasRemaining {
+			return ojson.ParseBytes(filteredDoc.Bytes())
+		}
+		return ojson.Result{}
+	}
+	return res
+}
+
+func creditItemCanonicalKey(item ojson.Result) string {
+	if isGoogleOneAICreditItem(item) {
+		return "__GOOGLE_ONE_AI__"
+	}
+	return strings.TrimSpace(item.Raw)
+}
+
+// mergeStagedDualAliasCredits reconciles simultaneous edits across
+// request.enabledCreditTypes and request.aicode.enabledCredits relative to
+// their shared pre-finalization baseline: any baseline item deleted on either
+// alias stays deleted (preventing resurrection), while newly added items are
+// retained (respecting allowPaid).
+func mergeStagedDualAliasCredits(baselineRaw string, reqECT, aicodeEC ojson.Result, allowPaid bool) ojson.Result {
+	baseKeys := make(map[string]struct{})
+	if baseRes := ojson.Parse(baselineRaw); baseRes.IsArray() {
+		for _, item := range baseRes.Array() {
+			if key := creditItemCanonicalKey(item); key != "" {
+				baseKeys[key] = struct{}{}
+			}
+		}
+	}
+	ectKeys := make(map[string]struct{})
+	if isNonEmptyJSONArray(reqECT) {
+		for _, item := range reqECT.Array() {
+			if key := creditItemCanonicalKey(item); key != "" {
+				ectKeys[key] = struct{}{}
+			}
+		}
+	}
+	aicodeKeys := make(map[string]struct{})
+	if isNonEmptyJSONArray(aicodeEC) {
+		for _, item := range aicodeEC.Array() {
+			if key := creditItemCanonicalKey(item); key != "" {
+				aicodeKeys[key] = struct{}{}
+			}
+		}
+	}
+
+	arrDoc := ojson.NewDocString("[]")
+	seen := make(map[string]struct{})
+	count := 0
+	appendEligible := func(res ojson.Result) {
+		if !isNonEmptyJSONArray(res) {
+			return
+		}
+		for _, item := range res.Array() {
+			raw := strings.TrimSpace(item.Raw)
+			if raw == "" {
+				continue
+			}
+			key := creditItemCanonicalKey(item)
+			if key == "__GOOGLE_ONE_AI__" && !allowPaid {
+				continue
+			}
+			if _, inBase := baseKeys[key]; inBase {
+				_, inECT := ectKeys[key]
+				_, inAICode := aicodeKeys[key]
+				if !inECT || !inAICode {
+					continue
+				}
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			_ = arrDoc.SetRawBytes("-1", []byte(raw))
+			count++
+		}
+	}
+	appendEligible(reqECT)
+	appendEligible(aicodeEC)
+	if count == 0 {
+		return ojson.Result{}
+	}
+	return ojson.ParseBytes(arrDoc.Bytes())
+}
+
+func resolveAICodeEffectiveCredits(v1InternalDoc *ojson.Doc, existingAICode ojson.Result, hasExistingAICode bool, opts AICodeFramingOptions) (ojson.Result, bool) {
+	if v1InternalDoc == nil || opts.CreditsFiltered {
+		return ojson.Result{}, false
+	}
+	if opts.Staged == nil {
+		var sources []ojson.Result
+		if reqECT := readRequestEnabledCreditTypes(v1InternalDoc, ""); isNonEmptyJSONArray(reqECT) {
+			sources = append(sources, reqECT)
+		}
+		for _, path := range []string{"enabledCreditTypes", "enabled_credit_types"} {
+			if val := v1InternalDoc.Get(path); isNonEmptyJSONArray(val) {
+				sources = append(sources, val)
+			}
+		}
+		if hasExistingAICode {
+			if aicodeEC := readAICodeEnabledCredits(existingAICode); isNonEmptyJSONArray(aicodeEC) {
+				sources = append(sources, aicodeEC)
+			}
+		}
+		var merged ojson.Result
+		for _, src := range sources {
+			if !isNonEmptyJSONArray(merged) {
+				merged = src
+			} else {
+				merged = mergeAICodeCreditsWithNonPaid(merged, src)
+			}
+		}
+		return merged, hasGoogleOneAICreditType(merged)
+	}
+
+	reqECT := readRequestEnabledCreditTypes(v1InternalDoc, opts.Staged.StagedEnabledCreditsRaw)
+	aicodeEC := readAICodeEnabledCredits(existingAICode)
+	ectNonEmpty := isNonEmptyJSONArray(reqECT)
+	aicodeNonEmpty := hasExistingAICode && isNonEmptyJSONArray(aicodeEC)
+	ectHasPaid := hasGoogleOneAICreditType(reqECT)
+	aicodeHasPaid := hasExistingAICode && hasGoogleOneAICreditType(aicodeEC)
+
+	ectChanged := reqECT.Raw != opts.Staged.StagedEnabledCreditsRaw
+	aicodeBaseline := opts.Staged.StagedAICodeEnabledCreditsRaw
+	if aicodeBaseline == "" && opts.Staged.StagedEnabledCredits {
+		aicodeBaseline = opts.Staged.StagedEnabledCreditsRaw
+	}
+	aicodeChanged := hasExistingAICode && aicodeEC.Raw != aicodeBaseline
+
+	if opts.Staged.StagedEnabledCredits {
+		// Credits were staged on both request.enabledCreditTypes and
+		// request.aicode.enabledCredits. Clearing or filtering either path
+		// disables credits; filtering the whole aicode object alone keeps
+		// request.enabledCreditTypes active so we reject instead of silently
+		// dropping paid credits onto the model arm.
+		hasGoogleOneCredit := ectHasPaid && (!hasExistingAICode || aicodeHasPaid)
+		if hasGoogleOneCredit {
+			switch {
+			case aicodeChanged && !ectChanged:
+				return aicodeEC, true
+			case ectChanged && !aicodeChanged:
+				return reqECT, true
+			case ectChanged && aicodeChanged:
+				return mergeStagedDualAliasCredits(opts.Staged.StagedEnabledCreditsRaw, reqECT, aicodeEC, true), true
+			case opts.Staged.StagedAICodeEnabledCreditsRaw == "" && aicodeNonEmpty:
+				return mergeAICodeCreditsWithNonPaid(reqECT, aicodeEC), true
+			case aicodeNonEmpty:
+				return aicodeEC, true
+			default:
+				return reqECT, true
+			}
+		}
+		if !hasExistingAICode {
+			return stripPaidCreditsResult(reqECT), false
+		}
+		switch {
+		case ectChanged && !aicodeChanged:
+			return stripPaidCreditsResult(reqECT), false
+		case aicodeChanged && !ectChanged:
+			return stripPaidCreditsResult(aicodeEC), false
+		case ectChanged && aicodeChanged:
+			return mergeStagedDualAliasCredits(opts.Staged.StagedEnabledCreditsRaw, reqECT, aicodeEC, false), false
+		default:
+			return ojson.Result{}, false
+		}
+	}
+
+	// Paid credits were not staged before FinalizePayloadDoc, though valid
+	// non-paid credits may have been staged onto request.enabledCreditTypes
+	// and/or request.aicode.enabledCredits.
+	if aicodeBaseline != "" {
+		if hasExistingAICode && !aicodeNonEmpty {
+			if ectChanged && ectNonEmpty {
+				merged := mergeStagedDualAliasCredits(aicodeBaseline, reqECT, aicodeEC, ectHasPaid)
+				return merged, hasGoogleOneAICreditType(merged)
+			}
+			return ojson.Result{}, false
+		}
+		if (opts.Staged.StagedEnabledCreditsRaw != "" || (reqECT.Exists() && ectChanged)) && !ectNonEmpty {
+			if aicodeChanged && aicodeNonEmpty {
+				merged := mergeStagedDualAliasCredits(aicodeBaseline, reqECT, aicodeEC, aicodeHasPaid)
+				return merged, hasGoogleOneAICreditType(merged)
+			}
+			return ojson.Result{}, false
+		}
+		if hasExistingAICode && opts.Staged.StagedEnabledCreditsRaw == aicodeBaseline && ectChanged && aicodeChanged {
+			merged := mergeStagedDualAliasCredits(aicodeBaseline, reqECT, aicodeEC, ectHasPaid || aicodeHasPaid)
+			return merged, hasGoogleOneAICreditType(merged)
+		}
+	}
+
+	var effective ojson.Result
+	switch {
+	case hasExistingAICode && aicodeEC.Exists():
+		if !aicodeNonEmpty {
+			if ectNonEmpty && ectChanged {
+				effective = reqECT
+			}
+		} else if ectNonEmpty {
+			switch {
+			case aicodeBaseline != "" && !aicodeChanged && ectChanged:
+				if ectHasPaid {
+					effective = mergeAICodeCreditsWithNonPaid(aicodeEC, reqECT)
+				} else {
+					effective = reqECT
+				}
+			case opts.Staged.StagedEnabledCreditsRaw != "" && !ectChanged && aicodeChanged:
+				if aicodeHasPaid {
+					effective = mergeAICodeCreditsWithNonPaid(reqECT, aicodeEC)
+				} else {
+					effective = aicodeEC
+				}
+			default:
+				effective = mergeAICodeCreditsWithNonPaid(reqECT, aicodeEC)
+			}
+		} else {
+			effective = aicodeEC
+		}
+	case ectNonEmpty:
+		effective = reqECT
+	}
+	return effective, hasGoogleOneAICreditType(effective)
+}
+
 func resolveV1InternalEffectiveCredits(ctx context.Context, doc *ojson.Doc, omitCredits bool, staged *V1InternalCreditsStagedState) (ojson.Result, bool) {
 	if doc == nil || omitCredits {
 		return ojson.Result{}, false
@@ -865,24 +1230,36 @@ func resolveV1InternalEffectiveCredits(ctx context.Context, doc *ojson.Doc, omit
 		return ojson.Result{}, false
 	}
 
-	aicodeOverridden := PayloadOverridesPath(ctx, "aicode.enabledCredits") ||
-		PayloadOverridesPath(ctx, "aicode.enabled_credits") ||
+	aicodeOverridden := PayloadOverridesPathOrDescendant(ctx, "aicode.enabledCredits") ||
+		PayloadOverridesPathOrDescendant(ctx, "aicode.enabled_credits") ||
 		PayloadOverridesPath(ctx, "aicode")
-	ectOverridden := PayloadOverridesPath(ctx, "enabledCreditTypes") ||
-		PayloadOverridesPath(ctx, "enabled_credit_types")
+	ectOverridden := PayloadOverridesPathOrDescendant(ctx, "enabledCreditTypes") ||
+		PayloadOverridesPathOrDescendant(ctx, "enabled_credit_types")
 
-	if staged.StagedEnabledCredits {
-		// GOOGLE_ONE_AI credits were mirrored onto request.aicode.enabledCredits
-		// as normalized ["GOOGLE_ONE_AI"] alongside request.enabledCreditTypes
-		// before FinalizePayloadDoc. Clearing, emptying, or index-filtering
-		// either alias disables credits consistently with v1alpha; filtering the
-		// whole aicode object alone (!hasAICode) preserves
-		// request.enabledCreditTypes to stay consistent with v1alpha.
+	if staged.StagedEnabledCredits || staged.StagedAICodeRaw != "" {
+		// Validated credits were mirrored onto request.aicode.enabledCredits
+		// identically to StageAntigravityAICodeDefaultsDoc alongside
+		// request.enabledCreditTypes before FinalizePayloadDoc. Clearing,
+		// emptying, or index-filtering either alias behaves identically across
+		// v1alpha, direct v1internal, and 403 fallback; filtering the whole
+		// aicode object alone (!hasAICode) preserves request.enabledCreditTypes.
 		if !isNonEmptyJSONArray(reqECT) {
+			if hasAICode && aicodeOverridden && isNonEmptyJSONArray(aicodeEC) {
+				merged := mergeStagedDualAliasCredits(staged.StagedRaw, reqECT, aicodeEC, hasGoogleOneAICreditType(aicodeEC))
+				if isNonEmptyJSONArray(merged) {
+					return merged, true
+				}
+			}
 			return ojson.Result{}, false
 		}
 		if hasAICode {
 			if !isNonEmptyJSONArray(aicodeEC) {
+				if ectOverridden && isNonEmptyJSONArray(reqECT) {
+					merged := mergeStagedDualAliasCredits(staged.StagedRaw, reqECT, aicodeEC, hasGoogleOneAICreditType(reqECT))
+					if isNonEmptyJSONArray(merged) {
+						return merged, true
+					}
+				}
 				return ojson.Result{}, false
 			}
 			ectChanged := ectOverridden || (staged.StagedRaw != "" && reqECT.Raw != staged.StagedRaw)
@@ -892,13 +1269,27 @@ func resolveV1InternalEffectiveCredits(ctx context.Context, doc *ojson.Doc, omit
 			}
 			aicodeChanged := aicodeOverridden || (aicodeBaseline != "" && aicodeEC.Raw != aicodeBaseline)
 			if aicodeChanged && !ectChanged {
-				if hasGoogleOneAICreditType(aicodeEC) {
+				if aicodeOverridden && !staged.StagedEnabledCredits && hasGoogleOneAICreditType(aicodeEC) {
 					return mergeAICodeCreditsWithNonPaid(reqECT, aicodeEC), true
 				}
 				return aicodeEC, true
 			}
 			if ectChanged && !aicodeChanged {
+				if ectOverridden && !staged.StagedEnabledCredits && hasGoogleOneAICreditType(reqECT) {
+					return mergeAICodeCreditsWithNonPaid(aicodeEC, reqECT), true
+				}
 				return reqECT, true
+			}
+			if ectChanged && aicodeChanged {
+				allowPaid := hasGoogleOneAICreditType(reqECT) && hasGoogleOneAICreditType(aicodeEC)
+				if !staged.StagedEnabledCredits {
+					allowPaid = hasGoogleOneAICreditType(reqECT) || hasGoogleOneAICreditType(aicodeEC)
+				}
+				merged := mergeStagedDualAliasCredits(staged.StagedRaw, reqECT, aicodeEC, allowPaid)
+				if isNonEmptyJSONArray(merged) {
+					return merged, true
+				}
+				return ojson.Result{}, false
 			}
 			if hasGoogleOneAICreditType(reqECT) && !hasGoogleOneAICreditType(aicodeEC) {
 				return aicodeEC, true
@@ -1090,6 +1481,10 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 	}
 	hasGoogleOneCredit := AntigravityDocHasInitialPaidCredits(doc)
 	creditTypes := initialAntigravityCreditTypes(doc)
+	initialAICodeEC := ojson.Result{}
+	if hasExistingAICode {
+		initialAICodeEC = readAICodeEnabledCredits(existingAICode)
+	}
 
 	// Canonicalize credit signaling onto request.enabledCreditTypes (and delete
 	// top-level/snake_case copies) so user Payload.Filter/Override rules targeting
@@ -1100,11 +1495,15 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 	if doc.Get("request.aicode.enabled_credits").Exists() {
 		_ = doc.Delete("request.aicode.enabled_credits")
 	}
+
+	var stagedCredits ojson.Result
 	if hasGoogleOneCredit {
-		credits := paidAntigravityCreditTypes(creditTypes)
+		merged := mergeValidCreditArrays(creditTypes, initialAICodeEC)
+		credits := paidAntigravityCreditTypes(merged)
 		_ = doc.SetRawBytes("request.enabledCreditTypes", credits.Bytes())
 		staged.StagedEnabledCredits = true
 		staged.StagedEnabledCreditsRaw = doc.Get("request.enabledCreditTypes").Raw
+		stagedCredits = doc.Get("request.enabledCreditTypes")
 	} else {
 		if existingECT := doc.Get("request.enabledCreditTypes"); existingECT.Exists() {
 			if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(existingECT); changed {
@@ -1113,7 +1512,11 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 				} else {
 					_ = doc.Delete("request.enabledCreditTypes")
 				}
+			} else if (existingECT.IsArray() && !isNonEmptyJSONArray(existingECT)) || existingECT.Type == ojson.Null {
+				_ = doc.Delete("request.enabledCreditTypes")
 			}
+		} else if validECT := filteredValidCreditsResult(creditTypes); isNonEmptyJSONArray(validECT) {
+			_ = doc.SetRawBytes("request.enabledCreditTypes", []byte(validECT.Raw))
 		}
 		if existingAICodeEC := doc.Get("request.aicode.enabledCredits"); existingAICodeEC.Exists() {
 			if filteredDoc, changed, hasRemaining := filterValidCreditTypesArray(existingAICodeEC); changed {
@@ -1122,8 +1525,15 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 				} else {
 					_ = doc.Delete("request.aicode.enabledCredits")
 				}
+			} else if (existingAICodeEC.IsArray() && !isNonEmptyJSONArray(existingAICodeEC)) || existingAICodeEC.Type == ojson.Null {
+				_ = doc.Delete("request.aicode.enabledCredits")
 			}
 		}
+		effectiveECT := doc.Get("request.enabledCreditTypes")
+		if isNonEmptyJSONArray(effectiveECT) {
+			staged.StagedEnabledCreditsRaw = effectiveECT.Raw
+		}
+		stagedCredits = mergeValidCreditArrays(effectiveECT, doc.Get("request.aicode.enabledCredits"))
 	}
 
 	if effectiveExp == "" && hasGoogleOneCredit && !opts.DisableCreditFallback {
@@ -1138,9 +1548,10 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 		_ = doc.Set("request.aicode.experience", effectiveExp)
 		staged.StagedAICode = true
 		staged.StagedExperience = effectiveExp
-		if hasGoogleOneCredit {
-			_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(`["GOOGLE_ONE_AI"]`))
-		} else if doc.Get("request.aicode.enabledCredits").Exists() {
+		if isNonEmptyJSONArray(stagedCredits) {
+			_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(stagedCredits.Raw))
+			staged.StagedAICodeEnabledCreditsRaw = doc.Get("request.aicode.enabledCredits").Raw
+		} else if existingEC := doc.Get("request.aicode.enabledCredits"); existingEC.Exists() && (existingEC.IsArray() || existingEC.Type == ojson.Null) {
 			_ = doc.Delete("request.aicode.enabledCredits")
 		}
 	}
@@ -1236,48 +1647,13 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		effectiveExp = trimmedExp
 	}
 
-	var hasGoogleOneCredit bool
-	if opts.Staged != nil {
-		stagedRaw := ""
-		if opts.Staged.StagedEnabledCredits {
-			stagedRaw = opts.Staged.StagedEnabledCreditsRaw
-		}
-		reqECT := readRequestEnabledCreditTypes(v1InternalDoc, stagedRaw)
-		ectActive := hasGoogleOneAICreditType(reqECT)
-		aicodeEC := readAICodeEnabledCredits(existingAICode)
-		aicodeECActive := hasExistingAICode && hasGoogleOneAICreditType(aicodeEC)
-		if opts.Staged.StagedEnabledCredits {
-			// Credits were staged on both request.enabledCreditTypes and
-			// request.aicode.enabledCredits. Clearing or filtering either path
-			// disables credits; filtering the whole aicode object alone keeps
-			// request.enabledCreditTypes active so we reject instead of silently
-			// dropping paid credits onto the model arm.
-			hasGoogleOneCredit = ectActive && (!hasExistingAICode || aicodeECActive)
-		} else {
-			if hasExistingAICode && aicodeEC.Exists() {
-				hasGoogleOneCredit = aicodeECActive
-			} else {
-				hasGoogleOneCredit = ectActive
-			}
-		}
-	} else {
-		hasGoogleOneCredit = hasGoogleOneAICreditType(readRequestEnabledCreditTypes(v1InternalDoc, "")) ||
-			hasGoogleOneAICreditType(v1InternalDoc.Get("enabledCreditTypes")) ||
-			hasGoogleOneAICreditType(v1InternalDoc.Get("enabled_credit_types"))
-		if hasExistingAICode && !hasGoogleOneCredit {
-			hasGoogleOneCredit = hasGoogleOneAICreditType(readAICodeEnabledCredits(existingAICode))
-		}
-	}
-
-	if opts.CreditsFiltered {
-		hasGoogleOneCredit = false
-	}
+	effectiveCredits, hasGoogleOneCredit := resolveAICodeEffectiveCredits(v1InternalDoc, existingAICode, hasExistingAICode, opts)
 
 	// If aicode was only synthesized as a credit fallback for an unmapped model
 	// and user payload rules disabled credits without adding other aicode fields
 	// or overriding experience, retract the synthesized fallback so the request
 	// stays cleanly on the model arm.
-	if opts.Staged != nil && opts.Staged.StagedCreditFallback && !hasGoogleOneCredit &&
+	if opts.Staged != nil && opts.Staged.StagedCreditFallback && !hasGoogleOneCredit && !isNonEmptyJSONArray(effectiveCredits) &&
 		!opts.ExperienceOverridden &&
 		hasExistingAICode && effectiveExp == opts.Staged.StagedExperience && !aicodeHasNonCreditFields(existingAICode) {
 		hasExistingAICode = false
@@ -1303,7 +1679,7 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		} else if !opts.CreditsFiltered && hasExistingAICode && aicodeHasExplicitNonEmptyCredits(existingAICode) {
 			// Only ignore staged enabledCredits that were disabled via enabledCreditTypes
 			// when no other user-supplied enabledCredits remain.
-			if opts.Staged == nil || !opts.Staged.StagedEnabledCredits {
+			if opts.Staged == nil || !opts.Staged.StagedEnabledCredits || isNonEmptyJSONArray(effectiveCredits) {
 				return nil, nil, fmt.Errorf("aicode request requires a non-empty experience")
 			}
 		}
@@ -1318,8 +1694,8 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		}
 		_ = aicodeDoc.Set("experience", effectiveExp)
 		_ = aicodeDoc.Delete("enabled_credits")
-		if hasGoogleOneCredit {
-			_ = aicodeDoc.SetRawBytes("enabledCredits", []byte(`["GOOGLE_ONE_AI"]`))
+		if isNonEmptyJSONArray(effectiveCredits) {
+			_ = aicodeDoc.SetRawBytes("enabledCredits", []byte(effectiveCredits.Raw))
 		} else {
 			_ = aicodeDoc.Delete("enabledCredits")
 		}

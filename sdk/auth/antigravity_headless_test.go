@@ -326,6 +326,77 @@ func TestBuildAntigravityAuthNilCheck(t *testing.T) {
 	}
 }
 
+func TestBuildAntigravityAuthWithTierScopeAndFreeTier(t *testing.T) {
+	const aicodeScope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"
+	const nonAICodeScope = "https://www.googleapis.com/auth/cloud-platform"
+
+	t.Run("persists scope, aicode_scope_granted=true, and paid_tier", func(t *testing.T) {
+		record := auth.BuildAntigravityAuthWithTier(&auth.AntigravityTokenResponse{
+			AccessToken:  "access-1",
+			RefreshToken: "refresh-1",
+			ExpiresIn:    3600,
+			TokenType:    "Bearer",
+			Scope:        " " + aicodeScope + " ",
+		}, "paid@example.com", "proj-paid", " g1-pro-tier ")
+		if record == nil {
+			t.Fatal("BuildAntigravityAuthWithTier returned nil")
+		}
+		if got := record.Metadata["scope"]; got != aicodeScope {
+			t.Fatalf("Metadata[scope] = %v, want %q", got, aicodeScope)
+		}
+		if got, ok := record.Metadata["aicode_scope_granted"].(bool); !ok || !got {
+			t.Fatalf("Metadata[aicode_scope_granted] = %v (%T), want true", record.Metadata["aicode_scope_granted"], record.Metadata["aicode_scope_granted"])
+		}
+		if got := record.Metadata["paid_tier"]; got != "g1-pro-tier" {
+			t.Fatalf("Metadata[paid_tier] = %v, want g1-pro-tier", got)
+		}
+	})
+
+	t.Run("persists non-aicode scope with aicode_scope_granted=false and omits free-tier paid_tier", func(t *testing.T) {
+		record := auth.BuildAntigravityAuthWithTier(&auth.AntigravityTokenResponse{
+			AccessToken:  "access-2",
+			RefreshToken: "refresh-2",
+			ExpiresIn:    3600,
+			TokenType:    "Bearer",
+			Scope:        nonAICodeScope,
+		}, "free@example.com", "proj-free", "free-tier")
+		if record == nil {
+			t.Fatal("BuildAntigravityAuthWithTier returned nil")
+		}
+		if got := record.Metadata["scope"]; got != nonAICodeScope {
+			t.Fatalf("Metadata[scope] = %v, want %q", got, nonAICodeScope)
+		}
+		if got, ok := record.Metadata["aicode_scope_granted"].(bool); !ok || got {
+			t.Fatalf("Metadata[aicode_scope_granted] = %v (%T), want false", record.Metadata["aicode_scope_granted"], record.Metadata["aicode_scope_granted"])
+		}
+		if tier, exists := record.Metadata["paid_tier"]; exists {
+			t.Fatalf("Metadata[paid_tier] = %v, want omitted for free-tier", tier)
+		}
+	})
+
+	t.Run("omits empty scope and case-insensitive free-tier", func(t *testing.T) {
+		record := auth.BuildAntigravityAuthWithTier(&auth.AntigravityTokenResponse{
+			AccessToken:  "access-3",
+			RefreshToken: "refresh-3",
+			ExpiresIn:    3600,
+			TokenType:    "Bearer",
+			Scope:        "   ",
+		}, "free2@example.com", "proj-free-2", " FREE-TIER ")
+		if record == nil {
+			t.Fatal("BuildAntigravityAuthWithTier returned nil")
+		}
+		if scope, exists := record.Metadata["scope"]; exists {
+			t.Fatalf("Metadata[scope] = %v, want omitted when tokenResp.Scope is empty", scope)
+		}
+		if granted, exists := record.Metadata["aicode_scope_granted"]; exists {
+			t.Fatalf("Metadata[aicode_scope_granted] = %v, want omitted when tokenResp.Scope is empty", granted)
+		}
+		if tier, exists := record.Metadata["paid_tier"]; exists {
+			t.Fatalf("Metadata[paid_tier] = %v, want omitted for FREE-TIER", tier)
+		}
+	})
+}
+
 func TestCompleteAntigravityOAuthPersistsPaidTierFromTwoPassLoadCodeAssist(t *testing.T) {
 	var loadPasses atomic.Int32
 	client := &http.Client{

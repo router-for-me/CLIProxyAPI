@@ -297,6 +297,17 @@ func (c *Catalog) AdvertisesDecisions(id string) bool {
 	return ok && model.allowsDecisions()
 }
 
+// AllowsModelProtocol checks the selected protocol against the account's live directory.
+func (c *Catalog) AllowsModelProtocol(route registry.ClientModelRouteInfo, decisions bool) bool {
+	id := strings.TrimPrefix(route.SourceModelID, ModelPrefix)
+	advertised := c.AdvertisesDecisions(id)
+	if !decisions {
+		return !advertised && !IsDecisionsModel(id)
+	}
+	// Older SDK registrations carry only the source ID of a known model.
+	return advertised && (route.SupportsDecisions || registry.LookupStaticModelInfoByChannel(id, Provider) != nil)
+}
+
 func (m Model) allowsDecisions() bool {
 	return m.ID != "" && !reservedModel(m.ID) && (m.Policy.State == "" || m.Policy.State == "enabled") &&
 		(m.Capabilities.Type == "" || m.Capabilities.Type == "decisions" || m.Capabilities.Type == "chat") &&
@@ -308,7 +319,8 @@ func IsDecisionsModel(id string) bool {
 }
 
 func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if m.allowsDecisions() {
+	info.SupportsDecisions = m.allowsDecisions()
+	if info.SupportsDecisions {
 		info.Type, info.OwnedBy, info.Object = Provider, Provider, "model"
 		if m.Name != "" {
 			info.DisplayName = m.Name

@@ -3563,7 +3563,7 @@ func TestHomeApplyPatchCapabilityForModel(t *testing.T) {
 	}
 }
 
-// newHomeCatalogClient serves the existing Home models protocol without new metadata.
+// newHomeCatalogClient serves a model catalog and a Decisions-capable scheduler config.
 func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 	t.Helper()
 	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
@@ -3605,6 +3605,11 @@ func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 							t.Error("invalid Home GET request")
 							return
 						}
+						if string(args[1]) == "config" {
+							const config = "home-decisions: true\n"
+							response = fmt.Sprintf("$%d\r\n%s\r\n", len(config), config)
+							break
+						}
 						if errUnmarshal := json.Unmarshal(args[1], &request); errUnmarshal != nil || request.Type != "models" {
 							t.Errorf("unexpected Home request %q: %v", args[1], errUnmarshal)
 							return
@@ -3636,6 +3641,78 @@ func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 		connections.Wait()
 	})
 	return client
+}
+
+func TestHomePiModelsDecisions(t *testing.T) {
+	server := newTestServer(t)
+	server.cfg.Home.Enabled = true
+	// Register the production list and detail routes without the heartbeat middleware.
+	server.engine = gin.New()
+	server.setupRoutes()
+	client := newHomeCatalogClient(t, `{
+		"custom":[{"id":"shared"},{"id":"legacy-decisions"},{"id":"chat","supports_decisions":false}],
+		"partner":[{"id":"shared","supports_decisions":true},
+			{"id":"tenant/grok-tts(high)","supports_decisions":true},
+			{"id":"gpt-image-2","supports_decisions":true}],
+		"third-party":[{"id":"shared","supports_decisions":false}],
+		"codex":[{"id":"gpt-5.5","native_capabilities":{"web_search":true}}]
+	}`)
+	previousHome := home.Current()
+	home.SetCurrent(client)
+	t.Cleanup(func() { home.SetCurrent(previousHome) })
+	get := func(path string) ojson.Result {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer test-key")
+		recorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s: HTTP %d: %s", path, recorder.Code, recorder.Body.String())
+		}
+		return ojson.Parse(recorder.Body.String())
+	}
+	const pi = "/v1/models?client_version=pi"
+	const shared = `models.#(slug=="shared")`
+	if get(pi).Get(shared + ".supports_decisions").Exists() {
+		t.Fatal("advertised Decisions before Home scheduler negotiation")
+	}
+	if _, errConfig := client.GetConfig(t.Context()); errConfig != nil {
+		t.Fatal(errConfig)
+	}
+	for _, tc := range []struct {
+		path, entry string
+		want        bool
+	}{
+		{pi, shared, true},
+		{pi + "&client_version=cpa", shared, true},
+		{pi, `models.#(slug=="legacy-decisions")`, false},
+		{pi, `models.#(slug=="chat")`, false},
+		{pi, `models.#(slug=="tenant/grok-tts(high)")`, false},
+		{pi, `models.#(slug=="gpt-image-2")`, false},
+		{"/v1/models?client_version=PI", shared, false},
+		{"/v1/models?client_version=", shared, false},
+		{"/v1/models?client_version=0.171.0", shared, false},
+		{"/v1/models?client_version=cpa", shared, false},
+		{"/v1/models", `data.#(id=="shared")`, false},
+		{"/v1/models/shared?client_version=pi", "", false},
+	} {
+		model := get(tc.path)
+		if tc.entry != "" {
+			model = model.Get(tc.entry)
+		} else if model.Get("slug").String() != "shared" {
+			t.Fatalf("GET %s did not return the shared model detail", tc.path)
+		}
+		if model.Get("cpa_capabilities.decisions").Exists() {
+			t.Errorf("GET %s %s contains the legacy cpa_capabilities.decisions field", tc.path, tc.entry)
+		}
+		flag := model.Get("supports_decisions")
+		if !model.Exists() || flag.Exists() != tc.want || (tc.want && flag.Type != ojson.True) {
+			t.Errorf("GET %s %s: model present = %t, supports_decisions = %q, want advertised = %t", tc.path, tc.entry, model.Exists(), flag.Raw, tc.want)
+		}
+	}
+	if flag := get("/v1/models?client_version=cpa").Get(`models.#(slug=="gpt-5.5").cpa_capabilities.web_search`); flag.Type != ojson.True {
+		t.Errorf("cpa web_search = %q, want true", flag.Raw)
+	}
 }
 
 func TestModelsWithClientVersionHomeApplyPatchRouting(t *testing.T) {

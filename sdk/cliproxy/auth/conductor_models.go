@@ -206,6 +206,15 @@ func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeMo
 	return route
 }
 
+func (a *Auth) allowsModelProtocol(model string, decisions bool) bool {
+	reg := registry.GetGlobalRegistry()
+	if isCopilotAuth(a) {
+		route := publishedModelRouteForAuth(reg, a, model)
+		return a.ActiveCopilotCatalog(time.Now()).AllowsModelProtocol(route, decisions)
+	}
+	return !decisions || publishedModelRouteForAuth(reg, a, model).SupportsDecisions
+}
+
 func publishedSourceModelID(sourceID, metadataID string, legacyCopilot bool) string {
 	// Older Copilot registrations stored the source in the metadata field.
 	if sourceID == "" && legacyCopilot {

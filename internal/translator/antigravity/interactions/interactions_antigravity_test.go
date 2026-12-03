@@ -2476,3 +2476,133 @@ func TestConvertAntigravityResponseToInteractions_FunctionCallStatusMapping(t *t
 		}
 	})
 }
+
+func TestConvertInteractionsRequestToAntigravity_FunctionResultNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name        string
+		resultField string
+		wantRaw     string
+	}{
+		{
+			name:        "plain string result wrapped and normalized to output",
+			resultField: `,"result":"Task started in background"`,
+			wantRaw:     `{"output":"Task started in background"}`,
+		},
+		{
+			name:        "array result wrapped under result",
+			resultField: `,"result":[{"type":"text","text":"ok"}]`,
+			wantRaw:     `{"result":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:        "number result wrapped under result",
+			resultField: `,"result":42`,
+			wantRaw:     `{"result":42}`,
+		},
+		{
+			name:        "boolean result wrapped under result",
+			resultField: `,"result":true`,
+			wantRaw:     `{"result":true}`,
+		},
+		{
+			name:        "null result wrapped under result",
+			resultField: `,"result":null`,
+			wantRaw:     `{"result":null}`,
+		},
+		{
+			name:        "object result preserved",
+			resultField: `,"result":{"ok":true}`,
+			wantRaw:     `{"ok":true}`,
+		},
+		{
+			name:        "missing result wrapped and normalized to output empty string",
+			resultField: "",
+			wantRaw:     `{"output":""}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "antigravity-test",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "Run the status check tool."}]},
+					{"type": "function_call", "id": "call_1", "name": "check_status", "arguments": {}},
+					{"type": "function_result", "call_id": "call_1", "name": "check_status"` + tt.resultField + `}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToAntigravity("antigravity-test", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToAntigravity error: %v", errConvert)
+			}
+			resp := ojson.GetBytesNoCopy(out, "request.contents.2.parts.0.functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToAntigravity_NativeFunctionResponseNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name          string
+		responseField string
+		wantRaw       string
+	}{
+		{
+			name:          "plain string response wrapped and normalized to output",
+			responseField: `,"response":"plain output"`,
+			wantRaw:       `{"output":"plain output"}`,
+		},
+		{
+			name:          "array response wrapped under result",
+			responseField: `,"response":[1,2]`,
+			wantRaw:       `{"result":[1,2]}`,
+		},
+		{
+			name:          "null response wrapped under result",
+			responseField: `,"response":null`,
+			wantRaw:       `{"result":null}`,
+		},
+		{
+			name:          "missing response normalized to output empty string",
+			responseField: "",
+			wantRaw:       `{"output":""}`,
+		},
+		{
+			name:          "object response preserved",
+			responseField: `,"response":{"ok":true}`,
+			wantRaw:       `{"ok":true}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "antigravity-test",
+				"input": [
+					{"role": "user", "parts": [{"text": "lookup"}]},
+					{"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "call_1", "args": {}}}]},
+					{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "id": "call_1"` + tt.responseField + `}}]}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToAntigravity("antigravity-test", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToAntigravity error: %v", errConvert)
+			}
+			part := ojson.GetBytesNoCopy(out, "request.contents.2.parts.0")
+			resp := part.Get("functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+			if got := part.Get("functionResponse.name").String(); got != "lookup" {
+				t.Fatalf("functionResponse.name = %q, want lookup", got)
+			}
+		})
+	}
+}

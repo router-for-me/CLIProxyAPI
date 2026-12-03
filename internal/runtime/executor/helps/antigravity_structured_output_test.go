@@ -37,6 +37,11 @@ func TestPrepareAntigravityClaudeStructuredOutput_ModelVariants(t *testing.T) {
 		{model: "fable-5-1", wantConvert: true},
 		{model: "fable-5-5-xhigh", wantConvert: true},
 		{model: "fable-opus-5-5-high[1m](high)", wantConvert: true},
+		{model: "claude-fable-5", wantConvert: true},
+		{model: "claude-fable-5-1", wantConvert: true},
+		{model: "claude-fable-5-2", wantConvert: true},
+		{model: "claude-fable-5.1", wantConvert: true},
+		{model: "claude-fable-5-1[1m](high)", wantConvert: true},
 		{model: "opus-4-6", wantConvert: false},
 		{model: "sonnet-4-6", wantConvert: false},
 		{model: "haiku-4-5", wantConvert: false},
@@ -49,8 +54,11 @@ func TestPrepareAntigravityClaudeStructuredOutput_ModelVariants(t *testing.T) {
 		{model: "claude-opus-4-6", wantConvert: false},
 		{model: "other/claude-opus-5-5-max", wantConvert: false},
 		{model: "other/fable-5-1", wantConvert: false},
+		{model: "other/claude-fable-5-1", wantConvert: false},
 		{model: "fable-", wantConvert: false},
 		{model: "fable", wantConvert: false},
+		{model: "claude-fable-", wantConvert: false},
+		{model: "claude-fable", wantConvert: false},
 	}
 
 	for _, tc := range cases {

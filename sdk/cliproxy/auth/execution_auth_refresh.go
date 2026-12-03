@@ -2,11 +2,16 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"time"
 
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
 )
@@ -14,6 +19,60 @@ import (
 type executionAuthRefreshHandler func(ctx context.Context, auth *Auth, refresh func(context.Context, *Auth) (*Auth, error)) (*Auth, error)
 
 type executionAuthRefreshContextKey struct{}
+
+type rejectedAccessTokenContextKey struct{}
+
+// WithRejectedAccessToken annotates ctx with the bearer token rejected by an
+// upstream 401 so RefreshExecutionAuth can persist terminal refresh failures
+// accurately when the executor performs in-session 401 token renewal.
+func WithRejectedAccessToken(ctx context.Context, token string) context.Context {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rejectedAccessTokenContextKey{}, token)
+}
+
+func rejectedAccessTokenFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	token, _ := ctx.Value(rejectedAccessTokenContextKey{}).(string)
+	return strings.TrimSpace(token)
+}
+
+// cachedAntigravityRevokedGrantError re-attaches the trusted TerminalOAuthGrantError
+// sentinel when returning a previously verified revoked-grant failure from auth state.
+type cachedAntigravityRevokedGrantError struct {
+	err error
+}
+
+func (e cachedAntigravityRevokedGrantError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return string(antigravity.TerminalOAuthGrantError("invalid_grant"))
+}
+
+func (e cachedAntigravityRevokedGrantError) Unwrap() []error {
+	if e.err != nil {
+		return []error{e.err, antigravity.TerminalOAuthGrantError("invalid_grant")}
+	}
+	return []error{antigravity.TerminalOAuthGrantError("invalid_grant")}
+}
+
+func (e cachedAntigravityRevokedGrantError) StatusCode() int {
+	if code := statusCodeFromError(e.err); code > 0 {
+		return code
+	}
+	return http.StatusUnauthorized
+}
+
+func (e cachedAntigravityRevokedGrantError) IsTerminalUnauthorized() bool { return true }
+func (e cachedAntigravityRevokedGrantError) IsCredentialScoped() bool     { return true }
 
 type executionAuthRefreshOptions struct {
 	holdRefreshLock bool
@@ -107,6 +166,8 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		if current != nil {
 			latest = current.Clone()
 		}
+		pendingJob := m.refreshJobs[id]
+		isJobPending := latest != nil && pendingJob != nil && latest.NextRefreshAfter.Equal(pendingJob.pendingUntil)
 		m.mu.RUnlock()
 
 		strictVersion := opts.expectedVersion != nil && *opts.expectedVersion != 0
@@ -149,9 +210,70 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, auth, latest); errOwnership != nil {
 			return nil, errOwnership
 		}
+		forceRefresh := IsForceRefreshContext(callCtx)
+		if !forceRefresh && !m.HomeEnabled() && isAntigravityProvider(latest.Provider) {
+			if authHasUnchangedRejectedRefreshToken(latest) {
+				var baseErr error
+				if latest.RefreshError != nil {
+					baseErr = latest.RefreshError
+				} else if latest.LastError != nil {
+					baseErr = latest.LastError
+				} else {
+					baseErr = &Error{Code: "unauthorized", Message: "refresh token previously rejected; re-authentication required", HTTPStatus: http.StatusUnauthorized}
+				}
+				verifiedRevokedGrant := latest.RefreshError != nil && strings.EqualFold(strings.TrimSpace(latest.RefreshError.Code), antigravityTerminalOAuthGrantCode)
+				resultErr := baseErr
+				if verifiedRevokedGrant {
+					resultErr = cachedAntigravityRevokedGrantError{err: baseErr}
+				}
+				if failedToken := rejectedAccessTokenFromContext(callCtx); failedToken != "" {
+					var credVer uint64
+					if strictVersion {
+						credVer = *opts.expectedVersion
+					}
+					if errRec := m.recordRefreshFailure(callCtx, id, latest.Clone(), failedToken, credVer, false, time.Now(), resultErr); errors.Is(errRec, errVerifyCredentialSuperseded) {
+						return nil, errRec
+					}
+				}
+				if verifiedRevokedGrant {
+					allowAntigravityUnboundFailoverOnRevokedGrant(callCtx)
+				}
+				return nil, resultErr
+			}
+			if rejectedAccessTokenFromContext(callCtx) == "" {
+				if errDeferred := antigravityDeferredRefreshError(latest, isJobPending, time.Now()); errDeferred != nil {
+					return nil, errDeferred
+				}
+			}
+		}
 		base := latest.Clone()
 		updated, errRefresh := refresh(callCtx, base.Clone())
 		if errRefresh != nil {
+			statusCode := statusCodeFromError(errRefresh)
+			terminalOrRevoked := isTerminalRefreshError(base, errRefresh) || isAntigravityRevokedGrantError(errRefresh)
+			shouldRecordFailure := !m.HomeEnabled() &&
+				!errors.Is(errRefresh, context.Canceled) &&
+				!errors.Is(errRefresh, context.DeadlineExceeded) &&
+				!errors.Is(errRefresh, baseauth.ErrRefreshDeferred) &&
+				!errors.Is(errRefresh, codex.ErrSIWCRefreshDeferred) &&
+				!isPureRefreshRequestStopError(base.Provider, errRefresh) &&
+				(terminalOrRevoked || statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden || statusCode == http.StatusBadRequest)
+			if shouldRecordFailure {
+				failedToken := ""
+				if terminalOrRevoked || statusCode == http.StatusUnauthorized {
+					failedToken = rejectedAccessTokenFromContext(callCtx)
+				}
+				var credVer uint64
+				if strictVersion {
+					credVer = *opts.expectedVersion
+				}
+				if errRec := m.recordRefreshFailure(callCtx, id, base, failedToken, credVer, false, time.Now(), errRefresh); errors.Is(errRec, errVerifyCredentialSuperseded) {
+					return nil, errRec
+				}
+			}
+			if isAntigravityProvider(base.Provider) && isAntigravityRevokedGrantError(errRefresh) {
+				allowAntigravityUnboundFailoverOnRevokedGrant(callCtx)
+			}
 			return nil, errRefresh
 		}
 		if updated == nil {
@@ -184,14 +306,20 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		applyPreservedRejectedTokens(base, updated, true)
 		canServeWithAccessToken := !updated.RequiresSignIn || updated.HasValidAccessToken(now)
 		if canServeWithAccessToken && (updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken) {
-			updated.LastError = nil
-			updated.StatusMessage = ""
-			updated.Unavailable = false
 			updated.RefreshFailures = 0
-			if updated.Status == StatusError || updated.Status == "" {
-				updated.Status = StatusActive
+			cleared := reconcileAuthGrantCooldownAfterRefresh(updated, base, true, now)
+			if !cleared && !updated.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(updated).After(now) && !(updated.Quota.Exceeded && updated.Quota.NextRecoverAt.After(now)) {
+				updated.LastError = nil
+				updated.StatusMessage = ""
+				updated.Unavailable = false
+				if updated.Status == StatusError || updated.Status == "" {
+					updated.Status = StatusActive
+				}
 			}
 			_ = clearUnauthorizedModelStates(updated, now)
+			if updated.credentialRetryAfter.After(now) || effectiveAuthForceUntil(updated).After(now) {
+				updateAggregatedAvailability(updated, now)
+			}
 		}
 		if m.shouldRefresh(updated, now) {
 			updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
