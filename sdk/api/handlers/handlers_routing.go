@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -124,6 +125,28 @@ func (h *BaseAPIHandler) decisionsModelProviders(model, forcedProvider string) (
 		return providers, nil
 	}
 	return nil, &interfaces.ErrorMessage{StatusCode: http.StatusNotFound, Error: errors.New("no account supports /v1/decisions for the requested model")}
+}
+
+// ApplyDecisionsModelCapabilities marks eligible entries in the pi model list.
+// A nil Home route map uses the local account manager.
+func (h *BaseAPIHandler) ApplyDecisionsModelCapabilities(c *gin.Context, catalog map[string]any, homeRoutes map[string]bool) {
+	if c.Request.Method != http.MethodGet || c.Request.URL.Path != "/v1/models" || c.Query("client_version") != "pi" {
+		return
+	}
+	models, _ := catalog["models"].([]map[string]any)
+	for _, model := range models {
+		slug, _ := model["slug"].(string)
+		if h.validateDecisionsModel(slug) != nil {
+			continue
+		}
+		supported := homeRoutes[slug]
+		if homeRoutes == nil && h != nil {
+			supported = len(h.AuthManager.DecisionsProvidersForModel(slug)) != 0
+		}
+		if supported {
+			model["supports_decisions"] = true
+		}
+	}
 }
 
 func validateNativeInteractionsExecution(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {

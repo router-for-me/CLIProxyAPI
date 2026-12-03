@@ -1031,6 +1031,10 @@ func (c *Client) GetModels(ctx context.Context, headers http.Header, query url.V
 		Headers: headersToLowerMap(headers),
 		Query:   queryToLowerMap(query),
 	}
+	if query.Has("client_version") {
+		// Match the HTTP handler's first value when the parameter is repeated.
+		req.Query["client_version"] = query.Get("client_version")
+	}
 	keyBytes, err := json.Marshal(&req)
 	if err != nil {
 		return nil, err
