@@ -1078,6 +1078,7 @@ type requestAuthIDSet struct {
 	provider               string
 	credential             *Auth
 	antigravityCredentials map[string]*Auth
+	boundRequestMaterial   bool
 	allowOrdinaryFailover  bool
 }
 

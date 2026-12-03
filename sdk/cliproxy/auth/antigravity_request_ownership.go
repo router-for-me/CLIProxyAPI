@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -67,7 +69,10 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 		return ctx
 	}
 	ctx = withRequestAttemptedAuths(ctx)
-	requestAttemptedAuthsFromContext(ctx).allowOrdinaryFailover = !hasAntigravityBoundRequestMaterial(req.Payload) && !hasAntigravityBoundRequestMaterial(opts.OriginalRequest)
+	bound := hasAntigravityBoundRequestMaterial(req.Payload) || hasAntigravityBoundRequestMaterial(opts.OriginalRequest)
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	attempts.boundRequestMaterial = bound
+	attempts.allowOrdinaryFailover = !bound
 	return ctx
 }
 
@@ -97,8 +102,30 @@ func hasAntigravityBoundRequestMaterial(payload []byte) bool {
 	return scan(ojson.ParseBytes(payload))
 }
 
+func isAntigravityRevokedGrantError(err error) bool {
+	if err == nil {
+		return false
+	}
+	_, terminalGrant := errors.AsType[antigravity.TerminalOAuthGrantError](err)
+	return terminalGrant
+}
+
+func allowAntigravityUnboundFailoverOnRevokedGrant(ctx context.Context) {
+	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
+		attempts.mu.Lock()
+		if !attempts.boundRequestMaterial {
+			attempts.allowOrdinaryFailover = true
+		}
+		attempts.mu.Unlock()
+	}
+}
+
 func lockAntigravityRequestAfterUnauthorized(ctx context.Context, provider string, err error) {
 	if canonicalSchedulingProvider(provider) == "antigravity" && statusCodeFromError(err) == http.StatusUnauthorized {
+		if isAntigravityRevokedGrantError(err) {
+			allowAntigravityUnboundFailoverOnRevokedGrant(ctx)
+			return
+		}
 		LockAntigravityRequestCredential(ctx)
 	}
 }

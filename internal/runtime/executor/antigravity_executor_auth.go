@@ -1090,6 +1090,9 @@ func antigravity401RefreshErrorToReturn(err error) (error, bool) {
 	if err == nil {
 		return nil, false
 	}
+	if _, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](err); terminal {
+		return err, true
+	}
 	if cliproxyauth.IsRequestStopError(err) {
 		return err, true
 	}
@@ -1119,7 +1122,7 @@ func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Cont
 	expectedGrant := antigravityHomeGrantScope(auth)
 	expectedAccessTokenSHA256 := strings.TrimSpace(cliproxyauth.AccessTokenSHA256(auth))
 	var reusedAuth *cliproxyauth.Auth
-	updated, errRefresh := cliproxyauth.RefreshExecutionAuth(ctx, auth, func(callCtx context.Context, latest *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	updated, errRefresh := cliproxyauth.RefreshExecutionAuth(cliproxyauth.WithRejectedAccessToken(ctx, rejectedToken), auth, func(callCtx context.Context, latest *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
 		latestToken := strings.TrimSpace(metaStringValue(latest.Metadata, "access_token"))
 		if latestToken != "" && rejectedToken != "" && subtle.ConstantTimeCompare([]byte(latestToken), []byte(rejectedToken)) != 1 && !antigravityNeedsAccessTokenRefresh(latest, e.cfg) {
 			if e.cfg != nil && e.cfg.Home.Enabled {
