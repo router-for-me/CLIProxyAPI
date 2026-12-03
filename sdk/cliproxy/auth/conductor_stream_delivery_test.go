@@ -125,3 +125,60 @@ func TestStreamCompletionTrackerFragments(t *testing.T) {
 		}
 	})
 }
+
+func TestWrapStreamResultIncompleteTerminalReconcilesOnEarlyCancel(t *testing.T) {
+	hook := &deliveryReconcileResultHook{results: make(chan Result, 4)}
+	manager := NewManager(nil, nil, hook)
+	auth := &Auth{ID: "auth-incomplete-terminal", Provider: "plugin-provider", Status: StatusActive}
+
+	deliveryCtx, finishDelivery := coreusage.WithStreamDelivery(context.Background())
+	ctx, cancel := context.WithCancel(deliveryCtx)
+	defer cancel()
+
+	remaining := make(chan cliproxyexecutor.StreamChunk, 2)
+	remaining <- cliproxyexecutor.StreamChunk{
+		Payload: []byte("event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc_1\",\"status\":\"incomplete\"}}\n\n"),
+	}
+
+	res := manager.wrapStreamResultWithCancel(
+		ctx,
+		auth,
+		"plugin-provider",
+		"test-model",
+		"test-model",
+		nil,
+		nil,
+		remaining,
+		OAuthModelAliasResult{},
+		true,
+		cliproxyexecutor.Options{Stream: true},
+		1,
+		nil,
+	)
+
+	select {
+	case chunk, ok := <-res.Chunks:
+		if !ok || len(chunk.Payload) == 0 {
+			t.Fatalf("unexpected chunk = (%+v, ok=%v)", chunk, ok)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out reading response.incomplete chunk")
+	}
+
+	// Downstream delivered response.incomplete and acknowledged delivery with nil
+	// before the upstream stream reached EOF.
+	finishDelivery(nil)
+	cancel()
+
+	for range res.Chunks {
+	}
+
+	select {
+	case recorded := <-hook.results:
+		if !recorded.Success || recorded.CompletedResponse || recorded.AuthID != auth.ID {
+			t.Fatalf("recorded result = %+v, want Success=true CompletedResponse=false AuthID=%q", recorded, auth.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recordExecutionResult after delivered response.incomplete")
+	}
+}

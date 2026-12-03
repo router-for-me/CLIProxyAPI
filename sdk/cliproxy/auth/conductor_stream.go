@@ -247,15 +247,16 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 			m.recordExecutionResult(recordCtx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
 		}
 		defer func() {
-			if failed || recordedSuccess || ctx == nil || !sawCompleted {
+			if failed || recordedSuccess || ctx == nil || (!sawCompleted && !sawIncomplete) {
 				return
 			}
 			if !errors.Is(ctx.Err(), context.Canceled) {
 				return
 			}
 			// Reconcile early post-terminal cancellation (when downstream acknowledged
-			// delivery with nil after response.completed) so credential success accounting
-			// and CompletedResponse-gated quota recovery still run.
+			// delivery with nil after response.completed or response.incomplete) so
+			// credential/Home execution accounting matches the normal EOF path while
+			// keeping CompletedResponse false for incomplete terminals.
 			if deliveryErr, tracked := coreusage.WaitStreamDelivery(ctx); tracked && deliveryErr == nil {
 				recordSuccess()
 			}
