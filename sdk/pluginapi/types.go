@@ -234,7 +234,12 @@ type ModelInfo struct {
 	Thinking *ThinkingSupport
 	// UserDefined reports whether the model was provided by user configuration.
 	UserDefined bool
+	// SupportsDecisions declares that the executor accepts openai-decisions requests for this model.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
 }
+
+// GetSupportsDecisions lets hosts discover the declaration across SDK versions.
+func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 // ThinkingSupport describes supported reasoning budget controls.
 type ThinkingSupport struct {
