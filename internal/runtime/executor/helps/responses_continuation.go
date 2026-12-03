@@ -22,17 +22,29 @@ func (ResponsesFullReplayRequiredError) Error() string         { return response
 func (ResponsesFullReplayRequiredError) StatusCode() int       { return http.StatusBadRequest }
 func (ResponsesFullReplayRequiredError) IsRequestScoped() bool { return true }
 
-// RejectUnforwardedResponsesContinuation returns ResponsesFullReplayRequiredError
-// when an OpenAI Responses request names previous_response_id on a route that
-// would drop it. Executors call it with the payload they are about to
-// translate, after every interceptor has run. Downstream WebSocket turns are
-// exempt because that transport owns its own continuation and replay contract.
+// RejectUnforwardedResponsesContinuation rejects an OpenAI Responses request
+// that names previous_response_id on a route that would drop it. Executors
+// call it with the payload they are about to translate, after every
+// interceptor has run.
+//
+// A downstream WebSocket turn reaching this point is being served over HTTP
+// (for example an auto executor's HTTP fallback); the WebSocket handler strips
+// the pointer from the turns it merges into full history, so a remaining
+// pointer means the history is missing. Such turns get the WebSocket replay
+// contract, which keeps the socket open; HTTP requests get
+// ResponsesFullReplayRequiredError.
 func RejectUnforwardedResponsesContinuation(ctx context.Context, opts cliproxyexecutor.Options, payload []byte) error {
-	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse || cliproxyexecutor.DownstreamWebsocket(ctx) {
+	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
 		return nil
 	}
 	if strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String()) == "" {
 		return nil
+	}
+	if cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return &cliproxyexecutor.UpstreamWebsocketTurnError{
+			FullContextRequired: true,
+			EventID:             strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_id").String())),
+		}
 	}
 	return ResponsesFullReplayRequiredError{}
 }

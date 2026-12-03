@@ -80,9 +80,9 @@ func TestCodexSessionInstructionsHTTP(t *testing.T) {
 				}
 			}
 			req := core.Request{Model: "gpt-5.4", Payload: []byte(`{"instructions":"B","input":[],"client_metadata":{"cpa_session_instructions":"reuse"}}`)}
-			checkCtx := func(ctx context.Context, req core.Request, opts core.Options, status int) {
+			check := func(req core.Request, opts core.Options, status int) {
 				t.Helper()
-				_, errExecute := exec.Execute(ctx, tcAuth(server.URL), req, opts)
+				_, errExecute := exec.Execute(t.Context(), tcAuth(server.URL), req, opts)
 				var errStatus interface{ StatusCode() int }
 				if !errors.As(errExecute, &errStatus) || errStatus.StatusCode() != status {
 					t.Fatalf("expected %d, got %v", status, errExecute)
@@ -93,22 +93,18 @@ func TestCodexSessionInstructionsHTTP(t *testing.T) {
 				default:
 				}
 			}
-			check := func(req core.Request, opts core.Options, status int) {
-				t.Helper()
-				checkCtx(t.Context(), req, opts, status)
-			}
 			other := managedInstructionsOptions(t)
 			other.Metadata[core.CallerScopeMetadataKey] = "different-caller"
 			check(req, other, http.StatusConflict)
 			delete(other.Metadata, core.CallerScopeMetadataKey)
 			check(req, other, http.StatusBadRequest)
 			req.Payload = []byte(`{"instructions":"B","input":[],"previous_response_id":"r0","client_metadata":{"cpa_session_instructions":"start"}}`)
-			// Over HTTP the pointer itself is rejected first: this route drops it.
+			// The HTTP executor drops the pointer, so it is rejected before session
+			// instructions are prepared; TestCodexSessionInstructionsWebsocket covers
+			// parent checks on the transport that carries the pointer.
 			if _, errReplay := exec.Execute(t.Context(), tcAuth(server.URL), req, opts); !errors.As(errReplay, new(helps.ResponsesFullReplayRequiredError)) {
 				t.Fatalf("expected full_replay_required, got %v", errReplay)
 			}
-			// Where the pointer is legitimately carried, starting on a parent conflicts.
-			checkCtx(core.WithDownstreamWebsocket(t.Context()), req, opts, http.StatusConflict)
 			unreconstructed := opts
 			unreconstructed.OriginalRequest = req.Payload
 			req.Payload = []byte(`{"instructions":"B","input":[],"client_metadata":{"cpa_session_instructions":"reuse"}}`)

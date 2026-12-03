@@ -47,7 +47,7 @@ func TestRejectUnforwardedResponsesContinuationAllowsRequestsItCanServe(t *testi
 	}{
 		{"full_history_without_pointer", context.Background(), responses, `{"input":[{"role":"user","content":"hi"}]}`},
 		{"blank_pointer", context.Background(), responses, `{"previous_response_id":"  ","input":"next"}`},
-		{"downstream_websocket_owns_continuation", cliproxyexecutor.WithDownstreamWebsocket(context.Background()), responses, `{"previous_response_id":"resp_prior","input":"next"}`},
+		{"downstream_websocket_without_pointer", cliproxyexecutor.WithDownstreamWebsocket(context.Background()), responses, `{"input":[{"role":"user","content":"hi"}]}`},
 		{"other_source_protocol", context.Background(), cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}, `{"previous_response_id":"resp_prior","messages":[]}`},
 	}
 	for _, tc := range cases {
@@ -56,5 +56,23 @@ func TestRejectUnforwardedResponsesContinuationAllowsRequestsItCanServe(t *testi
 				t.Fatalf("want no rejection, got %v", err)
 			}
 		})
+	}
+}
+
+// A downstream WebSocket turn that reaches an HTTP executor with a pointer
+// (an HTTP fallback or an interceptor-added pointer) gets the WebSocket
+// replay contract, so the socket stays open and the client resends full input.
+func TestRejectUnforwardedResponsesContinuationUsesWebsocketReplayContract(t *testing.T) {
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+
+	err := RejectUnforwardedResponsesContinuation(ctx, opts, []byte(`{"previous_response_id":"resp_prior","event_id":"evt_1","input":"next"}`))
+
+	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+	if !errors.As(err, &turnErr) || !turnErr.FullContextRequired {
+		t.Fatalf("want a full-context-required websocket turn error, got %v", err)
+	}
+	if turnErr.EventID != "evt_1" {
+		t.Fatalf("EventID = %q, want evt_1", turnErr.EventID)
 	}
 }

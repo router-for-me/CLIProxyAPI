@@ -96,6 +96,53 @@ func TestNativeExecutorsRejectPointerOnlyResponsesContinuation(t *testing.T) {
 	}
 }
 
+// TestNativeExecutorsRejectPointerOnDownstreamWebsocketTurns covers HTTP
+// executors serving a downstream WebSocket turn, such as an auto executor's
+// HTTP fallback: they would drop the pointer too, so they must ask the
+// client for full context instead of answering without it.
+func TestNativeExecutorsRejectPointerOnDownstreamWebsocketTurns(t *testing.T) {
+	cfg := &config.Config{}
+	executors := []struct {
+		name  string
+		exec  continuationTestExecutor
+		model string
+	}{
+		{"codex", NewCodexExecutor(cfg), "gpt-5.5"},
+		{"claude", NewClaudeExecutor(cfg), "claude-opus-5-5"},
+		{"xai", NewXAIExecutor(cfg), "grok-4.3"},
+		{"antigravity", NewAntigravityExecutor(cfg), "gemini-3-flash"},
+	}
+	for _, tc := range executors {
+		for _, stream := range []bool{false, true} {
+			name := tc.name + "/execute"
+			if stream {
+				name = tc.name + "/stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				transport := &countingRoundTripper{}
+				ctx := cliproxyexecutor.WithDownstreamWebsocket(context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport)))
+				auth := &cliproxyauth.Auth{ID: "continuation-ws-" + tc.name, Provider: tc.name, Attributes: map[string]string{
+					"api_key": "fixture-key", "base_url": "http://continuation.invalid",
+				}}
+				payload := []byte(`{"model":"` + tc.model + `","previous_response_id":"resp_prior","event_id":"evt_1","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]}`)
+
+				err := runContinuation(ctx, tc.exec, auth, payload, cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FormatOpenAIResponse,
+					Stream:       stream,
+				})
+
+				var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+				if !errors.As(err, &turnErr) || !turnErr.FullContextRequired || turnErr.EventID != "evt_1" {
+					t.Fatalf("want a full-context-required websocket turn error for event evt_1, got %v", err)
+				}
+				if calls := transport.calls.Load(); calls != 0 {
+					t.Fatalf("network calls = %d, want 0 before rejection", calls)
+				}
+			})
+		}
+	}
+}
+
 // TestNativeExecutorsForwardPointerOnCompactionRoutes proves the exemptions:
 // these routes send previous_response_id upstream instead of dropping it.
 func TestNativeExecutorsForwardPointerOnCompactionRoutes(t *testing.T) {
