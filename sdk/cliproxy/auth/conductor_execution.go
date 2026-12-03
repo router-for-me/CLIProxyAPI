@@ -245,6 +245,9 @@ func unwrapExecutionBoundaryErrorChanged(err error) (error, bool) {
 		case requestStopError:
 			err = wrapped.error
 			changed = true
+		case antigravityCredentialReplayErr:
+			err = wrapped.error
+			changed = true
 		case schedulerRejectError:
 			err = wrapped.error
 			changed = true
@@ -489,6 +492,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			return resp, nil
 		}
 		if isTerminalRequestStopError(errExec) {
+			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -653,6 +659,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 			return resp, nil
 		}
 		if isTerminalRequestStopError(errExec) {
+			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -782,6 +791,14 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			return result, nil
 		}
 		if isTerminalRequestStopError(errStream) {
+			if isAntigravityCredentialReplayError(errStream) && (lastErr != nil || preferredUpstreamErr != nil) {
+				preferredErr := unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+				var bootstrapErr *streamBootstrapError
+				if errors.As(preferredErr, &bootstrapErr) && bootstrapErr != nil {
+					return streamErrorResult(bootstrapErr.Headers(), preferredErr), nil
+				}
+				return nil, preferredErr
+			}
 			// Keep stopped/terminated bootstrap failures as direct errors carrying
 			// upstream headers via streamHeaderError rather than streamErrorResult so
 			// outer bootstrap retries cannot replay an explicitly stopped request.
@@ -801,6 +818,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if m.HomeEnabled() && retryRoundPending {
 			if wait, okWait := pendingHomeRetryRoundDelay(errStream, maxWait, &homeRetryLimit, pinnedAuthIDFromMetadata(opts.Metadata) == ""); okWait && m.homeRetryAllowed(attempt-1, homeRetryLimit) {
 				if retryRoundWaited {
+					if priorErr := preferredExecutionAttemptError(lastErr, preferredUpstreamErr); priorErr != nil && (isHomeRetryRoundExhausted(errStream) || (!upstreamAttempted && committedAntigravityCredentialID(ctx) != "")) {
+						errStream = preferredExecutionAttemptError(errStream, priorErr)
+					}
 					errOut := unwrapExecutionBoundaryError(errStream)
 					if pinnedThread {
 						errOut = claudeThreadReplayError(errOut)
@@ -852,7 +872,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 		continuitySession.priorAttemptSeen = true
 		terminalRoundRejectedByScheduler = hasRoundEndedBySchedulerReject(errStream)
-		lastErr = keepPreferredCandidateError(lastErr, errStream)
+		if !(m.HomeEnabled() && lastErr != nil && !upstreamAttempted && committedAntigravityCredentialID(ctx) != "" && !errors.Is(errStream, context.Canceled) && !errors.Is(errStream, context.DeadlineExceeded)) {
+			lastErr = keepPreferredCandidateError(lastErr, errStream)
+		}
 		if upstreamAttempted && m.isCodexAttemptFailure(errStream, roundAttempted) {
 			eligibility := authSelectionEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
@@ -920,7 +942,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				return nil, errCtx
 			}
 		}
-		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
+		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr) || (!hasUpstreamExecutionAttempt(lastErr) && committedAntigravityCredentialID(ctx) != "")) {
 			lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		}
 		lastErrProvider := attemptProviderFromError(lastErr)
@@ -1116,6 +1138,19 @@ func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.allowOrdinaryFailover
+}
+
+func committedAntigravityCredentialID(ctx context.Context) string {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return ""
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if attempts.allowOrdinaryFailover || attempts.credential == nil || canonicalSchedulingProvider(attempts.provider) != "antigravity" {
+		return ""
+	}
+	return strings.TrimSpace(attempts.credential.ID)
 }
 
 func (s *requestAuthIDSet) addCreditsEligible(authID string) {
@@ -1580,6 +1615,17 @@ func unwrapBootstrapSyncError(err error) error {
 }
 
 func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
+		if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != committedID {
+			return nil, nil, "", antigravityCredentialReplayError()
+		} else if pinned == "" {
+			if pickOpts.Metadata == nil {
+				pickOpts.Metadata = make(map[string]any, 1)
+			}
+			pickOpts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = committedID
+			defer delete(pickOpts.Metadata, cliproxyexecutor.PinnedAuthMetadataKey)
+		}
+	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
@@ -1701,6 +1747,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			errPrepare = markAttemptProvider(errPrepare, provider)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				return cliproxyexecutor.Response{}, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				if lastErr != nil || upstreamErr != nil {
+					return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
+				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errPrepare); errCancel != nil {
 				return cliproxyexecutor.Response{}, errCancel
@@ -2042,6 +2094,12 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				return cliproxyexecutor.Response{}, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				if lastErr != nil || upstreamErr != nil {
+					return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
+				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errPrepare); errCancel != nil {
 				return cliproxyexecutor.Response{}, errCancel
@@ -2560,6 +2618,23 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 					selection.End("attempt_canceled")
 				}
 				return nil, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				if selection != nil {
+					releaseAttempt()
+					selection.End("request_stopped")
+				}
+				if lastErr != nil || upstreamErr != nil {
+					preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
+					if homeMode {
+						if isCredentialTerminatedError(preferredErr) {
+							return nil, preferredErr
+						}
+						return nil, markHomeRetryRoundExhausted(preferredErr, roundTiming.RetryAfter(), false)
+					}
+					return nil, preferredErr
+				}
+				return nil, errPrepare
 			}
 			if selection != nil {
 				excludeAuth := shouldExcludeHomeAuthAfterStreamError(execCtx, auth, errPrepare)

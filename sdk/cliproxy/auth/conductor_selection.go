@@ -2032,6 +2032,12 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
+	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
+		if pinnedAuthID != "" && pinnedAuthID != committedID {
+			return 0, false
+		}
+		pinnedAuthID = committedID
+	}
 	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindNeverForModel(model) {
 		var authErr *Error
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
