@@ -308,7 +308,8 @@ func IsDecisionsModel(id string) bool {
 }
 
 func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if m.allowsDecisions() {
+	info.SupportsDecisions = m.allowsDecisions()
+	if info.SupportsDecisions {
 		info.Type, info.OwnedBy, info.Object = Provider, Provider, "model"
 		if m.Name != "" {
 			info.DisplayName = m.Name
