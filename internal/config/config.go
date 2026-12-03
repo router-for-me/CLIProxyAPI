@@ -111,6 +111,13 @@ type Config struct {
 	// 0 keeps the legacy default cooldown. Negative values disable these cooldowns.
 	TransientErrorCooldownSeconds int `yaml:"transient-error-cooldown-seconds" json:"transient-error-cooldown-seconds"`
 
+	// TransientHintCapSeconds caps provider Retry-After hints applied to
+	// transient capacity cooldowns. 0 (default) honors the hint verbatim; a
+	// positive value clamps any longer hint down to the cap so a sustained
+	// 300s+ Retry-After stream cannot pin a credential for hours when the
+	// operator asked for short transient cooldowns.
+	TransientHintCapSeconds int `yaml:"transient-hint-cap-seconds" json:"transient-hint-cap-seconds"`
+
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh and manual refresh-all worker pool.
 	// When <= 0, the default worker count is used.
 	AuthAutoRefreshWorkers int `yaml:"auth-auto-refresh-workers" json:"auth-auto-refresh-workers"`

@@ -33,6 +33,10 @@ var quotaCooldownDisabled atomic.Bool
 
 var transientErrorCooldownSeconds atomic.Int64
 
+// transientHintCapSeconds caps provider Retry-After hints for transient
+// capacity cooldowns. Zero honors the hint verbatim (legacy behavior).
+var transientHintCapSeconds atomic.Int64
+
 // SetQuotaCooldownDisabled toggles auth/model cooldown scheduling globally.
 func SetQuotaCooldownDisabled(disable bool) {
 	quotaCooldownDisabled.Store(disable)
@@ -42,6 +46,13 @@ func SetQuotaCooldownDisabled(disable bool) {
 // 0 keeps the legacy default; negative values disable transient error cooldowns.
 func SetTransientErrorCooldownSeconds(seconds int) {
 	transientErrorCooldownSeconds.Store(int64(seconds))
+}
+
+// SetTransientHintCapSeconds configures the upper bound applied to provider
+// Retry-After hints on transient capacity cooldowns. Zero (default) honors the
+// hint verbatim; a positive value clamps longer hints to the cap.
+func SetTransientHintCapSeconds(seconds int) {
+	transientHintCapSeconds.Store(int64(seconds))
 }
 
 // QuotaCooldownDisabledForAuth returns whether cooling is disabled for the auth under global settings.
@@ -132,6 +143,9 @@ func recoverableFailureRetryAfterWithHint(now time.Time, retryAfter *time.Durati
 		return time.Time{}
 	}
 	if retryAfter != nil && *retryAfter > 0 {
+		if cap := transientHintCapSeconds.Load(); cap > 0 && *retryAfter > time.Duration(cap)*time.Second {
+			return now.Add(time.Duration(cap) * time.Second)
+		}
 		return now.Add(*retryAfter)
 	}
 	if seconds == 0 {
