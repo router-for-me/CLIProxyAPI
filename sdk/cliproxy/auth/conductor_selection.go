@@ -119,6 +119,13 @@ func requestsCodexUltrafast(opts cliproxyexecutor.Options) bool {
 	return strings.EqualFold(strings.TrimSpace(tier), "ultrafast")
 }
 
+func canFallbackFromCodexUltrafast(err error) bool {
+	if err == nil || isSchedulerRejectError(err) || isRequestStopError(err) || isRequestScopedError(err) || isUnboundKeepaliveError(err) {
+		return false
+	}
+	return isAuthNotFoundError(err) || isAuthUnavailableError(err)
+}
+
 type authSelectionEligibility struct {
 	decisions                 bool
 	requiredKind              string
@@ -258,10 +265,10 @@ func (e authSelectionEligibility) imageGenerationDisabledError() error {
 }
 
 func (e authSelectionEligibility) noCandidateError(tried map[string]struct{}, skippedImageGenDisabled bool) error {
-	if e.decisions && len(tried) == 0 {
+	if e.decisions && !e.preferCodexUltrafast && len(tried) == 0 {
 		return &Error{Code: "model_not_found", Message: "no account supports /v1/decisions for the requested model", HTTPStatus: http.StatusNotFound}
 	}
-	if e.requireImageGeneration && len(tried) == 0 && (e.globalImageGenDisabledAll || skippedImageGenDisabled) {
+	if e.requireImageGeneration && !e.preferCodexUltrafast && len(tried) == 0 && (e.globalImageGenDisabledAll || skippedImageGenDisabled) {
 		return e.imageGenerationDisabledError()
 	}
 	return &Error{Code: "auth_not_found", Message: "no auth available"}
@@ -3037,10 +3044,14 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	}
 	if !m.HomeEnabled() && strings.EqualFold(provider, "codex") && requestsCodexUltrafast(opts) {
 		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
-		if selected, executor, err := m.pickNextLegacy(preferred, provider, model, opts, tried); err == nil {
-			return selected, executor, nil
+		if selected, executor, err := m.pickNextEligible(preferred, provider, model, opts, tried); !canFallbackFromCodexUltrafast(err) {
+			return selected, executor, err
 		}
 	}
+	return m.pickNextEligible(ctx, provider, model, opts, tried)
+}
+
+func (m *Manager) pickNextEligible(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3350,7 +3361,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		if _, bareWeighted := selector.(*WeightedRoundRobinSelector); bareWeighted {
+		_, bareWeighted := selector.(*WeightedRoundRobinSelector)
+		preferUltrafastWebsocket := eligibility.preferCodexUltrafast && isBuiltInSelector(selector) && cliproxyexecutor.DownstreamWebsocket(ctx)
+		if bareWeighted || preferUltrafastWebsocket {
 			// Match the scheduler's single-provider transport preference after
 			// excluding providers without an executor.
 			singleProvider := ""
@@ -3364,8 +3377,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				}
 				singleProvider = providerKey
 			}
-			if singleProvider != "" {
+			if bareWeighted && singleProvider != "" {
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
+			} else if preferUltrafastWebsocket {
+				selectorAuths = preferCodexWebsocketAuths(selectorCtx, singleProvider, selectorAuths)
 			}
 		}
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
@@ -3420,10 +3435,14 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	}
 	if !m.HomeEnabled() && hasCodexProvider && requestsCodexUltrafast(opts) {
 		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
-		if selected, executor, provider, err := m.pickNextMixedLegacy(preferred, providers, model, opts, tried); err == nil {
-			return selected, executor, provider, nil
+		if selected, executor, provider, err := m.pickNextMixedEligible(preferred, providers, model, opts, tried); !canFallbackFromCodexUltrafast(err) {
+			return selected, executor, provider, err
 		}
 	}
+	return m.pickNextMixedEligible(ctx, providers, model, opts, tried)
+}
+
+func (m *Manager) pickNextMixedEligible(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {

@@ -1,9 +1,10 @@
 package models
 
 import (
+	"testing"
+
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"testing"
 )
 
 func TestUltrafastCatalogAvailability(t *testing.T) {
@@ -27,7 +28,16 @@ func TestUltrafastCatalogAvailability(t *testing.T) {
 				found = found || tier["id"] == "ultrafast"
 			}
 			if found != available {
-				t.Fatalf("%s: available=%v, found=%v", slug, available, found)
+				t.Errorf("%s: service_tiers contains ultrafast = %v, want %v", slug, found, available)
+			}
+			found = false
+			fast := false
+			for _, tier := range model["additional_speed_tiers"].([]any) {
+				found = found || tier == "ultrafast"
+				fast = fast || tier == "fast"
+			}
+			if found != available || !fast {
+				t.Errorf("%s: additional_speed_tiers = %v, want fast and ultrafast availability %v", slug, model["additional_speed_tiers"], available)
 			}
 		}
 		if len(seen) != 2 {
