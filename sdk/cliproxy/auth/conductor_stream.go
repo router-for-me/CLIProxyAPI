@@ -233,6 +233,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 		var failed bool
 		var sawCompleted bool
 		var sawIncomplete bool
+		var completionTracker streamCompletionTracker
 		var recordedSuccess bool
 		recordSuccess := func() {
 			if failed || recordedSuccess {
@@ -332,7 +333,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 			if len(chunk.Payload) == 0 {
 				return true
 			}
-			completedChunk, incompleteChunk := streamPayloadCompletionFlags(chunk.Payload)
+			completedChunk, incompleteChunk := completionTracker.Observe(chunk.Payload)
 			if completedChunk {
 				sawCompleted = true
 			}
@@ -406,6 +407,14 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				return
 			}
 		}
+		if comp, incomp := completionTracker.Flush(); comp || incomp {
+			if comp {
+				sawCompleted = true
+			}
+			if incomp {
+				sawIncomplete = true
+			}
+		}
 		if forward {
 			tail := finishForceMappedStreamChunks(rewriter)
 			rewriter = nil
@@ -414,6 +423,14 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				if !emit(tailChunk) {
 					return
 				}
+				if comp, incomp := completionTracker.Flush(); comp || incomp {
+					if comp {
+						sawCompleted = true
+					}
+					if incomp {
+						sawIncomplete = true
+					}
+				}
 			}
 		}
 		if !failed && (ctx == nil || ctx.Err() == nil) {
@@ -421,6 +438,88 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}
+}
+
+// streamCompletionTracker buffers partial SSE/JSON lines across chunk boundaries
+// so completion and incomplete markers split across chunks are still recognized.
+type streamCompletionTracker struct {
+	lineBuf []byte
+}
+
+func (s *streamCompletionTracker) Observe(payload []byte) (completed, incomplete bool) {
+	if len(payload) == 0 {
+		return false, false
+	}
+	if len(s.lineBuf) == 0 && payload[len(payload)-1] == '\n' {
+		return streamPayloadCompletionFlags(payload)
+	}
+	s.lineBuf = append(s.lineBuf, payload...)
+	for {
+		idx := bytes.IndexByte(s.lineBuf, '\n')
+		if idx < 0 {
+			break
+		}
+		line := s.lineBuf[:idx+1]
+		s.lineBuf = s.lineBuf[idx+1:]
+		comp, incomp := streamPayloadCompletionFlags(line)
+		if comp {
+			completed = true
+		}
+		if incomp {
+			incomplete = true
+		}
+	}
+	if len(s.lineBuf) > 0 {
+		trimmed := bytes.TrimSpace(s.lineBuf)
+		data := trimmed
+		if bytes.HasPrefix(data, []byte("data:")) {
+			data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte("data:")))
+		}
+		if len(data) >= 2 && data[0] == '{' && data[len(data)-1] == '}' && json.Valid(data) {
+			comp, incomp := jsonObjectCompletionFlags(data)
+			if comp {
+				completed = true
+			}
+			if incomp {
+				incomplete = true
+			}
+			s.lineBuf = nil
+			return completed, incomplete
+		}
+		const maxLineBuf = 1 << 20
+		if !mayBeCompletionLinePrefix(s.lineBuf) || len(s.lineBuf) > maxLineBuf {
+			s.lineBuf = nil
+		}
+	}
+	return completed, incomplete
+}
+
+func mayBeCompletionLinePrefix(buf []byte) bool {
+	trimmed := bytes.TrimSpace(buf)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '{' {
+		return true
+	}
+	const dataPrefix = "data:"
+	if len(trimmed) < len(dataPrefix) {
+		return bytes.HasPrefix([]byte(dataPrefix), trimmed)
+	}
+	if !bytes.HasPrefix(trimmed, []byte(dataPrefix)) {
+		return false
+	}
+	rest := bytes.TrimSpace(trimmed[len(dataPrefix):])
+	return len(rest) == 0 || rest[0] == '{'
+}
+
+func (s *streamCompletionTracker) Flush() (completed, incomplete bool) {
+	if len(s.lineBuf) == 0 {
+		return false, false
+	}
+	rem := s.lineBuf
+	s.lineBuf = nil
+	return streamPayloadCompletionFlags(rem)
 }
 
 func streamPayloadCompletionFlags(payload []byte) (completed, incomplete bool) {
