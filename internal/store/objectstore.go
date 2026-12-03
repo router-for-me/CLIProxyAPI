@@ -52,6 +52,7 @@ type ObjectTokenStore struct {
 	authDir           string
 	mu                sync.Mutex
 	putObjectFn       func(ctx context.Context, key string, data []byte, contentType string) error
+	deleteObjectFn    func(ctx context.Context, key string) error
 	refreshProbeMu    sync.Mutex
 	refreshProbeReady bool
 	refreshClaims     sync.Map
@@ -178,6 +179,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: %w", errWeight)
 	}
 
+	origFileName := strings.TrimSpace(auth.FileName)
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -251,12 +253,26 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceObjectStore
 
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+	if fileName := strings.TrimSpace(auth.FileName); fileName == "" {
+		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir, auth.ID)
+	} else if !filepath.IsAbs(fileName) && strings.HasSuffix(strings.ToLower(path), ".json") && !strings.HasSuffix(strings.ToLower(fileName), ".json") {
+		auth.FileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 	}
 
 	if err = s.uploadAuth(ctx, path); err != nil {
 		return "", err
+	}
+	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
+		remoteDeleted := true
+		if s.client != nil || s.deleteObjectFn != nil {
+			if errDelLegacy := s.deleteAuthObject(ctx, legacyPath); errDelLegacy != nil {
+				remoteDeleted = false
+				log.WithError(errDelLegacy).Warnf("object store: failed to remove legacy extensionless auth object %s", legacyPath)
+			}
+		}
+		if remoteDeleted {
+			_ = os.Remove(legacyPath)
+		}
 	}
 	return path, nil
 }
@@ -549,6 +565,12 @@ func (s *ObjectTokenStore) putObject(ctx context.Context, key string, data []byt
 }
 
 func (s *ObjectTokenStore) deleteObject(ctx context.Context, key string) error {
+	if s.deleteObjectFn != nil {
+		return s.deleteObjectFn(ctx, key)
+	}
+	if s.client == nil {
+		return fmt.Errorf("object store: client not configured")
+	}
 	fullKey := s.prefixedKey(key)
 	err := s.client.RemoveObject(ctx, s.cfg.Bucket, fullKey, minio.RemoveObjectOptions{})
 	if err != nil {
@@ -598,21 +620,23 @@ func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
 	if id == "" {
 		return "", fmt.Errorf("object store: id is empty")
 	}
-	// Absolute paths are honored as-is; callers must ensure they point inside the mirror.
+	var exactPath string
 	if filepath.IsAbs(id) {
-		return id, nil
+		exactPath = id
+	} else {
+		// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
+		// Normalize separators and guard against path traversal.
+		clean := filepath.Clean(filepath.FromSlash(id))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+			return "", fmt.Errorf("object store: invalid auth identifier %s", id)
+		}
+		exactPath = filepath.Join(s.authDir, clean)
 	}
-	// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
-	// Normalize separators and guard against path traversal.
-	clean := filepath.Clean(filepath.FromSlash(id))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("object store: invalid auth identifier %s", id)
+	fallbackJSONPath := cliproxyauth.EnsureAuthJSONFileName(exactPath)
+	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" || fallbackJSONPath == exactPath {
+		return exactPath, nil
 	}
-	// Ensure .json suffix.
-	if !strings.HasSuffix(strings.ToLower(clean), ".json") {
-		clean += ".json"
-	}
-	return filepath.Join(s.authDir, clean), nil
+	return fallbackJSONPath, nil
 }
 
 func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, error) {

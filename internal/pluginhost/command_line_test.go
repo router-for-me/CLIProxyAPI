@@ -171,6 +171,54 @@ func TestExecuteCommandLinePersistsReturnedAuths(t *testing.T) {
 	}
 }
 
+func TestExecuteCommandLinePersistsAuthWithEmptyFileNameAsJSON(t *testing.T) {
+	authDir := t.TempDir()
+	store := &commandLineAuthStore{}
+	origStore := sdkAuth.GetTokenStore()
+	sdkAuth.RegisterTokenStore(store)
+	defer sdkAuth.RegisterTokenStore(origStore)
+
+	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+	flagSet.SetOutput(&bytes.Buffer{})
+	plugin := &commandLinePluginDouble{
+		flags: []pluginapi.CommandLineFlag{{
+			Name: "plugin-login",
+			Type: "bool",
+		}},
+		response: pluginapi.CommandLineExecutionResponse{
+			Auths: []pluginapi.AuthData{{
+				Provider:    "xiaoyiwork",
+				ID:          "step-4dfe33e3",
+				FileName:    "",
+				StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"secret"}`),
+			}},
+		},
+	}
+	host := newHostWithRecords(capabilityRecord{
+		id:     "xiaoyiwork",
+		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{CommandLinePlugin: plugin}},
+	})
+	host.runtimeConfig = &config.Config{AuthDir: authDir}
+	host.RegisterCommandLineFlags(context.Background(), flagSet)
+
+	if errParse := flagSet.Parse([]string{"-plugin-login"}); errParse != nil {
+		t.Fatalf("Parse() error = %v", errParse)
+	}
+	exitCode, handled := host.ExecuteCommandLine(context.Background(), "cliproxy", []string{"-plugin-login"}, "/tmp/config.yaml", flagSet)
+	if !handled || exitCode != 0 {
+		t.Fatalf("ExecuteCommandLine() = (%d, %v), want (0, true)", exitCode, handled)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("saved auths = %d, want 1", len(store.saved))
+	}
+	if store.saved[0].FileName != "step-4dfe33e3.json" {
+		t.Fatalf("saved FileName = %q, want step-4dfe33e3.json", store.saved[0].FileName)
+	}
+	if store.paths[0] != filepath.Join(authDir, "step-4dfe33e3.json") {
+		t.Fatalf("saved path = %q, want %q", store.paths[0], filepath.Join(authDir, "step-4dfe33e3.json"))
+	}
+}
+
 type commandLinePluginDouble struct {
 	flags        []pluginapi.CommandLineFlag
 	execRequests []pluginapi.CommandLineExecutionRequest

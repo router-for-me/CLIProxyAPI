@@ -637,3 +637,176 @@ func TestFileTokenStoreSaveReplacesAuthFileAtomically(t *testing.T) {
 		t.Fatalf("unexpected files left in auth dir: %v", entries)
 	}
 }
+
+func TestFileTokenStoreSaveAppendsJSONSuffixWhenFileNameMissingOrWithoutExt(t *testing.T) {
+	tests := []struct {
+		name         string
+		authID       string
+		fileName     string
+		wantFileName string
+	}{
+		{
+			name:         "empty filename falls back to id with json suffix",
+			authID:       "350086000118450207",
+			fileName:     "",
+			wantFileName: "350086000118450207.json",
+		},
+		{
+			name:         "extensionless filename gets json suffix",
+			authID:       "step-4dfe33e3",
+			fileName:     "step-4dfe33e3",
+			wantFileName: "step-4dfe33e3.json",
+		},
+		{
+			name:         "nested empty filename falls back to id with json suffix",
+			authID:       filepath.Join("team", "step-4dfe33e3"),
+			fileName:     "",
+			wantFileName: filepath.Join("team", "step-4dfe33e3.json"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			store := NewFileTokenStore()
+			store.SetBaseDir(baseDir)
+
+			record := &cliproxyauth.Auth{
+				ID:       tt.authID,
+				FileName: tt.fileName,
+				Provider: "xiaoyiwork",
+				Metadata: map[string]any{
+					"type":         "xiaoyiwork",
+					"access_token": "tok-1",
+				},
+			}
+
+			savedPath, errSave := store.Save(context.Background(), record)
+			if errSave != nil {
+				t.Fatalf("Save() error = %v", errSave)
+			}
+			wantPath := filepath.Join(baseDir, tt.wantFileName)
+			if savedPath != wantPath {
+				t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
+			}
+			if record.FileName != tt.wantFileName {
+				t.Fatalf("record.FileName = %q, want %q", record.FileName, tt.wantFileName)
+			}
+			if got := record.Attributes[cliproxyauth.AttributePath]; got != wantPath {
+				t.Fatalf("record path attr = %q, want %q", got, wantPath)
+			}
+			if _, errStat := os.Stat(filepath.Join(baseDir, tt.authID)); !os.IsNotExist(errStat) {
+				t.Fatalf("extensionless file %q should not exist, stat err = %v", tt.authID, errStat)
+			}
+			listed, errList := store.List(context.Background())
+			if errList != nil {
+				t.Fatalf("List() error = %v", errList)
+			}
+			if len(listed) != 1 || listed[0].FileName != tt.wantFileName {
+				t.Fatalf("List() = %#v, want 1 record with FileName=%q", listed, tt.wantFileName)
+			}
+			if errDel := store.Delete(context.Background(), tt.authID); errDel != nil {
+				t.Fatalf("Delete(%q) error = %v", tt.authID, errDel)
+			}
+			if _, errStat := os.Stat(wantPath); !os.IsNotExist(errStat) {
+				t.Fatalf("saved file %q should be deleted, stat err = %v", wantPath, errStat)
+			}
+		})
+	}
+}
+
+func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) {
+	t.Run("save migrates matching legacy file and leaves unrelated files intact", func(t *testing.T) {
+		baseDir := t.TempDir()
+		store := NewFileTokenStore()
+		store.SetBaseDir(baseDir)
+
+		legacyPath := filepath.Join(baseDir, "123")
+		if errWrite := os.WriteFile(legacyPath, []byte(`{"type":"xiaoyiwork","access_token":"old"}`), 0o600); errWrite != nil {
+			t.Fatalf("seed legacy file: %v", errWrite)
+		}
+		unrelatedPath := filepath.Join(baseDir, "notes")
+		if errWrite := os.WriteFile(unrelatedPath, []byte("plain text"), 0o600); errWrite != nil {
+			t.Fatalf("seed unrelated file: %v", errWrite)
+		}
+
+		record := &cliproxyauth.Auth{
+			ID:       "123",
+			Provider: "xiaoyiwork",
+			Metadata: map[string]any{"type": "xiaoyiwork", "access_token": "new"},
+		}
+		savedPath, errSave := store.Save(context.Background(), record)
+		if errSave != nil {
+			t.Fatalf("Save() error = %v", errSave)
+		}
+		wantPath := filepath.Join(baseDir, "123.json")
+		if savedPath != wantPath {
+			t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
+		}
+		if _, errStat := os.Stat(legacyPath); !os.IsNotExist(errStat) {
+			t.Fatalf("legacy extensionless auth %q should be cleaned up, stat err = %v", legacyPath, errStat)
+		}
+		if _, errStat := os.Stat(unrelatedPath); errStat != nil {
+			t.Fatalf("unrelated file %q must remain untouched: %v", unrelatedPath, errStat)
+		}
+	})
+
+	t.Run("delete removes exact legacy file first when both bare and json files coexist", func(t *testing.T) {
+		baseDir := t.TempDir()
+		store := NewFileTokenStore()
+		store.SetBaseDir(baseDir)
+
+		legacyPath := filepath.Join(baseDir, "123")
+		jsonPath := filepath.Join(baseDir, "123.json")
+		if errWrite := os.WriteFile(legacyPath, []byte(`{"type":"xiaoyiwork","access_token":"legacy"}`), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		if errWrite := os.WriteFile(jsonPath, []byte(`{"type":"xiaoyiwork","access_token":"canonical"}`), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+
+		if errDel := store.Delete(context.Background(), "123"); errDel != nil {
+			t.Fatalf("Delete(123) error = %v", errDel)
+		}
+		if _, errStat := os.Stat(legacyPath); !os.IsNotExist(errStat) {
+			t.Fatalf("legacy file %q should be deleted, stat err = %v", legacyPath, errStat)
+		}
+		if _, errStat := os.Stat(jsonPath); errStat != nil {
+			t.Fatalf("canonical json file %q must remain intact: %v", jsonPath, errStat)
+		}
+
+		if errDel := store.Delete(context.Background(), "123"); errDel != nil {
+			t.Fatalf("second Delete(123) error = %v", errDel)
+		}
+		if _, errStat := os.Stat(jsonPath); !os.IsNotExist(errStat) {
+			t.Fatalf("canonical json file %q should be deleted on fallback, stat err = %v", jsonPath, errStat)
+		}
+	})
+
+	t.Run("absolute bare id save and delete are symmetric", func(t *testing.T) {
+		baseDir := t.TempDir()
+		store := NewFileTokenStore()
+		store.SetBaseDir(baseDir)
+
+		absBareID := filepath.Join(baseDir, "abs-123")
+		record := &cliproxyauth.Auth{
+			ID:       absBareID,
+			Provider: "xiaoyiwork",
+			Metadata: map[string]any{"type": "xiaoyiwork", "access_token": "tok"},
+		}
+		savedPath, errSave := store.Save(context.Background(), record)
+		if errSave != nil {
+			t.Fatalf("Save() error = %v", errSave)
+		}
+		wantPath := absBareID + ".json"
+		if savedPath != wantPath {
+			t.Fatalf("Save() path = %q, want %q", savedPath, wantPath)
+		}
+		if errDel := store.Delete(context.Background(), record.ID); errDel != nil {
+			t.Fatalf("Delete(%q) error = %v", record.ID, errDel)
+		}
+		if _, errStat := os.Stat(wantPath); !os.IsNotExist(errStat) {
+			t.Fatalf("saved absolute json file %q should be deleted, stat err = %v", wantPath, errStat)
+		}
+	})
+}
