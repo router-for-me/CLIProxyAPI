@@ -1137,6 +1137,9 @@ func (m *Manager) recordHomeSessionBinding(result Result) {
 	if isContentHashSessionID(canonicalHint) {
 		canonicalHint = ""
 	}
+	if !result.Success {
+		m.releaseHomeLCPRouteAfterFailure(result)
+	}
 	if primary == "" {
 		// Implicit LCP sessions are tracked directly in MerklePrefixMatcher by OnResult.
 		// Never record content hashes (msg:/derived:/ctx:) as verified Home session bindings,
@@ -1215,5 +1218,40 @@ func providerFromSourceFormat(format sdktranslator.Format) string {
 		return "devin"
 	default:
 		return "openai"
+	}
+}
+
+// releaseHomeLCPRouteAfterFailure drops the LCP route of a failed request when it still points at
+// the credential that failed, so the retry and the next turns can fail over to another credential
+// instead of being pinned to it. Policies that keep the binding (rebind-on never, quota-only for a
+// non-quota error) keep the route as well.
+func (m *Manager) releaseHomeLCPRouteAfterFailure(result Result) {
+	lcpID := sessionMetadataString(result.Options.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey)
+	if lcpID == "" {
+		return
+	}
+	if result.Error != nil && shouldSkipCredentialCooldown(result.Error) {
+		return
+	}
+	m.selectorMu.Lock()
+	selector := m.selector
+	m.selectorMu.Unlock()
+	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
+		if affinity.rebindNeverForModel(sessionAffinityResultModel(result)) || (affinity.rebindOnQuotaOnly && !shouldRebindSessionAffinityOnError(result.Error)) {
+			return
+		}
+	}
+	m.homeSessionAliases.releaseLCPRoute(homeLCPRouteKey(result.Options.Metadata, lcpID), result.AuthID, time.Now())
+}
+
+// releaseLCPRoute removes the LCP route entry key when it is bound to authID.
+func (c *homeSessionAliasCache) releaseLCPRoute(key, authID string, now time.Time) {
+	if c == nil || key == "" || !isRealHomeBoundAuthID(authID) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.groupLocked(key, now); ok && current.authID == authID {
+		c.removeGroupLocked(current)
 	}
 }
