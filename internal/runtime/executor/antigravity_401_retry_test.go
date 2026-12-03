@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -2829,3 +2830,416 @@ func (c *antigravityCloseInspectReadCloser) Close() error {
 	}
 	return nil
 }
+
+func TestAntigravity401PreFirstByteForceRefreshRetryOnce_CountTokens(t *testing.T) {
+	resetAntigravityAICodeCaches()
+	t.Cleanup(resetAntigravityAICodeCaches)
+
+	var oauthCalls atomic.Int32
+	var upstreamCalls atomic.Int32
+	var seenAuthHeaders []string
+	var mu sync.Mutex
+
+	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://oauth2.googleapis.com/token":
+			oauthCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"fresh-token-count","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+			}, nil
+		case "https://ag-401-count.test/v1internal:countTokens":
+			n := upstreamCalls.Add(1)
+			mu.Lock()
+			seenAuthHeaders = append(seenAuthHeaders, req.Header.Get("Authorization"))
+			mu.Unlock()
+			if n == 1 {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"totalTokens":42}`)),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+			return nil, nil
+		}
+	})
+
+	exec := NewAntigravityExecutor(&config.Config{})
+	auth := newAntigravity401TestAuth("auth-401-count", "https://ag-401-count.test", "stale-token-count", "rt-401-count")
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+	payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+
+	resp, errCount := exec.CountTokens(ctx, auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-carbon-high",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	})
+	if errCount != nil {
+		t.Fatalf("CountTokens() error = %v, want recovery after 401 force refresh", errCount)
+	}
+	if got := ojson.GetBytes(resp.Payload, "totalTokens").Int(); got != 42 {
+		t.Fatalf("totalTokens = %d, want 42 (payload=%s)", got, resp.Payload)
+	}
+	if oauthCalls.Load() != 1 {
+		t.Fatalf("oauthCalls = %d, want 1", oauthCalls.Load())
+	}
+	if upstreamCalls.Load() != 2 {
+		t.Fatalf("upstreamCalls = %d, want 2", upstreamCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenAuthHeaders) != 2 || seenAuthHeaders[0] != "Bearer stale-token-count" || seenAuthHeaders[1] != "Bearer fresh-token-count" {
+		t.Fatalf("seenAuthHeaders = %v, want [Bearer stale-token-count Bearer fresh-token-count]", seenAuthHeaders)
+	}
+}
+
+func TestAntigravity401CountTokens_RetryFailureAndAnnotations(t *testing.T) {
+	resetAntigravityAICodeCaches()
+	t.Cleanup(resetAntigravityAICodeCaches)
+
+	t.Run("repeated 401 after refresh retry annotates unauthorizedRefreshAttempted and avoids duplicate Manager refresh", func(t *testing.T) {
+		var oauthCalls atomic.Int32
+		var upstreamCalls atomic.Int32
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				oauthCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"refreshed-still-401","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://ag-401-count-fail.test/v1internal:countTokens":
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"invalid credentials","status":"UNAUTHENTICATED"}}`)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		mgr := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+		mgr.RegisterExecutor(NewAntigravityExecutor(&config.Config{}))
+		auth := newAntigravity401TestAuth("auth-401-count-fail", "https://ag-401-count-fail.test", "stale-tok-fail", "rt-count-fail")
+		if _, errReg := mgr.Register(context.Background(), auth); errReg != nil {
+			t.Fatalf("Register: %v", errReg)
+		}
+		registerAntigravityTestModels(t, auth.ID, "gemini-4-carbon-high")
+
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+		_, errCount := mgr.ExecuteCount(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+			Model:   "gemini-4-carbon-high",
+			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
+		if errCount == nil {
+			t.Fatal("expected 401 error after retry failure")
+		}
+		if oauthCalls.Load() != 1 {
+			t.Fatalf("oauthCalls = %d, want 1", oauthCalls.Load())
+		}
+		if upstreamCalls.Load() != 2 {
+			t.Fatalf("upstreamCalls = %d, want 2", upstreamCalls.Load())
+		}
+		var attempted interface{ IsUnauthorizedRefreshAttempted() bool }
+		if !errors.As(errCount, &attempted) || !attempted.IsUnauthorizedRefreshAttempted() {
+			t.Fatalf("expected IsUnauthorizedRefreshAttempted()=true, got %T %v", errCount, errCount)
+		}
+	})
+
+	t.Run("unclassified 401 skips refresh, annotates unclassifiedUnauthorized, and preserves healthy auth in Manager", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			contentType string
+			body        string
+		}{
+			{name: "malformed_json", contentType: "application/json", body: `{"error":`},
+			{name: "oversize_401_body", contentType: "text/plain", body: strings.Repeat("x", antigravity401MaxErrorBodyBytes+32)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var oauthCalls atomic.Int32
+				var upstreamCalls atomic.Int32
+
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() == "https://oauth2.googleapis.com/token" {
+						oauthCalls.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"must-not-mint","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+						}, nil
+					}
+					upstreamCalls.Add(1)
+					return &http.Response{
+						StatusCode:    http.StatusUnauthorized,
+						ContentLength: int64(len(tc.body)),
+						Header:        http.Header{"Content-Type": []string{tc.contentType}},
+						Body:          io.NopCloser(strings.NewReader(tc.body)),
+					}, nil
+				})
+
+				mgr := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+				mgr.RegisterExecutor(NewAntigravityExecutor(&config.Config{}))
+				auth := newAntigravity401TestAuth("auth-401-count-unclass-"+tc.name, "https://ag-401-count-unclass.test", "valid-tok", "rt-unclass-"+tc.name)
+				if _, errReg := mgr.Register(context.Background(), auth); errReg != nil {
+					t.Fatalf("Register: %v", errReg)
+				}
+				registerAntigravityTestModels(t, auth.ID, "gemini-4-carbon-high")
+
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+				_, errCount := mgr.ExecuteCount(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+					Model:   "gemini-4-carbon-high",
+					Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+				}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
+				if errCount == nil {
+					t.Fatal("expected 401 error")
+				}
+				if oauthCalls.Load() != 0 {
+					t.Fatalf("oauthCalls = %d, want 0", oauthCalls.Load())
+				}
+				if upstreamCalls.Load() != 1 {
+					t.Fatalf("upstreamCalls = %d, want 1", upstreamCalls.Load())
+				}
+				var sErr statusErr
+				if !errors.As(errCount, &sErr) || !sErr.unclassifiedUnauthorized {
+					t.Fatalf("expected unclassifiedUnauthorized error, got %T %v", errCount, errCount)
+				}
+				if sErr.IsUnauthorizedRefreshAttempted() {
+					t.Fatal("expected unauthorizedRefreshAttempted=false")
+				}
+				stored, ok := mgr.GetByID(auth.ID)
+				if !ok || stored == nil {
+					t.Fatal("auth missing from manager")
+				}
+				if stored.Unavailable {
+					t.Fatal("stored.Unavailable = true, want false")
+				}
+				if stored.RejectedAccessToken != "" {
+					t.Fatalf("stored.RejectedAccessToken = %q, want empty", stored.RejectedAccessToken)
+				}
+			})
+		}
+	})
+
+	t.Run("non-refreshable 401 policy error skips refresh", func(t *testing.T) {
+		var oauthCalls atomic.Int32
+		var upstreamCalls atomic.Int32
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				oauthCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"must-not-mint","expires_in":3600}`)),
+				}, nil
+			}
+			upstreamCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"API key not valid.","status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}`)),
+			}, nil
+		})
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newAntigravity401TestAuth("auth-401-count-policy", "https://ag-401-count-policy.test", "stale-tok-policy", "rt-policy")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+		_, errCount := exec.CountTokens(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-4-carbon-high",
+			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		if errCount == nil {
+			t.Fatal("expected 401 policy error")
+		}
+		if oauthCalls.Load() != 0 {
+			t.Fatalf("oauthCalls = %d, want 0", oauthCalls.Load())
+		}
+		if upstreamCalls.Load() != 1 {
+			t.Fatalf("upstreamCalls = %d, want 1", upstreamCalls.Load())
+		}
+		var sErr statusErr
+		if !errors.As(errCount, &sErr) || sErr.IsUnauthorizedRefreshAttempted() {
+			t.Fatalf("expected statusErr without unauthorizedRefreshAttempted, got %T %v", errCount, errCount)
+		}
+	})
+
+	t.Run("terminal OAuth refresh failure replaces upstream 401", func(t *testing.T) {
+		var oauthCalls atomic.Int32
+		var upstreamCalls atomic.Int32
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				oauthCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`)),
+				}, nil
+			case "https://ag-401-count-revoked.test/v1internal:countTokens":
+				upstreamCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"expired token","status":"UNAUTHENTICATED"}}`)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newAntigravity401TestAuth("auth-401-count-revoked", "https://ag-401-count-revoked.test", "stale-tok-revoked", "rt-revoked")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+		_, errCount := exec.CountTokens(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-4-carbon-high",
+			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		if errCount == nil {
+			t.Fatal("expected terminal refresh error")
+		}
+		if _, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](errCount); !terminal {
+			t.Fatalf("expected TerminalOAuthGrantError, got %T: %v", errCount, errCount)
+		}
+		if oauthCalls.Load() != 1 || upstreamCalls.Load() != 1 {
+			t.Fatalf("oauthCalls=%d upstreamCalls=%d, want 1 and 1", oauthCalls.Load(), upstreamCalls.Load())
+		}
+	})
+
+	t.Run("read error blocked on 401 annotates unclassifiedUnauthorized", func(t *testing.T) {
+		var oauthCalls atomic.Int32
+		var upstreamCalls atomic.Int32
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				oauthCalls.Add(1)
+				return nil, errors.New("unexpected oauth refresh")
+			}
+			upstreamCalls.Add(1)
+			partial := `{"error":{"code":401,"message":"billing disabled","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED"}]}}`
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body: &partialErrReadCloser{
+					data: []byte(partial),
+					err:  io.ErrUnexpectedEOF,
+				},
+			}, nil
+		})
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newAntigravity401TestAuth("auth-401-count-readerr", "https://ag-401-count-readerr.test", "stale-tok-readerr", "rt-readerr")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+		_, errCount := exec.CountTokens(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-4-carbon-high",
+			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		if errCount == nil {
+			t.Fatal("expected 401 error on blocked read failure")
+		}
+		if oauthCalls.Load() != 0 || upstreamCalls.Load() != 1 {
+			t.Fatalf("oauthCalls=%d upstreamCalls=%d, want 0 and 1", oauthCalls.Load(), upstreamCalls.Load())
+		}
+		var sErr statusErr
+		if !errors.As(errCount, &sErr) || sErr.StatusCode() != http.StatusUnauthorized || !sErr.IsUnclassifiedUnauthorized() {
+			t.Fatalf("expected statusErr 401 with unclassifiedUnauthorized=true, got %#v", errCount)
+		}
+	})
+
+	t.Run("HTTP 200 in-band 401 after 401 retry propagates unauthorizedRefreshAttempted", func(t *testing.T) {
+		var oauthCalls atomic.Int32
+		var upstreamCalls atomic.Int32
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				oauthCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"fresh-inband-401","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://ag-401-count-inband.test/v1internal:countTokens":
+				if upstreamCalls.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"expired token","status":"UNAUTHENTICATED"}}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"still unauthorized","status":"UNAUTHENTICATED"}}`)),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL.String())
+				return nil, nil
+			}
+		})
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newAntigravity401TestAuth("auth-401-count-inband", "https://ag-401-count-inband.test", "stale-tok-inband", "rt-inband")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+		_, errCount := exec.CountTokens(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-4-carbon-high",
+			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+		})
+		if errCount == nil {
+			t.Fatal("expected in-band 401 error")
+		}
+		if oauthCalls.Load() != 1 || upstreamCalls.Load() != 2 {
+			t.Fatalf("oauthCalls=%d upstreamCalls=%d, want 1 and 2", oauthCalls.Load(), upstreamCalls.Load())
+		}
+		var attempted interface{ IsUnauthorizedRefreshAttempted() bool }
+		if !errors.As(errCount, &attempted) || !attempted.IsUnauthorizedRefreshAttempted() {
+			t.Fatalf("expected IsUnauthorizedRefreshAttempted()=true, got %T %v", errCount, errCount)
+		}
+	})
+}
+
+type partialErrReadCloser struct {
+	data []byte
+	off  int
+	err  error
+}
+
+func (r *partialErrReadCloser) Read(p []byte) (int, error) {
+	if r.off < len(r.data) {
+		n := copy(p, r.data[r.off:])
+		r.off += n
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *partialErrReadCloser) Close() error { return nil }
