@@ -729,16 +729,19 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if errEnums := helps.NormalizeAntigravityAICodeRequestEnumsDoc(doc); errEnums != nil {
 			return out, statusErr{code: http.StatusBadRequest, msg: errEnums.Error(), requestScoped: true, requestStop: true}
 		}
-	} else if hasV1InternalOnlyThinkingLevel && wantAICode {
-		if !reqOpts.preserveSafetySettings {
-			_ = doc.Delete("request.safety_settings")
-			_ = doc.Delete("safetySettings")
-			_ = doc.Delete("safety_settings")
+	} else {
+		if hasV1InternalOnlyThinkingLevel && wantAICode {
+			if !reqOpts.preserveSafetySettings {
+				_ = doc.Delete("request.safety_settings")
+				_ = doc.Delete("safetySettings")
+				_ = doc.Delete("safety_settings")
+			}
+			// Fold top-level and snake_case aliases into canonical request.* paths
+			// BEFORE FinalizePayloadDoc when rerouting v1alpha-targeted traffic to v1internal.
+			helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
 		}
-		// Fold top-level and snake_case aliases into canonical request.* paths and
-		// normalize numeric-string/lowercase thinkingLevel values to valid ProtoJSON
-		// BEFORE FinalizePayloadDoc when rerouting v1alpha-targeted traffic to v1internal.
-		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
+		// Normalize numeric-string and lowercase thinkingLevel values to valid
+		// ProtoJSON BEFORE FinalizePayloadDoc on all v1internal routes.
 		normalizeAntigravityV1InternalThinkingLevelDoc(doc)
 	}
 	if !isContinuationReq {
@@ -1055,21 +1058,27 @@ func normalizeAntigravityV1InternalThinkingLevelDoc(doc *ojson.Doc) {
 	if doc == nil {
 		return
 	}
-	const path = "request.generationConfig.thinkingConfig.thinkingLevel"
-	val := doc.Get(path)
-	if val.Type != ojson.String {
-		return
-	}
-	trimmed := strings.TrimSpace(val.Str)
-	if trimmed == "" {
-		return
-	}
-	if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
-		_ = doc.Set(path, code)
-		return
-	}
-	if upper := strings.ToUpper(trimmed); val.Str != upper {
-		_ = doc.Set(path, upper)
+	for _, container := range []string{"request.generationConfig", "request.generation_config"} {
+		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+			for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
+				path := container + "." + tcKey + "." + levelKey
+				val := doc.Get(path)
+				if val.Type != ojson.String {
+					continue
+				}
+				trimmed := strings.TrimSpace(val.Str)
+				if trimmed == "" {
+					continue
+				}
+				if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
+					_ = doc.Set(path, code)
+					continue
+				}
+				if upper := strings.ToUpper(trimmed); val.Str != upper {
+					_ = doc.Set(path, upper)
+				}
+			}
+		}
 	}
 }
 
