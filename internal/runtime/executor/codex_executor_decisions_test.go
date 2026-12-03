@@ -72,3 +72,28 @@ func TestCodexDecisionsCapturesUpstreamAttempt(t *testing.T) {
 		t.Fatal("response log is missing upstream status or body")
 	}
 }
+
+func TestCodexDecisionsRejectsUnsupportedSDKOperations(t *testing.T) {
+	ctx, _ := copilotLoggingTestContext(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Error("unsupported Decisions operation reached upstream")
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"answers":[]}`)), Request: r}, nil
+	}))
+	e := NewCodexAutoExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Provider: "codex", Metadata: map[string]any{"access_token": "fixture", "decisions_enabled": true}}
+	req := cliproxyexecutor.Request{Model: "gpt-6-luna", Payload: []byte(`{"model":"gpt-6-luna","input":"test","questions":[{"type":"predicate","name":"urgent"}]}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIDecisions}
+	t.Run("count tokens", func(t *testing.T) {
+		_, err := e.CountTokens(ctx, auth, req, opts)
+		if clienterror.HTTPStatusFromError(err) != http.StatusBadRequest {
+			t.Fatalf("expected a token-count validation error, got %v", err)
+		}
+	})
+	t.Run("response translation", func(t *testing.T) {
+		opts := opts
+		opts.ResponseFormat = translator.FormatOpenAIResponse
+		_, err := e.Execute(ctx, auth, req, opts)
+		if clienterror.HTTPStatusFromError(err) != http.StatusBadRequest {
+			t.Fatalf("expected a response-format validation error, got %v", err)
+		}
+	})
+}

@@ -23,6 +23,9 @@ func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth
 	if opts.Stream {
 		return resp, statusErr{code: http.StatusBadRequest, msg: codexDecisionsStreamingError}
 	}
+	if cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatOpenAIDecisions {
+		return resp, statusErr{code: http.StatusBadRequest, msg: "Decisions requires the Decisions response format"}
+	}
 	model := thinking.ParseSuffix(req.Model).ModelName
 	if !auth.AllowsCodexDecisions(model) {
 		return resp, statusErr{code: http.StatusNotFound, msg: "Codex OAuth credential does not support Decisions for this model"}
@@ -99,10 +102,9 @@ type codexDecisionsError struct{ statusErrWithHeaders }
 func (e codexDecisionsError) SafeResponseHeaders() http.Header { return e.Headers() }
 
 func (e codexDecisionsError) ErrorCode() string {
-	switch e.StatusCode() {
-	case http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+	status := e.StatusCode()
+	if status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusTooManyRequests || (status >= 500 && status < 600) {
 		return cliproxyauth.ErrorCodeCodexDecisionsUnavailable
-	default:
-		return e.statusErr.ErrorCode()
 	}
+	return e.statusErr.ErrorCode()
 }
