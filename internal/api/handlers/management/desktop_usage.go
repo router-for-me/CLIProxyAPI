@@ -284,6 +284,7 @@ func (h *Handler) ShutdownServer(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "shutdown is only allowed from localhost"})
 		return
 	}
+	h.clearPendingHandoff()
 	c.JSON(http.StatusAccepted, gin.H{"status": "shutting down"})
 	// Graceful HTTP shutdown waits for this response to finish.
 	requestServerShutdown()

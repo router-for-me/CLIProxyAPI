@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/lifecycle"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -38,7 +39,10 @@ type Handler struct {
 	usageLookups            []registeredUsageLookup
 	tokenStore              coreauth.Store
 	localPassword           string
+	supervisorMu            sync.RWMutex
 	supervisorPassword      string
+	parentWatcherMu         sync.RWMutex
+	parentWatcher           *lifecycle.ParentWatcher
 	allowRemoteOverride     bool
 	envSecret               string
 	logDir                  string
@@ -318,12 +322,28 @@ func (h *Handler) SetLocalPassword(password string) { h.localPassword = password
 const MinSupervisorPasswordLength = 32
 
 // SetSupervisorPassword configures the desktop supervisor's per-launch password for localhost requests.
-func (h *Handler) SetSupervisorPassword(password string) { h.supervisorPassword = password }
+func (h *Handler) SetSupervisorPassword(password string) {
+	h.supervisorMu.Lock()
+	h.supervisorPassword = password
+	h.supervisorMu.Unlock()
+}
+
+// HasSupervisorPassword reports whether a supervisor password is active.
+func (h *Handler) HasSupervisorPassword() bool {
+	return h.supervisorPasswordValue() != ""
+}
+
+func (h *Handler) supervisorPasswordValue() string {
+	h.supervisorMu.RLock()
+	sp := h.supervisorPassword
+	h.supervisorMu.RUnlock()
+	return sp
+}
 
 // isSupervisor reports a loopback request carrying the supervisor password. It is checked before the IP ban:
 // every local client shares 127.0.0.1, so another process guessing keys must not lock the supervisor out.
 func (h *Handler) isSupervisor(localClient bool, provided string) bool {
-	sp := h.supervisorPassword
+	sp := h.supervisorPasswordValue()
 	return localClient && sp != "" && provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(sp)) == 1
 }
 
@@ -350,15 +370,38 @@ func (h *Handler) SetPostAuthPersistHook(hook coreauth.PostAuthHook) {
 	h.postAuthPersistHook = hook
 }
 
+const managementSupervisorKey = "management_authenticated_as_supervisor"
+
+// SetParentWatcher overrides the parent watcher used by handoff/claim/shutdown (primarily for tests).
+func (h *Handler) SetParentWatcher(watcher *lifecycle.ParentWatcher) {
+	h.parentWatcherMu.Lock()
+	h.parentWatcher = watcher
+	h.parentWatcherMu.Unlock()
+}
+
+func (h *Handler) getParentWatcher() *lifecycle.ParentWatcher {
+	h.parentWatcherMu.RLock()
+	w := h.parentWatcher
+	h.parentWatcherMu.RUnlock()
+	if w != nil {
+		return w
+	}
+	return lifecycle.DefaultParentWatcher()
+}
+
+func setManagementHeaders(c *gin.Context) {
+	c.Header("X-CPA-VERSION", buildinfo.Version)
+	c.Header("X-CPA-COMMIT", buildinfo.Commit)
+	c.Header("X-CPA-BUILD-DATE", buildinfo.BuildDate)
+	c.Header("X-CPA-SUPPORT-PLUGIN", pluginhost.SupportPluginHeaderValue())
+}
+
 // Middleware enforces access control for management endpoints.
 // All requests (local and remote) require a valid management key.
 // Additionally, remote access requires allow-remote-management=true.
 func (h *Handler) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Header("X-CPA-VERSION", buildinfo.Version)
-		c.Header("X-CPA-COMMIT", buildinfo.Commit)
-		c.Header("X-CPA-BUILD-DATE", buildinfo.BuildDate)
-		c.Header("X-CPA-SUPPORT-PLUGIN", pluginhost.SupportPluginHeaderValue())
+		setManagementHeaders(c)
 
 		clientIP := c.ClientIP()
 		localClient := clientIP == "127.0.0.1" || clientIP == "::1"
@@ -377,11 +420,15 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 			provided = c.GetHeader("X-Management-Key")
 		}
 
+		supervisorAuth := h.isSupervisor(localClient, provided)
 		snapshot := h.managementAuthSnapshot()
 		allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
 		if !allowed {
 			c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
 			return
+		}
+		if supervisorAuth {
+			c.Set(managementSupervisorKey, true)
 		}
 		if c.Request.Method != http.MethodOptions {
 			setHeader := func(id string) { c.Header(ServerIDHeader, id) }
@@ -443,7 +490,7 @@ func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP s
 	fail := func() { h.recordFailure(clientIP) }
 	reset := func() { h.clearFailures(clientIP) }
 
-	localKeySet := localClient && (h.localPassword != "" || h.supervisorPassword != "")
+	localKeySet := localClient && (h.localPassword != "" || h.HasSupervisorPassword())
 	if secretHash == "" && envSecret == "" && !localKeySet {
 		return false, http.StatusForbidden, "remote management key not set"
 	}

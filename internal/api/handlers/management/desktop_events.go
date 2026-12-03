@@ -2,9 +2,13 @@ package management
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +25,10 @@ const (
 	desktopEventsPluginName = "desktop-events"
 	// desktopEventBuffer absorbs a burst of parallel requests; a slower reader gets "resync".
 	desktopEventBuffer = 256
+	// SSEReplayBuffer bounds the in-memory replay ring for Last-Event-ID reconnects across supervisor handoffs.
+	SSEReplayBuffer = 1024
+	// sseEpochBytes gives a per-boot random epoch prefix so event IDs never collide across proxy restarts.
+	sseEpochBytes = 8
 	// desktopEventKeepAlive keeps idle connections open through proxies and detects closed readers.
 	desktopEventKeepAlive = 15 * time.Second
 )
@@ -69,27 +77,114 @@ type desktopRequestEvent struct {
 	UserAgent string `json:"user_agent,omitempty"`
 }
 
+type desktopStreamItem struct {
+	id    uint64
+	event desktopRequestEvent
+}
+
 type desktopEventSubscriber struct {
-	events chan desktopRequestEvent
+	events chan desktopStreamItem
 	// overflowed marks dropped events; the reader is told to resync from /usage/windows.
 	overflowed atomic.Bool
 }
 
 type desktopEventHub struct {
 	mu          sync.Mutex
+	epoch       string
+	nextID      uint64
+	ring        []desktopStreamItem
+	ringStart   int
+	ringCount   int
 	subscribers map[*desktopEventSubscriber]struct{}
 }
 
-var desktopEvents = &desktopEventHub{subscribers: map[*desktopEventSubscriber]struct{}{}}
+func newDesktopEventEpoch() string {
+	buf := make([]byte, sseEpochBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(buf)
+}
+
+func newDesktopEventHub(capacity int) *desktopEventHub {
+	if capacity <= 0 {
+		capacity = SSEReplayBuffer
+	}
+	return &desktopEventHub{
+		epoch:       newDesktopEventEpoch(),
+		ring:        make([]desktopStreamItem, capacity),
+		subscribers: map[*desktopEventSubscriber]struct{}{},
+	}
+}
+
+func (hub *desktopEventHub) formatEventID(seq uint64) string {
+	return fmt.Sprintf("%s-%d", hub.epoch, seq)
+}
+
+func (hub *desktopEventHub) parseEventID(raw string) (uint64, bool) {
+	prefix := hub.epoch + "-"
+	if !strings.HasPrefix(raw, prefix) {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(strings.TrimPrefix(raw, prefix), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return seq, true
+}
+
+var desktopEvents = newDesktopEventHub(SSEReplayBuffer)
 
 func registerDesktopEvents() { coreusage.RegisterNamedPlugin(desktopEventsPluginName, desktopEvents) }
 
-func (hub *desktopEventHub) subscribe() (*desktopEventSubscriber, func()) {
-	sub := &desktopEventSubscriber{events: make(chan desktopRequestEvent, desktopEventBuffer)}
+func (hub *desktopEventHub) replayLocked(afterSeq uint64) (replay []desktopStreamItem, currentSeq uint64, needResync bool) {
+	currentSeq = hub.nextID
+	switch {
+	case afterSeq == currentSeq:
+		return nil, currentSeq, false
+	case afterSeq > currentSeq || hub.ringCount == 0:
+		return nil, currentSeq, true
+	default:
+		oldestID := hub.ring[hub.ringStart].id
+		if afterSeq+1 < oldestID {
+			return nil, currentSeq, true
+		}
+		skip := int(afterSeq + 1 - oldestID)
+		replay = make([]desktopStreamItem, 0, hub.ringCount-skip)
+		for i := skip; i < hub.ringCount; i++ {
+			idx := (hub.ringStart + i) % len(hub.ring)
+			replay = append(replay, hub.ring[idx])
+		}
+		return replay, currentSeq, false
+	}
+}
+
+func (hub *desktopEventHub) replayAfter(afterSeq uint64) (replay []desktopStreamItem, currentSeq uint64, needResync bool) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	return hub.replayLocked(afterSeq)
+}
+
+func (hub *desktopEventHub) subscribe(lastEventID uint64, hasLastEventID bool) (*desktopEventSubscriber, []desktopStreamItem, uint64, bool, func()) {
+	sub := &desktopEventSubscriber{events: make(chan desktopStreamItem, desktopEventBuffer)}
 	hub.mu.Lock()
 	hub.subscribers[sub] = struct{}{}
+	currentID := hub.nextID
+	startCursor := currentID
+	var replay []desktopStreamItem
+	needResync := false
+
+	if hasLastEventID {
+		replay, currentID, needResync = hub.replayLocked(lastEventID)
+		if !needResync && len(replay) > 0 {
+			startCursor = lastEventID
+		} else {
+			startCursor = currentID
+		}
+	}
 	hub.mu.Unlock()
-	return sub, func() {
+
+	return sub, replay, startCursor, needResync, func() {
 		hub.mu.Lock()
 		delete(hub.subscribers, sub)
 		hub.mu.Unlock()
@@ -98,15 +193,24 @@ func (hub *desktopEventHub) subscribe() (*desktopEventSubscriber, func()) {
 
 // HandleUsage implements coreusage.Plugin. It never blocks the usage dispatcher.
 func (hub *desktopEventHub) HandleUsage(_ context.Context, record coreusage.Record) {
+	event := desktopEventFromRecord(record)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	if len(hub.subscribers) == 0 {
-		return
+	hub.nextID++
+	item := desktopStreamItem{id: hub.nextID, event: event}
+	if len(hub.ring) > 0 {
+		if hub.ringCount < len(hub.ring) {
+			idx := (hub.ringStart + hub.ringCount) % len(hub.ring)
+			hub.ring[idx] = item
+			hub.ringCount++
+		} else {
+			hub.ring[hub.ringStart] = item
+			hub.ringStart = (hub.ringStart + 1) % len(hub.ring)
+		}
 	}
-	event := desktopEventFromRecord(record)
 	for sub := range hub.subscribers {
 		select {
-		case sub.events <- event:
+		case sub.events <- item:
 		default:
 			sub.overflowed.Store(true)
 		}
@@ -162,8 +266,27 @@ func (h *Handler) DesktopEvents(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "streaming unsupported"})
 		return
 	}
-	sub, unsubscribe := desktopEvents.subscribe()
+
+	rawLastID := strings.TrimSpace(c.GetHeader("Last-Event-ID"))
+	var lastEventID uint64
+	hasLastEventID := false
+	invalidLastID := false
+	if rawLastID != "" {
+		parsed, okID := desktopEvents.parseEventID(rawLastID)
+		if !okID {
+			invalidLastID = true
+		} else {
+			lastEventID = parsed
+			hasLastEventID = true
+		}
+	}
+
+	sub, replay, startCursor, needResync, unsubscribe := desktopEvents.subscribe(lastEventID, hasLastEventID)
 	defer unsubscribe()
+	if invalidLastID {
+		needResync = true
+	}
+
 	// Capacity 1 coalesces quota updates that land before the reader catches up into one "usage" event.
 	updates := make(chan struct{}, 1)
 	if h.authManager != nil {
@@ -179,32 +302,92 @@ func (h *Handler) DesktopEvents(c *gin.Context) {
 	c.Header("Cache-Control", "no-cache")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
-	write := func(event string, data any) bool {
+	write := func(seq *uint64, event string, data any) bool {
 		payload, errJSON := json.Marshal(data)
 		if errJSON != nil {
 			return true
 		}
-		if _, errWrite := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, payload); errWrite != nil {
+		if seq != nil {
+			if _, errWrite := fmt.Fprintf(c.Writer, "id: %s\nevent: %s\ndata: %s\n\n", desktopEvents.formatEventID(*seq), event, payload); errWrite != nil {
+				return false
+			}
+		} else if _, errWrite := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, payload); errWrite != nil {
 			return false
 		}
 		flusher.Flush()
 		return true
 	}
-	if !write("ready", gin.H{}) {
+	if !write(&startCursor, "ready", gin.H{}) {
 		return
+	}
+	lastSentID := startCursor
+	if needResync {
+		if !write(&startCursor, "resync", gin.H{}) {
+			return
+		}
+	} else {
+		for _, item := range replay {
+			id := item.id
+			if !write(&id, "request", item.event) {
+				return
+			}
+			lastSentID = item.id
+		}
+	}
+	recoverOverflow := func() bool {
+		// Drain the live channel and recover from the replay ring so slow readers
+		// never lose events that are still retained in the ring buffer.
+		for {
+			select {
+			case <-sub.events:
+			default:
+				goto drained
+			}
+		}
+	drained:
+		missed, currentSeq, fellBehind := desktopEvents.replayAfter(lastSentID)
+		if fellBehind {
+			lastSentID = currentSeq
+			return write(&currentSeq, "resync", gin.H{})
+		}
+		for _, item := range missed {
+			if item.id <= lastSentID {
+				continue
+			}
+			id := item.id
+			if !write(&id, "request", item.event) {
+				return false
+			}
+			lastSentID = item.id
+		}
+		return true
 	}
 	keepAlive := time.NewTicker(desktopEventKeepAlive)
 	defer keepAlive.Stop()
 	for {
+		if sub.overflowed.Swap(false) && !recoverOverflow() {
+			return
+		}
 		select {
 		case <-c.Request.Context().Done():
 			return
-		case event := <-sub.events:
-			if !write("request", event) {
+		case item := <-sub.events:
+			if item.id <= lastSentID {
+				continue
+			}
+			if sub.overflowed.Swap(false) {
+				if !recoverOverflow() {
+					return
+				}
+				continue
+			}
+			id := item.id
+			if !write(&id, "request", item.event) {
 				return
 			}
+			lastSentID = item.id
 		case <-updates:
-			if !write("usage", gin.H{}) {
+			if !write(nil, "usage", gin.H{}) {
 				return
 			}
 		case <-keepAlive.C:
@@ -212,9 +395,6 @@ func (h *Handler) DesktopEvents(c *gin.Context) {
 				return
 			}
 			flusher.Flush()
-		}
-		if sub.overflowed.Swap(false) && !write("resync", gin.H{}) {
-			return
 		}
 	}
 }

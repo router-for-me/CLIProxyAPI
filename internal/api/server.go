@@ -109,8 +109,6 @@ type Server struct {
 	envManagementSecret bool
 
 	localPassword string
-	// supervisorPassword is the desktop supervisor's per-launch management password.
-	supervisorPassword string
 
 	keepAliveEnabled   bool
 	keepAliveTimeout   time.Duration
@@ -270,7 +268,6 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	if optionState.supervisorPassword != "" {
 		s.mgmt.SetSupervisorPassword(optionState.supervisorPassword)
 	}
-	s.supervisorPassword = optionState.supervisorPassword
 
 	// Home heartbeat gate: when home is enabled, block all endpoints with 503 until the
 	// subscribe-config heartbeat connection is healthy.
@@ -312,7 +309,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 
 // hasRuntimeManagementPassword reports a management password that lives outside config, so config reloads keep routes enabled.
 func (s *Server) hasRuntimeManagementPassword() bool {
-	return s.localPassword != "" || s.supervisorPassword != ""
+	return s.localPassword != "" || (s.mgmt != nil && s.mgmt.HasSupervisorPassword())
 }
 
 func (s *Server) getConfig() *config.Config {

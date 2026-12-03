@@ -46,6 +46,28 @@ counted.
 - `POST /server/shutdown`: replies `202 {"status":"shutting down"}`, then stops
   the proxy as SIGINT does. `403` when the TCP peer or resolved client IP is not
   loopback, even with `allow-remote: true`.
+- `POST /server/handoff`: starts a bounded supervisor handoff lease so the
+  desktop app can restart or update without stopping the proxy. Loopback only
+  and requires the active supervisor password (`403` for remote callers or
+  non-supervisor management keys). Optional JSON body `{"grace_ms":60000}`:
+  omitted or `0` defaults to `60000`; positive values clamp to `[100, 300000]`;
+  malformed JSON or negative `grace_ms` returns `400`; `503` if shutdown already
+  started. The server generates a random 256-bit hex `handoff_token` and suspends
+  `-parent-pid` exit termination for the grace window; if unclaimed when the
+  lease expires, the proxy shuts down gracefully. Replies
+  `200 {"status":"handoff_pending","handoff_token":"…","grace_ms":60000,"expires_at":"…"}`.
+- `POST /server/claim`: completes a pending handoff from the replacement
+  desktop process. Loopback only (`403` otherwise). Authenticates directly with
+  the single-use `handoff_token` in constant time (no management key header
+  required). Body `{"handoff_token":"…","supervisor_password":"<>=32 chars>","parent_pid":12345}`.
+  Returns `400` on invalid JSON, a short or whitespace-bounded `supervisor_password`,
+  or `parent_pid <= 0`; `401` (`"invalid or expired handoff token"`) if no lease
+  is active, the lease expired, or the token does not match; `409` if
+  `parent_pid` cannot be watched (keeping the lease active for retry). On
+  success, atomically consumes the lease, rotates the in-memory supervisor
+  password to `supervisor_password`, cancels the lease expiry timer, re-arms
+  `-parent-pid` monitoring to `parent_pid`, and replies
+  `200 {"status":"claimed","parent_pid":12345}`.
 
 ## Routing
 
@@ -397,7 +419,19 @@ upstream attempt, successful or failed:
   `codex:<thread id>`, with `:agent:<id>` for subagents); omitted when the client sends none.
 - `user_agent`: the client request's User-Agent header, naming the program that sent it
   (e.g. `claude-cli/…`, `codex_cli_rs/…`); omitted when the client sends none.
-- `event: resync`: the reader fell behind; reload `GET /usage/windows`.
+- `event: ready` (with `id: <boot>-<cursor>`): emitted on connect. Each
+  `event: request` carries a per-boot monotonic `id: <boot>-<N>` (where `<boot>`
+  is random per proxy process so restarts never collide) and is kept in an
+  in-memory ring buffer of `1024` events even while no SSE client is connected.
+  Reconnecting with `Last-Event-ID: <boot>-<N>` replays every missed `request`
+  event after `<N>` in order; if `<boot>` differs, `<N>` fell behind the ring,
+  `<N>` is ahead of the proxy, or the header is malformed, the stream emits
+  `event: resync` and advances `id` to the current cursor.
+- `event: resync` (with `id: <boot>-<cursor>`): request events were evicted from
+  the `1024`-event replay ring before this reader caught up (or `Last-Event-ID`
+  did not match this proxy boot); reload `GET /usage/windows` and advance the
+  saved cursor. Live channel bursts within the ring recover directly from the
+  ring buffer without emitting `resync`.
 - `event: usage` (data `{}`): a lookup or live upstream response recorded windows; reload
   `GET /usage/windows`. Updates before the reader catches up share one event.
 - `: keep-alive` comment lines every 15s.

@@ -13,6 +13,8 @@ func (s *Server) registerManagementV8Routes() {
 	const prefix = "/v8/management"
 	s.engine.GET(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.GetOAuthCallbackV8)
 	s.engine.POST(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.PostOAuthCallbackV8)
+	// Claim authenticates with the single-use handoff token rather than the previous supervisor password.
+	s.engine.POST(prefix+"/server/claim", s.managementAvailabilityMiddleware(), s.mgmt.ClaimServer)
 
 	v8 := s.engine.Group(prefix)
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {
@@ -30,6 +32,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/server/server-id", s.mgmt.GetServerID)
 	v8.GET("/server/latest-version", s.mgmt.GetLatestVersion)
 	v8.POST("/server/shutdown", s.mgmt.ShutdownServer)
+	v8.POST("/server/handoff", s.mgmt.HandoffServer)
 	v8.GET("/server/lockouts", s.mgmt.GetLockouts)
 	v8.DELETE("/server/lockouts", s.mgmt.DeleteLockouts)
 	v8.GET("/usage/windows", s.mgmt.GetUsageWindows)
