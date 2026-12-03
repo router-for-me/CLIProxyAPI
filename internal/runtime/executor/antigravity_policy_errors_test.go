@@ -1477,19 +1477,19 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 				t.Fatalf("Register(%s) error = %v", a.ID, errReg)
 			}
 		}
-		_, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+		resp, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
 			Model:   model,
 			Payload: reqPayload,
 		}, cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 		})
-		if errMgr == nil || antigravityStatusCodeFromError(errMgr) != http.StatusPaymentRequired {
-			t.Fatalf("Manager.Execute(402) error = %v, want HTTP 402 terminal stop without sibling failover", errMgr)
+		if errMgr != nil || !strings.Contains(string(resp.Payload), "ok-after-402") {
+			t.Fatalf("Manager.Execute(402 failover) = (%q, %v), want ok-after-402", string(resp.Payload), errMgr)
 		}
 		calls := countingExec.recordedCalls()
-		if len(calls) != 1 || calls[0] != authA.ID {
-			t.Fatalf("Manager.Execute(402) calls = %v, want [%s]", calls, authA.ID)
+		if len(calls) != 2 || calls[0] != authA.ID || calls[1] != authB.ID {
+			t.Fatalf("Manager.Execute(402 failover) calls = %v, want [%s %s]", calls, authA.ID, authB.ID)
 		}
 	})
 
