@@ -28,7 +28,7 @@ type FileStreamingLogWriter struct {
 	// method is the HTTP method.
 	method string
 
-	// timestamp is captured when the streaming log is initialized.
+	// timestamp records when the inbound request was received.
 	timestamp time.Time
 
 	// requestHeaders stores the request headers.
@@ -200,6 +200,15 @@ func (w *FileStreamingLogWriter) WriteAPIResponseErrors(errors []*interfaces.Err
 	}
 	w.apiResponseErrors = append([]*interfaces.ErrorMessage(nil), errors...)
 	return nil
+}
+
+// SetRequestTimestamp overrides the inbound request timestamp recorded in the log header.
+// Zero timestamps are ignored. Must be called before Close.
+func (w *FileStreamingLogWriter) SetRequestTimestamp(timestamp time.Time) {
+	if w == nil || timestamp.IsZero() {
+		return
+	}
+	w.timestamp = timestamp
 }
 
 func (w *FileStreamingLogWriter) SetFirstChunkTimestamp(timestamp time.Time) {
@@ -408,6 +417,9 @@ func (w *NoOpStreamingLogWriter) WriteAPIWebsocketTimeline(_ []byte) error {
 func (w *NoOpStreamingLogWriter) WriteAPIResponseErrors(_ []*interfaces.ErrorMessage) error {
 	return nil
 }
+
+// SetRequestTimestamp is a no-op implementation that ignores the request timestamp.
+func (w *NoOpStreamingLogWriter) SetRequestTimestamp(_ time.Time) {}
 
 func (w *NoOpStreamingLogWriter) SetFirstChunkTimestamp(_ time.Time) {}
 

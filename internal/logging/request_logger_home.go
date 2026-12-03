@@ -82,8 +82,9 @@ func (l *FileRequestLogger) SetHomeEnabled(enabled bool) {
 }
 
 type homeStreamingLogWriter struct {
-	url       string
-	method    string
+	url    string
+	method string
+	// timestamp records when the inbound request was received.
 	timestamp time.Time
 
 	requestHeaders map[string][]string
@@ -105,7 +106,11 @@ type homeStreamingLogWriter struct {
 	firstChunkTS      time.Time
 }
 
-func newHomeStreamingLogWriter(url, method string, headers map[string][]string, body []byte, requestID string) *homeStreamingLogWriter {
+func newHomeStreamingLogWriter(url, method string, headers map[string][]string, body []byte, requestID string, requestTimestamp time.Time) *homeStreamingLogWriter {
+	if requestTimestamp.IsZero() {
+		requestTimestamp = time.Now()
+	}
+
 	requestHeaders := make(map[string][]string, len(headers))
 	for key, values := range headers {
 		headerValues := make([]string, len(values))
@@ -116,7 +121,7 @@ func newHomeStreamingLogWriter(url, method string, headers map[string][]string, 
 	writer := &homeStreamingLogWriter{
 		url:            url,
 		method:         method,
-		timestamp:      time.Now(),
+		timestamp:      requestTimestamp,
 		requestHeaders: requestHeaders,
 		requestBody:    append([]byte(nil), body...),
 		requestID:      strings.TrimSpace(requestID),
@@ -195,6 +200,15 @@ func (w *homeStreamingLogWriter) WriteAPIResponseErrors(errors []*interfaces.Err
 	}
 	w.apiResponseErrors = append([]*interfaces.ErrorMessage(nil), errors...)
 	return nil
+}
+
+// SetRequestTimestamp overrides the inbound request timestamp recorded in the log header.
+// Zero timestamps are ignored. Must be called before Close.
+func (w *homeStreamingLogWriter) SetRequestTimestamp(timestamp time.Time) {
+	if w == nil || timestamp.IsZero() {
+		return
+	}
+	w.timestamp = timestamp
 }
 
 func (w *homeStreamingLogWriter) SetFirstChunkTimestamp(timestamp time.Time) {

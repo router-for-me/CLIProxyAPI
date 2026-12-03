@@ -30,6 +30,28 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+var usageNowFn atomic.Pointer[func() time.Time]
+
+func nowUsage() time.Time {
+	if fn := usageNowFn.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return time.Now()
+}
+
+// SetUsageNowForTest overrides the clock used by UsageReporter timing
+// calculations and returns a restore function. Passing nil restores time.Now.
+func SetUsageNowForTest(fn func() time.Time) func() {
+	var next *func() time.Time
+	if fn != nil {
+		next = &fn
+	}
+	prev := usageNowFn.Swap(next)
+	return func() {
+		usageNowFn.Store(prev)
+	}
+}
+
 type UsageReporter struct {
 	requestID            string
 	traceID              string
@@ -141,7 +163,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		baseURL:         baseURL,
 		model:           model,
 		alias:           strings.TrimSpace(alias),
-		requestedAt:     time.Now(),
+		requestedAt:     nowUsage(),
 		apiKey:          apiKey,
 		accessProvider:  accessProvider,
 		isNativeKey:     isNativeKey,
@@ -180,7 +202,23 @@ func (r *UsageReporter) MarkAdditionalHomeUsage() {
 
 // MarkUpstreamComplete captures the phase latency before a buffered response is processed.
 func (r *UsageReporter) MarkUpstreamComplete() {
-	r.completedAt = time.Now()
+	if r == nil {
+		return
+	}
+	r.ttftMu.Lock()
+	r.completedAt = nowUsage()
+	r.ttftMu.Unlock()
+}
+
+// SetRequestedAt updates the request start timestamp when at is non-zero so
+// latency calculations remain anchored to the true turn start time.
+func (r *UsageReporter) SetRequestedAt(at time.Time) {
+	if r == nil || at.IsZero() {
+		return
+	}
+	r.ttftMu.Lock()
+	r.requestedAt = at
+	r.ttftMu.Unlock()
 }
 
 // SetStream records whether the request was executed in streaming mode.
@@ -522,12 +560,22 @@ func (r *UsageReporter) ObserveResponsePacketOnly(resp *http.Response) {
 }
 
 func (r *UsageReporter) StartResponseTTFT() {
+	r.StartResponseTTFTAt(time.Time{})
+}
+
+// StartResponseTTFTAt anchors the TTFT start timestamp once. Subsequent calls
+// after TTFT has already started or been recorded are ignored. A zero timestamp
+// falls back to the current time.
+func (r *UsageReporter) StartResponseTTFTAt(start time.Time) {
 	if r == nil {
 		return
 	}
 	r.ttftMu.Lock()
 	if !r.ttftSet && r.ttftStart.IsZero() {
-		r.ttftStart = time.Now()
+		if start.IsZero() {
+			start = nowUsage()
+		}
+		r.ttftStart = start
 	}
 	r.ttftMu.Unlock()
 }
@@ -582,15 +630,19 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 
 	r.ttftMu.Lock()
 	defer r.ttftMu.Unlock()
-	if r.ttftSet {
+	if r.ttftSet || r.ttftStart.IsZero() {
 		return
 	}
+	elapsed := nowUsage().Sub(r.ttftStart)
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	if !r.firstPacketSet {
-		r.firstPacketDuration = time.Since(start)
+		r.firstPacketDuration = elapsed
 		r.firstPacketSet = true
 	}
 	if isToken {
-		r.ttft = time.Since(start)
+		r.ttft = elapsed
 		r.ttftSet = true
 		r.ttftStart = time.Time{}
 	}
@@ -611,7 +663,7 @@ func (r *UsageReporter) MarkFirstResponseByte() {
 	if start.IsZero() {
 		return
 	}
-	r.setTTFT(time.Since(start))
+	r.setTTFT(nowUsage().Sub(start))
 }
 
 func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.Detail) (usage.Record, bool) {
@@ -796,7 +848,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ResponseModel:        responseModel,
 		Generate:             usage.GenerateFlag(r.generate),
 		Stream:               r.stream,
-		RequestedAt:          r.requestedAt,
+		RequestedAt:          r.requestedAtTime(),
 		Latency:              r.latency(),
 		TTFT:                 r.ttftDuration(),
 		Failed:               failed,
@@ -848,15 +900,30 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 	return usage.Failure{}
 }
 
+func (r *UsageReporter) requestedAtTime() time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	r.ttftMu.RLock()
+	defer r.ttftMu.RUnlock()
+	return r.requestedAt
+}
+
 func (r *UsageReporter) latency() time.Duration {
-	if r == nil || r.requestedAt.IsZero() {
+	if r == nil {
 		return 0
 	}
+	r.ttftMu.RLock()
+	requestedAt := r.requestedAt
 	completedAt := r.completedAt
-	if completedAt.IsZero() {
-		completedAt = time.Now()
+	r.ttftMu.RUnlock()
+	if requestedAt.IsZero() {
+		return 0
 	}
-	latency := completedAt.Sub(r.requestedAt)
+	if completedAt.IsZero() {
+		completedAt = nowUsage()
+	}
+	latency := completedAt.Sub(requestedAt)
 	if latency < 0 {
 		return 0
 	}
