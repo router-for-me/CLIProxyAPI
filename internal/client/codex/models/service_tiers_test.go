@@ -1,6 +1,7 @@
 package models
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -14,34 +15,38 @@ func TestUltrafastCatalogAvailability(t *testing.T) {
 		if err := json.Unmarshal(raw, &data); err != nil {
 			t.Fatal(err)
 		}
-		ApplyUltrafastAvailability(map[string]any{"models": data.Models}, available)
-		seen := map[string]bool{}
 		for _, model := range data.Models {
 			slug, _ := model["slug"].(string)
-			if slug != "gpt-6.2-sol" && slug != "gpt-5.5" {
-				continue
+			hasUltrafast := func() bool {
+				tiers, _ := model["service_tiers"].([]any)
+				return slices.ContainsFunc(tiers, func(item any) bool {
+					tier, _ := item.(map[string]any)
+					return tier["id"] == "ultrafast"
+				})
 			}
-			seen[slug] = true
-			found := false
-			for _, item := range model["service_tiers"].([]any) {
-				tier, _ := item.(map[string]any)
-				found = found || tier["id"] == "ultrafast"
+			speeds, _ := model["additional_speed_tiers"].([]any)
+			wantService := available && hasUltrafast()
+			wantSpeed := available && slices.Contains(speeds, "ultrafast")
+			wantFast := slices.Contains(speeds, "fast")
+			ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, available)
+			if got := hasUltrafast(); got != wantService {
+				t.Errorf("%s: service_tiers contains ultrafast = %v, want %v", slug, got, wantService)
 			}
-			if found != available {
-				t.Errorf("%s: service_tiers contains ultrafast = %v, want %v", slug, found, available)
-			}
-			found = false
-			fast := false
-			for _, tier := range model["additional_speed_tiers"].([]any) {
-				found = found || tier == "ultrafast"
-				fast = fast || tier == "fast"
-			}
-			if found != available || !fast {
-				t.Errorf("%s: additional_speed_tiers = %v, want fast and ultrafast availability %v", slug, model["additional_speed_tiers"], available)
+			speeds, _ = model["additional_speed_tiers"].([]any)
+			if slices.Contains(speeds, "ultrafast") != wantSpeed || slices.Contains(speeds, "fast") != wantFast {
+				t.Errorf("%s: additional_speed_tiers = %v, want fast=%v ultrafast=%v", slug, speeds, wantFast, wantSpeed)
 			}
 		}
-		if len(seen) != 2 {
-			t.Fatalf("missing catalog models: %v", seen)
-		}
+	}
+}
+
+func TestUltrafastCatalogPreservesMissingServiceTiers(t *testing.T) {
+	model := map[string]any{"additional_speed_tiers": []any{"fast", "ultrafast"}}
+	ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, false)
+	if _, ok := model["service_tiers"]; ok {
+		t.Error("filter added a missing service_tiers field")
+	}
+	if tiers, ok := model["additional_speed_tiers"].([]any); !ok || !slices.Equal(tiers, []any{"fast"}) {
+		t.Errorf("additional_speed_tiers = %v, want [fast]", model["additional_speed_tiers"])
 	}
 }

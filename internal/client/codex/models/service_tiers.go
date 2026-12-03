@@ -9,15 +9,16 @@ func ApplyUltrafastAvailability(response map[string]any, available bool) {
 	}
 	models, _ := response["models"].([]map[string]any)
 	for _, model := range models {
-		tiers, _ := model["service_tiers"].([]any)
-		filtered := make([]any, 0, len(tiers))
-		for _, raw := range tiers {
-			tier, _ := raw.(map[string]any)
-			if tier["id"] != "ultrafast" {
-				filtered = append(filtered, raw)
+		if tiers, ok := model["service_tiers"].([]any); ok {
+			filtered := make([]any, 0, len(tiers))
+			for _, raw := range tiers {
+				tier, _ := raw.(map[string]any)
+				if tier["id"] != "ultrafast" {
+					filtered = append(filtered, raw)
+				}
 			}
+			model["service_tiers"] = filtered
 		}
-		model["service_tiers"] = filtered
 		if speedTiers, ok := model["additional_speed_tiers"].([]any); ok {
 			model["additional_speed_tiers"] = slices.DeleteFunc(slices.Clone(speedTiers), func(tier any) bool {
 				return tier == "ultrafast"

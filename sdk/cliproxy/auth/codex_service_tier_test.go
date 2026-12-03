@@ -53,11 +53,11 @@ func TestUltrafastPrefersProMaxAndFallsBack(t *testing.T) {
 
 func TestUltrafastMixedPrefersCodexWebsocket(t *testing.T) {
 	for _, strategy := range []struct {
-		name     string
-		selector Selector
+		name        string
+		newSelector func() Selector
 	}{
-		{"round-robin", &RoundRobinSelector{}},
-		{"fill-first", &FillFirstSelector{}},
+		{"round-robin", func() Selector { return &RoundRobinSelector{} }},
+		{"fill-first", func() Selector { return &FillFirstSelector{} }},
 	} {
 		t.Run(strategy.name, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -71,7 +71,7 @@ func TestUltrafastMixedPrefersCodexWebsocket(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ctx := core.WithDownstreamWebsocket(context.Background())
-					m := NewManager(nil, strategy.selector, nil)
+					m := NewManager(nil, strategy.newSelector(), nil)
 					m.RegisterExecutor(&schedulerTestExecutor{provider: "codex"})
 					if tc.plugin {
 						m.SetPluginScheduler(&fakePluginScheduler{})
