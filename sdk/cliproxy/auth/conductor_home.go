@@ -1664,11 +1664,15 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	registryRef := registry.GetGlobalRegistry()
 	now := time.Now()
-	// A post-failure credits attempt may only reuse the sole credential already
-	// attempted by this request. Never choose another account after rejection.
-	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
+	refusedAuths := requestRefusedAuthsFromContext(ctx)
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	// When credential ownership is locked (bound request material such as
+	// thoughtSignature/continuation/keepalive, or explicit tracking without
+	// ordinary failover), a post-failure credits attempt may only reuse the
+	// sole credential already attempted by this request.
+	if attempts != nil && !attempts.ordinaryFailoverAllowed() {
 		attemptedID := attempts.soleID()
-		_, refused := requestRefusedAuthsFromContext(ctx)[attemptedID]
+		_, refused := refusedAuths[attemptedID]
 		if attemptedID == "" || refused || (pinnedAuthID != "" && pinnedAuthID != attemptedID) {
 			return nil, nil
 		}
@@ -1697,8 +1701,10 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		return nil, nil
 	}
 	for _, auth := range m.auths {
-		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
-			hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
+		if hasActiveAntigravityCredentialLockout(auth, now) {
+			continue
+		}
+		if _, refused := refusedAuths[auth.ID]; refused {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
@@ -1739,6 +1745,11 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	var unknown []creditsCandidateEntry
 	for _, candidate := range candidates {
 		if !antigravityCreditsAllowsCandidateModel(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
+			continue
+		}
+		if attempts != nil && attempts.ordinaryFailoverAllowed() &&
+			!attempts.hasCreditsEligible(candidate.auth.ID) &&
+			!antigravityCreditsHasActiveBypassableCooldown(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
 			continue
 		}
 		hint, okHint, errHint := GetAntigravityCreditsHintForAuthRequired(ctx, candidate.auth)
@@ -2062,27 +2073,12 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 		return true
 	}
 	switch status {
-	case http.StatusPaymentRequired, http.StatusForbidden:
+	case http.StatusForbidden:
 		return true
 	case http.StatusUnauthorized:
 		return isTerminalUnauthorizedError(err) || isInvalidGrantError(err)
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
-	case http.StatusTooManyRequests:
-		if hasRPC {
-			for _, reason := range rpcErr.ErrorInfoReasons {
-				switch reason {
-				case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
-					return true
-				}
-			}
-			body = rpcErr.Message
-		} else if body == "" {
-			body = extractErrorBody(err)
-		}
-		lower := strings.ToLower(body)
-		return hasAntigravityHardQuotaMessageText(body) ||
-			!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
 	default:
 		return false
 	}
@@ -2687,6 +2683,32 @@ func antigravityCreditsFallbackProvider(provider string, err error, providers []
 	return ""
 }
 
+func isAntigravityCreditsEligibleAttemptError(err error) bool {
+	if err == nil ||
+		isRequestTerminatedError(err) ||
+		isCredentialTerminatedError(err) ||
+		isRequestStopError(err) ||
+		isRequestInvalidError(err) ||
+		IsTerminalAuthError(err) ||
+		isTransientRateLimitError(err) ||
+		isAntigravityTerminalPolicyStopError("antigravity", err) {
+		return false
+	}
+	switch statusCodeFromError(err) {
+	case http.StatusTooManyRequests:
+		retryAfter := retryAfterFromError(err)
+		var cooldownErr *modelCooldownError
+		if errors.As(err, &cooldownErr) && cooldownErr != nil {
+			retryAfter = retryAfterFromError(cooldownErr.Unwrap())
+		}
+		return isAntigravityCreditsQuota429(err, retryAfter)
+	case http.StatusServiceUnavailable:
+		return isAntigravityCreditsCapacity503(err)
+	default:
+		return false
+	}
+}
+
 func shouldAttemptAntigravityCreditsFallback(m *Manager, lastErr error, providers []string) bool {
 	return shouldAttemptAntigravityCreditsFallbackForProvider(m, "", lastErr, providers)
 }
@@ -2961,6 +2983,10 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 				if isCredentialScopedError(errExec) {
 					result.CredentialScope = true
 				}
+				if statusCodeFromError(errExec) == http.StatusPaymentRequired {
+					recordRequestRefusedAuth(ctx, c.auth.ID)
+					result.CredentialScope = true
+				}
 				action, okAction := matchRequestScopedErrorAction(c.auth, errExec, m.requestScopedErrorConfig(creditsCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
 				m.MarkResult(creditsCtx, result)
@@ -3062,6 +3088,9 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 		creditsCtx = syncMetadataSessionToContext(creditsCtx, creditsOpts.Metadata)
 		result, errStream := m.executeStreamWithModelPool(creditsCtx, c.executor, c.auth, c.provider, req, creditsOpts, routeModel, "", models, pooled, aliasResult, routing, true, false)
 		if errStream != nil {
+			if statusCodeFromError(errStream) == http.StatusPaymentRequired {
+				recordRequestRefusedAuth(ctx, c.auth.ID)
+			}
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, c.auth.ID)
 				continue

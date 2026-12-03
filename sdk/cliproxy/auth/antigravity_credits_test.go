@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -277,7 +276,7 @@ func TestIsAuthBlockedForModel_KeepsGeminiBlockedWithoutCreditsBypass(t *testing
 	}
 }
 
-func TestManagerExecuteAndStream_ExpiredNegativeCreditsHintDoesNotBypassModelCooldown(t *testing.T) {
+func TestManagerExecuteAndStream_ExpiredNegativeCreditsHintRecoversDuringModelCooldown(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		name := "execute"
 		if stream {
@@ -339,25 +338,42 @@ func TestManagerExecuteAndStream_ExpiredNegativeCreditsHintDoesNotBypassModelCoo
 				t.Fatalf("executor calls during fresh negative hint = (%d, %d), want (0, 0)", len(executor.executeCreditsRequested), len(executor.streamCreditsRequested))
 			}
 
-			// An expired balance hint does not lift an active model cooldown.
+			// Once the negative hint expires, execution must enter credits fallback even while model cooldown is active.
 			SetAntigravityCreditsHint(authID, AntigravityCreditsHint{
 				Known:     true,
 				Available: false,
 				UpdatedAt: time.Now().Add(-AntigravityCreditsHintRefreshInterval - time.Second),
 			}, registered.RegistrationEpoch)
 
-			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				streamResult, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				if errStream != nil {
+					t.Fatalf("ExecuteStream() after negative hint expiry error = %v", errStream)
+				}
+				var streamed []byte
+				for chunk := range streamResult.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("unexpected stream chunk error: %v", chunk.Err)
+					}
+					streamed = append(streamed, chunk.Payload...)
+				}
+				if string(streamed) != "credits fallback" {
+					t.Fatalf("ExecuteStream() payload = %q, want %q", string(streamed), "credits fallback")
+				}
+				if len(executor.streamCreditsRequested) != 1 || !executor.streamCreditsRequested[0] {
+					t.Fatalf("streamCreditsRequested = %v, want [true]", executor.streamCreditsRequested)
+				}
 			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			}
-			var cooldown *modelCooldownError
-			if !errors.As(errRun, &cooldown) {
-				t.Errorf("error after hint expiry = %v, want model cooldown", errRun)
-			}
-			if len(executor.executeCreditsRequested) != 0 || len(executor.streamCreditsRequested) != 0 {
-				t.Errorf("executor calls after hint expiry = (%d, %d), want none", len(executor.executeCreditsRequested), len(executor.streamCreditsRequested))
+				resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				if errExec != nil {
+					t.Fatalf("Execute() after negative hint expiry error = %v", errExec)
+				}
+				if string(resp.Payload) != "credits fallback" {
+					t.Fatalf("Execute() payload = %q, want %q", string(resp.Payload), "credits fallback")
+				}
+				if len(executor.executeCreditsRequested) != 1 || !executor.executeCreditsRequested[0] {
+					t.Fatalf("executeCreditsRequested = %v, want [true]", executor.executeCreditsRequested)
+				}
 			}
 		})
 	}

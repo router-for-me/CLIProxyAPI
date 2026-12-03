@@ -737,22 +737,22 @@ func TestShouldAttemptAntigravityCreditsFallback_GatesNonQuotaErrors(t *testing.
 			want: true,
 		},
 		{
-			name: "reject_plain_quota_exhausted_429_terminal_policy_stop",
+			name: "allow_plain_quota_exhausted_429",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
-			want: false,
+			want: true,
 		},
 		{
-			name: "reject_resource_exhausted_check_quota_429_terminal_policy_stop",
+			name: "allow_resource_exhausted_check_quota_429",
 			err:  issue7658StatusErr{status: http.StatusTooManyRequests, msg: `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`},
-			want: false,
+			want: true,
 		},
 		{
-			name: "reject_google_quota_exhausted_429_terminal_policy_stop",
+			name: "allow_google_quota_exhausted_429",
 			err: issue7658StatusErr{
 				status: http.StatusTooManyRequests,
 				msg:    `{"error":{"code":429,"message":"You have exhausted your quota.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_google_insufficient_g1_credits_429",
@@ -1266,9 +1266,9 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "reject_plain_quota_exhausted_long_reset_terminal_policy_stop",
+			name: "allow_plain_quota_exhausted_long_reset",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED: Resets in 140h36m"},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_plain_unable_to_check_quota",
@@ -1276,9 +1276,9 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "reject_json_daily_quota_exhausted_message_only_terminal_policy_stop",
+			name: "allow_json_daily_quota_exhausted_message_only",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":429,"message":"daily quota exhausted"}}`},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_json_metadata_note_quota_exhausted",
@@ -1291,13 +1291,13 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "reject_json_structured_rate_limit_exceeded_code_with_quota_exceeded_message",
+			name: "allow_json_structured_rate_limit_exceeded_code_with_long_retry_after",
 			err: issue7658StatusErr{
 				status:     http.StatusTooManyRequests,
 				msg:        `{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded"}}`,
 				retryAfter: &longTenMin,
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_json_quota_code_with_rate_limit_type_despite_quota_message",

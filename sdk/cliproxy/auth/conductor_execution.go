@@ -1074,6 +1074,7 @@ type requestAuthIDSet struct {
 	mu  sync.Mutex
 	ids map[string]struct{}
 
+	creditsEligibleIDs     map[string]struct{}
 	provider               string
 	credential             *Auth
 	antigravityCredentials map[string]*Auth
@@ -1105,6 +1106,45 @@ func (s *requestAuthIDSet) soleID() string {
 		}
 	}
 	return ""
+}
+
+func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowOrdinaryFailover
+}
+
+func (s *requestAuthIDSet) addCreditsEligible(authID string) {
+	if s == nil {
+		return
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.creditsEligibleIDs == nil {
+		s.creditsEligibleIDs = make(map[string]struct{})
+	}
+	s.creditsEligibleIDs[authID] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *requestAuthIDSet) hasCreditsEligible(authID string) bool {
+	if s == nil {
+		return false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.creditsEligibleIDs[authID]
+	return ok
 }
 
 func (s *requestAuthIDSet) hasOtherThan(authID string) bool {
@@ -1144,6 +1184,10 @@ func requestAttemptedAuthsFromContext(ctx context.Context) *requestAuthIDSet {
 
 func recordRequestAttemptedAuth(ctx context.Context, authID string) {
 	requestAttemptedAuthsFromContext(ctx).add(authID)
+}
+
+func recordRequestCreditsEligibleAuth(ctx context.Context, authID string) {
+	requestAttemptedAuthsFromContext(ctx).addCreditsEligible(authID)
 }
 
 func isCredentialTerminateScope(scope string) bool {
@@ -1805,6 +1849,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					recordRequestRefusedAuth(ctx, auth.ID)
 				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					recordRequestRetryRefusedAuth(ctx, auth.ID)
+				}
+				if auth != nil && isAntigravityProvider(provider) && isAntigravityCreditsEligibleAttemptError(errExec) {
+					recordRequestCreditsEligibleAuth(ctx, auth.ID)
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
@@ -2658,6 +2705,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if selection != nil {
 					homeExcludedAuthIDs[auth.ID] = struct{}{}
 				}
+			}
+			if auth != nil && isAntigravityProvider(provider) && isAntigravityCreditsEligibleAttemptError(errStream) {
+				recordRequestCreditsEligibleAuth(ctx, auth.ID)
 			}
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, auth.ID)
