@@ -51,6 +51,7 @@ type PostgresStore struct {
 	cooldownStore      *postgresCooldownStateStore
 	mu                 sync.Mutex
 	persistAuthFn      func(ctx context.Context, relID string, data []byte) error
+	deleteAuthFn       func(ctx context.Context, relID string) (int64, error)
 	refreshSchemaMu    sync.Mutex
 	refreshSchemaReady bool
 	refreshClaims      sync.Map
@@ -247,6 +248,7 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("postgres store: %w", errWeight)
 	}
 
+	origFileName := strings.TrimSpace(auth.FileName)
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -320,8 +322,10 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourcePostgres
 
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+	if fileName := strings.TrimSpace(auth.FileName); fileName == "" {
+		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir, auth.ID)
+	} else if !filepath.IsAbs(fileName) && strings.HasSuffix(strings.ToLower(path), ".json") && !strings.HasSuffix(strings.ToLower(fileName), ".json") {
+		auth.FileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 	}
 
 	relID, err := s.relativeAuthID(path)
@@ -330,6 +334,29 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	}
 	if err = s.upsertAuthRecord(ctx, relID, path); err != nil {
 		return "", err
+	}
+	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
+		remoteDeleted := true
+		if s.db != nil || s.deleteAuthFn != nil {
+			if legacyRelID, errLegacyRel := s.relativeAuthID(legacyPath); errLegacyRel == nil && legacyRelID != "" && legacyRelID != relID {
+				if errDelLegacy := s.deleteAuthRecord(ctx, legacyRelID); errDelLegacy != nil {
+					remoteDeleted = false
+					log.WithError(errDelLegacy).Warnf("postgres store: failed to remove legacy extensionless auth record %s", legacyRelID)
+				}
+			}
+		}
+		if remoteDeleted {
+			_ = os.Remove(legacyPath)
+		}
+	} else if s.db != nil || s.deleteAuthFn != nil {
+		// Clean up a matching DB-only legacy extensionless row when no local mirror file exists.
+		if candPath := cliproxyauth.LegacyExtensionlessCandidatePath(auth, path, s.authDir, origFileName); candPath != "" && !cliproxyauth.AuthFileExistsNotDir(candPath) {
+			if legacyRelID, errLegacyRel := s.relativeAuthID(candPath); errLegacyRel == nil && legacyRelID != "" && legacyRelID != relID {
+				if errDelLegacy := s.deleteMatchingLegacyAuthRecord(ctx, legacyRelID, cliproxyauth.ExpectedAuthProvider(auth)); errDelLegacy != nil {
+					log.WithError(errDelLegacy).Warnf("postgres store: failed to remove legacy extensionless auth record %s", legacyRelID)
+				}
+			}
+		}
 	}
 	return path, nil
 }
@@ -412,22 +439,45 @@ func (s *PostgresStore) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("postgres store: id is empty")
 	}
-	path, err := s.resolveDeletePath(id)
+	exactPath, fallbackJSONPath, err := cliproxyauth.ResolveDeleteAuthPath(id, s.authDir, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("postgres store: %w", err)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err = os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("postgres store: delete auth file: %w", err)
+	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" {
+		if errRemove := os.Remove(exactPath); errRemove != nil && !errors.Is(errRemove, fs.ErrNotExist) {
+			return fmt.Errorf("postgres store: delete auth file: %w", errRemove)
+		}
+		relID, errRel := s.relativeAuthID(exactPath)
+		if errRel != nil {
+			return errRel
+		}
+		return s.deleteAuthRecord(ctx, relID)
 	}
-	relID, err := s.relativeAuthID(path)
-	if err != nil {
-		return err
+
+	exactRelID, errExactRel := s.relativeAuthID(exactPath)
+	if errExactRel != nil {
+		return errExactRel
 	}
-	return s.deleteAuthRecord(ctx, relID)
+	affected, errExactDel := s.deleteAuthRecordAffected(ctx, exactRelID)
+	if errExactDel != nil {
+		return errExactDel
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	if errRemove := os.Remove(fallbackJSONPath); errRemove != nil && !errors.Is(errRemove, fs.ErrNotExist) {
+		return fmt.Errorf("postgres store: delete auth file: %w", errRemove)
+	}
+	fallbackRelID, errFallbackRel := s.relativeAuthID(fallbackJSONPath)
+	if errFallbackRel != nil {
+		return errFallbackRel
+	}
+	return s.deleteAuthRecord(ctx, fallbackRelID)
 }
 
 // PersistAuthFiles stores the provided auth file changes in PostgreSQL.
@@ -613,11 +663,50 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 }
 
 func (s *PostgresStore) deleteAuthRecord(ctx context.Context, relID string) error {
-	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1", s.fullTableName(s.cfg.AuthTable))
+	_, err := s.deleteAuthRecordAffected(ctx, relID)
+	return err
+}
+
+func (s *PostgresStore) deleteMatchingLegacyAuthRecord(ctx context.Context, relID, expectedProvider string) error {
+	if s.deleteAuthFn != nil {
+		_, err := s.deleteAuthFn(ctx, relID)
+		return err
+	}
+	if s.db == nil {
+		return fmt.Errorf("postgres store: database not configured")
+	}
+	expectedProvider = strings.TrimSpace(expectedProvider)
+	if expectedProvider != "" {
+		query := fmt.Sprintf("DELETE FROM %s WHERE id = $1 AND LOWER(COALESCE(content->>'type', '')) = LOWER($2)", s.fullTableName(s.cfg.AuthTable))
+		if _, err := s.db.ExecContext(ctx, query, relID, expectedProvider); err != nil {
+			return fmt.Errorf("postgres store: delete legacy auth record: %w", err)
+		}
+		return nil
+	}
+	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1 AND COALESCE(content->>'type', '') <> ''", s.fullTableName(s.cfg.AuthTable))
 	if _, err := s.db.ExecContext(ctx, query, relID); err != nil {
-		return fmt.Errorf("postgres store: delete auth record: %w", err)
+		return fmt.Errorf("postgres store: delete legacy auth record: %w", err)
 	}
 	return nil
+}
+
+func (s *PostgresStore) deleteAuthRecordAffected(ctx context.Context, relID string) (int64, error) {
+	if s.deleteAuthFn != nil {
+		return s.deleteAuthFn(ctx, relID)
+	}
+	if s.db == nil {
+		return 0, fmt.Errorf("postgres store: database not configured")
+	}
+	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1", s.fullTableName(s.cfg.AuthTable))
+	result, err := s.db.ExecContext(ctx, query, relID)
+	if err != nil {
+		return 0, fmt.Errorf("postgres store: delete auth record: %w", err)
+	}
+	affected, errRows := result.RowsAffected()
+	if errRows != nil {
+		return 0, nil
+	}
+	return affected, nil
 }
 
 func (s *PostgresStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error) {
@@ -630,25 +719,32 @@ func (s *PostgresStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 		}
 	}
 	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
+		fileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 		if filepath.IsAbs(fileName) {
 			return fileName, nil
 		}
 		return filepath.Join(s.authDir, fileName), nil
 	}
-	if auth.ID == "" {
+	id := strings.TrimSpace(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("postgres store: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
-	}
-	return filepath.Join(s.authDir, filepath.FromSlash(auth.ID)), nil
-}
-
-func (s *PostgresStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
+	id = cliproxyauth.EnsureAuthJSONFileName(id)
+	if filepath.IsAbs(id) {
 		return id, nil
 	}
 	return filepath.Join(s.authDir, filepath.FromSlash(id)), nil
+}
+
+func (s *PostgresStore) resolveDeletePath(id string) (string, error) {
+	exactPath, fallbackJSONPath, err := cliproxyauth.ResolveDeleteAuthPath(id, s.authDir, false)
+	if err != nil {
+		return "", fmt.Errorf("postgres store: %w", err)
+	}
+	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" {
+		return exactPath, nil
+	}
+	return fallbackJSONPath, nil
 }
 
 func (s *PostgresStore) relativeAuthID(path string) (string, error) {
