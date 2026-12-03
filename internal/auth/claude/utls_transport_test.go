@@ -50,13 +50,18 @@ func TestUtlsRoundTripperBoundsTLSHandshake(t *testing.T) {
 	}
 }
 
-func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
+// TestClaudeOAuthTLSClientHelloSpecMatchesNative334Capture pins the OAuth
+// control-plane ClientHello of the native Claude Code 2.1.334 build (Bun 1.4.6)
+// sent to api.anthropic.com.
+func TestClaudeOAuthTLSClientHelloSpecMatchesNative334Capture(t *testing.T) {
 	t.Parallel()
 
-	const wantJA3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,29-23-24,0"
-	const wantJA3MD5 = "203503b7023848ab87b9836c336b8e81"
-	wantCipherSuites := []uint16{4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53}
+	const wantJA3 = "771,4865-4866-4867-49199-49195-49200-49196-49191-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,4588-29-23-24,0"
+	const wantJA3MD5 = "5355e3851d76d069ab8a98fdb51cf1b4"
+	wantCipherSuites := []uint16{4865, 4866, 4867, 49199, 49195, 49200, 49196, 49191, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53}
 	wantExtensions := []uint16{0, 23, 65281, 10, 11, 35, 13, 51, 45, 43}
+	wantSignatureAlgorithms := []tls.SignatureScheme{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 2055, 1539, 513}
+	wantKeyShareGroups := []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
 
 	spec := claudeOAuthTLSClientHelloSpec()
 	if !reflect.DeepEqual(spec.CipherSuites, wantCipherSuites) {
@@ -80,9 +85,29 @@ func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
 		t.Fatalf("JA3 MD5 = %s, want %s", got, wantJA3MD5)
 	}
 
+	sigAlgs := spec.Extensions[6].(*tls.SignatureAlgorithmsExtension).SupportedSignatureAlgorithms
+	if !reflect.DeepEqual(sigAlgs, wantSignatureAlgorithms) {
+		t.Fatalf("signature algorithms = %v, want %v", sigAlgs, wantSignatureAlgorithms)
+	}
+
 	record := captureClaudeOAuthClientHello(t)
-	if got := len(record) - 9; got != 245 {
-		t.Fatalf("ClientHello length = %d, want 245", got)
+	if got := len(record) - 9; got != 1473 {
+		t.Fatalf("ClientHello length = %d, want 1473", got)
+	}
+	wire, errFingerprint := (&tls.Fingerprinter{}).FingerprintClientHello(record)
+	if errFingerprint != nil {
+		t.Fatal(errFingerprint)
+	}
+	var keyShareGroups []tls.CurveID
+	for _, extension := range wire.Extensions {
+		if keyShares, ok := extension.(*tls.KeyShareExtension); ok {
+			for _, keyShare := range keyShares.KeyShares {
+				keyShareGroups = append(keyShareGroups, keyShare.Group)
+			}
+		}
+	}
+	if !reflect.DeepEqual(keyShareGroups, wantKeyShareGroups) {
+		t.Fatalf("key share groups on the wire = %v, want %v", keyShareGroups, wantKeyShareGroups)
 	}
 }
 
