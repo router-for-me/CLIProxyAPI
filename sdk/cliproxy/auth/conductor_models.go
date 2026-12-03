@@ -217,7 +217,7 @@ func (a *Auth) allowsModelProtocol(model string, decisions bool) bool {
 
 // AllowsCodexDecisions reports whether this Codex OAuth credential has opted in for the upstream model.
 func (a *Auth) AllowsCodexDecisions(model string) bool {
-	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") || a.AuthKind() != AuthKindOAuth || model != "gpt-6-luna" {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") || a.AuthKind() != AuthKindOAuth || authAttribute(a, AttributeAPIKey) != "" || model != "gpt-6-luna" {
 		return false
 	}
 	enabled, _ := a.Metadata["decisions_enabled"].(bool)

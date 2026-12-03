@@ -30,6 +30,11 @@ func TestCodexDecisionsHTTP(t *testing.T) {
 		{"native", model, coreauth.AuthKindOAuth, true, 200, 200},
 		{"alias", alias, coreauth.AuthKindOAuth, true, 200, 200},
 		{"upstream denial", alias, coreauth.AuthKindOAuth, true, 403, 403},
+		{"upstream missing", alias, coreauth.AuthKindOAuth, true, 404, 404},
+		{"retry hint", alias, coreauth.AuthKindOAuth, true, 429, 429},
+		{"unavailable retry hint", alias, coreauth.AuthKindOAuth, true, 503, 503},
+		{"failover", alias, coreauth.AuthKindOAuth, true, 403, 200},
+		{"siwc", alias, coreauth.AuthKindOAuth, true, 200, 200},
 		{"redirect", alias, coreauth.AuthKindOAuth, true, 307, 307},
 		{"no opt-in", alias, coreauth.AuthKindOAuth, nil, 0, 404},
 		{"disabled", alias, coreauth.AuthKindOAuth, false, 0, 404},
@@ -52,9 +57,28 @@ func TestCodexDecisionsHTTP(t *testing.T) {
 				t.Fatalf("register: %v", err)
 			}
 			t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
+			if tc.name == "failover" {
+				backup := auth.Clone()
+				backup.ID += "-backup"
+				registered, err := m.Register(t.Context(), backup)
+				if err != nil || !s.refreshModelRegistrationForAuth(registered) {
+					t.Fatalf("register backup: %v", err)
+				}
+				t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(backup.ID) })
+			}
+			wantToken := "Bearer test-oauth"
+			if tc.name == "siwc" {
+				auth.Metadata["use_siwc"] = true
+				auth.Metadata["siwc"] = map[string]any{"access_token": "test-siwc"}
+				if _, err := m.Update(t.Context(), auth); err != nil {
+					t.Fatal(err)
+				}
+				wantToken = "Bearer test-siwc"
+			}
 			calls := 0
 			responseCalls := 0
-			m.SetRoundTripperProvider(copilotAccountTransport(func(_ *coreauth.Auth) http.RoundTripper {
+			attempted := make(map[string]bool)
+			m.SetRoundTripperProvider(copilotAccountTransport(func(selected *coreauth.Auth) http.RoundTripper {
 				return copilotCatalogTransport(func(req *http.Request) (*http.Response, error) {
 					if req.URL.String() == "https://chatgpt.com/backend-api/codex/responses" {
 						responseCalls++
@@ -62,8 +86,9 @@ func TestCodexDecisionsHTTP(t *testing.T) {
 						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 					}
 					calls++
-					if req.Method != http.MethodPost || req.URL.String() != "https://api.openai.com/v1/decisions" || req.Header.Get("Authorization") != "Bearer test-oauth" {
-						t.Errorf("unexpected upstream: %s %s (token match: %t)", req.Method, req.URL, req.Header.Get("Authorization") == "Bearer test-oauth")
+					attempted[selected.ID] = true
+					if req.Method != http.MethodPost || req.URL.String() != "https://api.openai.com/v1/decisions" || req.Header.Get("Authorization") != wantToken {
+						t.Errorf("unexpected upstream: %s %s (token match: %t)", req.Method, req.URL, req.Header.Get("Authorization") == wantToken)
 					}
 					body, err := io.ReadAll(req.Body)
 					if err != nil {
@@ -75,11 +100,17 @@ func TestCodexDecisionsHTTP(t *testing.T) {
 					}
 					headers := make(http.Header)
 					response := result
+					if tc.name == "failover" && calls == 2 {
+						return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(response)), Request: req}, nil
+					}
 					if tc.upstreamStatus == 403 {
 						response = `{"error":{"message":"Decisions access denied"}}`
 					}
 					if tc.upstreamStatus == 307 {
 						headers.Set("Location", "https://api.openai.com/v1/responses")
+					}
+					if tc.upstreamStatus == 429 || tc.upstreamStatus == 503 {
+						headers.Set("Retry-After", "37")
 					}
 					return &http.Response{StatusCode: tc.upstreamStatus, Header: headers, Body: io.NopCloser(strings.NewReader(response)), Request: req}, nil
 				})
@@ -92,8 +123,17 @@ func TestCodexDecisionsHTTP(t *testing.T) {
 			if w.Code != tc.want {
 				t.Fatalf("status %d, want %d: %s", w.Code, tc.want, w.Body.String())
 			}
-			if tc.upstreamStatus == 0 && calls != 0 || tc.upstreamStatus != 0 && calls != 1 {
+			wantCalls := 1
+			if tc.upstreamStatus == 0 {
+				wantCalls = 0
+			} else if tc.name == "failover" {
+				wantCalls = 2
+			}
+			if calls != wantCalls {
 				t.Errorf("upstream calls: %d", calls)
+			}
+			if tc.name == "failover" && len(attempted) != 2 {
+				t.Errorf("failover tried %d distinct credentials, want 2", len(attempted))
 			}
 			if tc.want == 200 && w.Body.String() != result {
 				t.Errorf("native body changed: %s", w.Body.String())
@@ -104,7 +144,13 @@ func TestCodexDecisionsHTTP(t *testing.T) {
 			if responseCalls != 0 {
 				t.Fatal("Decisions used the Codex Responses endpoint")
 			}
-			if tc.name == "native" {
+			if (tc.upstreamStatus == 429 || tc.upstreamStatus == 503) && w.Header().Get("Retry-After") != "37" {
+				t.Errorf("Retry-After = %q, want 37", w.Header().Get("Retry-After"))
+			}
+			if w.Header().Get("Location") != "" {
+				t.Error("upstream redirect destination was exposed")
+			}
+			if tc.name == "native" || (tc.upstreamStatus != 0 && tc.want >= 400) {
 				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6-luna","input":"test"}`))
 				req.Header.Set("Authorization", "Bearer test-client")
 				w := httptest.NewRecorder()

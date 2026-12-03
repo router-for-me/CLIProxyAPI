@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -21,7 +22,7 @@ func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth
 	if !auth.AllowsCodexDecisions(model) {
 		return resp, statusErr{code: http.StatusNotFound, msg: "Codex OAuth credential does not support Decisions for this model"}
 	}
-	token, _ := auth.Metadata["access_token"].(string)
+	token, _ := codexCredsForRequest(ctx, auth, opts.Headers)
 	if strings.TrimSpace(token) == "" {
 		return resp, statusErr{code: http.StatusUnauthorized, msg: "Codex OAuth credential has no access token"}
 	}
@@ -59,8 +60,30 @@ func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth
 		return resp, err
 	}
 	if upstream.StatusCode < http.StatusOK || upstream.StatusCode >= http.StatusMultipleChoices {
-		return resp, statusErr{code: upstream.StatusCode, msg: string(body)}
+		status := upstream.StatusCode
+		failure := statusErr{code: status, msg: string(body)}
+		headers := make(http.Header)
+		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+			failure.retryAfter = parseRetryAfterHeader(upstream.Header, time.Now())
+			if failure.retryAfter != nil {
+				headers.Set("Retry-After", upstream.Header.Get("Retry-After"))
+			}
+		}
+		return resp, codexDecisionsError{statusErrWithHeaders{statusErr: failure, headers: headers}}
 	}
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 	return cliproxyexecutor.Response{Payload: body, Headers: upstream.Header.Clone()}, nil
+}
+
+type codexDecisionsError struct{ statusErrWithHeaders }
+
+func (e codexDecisionsError) SafeResponseHeaders() http.Header { return e.Headers() }
+
+func (e codexDecisionsError) ErrorCode() string {
+	switch e.StatusCode() {
+	case http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return cliproxyauth.ErrorCodeCodexDecisionsUnavailable
+	default:
+		return e.statusErr.ErrorCode()
+	}
 }
