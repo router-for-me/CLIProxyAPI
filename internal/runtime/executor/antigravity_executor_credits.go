@@ -1420,8 +1420,10 @@ func parseAntigravityTOSViolation(body []byte) *antigravityTOSViolation {
 
 // parseAntigravityTOSViolationForStatus extracts TOS_VIOLATION appeal metadata
 // for an HTTP 403 response, accepting both full Google RPC 403/PERMISSION_DENIED
-// envelopes and 403 responses whose TOS_VIOLATION appears only in
-// error.details[].reason or response.error.details[].reason.
+// envelopes and 403 responses with a typed google.rpc.ErrorInfo TOS_VIOLATION
+// detail in error.details, response.error.details, or top-level details.
+// Untyped legacy details are ignored so they only stop retries and never alter
+// credential or pool state.
 func parseAntigravityTOSViolationForStatus(statusCode int, body []byte) *antigravityTOSViolation {
 	if statusCode != http.StatusForbidden {
 		return nil
@@ -1430,17 +1432,14 @@ func parseAntigravityTOSViolationForStatus(statusCode int, body []byte) *antigra
 		return violation
 	}
 	var violation *antigravityTOSViolation
-	typed := false
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
-		if info.Reason != "TOS_VIOLATION" || typed {
+		if info.Untyped || info.Reason != "TOS_VIOLATION" || violation != nil {
 			return
 		}
-		// Legacy details prove refusal only; the visitor omits their metadata.
 		violation = &antigravityTOSViolation{
 			AppealURL:     strings.Clone(strings.TrimSpace(info.Metadata.Get("appeal_url").Str)),
 			AppealURLText: strings.Clone(strings.TrimSpace(info.Metadata.Get("appeal_url_link_text").Str)),
 		}
-		typed = !info.Untyped
 	})
 	return violation
 }
@@ -1482,7 +1481,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 	} else if statusCode == http.StatusPaymentRequired {
 		err.credentialScoped = true
 	} else if statusCode == http.StatusForbidden {
-		if violation := parseAntigravityTOSViolation(body); violation != nil {
+		if violation := parseAntigravityTOSViolationForStatus(statusCode, body); violation != nil {
 			err.tosViolation = true
 			err.credentialScoped = true
 			err.requestStop = true
@@ -1499,7 +1498,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 	}
 	if reason, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); reason != "" {
 		if reason == "TOS_VIOLATION" && statusCode == http.StatusForbidden {
-			if violation := parseAntigravityTOSViolation(body); violation != nil {
+			if violation := parseAntigravityTOSViolationForStatus(statusCode, body); violation != nil {
 				err.tosViolation = true
 				err.tosAppealURL = violation.AppealURL
 				err.tosAppealURLText = violation.AppealURLText
@@ -1565,7 +1564,7 @@ func (e *AntigravityExecutor) applyAntigravity429StateWithEvictAll(ctx context.C
 // (tos_violation code + Error.Metadata) through the conductor, since the
 // executor only sees a cloned auth. It is a no-op for non-TOS errors.
 func (e *AntigravityExecutor) applyAntigravityTOSState(cfg *config.Config, auth *cliproxyauth.Auth, body []byte) {
-	violation := parseAntigravityTOSViolation(body)
+	violation := parseAntigravityTOSViolationForStatus(http.StatusForbidden, body)
 	if violation == nil || auth == nil {
 		return
 	}
@@ -1583,7 +1582,7 @@ func (e *AntigravityExecutor) applyAntigravityTOSState(cfg *config.Config, auth 
 // terminal TOS_VIOLATION.
 func (e *AntigravityExecutor) applyAntigravityForbiddenState(cfg *config.Config, auth *cliproxyauth.Auth, body []byte) {
 	closeAntigravityAuthIdleTransports(auth)
-	if parseAntigravityTOSViolation(body) != nil {
+	if parseAntigravityTOSViolationForStatus(http.StatusForbidden, body) != nil {
 		e.applyAntigravityTOSState(cfg, auth, body)
 	}
 }
