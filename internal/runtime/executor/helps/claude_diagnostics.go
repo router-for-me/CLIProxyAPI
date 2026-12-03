@@ -74,6 +74,8 @@ type ClaudeContinuityContext struct {
 	PreviousMessageID string
 	PreviousRequestID string
 	PromptID          string
+	PromptIndex       int
+	TurnIndex         int
 	// PinnedDate is the calendar date this session was first seen on. The
 	// cloaked currentDate reminder reuses it so the reminder text stays
 	// byte-stable within a session even when the local date flips mid-session.
@@ -123,6 +125,9 @@ type claudeDiagnosticsEntry struct {
 	previousMessageID string
 	previousRequestID string
 	promptID          string
+	promptIndex       int
+	turnIndex         int
+	hasPrompt         bool
 	pinnedDate        string
 	minimumSequence   uint64
 	committedSequence uint64
@@ -287,10 +292,20 @@ func ClaudeDeterministicPromptID(seed string) string {
 // If explicitPromptID is provided and valid, it is adopted. Otherwise if isNewPromptTurn
 // is true (or if no prompt ID exists), a fresh UUIDv4 is generated.
 func BeginClaudeContinuity(credentialIdentity, sessionID string, isNewPromptTurn bool, explicitPromptID string) (key string, sequence uint64, previousMessageID, previousRequestID, promptID string) {
+	key, sequence, previousMessageID, previousRequestID, promptID, _, _, _ = BeginClaudeContinuityWithCounters(credentialIdentity, sessionID, isNewPromptTurn, explicitPromptID)
+	return key, sequence, previousMessageID, previousRequestID, promptID
+}
+
+// BeginClaudeContinuityWithCounters starts one request generation, computes the
+// first-party cc_prompt_index (0-based per user prompt) and cc_turn_index
+// (1-based within each prompt), and reports whether this continuity generation
+// already has a prior committed response (even when diagnostics filtering
+// omitted previousMessageID and the upstream response lacked a Request-Id).
+func BeginClaudeContinuityWithCounters(credentialIdentity, sessionID string, isNewPromptTurn bool, explicitPromptID string) (key string, sequence uint64, previousMessageID, previousRequestID, promptID string, promptIndex, turnIndex int, hasPriorCommitted bool) {
 	credentialIdentity = strings.TrimSpace(credentialIdentity)
 	sessionID = strings.TrimSpace(sessionID)
 	if credentialIdentity == "" || sessionID == "" {
-		return "", 0, "", "", ""
+		return "", 0, "", "", "", 0, 1, false
 	}
 	digest := sha256.Sum256([]byte(credentialIdentity + "\x00" + sessionID))
 	key = hex.EncodeToString(digest[:])
@@ -314,17 +329,37 @@ func BeginClaudeContinuity(credentialIdentity, sessionID string, isNewPromptTurn
 
 	activePromptID := entry.promptID
 	explicitPromptID = strings.TrimSpace(explicitPromptID)
-	if explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID) {
-		activePromptID = strings.ToLower(explicitPromptID)
+	explicitValid := explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID)
+	startedNewPrompt := false
+	if explicitValid {
+		normalizedExplicit := strings.ToLower(explicitPromptID)
+		startedNewPrompt = entry.hasPrompt && !strings.EqualFold(normalizedExplicit, entry.promptID)
+		activePromptID = normalizedExplicit
 	} else if isNewPromptTurn || activePromptID == "" {
+		startedNewPrompt = entry.hasPrompt
 		activePromptID = uuid.NewString()
 	}
 
+	if !entry.hasPrompt {
+		promptIndex = 0
+		turnIndex = 1
+	} else if startedNewPrompt {
+		promptIndex = entry.promptIndex + 1
+		turnIndex = 1
+	} else {
+		promptIndex = entry.promptIndex
+		turnIndex = entry.turnIndex + 1
+		if turnIndex < 2 {
+			turnIndex = 2
+		}
+	}
+
+	hasPriorCommitted = entry.committedSequence > 0 || entry.hasPrompt || entry.previousMessageID != "" || entry.previousRequestID != ""
 	claudeDiagnosticsState.nextAccess++
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
 	entry.expiresAt = now.Add(claudeDiagnosticsTTL)
 	claudeDiagnosticsState.entries[key] = entry
-	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID
+	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID, promptIndex, turnIndex, hasPriorCommitted
 }
 
 // PinClaudeSessionDate returns the calendar date pinned for a session,
@@ -462,6 +497,28 @@ func BeginClaudeDiagnostics(credentialIdentity, sessionID string) (key string, s
 // It commits the upstream message ID (msg_01...), request ID (req_01...), and prompt ID (cc_prompt_id).
 // A non-empty messageID is required so incomplete/truncated streams do not advance sequence.
 func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID string, promptIDs ...string) {
+	promptID := ""
+	if len(promptIDs) > 0 {
+		promptID = promptIDs[0]
+	}
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, 0, 0, false, true)
+}
+
+// CommitClaudeContinuityWithCounters advances continuity including prompt/turn
+// counters only after a response completes.
+func CommitClaudeContinuityWithCounters(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int) {
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, promptIndex, turnIndex, true, true)
+}
+
+// CommitClaudeContinuityWithOptions advances continuity after a completed
+// response, allowing callers to skip updating diagnostics.previous_message_id
+// when user payload rules touched diagnostics while still advancing billing
+// request/prompt/turn continuity.
+func CommitClaudeContinuityWithOptions(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int, commitCounters, commitMessageID bool) {
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, promptIndex, turnIndex, commitCounters, commitMessageID)
+}
+
+func commitClaudeContinuityInternal(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int, commitCounters, commitMessageID bool) {
 	key = strings.TrimSpace(key)
 	messageID = strings.TrimSpace(messageID)
 	requestID = strings.TrimSpace(requestID)
@@ -477,16 +534,27 @@ func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID st
 		return
 	}
 	claudeDiagnosticsState.nextAccess++
-	entry.previousMessageID = messageID
+	if commitMessageID {
+		entry.previousMessageID = messageID
+	}
 	if requestID != "" && claudeRequestIDPattern.MatchString(requestID) {
 		entry.previousRequestID = requestID
 	} else {
 		entry.previousRequestID = ""
 	}
-	if len(promptIDs) > 0 {
-		if pID := strings.TrimSpace(promptIDs[0]); pID != "" && IsValidClaudePromptID(pID) {
-			entry.promptID = strings.ToLower(pID)
+	if pID := strings.TrimSpace(promptID); pID != "" && IsValidClaudePromptID(pID) {
+		entry.promptID = strings.ToLower(pID)
+	}
+	if commitCounters {
+		if promptIndex < 0 {
+			promptIndex = 0
 		}
+		if turnIndex < 1 {
+			turnIndex = 1
+		}
+		entry.promptIndex = promptIndex
+		entry.turnIndex = turnIndex
+		entry.hasPrompt = true
 	}
 	entry.committedSequence = sequence
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
