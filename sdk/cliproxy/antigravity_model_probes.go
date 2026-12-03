@@ -48,7 +48,7 @@ func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string
 		if ctx.Err() != nil {
 			return
 		}
-		if a == nil || !strings.EqualFold(a.Provider, "antigravity") || isAntigravityAuthDisabled(a) || a.RequiresSignIn || coreauth.HasUnauthorizedAuthFailure(a) || coreauth.HasAntigravityTOSViolation(a) || isAntigravityTokenTerminallySuppressed(a) {
+		if a == nil || !strings.EqualFold(a.Provider, "antigravity") || isAntigravityAuthDisabled(a) || a.RequiresSignIn || coreauth.HasUnauthorizedAuthFailure(a) || coreauth.HasAntigravityTOSViolation(a) || isAntigravityTokenTerminallySuppressed(a) || coreauth.IsLazyAntigravityCatalogAuthExcluded(ctx, a.ID) || !s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(a, model, now) {
 			continue
 		}
 		reg := GlobalModelRegistry()
@@ -71,13 +71,23 @@ func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string
 				continue
 			}
 			a = updated
+			if !s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(a, model, now) {
+				continue
+			}
 		}
 		if shouldSkipAntigravityModelProbe(a, now) {
 			continue
 		}
 		s.executeAntigravityModelRefresh(&antigravityModelRefreshRequest{onDemand: true, ctx: ctx, auth: a, provider: "antigravity", registryEpoch: reg.ClientRegistrationEpoch(a.ID)})
 		if reg.ClientSupportsModel(a.ID, model) {
-			return
+			latest, exists := s.coreManager.GetByID(a.ID)
+			if !exists || latest == nil {
+				continue
+			}
+			checkNow := antigravityNowFunc()
+			if latest.HasValidAccessToken(checkNow) && s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(latest, model, checkNow) {
+				return
+			}
 		}
 	}
 }
