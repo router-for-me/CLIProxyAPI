@@ -1,5 +1,7 @@
 package models
 
+import "slices"
+
 // ApplyUltrafastAvailability updates the catalog for eligible Codex models.
 func ApplyUltrafastAvailability(response map[string]any, available bool) {
 	if available {
@@ -8,7 +10,7 @@ func ApplyUltrafastAvailability(response map[string]any, available bool) {
 	models, _ := response["models"].([]map[string]any)
 	for _, model := range models {
 		tiers, _ := model["service_tiers"].([]any)
-		filtered := make([]any, 0, len(tiers)+1)
+		filtered := make([]any, 0, len(tiers))
 		for _, raw := range tiers {
 			tier, _ := raw.(map[string]any)
 			if tier["id"] != "ultrafast" {
@@ -16,5 +18,10 @@ func ApplyUltrafastAvailability(response map[string]any, available bool) {
 			}
 		}
 		model["service_tiers"] = filtered
+		if speedTiers, ok := model["additional_speed_tiers"].([]any); ok {
+			model["additional_speed_tiers"] = slices.DeleteFunc(slices.Clone(speedTiers), func(tier any) bool {
+				return tier == "ultrafast"
+			})
+		}
 	}
 }
