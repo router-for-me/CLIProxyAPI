@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -107,12 +108,22 @@ func isBuiltInSelector(selector Selector) bool {
 
 type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
+type preferCodexUltrafastContextKey struct{}
+
+func requestsCodexUltrafast(opts cliproxyexecutor.Options) bool {
+	tier := serviceTierFromOptions(opts)
+	if tier == "" {
+		tier = ojson.GetBytesNoCopy(opts.OriginalRequest, "service_tier").String()
+	}
+	return strings.EqualFold(strings.TrimSpace(tier), "ultrafast")
+}
 
 type authSelectionEligibility struct {
-	decisions        bool
-	requiredKind     string
-	credentialPolicy string
-	disallowFreeAuth bool
+	decisions            bool
+	requiredKind         string
+	credentialPolicy     string
+	disallowFreeAuth     bool
+	preferCodexUltrafast bool
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -134,6 +145,7 @@ func credentialPolicyFromContext(ctx context.Context) string {
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibility{decisions: opts.SourceFormat == translator.FormatOpenAIDecisions, disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
 	if ctx != nil {
+		eligibility.preferCodexUltrafast, _ = ctx.Value(preferCodexUltrafastContextKey{}).(bool)
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
 	}
@@ -142,6 +154,9 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if auth == nil {
+		return false
+	}
+	if e.preferCodexUltrafast && !auth.SupportsCodexUltrafast() {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
@@ -2930,6 +2945,12 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
 }
 
 func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	if !m.HomeEnabled() && strings.EqualFold(provider, "codex") && requestsCodexUltrafast(opts) {
+		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
+		if selected, executor, err := m.pickNextLegacy(preferred, provider, model, opts, tried); err == nil {
+			return selected, executor, nil
+		}
+	}
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3293,6 +3314,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 }
 
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if !m.HomeEnabled() && requestsCodexUltrafast(opts) {
+		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
+		if selected, executor, provider, err := m.pickNextMixedLegacy(preferred, providers, model, opts, tried); err == nil {
+			return selected, executor, provider, nil
+		}
+	}
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
