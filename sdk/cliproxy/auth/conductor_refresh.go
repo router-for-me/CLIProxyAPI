@@ -1858,14 +1858,21 @@ func (m *Manager) SetLazyAntigravityCatalogResolver(f func(context.Context, stri
 	m.mu.Unlock()
 }
 
+func (m *Manager) lazyAntigravityCatalogEnabled() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return cfg != nil && !cfg.Home.Enabled && cfg.Antigravity.RefreshMode == "lazy"
+}
+
 // EnsureLazyAntigravityCatalog may discover a cold catalog, but does not grant a route.
 // The caller must resolve the model through the normal registry after it returns.
 func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string) {
 	if m == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
-	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	if cfg == nil || cfg.Home.Enabled || cfg.Antigravity.RefreshMode != "lazy" {
+	if !m.lazyAntigravityCatalogEnabled() {
 		return
 	}
 	m.mu.RLock()
@@ -1876,7 +1883,60 @@ func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string
 	}
 }
 
+// IsAuthAvailableForLazyCatalogDiscovery reports whether auth is currently eligible
+// to serve model without disablement, unauthorized failure, or credential/model-level
+// cooldown or unavailability. Access-token expiry is intentionally ignored because
+// lazy catalog discovery refreshes expired credentials on demand.
+func (m *Manager) IsAuthAvailableForLazyCatalogDiscovery(auth *Auth, model string, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	checkModel := model
+	if m != nil {
+		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, model)); resolved != "" {
+			checkModel = resolved
+		}
+	}
+	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, auth, checkModel, now, true)
+	return !blocked
+}
+
 type lazyCatalogRefreshKey struct{}
+type lazyCatalogExcludedAuthsKey struct{}
+
+func withLazyAntigravityCatalogExcludedAuths(ctx context.Context, excluded map[string]struct{}) context.Context {
+	if ctx == nil || len(excluded) == 0 {
+		return ctx
+	}
+	cloned := make(map[string]struct{}, len(excluded))
+	for id := range excluded {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			cloned[trimmed] = struct{}{}
+		}
+	}
+	if len(cloned) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, lazyCatalogExcludedAuthsKey{}, cloned)
+}
+
+// IsLazyAntigravityCatalogAuthExcluded reports whether authID was already tried or
+// excluded for the current request's lazy catalog discovery pass.
+func IsLazyAntigravityCatalogAuthExcluded(ctx context.Context, authID string) bool {
+	if ctx == nil {
+		return false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	excluded, _ := ctx.Value(lazyCatalogExcludedAuthsKey{}).(map[string]struct{})
+	if len(excluded) == 0 {
+		return false
+	}
+	_, ok := excluded[authID]
+	return ok
+}
 
 // RefreshExpiredAntigravityForDiscovery rechecks the credential after acquiring the regular refresh lock.
 func (m *Manager) RefreshExpiredAntigravityForDiscovery(ctx context.Context, a *Auth) (*Auth, error) {
