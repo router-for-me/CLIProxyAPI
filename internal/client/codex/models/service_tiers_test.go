@@ -1,6 +1,7 @@
 package models
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -43,5 +44,16 @@ func TestUltrafastCatalogAvailability(t *testing.T) {
 		if len(seen) != 2 {
 			t.Fatalf("missing catalog models: %v", seen)
 		}
+	}
+}
+
+func TestUltrafastCatalogPreservesMissingServiceTiers(t *testing.T) {
+	model := map[string]any{"additional_speed_tiers": []any{"fast", "ultrafast"}}
+	ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, false)
+	if _, ok := model["service_tiers"]; ok {
+		t.Error("filter added a missing service_tiers field")
+	}
+	if tiers, ok := model["additional_speed_tiers"].([]any); !ok || !slices.Equal(tiers, []any{"fast"}) {
+		t.Errorf("additional_speed_tiers = %v, want [fast]", model["additional_speed_tiers"])
 	}
 }
