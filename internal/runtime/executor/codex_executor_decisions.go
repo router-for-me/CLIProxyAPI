@@ -17,7 +17,12 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const codexDecisionsStreamingError = "Decisions does not support streaming"
+
 func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if opts.Stream {
+		return resp, statusErr{code: http.StatusBadRequest, msg: codexDecisionsStreamingError}
+	}
 	model := thinking.ParseSuffix(req.Model).ModelName
 	if !auth.AllowsCodexDecisions(model) {
 		return resp, statusErr{code: http.StatusNotFound, msg: "Codex OAuth credential does not support Decisions for this model"}
@@ -34,13 +39,23 @@ func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth
 	if doc.Get("model").String() != model {
 		return resp, statusErr{code: http.StatusBadRequest, msg: "Decisions payload rules cannot change the selected Codex model"}
 	}
+	if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
+		return resp, statusErr{code: http.StatusBadRequest, msg: codexDecisionsStreamingError}
+	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.openai.com/v1/decisions", bytes.NewReader(doc.Bytes()))
+	const url = "https://api.openai.com/v1/decisions"
+	payload := doc.Bytes()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return resp, err
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	httpReq.Header.Set("Content-Type", "application/json")
+	authType, authValue := auth.AccountInfo()
+	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+		URL: url, Method: http.MethodPost, Headers: httpReq.Header.Clone(), Body: payload,
+		Provider: e.Identifier(), AuthID: auth.ID, AuthLabel: auth.Label, AuthType: authType, AuthValue: authValue,
+	})
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, model, auth)
 	defer reporter.TrackFailure(ctx, &err)
@@ -48,6 +63,7 @@ func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	upstream, err := client.Do(httpReq)
 	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
 	defer func() {
@@ -55,8 +71,11 @@ func (e *CodexExecutor) executeDecisions(ctx context.Context, auth *cliproxyauth
 			log.WithError(errClose).Debug("codex decisions: close response body")
 		}
 	}()
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, upstream.StatusCode, upstream.Header.Clone())
 	body, err := io.ReadAll(upstream.Body)
+	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
 	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
 	if upstream.StatusCode < http.StatusOK || upstream.StatusCode >= http.StatusMultipleChoices {
