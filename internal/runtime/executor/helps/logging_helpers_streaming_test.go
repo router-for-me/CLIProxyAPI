@@ -138,6 +138,56 @@ func TestAppendChunkToAttempt_EarlyExitAndCallerSliceImmutability(t *testing.T) 
 			t.Fatalf("second write = %q, want %q", string(writes[1]), "\ndata: {\"ok\":true}")
 		}
 	})
+
+	t.Run("oversized chunk skips combined copy and passes caller slice directly", func(t *testing.T) {
+		attempt := &upstreamAttempt{
+			headersWritten: true,
+			bodyStarted:    true,
+		}
+		oversized := append([]byte("data: "), bytes.Repeat([]byte("A"), maxCoalescedAttemptChunkBytes+64)...)
+
+		var (
+			separators     []string
+			passedDirectly bool
+			writeCount     int
+		)
+		write := func(payload []byte) bool {
+			writeCount++
+			if len(payload) <= 2 {
+				separators = append(separators, string(payload))
+			}
+			if len(payload) == len(oversized) && &payload[0] == &oversized[0] {
+				passedDirectly = true
+			}
+			return true
+		}
+
+		appendChunkToAttempt(attempt, []byte("event: image_generation.partial_image"), write)
+		appendChunkToAttempt(attempt, oversized, write)
+
+		if writeCount != 3 {
+			t.Fatalf("writeCount = %d, want 3 (event + separator + direct oversized slice)", writeCount)
+		}
+		if !passedDirectly {
+			t.Fatal("expected oversized chunk slice to be passed directly without copying")
+		}
+		if len(separators) != 1 || separators[0] != "\n" {
+			t.Fatalf("separators = %q, want [%q]", separators, "\n")
+		}
+		if attempt.prevWasSSEEvent {
+			t.Fatal("prevWasSSEEvent = true after oversized data chunk, want false")
+		}
+
+		// A second oversized data chunk should use double-newline separator and still pass directly.
+		passedDirectly = false
+		appendChunkToAttempt(attempt, oversized, write)
+		if !passedDirectly {
+			t.Fatal("expected second oversized chunk slice to be passed directly without copying")
+		}
+		if len(separators) != 2 || separators[1] != "\n\n" {
+			t.Fatalf("separators = %q, want second separator %q", separators, "\n\n")
+		}
+	})
 }
 
 func TestAppendAPIResponseChunk_FileBodySourceSSEFormattingAndNoTempExplosion(t *testing.T) {
