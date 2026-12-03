@@ -36,6 +36,7 @@ type loadedPlugin struct {
 	name             string
 	priority         int
 	configYAML       []byte
+	configError      string
 	plugin           pluginapi.Plugin
 	registered       bool
 	needsRecovery    bool
@@ -112,6 +113,7 @@ type Host struct {
 	schedulerReloadWaitTimeout time.Duration
 	maxPendingUsageRecords     int
 	snapshot                   atomic.Value
+	configGeneration           atomic.Uint64
 	// loadCleanupDoneHook, set by tests, runs after a late load cleanup dropped its load token.
 	loadCleanupDoneHook func()
 	// usageDrainWaitHook, set by tests, runs when beginUsageReplacement waits for admitted usage calls to drain.
@@ -267,6 +269,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		h.snapshot.Store(emptySnapshot())
 		h.mu.Unlock()
 		h.refreshThinkingProviders(nil)
+		h.configGeneration.Add(1)
 		return
 	}
 
@@ -436,7 +439,8 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			}
 			var okCall bool
 			var lifecycleAccepted bool
-			plugin, okCall, lifecycleAccepted = h.callRegisterWithOutcome(ctx, lp, item)
+			var errRegister error
+			plugin, okCall, lifecycleAccepted, errRegister = h.callRegisterWithOutcome(ctx, lp, item)
 			if !okCall {
 				var recoveredPlugin pluginapi.Plugin
 				var recoveredPriority int
@@ -454,6 +458,9 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 				}
 				if !keepPrev {
 					continue
+				}
+				if errRegister != nil {
+					lp.configError = errRegister.Error()
 				}
 				plugin = recoveredPlugin
 				recordPriority = recoveredPriority
@@ -475,13 +482,14 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			hotReloadLogs = append(hotReloadLogs, hotReloadFields)
 		}
 		record := capabilityRecord{
-			id:       file.ID,
-			path:     file.Path,
-			version:  file.Version,
-			priority: recordPriority,
-			meta:     plugin.Metadata,
-			plugin:   plugin,
-			loaded:   lp,
+			id:          file.ID,
+			path:        file.Path,
+			version:     file.Version,
+			priority:    recordPriority,
+			configError: lp.configError,
+			meta:        plugin.Metadata,
+			plugin:      plugin,
+			loaded:      lp,
 		}
 		h.updateActivePluginRecord(record)
 		if replaced != nil {
@@ -514,6 +522,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			log.Warnf("pluginhost: failed to clean old plugin files: %v", errCleanup)
 		}
 	}
+	h.configGeneration.Add(1)
 }
 
 func (h *Host) registerHostCallbackInstance(pluginID string, instance *hostCallbackInstance) {
@@ -1319,13 +1328,14 @@ func (h *Host) rollbackReplacement(lp *loadedPlugin, item runtimeItemConfig) (ca
 		return capabilityRecord{}, pluginFile{}, false
 	}
 	record := capabilityRecord{
-		id:       lp.id,
-		path:     lp.path,
-		version:  lp.version,
-		priority: item.Priority,
-		meta:     plugin.Metadata,
-		plugin:   plugin,
-		loaded:   lp,
+		id:          lp.id,
+		path:        lp.path,
+		version:     lp.version,
+		priority:    item.Priority,
+		configError: lp.configError,
+		meta:        plugin.Metadata,
+		plugin:      plugin,
+		loaded:      lp,
 	}
 	h.updateActivePluginRecord(record)
 	return record, pluginFile{
@@ -1420,13 +1430,13 @@ func (h *Host) updateActivePluginRecord(record capabilityRecord) {
 }
 
 func (h *Host) callRegister(ctx context.Context, lp *loadedPlugin, item runtimeItemConfig) (pluginapi.Plugin, bool) {
-	plugin, okCall, _ := h.callRegisterWithOutcome(ctx, lp, item)
+	plugin, okCall, _, _ := h.callRegisterWithOutcome(ctx, lp, item)
 	return plugin, okCall
 }
 
-func (h *Host) callRegisterWithOutcome(ctx context.Context, lp *loadedPlugin, item runtimeItemConfig) (pluginapi.Plugin, bool, bool) {
+func (h *Host) callRegisterWithOutcome(ctx context.Context, lp *loadedPlugin, item runtimeItemConfig) (pluginapi.Plugin, bool, bool, error) {
 	if lp == nil {
-		return pluginapi.Plugin{}, false, false
+		return pluginapi.Plugin{}, false, false, nil
 	}
 
 	method := pluginabi.MethodPluginRegister
@@ -1462,14 +1472,15 @@ func (h *Host) callRegisterWithOutcome(ctx context.Context, lp *loadedPlugin, it
 	finishCall()
 	<-callDone
 	if !okCall || errRegister != nil {
-		return pluginapi.Plugin{}, false, lifecycleAccepted
+		return pluginapi.Plugin{}, false, lifecycleAccepted, errRegister
 	}
 	h.mu.Lock()
 	lp.registered = true
 	h.mu.Unlock()
 	if !validPlugin(plugin) {
-		log.Warnf("pluginhost: plugin %s returned invalid metadata or no capabilities", lp.id)
-		return pluginapi.Plugin{}, false, true
+		errRegister = fmt.Errorf("plugin %s returned invalid metadata or no capabilities", lp.id)
+		log.Warnf("pluginhost: %v", errRegister)
+		return pluginapi.Plugin{}, false, true, errRegister
 	}
 	plugin.Metadata = clonePluginMetadata(plugin.Metadata)
 	h.mu.Lock()
@@ -1479,10 +1490,11 @@ func (h *Host) callRegisterWithOutcome(ctx context.Context, lp *loadedPlugin, it
 	}
 	lp.priority = item.Priority
 	lp.configYAML = bytes.Clone(item.ConfigYAML)
+	lp.configError = ""
 	lp.plugin = plugin
 	lp.needsRecovery = false
 	h.mu.Unlock()
-	return plugin, true, true
+	return plugin, true, true, nil
 }
 
 func (h *Host) previousRegisteredPlugin(lp *loadedPlugin) (pluginapi.Plugin, int, bool) {

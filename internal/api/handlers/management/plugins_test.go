@@ -285,6 +285,55 @@ func TestListPluginsRuntimePriority(t *testing.T) {
 	})
 }
 
+func TestListPluginsConfigError(t *testing.T) {
+	host := pluginhost.New()
+	t.Cleanup(host.ShutdownAll)
+	host.RegisterPluginForTest("sample", pluginapi.Plugin{
+		Metadata: pluginapi.Metadata{
+			Name: "sample", Version: "1.0.0", Author: "test", GitHubRepository: "https://github.com/Cujuju/CLIProxyAPI",
+		},
+		Capabilities: pluginapi.Capabilities{QuotaProvider: &mockQuotaProvider{identifier: "sample"}},
+	})
+	cfg := &config.Config{Plugins: config.PluginsConfig{
+		Enabled: true,
+		Dir:     t.TempDir(),
+		Configs: map[string]config.PluginInstanceConfig{
+			"sample": pluginConfigFromYAML(t, "enabled: true\nstore:\n  version: 1.0.0\n"),
+		},
+	}}
+	// The pinned version reuses the registered plugin, whose test registration has no RPC client.
+	host.ApplyConfig(context.Background(), cfg)
+	infos := host.RegisteredPlugins()
+	if len(infos) != 1 || infos[0].ConfigError == "" {
+		t.Fatalf("registered plugins = %#v, want the reconfigure error", infos)
+	}
+
+	h := &Handler{cfg: cfg, pluginHost: host}
+	router := gin.New()
+	router.GET("/v8/management/plugins", h.ListPlugins)
+	router.GET("/v0/management/plugins", h.ListPlugins)
+	for _, version := range []string{"v8", "v0"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+version+"/management/plugins", nil))
+		response := ojson.Parse(rec.Body.String())
+		entry := response.Get("plugins.0")
+		if rec.Code != http.StatusOK || entry.Get("id").String() != "sample" {
+			t.Fatalf("%s status=%d body=%s", version, rec.Code, rec.Body.String())
+		}
+		generation := response.Get("config_generation")
+		if want := host.ConfigGeneration(); generation.Exists() != (version == "v8") || (generation.Exists() && generation.Uint() != want) {
+			t.Errorf("%s config_generation = %s, want %d on v8 and omitted on v0", version, generation.Raw, want)
+		}
+		got := entry.Get("config_error")
+		if version == "v8" && got.String() != infos[0].ConfigError {
+			t.Errorf("v8 config_error = %q, want %q", got.String(), infos[0].ConfigError)
+		}
+		if version == "v0" && got.Exists() {
+			t.Errorf("v0 exposed config_error = %s", got.Raw)
+		}
+	}
+}
+
 func TestListPluginsUsesConfiguredStoreVersionWhenFilesCoexist(t *testing.T) {
 	t.Parallel()
 

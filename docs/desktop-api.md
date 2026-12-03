@@ -69,6 +69,20 @@ counted.
   `-parent-pid` monitoring to `parent_pid`, and replies
   `200 {"status":"claimed","parent_pid":12345}`.
 
+## GET /plugins
+
+In v8, a registered plugin's entry includes `config_error` when a reload
+rejects the new configuration or fails and restores the previous one. The
+previous configuration stays in effect. The field contains the raw error
+message and disappears on the next accepted configuration.
+
+The top-level v8 `config_generation` counter advances after the host publishes
+reload outcomes. Read it before writing `plugins.configs.<id>` to `config.yaml`,
+poll `/plugins` until it changes, then read that plugin's `config_error`.
+A reload that read `config.yaml` before your write but finishes after it also
+advances the counter, so a write landing during another reload can be
+acknowledged early; the next reload reports its outcome.
+
 ## Routing
 
 - `routing.strategy: soonest-reset` (aliases `soonestreset`, `sr`): each new

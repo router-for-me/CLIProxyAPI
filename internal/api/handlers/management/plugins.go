@@ -22,6 +22,8 @@ type pluginListResponse struct {
 	PluginsEnabled bool              `json:"plugins_enabled"`
 	PluginsDir     string            `json:"plugins_dir"`
 	Plugins        []pluginListEntry `json:"plugins"`
+
+	ConfigGeneration *uint64 `json:"config_generation,omitempty"`
 }
 
 type pluginListEntry struct {
@@ -30,6 +32,7 @@ type pluginListEntry struct {
 	Configured           bool                           `json:"configured"`
 	Registered           bool                           `json:"registered"`
 	Priority             *int                           `json:"priority,omitempty"`
+	ConfigError          string                         `json:"config_error,omitempty"`
 	Enabled              bool                           `json:"enabled"`
 	EffectiveEnabled     bool                           `json:"effective_enabled"`
 	SupportsOAuth        bool                           `json:"supports_oauth"`
@@ -128,15 +131,21 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		entries[id] = entry
 	}
 	v8Request := isManagementV8PluginsRequest(c)
+	var configGeneration *uint64
 	if host != nil {
+		if v8Request {
+			// Read the generation before the records so it cannot advertise newer outcomes than the listing.
+			configGeneration = new(host.ConfigGeneration())
+		}
 		for _, info := range host.RegisteredPlugins() {
 			entry := entries[info.ID]
 			entry.ID = htmlsanitize.String(info.ID)
 			entry.Registered = true
 			if v8Request {
-				// Expose runtime snapshot priority on v8; the deprecated v0 route keeps its frozen response shape.
+				// Expose runtime snapshot priority and config errors on v8; the deprecated v0 route keeps its frozen response shape.
 				priority := info.Priority
 				entry.Priority = &priority
+				entry.ConfigError = info.ConfigError
 			}
 			entry.SupportsOAuth = info.SupportsOAuth
 			entry.OAuthProvider = htmlsanitize.String(info.OAuthProvider)
@@ -174,6 +183,8 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		PluginsEnabled: pluginsEnabled,
 		PluginsDir:     htmlsanitize.String(pluginsDir),
 		Plugins:        out,
+
+		ConfigGeneration: configGeneration,
 	})
 }
 
