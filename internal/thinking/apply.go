@@ -435,6 +435,16 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		if !hasThinkingConfig(config) && fromFormat != providerFormat {
 			config = extractThinkingConfigDoc(doc, docValid, fromFormat)
 		}
+		// The envelope level is the level the provider will execute. It is read
+		// after the doc lookups because providerFormat's extracted prefix is
+		// request.generationConfig.thinkingConfig for antigravity, which a
+		// translated body already carries while the *source* body it was built
+		// from does not. Without this the shared pass re-derives the level from
+		// an earlier step and a model registered up to "high" clamps "xhigh" to
+		// "high" even though the request asked for xhigh.
+		if envelopePrefix := reasoningEffortConfigPrefix(providerFormat); !hasThinkingConfig(config) && modelInfoResolved && envelopePrefix != "" {
+			config = extractReasoningEffortConfigPrefixFromGetter(doc.Get, envelopePrefix)
+		}
 		if hasThinkingConfig(config) {
 			log.WithFields(log.Fields{
 				"provider": providerKey,
@@ -1197,6 +1207,66 @@ func extractKimiConfigFromGetter(get func(string) ojson.Result) ThinkingConfig {
 	return extractOpenAIConfigFromGetter(get)
 }
 
+// ExtractReasoningEffortConfigPrefix reads the reasoning effort that a provider
+// exposes on a request path instead of in the JSON body.
+//
+// The Antigravity Gemini envelope carries effort as
+// request.generationConfig.thinkingConfig.thinkingLevel while the source of the
+// translated request is still an OpenAI Responses (or Chat Completions) body,
+// whose effort lives at reasoning.effort (reasoning_effort). Without this the
+// shared thinking capability pass cannot see the suffix-carried level, so a
+// model registered with Levels [minimal low medium high] clamps xhigh to high.
+// Only anthropic (Claude) Antigravity models route through this extraction:
+// the provider's Gemini models are user-defined in configuration and keep
+// their own handling.
+//
+// The result is a plain level config so the caller can keep the normal
+// validation and clamping. Empty means the envelope carries no level.
+func ExtractReasoningEffortConfigPrefix(body []byte, prefix string) ThinkingConfig {
+	if len(body) == 0 || !ojson.ValidBytes(body) {
+		return ThinkingConfig{}
+	}
+	return extractReasoningEffortConfigPrefixFromGetter(func(path string) ojson.Result {
+		return ojson.GetBytesNoCopy(body, path)
+	}, prefix)
+}
+
+// ExtractReasoningEffortConfigPrefixDoc is the doc-form of
+// ExtractReasoningEffortConfigPrefix.
+func ExtractReasoningEffortConfigPrefixDoc(doc *ojson.Doc, prefix string) ThinkingConfig {
+	if doc == nil {
+		return ThinkingConfig{}
+	}
+	return extractReasoningEffortConfigPrefixFromGetter(doc.Get, prefix)
+}
+
+// reasoningEffortConfigPrefix names the provider-path location of a thinking
+// level for providers whose envelope carries it outside the JSON body fields
+// the source format uses. Only Antigravity prefixes its envelope with request.
+func reasoningEffortConfigPrefix(providerFormat string) string {
+	if providerFormat != "antigravity" {
+		return ""
+	}
+	return "request.generationConfig.thinkingConfig"
+}
+func extractReasoningEffortConfigPrefixFromGetter(get func(string) ojson.Result, prefix string) ThinkingConfig {
+	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), ".")
+	if prefix == "" {
+		return ThinkingConfig{}
+	}
+	level := get(prefix + ".thinkingLevel")
+	if !level.Exists() {
+		level = get(prefix + ".thinking_level")
+	}
+	if !level.Exists() || level.Type != ojson.String {
+		return ThinkingConfig{}
+	}
+	value := strings.ToLower(strings.TrimSpace(level.String()))
+	if _, ok := ParseLevelSuffix(value); !ok {
+		return ThinkingConfig{}
+	}
+	return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(value)}
+}
 func extractCodexConfig(body []byte) ThinkingConfig {
 	return extractCodexConfigFromGetter(func(path string) ojson.Result {
 		return ojson.GetBytesNoCopy(body, path)

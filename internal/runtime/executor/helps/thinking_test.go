@@ -2,12 +2,18 @@ package helps_test
 
 import (
 	"context"
+	"net/http"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	helps "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/antigravity"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/gemini"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -206,5 +212,91 @@ func TestApplyRequestThinking_AntigravityClaude55PreservesThinkingLevel(t *testi
 				}
 			})
 		}
+	}
+}
+
+type antigravityEnvelopeExecutor struct {
+	targetFormat string
+	translated   []byte
+}
+
+func (e *antigravityEnvelopeExecutor) Identifier() string { return "antigravity" }
+
+func (e *antigravityEnvelopeExecutor) run(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
+	if e.translated == nil {
+		e.translated = sdktranslator.TranslateRequest(opts.SourceFormat, sdktranslator.FormatAntigravity, req.Model, req.Payload, opts.Stream)
+	}
+	doc := ojson.NewDoc(e.translated)
+	if err := helps.ApplyRequestThinkingDoc(doc, req, opts, opts.SourceFormat.String(), e.targetFormat, e.Identifier()); err != nil {
+		return nil, err
+	}
+	return doc.Bytes(), nil
+}
+
+func (e *antigravityEnvelopeExecutor) Execute(_ context.Context, _ *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	out, err := e.run(req, opts)
+	return cliproxyexecutor.Response{Payload: out}, err
+}
+
+func (e *antigravityEnvelopeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	resp, err := e.Execute(ctx, auth, req, opts)
+	if err != nil {
+		return nil, err
+	}
+	chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+	chunks <- cliproxyexecutor.StreamChunk{Payload: resp.Payload}
+	close(chunks)
+	return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func (*antigravityEnvelopeExecutor) Refresh(_ context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	return auth, nil
+}
+
+func (e *antigravityEnvelopeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return e.Execute(ctx, auth, req, opts)
+}
+
+func (*antigravityEnvelopeExecutor) HttpRequest(context.Context, *cliproxyauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+// A Responses turn addressed to an antigravity Claude model carries its effort at
+// reasoning.effort, while the translated envelope holds it at
+// request.generationConfig.thinkingConfig.thinkingLevel. The model is registered
+// only up to "high", so an xhigh turn must reach upstream as high rather than as
+// an unsupported level the upstream substitutes on its own.
+func TestApplyRequestThinkingDocAntigravityClaudeClampsEnvelopeLevel(t *testing.T) {
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{})
+	executor := &antigravityEnvelopeExecutor{targetFormat: sdktranslator.FormatAntigravity.String()}
+	manager.RegisterExecutor(executor)
+	auth := &cliproxyauth.Auth{ID: "antigravity-claude", Provider: "antigravity"}
+	modelRegistry := registry.GetGlobalRegistry()
+	modelRegistry.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{
+		ID: "claude-sonnet-5-5-high", Type: "anthropic",
+		Thinking: &registry.ThinkingSupport{Levels: []string{"minimal", "low", "medium", "high"}},
+	}})
+	t.Cleanup(func() { modelRegistry.UnregisterClient(auth.ID) })
+	if _, errRegister := manager.Register(t.Context(), auth); errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+	for _, tc := range []struct{ effort, want string }{
+		{"xhigh", "HIGH"},
+		{"medium", "MEDIUM"},
+	} {
+		t.Run(tc.effort, func(t *testing.T) {
+			executor.translated = nil
+			original := []byte("{\"instructions\":\"sys\",\"reasoning\":{\"effort\":\"" + tc.effort + "\"},\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply OK\"}]}]}")
+			req := cliproxyexecutor.Request{Model: "claude-sonnet-5-5-high", Payload: original, Format: sdktranslator.FormatOpenAIResponse}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: original}
+			resp, err := executor.Execute(t.Context(), auth, req, opts)
+			if err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+			if got := ojson.GetBytes(resp.Payload, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != tc.want {
+				t.Fatalf("thinkingLevel = %q, want %q: %s", got, tc.want, resp.Payload)
+			}
+		})
 	}
 }
