@@ -102,6 +102,30 @@ func (h *BaseAPIHandler) getRequestDetails(modelName string) (providers []string
 	return h.getRequestDetailsWithOptions(modelName, false, false)
 }
 
+func (h *BaseAPIHandler) validateDecisionsModel(model string) *interfaces.ErrorMessage {
+	if errMsg := h.validateImageOnlyModel(model, false); errMsg != nil {
+		return errMsg
+	}
+	return h.validateSpeechOnlyModel(model, false)
+}
+
+func (h *BaseAPIHandler) decisionsModelProviders(model, forcedProvider string) ([]string, *interfaces.ErrorMessage) {
+	if errMsg := h.validateDecisionsModel(model); errMsg != nil {
+		return nil, errMsg
+	}
+	if h.AuthManager.HomeEnabled() {
+		return []string{"home"}, nil
+	}
+	if provider := strings.ToLower(strings.TrimSpace(forcedProvider)); provider != "" {
+		// Auth selection checks Decisions support within the forced provider.
+		return []string{provider}, nil
+	}
+	if providers := h.AuthManager.DecisionsProvidersForModel(model); len(providers) != 0 {
+		return providers, nil
+	}
+	return nil, &interfaces.ErrorMessage{StatusCode: http.StatusNotFound, Error: errors.New("no account supports /v1/decisions for the requested model")}
+}
+
 func validateNativeInteractionsExecution(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
 	if forcedProvider == "" || entryProtocol != Interactions {
