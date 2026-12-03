@@ -1425,9 +1425,7 @@ func buildGeminiFunctionResultPart(item ojson.Result) []byte {
 	} else if id := item.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionResponse.id", id.String())
 	}
-	if result := item.Get("result"); result.Exists() {
-		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
-	}
+	translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", item.Get("result"))
 	return partDoc.Bytes()
 }
 
@@ -1476,6 +1474,8 @@ func interactionsNativeGeminiPart(part ojson.Result) []byte {
 	switch {
 	case part.Get("functionCall").IsObject():
 		return translatorcommon.NormalizeGeminiFunctionCallPart(part)
+	case part.Get("functionResponse").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionResponsePart(part)
 	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
 		return []byte(part.Raw)
 	case part.Get("inlineData").Exists():

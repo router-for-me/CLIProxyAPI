@@ -604,39 +604,29 @@ func ContainsJSONRef(value ojson.Result) bool {
 	return found
 }
 
+func isGeminiFunctionResponseObjectPath(path string) bool {
+	return path == "response" || strings.HasSuffix(path, ".response")
+}
+
 // SetGeminiFunctionResponseResult sets the Gemini functionResponse result or response field.
 // If the result contains a JSON Schema or OpenAPI "$ref" property with a string value, it is
-// preserved as opaque JSON text with ojson.SetBytes. This prevents Gemini/Vertex AI from
-// interpreting "$ref" as a reference to a media part in function_response.parts and rejecting
-// the request with HTTP 400.
-// If path points to "functionResponse.response" or "response", a stringified result is placed
-// under the ".result" child object to satisfy Gemini's requirement that "response" is an object.
+// preserved as opaque JSON text. This prevents Gemini/Vertex AI from interpreting "$ref" as a
+// reference to a media part in function_response.parts and rejecting the request with HTTP 400.
+// If path points to "functionResponse.response" or "response", non-object values and stringified
+// "$ref" payloads are placed under the ".result" child key to satisfy Gemini's requirement that
+// "response" is a JSON object (google.protobuf.Struct).
 func SetGeminiFunctionResponseResult(part []byte, path string, result ojson.Result) []byte {
-	if !result.Exists() {
-		part, _ = ojson.SetBytes(part, path, "")
-		return part
-	}
-	if ContainsJSONRef(result) {
-		targetPath := path
-		if strings.HasSuffix(path, "response") {
-			targetPath = path + ".result"
-		}
-		part, _ = ojson.SetBytes(part, targetPath, result.Raw)
-		return part
-	}
-	part, _ = ojson.SetRawBytes(part, path, []byte(result.Raw))
-	return part
+	doc := ojson.NewDoc(part)
+	SetGeminiFunctionResponseResultDoc(doc, path, result)
+	return doc.Bytes()
 }
 
 // SetGeminiFunctionResponseRaw is a convenience wrapper around SetGeminiFunctionResponseResult
 // for raw JSON strings.
 func SetGeminiFunctionResponseRaw(part []byte, path string, rawJSON string) []byte {
-	trimmed := strings.TrimSpace(rawJSON)
-	if trimmed == "" {
-		part, _ = ojson.SetBytes(part, path, "")
-		return part
-	}
-	return SetGeminiFunctionResponseResult(part, path, ojson.Parse(trimmed))
+	doc := ojson.NewDoc(part)
+	SetGeminiFunctionResponseRawDoc(doc, path, rawJSON)
+	return doc.Bytes()
 }
 
 // SetGeminiFunctionResponseResultDoc sets the Gemini functionResponse result or response field on doc.
@@ -644,19 +634,44 @@ func SetGeminiFunctionResponseResultDoc(doc *ojson.Doc, path string, result ojso
 	if doc == nil {
 		return
 	}
+	objectPath := isGeminiFunctionResponseObjectPath(path)
 	if !result.Exists() {
+		if objectPath {
+			_ = doc.SetRaw(path, `{}`)
+			_ = doc.Set(path+".result", "")
+			return
+		}
 		_ = doc.Set(path, "")
 		return
 	}
 	if ContainsJSONRef(result) {
 		targetPath := path
-		if strings.HasSuffix(path, "response") {
+		if objectPath {
+			_ = doc.SetRaw(path, `{}`)
 			targetPath = path + ".result"
 		}
 		_ = doc.Set(targetPath, result.Raw)
 		return
 	}
-	_ = doc.SetRaw(path, result.Raw)
+	raw := strings.TrimSpace(result.Raw)
+	if objectPath && !result.IsObject() {
+		_ = doc.SetRaw(path, `{}`)
+		if raw != "" && ojson.Valid(raw) {
+			_ = doc.SetRaw(path+".result", raw)
+		} else {
+			_ = doc.Set(path+".result", result.String())
+		}
+		return
+	}
+	if objectPath && (raw == "" || !ojson.Valid(raw)) {
+		_ = doc.SetRaw(path, `{}`)
+		return
+	}
+	if raw != "" {
+		_ = doc.SetRaw(path, raw)
+		return
+	}
+	_ = doc.Set(path, result.String())
 }
 
 // SetGeminiFunctionResponseRawDoc is a convenience wrapper around SetGeminiFunctionResponseResultDoc
@@ -667,10 +682,81 @@ func SetGeminiFunctionResponseRawDoc(doc *ojson.Doc, path string, rawJSON string
 	}
 	trimmed := strings.TrimSpace(rawJSON)
 	if trimmed == "" {
+		if isGeminiFunctionResponseObjectPath(path) {
+			_ = doc.SetRaw(path, `{}`)
+			_ = doc.Set(path+".result", "")
+			return
+		}
 		_ = doc.Set(path, "")
 		return
 	}
+	if isGeminiFunctionResponseObjectPath(path) && !ojson.Valid(trimmed) {
+		_ = doc.SetRaw(path, `{}`)
+		_ = doc.Set(path+".result", trimmed)
+		return
+	}
 	SetGeminiFunctionResponseResultDoc(doc, path, ojson.Parse(trimmed))
+}
+
+func collectGeminiFunctionResponseMediaRefs(parts ojson.Result) map[string]struct{} {
+	if !parts.IsArray() {
+		return nil
+	}
+	var refs map[string]struct{}
+	parts.ForEach(func(_, p ojson.Result) bool {
+		for _, containerKey := range [4]string{"inlineData", "inline_data", "fileData", "file_data"} {
+			container := p.Get(containerKey)
+			if !container.IsObject() {
+				continue
+			}
+			for _, nameKey := range [2]string{"displayName", "display_name"} {
+				if name := container.Get(nameKey); name.Type == ojson.String && name.String() != "" {
+					if refs == nil {
+						refs = make(map[string]struct{})
+					}
+					refs[name.String()] = struct{}{}
+				}
+			}
+		}
+		return true
+	})
+	return refs
+}
+
+func containsUnmatchedJSONRef(value ojson.Result, mediaRefs map[string]struct{}) bool {
+	if !value.IsObject() && !value.IsArray() {
+		return false
+	}
+	found := false
+	value.ForEach(func(key, child ojson.Result) bool {
+		if value.IsObject() && key.String() == "$ref" && child.Type == ojson.String {
+			if _, matched := mediaRefs[child.String()]; !matched {
+				found = true
+				return false
+			}
+			return true
+		}
+		if containsUnmatchedJSONRef(child, mediaRefs) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// NormalizeGeminiFunctionResponsePart ensures a native Gemini functionResponse part carries a valid
+// JSON object in functionResponse.response while preserving all other fields on the part, including
+// structured multimodal "$ref" links whose target matches a displayName in functionResponse.parts.
+func NormalizeGeminiFunctionResponsePart(part ojson.Result) []byte {
+	resp := part.Get("functionResponse.response")
+	mediaRefs := collectGeminiFunctionResponseMediaRefs(part.Get("functionResponse.parts"))
+	if resp.IsObject() && ojson.Valid(strings.TrimSpace(resp.Raw)) && !containsUnmatchedJSONRef(resp, mediaRefs) {
+		return []byte(part.Raw)
+	}
+	partDoc := ojson.NewDoc([]byte(part.Raw))
+	SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", resp)
+	return partDoc.Bytes()
 }
 
 // SetGeminiFunctionCallArgsDoc writes a valid JSON object to path on doc for Gemini functionCall.args.
