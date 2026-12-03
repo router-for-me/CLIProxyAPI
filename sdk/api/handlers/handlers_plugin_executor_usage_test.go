@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"runtime"
 	"testing"
 	"time"
@@ -1050,5 +1052,170 @@ func TestHandlerPluginExecutorPublishesAttributionStreamAndFailureExecutorType(t
 	failRecord := plugin.waitRecord(t)
 	if !failRecord.Failed || failRecord.ExecutorType != "plugin:"+targetPluginID {
 		t.Fatalf("failRecord = %+v, want Failed=true ExecutorType=%q", failRecord, "plugin:"+targetPluginID)
+	}
+}
+
+func TestHandlerPluginExecutorStreamDeliverySupportAndPostTerminalCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		emitTerminal bool
+		deliveryErr  error
+		wantFailed   bool
+		wantOutcome  pluginapi.RequestCompletionOutcome
+		wantStatus   int
+	}{
+		{
+			name:         "delivered_early_cancel",
+			emitTerminal: true,
+			deliveryErr:  nil,
+			wantFailed:   false,
+			wantOutcome:  pluginapi.RequestCompletionSucceeded,
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "post_terminal_client_canceled",
+			emitTerminal: true,
+			deliveryErr:  context.Canceled,
+			wantFailed:   false,
+			wantOutcome:  pluginapi.RequestCompletionSucceeded,
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "pre_terminal_client_canceled",
+			emitTerminal: false,
+			deliveryErr:  context.Canceled,
+			wantFailed:   true,
+			wantOutcome:  pluginapi.RequestCompletionCanceled,
+			wantStatus:   0,
+		},
+		{
+			name:         "post_terminal_delivery_write_error",
+			emitTerminal: true,
+			deliveryErr:  io.ErrClosedPipe,
+			wantFailed:   true,
+			wantOutcome:  pluginapi.RequestCompletionFailed,
+			wantStatus:   http.StatusInternalServerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetPluginID := "plugin-stream-delivery-" + tc.name
+			plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
+			registerUsagePluginForTest(t, "test-"+targetPluginID, plugin)
+
+			mockHost := &mockPluginUsageHost{
+				streamFunc: func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+					chunks := make(chan coreexecutor.StreamChunk, 2)
+					go func() {
+						defer close(chunks)
+						if tc.emitTerminal {
+							chunks <- coreexecutor.StreamChunk{
+								Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25,\"total_tokens\":125}}}\n\n"),
+							}
+						} else {
+							chunks <- coreexecutor.StreamChunk{
+								Payload: []byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"),
+							}
+						}
+						<-ctx.Done()
+					}()
+					return &coreexecutor.StreamResult{Chunks: chunks}, nil
+				},
+			}
+			mockHost.hasRouters = true
+			mockHost.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+				return pluginapi.ModelRouteResponse{
+					Handled:    true,
+					TargetKind: pluginapi.ModelRouteTargetExecutor,
+					Target:     targetPluginID,
+				}, true
+			}
+
+			completions := make(chan pluginapi.RequestCompletion, 1)
+			handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+			handler.SetModelRouterHost(mockHost)
+			handler.SetPluginHost(&handlerInterceptorTestHost{
+				completeRequest: func(_ context.Context, completion pluginapi.RequestCompletion) {
+					completions <- completion
+				},
+			})
+
+			deliveryCtx, finishDelivery := usage.WithStreamDelivery(context.Background())
+			defer finishDelivery(context.Canceled)
+			ctx, cancel := context.WithCancel(deliveryCtx)
+			defer cancel()
+
+			dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(ctx, "openai-response", "agy/gemini-4-neon", []byte("{\"model\":\"agy/gemini-4-neon\",\"stream\":true}"), "")
+			if !usage.StreamDeliverySupported(ctx) {
+				t.Fatal("expected streamWithPluginExecutor to opt into StreamDeliverySupported")
+			}
+
+			select {
+			case payload, ok := <-dataChan:
+				if !ok || len(payload) == 0 {
+					t.Fatal("expected initial payload chunk before cancel")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for stream chunk")
+			}
+
+			finishDelivery(tc.deliveryErr)
+			cancel()
+
+			for range dataChan {
+			}
+			for range errChan {
+			}
+
+			record := plugin.waitRecord(t)
+			if record.Failed != tc.wantFailed {
+				t.Fatalf("record.Failed = %v, want %v (record=%+v)", record.Failed, tc.wantFailed, record)
+			}
+			if tc.emitTerminal && (record.Detail.InputTokens != 100 || record.Detail.OutputTokens != 25 || record.Detail.TotalTokens != 125) {
+				t.Fatalf("record.Detail = %+v, want input=100 output=25 total=125", record.Detail)
+			}
+
+			select {
+			case comp := <-completions:
+				if comp.Outcome != tc.wantOutcome || comp.StatusCode != tc.wantStatus {
+					t.Fatalf("completion = %+v, want outcome=%s status=%d", comp, tc.wantOutcome, tc.wantStatus)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for lifecycle completion")
+			}
+		})
+	}
+}
+
+func TestHandlerPluginExecutorStreamNilContextDoesNotPanic(t *testing.T) {
+	targetPluginID := "plugin-stream-nil-ctx"
+	mockHost := &mockPluginUsageHost{
+		streamFunc: func(_ context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{
+				Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_nil\",\"status\":\"completed\"}}\n\n"),
+			}
+			close(chunks)
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	mockHost.hasRouters = true
+	mockHost.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{
+			Handled:    true,
+			TargetKind: pluginapi.ModelRouteTargetExecutor,
+			Target:     targetPluginID,
+		}, true
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(mockHost)
+
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(nil, "openai-response", "agy/gemini-4-neon", []byte("{\"model\":\"agy/gemini-4-neon\",\"stream\":true}"), "")
+	for range dataChan {
+	}
+	for errMsg := range errChan {
+		if errMsg != nil {
+			t.Fatalf("unexpected stream error: %+v", errMsg)
+		}
 	}
 }

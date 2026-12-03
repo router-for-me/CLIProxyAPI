@@ -93,3 +93,16 @@ func TestWithoutStreamDeliveryPreservesContext(t *testing.T) {
 		t.Error("nil context changed")
 	}
 }
+
+func TestStreamDeliveryNilContext(t *testing.T) {
+	if StreamDeliveryTracked(nil) {
+		t.Fatal("nil context should not report tracked")
+	}
+	if StreamDeliverySupported(nil) {
+		t.Fatal("nil context should not report supported")
+	}
+	if err, tracked := WaitStreamDelivery(nil); err != nil || tracked {
+		t.Fatalf("WaitStreamDelivery(nil) = %v, %v, want nil, false", err, tracked)
+	}
+	SupportStreamDelivery(nil)()
+}

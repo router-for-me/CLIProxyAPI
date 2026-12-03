@@ -33,6 +33,11 @@ type responsesWebsocketForwardOptions struct {
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
 	websocketOwned func() bool
+	// canComplete reports whether the upstream producer supports early
+	// delivery acknowledgment after writing response.completed.
+	canComplete func() bool
+	// clientDisconnected reports whether the downstream WebSocket reader closed.
+	clientDisconnected func() bool
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -149,7 +154,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
 		case <-c.Request.Context().Done():
 			cause := context.Cause(c.Request.Context())
-			cancel(cause)
+			if completed && (opts.duplexStream == nil || !opts.duplexStream()) {
+				cancel(nil)
+			} else if opts.clientDisconnected != nil && opts.clientDisconnected() {
+				cancel(context.Canceled)
+			} else {
+				cancel(cause)
+			}
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
 		case errMsg, ok := <-errs:
 			if !ok {
@@ -225,6 +236,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			}
 
 			payloads := websocketJSONPayloadsFromChunk(chunk)
+			sawCompletionEvent := false
 			for i := range payloads {
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
@@ -284,6 +296,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					// the client socket here would block the follow-up request.
 					completed = true
 					turnEnded = true
+					if isResponsesWebsocketCompletionEvent(eventType) {
+						sawCompletionEvent = true
+					}
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
 				} else if eventType == "response.failed" {
@@ -340,6 +355,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					cancel(errWrite)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 				}
+			}
+			if sawCompletionEvent && (opts.duplexStream == nil || !opts.duplexStream()) && opts.canComplete != nil && opts.canComplete() {
+				if pendingErrMsg, hasPending := handlers.PendingStreamError(errs); hasPending {
+					return handleErr(pendingErrMsg)
+				}
+				cancel(nil)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
 			}
 		}
 	}
