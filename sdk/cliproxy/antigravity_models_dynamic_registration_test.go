@@ -2789,6 +2789,7 @@ func TestAntigravityAICodeUserTierPreservationScopedByResolvedProdVsPreprodEndpo
 		_, _ = fmt.Fprint(w, `{
 			"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-prod-r1"]}},
 			"experimentConfig": {"experimentFlags": [
+				{"name": "use-aicode-jetski-endpoint", "boolValue": true},
 				{"name": "use-aicode-preprod-endpoint", "boolValue": false},
 				{"name": "use-aicode-fetch-licenses", "boolValue": true}
 			]},

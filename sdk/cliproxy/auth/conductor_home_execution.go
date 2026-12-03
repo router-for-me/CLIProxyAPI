@@ -133,7 +133,7 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 			if lastErr != nil || preferredUpstreamErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 			}
-			return cliproxyexecutor.Response{}, errExecute
+			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 		}
 		lastErr = keepPreferredCandidateError(lastErr, errExecute)
 		wait, shouldRetry := m.shouldRetryAfterErrorWithHomeRetryLimit(ctx, opts, errExecute, attempt, providers, retryModel, maxWait, homeRetryLimit, defaultRequestRetry)

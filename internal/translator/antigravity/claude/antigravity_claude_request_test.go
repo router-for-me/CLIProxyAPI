@@ -4502,3 +4502,89 @@ func TestConvertClaudeRequestToAntigravity_AlignsSplitOutOfOrderParallelToolResu
 		})
 	}
 }
+
+func TestConvertClaudeRequestToAntigravity_AnthropicAliasesInterleavedHintAndTurnSplit(t *testing.T) {
+	inputJSON := []byte(`{
+		"thinking": {"type": "adaptive"},
+		"tools": [
+			{
+				"name": "lookup",
+				"description": "Lookup info",
+				"input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+			}
+		],
+		"messages": [
+			{"role": "user", "content": [{"type": "text", "text": "find x"}]},
+			{
+				"role": "assistant",
+				"content": [
+					{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}}
+				]
+			},
+			{
+				"role": "user",
+				"content": [
+					{"type": "tool_result", "tool_use_id": "toolu_1", "content": "result_x"},
+					{"type": "text", "text": "now summarize"}
+				]
+			}
+		]
+	}`)
+
+	models := []string{
+		"claude-opus-4-6-thinking",
+		"fable-5-thinking",
+		"opus-4-6-thinking",
+		"sonnet-4-6-thinking",
+		"haiku-4-5-thinking",
+		"anthropic/custom-thinking",
+		"anthropic/custom-gpt-thinking",
+	}
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			out, errConvert := ConvertClaudeRequestToAntigravity(model, inputJSON, true)
+			if errConvert != nil {
+				t.Fatalf("ConvertClaudeRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			sysText := ojson.GetBytesNoCopy(out, "request.systemInstruction.parts.0.text").String()
+			if !strings.Contains(sysText, "Interleaved thinking is enabled.") {
+				t.Fatalf("model %q: expected interleavedHint in systemInstruction, got: %s", model, ojson.GetBytesNoCopy(out, "request.systemInstruction").Raw)
+			}
+			contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+			if len(contents) != 4 {
+				t.Fatalf("model %q: expected split user turns (4 contents), got %d: %s", model, len(contents), string(out))
+			}
+			if !contents[2].Get("parts.0.functionResponse").Exists() || contents[3].Get("parts.0.text").String() != "now summarize" {
+				t.Fatalf("model %q: expected contents[2]=functionResponse and contents[3]=text, got: %s", model, string(out))
+			}
+		})
+	}
+
+	t.Run("fable-5_non_thinking_splits_turns_without_interleaved_hint", func(t *testing.T) {
+		out, errConvert := ConvertClaudeRequestToAntigravity("fable-5", inputJSON, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity(fable-5) error = %v", errConvert)
+		}
+		if sysText := ojson.GetBytesNoCopy(out, "request.systemInstruction.parts.0.text").String(); strings.Contains(sysText, "Interleaved thinking is enabled.") {
+			t.Fatalf("expected non-thinking fable-5 not to inject interleavedHint, got: %s", sysText)
+		}
+		contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+		if len(contents) != 4 {
+			t.Fatalf("expected fable-5 to split user turns (4 contents), got %d: %s", len(contents), string(out))
+		}
+	})
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		out, errConvert := ConvertClaudeRequestToAntigravity("provider:opus-4-6-thinking", inputJSON, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity(provider:opus-4-6-thinking) error = %v", errConvert)
+		}
+		if sysText := ojson.GetBytesNoCopy(out, "request.systemInstruction.parts.0.text").String(); strings.Contains(sysText, "Interleaved thinking is enabled.") {
+			t.Fatalf("expected provider:opus-4-6-thinking not to inject interleavedHint, got: %s", sysText)
+		}
+		contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("expected provider:opus-4-6-thinking to follow non-Claude branch (3 contents), got %d: %s", len(contents), string(out))
+		}
+	})
+}

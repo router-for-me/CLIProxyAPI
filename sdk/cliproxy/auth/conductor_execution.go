@@ -437,6 +437,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
 	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
@@ -627,6 +630,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
 	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
@@ -715,6 +721,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
 	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
@@ -1065,9 +1074,11 @@ type requestAuthIDSet struct {
 	mu  sync.Mutex
 	ids map[string]struct{}
 
+	creditsEligibleIDs     map[string]struct{}
 	provider               string
 	credential             *Auth
 	antigravityCredentials map[string]*Auth
+	boundRequestMaterial   bool
 	allowOrdinaryFailover  bool
 }
 
@@ -1096,6 +1107,45 @@ func (s *requestAuthIDSet) soleID() string {
 		}
 	}
 	return ""
+}
+
+func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowOrdinaryFailover
+}
+
+func (s *requestAuthIDSet) addCreditsEligible(authID string) {
+	if s == nil {
+		return
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.creditsEligibleIDs == nil {
+		s.creditsEligibleIDs = make(map[string]struct{})
+	}
+	s.creditsEligibleIDs[authID] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *requestAuthIDSet) hasCreditsEligible(authID string) bool {
+	if s == nil {
+		return false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.creditsEligibleIDs[authID]
+	return ok
 }
 
 func (s *requestAuthIDSet) hasOtherThan(authID string) bool {
@@ -1135,6 +1185,10 @@ func requestAttemptedAuthsFromContext(ctx context.Context) *requestAuthIDSet {
 
 func recordRequestAttemptedAuth(ctx context.Context, authID string) {
 	requestAttemptedAuthsFromContext(ctx).add(authID)
+}
+
+func recordRequestCreditsEligibleAuth(ctx context.Context, authID string) {
+	requestAttemptedAuthsFromContext(ctx).addCreditsEligible(authID)
 }
 
 func isCredentialTerminateScope(scope string) bool {
@@ -1525,6 +1579,19 @@ func unwrapBootstrapSyncError(err error) error {
 	return nil
 }
 
+func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+		return auth, executor, provider, errPick
+	}
+	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
+		return auth, executor, provider, errPick
+	}
+	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, tried)
+	m.EnsureLazyAntigravityCatalog(discoveryCtx, routeModel)
+	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+}
+
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
@@ -1583,7 +1650,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -1797,6 +1864,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					recordRequestRetryRefusedAuth(ctx, auth.ID)
 				}
+				if auth != nil && isAntigravityProvider(provider) && isAntigravityCreditsEligibleAttemptError(errExec) {
+					recordRequestCreditsEligibleAuth(ctx, auth.ID)
+				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
 				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
@@ -1927,7 +1997,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -2305,7 +2375,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
 			}
@@ -2649,6 +2719,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if selection != nil {
 					homeExcludedAuthIDs[auth.ID] = struct{}{}
 				}
+			}
+			if auth != nil && isAntigravityProvider(provider) && isAntigravityCreditsEligibleAttemptError(errStream) {
+				recordRequestCreditsEligibleAuth(ctx, auth.ID)
 			}
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, auth.ID)

@@ -283,6 +283,7 @@ func AntigravityCapabilityGrantFingerprint(refreshGrant, accessToken string) str
 
 // AntigravityModelProbeRequest configures a single-shot fetchAvailableModels probe.
 type AntigravityModelProbeRequest struct {
+	HTTPClient  *http.Client
 	BaseURLs    []string
 	ProxyURL    string
 	AccessToken string
@@ -316,13 +317,19 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 			return http.ErrUseLastResponse
 		},
 	}
-	transport, errProxy := newAntigravityProbeTransport(req.ProxyURL)
-	if errProxy != nil {
-		return AntigravityModelCapabilityHints{}, AntigravityProbeStatusTransientError
-	}
-	if transport != nil {
-		client.Transport = transport
-		defer transport.CloseIdleConnections()
+	if req.HTTPClient != nil {
+		borrowed := *req.HTTPClient
+		borrowed.CheckRedirect = client.CheckRedirect
+		client = &borrowed
+	} else {
+		transport, errProxy := newAntigravityProbeTransport(req.ProxyURL)
+		if errProxy != nil {
+			return AntigravityModelCapabilityHints{}, AntigravityProbeStatusTransientError
+		}
+		if transport != nil {
+			client.Transport = transport
+			defer transport.CloseIdleConnections()
+		}
 	}
 
 	doc := ojson.NewDoc([]byte("{}"))
