@@ -2945,6 +2945,9 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
 }
 
 func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !m.HomeEnabled() && strings.EqualFold(provider, "codex") && requestsCodexUltrafast(opts) {
 		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
 		if selected, executor, err := m.pickNextLegacy(preferred, provider, model, opts, tried); err == nil {
@@ -3314,7 +3317,17 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 }
 
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
-	if !m.HomeEnabled() && requestsCodexUltrafast(opts) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hasCodexProvider := false
+	for _, provider := range providers {
+		if strings.EqualFold(strings.TrimSpace(provider), "codex") {
+			hasCodexProvider = true
+			break
+		}
+	}
+	if !m.HomeEnabled() && hasCodexProvider && requestsCodexUltrafast(opts) {
 		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
 		if selected, executor, provider, err := m.pickNextMixedLegacy(preferred, providers, model, opts, tried); err == nil {
 			return selected, executor, provider, nil
@@ -3598,6 +3611,11 @@ func (m *Manager) annotatePoolCooldownTerminalErrorAt(ctx context.Context, provi
 }
 
 func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, err error) {
+	if ctx != nil {
+		if preferred, _ := ctx.Value(preferCodexUltrafastContextKey{}).(bool); preferred {
+			return
+		}
+	}
 	if m == nil || err == nil || !isAuthUnavailableError(err) {
 		return
 	}

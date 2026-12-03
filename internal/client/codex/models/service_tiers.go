@@ -2,6 +2,9 @@ package models
 
 // ApplyUltrafastAvailability updates the catalog for eligible Codex models.
 func ApplyUltrafastAvailability(response map[string]any, available bool) {
+	if available {
+		return
+	}
 	models, _ := response["models"].([]map[string]any)
 	for _, model := range models {
 		tiers, _ := model["service_tiers"].([]any)
@@ -10,12 +13,6 @@ func ApplyUltrafastAvailability(response map[string]any, available bool) {
 			tier, _ := raw.(map[string]any)
 			if tier["id"] != "ultrafast" {
 				filtered = append(filtered, raw)
-			}
-		}
-		if len(filtered) > 0 && available {
-			switch codexClientMetadataModelID(stringModelValue(model, "slug")) {
-			case "gpt-6.1-sol", "gpt-6-astra":
-				filtered = append(filtered, map[string]any{"id": "ultrafast", "name": "Ultrafast", "description": "Fastest speed, increased usage"})
 			}
 		}
 		model["service_tiers"] = filtered

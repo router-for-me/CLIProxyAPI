@@ -56,6 +56,66 @@ func TestCodexServiceTierFinalPayload(t *testing.T) {
 	}
 }
 
+func TestCodexHTTPStreamServiceTier(t *testing.T) {
+	for _, override := range []bool{false, true} {
+		t.Run(fmt.Sprintf("override=%v", override), func(t *testing.T) {
+			var body []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[]}}\n\n")
+			}))
+			defer server.Close()
+			cfg := &config.Config{}
+			if override {
+				cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "gpt-5.5", Protocol: "codex"}}, Params: map[string]any{"service_tier": "ultrafast"}}}
+			}
+			a := codexOAuthTestAuth(server.URL)
+			a.Attributes["plan_type"] = "pro"
+			result, err := NewCodexExecutor(cfg).ExecuteStream(context.Background(), a, core.Request{Model: "gpt-5.5", Payload: []byte(`{"model":"gpt-5.5","service_tier":"ultrafast","input":[]}`)}, core.Options{SourceFormat: translator.FormatOpenAIResponse})
+			if override {
+				if err == nil || len(body) != 0 {
+					t.Fatalf("err=%v body=%s", err, body)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatal(chunk.Err)
+				}
+			}
+			if got := ojson.GetBytes(body, "service_tier").String(); got != "priority" {
+				t.Fatalf("tier=%s", got)
+			}
+		})
+	}
+}
+
+func TestCodexWebsocketStreamOverrideRejected(t *testing.T) {
+	var rec codexWebsocketHintRecorder
+	server := newCodexWebsocketHintServer(t, &rec)
+	defer server.Close()
+	cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "gpt-5.5", Protocol: "codex"}}, Params: map[string]any{"service_tier": "ultrafast"}}}}}
+	a := codexOAuthTestAuth(server.URL)
+	a.Attributes["plan_type"] = "pro"
+	result, err := NewCodexWebsocketsExecutor(cfg).ExecuteStream(context.Background(), a, core.Request{Model: "gpt-5.5", Payload: []byte(`{"model":"gpt-5.5","service_tier":"ultrafast","input":[]}`)}, core.Options{SourceFormat: translator.FormatOpenAIResponse})
+	if err == nil {
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				err = chunk.Err
+			}
+		}
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if err == nil || len(rec.frames) != 0 {
+		t.Fatalf("err=%v frames=%v", err, rec.frames)
+	}
+}
+
 func TestCodexWebsocketServiceTier(t *testing.T) {
 	for _, override := range []bool{false, true} {
 		t.Run(fmt.Sprintf("override=%v", override), func(t *testing.T) {
