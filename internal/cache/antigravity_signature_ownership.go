@@ -171,17 +171,25 @@ func lookupAntigravitySignatureOwner(ctx context.Context, rawSignature, requeste
 	antigravitySignatureOwnershipMu.Lock()
 	owners := antigravitySignatureOwners
 	local, exists := owners.Get(sigHash)
+	if !homeMode {
+		var owner string
+		if exists && !local.homeMode {
+			now := antigravitySignatureOwnershipNow()
+			if now.Before(local.expiresAt) {
+				owner = local.ownerHash
+				if requestedOwner != "" && owner == requestedOwner {
+					local.expiresAt = now.Add(ThoughtSignatureTTL())
+				}
+			}
+		}
+		antigravitySignatureOwnershipMu.Unlock()
+		return owner
+	}
 	var entry antigravitySignatureOwnerEntry
 	if exists {
 		entry = *local
 	}
 	antigravitySignatureOwnershipMu.Unlock()
-	if !homeMode {
-		if exists && !entry.homeMode && antigravitySignatureOwnershipNow().Before(entry.expiresAt) {
-			return entry.ownerHash
-		}
-		return ""
-	}
 	if errClient != nil || client == nil {
 		return ""
 	}
