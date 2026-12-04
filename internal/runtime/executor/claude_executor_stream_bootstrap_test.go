@@ -68,7 +68,7 @@ func TestClaudeStreamBootstrapBufferingFailsOverInStreamRateLimit(t *testing.T) 
 			if result != nil {
 				t.Fatal("ExecuteStream returned a stream, want the rate limit before any byte")
 			}
-			var limit claudeRateLimitError
+			var limit *claudeRateLimitError
 			if !errors.As(err, &limit) || limit.StatusCode() != http.StatusTooManyRequests {
 				t.Fatalf("ExecuteStream() error = %#v, want a 429 claudeRateLimitError", err)
 			}
