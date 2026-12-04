@@ -2735,3 +2735,332 @@ func TestFixCLIToolResponse_NullCamelCaseShadowing(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeAntigravityClaudeGeminiRequestSignatures_MergesAdjacentUserTurnsAfterDroppingEmptiedModelTurn(t *testing.T) {
+	nativeSig := testAntigravityGeminiClaudeSignature(t)
+
+	t.Run("drops_unsigned_or_invalid_thinking_model_turn_and_merges_adjacent_users", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": [{"text": "first prompt"}]},
+					{"role": "model", "parts": [{"text": "unsigned reasoning", "thought": true}, {"text": "bad sig reasoning", "thought": true, "thoughtSignature": "invalid"}]},
+					{"role": "user", "parts": [{"text": "follow up"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 1 {
+			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
+		}
+		if gotRole := contents[0].Get("role").String(); gotRole != "user" {
+			t.Fatalf("contents[0].role = %q, want user; output=%s", gotRole, output)
+		}
+		parts := contents[0].Get("parts").Array()
+		if len(parts) != 2 || parts[0].Get("text").String() != "first prompt" || parts[1].Get("text").String() != "follow up" {
+			t.Fatalf("merged parts = %s, want [first prompt, follow up]; output=%s", contents[0].Get("parts").Raw, output)
+		}
+	})
+
+	t.Run("drops_empty_text_thinking_model_turn_and_merges_adjacent_users", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-opus-4-6-thinking",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": [{"text": "turn 1"}]},
+					{"role": "model", "parts": [{"text": "   ", "thought": true, "thoughtSignature": "` + nativeSig + `"}]},
+					{"role": "user", "parts": [{"text": "turn 2"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 1 {
+			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
+		}
+		parts := contents[0].Get("parts").Array()
+		if len(parts) != 2 || parts[0].Get("text").String() != "turn 1" || parts[1].Get("text").String() != "turn 2" {
+			t.Fatalf("merged parts = %s, want [turn 1, turn 2]; output=%s", contents[0].Get("parts").Raw, output)
+		}
+	})
+
+	t.Run("merges_consecutive_user_turns_including_function_response_in_order", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": [{"text": "turn 1"}]},
+					{"role": "model", "parts": [{"text": "drop 1", "thought": true, "thoughtSignature": "invalid"}]},
+					{"role": "user", "parts": [{"functionResponse": {"id": "call-1", "name": "read", "response": {"ok": true}}}]},
+					{"role": "model", "parts": [{"text": "drop 2", "thought": true}]},
+					{"role": "user", "parts": [{"text": "turn 3"}]},
+					{"role": "model", "parts": [{"text": "surviving answer"}]},
+					{"role": "user", "parts": [{"text": "turn 4"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("contents len = %d, want 3 ([merged user, model, user]); output=%s", len(contents), output)
+		}
+		if contents[0].Get("role").String() != "user" ||
+			contents[1].Get("role").String() != "model" ||
+			contents[2].Get("role").String() != "user" {
+			t.Fatalf("roles did not alternate: output=%s", output)
+		}
+		mergedParts := contents[0].Get("parts").Array()
+		if len(mergedParts) != 3 ||
+			mergedParts[0].Get("text").String() != "turn 1" ||
+			mergedParts[1].Get("functionResponse.id").String() != "call-1" ||
+			mergedParts[2].Get("text").String() != "turn 3" {
+			t.Fatalf("merged parts order mismatch = %s; output=%s", contents[0].Get("parts").Raw, output)
+		}
+		if contents[1].Get("parts.0.text").String() != "surviving answer" ||
+			contents[2].Get("parts.0.text").String() != "turn 4" {
+			t.Fatalf("trailing turns mutated unexpectedly: output=%s", output)
+		}
+	})
+
+	t.Run("multiple_runs_and_duplicate_or_missing_parts_preserve_order", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-opus-4-6-thinking",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": [{"text": "stale"}], "parts": [{"text": "run1-a"}]},
+					{"role": "model", "parts": [{"text": "drop 1", "thought": true, "thoughtSignature": "invalid"}]},
+					{"role": "USER", "parts": [{"text": "run1-b"}]},
+					{"role": "model", "parts": [{"text": "keep middle"}]},
+					{"role": "user"},
+					{"role": "model", "parts": [{"text": "drop 2", "thought": true}]},
+					{"role": "user", "parts": [{"text": "run2-a"}]},
+					{"role": "model", "parts": [{"text": "drop 3", "thought": true}]},
+					{"role": "user", "parts": [{"text": "run2-b"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-opus-4-6-thinking", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("contents len = %d, want 3 ([run1, model, run2]); output=%s", len(contents), output)
+		}
+		run1Parts := contents[0].Get("parts").Array()
+		if len(run1Parts) != 2 || run1Parts[0].Get("text").String() != "run1-a" || run1Parts[1].Get("text").String() != "run1-b" {
+			t.Fatalf("run1 parts = %s, want [run1-a, run1-b]; output=%s", contents[0].Get("parts").Raw, output)
+		}
+		if contents[1].Get("role").String() != "model" || contents[1].Get("parts.0.text").String() != "keep middle" {
+			t.Fatalf("middle model turn mutated unexpectedly: output=%s", output)
+		}
+		run2Parts := contents[2].Get("parts").Array()
+		if len(run2Parts) != 2 || run2Parts[0].Get("text").String() != "run2-a" || run2Parts[1].Get("text").String() != "run2-b" {
+			t.Fatalf("run2 parts = %s, want [run2-a, run2-b]; output=%s", contents[2].Get("parts").Raw, output)
+		}
+	})
+
+	t.Run("convert_gemini_request_to_antigravity_merges_adjacent_users_for_claude_model", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "claude-opus-4-6-thinking",
+			"contents": [
+				{"role": "user", "parts": [{"text": "hello"}]},
+				{"role": "model", "parts": [{"text": "unsigned thought", "thought": true}]},
+				{"role": "user", "parts": [{"text": "continue"}]}
+			]
+		}`)
+
+		output, errConvert := ConvertGeminiRequestToAntigravity("claude-opus-4-6-thinking", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToAntigravity error = %v", errConvert)
+		}
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 1 {
+			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
+		}
+		parts := contents[0].Get("parts").Array()
+		if len(parts) != 2 || parts[0].Get("text").String() != "hello" || parts[1].Get("text").String() != "continue" {
+			t.Fatalf("merged parts = %s, want [hello, continue]; output=%s", contents[0].Get("parts").Raw, output)
+		}
+	})
+
+	t.Run("no_dropped_turn_preserves_existing_turn_boundaries", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": [{"text": "turn 1", "thoughtSignature": "bogus"}]},
+					{"role": "user", "parts": [{"text": "turn 2"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 2 {
+			t.Fatalf("contents len = %d, want 2 when no turn was dropped; output=%s", len(contents), output)
+		}
+		if contents[0].Get("parts.0.thoughtSignature").Exists() {
+			t.Fatalf("expected user thoughtSignature to be stripped; output=%s", output)
+		}
+	})
+
+	t.Run("trailing_dropped_model_turn_does_not_merge_earlier_user_function_response_boundary", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "model", "parts": [{"functionCall": {"id": "call-1", "name": "read", "args": {}}}]},
+					{"role": "user", "parts": [{"functionResponse": {"id": "call-1", "name": "read", "response": {"ok": true}}}]},
+					{"role": "user", "parts": [{"text": "supplemental text"}]},
+					{"role": "model", "parts": [{"text": "trailing invalid thought", "thought": true, "thoughtSignature": "invalid"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("contents len = %d, want 3 (pre-existing [functionResponse, user] boundary preserved); output=%s", len(contents), output)
+		}
+		if contents[1].Get("parts.0.functionResponse.id").String() != "call-1" || len(contents[1].Get("parts").Array()) != 1 {
+			t.Fatalf("functionResponse turn mutated unexpectedly: %s", contents[1].Raw)
+		}
+		if contents[2].Get("parts.0.text").String() != "supplemental text" || len(contents[2].Get("parts").Array()) != 1 {
+			t.Fatalf("supplemental user turn mutated unexpectedly: %s", contents[2].Raw)
+		}
+	})
+
+	t.Run("only_merges_user_boundary_created_by_dropped_model_turn", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "model", "parts": [{"functionCall": {"id": "call-1", "name": "read", "args": {}}}]},
+					{"role": "user", "parts": [{"functionResponse": {"id": "call-1", "name": "read", "response": {"ok": true}}}]},
+					{"role": "user", "parts": [{"text": "supplemental text"}]},
+					{"role": "model", "parts": [{"text": "drop me", "thought": true}]},
+					{"role": "user", "parts": [{"text": "next question"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("contents len = %d, want 3 ([model, functionResponse, merged user]); output=%s", len(contents), output)
+		}
+		if contents[1].Get("parts.0.functionResponse.id").String() != "call-1" || len(contents[1].Get("parts").Array()) != 1 {
+			t.Fatalf("pre-existing functionResponse turn should stay separate: %s", contents[1].Raw)
+		}
+		mergedParts := contents[2].Get("parts").Array()
+		if len(mergedParts) != 2 || mergedParts[0].Get("text").String() != "supplemental text" || mergedParts[1].Get("text").String() != "next question" {
+			t.Fatalf("merged user parts = %s, want [supplemental text, next question]; output=%s", contents[2].Get("parts").Raw, output)
+		}
+	})
+
+	t.Run("dropped_empty_user_turn_does_not_merge_unrelated_users", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": [{"text": "u1"}]},
+					{"role": "user", "parts": []},
+					{"role": "user", "parts": [{"text": "u2"}]}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 2 {
+			t.Fatalf("contents len = %d, want 2 when only an empty user turn was dropped; output=%s", len(contents), output)
+		}
+	})
+
+	t.Run("merges_single_part_object_without_losing_content", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"project": "",
+			"model": "claude-sonnet-4-6",
+			"request": {
+				"contents": [
+					{"role": "user", "parts": {"text": "first question"}},
+					{"role": "model", "parts": [{"text": "unsigned", "thought": true}]},
+					{"role": "user", "parts": [{"text": "follow up"}]},
+					{"role": "model", "parts": [{"text": "unsigned 2", "thought": true}]},
+					{"role": "user", "parts": {"text": "third question"}}
+				]
+			}
+		}`)
+
+		output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 1 {
+			t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), output)
+		}
+		parts := contents[0].Get("parts").Array()
+		if len(parts) != 3 ||
+			parts[0].Get("text").String() != "first question" ||
+			parts[1].Get("text").String() != "follow up" ||
+			parts[2].Get("text").String() != "third question" {
+			t.Fatalf("merged parts = %s, want [first question, follow up, third question]; output=%s", contents[0].Get("parts").Raw, output)
+		}
+	})
+
+	t.Run("preserves_unmergeable_non_array_parts_without_silent_data_loss", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			firstTurnRaw string
+			wantPartsRaw string
+		}{
+			{
+				name:         "scalar_string_parts",
+				firstTurnRaw: `{"role": "user", "parts": "raw user text"}`,
+				wantPartsRaw: `"raw user text"`,
+			},
+			{
+				name:         "unrecognized_object_parts",
+				firstTurnRaw: `{"role": "user", "parts": {"unknown": 1}}`,
+				wantPartsRaw: `{"unknown": 1}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				inputJSON := []byte(`{
+					"project": "",
+					"model": "claude-sonnet-4-6",
+					"request": {
+						"contents": [
+							` + tc.firstTurnRaw + `,
+							{"role": "model", "parts": [{"text": "unsigned", "thought": true}]},
+							{"role": "user", "parts": [{"text": "follow up"}]}
+						]
+					}
+				}`)
+
+				output := SanitizeAntigravityClaudeGeminiRequestSignatures("claude-sonnet-4-6", inputJSON)
+				contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+				if len(contents) != 2 {
+					t.Fatalf("contents len = %d, want 2 preserving unmergeable turn; output=%s", len(contents), output)
+				}
+				if got := contents[0].Get("parts").Raw; got != tc.wantPartsRaw {
+					t.Fatalf("contents[0].parts = %s, want %s; output=%s", got, tc.wantPartsRaw, output)
+				}
+				if got := contents[1].Get("parts.0.text").String(); got != "follow up" {
+					t.Fatalf("contents[1].parts[0].text = %q, want follow up; output=%s", got, output)
+				}
+			})
+		}
+	})
+}
