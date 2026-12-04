@@ -1011,3 +1011,28 @@ func TestSanitizeGeminiRequestThoughtSignatures_IgnoresNullToolFields(t *testing
 		}
 	})
 }
+
+func TestStripExtraContentGoogleThoughtSignature_HandlesCamelCaseExtraContent(t *testing.T) {
+	partRaw := `{"text":"hello","extraContent":{"google":{"thoughtSignature":"sig-camel"}}}`
+	if sig, exists := ExtraContentGoogleThoughtSignature(ojson.Parse(partRaw)); !exists || sig != "sig-camel" {
+		t.Fatalf("ExtraContentGoogleThoughtSignature() = (%q, %v), want (sig-camel, true)", sig, exists)
+	}
+
+	partDoc := ojson.NewDocString(partRaw)
+	strippedPart, changedPart := StripExtraContentGoogleThoughtSignaturePartDoc(partDoc)
+	if !changedPart {
+		t.Fatal("StripExtraContentGoogleThoughtSignaturePartDoc() changed = false, want true")
+	}
+	if strippedPart.Get("extraContent").Exists() || strings.Contains(strippedPart.String(), "thoughtSignature") {
+		t.Fatalf("expected camelCase extraContent wrapper to be pruned: %s", strippedPart.String())
+	}
+
+	withSibling := ojson.NewDocString(`{"parts":[{"text":"hello","extraContent":{"google":{"thoughtSignature":"sig-camel","keep":"yes"}}}]}`)
+	if !StripExtraContentGoogleThoughtSignatureDoc(withSibling, "parts.0") {
+		t.Fatal("StripExtraContentGoogleThoughtSignatureDoc() = false, want true")
+	}
+	p0 := withSibling.Get("parts.0")
+	if p0.Get("extraContent.google.thoughtSignature").Exists() || p0.Get("extraContent.google.keep").String() != "yes" {
+		t.Fatalf("expected thoughtSignature stripped and sibling preserved: %s", p0.Raw)
+	}
+}

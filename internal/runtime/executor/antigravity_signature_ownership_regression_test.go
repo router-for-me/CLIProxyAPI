@@ -92,7 +92,7 @@ func TestAntigravityCountTokensRequiresIssuingAccountForUpstreamSignature(t *tes
 	cache.ClearAntigravityCredentialSignatures()
 	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 	const model = "gemini-3-flash"
-	sig := testGeminiSignaturePayload()
+	sig := issue4959GeminiThoughtSignature()
 	countRequests := make(chan []byte, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
