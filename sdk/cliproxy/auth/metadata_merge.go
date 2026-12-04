@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
@@ -259,7 +260,7 @@ func preserveTOSViolationMetadata(current, target *Auth) {
 	if target.Metadata == nil {
 		target.Metadata = make(map[string]any)
 	}
-	if strings.EqualFold(authMetadataString(current, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
+	if antigravity.IsTOSViolationReason(authMetadataString(current, antigravityTOSDisabledReasonKey)) {
 		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
 			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
 		}

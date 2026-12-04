@@ -642,6 +642,9 @@ func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 
 func classifyAntigravityPolicyReason(raw string) (reason string, credentialTerminal bool, requestTerminal bool) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if antigravity.IsTOSViolationReason(upper) {
+		return strings.Clone(upper), true, true
+	}
 	if IsAntigravityHardBillingReason(upper) {
 		return strings.Clone(upper), true, false
 	}
@@ -674,7 +677,7 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI":
 		return strings.Clone(upper), false, true
-	case "TOS_VIOLATION", "VALIDATION_REQUIRED":
+	case "VALIDATION_REQUIRED":
 		return strings.Clone(upper), true, true
 	default:
 		return "", false, false

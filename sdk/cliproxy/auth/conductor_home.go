@@ -2174,10 +2174,12 @@ func classifyAntigravityPolicyStopFromBody(body string) antigravityPolicyStopKin
 			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
 				return true
 			}
-			switch strings.ToUpper(strings.TrimSpace(detail.Get("reason").String())) {
-			case "TOS_VIOLATION":
+			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
+			if antigravity.IsTOSViolationReason(reason) {
 				kind = antigravityPolicyStopTOS
 				return false
+			}
+			switch reason {
 			case "UNSUPPORTED_CLIENT",
 				"AI_POLICY_REQUIRED",
 				"AI_POLICY_SOFT_BLOCK_BANNER",
