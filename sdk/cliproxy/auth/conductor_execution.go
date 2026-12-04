@@ -465,6 +465,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
+	attemptedAuths := make(map[string]struct{})
 	var terminalRoundRejectedByScheduler bool
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	continuitySession := ensureContinuitySession(ctx, &opts)
@@ -486,6 +487,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		resp, errExec := m.executeMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
+			for authID := range roundAttempted {
+				attemptedAuths[authID] = struct{}{}
+			}
 		}
 		if errExec == nil {
 			continuitySession.priorAttemptSeen = true
@@ -602,7 +606,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 				return resp, nil
 			}
 		}
-		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -650,11 +654,15 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
+	attemptedAuths := make(map[string]struct{})
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	for attempt := 0; ; attempt++ {
 		roundAttempted := make(map[string]struct{})
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		resp, errExec := m.executeCountMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
+		for authID := range roundAttempted {
+			attemptedAuths[authID] = struct{}{}
+		}
 		if errExec == nil {
 			return resp, nil
 		}
@@ -698,7 +706,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		return cliproxyexecutor.Response{}, lastErr
 	}
 	return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
@@ -770,6 +778,8 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if shareStreamAttempts {
 		attempt = continuitySession.codexAttemptsUsed
 	}
+	attemptedAuths := make(map[string]struct{})
+	streamCtx := withRouteProviders(ctx, normalized)
 	retryRoundPending := false
 	retryRoundWaited := false
 	for {
@@ -782,9 +792,12 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		continuitySession.setLastStreamContext(normalized, req.Model, opts)
 		continuitySession.setLastStreamProvider("")
-		result, errStream := m.executeStreamMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, &homeRetryLimit, attempt, defaultRequestRetry)
+		result, errStream := m.executeStreamMixedOnce(streamCtx, normalized, req, roundOpts, maxRetryCredentials, &homeRetryLimit, attempt, defaultRequestRetry)
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
+			for authID := range roundAttempted {
+				attemptedAuths[authID] = struct{}{}
+			}
 		}
 		if errStream == nil {
 			continuitySession.priorAttemptSeen = true
@@ -968,7 +981,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			}
 		}
 		if !m.HomeEnabled() {
-			lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+			lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		}
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
