@@ -619,20 +619,28 @@ func TestForwardResponsesStreamUsesResponseFailedForCodexHeadersWithCustomOrigin
 			wantFailedEvt: true,
 		},
 		{
-			name: "blank codex headers with custom originator",
+			name: "T3 Code user agent with blank codex headers",
 			headers: map[string]string{
 				"Originator":            customOriginator,
 				"User-Agent":            customUserAgent,
 				"X-Codex-Window-Id":     "   ",
 				"X-Codex-Turn-Metadata": "\t",
 			},
-			wantFailedEvt: false,
+			wantFailedEvt: true,
 		},
 		{
-			name: "custom originator without codex headers",
+			name: "T3 Code user agent without codex headers",
 			headers: map[string]string{
 				"Originator": customOriginator,
 				"User-Agent": customUserAgent,
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "non-Codex client without codex headers",
+			headers: map[string]string{
+				"Originator": "other-client",
+				"User-Agent": "curl/8.7.1",
 			},
 			wantFailedEvt: false,
 		},

@@ -49,6 +49,16 @@ func TestIsCodexMultiAgentClient(t *testing.T) {
 			want:      true,
 		},
 		{
+			name:      "T3 Code Codex app-server",
+			userAgent: "T3 Code/0.174.0 (Debian 13.0.0; x86_64) unknown (T3 Code; 0.1.13)",
+			want:      true,
+		},
+		{
+			name:      "unrelated T3 client",
+			userAgent: "T3 Code browser/1.0",
+			want:      false,
+		},
+		{
 			name:      "other client",
 			userAgent: "curl/8.7.1",
 			want:      false,
