@@ -306,14 +306,20 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		applyPreservedRejectedTokens(base, updated, true)
 		canServeWithAccessToken := !updated.RequiresSignIn || updated.HasValidAccessToken(now)
 		if canServeWithAccessToken && (updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken) {
-			updated.LastError = nil
-			updated.StatusMessage = ""
-			updated.Unavailable = false
 			updated.RefreshFailures = 0
-			if updated.Status == StatusError || updated.Status == "" {
-				updated.Status = StatusActive
+			cleared := reconcileAuthGrantCooldownAfterRefresh(updated, base, true, now)
+			if !cleared && !updated.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(updated).After(now) && !(updated.Quota.Exceeded && updated.Quota.NextRecoverAt.After(now)) {
+				updated.LastError = nil
+				updated.StatusMessage = ""
+				updated.Unavailable = false
+				if updated.Status == StatusError || updated.Status == "" {
+					updated.Status = StatusActive
+				}
 			}
 			_ = clearUnauthorizedModelStates(updated, now)
+			if updated.credentialRetryAfter.After(now) || effectiveAuthForceUntil(updated).After(now) {
+				updateAggregatedAvailability(updated, now)
+			}
 		}
 		if m.shouldRefresh(updated, now) {
 			updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)

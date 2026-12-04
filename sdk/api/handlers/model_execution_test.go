@@ -824,6 +824,65 @@ func TestExecuteModelPropagatesForcedProviderAndAuthID(t *testing.T) {
 	}
 }
 
+func TestExecuteModelDecisionsHonorsForcedProvider(t *testing.T) {
+	const model = "model-execution-shared-decisions"
+	manager := coreauth.NewManager(nil, nil, nil)
+	reg := registry.GetGlobalRegistry()
+	calls := 0
+	for _, provider := range []struct {
+		name, priority string
+		decisions      bool
+	}{
+		{"decisions-provider-a", "0", true},
+		{"decisions-provider-b", "100", true},
+		{"decisions-chat-only", "200", false},
+	} {
+		manager.RegisterExecutor(&modelExecutionCaptureExecutor{
+			provider: provider.name,
+			execute: func(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+				calls++
+				return coreexecutor.Response{Payload: fmt.Appendf(nil, `{"provider":%q}`, auth.Provider)}, nil
+			},
+		})
+		auth, errRegister := manager.Register(t.Context(), &coreauth.Auth{
+			ID: t.Name() + "/" + provider.name, Provider: provider.name, Status: coreauth.StatusActive,
+			Attributes: map[string]string{"priority": provider.priority},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model, SupportsDecisions: provider.decisions}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	for _, tc := range []struct {
+		name, forcedProvider, wantProvider string
+	}{
+		{name: "no restriction", wantProvider: "decisions-provider-b"},
+		{name: "forced lower priority", forcedProvider: " Decisions-Provider-A ", wantProvider: "decisions-provider-a"},
+		{name: "forced provider lacks Decisions", forcedProvider: "decisions-chat-only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls
+			resp, errMsg := handler.ExecuteModel(t.Context(), ModelExecutionRequest{
+				EntryProtocol: sdktranslator.FormatOpenAIDecisions.String(),
+				Model:         model, ForcedProvider: tc.forcedProvider,
+				Body: fmt.Appendf(nil, `{"model":%q,"input":"hello","questions":[{"type":"predicate","name":"urgent"}]}`, model),
+			})
+			if tc.wantProvider == "" {
+				if errMsg == nil || errMsg.StatusCode != http.StatusNotFound || calls != before {
+					t.Fatalf("expected 404 without execution, got response %+v, error %+v, calls %d", resp, errMsg, calls-before)
+				}
+				return
+			}
+			if want := fmt.Sprintf(`{"provider":%q}`, tc.wantProvider); errMsg != nil || resp.StatusCode != http.StatusOK || string(resp.Body) != want {
+				t.Fatalf("ExecuteModel() = %+v, %v; want HTTP 200 with %s", resp, errMsg, want)
+			}
+		})
+	}
+}
+
 func TestExecuteModelStreamPropagatesForcedProviderAndAuthID(t *testing.T) {
 	model := "model-execution-stream-pinned-model"
 	requestBody := []byte(fmt.Sprintf(`{"model":%q}`, model))

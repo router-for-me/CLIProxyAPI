@@ -4215,3 +4215,431 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		}
 	})
 }
+
+func TestAntigravityContinuationV1InternalSuppressedInitialPaidCredits(t *testing.T) {
+	resetAntigravityAICodeCaches()
+	t.Cleanup(resetAntigravityAICodeCaches)
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+
+	t.Run("default_reinject_with_index0_filter_does_not_leak_paid_credits_on_leg2_or_leg3", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		var mu sync.Mutex
+		var upstreamURLs []string
+		var upstreamBodies [][]byte
+		var reqNum int
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-cont-paid-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			}
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			reqNum++
+			n := reqNum
+			upstreamURLs = append(upstreamURLs, req.URL.String())
+			upstreamBodies = append(upstreamBodies, append([]byte(nil), body...))
+			mu.Unlock()
+			switch n {
+			case 1:
+				// Leg 1 on v1alpha returns CONTINUATION token.
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"responseId":"resp-cont-8721","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-leg-2"}]}`)),
+				}, nil
+			case 2:
+				// Leg 2 on v1internal returns another CONTINUATION token to exercise leg 3.
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"response":{"responseId":"resp-cont-8721","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part2"}]},"finishReason":"CONTINUATION","continuationToken":"tok-leg-3"}]}}`)),
+				}, nil
+			default:
+				// Leg 3 on v1internal completes with STOP.
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"response":{"responseId":"resp-cont-8721","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part3"}]},"finishReason":"STOP"}]}}`)),
+				}, nil
+			}
+		})
+
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha},
+			Payload: config.PayloadConfig{
+				Default: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity"}},
+					Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+				}},
+				Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity"}},
+					Params: []string{"aicode.enabledCredits.0"},
+				}},
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		auth := &cliproxyauth.Auth{
+			ID:                "cont-8721-default-reinject",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-8721",
+				"refresh_token": "rt-cont-8721-default-reinject",
+				"project_id":    "proj-8721",
+				"paid_tier":     "g1-pro-tier",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+		rawPayload := []byte(`{"model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hello 8721"}]}]}}`)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-2.5-pro",
+			Payload: rawPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(upstreamBodies) != 3 {
+			t.Fatalf("upstream requests = %d, want 3 (urls=%v)", len(upstreamBodies), upstreamURLs)
+		}
+		if ojson.GetBytesNoCopy(upstreamBodies[0], "aicode.enabledCredits").Exists() {
+			t.Fatalf("leg 1 v1alpha unexpectedly emitted aicode.enabledCredits: %s", upstreamBodies[0])
+		}
+		for legIdx := 1; legIdx <= 2; legIdx++ {
+			if got := ojson.GetBytesNoCopy(upstreamBodies[legIdx], "enabledCreditTypes"); got.Exists() {
+				t.Fatalf("leg %d v1internal leaked enabledCreditTypes=%s (body=%s)", legIdx+1, got.Raw, upstreamBodies[legIdx])
+			}
+		}
+	})
+
+	t.Run("mixed_credits_index0_filter_preserves_non_paid_and_suppresses_paid_on_leg2_and_leg3", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		var mu sync.Mutex
+		var upstreamBodies [][]byte
+		var reqNum int
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-cont-mixed-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			}
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			reqNum++
+			n := reqNum
+			upstreamBodies = append(upstreamBodies, append([]byte(nil), body...))
+			mu.Unlock()
+			switch n {
+			case 1:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"responseId":"resp-cont-8721-mixed","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-mixed-2"}]}`)),
+				}, nil
+			case 2:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"response":{"responseId":"resp-cont-8721-mixed","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part2"}]},"finishReason":"CONTINUATION","continuationToken":"tok-mixed-3"}]}}`)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"response":{"responseId":"resp-cont-8721-mixed","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part3"}]},"finishReason":"STOP"}]}}`)),
+				}, nil
+			}
+		})
+
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha},
+			Payload: config.PayloadConfig{
+				Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity"}},
+					Params: []string{"aicode.enabledCredits.0"},
+				}},
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		auth := &cliproxyauth.Auth{
+			ID:                "cont-8721-mixed-credits",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-8721-mixed",
+				"refresh_token": "rt-cont-8721-mixed-credits",
+				"project_id":    "proj-8721-mixed",
+				"paid_tier":     "g1-pro-tier",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+		rawPayload := []byte(`{"model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI",2],"request":{"contents":[{"role":"user","parts":[{"text":"hello 8721 mixed"}]}]}}`)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-2.5-pro",
+			Payload: rawPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(upstreamBodies) != 3 {
+			t.Fatalf("upstream requests = %d, want 3", len(upstreamBodies))
+		}
+		if got := ojson.GetBytesNoCopy(upstreamBodies[0], "aicode.enabledCredits").Raw; got != `[2]` {
+			t.Fatalf("leg 1 v1alpha aicode.enabledCredits = %s, want [2] (body=%s)", got, upstreamBodies[0])
+		}
+		for legIdx := 1; legIdx <= 2; legIdx++ {
+			if got := ojson.GetBytesNoCopy(upstreamBodies[legIdx], "enabledCreditTypes").Raw; got != `[2]` {
+				t.Fatalf("leg %d v1internal enabledCreditTypes = %s, want [2] (body=%s)", legIdx+1, got, upstreamBodies[legIdx])
+			}
+		}
+	})
+
+	t.Run("buildContinuationV1InternalRequest_direct_suppresses_paid_credits_and_preserves_unfinalized_base", func(t *testing.T) {
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Default: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity"}},
+					Params: map[string]any{"enabledCreditTypes": []any{"GOOGLE_ONE_AI"}},
+				}},
+				Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: "gemini-2.5-pro", Protocol: "antigravity"}},
+					Params: []string{"aicode.enabledCredits.0"},
+				}},
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		auth := newIssue7882Auth("cont-8721-direct", "https://daily-cloudcode-pa.googleapis.com")
+		rawPayload := []byte(`{"model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		baseDoc := ojson.NewDoc(rawPayload)
+		req := cliproxyexecutor.Request{Model: "gemini-2.5-pro", Payload: rawPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatOpenAI}
+		fin := helps.NewPayloadFinalizer(cfg, "antigravity", "gemini-2.5-pro", "antigravity", "request", rawPayload, req, opts)
+		ctx := helps.WithPayloadFinalizer(context.Background(), fin)
+
+		built := antigravityBuiltRequest{
+			fallbackBaseURL:             "https://daily-cloudcode-pa.googleapis.com",
+			fallbackToken:               "ccpa-tok-8721",
+			fallbackUnfinalizedBase:     rawPayload,
+			fallbackSuppressPaidCredits: true,
+		}
+		_, contPayload, ccpaBaseDoc, errCont := exec.buildContinuationV1InternalRequest(ctx, auth, built, baseDoc, "tok-direct-8721", "gemini-2.5-pro")
+		if errCont != nil {
+			t.Fatalf("buildContinuationV1InternalRequest() error = %v", errCont)
+		}
+		if got := ojson.GetBytesNoCopy(contPayload, "enabledCreditTypes"); got.Exists() {
+			t.Fatalf("buildContinuationV1InternalRequest leaked enabledCreditTypes=%s (body=%s)", got.Raw, contPayload)
+		}
+		if ccpaBaseDoc == nil || !helps.AntigravityDocHasInitialPaidCredits(ccpaBaseDoc) {
+			t.Fatalf("expected returned ccpaBaseDoc to retain unfinalized initial credits for leg 3+ parity, got %v", ccpaBaseDoc)
+		}
+	})
+
+	t.Run("aicode_null_override_on_leg2_does_not_resurrect_suppressed_paid_credits", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		var mu sync.Mutex
+		var upstreamBodies [][]byte
+		var reqNum int
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-cont-null-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			}
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			reqNum++
+			n := reqNum
+			upstreamBodies = append(upstreamBodies, append([]byte(nil), body...))
+			mu.Unlock()
+			if n == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"responseId":"resp-cont-8721-null","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-null-2"}]}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"response":{"responseId":"resp-cont-8721-null","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part2"}]},"finishReason":"STOP"}]}}`)),
+			}, nil
+		})
+
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha},
+			Payload: config.PayloadConfig{
+				Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{
+						Name:     "gemini-2.5-pro",
+						Protocol: "antigravity",
+						NotExist: []string{"continuationToken"},
+					}},
+					Params: []string{"aicode.enabledCredits.0"},
+				}},
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{
+						Name:     "gemini-2.5-pro",
+						Protocol: "antigravity",
+						Exist:    []string{"continuationToken"},
+					}},
+					Params: map[string]any{"aicode": nil},
+				}},
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		auth := &cliproxyauth.Auth{
+			ID:                "cont-8721-aicode-null",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-8721-null",
+				"refresh_token": "rt-cont-8721-aicode-null",
+				"project_id":    "proj-8721-null",
+				"paid_tier":     "g1-pro-tier",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+		rawPayload := []byte(`{"model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hello null override"}]}]}}`)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-2.5-pro",
+			Payload: rawPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(upstreamBodies) != 2 {
+			t.Fatalf("upstream requests = %d, want 2", len(upstreamBodies))
+		}
+		if ojson.GetBytesNoCopy(upstreamBodies[0], "aicode.enabledCredits").Exists() {
+			t.Fatalf("leg 1 v1alpha unexpectedly emitted aicode.enabledCredits: %s", upstreamBodies[0])
+		}
+		if got := ojson.GetBytesNoCopy(upstreamBodies[1], "enabledCreditTypes"); got.Exists() {
+			t.Fatalf("leg 2 v1internal resurrected enabledCreditTypes=%s after aicode=null override (body=%s)", got.Raw, upstreamBodies[1])
+		}
+	})
+
+	t.Run("indexed_override_on_leg2_explicitly_enabling_paid_credits_is_honored", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		var mu sync.Mutex
+		var upstreamBodies [][]byte
+		var reqNum int
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-cont-idx-ovr-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			}
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			reqNum++
+			n := reqNum
+			upstreamBodies = append(upstreamBodies, append([]byte(nil), body...))
+			mu.Unlock()
+			if n == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"responseId":"resp-cont-8721-idx","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part1"}]},"finishReason":"CONTINUATION","continuationToken":"tok-idx-2"}]}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"response":{"responseId":"resp-cont-8721-idx","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"part2"}]},"finishReason":"STOP"}]}}`)),
+			}, nil
+		})
+
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha},
+			Payload: config.PayloadConfig{
+				Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{
+						Name:     "gemini-2.5-pro",
+						Protocol: "antigravity",
+						NotExist: []string{"continuationToken"},
+					}},
+					Params: []string{"aicode.enabledCredits.0"},
+				}},
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{
+						Name:     "gemini-2.5-pro",
+						Protocol: "antigravity",
+						Exist:    []string{"continuationToken"},
+					}},
+					Params: map[string]any{"enabledCreditTypes.0": "GOOGLE_ONE_AI"},
+				}},
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		auth := &cliproxyauth.Auth{
+			ID:                "cont-8721-indexed-override",
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "broad-tok-8721-idx",
+				"refresh_token": "rt-cont-8721-indexed-override",
+				"project_id":    "proj-8721-idx",
+				"paid_tier":     "g1-pro-tier",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+		rawPayload := []byte(`{"model":"gemini-2.5-pro","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hello indexed override"}]}]}}`)
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+
+		_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+			Model:   "gemini-2.5-pro",
+			Payload: rawPayload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(upstreamBodies) != 2 {
+			t.Fatalf("upstream requests = %d, want 2", len(upstreamBodies))
+		}
+		if ojson.GetBytesNoCopy(upstreamBodies[0], "aicode.enabledCredits").Exists() {
+			t.Fatalf("leg 1 v1alpha unexpectedly emitted aicode.enabledCredits: %s", upstreamBodies[0])
+		}
+		if got := ojson.GetBytesNoCopy(upstreamBodies[1], "enabledCreditTypes").Raw; got != `["GOOGLE_ONE_AI"]` {
+			t.Fatalf("leg 2 v1internal enabledCreditTypes = %s, want [\"GOOGLE_ONE_AI\"] (body=%s)", got, upstreamBodies[1])
+		}
+	})
+}

@@ -491,3 +491,216 @@ func TestParseRetryAfterHeaderDuration_RetryAfterMSPrecedence(t *testing.T) {
 		}
 	})
 }
+
+func TestGoogleStructuredRetryDelay_SnakeCaseProtoJSON(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("ParseRetryDelay and ParseRetryDelayWithHeaders honor snake_case retry_delay and quota_reset_delay", func(t *testing.T) {
+		tests := []struct {
+			name string
+			body string
+			want time.Duration
+		}{
+			{
+				name: "RetryInfo retry_delay",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"250s"}]}}`,
+				want: 250 * time.Second,
+			},
+			{
+				name: "RetryInfo zero retry_delay preserved",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"0s"}]}}`,
+				want: 0,
+			},
+			{
+				name: "ErrorInfo metadata.quota_reset_delay",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_reset_delay":"300s"}}]}}`,
+				want: 300 * time.Second,
+			},
+			{
+				name: "ErrorInfo zero metadata.quota_reset_delay preserved",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_reset_delay":"0s"}}]}}`,
+				want: 0,
+			},
+			{
+				name: "array wrapped response.error retry_delay",
+				body: `[{"response":{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"45s"}]}}}]`,
+				want: 45 * time.Second,
+			},
+			{
+				name: "empty camelCase retryDelay falls back to retry_delay",
+				body: `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"","retry_delay":"90s"}]}}`,
+				want: 90 * time.Second,
+			},
+			{
+				name: "malformed camelCase retryDelay falls back to retry_delay",
+				body: `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"invalid","retry_delay":"75s"}]}}`,
+				want: 75 * time.Second,
+			},
+			{
+				name: "empty camelCase quotaResetDelay falls back to quota_reset_delay",
+				body: `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"","quota_reset_delay":"180s"}}]}}`,
+				want: 180 * time.Second,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, errParse := ParseRetryDelay([]byte(tc.body))
+				if errParse != nil || got == nil || *got != tc.want {
+					t.Fatalf("ParseRetryDelay() = (%v, %v), want %v", got, errParse, tc.want)
+				}
+				gotHdr, errHdr := ParseRetryDelayWithHeaders(nil, []byte(tc.body), now)
+				if errHdr != nil || gotHdr == nil || *gotHdr != tc.want {
+					t.Fatalf("ParseRetryDelayWithHeaders() = (%v, %v), want %v", gotHdr, errHdr, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("ParseGoogleRetryAfter honors snake_case retry_delay and quota_reset_delay", func(t *testing.T) {
+		bodyRetry := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"250s"}]}}`)
+		if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, bodyRetry, now); got == nil || *got != 250*time.Second {
+			t.Fatalf("ParseGoogleRetryAfter(retry_delay) = %v, want 250s", got)
+		}
+
+		bodyQuota := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quota_reset_delay":"180s"}}]}}`)
+		if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, bodyQuota, now); got == nil || *got != 180*time.Second {
+			t.Fatalf("ParseGoogleRetryAfter(quota_reset_delay) = %v, want 180s", got)
+		}
+
+		bodyZero := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"0s"}]}}`)
+		if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, bodyZero, now); got != nil {
+			t.Fatalf("ParseGoogleRetryAfter(zero retry_delay) = %v, want nil", *got)
+		}
+	})
+
+	t.Run("ParseLastRetryInfoDelayWithHeaders honors snake_case retry_delay and quota_reset_delay", func(t *testing.T) {
+		bodyMulti := []byte(`{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12s"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"3s"}]}}`)
+		got, errParse := ParseLastRetryInfoDelayWithHeaders(nil, bodyMulti, now)
+		if errParse != nil || got == nil || *got != 3*time.Second {
+			t.Fatalf("ParseLastRetryInfoDelayWithHeaders(multi) = (%v, %v), want 3s", got, errParse)
+		}
+
+		bodyQuota := []byte(`{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quota_reset_delay":"25s"}}]}}`)
+		gotQuota, errQuota := ParseLastRetryInfoDelayWithHeaders(nil, bodyQuota, now)
+		if errQuota != nil || gotQuota == nil || *gotQuota != 25*time.Second {
+			t.Fatalf("ParseLastRetryInfoDelayWithHeaders(quota_reset_delay) = (%v, %v), want 25s", gotQuota, errQuota)
+		}
+	})
+
+	t.Run("MaxRetryDelayWithHeaders and ExceedsAntigravityRetryDelayCeiling honor snake_case in valid and truncated JSON", func(t *testing.T) {
+		validCases := []struct {
+			name        string
+			body        string
+			wantMax     time.Duration
+			wantExceeds bool
+		}{
+			{
+				name:        "RetryInfo retry_delay exceeding 240s",
+				body:        `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"241s"}]}}`,
+				wantMax:     241 * time.Second,
+				wantExceeds: true,
+			},
+			{
+				name:        "ErrorInfo metadata.quota_reset_delay exceeding 240s",
+				body:        `{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quota_reset_delay":"250s"}}]}}`,
+				wantMax:     250 * time.Second,
+				wantExceeds: true,
+			},
+			{
+				name:        "RetryInfo camelCase takes precedence over snake_case on same detail",
+				body:        `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"5s","retry_delay":"250s"}]}}`,
+				wantMax:     5 * time.Second,
+				wantExceeds: false,
+			},
+			{
+				name:        "ErrorInfo camelCase takes precedence over snake_case on same detail",
+				body:        `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"5s","quota_reset_delay":"250s"}}]}}`,
+				wantMax:     5 * time.Second,
+				wantExceeds: false,
+			},
+			{
+				name:        "RetryInfo empty camelCase falls back to snake_case",
+				body:        `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"","retry_delay":"250s"}]}}`,
+				wantMax:     250 * time.Second,
+				wantExceeds: true,
+			},
+			{
+				name:        "ErrorInfo empty camelCase falls back to snake_case",
+				body:        `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"","quota_reset_delay":"250s"}}]}}`,
+				wantMax:     250 * time.Second,
+				wantExceeds: true,
+			},
+			{
+				name:        "multiple detail entries with camelCase and snake_case still take max",
+				body:        `{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"5s"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"250s"}]}}`,
+				wantMax:     250 * time.Second,
+				wantExceeds: true,
+			},
+			{
+				name:        "truncated JSON with complete snake_case retry_delay exceeding 240s",
+				body:        `{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"300s"}`,
+				wantMax:     300 * time.Second,
+				wantExceeds: true,
+			},
+			{
+				name:        "truncated JSON with complete snake_case quota_reset_delay exceeding 240s",
+				body:        `{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quota_reset_delay":"300s"}`,
+				wantMax:     300 * time.Second,
+				wantExceeds: true,
+			},
+		}
+
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotMax := MaxRetryDelayWithHeaders(nil, []byte(tc.body), now)
+				if gotMax == nil || *gotMax != tc.wantMax {
+					t.Fatalf("MaxRetryDelayWithHeaders() = %v, want %v", gotMax, tc.wantMax)
+				}
+				if gotExceeds := ExceedsAntigravityRetryDelayCeiling(nil, []byte(tc.body), now); gotExceeds != tc.wantExceeds {
+					t.Fatalf("ExceedsAntigravityRetryDelayCeiling() = %v, want %v", gotExceeds, tc.wantExceeds)
+				}
+			})
+		}
+
+		truncatedCases := []struct {
+			name string
+			raw  string
+			want bool
+		}{
+			{
+				name: "unclosed retry_delay key at EOF",
+				raw:  `{"error":{"details":[{"retry_delay`,
+				want: true,
+			},
+			{
+				name: "unclosed quota_reset_delay key at EOF",
+				raw:  `{"error":{"details":[{"quota_reset_delay`,
+				want: true,
+			},
+			{
+				name: "truncated retry_delay value at EOF",
+				raw:  `{"error":{"details":[{"retry_delay":"999`,
+				want: true,
+			},
+			{
+				name: "truncated quota_reset_delay value at EOF",
+				raw:  `{"error":{"details":[{"quota_reset_delay":"999`,
+				want: true,
+			},
+			{
+				name: "valid short retry_delay and null quota_reset_delay with unrelated truncated key stays false",
+				raw:  `{"error":{"details":[{"retry_delay":"2s","quota_reset_delay":null,"other":"trunc`,
+				want: false,
+			},
+		}
+
+		for _, tc := range truncatedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := ExceedsAntigravityRetryDelayCeiling(nil, []byte(tc.raw), now); got != tc.want {
+					t.Fatalf("ExceedsAntigravityRetryDelayCeiling(%q) = %v, want %v", tc.raw, got, tc.want)
+				}
+			})
+		}
+	})
+}

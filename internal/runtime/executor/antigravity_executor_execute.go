@@ -356,27 +356,13 @@ unaryLegLoop:
 				}
 				usingAICode = false
 			} else {
-				contDoc := helps.BuildAntigravityContinuationDoc(leg1BaseDoc, nextToken)
-				helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
-				helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
-				if built.fallbackSuppressPaidCredits {
-					contDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contDoc)
-				}
-				contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-				helps.FinalizePayloadDoc(ctx, contDoc)
-				if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-					err = statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+				contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, nextToken, selection.ID)
+				if errCont != nil {
+					err = errCont
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					return resp, err
 				}
-				legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
-				contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-				if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-					err = errCredits
-					helps.RecordAPIResponseError(ctx, e.cfg, err)
-					return resp, err
-				}
-				currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+				currentLegPayload = contPayload
 			}
 		}
 
@@ -1087,29 +1073,14 @@ claudeLegLoop:
 				}
 				usingAICode = false
 			} else {
-				contDoc := helps.BuildAntigravityContinuationDoc(leg1BaseDoc, nextToken)
-				helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
-				helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
-				if built.fallbackSuppressPaidCredits {
-					contDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contDoc)
-				}
-				contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-				helps.FinalizePayloadDoc(ctx, contDoc)
-				if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-					err = statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+				contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, nextToken, selection.ID)
+				if errCont != nil {
+					err = errCont
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					reporter.PublishFailure(ctx, err)
 					return cliproxyexecutor.Response{}, err
 				}
-				legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
-				contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-				if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-					err = errCredits
-					helps.RecordAPIResponseError(ctx, e.cfg, err)
-					reporter.PublishFailure(ctx, err)
-					return cliproxyexecutor.Response{}, err
-				}
-				currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+				currentLegPayload = contPayload
 			}
 		}
 		maxRetries := helps.AntigravityMaxTPURetries

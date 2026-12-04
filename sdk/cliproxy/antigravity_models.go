@@ -2459,6 +2459,22 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	fetchLicensesFlag, _ := cfgResp.BoolFlag(antigravityAICodeFlagUseFetchLicenses)
 	if mode == internalconfig.AntigravityAICodeEndpointModeV1Alpha || (fetchLicensesFlag && antigravityAutoSelectsAICode(cfgResp)) {
 		licResp, licStatus, errLic := sdkauth.FetchAICodeLicenses(ctx, probeReq)
+		if (errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil) &&
+			licStatus == sdkauth.AntigravityProbeStatusUnauthorized {
+			retried, failureOutcome := refreshTokenOn401(probeReq.AccessToken, cfgResp.BoolFlags)
+			if !retried && failureOutcome != antigravityAICodeProbeSkipped {
+				if failureOutcome == antigravityAICodeProbeScopeCooldown {
+					return nil, nil, "", failureOutcome, antigravityAICodeLicenseScopeInsufficient
+				}
+				return nil, nil, "", failureOutcome, antigravityAICodeLicenseTransientError
+			}
+			if retried {
+				licResp, licStatus, errLic = sdkauth.FetchAICodeLicenses(ctx, probeReq)
+				if licStatus == sdkauth.AntigravityProbeStatusUnsupported || licStatus == sdkauth.AntigravityProbeStatusTransientError {
+					return nil, nil, "", antigravityAICodeProbeAuthError, antigravityAICodeLicenseTransientError
+				}
+			}
+		}
 		if errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil {
 			switch licStatus {
 			case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2584,11 +2600,13 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	previouslyDenied := antigravityCapabilityCache[cacheKey].hints.strictAICodeDenial
 	antigravityCapabilityMu.RUnlock()
 	switch aicodeOutcome {
-	case antigravityAICodeProbeStrictDenial, antigravityAICodeProbeLocationNotEligible, antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeProbeRateLimited, antigravityAICodeProbeAuthError, antigravityAICodeProbeScopeCooldown:
+	case antigravityAICodeProbeStrictDenial, antigravityAICodeProbeLocationNotEligible, antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeProbeAuthError, antigravityAICodeProbeScopeCooldown:
 		return antigravityModelCapabilityProbeResult{
 			hints:  antigravityModelCapabilityHints{strictAICodeDenial: true},
 			status: antigravityProbeStatusForbidden,
 		}
+	case antigravityAICodeProbeRateLimited:
+		return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusTransientError}
 	case antigravityAICodeProbeUnsupported:
 		if previouslyDenied {
 			return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusTransientError}

@@ -204,3 +204,61 @@ func TestAntigravityContinuationReadsSnakeCaseUsageAndMetadata(t *testing.T) {
 		t.Fatal("snake_case grounding metadata was not recognized as content")
 	}
 }
+
+func TestBuildCompactAntigravityContinuationPayloadStripsTopLevelEnvelopeFields(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		wantToken string
+	}{
+		{
+			name:      "request token with outer contents and continuation tokens",
+			payload:   `{"project":"p1","contents":[],"continuationToken":"outer-tok","continuation_token":"outer-snake","request":{"sessionId":"s1","contents":[],"continuationToken":"req-tok","continuation_token":"req-snake"}}`,
+			wantToken: "req-tok",
+		},
+		{
+			name:      "top-level continuationToken promoted into request object",
+			payload:   `{"project":"p1","contents":[],"continuationToken":"outer-only-tok","request":{"sessionId":"s2"}}`,
+			wantToken: "outer-only-tok",
+		},
+		{
+			name:      "top-level snake_case continuation_token and null contents",
+			payload:   `{"project":"p1","contents":null,"continuation_token":"outer-snake-tok","request":{"sessionId":"s3"}}`,
+			wantToken: "outer-snake-tok",
+		},
+		{
+			name:      "unicode-escaped and duplicate top-level fields on request-wrapped payload",
+			payload:   `{"project":"p1","\u0063ontents":[],"\u0063ontinuationToken":"esc-tok","continuationToken":"dup-tok","\u0063ontinuation_token":"esc-snake","request":{"sessionId":"s4"}}`,
+			wantToken: "esc-tok",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compact, ok := BuildCompactAntigravityContinuationPayload([]byte(tc.payload), "gemini-4-carbon-high")
+			if !ok {
+				t.Fatalf("BuildCompactAntigravityContinuationPayload returned ok=false for %s", tc.payload)
+			}
+			if got := ojson.GetBytesNoCopy(compact, "request.continuationToken").String(); got != tc.wantToken {
+				t.Fatalf("request.continuationToken = %q, want %q; body=%s", got, tc.wantToken, compact)
+			}
+			if got := ojson.GetBytesNoCopy(compact, "project").String(); got != "p1" {
+				t.Fatalf("project = %q, want p1; body=%s", got, compact)
+			}
+			if got := ojson.GetBytesNoCopy(compact, "model").String(); got != "gemini-4-carbon-high" {
+				t.Fatalf("model = %q, want gemini-4-carbon-high; body=%s", got, compact)
+			}
+			for _, forbidden := range []string{
+				"contents",
+				"continuationToken",
+				"continuation_token",
+				"request.contents",
+				"request.continuation_token",
+			} {
+				if ojson.GetBytesNoCopy(compact, forbidden).Exists() {
+					t.Fatalf("unexpected %q survived in compact continuation payload: %s", forbidden, compact)
+				}
+			}
+		})
+	}
+}

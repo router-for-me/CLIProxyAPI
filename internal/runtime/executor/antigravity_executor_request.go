@@ -520,11 +520,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 		_ = fbDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 	}
 	hadInitialPaidCredits := helps.AntigravityDocHasInitialPaidCredits(fbDoc)
-	fbUnfinalizedDoc := fbDoc
-	if built.fallbackSuppressPaidCredits {
-		fbUnfinalizedDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbDoc)
-	}
-	fbUnfinalizedBase := fbUnfinalizedDoc.Bytes()
+	fbUnfinalizedBase := fbDoc.Bytes()
 	fbStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(fbDoc, built.stagedExperienceForV1InternalDoc(fbDoc))
 	fbStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
 	helps.FinalizePayloadDoc(ctx, fbDoc)
@@ -595,21 +591,10 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 		canonicalizeAntigravityToolConfigForValidatedDoc(ccpaBaseDoc)
 		_ = ccpaBaseDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 	}
-	if built.fallbackSuppressPaidCredits {
-		ccpaBaseDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(ccpaBaseDoc)
+	contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, ccpaBaseDoc, continuationToken, modelID)
+	if errCont != nil {
+		return nil, nil, nil, errCont
 	}
-	contDoc := helps.BuildAntigravityContinuationDoc(ccpaBaseDoc, continuationToken)
-	contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-	helps.FinalizePayloadDoc(ctx, contDoc)
-	if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-		return nil, nil, nil, statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
-	}
-	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
-	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-		return nil, nil, nil, errCredits
-	}
-	contPayload := helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
 	reqOpts := antigravityRequestOptionsFromContext(ctx)
 	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, built.fallbackBaseURL)
 	path := antigravityGeneratePath
@@ -633,6 +618,34 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 		return nil, nil, nil, errReq
 	}
 	return httpReq, contPayload, ccpaBaseDoc, nil
+}
+
+func buildContinuationV1InternalPayload(
+	ctx context.Context,
+	built antigravityBuiltRequest,
+	baseDoc *ojson.Doc,
+	continuationToken string,
+	modelID string,
+) ([]byte, error) {
+	contDoc := helps.BuildAntigravityContinuationDoc(baseDoc, continuationToken)
+	helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
+	helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
+	hadInitialPaidCredits := helps.AntigravityDocHasInitialPaidCredits(contDoc)
+	contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
+	contStagedCredits.SuppressedInitialPaidCredits = built.fallbackSuppressPaidCredits && hadInitialPaidCredits
+	helps.FinalizePayloadDoc(ctx, contDoc)
+	if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+	}
+	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
+	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
+	if contStagedCredits.SuppressedInitialPaidCredits && !helps.AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx, contDoc) {
+		contWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contWireDoc)
+	}
+	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
+		return nil, errCredits
+	}
+	return helps.SerializeAntigravityPayload(contWireDoc, legIsAgent), nil
 }
 
 func (e *AntigravityExecutor) buildRequestForModelDocRouted(
@@ -729,16 +742,19 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if errEnums := helps.NormalizeAntigravityAICodeRequestEnumsDoc(doc); errEnums != nil {
 			return out, statusErr{code: http.StatusBadRequest, msg: errEnums.Error(), requestScoped: true, requestStop: true}
 		}
-	} else if hasV1InternalOnlyThinkingLevel && wantAICode {
-		if !reqOpts.preserveSafetySettings {
-			_ = doc.Delete("request.safety_settings")
-			_ = doc.Delete("safetySettings")
-			_ = doc.Delete("safety_settings")
+	} else {
+		if hasV1InternalOnlyThinkingLevel && wantAICode {
+			if !reqOpts.preserveSafetySettings {
+				_ = doc.Delete("request.safety_settings")
+				_ = doc.Delete("safetySettings")
+				_ = doc.Delete("safety_settings")
+			}
+			// Fold top-level and snake_case aliases into canonical request.* paths
+			// BEFORE FinalizePayloadDoc when rerouting v1alpha-targeted traffic to v1internal.
+			helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
 		}
-		// Fold top-level and snake_case aliases into canonical request.* paths and
-		// normalize numeric-string/lowercase thinkingLevel values to valid ProtoJSON
-		// BEFORE FinalizePayloadDoc when rerouting v1alpha-targeted traffic to v1internal.
-		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
+		// Normalize numeric-string and lowercase thinkingLevel values to valid
+		// ProtoJSON BEFORE FinalizePayloadDoc on all v1internal routes.
 		normalizeAntigravityV1InternalThinkingLevelDoc(doc)
 	}
 	if !isContinuationReq {
@@ -1055,21 +1071,27 @@ func normalizeAntigravityV1InternalThinkingLevelDoc(doc *ojson.Doc) {
 	if doc == nil {
 		return
 	}
-	const path = "request.generationConfig.thinkingConfig.thinkingLevel"
-	val := doc.Get(path)
-	if val.Type != ojson.String {
-		return
-	}
-	trimmed := strings.TrimSpace(val.Str)
-	if trimmed == "" {
-		return
-	}
-	if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
-		_ = doc.Set(path, code)
-		return
-	}
-	if upper := strings.ToUpper(trimmed); val.Str != upper {
-		_ = doc.Set(path, upper)
+	for _, container := range []string{"request.generationConfig", "request.generation_config"} {
+		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+			for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
+				path := container + "." + tcKey + "." + levelKey
+				val := doc.Get(path)
+				if val.Type != ojson.String {
+					continue
+				}
+				trimmed := strings.TrimSpace(val.Str)
+				if trimmed == "" {
+					continue
+				}
+				if code, errParse := strconv.ParseInt(trimmed, 10, 64); errParse == nil {
+					_ = doc.Set(path, code)
+					continue
+				}
+				if upper := strings.ToUpper(trimmed); val.Str != upper {
+					_ = doc.Set(path, upper)
+				}
+			}
+		}
 	}
 }
 
@@ -1082,7 +1104,8 @@ func disableAntigravityPublicCompactionToolExecutionDoc(doc *ojson.Doc) {
 	}
 	tools := doc.Get("request.tools")
 	hasTools := tools.IsArray() && len(tools.Array()) > 0
-	if hasTools || doc.Get("request.toolConfig").Exists() {
+	if hasTools || doc.Get("request.toolConfig").Exists() || doc.Get("request.tool_config").Exists() {
+		_ = doc.Delete("request.tool_config")
 		_ = doc.SetRaw("request.toolConfig", `{"functionCallingConfig":{"mode":"NONE"}}`)
 	}
 }

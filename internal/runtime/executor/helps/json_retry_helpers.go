@@ -15,7 +15,7 @@ import (
 
 var (
 	reGoogleMessageRetryDuration = regexp.MustCompile(`(?i)\b(?:after|retry\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b`)
-	rePartialJSONRetryDelayField = regexp.MustCompile(`"(?:retryDelay|quotaResetDelay)"\s*:\s*"([^"\\]+)"`)
+	rePartialJSONRetryDelayField = regexp.MustCompile(`"(?:retryDelay|retry_delay|quotaResetDelay|quota_reset_delay)"\s*:\s*"([^"\\]+)"`)
 )
 
 // DeleteJSONField removes a top-level or nested JSON field from a payload.
@@ -125,19 +125,11 @@ func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Ti
 				for _, detail := range details.Array() {
 					switch strings.TrimSpace(detail.Get("@type").String()) {
 					case "type.googleapis.com/google.rpc.RetryInfo":
-						retryDelay := strings.TrimSpace(detail.Get("retryDelay").String())
-						if retryDelay == "" {
-							continue
-						}
-						if duration, errParse := time.ParseDuration(strings.ToLower(retryDelay)); errParse == nil {
+						if duration, ok := parseStructuredRetryDelayField(detail, true, "retryDelay", "retry_delay"); ok {
 							observe(duration)
 						}
 					case "type.googleapis.com/google.rpc.ErrorInfo":
-						quotaResetDelay := strings.TrimSpace(detail.Get("metadata.quotaResetDelay").String())
-						if quotaResetDelay == "" {
-							continue
-						}
-						if duration, errParse := time.ParseDuration(strings.ToLower(quotaResetDelay)); errParse == nil {
+						if duration, ok := parseStructuredRetryDelayField(detail, true, "metadata.quotaResetDelay", "metadata.quota_reset_delay"); ok {
 							observe(duration)
 						}
 					}
@@ -195,10 +187,15 @@ func isJSONWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
+func isRetryDelayJSONKey(key string) bool {
+	return key == "retryDelay" || key == "retry_delay" || key == "quotaResetDelay" || key == "quota_reset_delay"
+}
+
 // hasTruncatedRetryDelayKey reports whether a truncated/invalid JSON payload
-// contains a "retryDelay" or "quotaResetDelay" object key whose value cannot be
-// fully parsed before EOF (or an unclosed key at EOF). It scans trimmed in a
-// single O(n) pass tracking string/escape state and the {/[ container stack.
+// contains a retryDelay/retry_delay or quotaResetDelay/quota_reset_delay object
+// key whose value cannot be fully parsed before EOF (or an unclosed key at EOF).
+// It scans trimmed in a single O(n) pass tracking string/escape state and the
+// {/[ container stack.
 func hasTruncatedRetryDelayKey(raw string) bool {
 	trimmed := strings.TrimRight(raw, " \t\r\n")
 	var stack []byte
@@ -245,13 +242,13 @@ func hasTruncatedRetryDelayKey(raw string) bool {
 			if !closed {
 				if isKeyPos {
 					key := trimmed[strStart:]
-					return key == "retryDelay" || key == "quotaResetDelay"
+					return isRetryDelayJSONKey(key)
 				}
 				return false
 			}
 			key := trimmed[strStart:i]
 			lastNonWS = '"'
-			if !isKeyPos || (key != "retryDelay" && key != "quotaResetDelay") {
+			if !isKeyPos || !isRetryDelayJSONKey(key) {
 				continue
 			}
 
@@ -351,6 +348,20 @@ func isValidRetryDuration(d time.Duration, allowZero bool) bool {
 	return d > 0
 }
 
+func parseStructuredRetryDelayField(detail ojson.Result, allowZero bool, paths ...string) (time.Duration, bool) {
+	for _, path := range paths {
+		raw := strings.TrimSpace(detail.Get(path).String())
+		if raw == "" {
+			continue
+		}
+		duration, errParse := time.ParseDuration(strings.ToLower(raw))
+		if errParse == nil && isValidRetryDuration(duration, allowZero) {
+			return duration, true
+		}
+	}
+	return 0, false
+}
+
 func parseLastGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Duration {
 	if len(errorBody) == 0 {
 		return nil
@@ -372,12 +383,7 @@ func parseLastGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.RetryInfo" {
 			continue
 		}
-		retryDelay := strings.TrimSpace(detail.Get("retryDelay").String())
-		if retryDelay == "" {
-			continue
-		}
-		duration, errParse := time.ParseDuration(strings.ToLower(retryDelay))
-		if errParse == nil && isValidRetryDuration(duration, allowZero) {
+		if duration, ok := parseStructuredRetryDelayField(detail, allowZero, "retryDelay", "retry_delay"); ok {
 			val := duration
 			lastRetryInfo = &val
 		}
@@ -389,12 +395,7 @@ func parseLastGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
 			continue
 		}
-		quotaResetDelay := strings.TrimSpace(detail.Get("metadata.quotaResetDelay").String())
-		if quotaResetDelay == "" {
-			continue
-		}
-		duration, errParse := time.ParseDuration(strings.ToLower(quotaResetDelay))
-		if errParse == nil && isValidRetryDuration(duration, allowZero) {
+		if duration, ok := parseStructuredRetryDelayField(detail, allowZero, "metadata.quotaResetDelay", "metadata.quota_reset_delay"); ok {
 			return &duration
 		}
 	}
@@ -421,12 +422,7 @@ func parseGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Dur
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.RetryInfo" {
 			continue
 		}
-		retryDelay := strings.TrimSpace(detail.Get("retryDelay").String())
-		if retryDelay == "" {
-			continue
-		}
-		duration, errParse := time.ParseDuration(strings.ToLower(retryDelay))
-		if errParse == nil && isValidRetryDuration(duration, allowZero) {
+		if duration, ok := parseStructuredRetryDelayField(detail, allowZero, "retryDelay", "retry_delay"); ok {
 			return &duration
 		}
 	}
@@ -434,12 +430,7 @@ func parseGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Dur
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
 			continue
 		}
-		quotaResetDelay := strings.TrimSpace(detail.Get("metadata.quotaResetDelay").String())
-		if quotaResetDelay == "" {
-			continue
-		}
-		duration, errParse := time.ParseDuration(strings.ToLower(quotaResetDelay))
-		if errParse == nil && isValidRetryDuration(duration, allowZero) {
+		if duration, ok := parseStructuredRetryDelayField(detail, allowZero, "metadata.quotaResetDelay", "metadata.quota_reset_delay"); ok {
 			return &duration
 		}
 	}

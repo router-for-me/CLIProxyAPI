@@ -38,20 +38,20 @@ func TestAuthDispatchTransportsSchedulerContext(t *testing.T) {
 
 func TestSchedulerProtocolNegotiationAndHotReload(t *testing.T) {
 	client := &Client{}
-	if errDecode := client.updateSchedulerProtocol([]byte("home-copilot-decisions: true\nhome-scheduler-protocol: 1\n")); errDecode != nil || client.SchedulerProtocol() != 1 || !client.SupportsCopilotDecisions() {
-		t.Fatalf("protocol=%d error=%v", client.SchedulerProtocol(), errDecode)
+	if errDecode := client.updateSchedulerProtocol([]byte("home-decisions: true\nhome-scheduler-protocol: 1\n")); errDecode != nil || client.SchedulerProtocol() != 1 || !client.SupportsDecisions() {
+		t.Fatalf("protocol=%d decisions=%t error=%v", client.SchedulerProtocol(), client.SupportsDecisions(), errDecode)
 	}
 	if errDecode := client.updateSchedulerProtocol([]byte("home-scheduler-protocol: invalid\n")); errDecode == nil {
 		t.Fatal("malformed capabilities accepted")
 	}
-	if client.SchedulerProtocol() != 1 {
+	if client.SchedulerProtocol() != 1 || !client.SupportsDecisions() {
 		t.Fatal("failed decode changed capability state")
 	}
-	if errApply := client.handleSubscriptionPayload(t.Context(), redisChannelConfig, "host: localhost\n", func([]byte) error { return nil }); errApply != nil || client.SchedulerProtocol() != 0 || client.SupportsCopilotDecisions() {
-		t.Fatalf("legacy config protocol=%d error=%v", client.SchedulerProtocol(), errApply)
+	if errApply := client.handleSubscriptionPayload(t.Context(), redisChannelConfig, "home-copilot-decisions: true\n", func([]byte) error { return nil }); errApply != nil || client.SchedulerProtocol() != 0 || client.SupportsDecisions() {
+		t.Fatalf("legacy config protocol=%d decisions=%t error=%v", client.SchedulerProtocol(), client.SupportsDecisions(), errApply)
 	}
-	if errApply := client.handleSubscriptionPayload(t.Context(), redisChannelConfig, "home-scheduler-protocol: 1\n", func([]byte) error { return nil }); errApply != nil || client.SchedulerProtocol() != 1 {
-		t.Fatalf("new config protocol=%d error=%v", client.SchedulerProtocol(), errApply)
+	if errApply := client.handleSubscriptionPayload(t.Context(), redisChannelConfig, "home-scheduler-protocol: 1\nhome-decisions: true\n", func([]byte) error { return nil }); errApply != nil || client.SchedulerProtocol() != 1 || !client.SupportsDecisions() {
+		t.Fatalf("new config protocol=%d decisions=%t error=%v", client.SchedulerProtocol(), client.SupportsDecisions(), errApply)
 	}
 }
 

@@ -536,6 +536,8 @@ func writeResponsesWebsocketTerminalError(
 			}
 			return nil, false, errBuild
 		}
+	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketErrorPayload(payload); errNorm == nil {
+		payload = normalizedPayload
 	}
 
 	var wrote bool
@@ -951,17 +953,15 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 
 	hasErrorField := false
 	if len(body) > 0 && json.Valid(body) {
-		errorNode := ojson.GetBytesNoCopy(body, "error")
-		var errSet error
-		if errorNode.Exists() {
-			errSet = payloadDoc.SetRawBytes("error", []byte(errorNode.Raw))
-		} else {
-			errSet = payloadDoc.SetRawBytes("error", body)
+		if errObjBytes, ok := extractResponsesWebsocketErrorObject(body); ok {
+			if errSet := payloadDoc.SetRawBytes("error", errObjBytes); errSet != nil {
+				return nil, errSet
+			}
+			if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, errObjBytes); errNorm != nil {
+				return nil, errNorm
+			}
+			hasErrorField = true
 		}
-		if errSet != nil {
-			return nil, errSet
-		}
-		hasErrorField = true
 	}
 
 	if !hasErrorField {
@@ -978,6 +978,83 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		if errSet := payloadDoc.Set("error.event_id", turnErr.EventID); errSet != nil {
 			return nil, errSet
 		}
+	}
+	return payloadDoc.Bytes(), nil
+}
+
+// extractResponsesWebsocketErrorObject extracts an error JSON object from an
+// upstream error body, unwrapping Google-style single-element arrays when needed.
+func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
+	errorNode := ojson.GetBytesNoCopy(body, "error")
+	if errorNode.Exists() {
+		if errorNode.IsObject() {
+			return []byte(errorNode.Raw), true
+		}
+		return nil, false
+	}
+	root := util.ParseGJSONBytesNoCopy(body)
+	if root.IsObject() {
+		return body, true
+	}
+	if root.IsArray() && len(root.Array()) == 1 {
+		firstError := ojson.GetBytesNoCopy(body, "0.error")
+		if firstError.Exists() && firstError.IsObject() {
+			return []byte(firstError.Raw), true
+		}
+	}
+	return nil, false
+}
+
+// resolvedResponsesWebsocketErrorCode inspects an error object's code field and
+// returns whether it must be rewritten to conform to the OpenAI Responses
+// WebSocket schema (string or null), along with the replacement string (empty
+// means the field should be deleted).
+func resolvedResponsesWebsocketErrorCode(errObjRaw []byte) (string, bool) {
+	codeNode := ojson.GetBytesNoCopy(errObjRaw, "code")
+	if !codeNode.Exists() || codeNode.Type == ojson.String || codeNode.Type == ojson.Null {
+		return "", false
+	}
+
+	statusNode := ojson.GetBytesNoCopy(errObjRaw, "status")
+	if statusNode.Type == ojson.String {
+		if statusStr := strings.TrimSpace(statusNode.String()); statusStr != "" {
+			return statusStr, true
+		}
+	}
+	if codeNode.Type == ojson.Number || codeNode.Type == ojson.True || codeNode.Type == ojson.False {
+		return strings.TrimSpace(codeNode.Raw), true
+	}
+	return "", true
+}
+
+// normalizeResponsesWebsocketErrorCodeDoc mutates error.code directly on the
+// outer payloadDoc so the frame is serialized only once at exit.
+func normalizeResponsesWebsocketErrorCodeDoc(payloadDoc *ojson.Doc, errObjRaw []byte) error {
+	normalizedCode, needsRewrite := resolvedResponsesWebsocketErrorCode(errObjRaw)
+	if !needsRewrite {
+		return nil
+	}
+	if normalizedCode != "" {
+		return payloadDoc.Set("error.code", normalizedCode)
+	}
+	return payloadDoc.Delete("error.code")
+}
+
+func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
+	if len(payload) == 0 || !json.Valid(payload) {
+		return payload, nil
+	}
+	errorNode := ojson.GetBytesNoCopy(payload, "error")
+	if !errorNode.Exists() || !errorNode.IsObject() {
+		return payload, nil
+	}
+	rawErr := []byte(errorNode.Raw)
+	if _, needsRewrite := resolvedResponsesWebsocketErrorCode(rawErr); !needsRewrite {
+		return payload, nil
+	}
+	payloadDoc := ojson.NewDoc(payload)
+	if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, rawErr); errNorm != nil {
+		return nil, errNorm
 	}
 	return payloadDoc.Bytes(), nil
 }
