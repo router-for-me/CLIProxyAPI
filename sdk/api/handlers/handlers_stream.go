@@ -729,7 +729,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	bootstrapEligible := func(err error) bool {
 		if coreauth.IsContinuityTerminatedError(err) ||
 			coreauth.IsRequestStopError(err) ||
-			coreauth.IsTOSViolationError(err) {
+			coreauth.IsTOSViolationError(err) ||
+			coreauth.IsTerminalAuthError(err) ||
+			coreauth.IsStreamTruncatedError(err) ||
+			coreauth.IsAntigravityTOSPoolPauseError(err) ||
+			coreauth.IsUnclassifiedUnauthorizedError(err) {
 			return false
 		}
 		if coreauth.IsAntigravityValidationRequiredError(err) && !coreauth.IsRequestScopedContinueError(err) {
