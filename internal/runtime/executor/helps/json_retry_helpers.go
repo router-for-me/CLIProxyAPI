@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"net/http"
@@ -114,6 +115,32 @@ func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Ti
 		}
 	}
 
+	observePartialRaw := func(raw string) {
+		for _, idx := range rePartialJSONRetryDelayField.FindAllStringSubmatchIndex(raw, -1) {
+			if len(idx) < 4 || idx[2] < 0 || idx[3] < 0 {
+				continue
+			}
+			if idx[0] > 0 && raw[idx[0]-1] == '\\' {
+				continue
+			}
+			delayStr := strings.TrimSpace(raw[idx[2]:idx[3]])
+			if delayStr == "" {
+				continue
+			}
+			if duration, errParse := time.ParseDuration(strings.ToLower(delayStr)); errParse == nil {
+				observe(duration)
+			}
+		}
+		for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(raw, -1) {
+			if len(matches) < 2 || matches[1] == "" {
+				continue
+			}
+			if duration, errParse := time.ParseDuration(strings.ToLower(matches[1])); errParse == nil {
+				observe(duration)
+			}
+		}
+	}
+
 	unwrapped := UnwrapGoogleRPCErrorObjectBytes(errorBody)
 	if len(unwrapped) > 0 {
 		if ojson.ValidBytes(unwrapped) {
@@ -149,31 +176,11 @@ func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Ti
 					}
 				}
 			}
+			if trimmedBody := bytes.TrimSpace(errorBody); len(trimmedBody) > 0 && !ojson.ValidBytes(trimmedBody) {
+				observePartialRaw(string(trimmedBody))
+			}
 		} else {
-			raw := string(unwrapped)
-			for _, idx := range rePartialJSONRetryDelayField.FindAllStringSubmatchIndex(raw, -1) {
-				if len(idx) < 4 || idx[2] < 0 || idx[3] < 0 {
-					continue
-				}
-				if idx[0] > 0 && raw[idx[0]-1] == '\\' {
-					continue
-				}
-				delayStr := strings.TrimSpace(raw[idx[2]:idx[3]])
-				if delayStr == "" {
-					continue
-				}
-				if duration, errParse := time.ParseDuration(strings.ToLower(delayStr)); errParse == nil {
-					observe(duration)
-				}
-			}
-			for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(raw, -1) {
-				if len(matches) < 2 || matches[1] == "" {
-					continue
-				}
-				if duration, errParse := time.ParseDuration(strings.ToLower(matches[1])); errParse == nil {
-					observe(duration)
-				}
-			}
+			observePartialRaw(string(unwrapped))
 		}
 	}
 
@@ -334,8 +341,7 @@ func ExceedsAntigravityRetryDelayLimit(headers http.Header, errorBody []byte, no
 	if maxDelay != nil && *maxDelay > limit {
 		return true
 	}
-	unwrapped := UnwrapGoogleRPCErrorObjectBytes(errorBody)
-	if len(unwrapped) > 0 && !ojson.ValidBytes(unwrapped) && hasTruncatedRetryDelayKey(string(unwrapped)) {
+	if trimmedBody := bytes.TrimSpace(errorBody); len(trimmedBody) > 0 && !ojson.ValidBytes(trimmedBody) && hasTruncatedRetryDelayKey(string(trimmedBody)) {
 		return true
 	}
 	return false
@@ -366,9 +372,10 @@ func parseLastGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time
 	if len(errorBody) == 0 {
 		return nil
 	}
+	unwrapped := UnwrapGoogleRPCErrorObjectBytes(errorBody)
 	var details ojson.Result
-	for _, path := range []string{"error.details", "0.error.details", "response.error.details", "0.response.error.details"} {
-		candidate := ojson.GetBytesNoCopy(errorBody, path)
+	for _, path := range []string{"error.details", "response.error.details", "0.error.details", "0.response.error.details"} {
+		candidate := ojson.GetBytesNoCopy(unwrapped, path)
 		if candidate.Exists() && candidate.IsArray() {
 			details = candidate
 			break
@@ -406,9 +413,10 @@ func parseGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Dur
 	if len(errorBody) == 0 {
 		return nil
 	}
+	unwrapped := UnwrapGoogleRPCErrorObjectBytes(errorBody)
 	var details ojson.Result
-	for _, path := range []string{"error.details", "0.error.details", "response.error.details", "0.response.error.details"} {
-		candidate := ojson.GetBytesNoCopy(errorBody, path)
+	for _, path := range []string{"error.details", "response.error.details", "0.error.details", "0.response.error.details"} {
+		candidate := ojson.GetBytesNoCopy(unwrapped, path)
 		if candidate.Exists() && candidate.IsArray() {
 			details = candidate
 			break
@@ -503,9 +511,10 @@ func parseGoogleMessageRetryDelay(errorBody []byte, allowZero bool) *time.Durati
 	if len(errorBody) == 0 {
 		return nil
 	}
+	unwrapped := UnwrapGoogleRPCErrorObjectBytes(errorBody)
 	var message string
-	for _, path := range []string{"error.message", "0.error.message", "response.error.message", "0.response.error.message"} {
-		if candidate := strings.TrimSpace(ojson.GetBytesNoCopy(errorBody, path).String()); candidate != "" {
+	for _, path := range []string{"error.message", "response.error.message", "0.error.message", "0.response.error.message"} {
+		if candidate := strings.TrimSpace(ojson.GetBytesNoCopy(unwrapped, path).String()); candidate != "" {
 			message = candidate
 			break
 		}

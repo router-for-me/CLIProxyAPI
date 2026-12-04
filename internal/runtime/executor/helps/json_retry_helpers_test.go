@@ -704,3 +704,38 @@ func TestGoogleStructuredRetryDelay_SnakeCaseProtoJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestParseRetryDelay_MultiElementRPCArray(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+
+	retryInfoArr := []byte(`[{"candidates":[]},{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"45s"}]}}]`)
+	if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, retryInfoArr, now); got == nil || *got != 45*time.Second {
+		t.Fatalf("ParseGoogleRetryAfter(arr[1] RetryInfo) = %v, want 45s", got)
+	}
+	if got, errParse := ParseRetryDelay(retryInfoArr); errParse != nil || got == nil || *got != 45*time.Second {
+		t.Fatalf("ParseRetryDelay(arr[1] RetryInfo) = (%v, %v), want (45s, nil)", got, errParse)
+	}
+
+	lastRetryInfoArr := []byte(`[{"candidates":[]},{"response":{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"10s"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"25s"}]}}}]`)
+	if got, errParse := ParseLastRetryInfoDelayWithHeaders(nil, lastRetryInfoArr, now); errParse != nil || got == nil || *got != 25*time.Second {
+		t.Fatalf("ParseLastRetryInfoDelayWithHeaders(arr[1] response.error) = (%v, %v), want (25s, nil)", got, errParse)
+	}
+
+	msgArr := []byte(`[{"candidates":[]},{"error":{"code":429,"message":"Quota exceeded. Please retry in 15s."}}]`)
+	if got, errParse := ParseRetryDelay(msgArr); errParse != nil || got == nil || *got != 15*time.Second {
+		t.Fatalf("ParseRetryDelay(arr[1] message) = (%v, %v), want (15s, nil)", got, errParse)
+	}
+
+	codeZeroThenRetryInfo := []byte(`[{"error":{"code":0}},{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"50s"}]}}]`)
+	if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, codeZeroThenRetryInfo, now); got == nil || *got != 50*time.Second {
+		t.Fatalf("ParseGoogleRetryAfter(code 0 then RetryInfo) = %v, want 50s", got)
+	}
+	if got, errParse := ParseRetryDelay(codeZeroThenRetryInfo); errParse != nil || got == nil || *got != 50*time.Second {
+		t.Fatalf("ParseRetryDelay(code 0 then RetryInfo) = (%v, %v), want (50s, nil)", got, errParse)
+	}
+
+	completeShortThenTruncatedLong := []byte(`[{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2s"}]}},{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"300s"}`)
+	if gotMax := MaxRetryDelayWithHeaders(nil, completeShortThenTruncatedLong, now); gotMax == nil || *gotMax != 300*time.Second {
+		t.Fatalf("MaxRetryDelayWithHeaders(complete 2s then truncated 300s) = %v, want 300s", gotMax)
+	}
+}

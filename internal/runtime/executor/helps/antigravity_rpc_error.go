@@ -79,25 +79,72 @@ var antigravityHardQuotaMessageMarkers = [...]string{
 	"https://ai.studio/projects",
 }
 
-// UnwrapGoogleRPCErrorObjectBytes unwraps single-element JSON array wrappers
-// (e.g. [{"error": {...}}]) frequently returned by Google streaming RPC
-// endpoints so callers can query "error.*" fields uniformly. If body is not a
-// JSON array whose first element is a valid JSON object, body is returned
-// unchanged.
+func hasGoogleRPCErrorField(obj ojson.Result) bool {
+	if errNode := obj.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
+		if errNode.IsObject() {
+			return antigravity.HasNonEmptyGoogleRPCErrorFields(errNode)
+		}
+		if errNode.Type == ojson.String && strings.TrimSpace(errNode.Str) != "" {
+			return true
+		}
+	}
+	if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
+		if errNode := respNode.Get("error"); errNode.Exists() && errNode.IsObject() {
+			return antigravity.HasNonEmptyGoogleRPCErrorFields(errNode)
+		}
+	}
+	return false
+}
+
+// UnwrapGoogleRPCErrorObjectBytes unwraps JSON array wrappers (e.g.
+// [{"error": {...}}] or [{"candidates": []}, {"error": {...}}]) frequently
+// returned by Google streaming RPC endpoints so callers can query "error.*"
+// or "response.error.*" fields uniformly. It scans valid object elements and
+// returns the first object containing a non-empty error or response.error
+// field. For valid JSON arrays where no element carries an error, it falls
+// back to element 0 when element 0 is a valid JSON object. For
+// invalid/truncated JSON arrays without a complete error object element, body
+// is returned unchanged so callers can still inspect truncated trailing fields.
 func UnwrapGoogleRPCErrorObjectBytes(body []byte) []byte {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return body
 	}
-	first := ojson.GetBytesNoCopy(trimmed, "0")
-	if !first.Exists() || !first.IsObject() || first.Raw == "" {
+	validArray := ojson.ValidBytes(trimmed)
+	root := ojson.ParseBytes(trimmed)
+	if !root.IsArray() {
 		return body
 	}
-	raw := []byte(first.Raw)
-	if !ojson.ValidBytes(raw) {
-		return body
+	var (
+		firstObjRaw string
+		matchedRaw  string
+		idx         int
+	)
+	root.ForEach(func(_, item ojson.Result) bool {
+		isFirst := idx == 0
+		idx++
+		if !item.IsObject() || item.Raw == "" {
+			return true
+		}
+		if !validArray && !ojson.ValidBytes([]byte(item.Raw)) {
+			return true
+		}
+		if isFirst {
+			firstObjRaw = item.Raw
+		}
+		if hasGoogleRPCErrorField(item) {
+			matchedRaw = item.Raw
+			return false
+		}
+		return true
+	})
+	if matchedRaw != "" {
+		return []byte(matchedRaw)
 	}
-	return raw
+	if validArray && firstObjRaw != "" {
+		return []byte(firstObjRaw)
+	}
+	return body
 }
 
 // AntigravityTPURetryBackoff computes the exponential backoff delay

@@ -655,30 +655,23 @@ func ParseExactJSONInt64(res ojson.Result) (int64, bool) {
 	return util.ParseExactJSONInt64(res)
 }
 
-// ParseGoogleInBandRPCError inspects an HTTP response payload for an object
-// ({"error":{...}}), response-wrapped ({"response":{"error":{...}}}), or
-// array-wrapped ([{"error":{...}}]) Google RPC error envelope.
-func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		return GoogleInBandRPCError{}, false
-	}
-	top := ojson.ParseBytes(trimmed)
-	var obj ojson.Result
-	switch {
-	case top.IsObject():
-		obj = top
-	case top.IsArray():
-		arr := top.Array()
-		if len(arr) == 0 || !arr[0].IsObject() {
-			return GoogleInBandRPCError{}, false
-		}
-		obj = arr[0]
+func isNonEmptyNonObjectRPCError(errNode ojson.Result) bool {
+	switch errNode.Type {
+	case ojson.String:
+		return strings.TrimSpace(errNode.Str) != ""
+	case ojson.True:
+		return true
+	case ojson.Number:
+		n, okNum := ParseExactJSONInt64(errNode)
+		return !(okNum && n == 0)
+	case ojson.JSON:
+		return errNode.IsArray() && len(errNode.Array()) > 0
 	default:
-		return GoogleInBandRPCError{}, false
+		return false
 	}
+}
 
-	info := SummarizeGoogleRPCErrorInfo(trimmed)
+func parseGoogleInBandRPCErrorObject(obj ojson.Result, info GoogleRPCErrorInfoSummary, singleObject bool) (GoogleInBandRPCError, bool) {
 	errNode := obj.Get("error")
 	if !errNode.Exists() || errNode.Type == ojson.Null {
 		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
@@ -686,13 +679,16 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		}
 	}
 	if !errNode.Exists() || errNode.Type == ojson.Null {
-		if !obj.Get("details").IsArray() && info.StrictDenialReason == "" {
+		if !obj.Get("details").IsArray() && (!singleObject || info.StrictDenialReason == "") {
 			return GoogleInBandRPCError{}, false
 		}
 		errNode = obj
 	}
 	// A structured denial also takes precedence over an OAuth string envelope.
 	if !errNode.IsObject() && info.StrictDenialReason != "" {
+		if !singleObject && !isNonEmptyNonObjectRPCError(errNode) {
+			return GoogleInBandRPCError{}, false
+		}
 		return GoogleInBandRPCError{HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
 	}
 	switch errNode.Type {
@@ -760,8 +756,11 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	}
 	details := errNode.Get("details")
 	hasDetails := details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !info.HasErrorInfo && !hasNonEmptyRPCErrorFields(errNode) {
-		return GoogleInBandRPCError{}, false
+	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !HasNonEmptyGoogleRPCErrorFields(errNode) {
+		hasOwnErrorInfo := info.HasErrorInfo && (singleObject || SummarizeGoogleRPCErrorInfo([]byte(obj.Raw)).HasErrorInfo)
+		if !hasOwnErrorInfo {
+			return GoogleInBandRPCError{}, false
+		}
 	}
 	out.HasErrorInfo = info.HasErrorInfo
 	out.ErrorInfoReasons = info.Reasons
@@ -780,11 +779,60 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	return out, true
 }
 
-// hasNonEmptyRPCErrorFields reports whether a JSON error object contains at
-// least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
+// ParseGoogleInBandRPCError inspects an HTTP response payload for an object
+// ({"error":{...}}), response-wrapped ({"response":{"error":{...}}}), or
+// array-wrapped ([{"error":{...}}] or [{"candidates":[]},{"error":{...}}])
+// Google RPC error envelope.
+func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return GoogleInBandRPCError{}, false
+	}
+	top := ojson.ParseBytes(trimmed)
+	info := SummarizeGoogleRPCErrorInfo(trimmed)
+	switch {
+	case top.IsObject():
+		return parseGoogleInBandRPCErrorObject(top, info, true)
+	case top.IsArray():
+		var (
+			matched   GoogleInBandRPCError
+			okMatched bool
+			hasObject bool
+		)
+		top.ForEach(func(_, item ojson.Result) bool {
+			if !item.IsObject() {
+				return true
+			}
+			hasObject = true
+			if parsed, okParsed := parseGoogleInBandRPCErrorObject(item, info, false); okParsed {
+				matched = parsed
+				okMatched = true
+				return false
+			}
+			return true
+		})
+		if okMatched {
+			return matched, true
+		}
+		if hasObject && info.StrictDenialReason != "" {
+			return GoogleInBandRPCError{
+				HasErrorInfo:       info.HasErrorInfo,
+				HasStrictDenial:    true,
+				StrictDenialReason: info.StrictDenialReason,
+				ErrorInfoReasons:   info.Reasons,
+			}, true
+		}
+		return GoogleInBandRPCError{}, false
+	default:
+		return GoogleInBandRPCError{}, false
+	}
+}
+
+// HasNonEmptyGoogleRPCErrorFields reports whether a JSON error object contains
+// at least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
 // error envelopes with only non-string or nested fields are still detected as
 // upstream failures without serializing their contents into public summaries.
-func hasNonEmptyRPCErrorFields(errNode ojson.Result) bool {
+func HasNonEmptyGoogleRPCErrorFields(errNode ojson.Result) bool {
 	hasField := false
 	errNode.ForEach(func(k, v ojson.Result) bool {
 		if !v.Exists() || v.Type == ojson.Null {
