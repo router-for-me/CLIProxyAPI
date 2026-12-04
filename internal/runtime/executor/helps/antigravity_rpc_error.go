@@ -517,7 +517,7 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 				}
 			}
 		}
-		for _, detailsPath := range []string{"error.details", "response.error.details"} {
+		for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
 			details := ojson.GetBytesNoCopy(trimmed, detailsPath)
 			if !details.Exists() || !details.IsArray() {
 				continue
@@ -526,7 +526,7 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 				detailType := strings.TrimSpace(detail.Get("@type").String())
 				switch detailType {
 				case "type.googleapis.com/google.rpc.ErrorInfo":
-					for _, field := range []string{"reason", "metadata.quota_metric", "metadata.quota_limit"} {
+					for _, field := range []string{"reason", "metadata.quota_metric", "metadata.quotaMetric", "metadata.quota_limit", "metadata.quotaLimit"} {
 						if v := detail.Get(field); v.Type == ojson.String && matchesAntigravityStructuredQuotaMarker(v.String()) {
 							return true
 						}
@@ -570,8 +570,8 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 }
 
 // ExtractAntigravityAIPolicyRequiredID extracts trimmed metadata["pa_id"] from
-// an object- or array-wrapped Google RPC error carrying a google.rpc.ErrorInfo
-// detail with reason == "AI_POLICY_REQUIRED".
+// an object-, array-, response-wrapped, or flat Google RPC error carrying a
+// google.rpc.ErrorInfo detail with reason == "AI_POLICY_REQUIRED".
 func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 	var paID string
 	canonical := false
@@ -579,7 +579,14 @@ func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 		if info.Reason != "AI_POLICY_REQUIRED" || canonical {
 			return
 		}
-		if value := strings.TrimSpace(info.Metadata.Get("pa_id").Str); value != "" && (paID == "" || info.IsAICodeDomain()) {
+		if !info.Metadata.IsObject() {
+			return
+		}
+		pa := info.Metadata.Get("pa_id")
+		if pa.Type != ojson.String && pa.Type != ojson.Number {
+			return
+		}
+		if value := strings.TrimSpace(pa.String()); value != "" && (paID == "" || info.IsAICodeDomain()) {
 			paID, canonical = strings.Clone(value), info.IsAICodeDomain()
 		}
 	})

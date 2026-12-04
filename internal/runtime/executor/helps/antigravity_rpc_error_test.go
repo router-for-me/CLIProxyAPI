@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -1365,5 +1366,138 @@ func TestAntigravityAICodeErrorInfoDomainPriority(t *testing.T) {
 	}
 	if IsAntigravityContinuationBudgetExhaustedError(http.StatusBadRequest, []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`)) {
 		t.Fatal("continuation budget text hid a structured safety refusal")
+	}
+}
+
+func TestIsAntigravityHardQuotaExhaustedMessageFlatDetailsAndCamelCaseMetadata(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "flat_details_errorinfo_snake_quota_limit",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"DailyRequestsPerUser"}}]}`,
+			want: true,
+		},
+		{
+			name: "flat_details_errorinfo_camel_quotaLimit",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"DailyRequestsPerUser"}}]}`,
+			want: true,
+		},
+		{
+			name: "flat_details_errorinfo_camel_quotaMetric",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaMetric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}}]}`,
+			want: true,
+		},
+		{
+			name: "array_wrapped_flat_details_quota_failure",
+			body: `[{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier-Daily"}]}]}]`,
+			want: true,
+		},
+		{
+			name: "flat_details_help_link",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.Help","links":[{"url":"https://ai.studio/billing"}]}]}`,
+			want: true,
+		},
+		{
+			name: "flat_details_localized_message",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"You exceeded your quota per day"}]}`,
+			want: true,
+		},
+		{
+			name: "error_details_errorinfo_camel_quotaLimit",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"DailyRequestsPerUser"}}]}}`,
+			want: true,
+		},
+		{
+			name: "error_details_errorinfo_camel_quotaMetric",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaMetric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}}]}}`,
+			want: true,
+		},
+		{
+			name: "response_error_details_errorinfo_camel_quotaLimit",
+			body: `{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"DailyRequestsPerUser"}}]}}}`,
+			want: true,
+		},
+		{
+			name: "flat_details_errorinfo_daily_domain_excluded",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"}]}`,
+			want: false,
+		},
+		{
+			name: "flat_details_errorinfo_per_minute_camel_quotaLimit_excluded",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"RequestsPerMinutePerUser"}}]}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ojson.ValidBytes([]byte(tc.body)) {
+				t.Fatalf("test fixture must be valid JSON: %s", tc.body)
+			}
+			if got := IsAntigravityHardQuotaExhaustedMessage([]byte(tc.body)); got != tc.want {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(%s) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractAntigravityAIPolicyRequiredIDNumericAndScalarTypes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "numeric_pa_id_in_error_details",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":123456}}]}}`,
+			want: "123456",
+		},
+		{
+			name: "large_int64_pa_id_in_flat_details",
+			body: `{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":9007199254740993}}]}`,
+			want: "9007199254740993",
+		},
+		{
+			name: "canonical_domain_numeric_pa_id_beats_non_canonical",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","domain":"other.googleapis.com","metadata":{"pa_id":"fallback-id"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","domain":"aicode.googleapis.com","metadata":{"pa_id":424242}}]}}`,
+			want: "424242",
+		},
+		{
+			name: "string_pa_id_trimmed",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"  pa-777  "}}]}}`,
+			want: "pa-777",
+		},
+		{
+			name: "null_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":null}}]}}`,
+			want: "",
+		},
+		{
+			name: "boolean_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":true}}]}}`,
+			want: "",
+		},
+		{
+			name: "object_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":{"id":"nested"}}}]}}`,
+			want: "",
+		},
+		{
+			name: "array_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":["a"]}}]}}`,
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ojson.ValidBytes([]byte(tc.body)) {
+				t.Fatalf("test fixture must be valid JSON: %s", tc.body)
+			}
+			if got := ExtractAntigravityAIPolicyRequiredID([]byte(tc.body)); got != tc.want {
+				t.Fatalf("ExtractAntigravityAIPolicyRequiredID(%s) = %q, want %q", tc.body, got, tc.want)
+			}
+		})
 	}
 }
