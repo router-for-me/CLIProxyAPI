@@ -433,10 +433,36 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		return false, false
 	}
 	mergeAuthSaveDelta(updated, existingBeforeSave, current, false)
-	if current.Generation > updated.Generation {
-		updated.Generation = current.Generation
-	}
+	preserveManagerOwnedRuntimeState(updated, current)
 	m.auths[id] = updated.Clone()
 	m.mu.Unlock()
 	return true, false
+}
+
+// preserveManagerOwnedRuntimeState copies live manager-owned runtime fields
+// skipped by mergeAuthSaveDelta from current onto target so metadata-only
+// saves never roll back concurrent revocation, rejection, or verification updates.
+func preserveManagerOwnedRuntimeState(target, current *Auth) {
+	if target == nil || current == nil {
+		return
+	}
+	if current.CredentialVersion > target.CredentialVersion {
+		target.CredentialVersion = current.CredentialVersion
+	}
+	if current.Generation > target.Generation {
+		target.Generation = current.Generation
+	}
+	target.RejectedAccessToken = current.RejectedAccessToken
+	target.RejectedSIWCAccessToken = current.RejectedSIWCAccessToken
+	target.RejectedRefreshToken = current.RejectedRefreshToken
+	target.RejectedSIWCRefreshToken = current.RejectedSIWCRefreshToken
+	target.RenewalWarnedRefreshToken = current.RenewalWarnedRefreshToken
+	target.RequiresSignIn = current.RequiresSignIn
+	target.RefreshError = cloneError(current.RefreshError)
+	target.RenewalEventAt = current.RenewalEventAt
+	target.AdoptedAt = current.AdoptedAt
+	target.InferenceVerified = current.InferenceVerified
+	target.LastInferenceVerifiedAt = current.LastInferenceVerifiedAt
+	target.RenewalVerified = current.RenewalVerified
+	target.LastRenewalVerifiedAt = current.LastRenewalVerifiedAt
 }
