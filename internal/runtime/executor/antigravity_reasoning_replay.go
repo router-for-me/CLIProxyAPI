@@ -2793,7 +2793,7 @@ func antigravityRepairUnsignedFirstFunctionCallsDoc(doc *ojson.Doc) bool {
 			return true
 		}
 		parts.ForEach(func(partIndex, part ojson.Result) bool {
-			if !part.Get("functionCall").Exists() {
+			if !part.Get("functionCall").IsObject() && !part.Get("function_call").IsObject() {
 				return true
 			}
 			if antigravityNativePartThoughtSignature(part) == "" {

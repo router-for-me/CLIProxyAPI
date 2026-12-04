@@ -408,11 +408,11 @@ var geminiPartThoughtSignaturePaths = []string{
 }
 
 func geminiPartHasFunctionCall(part ojson.Result) bool {
-	return part.Get("functionCall").Exists() || part.Get("function_call").Exists()
+	return part.Get("functionCall").IsObject() || part.Get("function_call").IsObject()
 }
 
 func geminiPartHasFunctionResponse(part ojson.Result) bool {
-	return part.Get("functionResponse").Exists() || part.Get("function_response").Exists()
+	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
 }
 
 func geminiPartThoughtSignature(part ojson.Result) (string, bool) {

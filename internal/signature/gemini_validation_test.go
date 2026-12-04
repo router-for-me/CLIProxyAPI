@@ -439,6 +439,86 @@ func TestValidateGeminiThoughtSignatures_RejectsInvalidTextPartSignature(t *test
 	}
 }
 
+func TestValidateGeminiThoughtSignatures_IgnoresNullToolFields(t *testing.T) {
+	sig := testGemini3ThoughtSignature([]byte{0x01, 0x0c, 0x39})
+
+	t.Run("accepts_real_first_function_call_after_null_function_call_thought", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{
+				"role": "model",
+				"parts": [
+					{"text": "thinking", "thought": true, "functionCall": null},
+					{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "thoughtSignature": "skip_thought_signature_validator"}
+				]
+			}]
+		}`)
+		if err := ValidateGeminiThoughtSignatures(input, GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); err != nil {
+			t.Fatalf("expected valid payload with null functionCall on leading thought, got %v", err)
+		}
+	})
+
+	t.Run("accepts_signed_function_call_with_null_function_response", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{
+				"role": "model",
+				"parts": [
+					{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "functionResponse": null, "thoughtSignature": "` + sig + `"}
+				]
+			}]
+		}`)
+		if err := ValidateGeminiThoughtSignatures(input); err != nil {
+			t.Fatalf("expected valid signed functionCall with null functionResponse, got %v", err)
+		}
+	})
+}
+
+func TestValidateGeminiFunctionCallPairing_IgnoresNullToolFields(t *testing.T) {
+	t.Run("accepts_leading_null_function_call_and_paired_response", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"text": "thinking", "thought": true, "functionCall": null, "functionResponse": null},
+						{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "functionResponse": null}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionCall": null, "functionResponse": {"id": "call-1", "name": "read_file", "response": {"ok": true}}}
+					]
+				}
+			]
+		}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("expected valid pairing with null tool fields, got %v", err)
+		}
+	})
+
+	t.Run("null_camel_case_falls_through_to_snake_case_object", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": null, "function_call": {"id": "call-1", "name": "read_file", "args": {}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionResponse": null, "function_response": {"id": "call-1", "name": "read_file", "response": {"ok": true}}}
+					]
+				}
+			]
+		}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("expected valid pairing falling through null camelCase to snake_case, got %v", err)
+		}
+	})
+}
+
 func TestValidateGeminiFunctionCallPairing_ValidParallelGroup(t *testing.T) {
 	input := []byte(`{
 		"contents": [
