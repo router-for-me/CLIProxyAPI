@@ -21,6 +21,7 @@ import (
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -216,7 +217,19 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	if path == "" {
 		return fmt.Errorf("source auth path is empty")
 	}
-	data, errRead := os.ReadFile(path)
+	targetPath := path
+	info, errLstat := os.Lstat(path)
+	if errLstat != nil {
+		return errLstat
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolvedPath, errResolve := filepath.EvalSymlinks(path)
+		if errResolve != nil {
+			return errResolve
+		}
+		targetPath = resolvedPath
+	}
+	data, errRead := os.ReadFile(targetPath)
 	if errRead != nil {
 		return errRead
 	}
@@ -235,7 +248,7 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	if errMarshal != nil {
 		return fmt.Errorf("marshal auth file: %w", errMarshal)
 	}
-	if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+	if errWrite := misc.WriteFileAtomic(targetPath, raw, 0o600); errWrite != nil {
 		return errWrite
 	}
 	return nil
