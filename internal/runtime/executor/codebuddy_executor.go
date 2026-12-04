@@ -137,7 +137,7 @@ func (e *CodeBuddyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	requestPath := helps.PayloadRequestPath(opts)
 	translated = helps.SanitizeCodeBuddyClaudeCodePayload(translated)
 	translated = helps.NormalizeCodeBuddyDeveloperRole(translated)
-	translated = helps.NormalizeOpenAIToolResultsTextOnly(translated)
+	translated = helps.NormalizeCodeBuddyToolResults(translated, baseModel)
 	translated = helps.NormalizeOpenAIMaxTokens(translated, false)
 	translated, err = e.applyPromptCacheKey(ctx, from, baseModel, req, opts, translated)
 	if err != nil {
@@ -465,7 +465,7 @@ func (e *CodeBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	requestPath := helps.PayloadRequestPath(opts)
 	translated = helps.SanitizeCodeBuddyClaudeCodePayload(translated)
 	translated = helps.NormalizeCodeBuddyDeveloperRole(translated)
-	translated = helps.NormalizeOpenAIToolResultsTextOnly(translated)
+	translated = helps.NormalizeCodeBuddyToolResults(translated, baseModel)
 	translated = helps.NormalizeOpenAIMaxTokens(translated, false)
 	translated, err = e.applyPromptCacheKey(ctx, from, baseModel, req, opts, translated)
 	if err != nil {
