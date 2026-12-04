@@ -129,6 +129,8 @@ type ClaudeConfig struct {
 	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
 	// explicitly configured by the caller or payload rules.
 	ServerSideFallback bool `yaml:"server-side-fallback" json:"server-side-fallback"`
+	// UpstreamRequestCompression enables gzip request bodies for api.anthropic.com.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 	// SessionDatePinDays retains the cloaked currentDate pin per session for
 	// this many days in in-memory mode (server.kv-store.disabled: true without
 	// Home), independently of continuity expiry and credential switches. A nil

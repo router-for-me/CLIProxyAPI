@@ -2041,9 +2041,18 @@ func applyClaudeHeadersWithDeviceProfile(
 // call. Folding the wire-casing pass in here makes it structurally impossible
 // for one of the three request paths to drift away from the others, which is
 // exactly how the streaming and non-streaming beta sets diverged before.
-func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
+	if compressedReq == nil {
+		return client.Do(req)
+	}
+	resp, errDo := client.Do(compressedReq)
+	if errDo != nil || !helps.ClaudeRejectedRequestEncoding(resp) {
+		return resp, errDo
+	}
+	_ = resp.Body.Close()
 	return client.Do(req)
 }
 
