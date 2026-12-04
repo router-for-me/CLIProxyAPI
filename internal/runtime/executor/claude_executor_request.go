@@ -1670,6 +1670,13 @@ func applyClaudeHeadersWithDeviceProfile(
 			}
 		}
 	}
+	omitProxyExtendedCacheTTL := wirePolicy.Cloak && !confirmedClaudeCode && !helps.ClaudePayloadHas1hTTL(body) &&
+		(cloakSettings.cacheTTL == config.ClaudeCloakCacheTTL5m ||
+			isExplicitPromptCacheModeContext(r.Context()) ||
+			countCacheControls(body) > 0 ||
+			isClaudeBodyCacheFinalizedContext(r.Context()))
+	isNewThread := strings.TrimSpace(ojson.GetBytesNoCopy(body, "thread.previous_message_id").String()) == ""
+	omitNewThreadProxyExtendedCacheTTL := preserveThreadCapabilities && isNewThread && omitProxyExtendedCacheTTL && !requestedMap[claudeExtendedCacheTTLBeta]
 	// A Thread declares capabilities for all turns, not just its first body.
 	// Preserve them before binding the final emitted profile to its response ID.
 	if preserveThreadCapabilities {
@@ -1690,13 +1697,16 @@ func applyClaudeHeadersWithDeviceProfile(
 		} else {
 			threadCapabilities = incomingBetas
 			if useOAuthBetas {
-				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak)
+				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak && !omitNewThreadProxyExtendedCacheTTL)
 			}
 			for _, beta := range extraBetas {
 				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
 			}
 			// Keep required protocol additions after the client-declared capabilities.
 			for _, beta := range strings.Split(baseBetas, ",") {
+				if omitNewThreadProxyExtendedCacheTTL && strings.TrimSpace(beta) == claudeExtendedCacheTTLBeta {
+					continue
+				}
 				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
 			}
 			if advisorNeeded {
@@ -1736,6 +1746,9 @@ func applyClaudeHeadersWithDeviceProfile(
 				baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 			}
 			if helps.IsClaudeSubagentRequest(incomingHeaders, body) && !helps.ClaudeSubagentRequests1h(incomingHeaders, body) {
+				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
+			}
+			if omitProxyExtendedCacheTTL {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 			}
 			reqModel := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "model").String()))

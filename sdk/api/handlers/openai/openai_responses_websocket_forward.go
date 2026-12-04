@@ -33,6 +33,11 @@ type responsesWebsocketForwardOptions struct {
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
 	websocketOwned func() bool
+	// canComplete reports whether the upstream producer supports early
+	// delivery acknowledgment after writing response.completed.
+	canComplete func() bool
+	// clientDisconnected reports whether the downstream WebSocket reader closed.
+	clientDisconnected func() bool
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -128,6 +133,18 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, errTerminate
 	}
 
+	handleContextDone := func() ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		cause := context.Cause(c.Request.Context())
+		if completed && (opts.duplexStream == nil || !opts.duplexStream()) {
+			cancel(nil)
+		} else if opts.clientDisconnected != nil && opts.clientDisconnected() {
+			cancel(context.Canceled)
+		} else {
+			cancel(cause)
+		}
+		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
+	}
+
 	for {
 		select {
 		case interruptPayload := <-localFrames:
@@ -148,9 +165,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			markDownstreamCommitted()
 			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
 		case <-c.Request.Context().Done():
-			cause := context.Cause(c.Request.Context())
-			cancel(cause)
-			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
+			return handleContextDone()
 		case errMsg, ok := <-errs:
 			if !ok {
 				errs = nil
@@ -185,6 +200,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, websocket.ErrCloseSent
 				}
 				if !completed {
+					if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+						return handleContextDone()
+					}
 					errMsg := &interfaces.ErrorMessage{
 						StatusCode: http.StatusRequestTimeout,
 						Error:      fmt.Errorf("stream closed before response.completed"),
@@ -225,6 +243,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			}
 
 			payloads := websocketJSONPayloadsFromChunk(chunk)
+			sawCompletionEvent := false
 			for i := range payloads {
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
@@ -284,6 +303,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					// the client socket here would block the follow-up request.
 					completed = true
 					turnEnded = true
+					if isResponsesWebsocketCompletionEvent(eventType) {
+						sawCompletionEvent = true
+					}
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
 				} else if eventType == "response.failed" {
@@ -340,6 +362,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					cancel(errWrite)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 				}
+			}
+			if sawCompletionEvent && (opts.duplexStream == nil || !opts.duplexStream()) && opts.canComplete != nil && opts.canComplete() {
+				if pendingErrMsg, hasPending := handlers.PendingStreamError(errs); hasPending {
+					return handleErr(pendingErrMsg)
+				}
+				cancel(nil)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
 			}
 		}
 	}
@@ -423,11 +452,7 @@ func responsesWebsocketErrorBody(err error) string {
 	return body
 }
 
-func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
-	if errMsg == nil || errMsg.Error == nil {
-		return false
-	}
-	body := responsesWebsocketErrorBody(errMsg.Error)
+func isResponsesWebsocketOverloadJSONBody(body string) bool {
 	if body == "" || !ojson.Valid(body) {
 		return false
 	}
@@ -444,7 +469,47 @@ func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
 	return false
 }
 
+const responsesWebsocketCanonicalOverloadMessage = "Our servers are currently overloaded. Please try again later."
+
+const responsesWebsocketCanonicalOverloadBody = `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`
+
+func isResponsesWebsocketAllCoolingOverloadError(err error) bool {
+	if err == nil || !coreauth.HasTrustedRetryDeadline(err) {
+		return false
+	}
+	var authErr *coreauth.Error
+	if !errors.As(err, &authErr) || authErr == nil ||
+		!strings.EqualFold(strings.TrimSpace(authErr.Code), "auth_unavailable") {
+		return false
+	}
+	for cur := errors.Unwrap(err); cur != nil; cur = errors.Unwrap(cur) {
+		if candidate := responsesWebsocketErrorBody(cur); isResponsesWebsocketOverloadJSONBody(candidate) {
+			return true
+		}
+		var innerAuthErr *coreauth.Error
+		if errors.As(cur, &innerAuthErr) && innerAuthErr != nil {
+			if msg := strings.TrimSpace(innerAuthErr.Message); isResponsesWebsocketOverloadJSONBody(msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	if isResponsesWebsocketOverloadJSONBody(responsesWebsocketErrorBody(errMsg.Error)) {
+		return true
+	}
+	return isResponsesWebsocketAllCoolingOverloadError(errMsg.Error)
+}
+
 func responsesWebsocketOverloadCloseReason(errMsg *interfaces.ErrorMessage, payload []byte) string {
+	if errMsg != nil && isResponsesWebsocketAllCoolingOverloadError(errMsg.Error) {
+		return responsesWebsocketCanonicalOverloadMessage
+	}
 	if len(payload) > 0 && ojson.ValidBytes(payload) {
 		if msg := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "error.message").String()); msg != "" {
 			return msg
@@ -859,6 +924,11 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		errCause = errMsg.Error
 	}
 	body := handlers.BuildErrorResponseBodyWithError(status, errText, errCause)
+	if isResponsesWebsocketAllCoolingOverloadError(errCause) {
+		// Return a canonical sanitized overload error object rather than copying
+		// a raw historical error payload captured from another caller's request.
+		body = []byte(responsesWebsocketCanonicalOverloadBody)
+	}
 	payloadDoc := ojson.NewDoc([]byte(`{}`))
 	if errSet := payloadDoc.Set("type", wsEventTypeError); errSet != nil {
 		return nil, errSet

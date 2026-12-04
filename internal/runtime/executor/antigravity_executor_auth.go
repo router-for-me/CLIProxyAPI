@@ -489,6 +489,9 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		if cached, ok := getFreshAICodeCachedToken(cacheKey, rejectedToken, now); ok {
 			return cached, nil
 		}
+		if errCtx := ctx.Err(); errCtx != nil {
+			return "", errCtx
+		}
 
 		// Normal mint and 401 force-refresh share the exact same singleflight key
 		// (cacheKey) so concurrent callers coalesce onto one /token exchange and
@@ -582,7 +585,12 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		if hook := antigravityAICodeFlightRegisteredHook; hook != nil {
 			hook(cacheKey)
 		}
-		sfRes := <-flightCh
+		var sfRes singleflight.Result
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case sfRes = <-flightCh:
+		}
 		result, errDo, shared := sfRes.Val, sfRes.Err, sfRes.Shared
 		if errDo != nil {
 			if !errors.Is(errDo, errAICodeScopeMissing) && !errors.Is(errDo, errAntigravity401UnchangedToken) {
@@ -616,6 +624,28 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		return flightRes.token, nil
 	}
 	return "", newAntigravityAICodeUnchangedTokenError()
+}
+
+// antigravityPreFlightContextErr marks a caller context cancellation or deadline
+// observed before an OAuth refresh HTTP request starts so outer refresh
+// coordinators do not record it as an upstream acquisition timeout.
+type antigravityPreFlightContextErr struct {
+	err error
+}
+
+func (e antigravityPreFlightContextErr) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e antigravityPreFlightContextErr) Unwrap() error {
+	return e.err
+}
+
+func (e antigravityPreFlightContextErr) IsPreFlightContextError() bool {
+	return e.err != nil
 }
 
 func newAntigravityAICodeUnchangedTokenError() error {
@@ -1223,9 +1253,19 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return auth, antigravityPreFlightContextErr{err: errCtx}
+	}
+	if requestCtx != nil {
+		if errReqCtx := requestCtx.Err(); errReqCtx != nil {
+			return auth, antigravityPreFlightContextErr{err: errReqCtx}
+		}
+	}
 	ctx = cliproxyexecutor.WithoutRequestProxyURL(ctx)
 	flightKey := antigravityRefreshSingleFlightKey(ctx, e.cfg, auth, refreshToken)
 
+	// Once the broad OAuth refresh starts, wait for the bounded flight so outer
+	// coordinators always persist any rotated refresh_token before releasing locks.
 	result, errRefresh, _ := antigravityRefreshGroup.Do(flightKey, func() (interface{}, error) {
 		// A caller may leave, but shared credential acquisition must still be bounded.
 		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), antigravityCredentialAcquisitionTimeout)
@@ -1697,10 +1737,11 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 			return strings.TrimSpace(cached.projectID), nil
 		}
 	}
-	if ctx != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return "", errCtx
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return "", errCtx
 	}
 
 	runDiscovery := func(callCtx context.Context) (string, error) {
@@ -1742,9 +1783,16 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 	if cacheKey == "" {
 		return runDiscovery(ctx)
 	}
-	result, errDo, _ := aicodeProjectDiscoveryGroup.Load().Do(cacheKey, func() (any, error) {
+	flightCh := aicodeProjectDiscoveryGroup.Load().DoChan(cacheKey, func() (any, error) {
 		return runDiscovery(detachedAntigravityCredentialContext(ctx))
 	})
+	var sfRes singleflight.Result
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case sfRes = <-flightCh:
+	}
+	result, errDo := sfRes.Val, sfRes.Err
 	if errDo != nil {
 		return "", errDo
 	}
@@ -2045,7 +2093,7 @@ func preserveAntigravityCauseTOSMetadata(dst *statusErr, cause error, statusCode
 		}
 	}
 	if (!dst.tosViolation || (dst.tosAppealURL == "" && dst.tosAppealURLText == "")) && len(responseBody) > 0 {
-		if violation := parseAntigravityTOSViolation(responseBody); violation != nil {
+		if violation := parseAntigravityTOSViolationForStatus(statusCode, responseBody); violation != nil {
 			dst.tosViolation = true
 			dst.credentialScoped = true
 			dst.requestStop = true

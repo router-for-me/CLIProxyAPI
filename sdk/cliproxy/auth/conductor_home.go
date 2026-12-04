@@ -1119,6 +1119,12 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		requestedModel = requestedModelFromMetadata(opts.Metadata, model)
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
+	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
+		if pinnedAuthID != "" && pinnedAuthID != committedID {
+			return nil, antigravityCredentialReplayError()
+		}
+		pinnedAuthID = committedID
+	}
 	retryRound := homeRetryRoundFromMetadata(opts.Metadata)
 	excludedAuthIDList := homeExcludedAuthIDsFromMetadata(opts.Metadata)
 	excludedAuthIDs := make(map[string]struct{}, len(excludedAuthIDList))
@@ -2168,10 +2174,12 @@ func classifyAntigravityPolicyStopFromBody(body string) antigravityPolicyStopKin
 			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
 				return true
 			}
-			switch strings.ToUpper(strings.TrimSpace(detail.Get("reason").String())) {
-			case "TOS_VIOLATION":
+			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
+			if antigravity.IsTOSViolationReason(reason) {
 				kind = antigravityPolicyStopTOS
 				return false
+			}
+			switch reason {
 			case "UNSUPPORTED_CLIENT",
 				"AI_POLICY_REQUIRED",
 				"AI_POLICY_SOFT_BLOCK_BANNER",

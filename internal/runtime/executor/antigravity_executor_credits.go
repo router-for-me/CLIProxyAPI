@@ -1378,8 +1378,28 @@ func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
 // deactivated rather than cooled, and sibling credentials in the same pool
 // should not be hammered during an automated sweep.
 type antigravityTOSViolation struct {
+	Reason        string
 	AppealURL     string
 	AppealURLText string
+}
+
+func mergeAntigravityTOSViolation(dst *antigravityTOSViolation, candidate antigravityTOSViolation) *antigravityTOSViolation {
+	if dst == nil {
+		copied := candidate
+		return &copied
+	}
+	if dst.AppealURL == "" && candidate.AppealURL != "" {
+		dst.AppealURL = candidate.AppealURL
+		if candidate.AppealURLText != "" {
+			dst.AppealURLText = candidate.AppealURLText
+		}
+		if candidate.Reason != "" {
+			dst.Reason = candidate.Reason
+		}
+	} else if dst.AppealURLText == "" && candidate.AppealURLText != "" {
+		dst.AppealURLText = candidate.AppealURLText
+	}
+	return dst
 }
 
 // parseAntigravityTOSViolation extracts the TOS_VIOLATION signature from a
@@ -1401,21 +1421,23 @@ func parseAntigravityTOSViolation(body []byte) *antigravityTOSViolation {
 	if !details.Exists() || !details.IsArray() {
 		return nil
 	}
+	var violation *antigravityTOSViolation
 	for _, detail := range details.Array() {
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
 			continue
 		}
 		reason := strings.TrimSpace(detail.Get("reason").String())
-		if !strings.EqualFold(reason, "TOS_VIOLATION") {
+		if !antigravity.IsTOSViolationReason(reason) {
 			continue
 		}
 		meta := detail.Get("metadata")
-		return &antigravityTOSViolation{
+		violation = mergeAntigravityTOSViolation(violation, antigravityTOSViolation{
+			Reason:        strings.Clone(strings.ToUpper(reason)),
 			AppealURL:     strings.Clone(strings.TrimSpace(meta.Get("appeal_url").String())),
 			AppealURLText: strings.Clone(strings.TrimSpace(meta.Get("appeal_url_link_text").String())),
-		}
+		})
 	}
-	return nil
+	return violation
 }
 
 // parseAntigravityTOSViolationForStatus extracts TOS_VIOLATION appeal metadata
@@ -1428,18 +1450,19 @@ func parseAntigravityTOSViolationForStatus(statusCode int, body []byte) *antigra
 	if statusCode != http.StatusForbidden {
 		return nil
 	}
-	if violation := parseAntigravityTOSViolation(body); violation != nil {
+	violation := parseAntigravityTOSViolation(body)
+	if violation != nil && violation.AppealURL != "" && violation.AppealURLText != "" {
 		return violation
 	}
-	var violation *antigravityTOSViolation
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
-		if info.Untyped || info.Reason != "TOS_VIOLATION" || violation != nil {
+		if info.Untyped || !antigravity.IsTOSViolationReason(info.Reason) {
 			return
 		}
-		violation = &antigravityTOSViolation{
+		violation = mergeAntigravityTOSViolation(violation, antigravityTOSViolation{
+			Reason:        strings.Clone(info.Reason),
 			AppealURL:     strings.Clone(strings.TrimSpace(info.Metadata.Get("appeal_url").Str)),
 			AppealURLText: strings.Clone(strings.TrimSpace(info.Metadata.Get("appeal_url_link_text").Str)),
-		}
+		})
 	})
 	return violation
 }
@@ -1497,7 +1520,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		}
 	}
 	if reason, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); reason != "" {
-		if reason == "TOS_VIOLATION" && statusCode == http.StatusForbidden {
+		if antigravity.IsTOSViolationReason(reason) && statusCode == http.StatusForbidden {
 			if violation := parseAntigravityTOSViolationForStatus(statusCode, body); violation != nil {
 				err.tosViolation = true
 				err.tosAppealURL = violation.AppealURL
@@ -1569,10 +1592,14 @@ func (e *AntigravityExecutor) applyAntigravityTOSState(cfg *config.Config, auth 
 		return
 	}
 	markAntigravityTOSPause(cfg, auth)
+	reason := violation.Reason
+	if reason == "" {
+		reason = "TOS_VIOLATION"
+	}
 	if violation.AppealURL != "" {
-		log.Warnf("antigravity executor: credential %s suspended for TOS_VIOLATION; submit appeal: %s (%s)", auth.ID, redactTOSAppealURL(violation.AppealURL), violation.AppealURLText)
+		log.Warnf("antigravity executor: credential %s suspended for %s; submit appeal: %s (%s)", auth.ID, reason, redactTOSAppealURL(violation.AppealURL), violation.AppealURLText)
 	} else {
-		log.Warnf("antigravity executor: credential %s suspended for TOS_VIOLATION", auth.ID)
+		log.Warnf("antigravity executor: credential %s suspended for %s", auth.ID, reason)
 	}
 }
 
@@ -2123,12 +2150,14 @@ func (e *AntigravityExecutor) shadowProbeAntigravityCreditsViaAICode(
 	if errFetch != nil {
 		if status == sdkAuth.AntigravityProbeStatusForbidden {
 			var httpErr *antigravity.HTTPStatusError
-			if errors.As(errFetch, &httpErr) && parseAntigravityTOSViolation(httpErr.Body) != nil {
-				log.WithFields(log.Fields{
-					"auth_id": antigravityAuthID(auth),
-					"probe":   helps.AntigravityAICodeFlagDarkLaunchQuotaStatus,
-					"reason":  "TOS_VIOLATION",
-				}).Warn("antigravity executor: dark-launch fetchQuotaStatus shadow probe observed 403 TOS_VIOLATION; leaving production TOS pause state to authoritative probes")
+			if errors.As(errFetch, &httpErr) {
+				if violation := parseAntigravityTOSViolation(httpErr.Body); violation != nil {
+					log.WithFields(log.Fields{
+						"auth_id": antigravityAuthID(auth),
+						"probe":   helps.AntigravityAICodeFlagDarkLaunchQuotaStatus,
+						"reason":  violation.Reason,
+					}).Warn("antigravity executor: dark-launch fetchQuotaStatus shadow probe observed 403 TOS_VIOLATION; leaving production TOS pause state to authoritative probes")
+				}
 			}
 		} else if status == sdkAuth.AntigravityProbeStatusScopeInsufficient && !errors.Is(errFetch, errAICodeScopeMissing) {
 			runIfCurrentShadow(func() {

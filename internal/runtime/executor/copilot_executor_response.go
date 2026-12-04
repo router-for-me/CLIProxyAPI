@@ -73,12 +73,21 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 	format := cliproxyexecutor.ResponseFormatOrSource(opts)
 	var state any
 	translatedBody := body
+	if prepared.grok != nil {
+		doc := ojson.NewDoc(body)
+		if errRestore := prepared.grok.RestoreResponse(doc); errRestore != nil {
+			failure := statusErr{code: http.StatusBadGateway, msg: "copilot: " + errRestore.Error()}
+			helps.RecordAPIResponseError(ctx, e.cfg, failure)
+			return cliproxyexecutor.Response{}, failure
+		}
+		translatedBody = doc.Bytes()
+	}
 	if prepared.route.Format == sdktranslator.FormatOpenAI && format != prepared.route.Format {
 		prepared.capture.Observe(ojson.ParseBytes(body))
 		translatedBody = helps.CopilotVisibleChatReasoning(body, false)
 	}
 	if prepared.route.Format == sdktranslator.FormatOpenAIResponse && format == sdktranslator.FormatClaude {
-		translatedBody = helps.CopilotVisibleResponsesForClaude(body)
+		translatedBody = helps.CopilotVisibleResponsesForClaude(translatedBody)
 	}
 	out := prepared.responseTranslators.TranslateNonStream(ctx, prepared.route.Format, format, req.Model, prepared.original, prepared.body, translatedBody, &state)
 	if len(out) == 0 || helps.ApplyPatchTranslationError(state) != nil {
@@ -179,6 +188,7 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		streamLogger.AppendChunk(prepared.auto.Redact(rawLine))
 	})
 	from, to := prepared.route.Format, cliproxyexecutor.ResponseFormatOrSource(opts)
+	nativeSSE := from == to && from != sdktranslator.FormatOpenAI
 	var state any
 	var usage helps.StreamUsageBuffer
 	usage.SetRequestPayload(prepared.body)
@@ -278,36 +288,59 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 			usage.ObserveResponsesStream(data)
 			terminal = typ == "response.completed" || typ == "response.incomplete"
 		}
-		var chunks [][]byte
-		if from == to && from != sdktranslator.FormatOpenAI {
-			if typ == "" {
-				continue
+		events := [][]byte{data}
+		grokEvent := prepared.grok != nil && !done
+		if grokEvent {
+			var errRestore error
+			events, errRestore = prepared.grok.RestoreStream(data)
+			if errRestore != nil {
+				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: " + errRestore.Error()})
+				return
 			}
-			frame := common.SSEEventData(typ, data)
-			chunks = prepared.responseTranslators.TranslateStream(ctx, from, to, req.Model, translationOriginal, prepared.body, frame, &state)
-		} else if from != to || !done {
-			translatedLine := bytes.Clone(line)
-			if from == sdktranslator.FormatOpenAI && to != from && !done {
-				prepared.capture.Observe(ojson.ParseBytes(data))
-				if visible := helps.CopilotVisibleChatReasoning(data, true); !bytes.Equal(visible, data) {
-					translatedLine = append([]byte("data: "), visible...)
-				}
-			}
-			if from == sdktranslator.FormatOpenAIResponse && to == sdktranslator.FormatClaude {
-				visible := helps.CopilotVisibleResponsesForClaude(data)
-				if visible == nil {
+		} else if from == sdktranslator.FormatOpenAI && to != from && !done {
+			prepared.capture.Observe(ojson.ParseBytes(data))
+			events[0] = helps.CopilotVisibleChatReasoning(data, true)
+		}
+		frames := events[:0]
+		for _, event := range events {
+			var frame []byte
+			if nativeSSE {
+				eventType := ojson.GetBytesNoCopy(event, "type").String()
+				if eventType == "" {
 					continue
 				}
-				if !bytes.Equal(visible, data) {
-					translatedLine = append([]byte("data: "), visible...)
+				frame = common.SSEEventData(eventType, event)
+			} else if from != to || !done {
+				if from == sdktranslator.FormatOpenAIResponse && to == sdktranslator.FormatClaude {
+					event = helps.CopilotVisibleResponsesForClaude(event)
+					if event == nil {
+						continue
+					}
 				}
+				if grokEvent || !bytes.Equal(event, data) {
+					frame = append([]byte("data: "), event...)
+				} else {
+					frame = bytes.Clone(line)
+				}
+			} else {
+				continue
 			}
-			chunks = prepared.responseTranslators.TranslateStream(ctx, from, to, req.Model, translationOriginal, prepared.body, translatedLine, &state)
-			chunks = inputTokens.FinalizeTranslatedUsage(ctx, to, chunks, &state)
+			frames = append(frames, frame)
 		}
-		if helps.ApplyPatchTranslationError(state) != nil {
-			fail(statusErr{code: http.StatusBadGateway, msg: "copilot: unable to translate upstream tool call"})
-			return
+		if len(frames) == 0 && !done {
+			continue
+		}
+		var chunks [][]byte
+		for _, frame := range frames {
+			translated := prepared.responseTranslators.TranslateStream(ctx, from, to, req.Model, translationOriginal, prepared.body, frame, &state)
+			if helps.ApplyPatchTranslationError(state) != nil {
+				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: unable to translate upstream tool call"})
+				return
+			}
+			if !nativeSSE {
+				translated = inputTokens.FinalizeTranslatedUsage(ctx, to, translated, &state)
+			}
+			chunks = append(chunks, translated...)
 		}
 		if !done {
 			event := ojson.ParseBytes(data)

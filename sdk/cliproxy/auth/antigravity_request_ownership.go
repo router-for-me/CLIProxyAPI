@@ -49,7 +49,7 @@ func sameAntigravityRequestCredential(before, after *Auth, ordinary bool) bool {
 	if before.ID != after.ID || before.RegistrationEpoch != after.RegistrationEpoch || before.ProxyURL != after.ProxyURL {
 		return false
 	}
-	for _, key := range []string{"base_url", "baseUrl", "base_urls", "baseUrls", "auth_mode", "authMode", "account_id", "email", "scope", "aicode_scope_granted", AntigravityModelEnumHomeScopeAttribute} {
+	for _, key := range []string{"base_url", "baseUrl", "base_urls", "baseUrls", "auth_mode", "authMode", "account_id", AntigravityModelEnumHomeScopeAttribute} {
 		if before.Attributes[key] != after.Attributes[key] || !reflect.DeepEqual(before.Metadata[key], after.Metadata[key]) {
 			return false
 		}
@@ -60,8 +60,192 @@ func sameAntigravityRequestCredential(before, after *Auth, ordinary bool) bool {
 	}
 	grant := AntigravityAuthGrantFingerprint(before)
 	origin := antigravityOAuthOrigin(before)
-	return grant == AntigravityAuthGrantFingerprint(after) && (grant != "" || ordinary) ||
-		origin != "" && origin == antigravityOAuthOrigin(after)
+	sameGrant := grant != "" && grant == AntigravityAuthGrantFingerprint(after)
+	sameLineage := origin != "" && origin == antigravityOAuthOrigin(after)
+	verifiedGrant := sameGrant || sameLineage
+	if !verifiedGrant && !(grant == "" && AntigravityAuthGrantFingerprint(after) == "" && ordinary) {
+		return false
+	}
+	allowBackfill := verifiedGrant ||
+		authMetadataString(before, "account_id") != "" ||
+		strings.TrimSpace(before.Attributes["account_id"]) != ""
+	if !sameAntigravityOAuthScope(before, after) {
+		return false
+	}
+	if !sameAntigravityCredentialEmail(before, after, allowBackfill) {
+		return false
+	}
+	return sameAntigravityAICodeScopeGranted(before, after, allowBackfill)
+}
+
+func parseOptionalMetadataString(meta map[string]any, key string) (string, bool) {
+	if meta == nil {
+		return "", true
+	}
+	raw, exists := meta[key]
+	if !exists || raw == nil {
+		return "", true
+	}
+	s, ok := raw.(string)
+	return s, ok
+}
+
+func sameOAuthScopeSet(beforeScope, afterScope string) bool {
+	beforeFields := strings.Fields(beforeScope)
+	afterFields := strings.Fields(afterScope)
+	if len(beforeFields) == 0 && len(afterFields) == 0 {
+		return true
+	}
+	beforeSet := make(map[string]struct{}, len(beforeFields))
+	for _, token := range beforeFields {
+		beforeSet[token] = struct{}{}
+	}
+	afterSet := make(map[string]struct{}, len(afterFields))
+	for _, token := range afterFields {
+		afterSet[token] = struct{}{}
+	}
+	if len(beforeSet) != len(afterSet) {
+		return false
+	}
+	for token := range beforeSet {
+		if _, ok := afterSet[token]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func sameAntigravityOAuthScope(before, after *Auth) bool {
+	if !sameOAuthScopeSet(before.Attributes["scope"], after.Attributes["scope"]) {
+		return false
+	}
+	beforeScope, beforeOK := parseOptionalMetadataString(before.Metadata, "scope")
+	afterScope, afterOK := parseOptionalMetadataString(after.Metadata, "scope")
+	if !beforeOK || !afterOK {
+		return reflect.DeepEqual(before.Metadata["scope"], after.Metadata["scope"])
+	}
+	return sameOAuthScopeSet(beforeScope, afterScope)
+}
+
+func sameAntigravityCredentialEmail(before, after *Auth, allowBackfill bool) bool {
+	beforeMetaRaw, beforeOK := parseOptionalMetadataString(before.Metadata, "email")
+	afterMetaRaw, afterOK := parseOptionalMetadataString(after.Metadata, "email")
+	if !beforeOK || !afterOK {
+		return before.Attributes["email"] == after.Attributes["email"] && reflect.DeepEqual(before.Metadata["email"], after.Metadata["email"])
+	}
+	beforeMeta := strings.ToLower(strings.TrimSpace(beforeMetaRaw))
+	afterMeta := strings.ToLower(strings.TrimSpace(afterMetaRaw))
+	beforeAttr := strings.ToLower(strings.TrimSpace(before.Attributes["email"]))
+	afterAttr := strings.ToLower(strings.TrimSpace(after.Attributes["email"]))
+	if (beforeMeta != "" && beforeAttr != "" && beforeMeta != beforeAttr) ||
+		(afterMeta != "" && afterAttr != "" && afterMeta != afterAttr) {
+		return before.Attributes["email"] == after.Attributes["email"] && reflect.DeepEqual(before.Metadata["email"], after.Metadata["email"])
+	}
+	if beforeMeta != "" && afterMeta != beforeMeta {
+		return false
+	}
+	if beforeAttr != "" && afterAttr != beforeAttr {
+		return false
+	}
+	if beforeMeta == "" && afterMeta != "" {
+		if beforeAttr != "" {
+			if afterMeta != beforeAttr {
+				return false
+			}
+		} else if !allowBackfill {
+			return false
+		}
+	}
+	if beforeAttr == "" && afterAttr != "" {
+		if beforeMeta != "" {
+			if afterAttr != beforeMeta {
+				return false
+			}
+		} else if !allowBackfill {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOptionalMetadataBool(meta map[string]any, key string) (val bool, set bool, valid bool) {
+	if meta == nil {
+		return false, false, true
+	}
+	raw, exists := meta[key]
+	if !exists || raw == nil {
+		return false, false, true
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return false, true, false
+	}
+	return b, true, true
+}
+
+func parseOptionalAttrBool(attrs map[string]string, key string) (val bool, set bool, valid bool) {
+	if attrs == nil {
+		return false, false, true
+	}
+	raw := strings.TrimSpace(attrs[key])
+	if raw == "" {
+		return false, false, true
+	}
+	switch strings.ToLower(raw) {
+	case "true":
+		return true, true, true
+	case "false":
+		return false, true, true
+	default:
+		return false, true, false
+	}
+}
+
+func sameAntigravityAICodeScopeGranted(before, after *Auth, allowBackfill bool) bool {
+	beforeMeta, beforeMetaSet, beforeMetaValid := parseOptionalMetadataBool(before.Metadata, "aicode_scope_granted")
+	afterMeta, afterMetaSet, afterMetaValid := parseOptionalMetadataBool(after.Metadata, "aicode_scope_granted")
+	beforeAttr, beforeAttrSet, beforeAttrValid := parseOptionalAttrBool(before.Attributes, "aicode_scope_granted")
+	afterAttr, afterAttrSet, afterAttrValid := parseOptionalAttrBool(after.Attributes, "aicode_scope_granted")
+	if !beforeMetaValid || !afterMetaValid || !beforeAttrValid || !afterAttrValid {
+		return before.Attributes["aicode_scope_granted"] == after.Attributes["aicode_scope_granted"] &&
+			reflect.DeepEqual(before.Metadata["aicode_scope_granted"], after.Metadata["aicode_scope_granted"])
+	}
+	if (beforeMetaSet && beforeAttrSet && beforeMeta != beforeAttr) ||
+		(afterMetaSet && afterAttrSet && afterMeta != afterAttr) {
+		return before.Attributes["aicode_scope_granted"] == after.Attributes["aicode_scope_granted"] &&
+			reflect.DeepEqual(before.Metadata["aicode_scope_granted"], after.Metadata["aicode_scope_granted"])
+	}
+	if beforeMetaSet && (!afterMetaSet || afterMeta != beforeMeta) {
+		return false
+	}
+	if beforeAttrSet && (!afterAttrSet || afterAttr != beforeAttr) {
+		return false
+	}
+	if !beforeMetaSet && afterMetaSet && beforeAttrSet && afterMeta != beforeAttr {
+		return false
+	}
+	if !beforeAttrSet && afterAttrSet && beforeMetaSet && afterAttr != beforeMeta {
+		return false
+	}
+	beforeAnySet := beforeMetaSet || beforeAttrSet
+	afterAnySet := afterMetaSet || afterAttrSet
+	if (!beforeAnySet && afterAnySet) || (!beforeMetaSet && afterMetaSet) {
+		if !beforeAnySet && !allowBackfill {
+			return false
+		}
+		backfilled := afterMeta
+		if !afterMetaSet {
+			backfilled = afterAttr
+		}
+		beforeScope := authMetadataString(before, "scope")
+		if beforeScope == "" {
+			beforeScope = strings.TrimSpace(before.Attributes["scope"])
+		}
+		if beforeScope != "" && antigravity.HasAICodeScope(beforeScope) != backfilled {
+			return false
+		}
+	}
+	return true
 }
 
 func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) context.Context {
@@ -139,6 +323,21 @@ func LockAntigravityRequestCredential(ctx context.Context) {
 	}
 }
 
+type antigravityCredentialReplayErr struct {
+	error
+}
+
+func (e antigravityCredentialReplayErr) Unwrap() error {
+	return e.error
+}
+
 func antigravityCredentialReplayError() error {
-	return wrapRequestStopError(NewRequestScopedError("Antigravity request cannot be replayed with a different or unverified credential", http.StatusServiceUnavailable))
+	return wrapRequestStopError(antigravityCredentialReplayErr{
+		error: NewRequestScopedError("Antigravity request cannot be replayed with a different or unverified credential", http.StatusServiceUnavailable),
+	})
+}
+
+func isAntigravityCredentialReplayError(err error) bool {
+	_, ok := errors.AsType[antigravityCredentialReplayErr](err)
+	return ok
 }

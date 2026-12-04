@@ -25,20 +25,22 @@ func (info GoogleRPCErrorInfo) IsAICodeDomain() bool {
 // and a refreshable expiry never hides a different terminal detail.
 func (info GoogleRPCErrorInfo) DenialPriority() int {
 	var priority int
-	switch info.Reason {
-	case "TOS_VIOLATION":
+	if IsTOSViolationReason(info.Reason) {
 		priority = 30
-	case "AI_POLICY_REQUIRED", "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI", "VALIDATION_REQUIRED", "SECURITY_POLICY_VIOLATED",
-		"ACCOUNT_SUSPENDED", "SERVICE_SUSPENDED", "USER_SUSPENDED", "USER_DISABLED", "ACCOUNT_DISABLED":
-		priority = 20
-	case "PROJECT_DISABLED":
-		priority = 15
-	case "CONSUMER_INVALID", "AUTH_FAILED", "UNAUTHENTICATED":
-		priority = 5
-	case "ACCESS_TOKEN_EXPIRED":
-		priority = 0
-	default:
-		priority = 10
+	} else {
+		switch info.Reason {
+		case "AI_POLICY_REQUIRED", "AI_POLICY_SOFT_BLOCK_BANNER", "AI_POLICY_SOFT_BLOCK_CLI", "VALIDATION_REQUIRED", "SECURITY_POLICY_VIOLATED",
+			"ACCOUNT_SUSPENDED", "SERVICE_SUSPENDED", "USER_SUSPENDED", "USER_DISABLED", "ACCOUNT_DISABLED":
+			priority = 20
+		case "PROJECT_DISABLED":
+			priority = 15
+		case "CONSUMER_INVALID", "AUTH_FAILED", "UNAUTHENTICATED":
+			priority = 5
+		case "ACCESS_TOKEN_EXPIRED":
+			priority = 0
+		default:
+			priority = 10
+		}
 	}
 	if info.IsAICodeDomain() {
 		priority++

@@ -609,6 +609,7 @@ upstream:
     #                                  # switches identity text, cc_entrypoint, User-Agent suffix, and cli-only betas together)
     #   system-prompt-prefix: ""       # optional inline extra top-level system text (or JSON array of text blocks) inserted after billing & identity
     #   system-prompt-prefix-file: ""  # optional file path loaded when system-prompt-prefix is empty
+    #   cache-ttl: ""                  # optional default prompt cache TTL for cloaked requests: "5m" or "1h" (empty keeps default: 1h on OAuth/CLI profiles)
 
     # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
     disable-cloaking-model-list: false
@@ -928,7 +929,7 @@ upstream:
 #             # This "cloak" block applies to this api-keys.claude key entry only. For Claude OAuth
 #             # credentials, set shared defaults under upstream.claude.cloak (including system-prompt-prefix-file)
 #             # or per-credential options in the auth/token JSON file via "cloak_mode" / "cloak_strict_mode" /
-#             # "cloak_sensitive_words" / "cloak_cache_user_id" / "cloak_entrypoint" / "cloak_system_prompt_prefix".
+#             # "cloak_sensitive_words" / "cloak_cache_user_id" / "cloak_entrypoint" / "cloak_system_prompt_prefix" / "cloak_cache_ttl".
 #             # upstream.claude.disable-claude-cloak-mode is the shared default; this key can override it.
 #             strict-mode: false           # false (default): legacy-model whitelist uses a user system-reminder;
 #                                          # all other and future models use messages[].role=system
@@ -945,6 +946,7 @@ upstream:
 #             entrypoint: "cli"            # optional: "cli" (default) or "sdk-cli" (switches identity text, cc_entrypoint, User-Agent suffix, and cli-only betas together)
 #             system-prompt-prefix: ""     # optional: extra top-level system text (or JSON array of text blocks) inserted after billing & identity
 #             system-prompt-prefix-file: "" # optional: file path loaded when system-prompt-prefix is empty
+#             cache-ttl: ""                # optional: default prompt cache TTL for cloaked requests ("5m" or "1h"; empty keeps default)
 #             # Every custom tool on a cloaked OAuth request automatically uses a caller-stable opaque mcp__<server>__<tool> alias.
 #
 #           # fingerprint-profile (optional, top-level on this api-keys.claude key entry; not a cloak sub-field):

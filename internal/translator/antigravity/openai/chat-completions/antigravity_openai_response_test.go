@@ -1005,6 +1005,58 @@ func TestConvertAntigravityResponseToOpenAI_SignatureOnlyEmptyTextDoesNotStartSt
 	}
 }
 
+func TestConvertAntigravityResponseToOpenAI_NullToolAndNonTerminalFinishDoNotStartStream(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name  string
+		chunk string
+	}{
+		{
+			name:  "null functionCall empty part",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"","functionCall":null}]}}],"cpaUsageMetadata":{"promptTokenCount":50,"totalTokenCount":50}}}`,
+		},
+		{
+			name:  "FINISH_REASON_UNSPECIFIED without content",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:  "finishReason zero string without content",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"0"}]}}`,
+		},
+		{
+			name:  "CONTINUATION without content",
+			chunk: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"CONTINUATION"}]}}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var param any
+			_ = ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, []byte(tt.chunk), &param)
+			if done := ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, []byte("[DONE]"), &param); len(done) != 0 {
+				t.Fatalf("%s must not synthesize terminal chunk on [DONE], got %d chunk(s): %s", tt.name, len(done), done[0])
+			}
+		})
+	}
+}
+
+func TestConvertAntigravityResponseToOpenAI_SnakeCaseFinishReasonPreservedOnDone(t *testing.T) {
+	ctx := context.Background()
+	var param any
+
+	chunk := []byte(`{"response":{"candidates":[{"finish_reason":"MAX_TOKENS"}]}}`)
+	first := ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, chunk, &param)
+	done := ConvertAntigravityResponseToOpenAI(ctx, "gemini-3.7-flash", nil, nil, []byte("[DONE]"), &param)
+	all := append(first, done...)
+	if len(all) != 1 {
+		t.Fatalf("expected exactly 1 terminal chunk, got %d", len(all))
+	}
+	if got := ojson.GetBytesNoCopy(all[0], "choices.0.finish_reason").String(); got != "length" {
+		t.Fatalf("terminal finish_reason = %q, want length; payload=%s", got, all[0])
+	}
+	if got := ojson.GetBytesNoCopy(all[0], "choices.0.native_finish_reason").String(); got != "max_tokens" {
+		t.Fatalf("terminal native_finish_reason = %q, want max_tokens; payload=%s", got, all[0])
+	}
+}
+
 func TestConvertAntigravityResponseToOpenAI_SkipsThoughtInlineDataImages(t *testing.T) {
 	ctx := context.Background()
 

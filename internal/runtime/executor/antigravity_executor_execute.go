@@ -53,14 +53,25 @@ func isNonEmptyJSONArray(v ojson.Result) bool {
 	return nonEmpty
 }
 
+func isMeaningfulAntigravityContinuationFinishReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" || trimmed == "0" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "FINISH_REASON_UNSPECIFIED") || helps.IsNonTerminalAntigravityFinishReason(trimmed) {
+		return false
+	}
+	return true
+}
+
 func isMeaningfulAntigravityContinuationCandidate(cand ojson.Result) bool {
 	if !cand.IsObject() {
 		return false
 	}
-	if fr := cand.Get("finishReason"); fr.Type == ojson.String && strings.TrimSpace(fr.String()) != "" {
+	if fr := cand.Get("finishReason"); fr.Type == ojson.String && isMeaningfulAntigravityContinuationFinishReason(fr.String()) {
 		return true
 	}
-	if frSnake := cand.Get("finish_reason"); frSnake.Type == ojson.String && strings.TrimSpace(frSnake.String()) != "" {
+	if frSnake := cand.Get("finish_reason"); frSnake.Type == ojson.String && isMeaningfulAntigravityContinuationFinishReason(frSnake.String()) {
 		return true
 	}
 	return isNonEmptyJSONArray(cand.Get("content.parts"))
@@ -79,7 +90,7 @@ func validateAntigravityUnaryContinuationLegPayload(body []byte) error {
 		return statusErr{code: http.StatusBadGateway, msg: "upstream returned invalid response structure on continuation leg"}
 	}
 	candidates := root.Get("response.candidates")
-	if !candidates.Exists() {
+	if !candidates.IsArray() {
 		candidates = root.Get("candidates")
 	}
 	if !isNonEmptyJSONArray(candidates) {
@@ -1755,6 +1766,98 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		}
 		var partsResult ojson.Result
 		var frameUsage, frameSnakeUsage, frameFallbackUsage ojson.Result
+		sawResponseCandidatesArray := false
+		applyCandidates := func(rv ojson.Result, isFallbackRoot bool) {
+			cand0 := rv.Get("0")
+			if !cand0.IsObject() {
+				return
+			}
+			// Candidate-less usage frames cannot replace the response template.
+			if isFallbackRoot {
+				fallbackDoc := ojson.NewDoc([]byte(responseNode.Raw))
+				_ = fallbackDoc.SetRawBytes("candidates", []byte(rv.Raw))
+				responseNodeRaw = string(fallbackDoc.Bytes())
+			} else {
+				responseNodeRaw = responseNode.Raw
+			}
+			responsePartsRaw = ""
+			responsePartsIndex = -1
+			var frameContToken, frameSnakeContToken string
+			cand0.ForEach(func(ck, cv ojson.Result) bool {
+				switch ck.String() {
+				case "finishReason", "finish_reason":
+					if cv.String() != "" {
+						finishReason = cv.String()
+					}
+				case "continuationToken":
+					if frameContToken == "" {
+						if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
+							frameContToken = trimmedTok
+						}
+					}
+				case "continuation_token":
+					if frameSnakeContToken == "" {
+						if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
+							frameSnakeContToken = trimmedTok
+						}
+					}
+				case "index":
+					if cv.Type == ojson.Number {
+						candidateIndexRaw = cv.Raw
+					}
+				case "avgLogprobs", "avg_logprobs":
+					if cv.Type == ojson.Number {
+						avgLogprobsRaw = cv.Raw
+					}
+				case "safetyRatings", "safety_ratings":
+					if isNonEmptyJSONArray(cv) && cv.Raw != "" {
+						safetyRatingsRaw = cv.Raw
+					}
+				case "groundingMetadata", "grounding_metadata":
+					if cv.IsObject() && cv.Raw != "" {
+						if isNonEmptyCandidateMetadataObject(cv) {
+							groundingMetadataRaw = cv.Raw
+							groundingMetadataNonEmpty = true
+						} else if !groundingMetadataNonEmpty {
+							groundingMetadataRaw = cv.Raw
+						}
+					}
+				case "citationMetadata", "citation_metadata":
+					citationMetadata.merge(cv)
+				case "logprobsResult", "logprobs_result":
+					if cv.IsObject() && cv.Raw != "" {
+						if isNonEmptyCandidateMetadataObject(cv) {
+							logprobsResultRaw = cv.Raw
+							logprobsResultNonEmpty = true
+						} else if !logprobsResultNonEmpty {
+							logprobsResultRaw = cv.Raw
+						}
+					}
+				case "content":
+					if cv.IsObject() {
+						cv.ForEach(func(ctk, ctv ojson.Result) bool {
+							switch ctk.String() {
+							case "role":
+								role = ctv.String()
+							case "parts":
+								partsResult = ctv
+								if !isFallbackRoot {
+									responsePartsRaw = ctv.Raw
+									responsePartsIndex = ctv.Index - responseNode.Index
+								}
+							}
+							return true
+						})
+					}
+				}
+				return true
+			})
+			if frameContToken != "" {
+				continuationToken = frameContToken
+			} else if frameSnakeContToken != "" {
+				continuationToken = frameSnakeContToken
+			}
+		}
 		responseNode.ForEach(func(rk, rv ojson.Result) bool {
 			switch rk.String() {
 			case "modelVersion", "model_version":
@@ -1776,88 +1879,18 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 			case "cpaUsageMetadata":
 				frameFallbackUsage = rv
 			case "candidates":
-				if cand0 := rv.Get("0"); rv.IsArray() && cand0.IsObject() {
-					// Candidate-less usage frames cannot replace the response template.
-					responseNodeRaw = responseNode.Raw
-					responsePartsRaw = ""
-					responsePartsIndex = -1
-					var frameContToken, frameSnakeContToken string
-					cand0.ForEach(func(ck, cv ojson.Result) bool {
-						switch ck.String() {
-						case "finishReason", "finish_reason":
-							if cv.String() != "" {
-								finishReason = cv.String()
-							}
-						case "continuationToken":
-							if frameContToken == "" {
-								if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
-									frameContToken = trimmedTok
-								}
-							}
-						case "continuation_token":
-							if frameSnakeContToken == "" {
-								if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
-									frameSnakeContToken = trimmedTok
-								}
-							}
-						case "index":
-							if cv.Type == ojson.Number {
-								candidateIndexRaw = cv.Raw
-							}
-						case "avgLogprobs", "avg_logprobs":
-							if cv.Type == ojson.Number {
-								avgLogprobsRaw = cv.Raw
-							}
-						case "safetyRatings", "safety_ratings":
-							if isNonEmptyJSONArray(cv) && cv.Raw != "" {
-								safetyRatingsRaw = cv.Raw
-							}
-						case "groundingMetadata", "grounding_metadata":
-							if cv.IsObject() && cv.Raw != "" {
-								if isNonEmptyCandidateMetadataObject(cv) {
-									groundingMetadataRaw = cv.Raw
-									groundingMetadataNonEmpty = true
-								} else if !groundingMetadataNonEmpty {
-									groundingMetadataRaw = cv.Raw
-								}
-							}
-						case "citationMetadata", "citation_metadata":
-							citationMetadata.merge(cv)
-						case "logprobsResult", "logprobs_result":
-							if cv.IsObject() && cv.Raw != "" {
-								if isNonEmptyCandidateMetadataObject(cv) {
-									logprobsResultRaw = cv.Raw
-									logprobsResultNonEmpty = true
-								} else if !logprobsResultNonEmpty {
-									logprobsResultRaw = cv.Raw
-								}
-							}
-						case "content":
-							if cv.IsObject() {
-								cv.ForEach(func(ctk, ctv ojson.Result) bool {
-									switch ctk.String() {
-									case "role":
-										role = ctv.String()
-									case "parts":
-										partsResult = ctv
-										responsePartsRaw = ctv.Raw
-										responsePartsIndex = ctv.Index - responseNode.Index
-									}
-									return true
-								})
-							}
-						}
-						return true
-					})
-					if frameContToken != "" {
-						continuationToken = frameContToken
-					} else if frameSnakeContToken != "" {
-						continuationToken = frameSnakeContToken
-					}
+				if rv.IsArray() {
+					sawResponseCandidatesArray = true
+					applyCandidates(rv, false)
 				}
 			}
 			return true
 		})
+		if !sawResponseCandidatesArray && responseNode.Index != root.Index {
+			if topCandidates := root.Get("candidates"); topCandidates.IsArray() {
+				applyCandidates(topCandidates, true)
+			}
+		}
 		if !frameUsage.IsObject() && !frameSnakeUsage.IsObject() && responseNode.Index != root.Index {
 			frameUsage = root.Get("usageMetadata")
 			frameSnakeUsage = root.Get("usage_metadata")

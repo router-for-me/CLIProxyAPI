@@ -262,3 +262,239 @@ func TestBuildCompactAntigravityContinuationPayloadStripsTopLevelEnvelopeFields(
 		})
 	}
 }
+
+func TestIsTerminalAntigravityFinishReason(t *testing.T) {
+	nonTerminal := []string{
+		"",
+		"   ",
+		"0",
+		" 0 ",
+		"FINISH_REASON_UNSPECIFIED",
+		"finish_reason_unspecified",
+		"  FINISH_REASON_UNSPECIFIED  ",
+		"CONTINUATION",
+		"continuation",
+	}
+	for _, reason := range nonTerminal {
+		if IsTerminalAntigravityFinishReason(reason) {
+			t.Fatalf("IsTerminalAntigravityFinishReason(%q) = true, want false", reason)
+		}
+	}
+
+	terminal := []string{"STOP", "MAX_TOKENS", "SAFETY", "1", "OTHER"}
+	for _, reason := range terminal {
+		if !IsTerminalAntigravityFinishReason(reason) {
+			t.Fatalf("IsTerminalAntigravityFinishReason(%q) = false, want true", reason)
+		}
+	}
+}
+
+func TestHasTerminalAntigravityFinishReason(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{name: "empty", payload: "", want: false},
+		{name: "camel_stop_top", payload: `{"candidates":[{"finishReason":"STOP"}]}`, want: true},
+		{name: "snake_stop_top", payload: `{"candidates":[{"finish_reason":"STOP"}]}`, want: true},
+		{name: "camel_stop_response", payload: `{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}]}}`, want: true},
+		{name: "snake_stop_response", payload: `{"response":{"candidates":[{"finish_reason":"STOP"}]}}`, want: true},
+		{name: "null_camel_fallback_snake", payload: `{"response":{"candidates":[{"finishReason":null,"finish_reason":"STOP"}]}}`, want: true},
+		{name: "empty_camel_fallback_snake", payload: `{"response":{"candidates":[{"finishReason":"","finish_reason":"STOP"}]}}`, want: true},
+		{name: "unspecified_camel", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`, want: false},
+		{name: "unspecified_snake", payload: `{"response":{"candidates":[{"finish_reason":"FINISH_REASON_UNSPECIFIED"}]}}`, want: false},
+		{name: "zero_string", payload: `{"response":{"candidates":[{"finishReason":"0"}]}}`, want: false},
+		{name: "zero_number", payload: `{"response":{"candidates":[{"finish_reason":0}]}}`, want: false},
+		{name: "zero_float", payload: `{"response":{"candidates":[{"finishReason":0.0}]}}`, want: false},
+		{name: "numeric_one_stop", payload: `{"response":{"candidates":[{"finishReason":1}]}}`, want: true},
+		{name: "continuation", payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION"}]}}`, want: false},
+		{name: "continuation_camel_precedes_snake", payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION","finish_reason":"STOP"}]}}`, want: false},
+		{name: "non_string_non_number_ignored", payload: `{"response":{"candidates":[{"finishReason":{}},{"finish_reason":true}]}}`, want: false},
+		{name: "candidate_1_camel_stop", payload: `{"response":{"candidates":[{"content":{"parts":[{"text":"c0"}]}},{"finishReason":"STOP"}]}}`, want: true},
+		{name: "candidate_1_snake_stop", payload: `{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"},{"finish_reason":"STOP"}]}}`, want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasTerminalAntigravityFinishReason([]byte(tc.payload)); got != tc.want {
+				t.Fatalf("HasTerminalAntigravityFinishReason(%s) = %t, want %t", tc.payload, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsNonTerminalAntigravityFinishReasonUnspecifiedAndZero(t *testing.T) {
+	for _, reason := range []string{
+		"CONTINUATION",
+		"  continuation ",
+		"FINISH_REASON_UNSPECIFIED",
+		" finish_reason_unspecified ",
+		"0",
+		" 0 ",
+	} {
+		if !IsNonTerminalAntigravityFinishReason(reason) {
+			t.Errorf("IsNonTerminalAntigravityFinishReason(%q) = false, want true", reason)
+		}
+	}
+	for _, reason := range []string{"STOP", "MAX_TOKENS", "SAFETY", "", "1"} {
+		if IsNonTerminalAntigravityFinishReason(reason) {
+			t.Errorf("IsNonTerminalAntigravityFinishReason(%q) = true, want false", reason)
+		}
+	}
+
+	// FINISH_REASON_UNSPECIFIED and "0" / 0 are non-terminal, but must NOT be
+	// treated as CONTINUATION boundaries by ExtractAntigravityContinuationToken.
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		wantTok  string
+		wantCont bool
+	}{
+		{
+			name:     "unspecified without token",
+			payload:  `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+			wantTok:  "",
+			wantCont: false,
+		},
+		{
+			name:     "string zero without token",
+			payload:  `{"candidates":[{"finishReason":"0"}]}`,
+			wantTok:  "",
+			wantCont: false,
+		},
+		{
+			name:     "numeric zero without token",
+			payload:  `{"candidates":[{"finishReason":0}]}`,
+			wantTok:  "",
+			wantCont: false,
+		},
+		{
+			name:     "unspecified with token stays non-boundary",
+			payload:  `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","continuationToken":"tok-unspec"}]}}`,
+			wantTok:  "tok-unspec",
+			wantCont: false,
+		},
+		{
+			name:     "explicit continuation boundary",
+			payload:  `{"response":{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"tok-cont"}]}}`,
+			wantTok:  "tok-cont",
+			wantCont: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTok, gotCont := ExtractAntigravityContinuationToken([]byte(tc.payload))
+			if gotTok != tc.wantTok || gotCont != tc.wantCont {
+				t.Fatalf("ExtractAntigravityContinuationToken(%s) = (%q, %v), want (%q, %v)", tc.payload, gotTok, gotCont, tc.wantTok, tc.wantCont)
+			}
+		})
+	}
+
+	// Verify usage and response-model callers treat FINISH_REASON_UNSPECIFIED and "0" as non-terminal.
+	for _, reasonJSON := range []string{`"FINISH_REASON_UNSPECIFIED"`, `"0"`, `0`} {
+		withUsage := []byte(`{"response":{"candidates":[{"finishReason":` + reasonJSON + `}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}}`)
+		stripped, changed := StripUsageMetadataFromJSON(withUsage)
+		if !changed || ojson.GetBytesNoCopy(stripped, "response.usageMetadata").Exists() || !ojson.GetBytesNoCopy(stripped, "response.cpaUsageMetadata").Exists() {
+			t.Errorf("StripUsageMetadataFromJSON(reason=%s) changed=%v, got=%s; expected usageMetadata renamed to cpaUsageMetadata", reasonJSON, changed, stripped)
+		}
+
+		withoutUsage := []byte(`{"response":{"candidates":[{"finishReason":` + reasonJSON + `}]}}`)
+		if isStopChunkWithoutUsage(withoutUsage) {
+			t.Errorf("isStopChunkWithoutUsage(reason=%s) = true, want false", reasonJSON)
+		}
+
+		if _, terminal := extractGeminiResponseModelEvent(withoutUsage); terminal {
+			t.Errorf("extractGeminiResponseModelEvent(reason=%s) terminal = true, want false", reasonJSON)
+		}
+	}
+}
+
+func TestAntigravityContinuationFrameHasContentIgnoresNullStructuredFields(t *testing.T) {
+	nullFields := []string{
+		"functionCall", "function_call",
+		"inlineData", "inline_data",
+		"fileData", "file_data",
+		"executableCode", "executable_code",
+		"codeExecutionResult", "code_execution_result",
+		"audioTranscription", "audio_transcription",
+	}
+	for _, field := range nullFields {
+		nullPayload := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"` + field + `":null}]}}]}}`)
+		if AntigravityContinuationFrameHasContent(nullPayload) {
+			t.Errorf("AntigravityContinuationFrameHasContent(%s=null) = true, want false", field)
+		}
+		scalarPayload := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"` + field + `":"not-an-object"}]}}]}`)
+		if AntigravityContinuationFrameHasContent(scalarPayload) {
+			t.Errorf("AntigravityContinuationFrameHasContent(%s=string) = true, want false", field)
+		}
+		objPayload := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"` + field + `":{}}]}}]}}`)
+		if !AntigravityContinuationFrameHasContent(objPayload) {
+			t.Errorf("AntigravityContinuationFrameHasContent(%s={}) = false, want true", field)
+		}
+	}
+
+	nullPartPayload := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[null]}}]}}`)
+	if AntigravityContinuationFrameHasContent(nullPartPayload) {
+		t.Error("AntigravityContinuationFrameHasContent(parts=[null]) = true, want false")
+	}
+}
+
+func TestSynthesizeAntigravityMaxTokensPayloadRequiresCandidateObject(t *testing.T) {
+	for _, payload := range []string{
+		`{"candidates":[null]}`,
+		`{"candidates":["not-an-object"]}`,
+	} {
+		out := SynthesizeAntigravityMaxTokensPayload([]byte(payload))
+		if got := ojson.GetBytesNoCopy(out, "response.candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+			t.Errorf("SynthesizeAntigravityMaxTokensPayload(%s) response.candidates.0.finishReason = %q, want MAX_TOKENS; out=%s", payload, got, out)
+		}
+	}
+
+	flatObj := []byte(`{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"tok-flat"}]}`)
+	outFlat := SynthesizeAntigravityMaxTokensPayload(flatObj)
+	if got := ojson.GetBytesNoCopy(outFlat, "candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+		t.Errorf("SynthesizeAntigravityMaxTokensPayload(flat object) candidates.0.finishReason = %q, want MAX_TOKENS; out=%s", got, outFlat)
+	}
+	if ojson.GetBytesNoCopy(outFlat, "candidates.0.continuationToken").Exists() {
+		t.Errorf("SynthesizeAntigravityMaxTokensPayload(flat object) retained continuationToken: %s", outFlat)
+	}
+}
+
+func TestStripAntigravityIntermediateContinuationPayloadStripsPlaceholderFinishReason(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		key     string
+	}{
+		{
+			name:    "FINISH_REASON_UNSPECIFIED without token",
+			payload: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+			key:     "response.candidates.0.finishReason",
+		},
+		{
+			name:    "string zero without token",
+			payload: `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"0"}]}`,
+			key:     "candidates.0.finishReason",
+		},
+		{
+			name:    "numeric zero without token",
+			payload: `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finish_reason":0}]}`,
+			key:     "candidates.0.finish_reason",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stripped := StripAntigravityIntermediateContinuationPayload([]byte(tc.payload))
+			if ojson.GetBytesNoCopy(stripped, tc.key).Exists() {
+				t.Fatalf("expected %s to be stripped: %s", tc.key, stripped)
+			}
+			if !strings.Contains(string(stripped), `"hi"`) {
+				t.Fatalf("expected frame text content to be preserved: %s", stripped)
+			}
+		})
+	}
+
+	stopFrame := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}}`)
+	if got := StripAntigravityIntermediateContinuationPayload(stopFrame); string(got) != string(stopFrame) {
+		t.Fatalf("terminal STOP frame modified unexpectedly: %s", got)
+	}
+}
