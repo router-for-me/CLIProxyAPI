@@ -407,3 +407,352 @@ func TestScrubForeignAntigravityThoughtSignaturesNonFailoverScrubsUnverified(t *
 		}
 	})
 }
+
+func TestCollectAntigravityPartThoughtSignaturesToolNestedPartsAndTypes(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	foreignSig1 := signaturetest.GeminiTinkEnvelope(0x41)
+	foreignSig2 := signaturetest.GeminiTinkEnvelope(0x42)
+	foreignSig3 := signaturetest.GeminiTinkEnvelope(0x43)
+	foreignSig4 := signaturetest.GeminiTinkEnvelope(0x44)
+	foreignSig5 := signaturetest.GeminiTinkEnvelope(0x45)
+	foreignSig6 := signaturetest.GeminiTinkEnvelope(0x46)
+
+	t.Run("scans_and_scrubs_toolCall_toolResponse_and_nested_functionResponse_parts", func(t *testing.T) {
+		part := ojson.Parse(`{
+			"toolCall": {"id": "tc-1", "thoughtSignature": "` + foreignSig1 + `"},
+			"tool_call": {"id": "tc-2", "thought_signature": "` + foreignSig2 + `"},
+			"toolResponse": {"id": "tr-1", "thoughtSignature": "` + foreignSig3 + `"},
+			"tool_response": {"id": "tr-2", "thought_signature": "` + foreignSig4 + `"},
+			"functionResponse": {
+				"name": "read",
+				"response": {"ok": true},
+				"parts": [{"inlineData": {"mimeType": "image/png", "data": "QUJD"}, "thoughtSignature": "` + foreignSig5 + `"}]
+			},
+			"function_response": {
+				"name": "read",
+				"response": {"ok": true},
+				"parts": [{"extra_content": {"google": {"thought_signature": "` + foreignSig6 + `"}}}]
+			}
+		}`)
+		sigs, hasAnyKey, hasNonCanonicalOrDup := collectAntigravityPartThoughtSignatures(part)
+		if !hasAnyKey || !hasNonCanonicalOrDup {
+			t.Fatalf("expected hasAnyKey=true and hasNonCanonicalOrDup=true, got (%v, %v)", hasAnyKey, hasNonCanonicalOrDup)
+		}
+		gotSet := make(map[string]struct{}, len(sigs))
+		for _, s := range sigs {
+			gotSet[s] = struct{}{}
+		}
+		for _, want := range []string{foreignSig1, foreignSig2, foreignSig3, foreignSig4, foreignSig5, foreignSig6} {
+			if _, ok := gotSet[want]; !ok {
+				t.Fatalf("missing collected signature %q in %v", want, sigs)
+			}
+		}
+
+		raw := []byte(`{"request":{"contents":[` +
+			`{"role":"model","parts":[{"toolCall":{"id":"tc-1","thoughtSignature":"` + foreignSig1 + `"}},{"tool_call":{"id":"tc-2","thought_signature":"` + foreignSig2 + `"}}]},` +
+			`{"role":"user","parts":[{"toolResponse":{"id":"tr-1","thoughtSignature":"` + foreignSig3 + `"}},{"tool_response":{"id":"tr-2","thought_signature":"` + foreignSig4 + `"}},` +
+			`{"functionResponse":{"name":"read","response":{"ok":true},"parts":[{"inlineData":{"mimeType":"image/png","data":"QUJD"},"thoughtSignature":"` + foreignSig5 + `"}]}},` +
+			`{"function_response":{"name":"read","response":{"ok":true},"parts":[{"text":"nested","extra_content":{"google":{"thought_signature":"` + foreignSig6 + `"}}}]}}]}]}}`)
+		doc := ojson.NewDoc(raw)
+		if AntigravityRequestSignaturesOwned(context.Background(), doc, "scope-a") {
+			t.Fatal("expected unowned nested toolCall/toolResponse/functionResponse.parts signatures to fail ownership check")
+		}
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-a", "gemini-4-carbon-high", false)
+		out := doc.String()
+		for _, sig := range []string{foreignSig1, foreignSig2, foreignSig3, foreignSig4, foreignSig5, foreignSig6} {
+			if strings.Contains(out, sig) {
+				t.Fatalf("scrubbed payload leaked nested signature %q: %s", sig, out)
+			}
+		}
+		if !AntigravityRequestSignaturesOwned(context.Background(), doc, "scope-a") {
+			t.Fatalf("scrubbed payload still failed ownership verification: %s", out)
+		}
+		if got := doc.Get("request.contents.1.parts.2.functionResponse.parts.0.inlineData.data").String(); got != "QUJD" {
+			t.Fatalf("functionResponse.parts inlineData was lost: got %q; body=%s", got, out)
+		}
+		if strings.Contains(out, internalsignature.GeminiSkipThoughtSignatureValidator) {
+			t.Fatalf("toolCall/toolResponse scrubbing must not inject Gemini functionCall bypass sentinel: %s", out)
+		}
+
+		dupNestedRaw := []byte(`{"request":{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true},"parts":[{"text":"stale","thoughtSignature":"` + foreignSig5 + `"}],"parts":[{"inlineData":{"mimeType":"image/png","data":"QUJD"}}]}}]}]}}`)
+		dupDoc := ojson.NewDoc(dupNestedRaw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), dupDoc, "scope-a", "gemini-4-carbon-high", false)
+		if strings.Contains(dupDoc.String(), foreignSig5) {
+			t.Fatalf("duplicate functionResponse.parts leaked earlier foreign signature: %s", dupDoc.String())
+		}
+		if !AntigravityRequestSignaturesOwned(context.Background(), dupDoc, "scope-a") {
+			t.Fatalf("scrubbed duplicate functionResponse.parts failed ownership verification: %s", dupDoc.String())
+		}
+	})
+
+	t.Run("scrubs_nested_functionResponse_parts_per_child_without_hoisting_owned_sig_to_parent", func(t *testing.T) {
+		ownedClaudeSig := signaturetest.AntigravityCAQSWithChannel(41)
+		foreignClaudeSig := signaturetest.AntigravityCAQSWithChannel(42)
+		cache.RecordAntigravityCredentialSignature("scope-claude", ownedClaudeSig)
+
+		raw := []byte(`{"model":"claude-sonnet-5-5-high","request":{"contents":[{"role":"user","parts":[` +
+			`{"functionResponse":{"name":"read","response":{"ok":true},"parts":[` +
+			`{"text":"owned-child","thoughtSignature":"` + ownedClaudeSig + `"},` +
+			`{"text":"foreign-child","thoughtSignature":"` + foreignClaudeSig + `"}` +
+			`]}}]}]}}`)
+		doc := ojson.NewDoc(raw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-claude", "claude-sonnet-5-5-high", false)
+		out := doc.String()
+
+		if strings.Contains(out, foreignClaudeSig) {
+			t.Fatalf("foreign child signature was not scrubbed: %s", out)
+		}
+		if doc.Get("request.contents.0.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("owned child signature must not be hoisted onto outer parent part: %s", out)
+		}
+		if got := doc.Get("request.contents.0.parts.0.functionResponse.parts.0.thoughtSignature").String(); got != ownedClaudeSig {
+			t.Fatalf("owned child signature = %q, want %q preserved in place; body=%s", got, ownedClaudeSig, out)
+		}
+		if doc.Get("request.contents.0.parts.0.functionResponse.parts.1.thoughtSignature").Exists() {
+			t.Fatalf("foreign child signature field was not deleted: %s", out)
+		}
+		if !AntigravityRequestSignaturesOwnedForModel(context.Background(), doc, "scope-claude", "claude-sonnet-5-5-high") {
+			t.Fatalf("scrubbed payload failed ownership verification: %s", out)
+		}
+
+		// Duplicate parts keys where the first array is empty and the last array
+		// mixes owned and foreign signatures must collapse to the last array before scrubbing.
+		dupPartsRaw := []byte(`{"model":"claude-sonnet-5-5-high","request":{"contents":[{"role":"user","parts":[` +
+			`{"functionResponse":{"name":"read","response":{"ok":true},"parts":[],"parts":[` +
+			`{"text":"owned-child","thoughtSignature":"` + ownedClaudeSig + `"},` +
+			`{"text":"foreign-child","thoughtSignature":"` + foreignClaudeSig + `"}` +
+			`]}}]}]}}`)
+		dupPartsDoc := ojson.NewDoc(dupPartsRaw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), dupPartsDoc, "scope-claude", "claude-sonnet-5-5-high", false)
+		dupPartsOut := dupPartsDoc.String()
+		if strings.Contains(dupPartsOut, foreignClaudeSig) {
+			t.Fatalf("foreign signature in trailing duplicate parts was not scrubbed: %s", dupPartsOut)
+		}
+		if dupPartsDoc.Get("request.contents.0.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("owned child signature must not be hoisted onto parent on duplicate parts: %s", dupPartsOut)
+		}
+		if got := dupPartsDoc.Get("request.contents.0.parts.0.functionResponse.parts.0.thoughtSignature").String(); got != ownedClaudeSig {
+			t.Fatalf("duplicate parts owned child signature = %q, want %q; body=%s", got, ownedClaudeSig, dupPartsOut)
+		}
+		if !AntigravityRequestSignaturesOwnedForModel(context.Background(), dupPartsDoc, "scope-claude", "claude-sonnet-5-5-high") {
+			t.Fatalf("scrubbed duplicate parts payload failed ownership verification: %s", dupPartsOut)
+		}
+
+		// Duplicate functionResponse keys where the first object is clean and the last
+		// object carries mixed owned and foreign nested parts must also collapse cleanly.
+		dupRespRaw := []byte(`{"model":"claude-sonnet-5-5-high","request":{"contents":[{"role":"user","parts":[` +
+			`{"functionResponse":{"name":"clean","parts":[]},"functionResponse":{"name":"read","response":{"ok":true},"parts":[` +
+			`{"text":"owned-child","thoughtSignature":"` + ownedClaudeSig + `"},` +
+			`{"text":"foreign-child","thoughtSignature":"` + foreignClaudeSig + `"}` +
+			`]}}]}]}}`)
+		dupRespDoc := ojson.NewDoc(dupRespRaw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), dupRespDoc, "scope-claude", "claude-sonnet-5-5-high", false)
+		dupRespOut := dupRespDoc.String()
+		if strings.Contains(dupRespOut, foreignClaudeSig) {
+			t.Fatalf("foreign signature in trailing duplicate functionResponse was not scrubbed: %s", dupRespOut)
+		}
+		if got := dupRespDoc.Get("request.contents.0.parts.0.functionResponse.parts.0.thoughtSignature").String(); got != ownedClaudeSig {
+			t.Fatalf("duplicate functionResponse owned child signature = %q, want %q; body=%s", got, ownedClaudeSig, dupRespOut)
+		}
+		if !AntigravityRequestSignaturesOwnedForModel(context.Background(), dupRespDoc, "scope-claude", "claude-sonnet-5-5-high") {
+			t.Fatalf("scrubbed duplicate functionResponse payload failed ownership verification: %s", dupRespOut)
+		}
+	})
+
+	t.Run("enforces_nested_parts_depth_limit_and_fails_closed_when_exceeded", func(t *testing.T) {
+		buildNestedPayload := func(levels int, leafSig string) []byte {
+			leaf := `{"text":"leaf"}`
+			if leafSig != "" {
+				leaf = `{"text":"leaf","thoughtSignature":"` + leafSig + `"}`
+			}
+			cur := leaf
+			for range levels {
+				cur = `{"functionResponse":{"name":"r","response":{"ok":true},"parts":[` + cur + `]}}`
+			}
+			return []byte(`{"request":{"contents":[{"role":"user","parts":[` + cur + `]}]}}`)
+		}
+
+		// Exactly at maxAntigravityNestedPartsDepth: scanned, scrubbed, and passes ownership.
+		atLimitDoc := ojson.NewDoc(buildNestedPayload(maxAntigravityNestedPartsDepth, foreignSig1))
+		if AntigravityRequestSignaturesOwned(context.Background(), atLimitDoc, "scope-a") {
+			t.Fatal("expected unowned signature at exact depth limit to fail ownership check")
+		}
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), atLimitDoc, "scope-a", "gemini-4-carbon-high", false)
+		if strings.Contains(atLimitDoc.String(), foreignSig1) {
+			t.Fatalf("unowned signature at exact depth limit was not scrubbed: %s", atLimitDoc.String())
+		}
+		if !AntigravityRequestSignaturesOwned(context.Background(), atLimitDoc, "scope-a") {
+			t.Fatalf("scrubbed payload at exact depth limit failed ownership verification: %s", atLimitDoc.String())
+		}
+
+		// Beyond maxAntigravityNestedPartsDepth: fails closed in ownership validation.
+		overLimitWithSigDoc := ojson.NewDoc(buildNestedPayload(maxAntigravityNestedPartsDepth+1, foreignSig2))
+		if AntigravityRequestSignaturesOwned(context.Background(), overLimitWithSigDoc, "scope-a") {
+			t.Fatal("expected payload nested beyond depth limit with foreign signature to fail closed")
+		}
+		overLimitCleanDoc := ojson.NewDoc(buildNestedPayload(maxAntigravityNestedPartsDepth+1, ""))
+		if AntigravityRequestSignaturesOwned(context.Background(), overLimitCleanDoc, "scope-a") {
+			t.Fatal("expected payload nested beyond depth limit to fail closed instead of assuming no signatures")
+		}
+	})
+
+	t.Run("ignores_non_string_thoughtSignature_values", func(t *testing.T) {
+		part := ojson.Parse(`{
+			"thoughtSignature": false,
+			"thought_signature": 123,
+			"functionCall": {"name": "read", "args": {}, "thoughtSignature": true},
+			"extra_content": {"google": {"thought_signature": {"nested": "obj"}}}
+		}`)
+		sigs, hasAnyKey, _ := collectAntigravityPartThoughtSignatures(part)
+		if !hasAnyKey {
+			t.Fatal("expected hasAnyKey=true for present non-string signature keys")
+		}
+		if len(sigs) != 0 {
+			t.Fatalf("expected non-string signature values to be ignored, got %v", sigs)
+		}
+
+		doc := ojson.NewDocString(`{"request":{"contents":[{"role":"model","parts":[{"text":"hi","thoughtSignature":false}]}]}}`)
+		if !AntigravityRequestSignaturesOwned(context.Background(), doc, "scope-a") {
+			t.Fatal(`non-string thoughtSignature=false must not fail ownership verification as coerced string "false"`)
+		}
+
+		RecordAntigravityResponseThoughtSignaturesForScope(context.Background(), "scope-nonstring", []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi","thoughtSignature":false}]}}]}`))
+		if cache.HasAntigravityCredentialSignature("scope-nonstring", "false") {
+			t.Fatal("non-string thoughtSignature=false must not be recorded as string signature")
+		}
+	})
+}
+
+func TestRecordAntigravityResponseThoughtSignaturesJSONArray(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	sig1 := signaturetest.GeminiTinkEnvelope(0x51)
+	sig2 := signaturetest.GeminiTinkEnvelope(0x52)
+	arrayPayload := []byte(`[
+		{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"part1","thoughtSignature":"` + sig1 + `"}]}}]}},
+		{"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"id":"tc-1","thoughtSignature":"` + sig2 + `"}}]}}]}
+	]`)
+	RecordAntigravityResponseThoughtSignaturesForScope(context.Background(), "scope-arr", arrayPayload)
+
+	if !cache.HasAntigravityCredentialSignature("scope-arr", sig1) {
+		t.Fatalf("expected sig1 from JSON array response to be recorded under scope-arr")
+	}
+	if !cache.HasAntigravityCredentialSignature("scope-arr", sig2) {
+		t.Fatalf("expected sig2 from JSON array response to be recorded under scope-arr")
+	}
+}
+
+func TestAntigravityRequestSignaturesOwnedRejectsGeminiBypassSentinelsForClaude(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	for _, sentinel := range []string{
+		internalsignature.GeminiSkipThoughtSignatureValidator,
+		internalsignature.GeminiContextEngineeringBypass,
+		"gemini#" + internalsignature.GeminiSkipThoughtSignatureValidator,
+	} {
+		claudeDoc := ojson.NewDocString(`{"model":"claude-sonnet-5-5-high","request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"` + sentinel + `"}]}]}}`)
+		if AntigravityRequestSignaturesOwned(context.Background(), claudeDoc, "scope-claude") {
+			t.Fatalf("expected Claude request with Gemini bypass sentinel %q to be rejected", sentinel)
+		}
+
+		modelLessDoc := ojson.NewDocString(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"` + sentinel + `"}]}]}`)
+		if AntigravityRequestSignaturesOwnedForModel(context.Background(), modelLessDoc, "scope-claude", "opus-4-6") {
+			t.Fatalf("expected explicit Claude modelName to reject Gemini bypass sentinel %q even when doc omits model", sentinel)
+		}
+
+		geminiDoc := ojson.NewDocString(`{"model":"gemini-4-carbon-high","request":{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"` + sentinel + `"}]}]}}`)
+		if !AntigravityRequestSignaturesOwned(context.Background(), geminiDoc, "scope-gemini") {
+			t.Fatalf("expected Gemini request with bypass sentinel %q to be allowed", sentinel)
+		}
+		if !AntigravityRequestSignaturesOwnedForModel(context.Background(), geminiDoc, "scope-gemini", "claude-sonnet-5-5-high") {
+			t.Fatalf("expected explicit Gemini model in finalized doc to override Claude fallback model for sentinel %q", sentinel)
+		}
+
+		countTokensGeminiDoc := ojson.NewDocString(`{"request":{"model":"models/gemini-4-carbon-high","contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"` + sentinel + `"}]}]}}`)
+		if !AntigravityRequestSignaturesOwnedForModel(context.Background(), countTokensGeminiDoc, "scope-gemini", "claude-sonnet-5-5-high") {
+			t.Fatalf("expected request.model Gemini override to allow sentinel %q even when fallback model is Claude", sentinel)
+		}
+	}
+}
+
+func TestMergeAdjacentClaudeUserTurnsHandlesOmittedRole(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	foreignClaudeSig := signaturetest.AntigravityCAQSWithChannel(39)
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "omitted_role_then_explicit_user",
+			raw: `{"request":{"contents":[` +
+				`{"parts":[{"text":"first"}]},` +
+				`{"role":"model","parts":[{"thought":true,"text":"stale","thoughtSignature":"` + foreignClaudeSig + `"}]},` +
+				`{"role":"user","parts":[{"text":"second"}]}` +
+				`]}}`,
+		},
+		{
+			name: "both_omitted_role",
+			raw: `{"request":{"contents":[` +
+				`{"parts":[{"text":"first"}]},` +
+				`{"role":"model","parts":[{"thought":true,"text":"stale","thoughtSignature":"` + foreignClaudeSig + `"}]},` +
+				`{"parts":[{"text":"second"}]}` +
+				`]}}`,
+		},
+		{
+			name: "explicit_user_then_omitted_role",
+			raw: `{"request":{"contents":[` +
+				`{"role":"user","parts":[{"text":"first"}]},` +
+				`{"role":"model","parts":[{"thought":true,"text":"stale","thoughtSignature":"` + foreignClaudeSig + `"}]},` +
+				`{"parts":[{"text":"second"}]}` +
+				`]}}`,
+		},
+		{
+			name: "empty_and_duplicate_role_then_explicit_user",
+			raw: `{"request":{"contents":[` +
+				`{"role":"model","role":"","parts":[{"text":"first"}]},` +
+				`{"role":"model","parts":[{"thought":true,"text":"stale","thoughtSignature":"` + foreignClaudeSig + `"}]},` +
+				`{"role":null,"parts":[{"text":"second"}]}` +
+				`]}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(tc.raw)
+			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "claude-sonnet-5-5-high", true)
+			out := doc.String()
+			contents := doc.Get("request.contents").Array()
+			if len(contents) != 1 {
+				t.Fatalf("contents len = %d, want 1 after merging adjacent effective user turns; body=%s", len(contents), out)
+			}
+			if gotRole := contents[0].Get("role").String(); gotRole != "user" {
+				t.Fatalf("merged turn role = %q, want user; body=%s", gotRole, out)
+			}
+			parts := contents[0].Get("parts").Array()
+			if len(parts) != 2 || parts[0].Get("text").String() != "first" || parts[1].Get("text").String() != "second" {
+				t.Fatalf("merged parts = %s, want [first, second]; body=%s", contents[0].Get("parts").Raw, out)
+			}
+		})
+	}
+
+	t.Run("does_not_merge_non_user_or_malformed_role_turns", func(t *testing.T) {
+		raw := `{"request":{"contents":[` +
+			`{"role":"user","parts":[{"text":"first"}]},` +
+			`{"role":"model","parts":[{"thought":true,"text":"stale","thoughtSignature":"` + foreignClaudeSig + `"}]},` +
+			`{"role":"function","parts":[{"functionResponse":{"id":"c1","name":"read","response":{"ok":true}}}]},` +
+			`{"role":false,"parts":[{"text":"bad-role"}]}` +
+			`]}}`
+		doc := ojson.NewDocString(raw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "claude-sonnet-5-5-high", true)
+		if got := len(doc.Get("request.contents").Array()); got != 3 {
+			t.Fatalf("contents len = %d, want 3 (function and non-string role turns must not merge into user); body=%s", got, doc.String())
+		}
+	})
+}

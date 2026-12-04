@@ -279,6 +279,7 @@ type antigravityBuiltRequest struct {
 	// so same-request fallback on 403/400 ACCESS_TOKEN_SCOPE_INSUFFICIENT applies
 	// v1internal project_id + Claude VALIDATED mode and runs FinalizePayloadDoc
 	// cleanly once on the unconfigured base document.
+	fallbackModelID             string
 	fallbackBaseURL             string
 	fallbackToken               string
 	fallbackUnfinalizedBase     []byte
@@ -455,12 +456,16 @@ func validateAntigravityUpstreamProjectDoc(doc *ojson.Doc) error {
 // validateAntigravityPostFinalizeRequest rejects invalid projects, labels, and
 // credits without mutating the configured payload.
 func validateAntigravityPostFinalizeRequest(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc) error {
+	return validateAntigravityPostFinalizeRequestForModel(ctx, finalizedDoc, wireDoc, "")
+}
+
+func validateAntigravityPostFinalizeRequestForModel(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc, modelName string) error {
 	// Validate the actual wire representation, or the finalized business payload when framing is deferred.
 	signatureDoc := wireDoc
 	if signatureDoc == nil {
 		signatureDoc = finalizedDoc
 	}
-	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, signatureDoc); errOwnership != nil {
+	if errOwnership := validateAntigravityRequestSignatureOwnershipForModel(ctx, signatureDoc, modelName); errOwnership != nil {
 		return errOwnership
 	}
 	for _, doc := range []*ojson.Doc{finalizedDoc, wireDoc} {
@@ -533,7 +538,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 	if built.fallbackSuppressPaidCredits {
 		fbWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbWireDoc)
 	}
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, fbDoc, fbWireDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, fbDoc, fbWireDoc, built.fallbackModelID); errCredits != nil {
 		return nil, nil, nil, errCredits
 	}
 	fbPayload := helps.SerializeAntigravityPayload(fbWireDoc, fbIsAgent)
@@ -642,7 +647,7 @@ func buildContinuationV1InternalPayload(
 	if contStagedCredits.SuppressedInitialPaidCredits && !helps.AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx, contDoc) {
 		contWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contWireDoc)
 	}
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, contDoc, contWireDoc, modelID); errCredits != nil {
 		return nil, errCredits
 	}
 	return helps.SerializeAntigravityPayload(contWireDoc, legIsAgent), nil
@@ -905,7 +910,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 
 	if !useAICode {
 		v1InternalWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, doc, stagedV1Credits)
-		if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, v1InternalWireDoc); errCredits != nil {
+		if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, doc, v1InternalWireDoc, selection.ID); errCredits != nil {
 			return out, errCredits
 		}
 		v1InternalWirePayload := helps.SerializeAntigravityPayload(v1InternalWireDoc, isAgent)
@@ -939,7 +944,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	aicodeFiltered := helps.PayloadFiltersPath(ctx, "aicode") || helps.PayloadFiltersPath(ctx, "aicode.experience")
 	creditsFiltered := helps.AntigravityPayloadFiltersCredits(ctx)
 	experienceOverridden := helps.PayloadOverridesPath(ctx, "aicode.experience") || helps.PayloadOverridesPath(ctx, "aicode")
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, nil); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, doc, nil, selection.ID); errCredits != nil {
 		return out, errCredits
 	}
 	aicodeDoc, extraHeaders, errFrame := helps.ToAICodeGenerateContentDocWithOptions(doc, helps.AICodeFramingOptions{
@@ -953,7 +958,11 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if errFrame != nil {
 		return out, statusErr{code: http.StatusBadRequest, msg: errFrame.Error()}
 	}
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, nil, aicodeDoc); errCredits != nil {
+	aicodeFallbackModel := selection.ID
+	if docModel := doc.Get("model"); docModel.Type == ojson.String && strings.TrimSpace(docModel.Str) != "" {
+		aicodeFallbackModel = strings.TrimSpace(docModel.Str)
+	}
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, nil, aicodeDoc, aicodeFallbackModel); errCredits != nil {
 		return out, errCredits
 	}
 	v1alphaAllowedPaidCredits := helps.AntigravityAICodeDocHasPaidCredits(aicodeDoc)
@@ -980,6 +989,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		canonicalReqPayload:         v1InternalPayload,
 		usingAICode:                 true,
 		aicodeExperimentFlags:       selection.AICodeExperimentFlags,
+		fallbackModelID:             selection.ID,
 		fallbackBaseURL:             ccpaBase,
 		fallbackToken:               token,
 		fallbackUnfinalizedBase:     unfinalizedBase,

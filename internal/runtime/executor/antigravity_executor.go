@@ -639,7 +639,11 @@ func recordAntigravityResponseThoughtSignatures(ctx context.Context, auth *clipr
 }
 
 func validateAntigravityRequestSignatureOwnership(ctx context.Context, doc *ojson.Doc) error {
-	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+	return validateAntigravityRequestSignatureOwnershipForModel(ctx, doc, "")
+}
+
+func validateAntigravityRequestSignatureOwnershipForModel(ctx context.Context, doc *ojson.Doc, modelName string) error {
+	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, modelName) {
 		if errContext := ctx.Err(); errContext != nil {
 			return errContext
 		}
