@@ -2199,6 +2199,12 @@ func classifyAntigravityPolicyStopFromBody(body string) antigravityPolicyStopKin
 	return kind
 }
 
+// IsAntigravityTOSPoolPauseError reports whether err represents the local
+// protective pause applied while the Antigravity pool is paused after a TOS_VIOLATION.
+func IsAntigravityTOSPoolPauseError(err error) bool {
+	return isAntigravityTOSPoolPauseError(err)
+}
+
 func isAntigravityTOSPoolPauseError(err error) bool {
 	if err == nil {
 		return false

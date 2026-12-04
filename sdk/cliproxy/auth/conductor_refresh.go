@@ -1408,13 +1408,16 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 				shadow := state.credentialQuotaShadow
 				shadowHasQuota := shadow.Quota.Exceeded && shadow.Quota.NextRecoverAt.After(now)
 				shadowHasForce := shadow.forceCooldownUntil.After(now)
-				if shadowHasQuota || shadowHasForce {
+				shadowHasNonAuth := shadow.nonAuthNonQuotaCooldownUntil.After(now)
+				if shadowHasQuota || shadowHasForce || shadowHasNonAuth {
 					shadow.LastError = nil
 					if strings.Contains(strings.ToLower(shadow.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(shadow.StatusMessage) {
 						if shadowHasQuota {
 							shadow.StatusMessage = shadow.Quota.Reason
-						} else {
+						} else if shadowHasForce {
 							shadow.StatusMessage = ErrorCodeForceCooldown
+						} else {
+							shadow.StatusMessage = ""
 						}
 					}
 					shadowNext := time.Time{}
@@ -1424,13 +1427,27 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 					if shadowHasForce && shadow.forceCooldownUntil.After(shadowNext) {
 						shadowNext = shadow.forceCooldownUntil
 					}
-					if shadowHasForce && !shadow.quotaForceCooldownUntil.Equal(shadow.forceCooldownUntil) {
-						shadow.nonQuotaCooldownUntil = shadow.forceCooldownUntil
-						shadow.nonCapacityCooldownUntil = shadow.forceCooldownUntil
-					} else {
-						shadow.nonQuotaCooldownUntil = time.Time{}
-						shadow.nonCapacityCooldownUntil = time.Time{}
+					if shadowHasNonAuth && shadow.nonAuthNonQuotaCooldownUntil.After(shadowNext) {
+						shadowNext = shadow.nonAuthNonQuotaCooldownUntil
 					}
+					shadowNonQuota := time.Time{}
+					shadowNonCapacity := time.Time{}
+					if shadowHasNonAuth {
+						shadowNonQuota = shadow.nonAuthNonQuotaCooldownUntil
+					}
+					if shadow.nonAuthNonCapacityCooldownUntil.After(now) {
+						shadowNonCapacity = shadow.nonAuthNonCapacityCooldownUntil
+					}
+					if shadowHasForce && !shadow.quotaForceCooldownUntil.Equal(shadow.forceCooldownUntil) {
+						if shadow.forceCooldownUntil.After(shadowNonQuota) {
+							shadowNonQuota = shadow.forceCooldownUntil
+						}
+						if shadow.forceCooldownUntil.After(shadowNonCapacity) {
+							shadowNonCapacity = shadow.forceCooldownUntil
+						}
+					}
+					shadow.nonQuotaCooldownUntil = shadowNonQuota
+					shadow.nonCapacityCooldownUntil = shadowNonCapacity
 					shadow.NextRetryAfter = shadowNext
 					shadow.UpdatedAt = now
 				} else {
@@ -1451,11 +1468,24 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 				if (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") && auth.credQuotaForceUntil.After(effectiveNext) {
 					effectiveNext = auth.credQuotaForceUntil
 				}
+				if state.nonAuthNonQuotaCooldownUntil.After(effectiveNext) {
+					effectiveNext = state.nonAuthNonQuotaCooldownUntil
+				}
 				nonQuota := time.Time{}
 				nonCapacity := time.Time{}
+				if state.nonAuthNonQuotaCooldownUntil.After(now) {
+					nonQuota = state.nonAuthNonQuotaCooldownUntil
+				}
+				if state.nonAuthNonCapacityCooldownUntil.After(now) {
+					nonCapacity = state.nonAuthNonCapacityCooldownUntil
+				}
 				if state.forceCooldownUntil.After(now) && !state.quotaForceCooldownUntil.Equal(state.forceCooldownUntil) {
-					nonQuota = state.forceCooldownUntil
-					nonCapacity = state.forceCooldownUntil
+					if state.forceCooldownUntil.After(nonQuota) {
+						nonQuota = state.forceCooldownUntil
+					}
+					if state.forceCooldownUntil.After(nonCapacity) {
+						nonCapacity = state.forceCooldownUntil
+					}
 				}
 				if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
 					if state.credentialQuotaShadow.NextRetryAfter.After(effectiveNext) {
@@ -1475,19 +1505,41 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 			state.UpdatedAt = now
 			continue
 		}
-		if state.forceCooldownUntil.After(now) {
+		if state.forceCooldownUntil.After(now) || state.nonAuthNonQuotaCooldownUntil.After(now) {
 			state.LastError = nil
 			if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
-				state.StatusMessage = ErrorCodeForceCooldown
+				if state.forceCooldownUntil.After(now) {
+					state.StatusMessage = ErrorCodeForceCooldown
+				} else {
+					state.StatusMessage = ""
+				}
 			}
-			state.NextRetryAfter = state.forceCooldownUntil
-			if !state.quotaForceCooldownUntil.Equal(state.forceCooldownUntil) {
-				state.nonQuotaCooldownUntil = state.forceCooldownUntil
-				state.nonCapacityCooldownUntil = state.forceCooldownUntil
-			} else {
-				state.nonQuotaCooldownUntil = time.Time{}
-				state.nonCapacityCooldownUntil = time.Time{}
+			effectiveNext := time.Time{}
+			if state.forceCooldownUntil.After(now) {
+				effectiveNext = state.forceCooldownUntil
 			}
+			if state.nonAuthNonQuotaCooldownUntil.After(effectiveNext) {
+				effectiveNext = state.nonAuthNonQuotaCooldownUntil
+			}
+			state.NextRetryAfter = effectiveNext
+			nonQuota := time.Time{}
+			nonCapacity := time.Time{}
+			if state.nonAuthNonQuotaCooldownUntil.After(now) {
+				nonQuota = state.nonAuthNonQuotaCooldownUntil
+			}
+			if state.nonAuthNonCapacityCooldownUntil.After(now) {
+				nonCapacity = state.nonAuthNonCapacityCooldownUntil
+			}
+			if state.forceCooldownUntil.After(now) && !state.quotaForceCooldownUntil.Equal(state.forceCooldownUntil) {
+				if state.forceCooldownUntil.After(nonQuota) {
+					nonQuota = state.forceCooldownUntil
+				}
+				if state.forceCooldownUntil.After(nonCapacity) {
+					nonCapacity = state.forceCooldownUntil
+				}
+			}
+			state.nonQuotaCooldownUntil = nonQuota
+			state.nonCapacityCooldownUntil = nonCapacity
 			state.UpdatedAt = now
 			continue
 		}
@@ -1509,6 +1561,7 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 		return false
 	}
 	survivingNonAuth := time.Time{}
+	survivingNonAuthRebind := time.Time{}
 	var survivingNonAuthErr *Error
 	if preserveNonAuth {
 		if auth.nonAuthCredentialRetryAfter.After(now) {
@@ -1522,6 +1575,12 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 			}
 		} else if existing != nil && survivingNonAuthErr == nil && existing.nonAuthCredentialLastError != nil && survivingNonAuth.After(now) {
 			survivingNonAuthErr = existing.nonAuthCredentialLastError
+		}
+		if auth.nonAuthCredentialRebindUntil.After(now) {
+			survivingNonAuthRebind = auth.nonAuthCredentialRebindUntil
+		}
+		if existing != nil && existing.nonAuthCredentialRebindUntil.After(survivingNonAuthRebind) && existing.nonAuthCredentialRebindUntil.After(now) {
+			survivingNonAuthRebind = existing.nonAuthCredentialRebindUntil
 		}
 	}
 
@@ -1538,7 +1597,8 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 		isAuthOrGrantErr(auth, auth.LastError)
 
 	hadAuthGrantCredRetry := auth.credentialRetryAfter.After(survivingNonAuth) ||
-		(existing != nil && existing.credentialRetryAfter.After(survivingNonAuth))
+		auth.authCredentialRebindUntil.After(now) ||
+		(existing != nil && (existing.credentialRetryAfter.After(survivingNonAuth) || existing.authCredentialRebindUntil.After(now)))
 
 	if !isAuthOrGrantFailure && !hadAuthGrantCredRetry {
 		if preserveNonAuth && survivingNonAuth.After(now) {
@@ -1546,6 +1606,7 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 				auth.credentialRetryAfter = survivingNonAuth
 			}
 			auth.nonAuthCredentialRetryAfter = survivingNonAuth
+			auth.nonAuthCredentialRebindUntil = survivingNonAuthRebind
 			if survivingNonAuthErr != nil {
 				auth.nonAuthCredentialLastError = cloneError(survivingNonAuthErr)
 			}
@@ -1586,7 +1647,9 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 	}
 
 	auth.credentialRetryAfter = survivingNonAuth
+	auth.authCredentialRebindUntil = time.Time{}
 	auth.nonAuthCredentialRetryAfter = survivingNonAuth
+	auth.nonAuthCredentialRebindUntil = survivingNonAuthRebind
 	if survivingNonAuth.After(now) {
 		auth.nonAuthCredentialLastError = cloneError(survivingNonAuthErr)
 	} else {
@@ -1684,6 +1747,13 @@ func isAlternateTokenUnauthorizedError(err error) bool {
 	}
 	var authErr *Error
 	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAlternateTokenUnauthorized
+}
+
+// IsUnclassifiedUnauthorizedError reports whether err represents an
+// uninspectable 401 unauthorized response that must neither trigger OAuth
+// refresh nor cool down the credential.
+func IsUnclassifiedUnauthorizedError(err error) bool {
+	return isUnclassifiedUnauthorizedError(err)
 }
 
 func isUnclassifiedUnauthorizedError(err error) bool {
