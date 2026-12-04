@@ -116,7 +116,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		return cliproxyexecutor.Response{}, errLabels
 	}
 	wireDoc := helps.FrameAntigravityV1InternalCountTokensDoc(doc)
-	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, wireDoc); errOwnership != nil {
+	if errOwnership := validateAntigravityRequestSignatureOwnershipForModel(ctx, wireDoc, selection.ID); errOwnership != nil {
 		return cliproxyexecutor.Response{}, errOwnership
 	}
 	if errProject := validateAntigravityUpstreamProjectDoc(wireDoc); errProject != nil {
