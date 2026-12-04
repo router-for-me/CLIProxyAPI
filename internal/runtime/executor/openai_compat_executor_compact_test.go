@@ -80,6 +80,62 @@ func TestOpenAICompatExecutorCompactPassthrough(t *testing.T) {
 	}
 }
 
+func TestOpenAICompatExecutorCompactSanitizesReasoningForNonCompatModel(t *testing.T) {
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response.compaction","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`))
+	}))
+	defer server.Close()
+
+	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{
+		OpenAICompatibility: []config.OpenAICompatibility{{Name: "compat"}},
+	})
+	auth := &cliproxyauth.Auth{
+		Provider: "openai-compatibility",
+		Attributes: map[string]string{
+			"base_url":     server.URL + "/v1",
+			"api_key":      "test",
+			"compat_name":  "compat",
+			"provider_key": "compat",
+		},
+	}
+	// store=false plus a reasoning item that carries cleartext content but no
+	// encrypted_content and no summary: the non-compat path must promote the
+	// cleartext into summary, clear content, and drop the orphan id.
+	payload := []byte(`{"model":"gpt-5.1-codex-max","store":false,"input":[
+		{"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"cleartext plan"}]},
+		{"role":"user","content":"hi"}
+	]}`)
+
+	if _, err := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gpt-5.1-codex-max",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("openai-response"),
+		Alt:          "responses/compact",
+		Stream:       false,
+	}); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	reasoning := ojson.GetBytes(gotBody, "input.0")
+	if reasoning.Get("id").Exists() {
+		t.Fatalf("compact kept orphan reasoning id for a non-compat model: %s", string(gotBody))
+	}
+	if content := reasoning.Get("content"); !content.IsArray() || len(content.Array()) != 0 {
+		t.Fatalf("compact kept cleartext reasoning content for a non-compat model: %s", string(gotBody))
+	}
+	summary := reasoning.Get("summary")
+	if !summary.IsArray() || len(summary.Array()) == 0 {
+		t.Fatalf("compact did not promote reasoning_text into summary: %s", string(gotBody))
+	}
+	if got := summary.Array()[0].Get("text").String(); got != "cleartext plan" {
+		t.Fatalf("summary text = %q, want %q", got, "cleartext plan")
+	}
+}
+
 func TestOpenAICompatExecutorPayloadOverrideWinsOverThinkingSuffix(t *testing.T) {
 	var gotBody []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
