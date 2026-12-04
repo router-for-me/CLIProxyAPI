@@ -670,6 +670,222 @@ func TestAlignGeminiFunctionResponses(t *testing.T) {
 	})
 }
 
+func TestGeminiPartFunctionCall(t *testing.T) {
+	tests := []struct {
+		name       string
+		partJSON   string
+		wantExists bool
+		wantName   string
+	}{
+		{
+			name:       "falls_through_null_camelCase_to_snake_case_object",
+			partJSON:   `{"functionCall":null,"function_call":{"name":"get_weather","args":{"city":"Tokyo"}}}`,
+			wantExists: true,
+			wantName:   "get_weather",
+		},
+		{
+			name:       "falls_through_non_object_camelCase_to_snake_case_object",
+			partJSON:   `{"functionCall":"invalid","function_call":{"name":"get_weather","args":{}}}`,
+			wantExists: true,
+			wantName:   "get_weather",
+		},
+		{
+			name:       "returns_missing_for_null_camelCase_only",
+			partJSON:   `{"text":"hello","functionCall":null}`,
+			wantExists: false,
+		},
+		{
+			name:       "returns_missing_for_null_snake_case_only",
+			partJSON:   `{"text":"hello","function_call":null}`,
+			wantExists: false,
+		},
+		{
+			name:       "returns_missing_for_non_object_tool_values",
+			partJSON:   `{"functionCall":[],"function_call":123}`,
+			wantExists: false,
+		},
+		{
+			name:       "returns_missing_for_non_object_part",
+			partJSON:   `[{"functionCall":{"name":"get_weather"}}]`,
+			wantExists: false,
+		},
+		{
+			name:       "prefers_camelCase_when_both_are_objects",
+			partJSON:   `{"functionCall":{"name":"camel"},"function_call":{"name":"snake"}}`,
+			wantExists: true,
+			wantName:   "camel",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := GeminiPartFunctionCall(ojson.Parse(tt.partJSON))
+			if got.Exists() != tt.wantExists || got.IsObject() != tt.wantExists {
+				t.Fatalf("GeminiPartFunctionCall(%s) = (type=%s raw=%s exists=%v isObject=%v), want exists=isObject=%v",
+					tt.partJSON, got.Type, got.Raw, got.Exists(), got.IsObject(), tt.wantExists)
+			}
+			if tt.wantExists && got.Get("name").String() != tt.wantName {
+				t.Fatalf("GeminiPartFunctionCall(%s).name = %q, want %q", tt.partJSON, got.Get("name").String(), tt.wantName)
+			}
+		})
+	}
+}
+
+func TestGeminiPartFunctionResponse(t *testing.T) {
+	tests := []struct {
+		name       string
+		partJSON   string
+		wantExists bool
+		wantName   string
+	}{
+		{
+			name:       "falls_through_null_camelCase_to_snake_case_object",
+			partJSON:   `{"functionResponse":null,"function_response":{"name":"get_weather","response":{"ok":true}}}`,
+			wantExists: true,
+			wantName:   "get_weather",
+		},
+		{
+			name:       "falls_through_non_object_camelCase_to_snake_case_object",
+			partJSON:   `{"functionResponse":[],"function_response":{"name":"get_weather","response":{"ok":true}}}`,
+			wantExists: true,
+			wantName:   "get_weather",
+		},
+		{
+			name:       "returns_missing_for_null_camelCase_only",
+			partJSON:   `{"text":"hello","functionResponse":null}`,
+			wantExists: false,
+		},
+		{
+			name:       "returns_missing_for_null_snake_case_only",
+			partJSON:   `{"text":"hello","function_response":null}`,
+			wantExists: false,
+		},
+		{
+			name:       "returns_missing_for_non_object_tool_values",
+			partJSON:   `{"functionResponse":"nope","function_response":true}`,
+			wantExists: false,
+		},
+		{
+			name:       "returns_missing_for_non_object_part",
+			partJSON:   `[{"functionResponse":{"name":"get_weather"}}]`,
+			wantExists: false,
+		},
+		{
+			name:       "prefers_camelCase_when_both_are_objects",
+			partJSON:   `{"functionResponse":{"name":"camel"},"function_response":{"name":"snake"}}`,
+			wantExists: true,
+			wantName:   "camel",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := GeminiPartFunctionResponse(ojson.Parse(tt.partJSON))
+			if got.Exists() != tt.wantExists || got.IsObject() != tt.wantExists {
+				t.Fatalf("GeminiPartFunctionResponse(%s) = (type=%s raw=%s exists=%v isObject=%v), want exists=isObject=%v",
+					tt.partJSON, got.Type, got.Raw, got.Exists(), got.IsObject(), tt.wantExists)
+			}
+			if tt.wantExists && got.Get("name").String() != tt.wantName {
+				t.Fatalf("GeminiPartFunctionResponse(%s).name = %q, want %q", tt.partJSON, got.Get("name").String(), tt.wantName)
+			}
+		})
+	}
+}
+
+func TestGeminiPartsHaveFunctionCall(t *testing.T) {
+	tests := []struct {
+		name      string
+		partsJSON string
+		want      bool
+	}{
+		{
+			name:      "returns_false_for_text_part_with_null_camelCase",
+			partsJSON: `[{"text":"hello","functionCall":null}]`,
+			want:      false,
+		},
+		{
+			name:      "returns_false_for_text_part_with_null_snake_case",
+			partsJSON: `[{"text":"hello","function_call":null}]`,
+			want:      false,
+		},
+		{
+			name:      "returns_false_for_non_object_values",
+			partsJSON: `[{"functionCall":"bad"},{"function_call":[]}]`,
+			want:      false,
+		},
+		{
+			name:      "returns_false_for_non_array_parts",
+			partsJSON: `{"part":{"functionCall":{"name":"fn"}}}`,
+			want:      false,
+		},
+		{
+			name:      "returns_true_for_snake_case_object_with_null_camelCase",
+			partsJSON: `[{"text":"hi","functionCall":null},{"functionCall":null,"function_call":{"name":"fn","args":{}}}]`,
+			want:      true,
+		},
+		{
+			name:      "returns_true_for_camelCase_object",
+			partsJSON: `[{"functionCall":{"name":"fn","args":{}}}]`,
+			want:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := GeminiPartsHaveFunctionCall(ojson.Parse(tt.partsJSON)); got != tt.want {
+				t.Fatalf("GeminiPartsHaveFunctionCall(%s) = %v, want %v", tt.partsJSON, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGeminiPartsHaveFunctionResponse(t *testing.T) {
+	tests := []struct {
+		name      string
+		partsJSON string
+		want      bool
+	}{
+		{
+			name:      "returns_false_for_text_part_with_null_camelCase",
+			partsJSON: `[{"text":"hello","functionResponse":null}]`,
+			want:      false,
+		},
+		{
+			name:      "returns_false_for_text_part_with_null_snake_case",
+			partsJSON: `[{"text":"hello","function_response":null}]`,
+			want:      false,
+		},
+		{
+			name:      "returns_false_for_non_object_values",
+			partsJSON: `[{"functionResponse":123},{"function_response":false}]`,
+			want:      false,
+		},
+		{
+			name:      "returns_false_for_non_array_parts",
+			partsJSON: `{"part":{"functionResponse":{"name":"fn"}}}`,
+			want:      false,
+		},
+		{
+			name:      "returns_true_for_snake_case_object_with_null_camelCase",
+			partsJSON: `[{"text":"hi","functionResponse":null},{"functionResponse":null,"function_response":{"name":"fn","response":{}}}]`,
+			want:      true,
+		},
+		{
+			name:      "returns_true_for_camelCase_object",
+			partsJSON: `[{"functionResponse":{"name":"fn","response":{}}}]`,
+			want:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := GeminiPartsHaveFunctionResponse(ojson.Parse(tt.partsJSON)); got != tt.want {
+				t.Fatalf("GeminiPartsHaveFunctionResponse(%s) = %v, want %v", tt.partsJSON, got, tt.want)
+			}
+		})
+	}
+}
+
 func BenchmarkAlignGeminiFunctionResponsesAlreadyAligned(b *testing.B) {
 	contents := [][]byte{
 		[]byte(`{"role":"user","parts":[{"text":"run tools"}]}`),
