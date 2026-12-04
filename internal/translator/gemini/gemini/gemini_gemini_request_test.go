@@ -1425,3 +1425,274 @@ func TestConvertGeminiRequestToGemini_NullResponseSchema_Issue8767(t *testing.T)
 		}
 	})
 }
+
+func TestBackfillEmptyFunctionResponseNames_IgnoresNullAndNonObjectFunctionResponse(t *testing.T) {
+	t.Run("null_functionResponse_does_not_shift_response_index_or_mutate_text_part", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"name": "Read", "args": {"path": "/a"}}},
+						{"functionCall": {"name": "Grep", "args": {"pattern": "x"}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"text": "note", "functionResponse": null},
+						{"functionResponse": {"name": "", "response": {"result": "a"}}},
+						{"functionResponse": {"name": "", "response": {"result": "b"}}}
+					]
+				}
+			]
+		}`)
+
+		needsBackfill, excess := geminiFunctionResponseNamesNeedBackfill(ojson.GetBytesNoCopy(input, "contents"))
+		if !needsBackfill || len(excess) != 0 {
+			t.Fatalf("geminiFunctionResponseNamesNeedBackfill() = (%v, %v), want (true, [])", needsBackfill, excess)
+		}
+
+		out := backfillEmptyFunctionResponseNames(input)
+
+		nullField := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse")
+		if nullField.Type != ojson.Null || nullField.Raw != "null" {
+			t.Fatalf("expected text part functionResponse to remain null, got type=%v raw=%s; out=%s", nullField.Type, nullField.Raw, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "contents.1.parts.1.functionResponse.name").String(); got != "Read" {
+			t.Fatalf("contents.1.parts.1.functionResponse.name = %q, want %q; out=%s", got, "Read", out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "contents.1.parts.2.functionResponse.name").String(); got != "Grep" {
+			t.Fatalf("contents.1.parts.2.functionResponse.name = %q, want %q; out=%s", got, "Grep", out)
+		}
+	})
+
+	t.Run("null_and_non_object_functionResponse_with_named_responses_skips_backfill", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"name": "Read", "args": {}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"text": "note", "functionResponse": null},
+						{"text": "note2", "function_response": "invalid"},
+						{"functionResponse": {"name": "Read", "response": {"ok": true}}}
+					]
+				}
+			]
+		}`)
+
+		needsBackfill, excess := geminiFunctionResponseNamesNeedBackfill(ojson.GetBytesNoCopy(input, "contents"))
+		if needsBackfill || len(excess) != 0 {
+			t.Fatalf("geminiFunctionResponseNamesNeedBackfill() = (%v, %v), want (false, [])", needsBackfill, excess)
+		}
+
+		out := backfillEmptyFunctionResponseNames(input)
+		if &out[0] != &input[0] {
+			t.Fatalf("expected input payload to be reused without mutation; out=%s", out)
+		}
+	})
+
+	t.Run("null_camelCase_falls_back_to_snake_case_function_response", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"name": "Read", "args": {}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionResponse": null, "function_response": {"name": "", "response": {"ok": true}}}
+					]
+				}
+			]
+		}`)
+
+		part := ojson.GetBytesNoCopy(input, "contents.1.parts.0")
+		if key := geminiFunctionResponseFieldKey(part); key != "function_response" {
+			t.Fatalf("geminiFunctionResponseFieldKey() = %q, want %q", key, "function_response")
+		}
+
+		out := backfillEmptyFunctionResponseNames(input)
+		nullField := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse")
+		if nullField.Type != ojson.Null || nullField.Raw != "null" {
+			t.Fatalf("expected null functionResponse to remain null, got type=%v raw=%s; out=%s", nullField.Type, nullField.Raw, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "contents.1.parts.0.function_response.name").String(); got != "Read" {
+			t.Fatalf("contents.1.parts.0.function_response.name = %q, want %q; out=%s", got, "Read", out)
+		}
+
+		converted, errConv := ConvertGeminiRequestToGemini("gemini-test", input, false)
+		if errConv != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", errConv)
+		}
+		convNull := ojson.GetBytesNoCopy(converted, "contents.1.parts.0.functionResponse")
+		if convNull.Type != ojson.Null || convNull.Raw != "null" {
+			t.Fatalf("converted request mutated null functionResponse: type=%v raw=%s; out=%s", convNull.Type, convNull.Raw, converted)
+		}
+		if got := ojson.GetBytesNoCopy(converted, "contents.1.parts.0.function_response.name").String(); got != "Read" {
+			t.Fatalf("converted function_response.name = %q, want %q; out=%s", got, "Read", converted)
+		}
+	})
+
+	t.Run("legacy_non_array_parts_ignores_null_functionResponse", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"name": "Read", "args": {}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": {
+						"0": {"text": "note", "functionResponse": null},
+						"1": {"functionResponse": {"name": "", "response": {"ok": true}}}
+					}
+				}
+			]
+		}`)
+
+		out := backfillEmptyFunctionResponseNames(input)
+		nullField := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse")
+		if nullField.Type != ojson.Null || nullField.Raw != "null" {
+			t.Fatalf("expected legacy text part functionResponse to remain null, got type=%v raw=%s; out=%s", nullField.Type, nullField.Raw, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "contents.1.parts.1.functionResponse.name").String(); got != "Read" {
+			t.Fatalf("legacy contents.1.parts.1.functionResponse.name = %q, want %q; out=%s", got, "Read", out)
+		}
+	})
+}
+
+func TestBackfillEmptyFunctionResponseNames_CaseInsensitiveModelRole(t *testing.T) {
+	roles := []string{"MODEL", "Model", " model "}
+	for _, role := range roles {
+		t.Run("array_parts_"+strings.TrimSpace(role), func(t *testing.T) {
+			input := []byte(`{
+				"contents": [
+					{
+						"role": "` + role + `",
+						"parts": [
+							{"functionCall": {"name": "Bash", "args": {"cmd": "ls"}}}
+						]
+					},
+					{
+						"role": "user",
+						"parts": [
+							{"functionResponse": {"name": "", "response": {"output": "ok"}}}
+						]
+					}
+				]
+			}`)
+
+			needsBackfill, excess := geminiFunctionResponseNamesNeedBackfill(ojson.GetBytesNoCopy(input, "contents"))
+			if !needsBackfill || len(excess) != 0 {
+				t.Fatalf("geminiFunctionResponseNamesNeedBackfill(role=%q) = (%v, %v), want (true, [])", role, needsBackfill, excess)
+			}
+
+			out := backfillEmptyFunctionResponseNames(input)
+			if got := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse.name").String(); got != "Bash" {
+				t.Fatalf("contents.1.parts.0.functionResponse.name (role=%q) = %q, want %q; out=%s", role, got, "Bash", out)
+			}
+		})
+
+		t.Run("legacy_non_array_parts_"+strings.TrimSpace(role), func(t *testing.T) {
+			input := []byte(`{
+				"contents": [
+					{
+						"role": "` + role + `",
+						"parts": [
+							{"functionCall": {"name": "Bash", "args": {"cmd": "ls"}}}
+						]
+					},
+					{
+						"role": "user",
+						"parts": {
+							"0": {"functionResponse": {"name": "", "response": {"output": "ok"}}}
+						}
+					}
+				]
+			}`)
+
+			out := backfillEmptyFunctionResponseNames(input)
+			if got := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse.name").String(); got != "Bash" {
+				t.Fatalf("legacy contents.1.parts.0.functionResponse.name (role=%q) = %q, want %q; out=%s", role, got, "Bash", out)
+			}
+		})
+
+		t.Run("convert_entrypoint_"+strings.TrimSpace(role), func(t *testing.T) {
+			input := []byte(`{
+				"contents": [
+					{
+						"role": "` + role + `",
+						"parts": [
+							{"functionCall": {"name": "Bash", "args": {"cmd": "ls"}}}
+						]
+					},
+					{
+						"role": "USER",
+						"parts": [
+							{"functionResponse": {"name": "", "response": {"output": "ok"}}}
+						]
+					}
+				]
+			}`)
+
+			out, errConv := ConvertGeminiRequestToGemini("gemini-test", input, false)
+			if errConv != nil {
+				t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", errConv)
+			}
+			if gotRole := ojson.GetBytesNoCopy(out, "contents.0.role").String(); gotRole != "model" {
+				t.Fatalf("contents.0.role (input=%q) = %q, want %q; out=%s", role, gotRole, "model", out)
+			}
+			if gotRole := ojson.GetBytesNoCopy(out, "contents.1.role").String(); gotRole != "user" {
+				t.Fatalf("contents.1.role = %q, want %q; out=%s", gotRole, "user", out)
+			}
+			if got := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse.name").String(); got != "Bash" {
+				t.Fatalf("contents.1.parts.0.functionResponse.name (role=%q) = %q, want %q; out=%s", role, got, "Bash", out)
+			}
+		})
+
+		t.Run("convert_entrypoint_non_array_contents_"+strings.TrimSpace(role), func(t *testing.T) {
+			input := []byte(`{
+				"contents": {
+					"0": {
+						"role": "` + role + `",
+						"parts": [
+							{"functionCall": {"name": "Bash", "args": {"cmd": "ls"}}}
+						]
+					},
+					"1": {
+						"role": "USER",
+						"parts": [
+							{"functionResponse": {"name": "", "response": {"output": "ok"}}}
+						]
+					}
+				}
+			}`)
+
+			out, errConv := ConvertGeminiRequestToGemini("gemini-test", input, false)
+			if errConv != nil {
+				t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", errConv)
+			}
+			if gotRole := ojson.GetBytesNoCopy(out, "contents.0.role").String(); gotRole != "model" {
+				t.Fatalf("non-array contents.0.role (input=%q) = %q, want %q; out=%s", role, gotRole, "model", out)
+			}
+			if gotRole := ojson.GetBytesNoCopy(out, "contents.1.role").String(); gotRole != "user" {
+				t.Fatalf("non-array contents.1.role = %q, want %q; out=%s", gotRole, "user", out)
+			}
+			if got := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionResponse.name").String(); got != "Bash" {
+				t.Fatalf("non-array contents.1.parts.0.functionResponse.name (role=%q) = %q, want %q; out=%s", role, got, "Bash", out)
+			}
+		})
+	}
+}
