@@ -9,6 +9,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -69,6 +70,14 @@ func fusionPublicTools(item ojson.Result, format translator.Format) fusionToolMe
 		}
 	case translator.FormatOpenAIResponse, translator.FormatCodex:
 		switch item.Get("type").String() {
+		case util.ResponsesToolSearchCallType, util.ResponsesToolSearchOutputType:
+			if !util.IsResponsesClientToolSearchItem(item) {
+				break
+			}
+			id := common.ExtractResponsesCallID(item)
+			doc := fusionToolFields(item, "type", "arguments", "tools", "execution", "status")
+			_ = doc.Set("call_id", id)
+			add(id, "", isCopilotCallOutput(item), doc.Bytes())
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
 			id := common.ExtractResponsesCallID(item)
 			doc := fusionToolFields(item, "type", "namespace", "name", "arguments", "input", "output")
