@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestmeta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -110,12 +110,23 @@ type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
 type preferCodexUltrafastContextKey struct{}
 
-func requestsCodexUltrafast(opts cliproxyexecutor.Options) bool {
+func (m *Manager) shouldProbeCodexUltrafast(providers []string, model string, opts cliproxyexecutor.Options) bool {
+	if m.HomeEnabled() {
+		return false
+	}
 	tier := serviceTierFromOptions(opts)
 	if tier == "" {
-		tier = ojson.GetBytesNoCopy(opts.OriginalRequest, "service_tier").String()
+		tier = requestmeta.ServiceTier(opts.OriginalRequest, opts.SourceFormat)
 	}
-	return strings.EqualFold(strings.TrimSpace(tier), "ultrafast")
+	if !strings.EqualFold(tier, "ultrafast") {
+		return false
+	}
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity.rebindNeverForModel(model) {
+		// The ProMax filter could hide the credential required by a retained binding.
+		_, retained := affinity.peekRequestBinding(providers, model, opts)
+		return !retained
+	}
+	return true
 }
 
 func canFallbackFromCodexUltrafast(err error) bool {
@@ -2955,7 +2966,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !m.HomeEnabled() && strings.EqualFold(provider, "codex") && requestsCodexUltrafast(opts) {
+	if strings.EqualFold(provider, "codex") && m.shouldProbeCodexUltrafast([]string{provider}, model, opts) {
 		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
 		if selected, executor, err := m.pickNextEligible(preferred, provider, model, opts, tried); !canFallbackFromCodexUltrafast(err) {
 			return selected, executor, err
@@ -3342,7 +3353,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 			break
 		}
 	}
-	if !m.HomeEnabled() && hasCodexProvider && requestsCodexUltrafast(opts) {
+	if hasCodexProvider && m.shouldProbeCodexUltrafast(providers, model, opts) {
 		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
 		if selected, executor, provider, err := m.pickNextMixedEligible(preferred, providers, model, opts, tried); !canFallbackFromCodexUltrafast(err) {
 			return selected, executor, provider, err

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestHasCodexUltrafastIsConservativeInHome(t *testing.T) {
@@ -48,6 +50,95 @@ func TestUltrafastPrefersProMaxAndFallsBack(t *testing.T) {
 	got, _, _, err = m.pickNextMixed(context.Background(), []string{"codex"}, model, opts, map[string]struct{}{"tier-promax": {}})
 	if err != nil || got == nil || got.ID != "tier-pro" {
 		t.Fatalf("fallback pick = %v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"interactions snake case", `{"generation_config":{"service_tier":"ultrafast"}}`},
+		{"interactions camel case", `{"generationConfig":{"serviceTier":"ultrafast"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := core.Options{SourceFormat: translator.FormatInteractions, OriginalRequest: []byte(tc.body)}
+			got, _, _, err := m.pickNextMixed(context.Background(), []string{"codex"}, model, opts, nil)
+			if err != nil || got == nil {
+				t.Fatalf("no auth selected: %v", err)
+			}
+			if got.ID != "tier-promax" {
+				t.Fatalf("selected %q, want tier-promax", got.ID)
+			}
+		})
+	}
+}
+
+func TestUltrafastPreservesRetainedSessionBinding(t *testing.T) {
+	for _, path := range []string{"single", "mixed"} {
+		for _, tc := range []struct {
+			name     string
+			perModel bool
+			proMax   bool
+		}{
+			{"never with ProMax", false, true},
+			{"never without ProMax", false, false},
+			{"per-model never with ProMax", true, true},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				ctx := WithSkipPersist(context.Background())
+				model := "ultrafast-" + uuid.NewString()
+				cfg := SessionAffinityConfig{RebindOn: SessionAffinityRebindOnNever}
+				if tc.perModel {
+					cfg = SessionAffinityConfig{RebindOn: SessionAffinityRebindOnAny, RebindOnModels: []string{model}}
+				}
+				selector := NewSessionAffinitySelectorWithConfig(cfg)
+				t.Cleanup(selector.Stop)
+				m := NewManager(nil, selector, nil)
+				m.RegisterExecutor(&schedulerTestExecutor{provider: "codex"})
+				pro := &Auth{ID: "retained-tier-pro", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "pro", "auth_kind": "oauth", "priority": "10"}}
+				if _, err := m.Register(ctx, pro); err != nil {
+					t.Fatal(err)
+				}
+				registerSchedulerModels(t, "codex", model, pro.ID)
+				if tc.proMax {
+					proMax := &Auth{ID: "retained-tier-promax", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "promax", "auth_kind": "oauth"}}
+					if _, err := m.Register(ctx, proMax); err != nil {
+						t.Fatal(err)
+					}
+					registerSchedulerModels(t, "codex", model, proMax.ID)
+				}
+				pick := func(opts core.Options) (*Auth, error) {
+					if path == "single" {
+						got, _, err := m.pickNext(ctx, "codex", model, opts, nil)
+						return got, err
+					}
+					got, _, _, err := m.pickNextMixed(ctx, []string{"codex"}, model, opts, nil)
+					return got, err
+				}
+				opts := core.Options{Headers: http.Header{"Session-Id": {"bound-ultrafast-session"}}}
+				if got, err := pick(opts); err != nil || got == nil || got.ID != pro.ID {
+					t.Fatalf("initial pick = %v, %v, want %s", got, err, pro.ID)
+				}
+				opts.Metadata = map[string]any{core.ServiceTierMetadataKey: "ultrafast"}
+				if got, err := pick(opts); err != nil || got == nil || got.ID != pro.ID {
+					t.Fatalf("Ultrafast pick for retained session = %v, %v, want %s", got, err, pro.ID)
+				}
+				if tc.proMax {
+					fresh := core.Options{Headers: http.Header{"Session-Id": {"fresh-ultrafast-session"}}, Metadata: map[string]any{core.ServiceTierMetadataKey: "ultrafast"}}
+					if got, err := pick(fresh); err != nil || got == nil || got.ID != "retained-tier-promax" {
+						t.Fatalf("Ultrafast pick for fresh session = %v, %v, want retained-tier-promax", got, err)
+					}
+				}
+				pro = pro.Clone()
+				pro.Disabled = true
+				pro.Status = StatusDisabled
+				if _, err := m.Update(ctx, pro); err != nil {
+					t.Fatal(err)
+				}
+				var authErr *Error
+				if _, err := pick(opts); !errors.As(err, &authErr) || authErr.Code != "session_auth_unavailable" || authErr.HTTPStatus != http.StatusTooManyRequests {
+					t.Fatalf("Ultrafast pick for disabled binding error = %v, want 429 session_auth_unavailable", err)
+				}
+			})
+		}
 	}
 }
 

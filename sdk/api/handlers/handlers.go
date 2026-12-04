@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestmeta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -27,6 +28,7 @@ import (
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"golang.org/x/net/context"
 )
 
@@ -485,17 +487,13 @@ func setReasoningEffortMetadata(meta map[string]any, handlerType, model string, 
 	meta[coreexecutor.ReasoningEffortMetadataKey] = effort
 }
 
-func setServiceTierMetadata(meta map[string]any, rawJSON []byte) {
+func setServiceTierMetadata(meta map[string]any, handlerType string, rawJSON []byte) {
 	if meta == nil {
 		return
 	}
 	serviceTier := coreusage.AutoServiceTier
-	node := ojson.GetBytesNoCopy(rawJSON, "service_tier")
-	if node.Exists() {
-		value := strings.TrimSpace(node.String())
-		if value != "" {
-			serviceTier = strings.Clone(value)
-		}
+	if value := requestmeta.ServiceTier(rawJSON, sdktranslator.FromString(handlerType)); value != "" {
+		serviceTier = strings.Clone(value)
 	}
 	meta[coreexecutor.ServiceTierMetadataKey] = serviceTier
 }
