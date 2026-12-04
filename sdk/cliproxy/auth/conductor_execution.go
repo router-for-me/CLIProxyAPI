@@ -960,7 +960,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				}
 				var bootstrapErr *streamBootstrapError
 				if errors.As(errCredits, &bootstrapErr) && bootstrapErr != nil {
-					return streamErrorResult(bootstrapErr.Headers(), errCredits), nil
+					return streamErrorResult(bootstrapErr.Headers(), stopCommittedAntigravityStreamRetry(ctx, errCredits)), nil
 				}
 				return nil, errCredits
 			} else if ok {
@@ -980,7 +980,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				continuitySession.terminalErr = lastErr
 				streamErr = markContinuityTerminatedError(streamErr)
 			}
-			return streamErrorResult(bootstrapErr.Headers(), streamErr), nil
+			return streamErrorResult(bootstrapErr.Headers(), stopCommittedAntigravityStreamRetry(ctx, streamErr)), nil
 		}
 		if continuitySession.terminated {
 			continuitySession.terminalErr = lastErr
@@ -1151,6 +1151,13 @@ func committedAntigravityCredentialID(ctx context.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(attempts.credential.ID)
+}
+
+func stopCommittedAntigravityStreamRetry(ctx context.Context, err error) error {
+	if committedAntigravityCredentialID(ctx) == "" {
+		return err
+	}
+	return wrapRequestStopError(err)
 }
 
 func (s *requestAuthIDSet) addCreditsEligible(authID string) {
