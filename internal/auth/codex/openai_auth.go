@@ -386,6 +386,7 @@ func isNonRetryableRefreshErr(err error) bool {
 		"refresh_token_reused",
 		"refresh_token_expired",
 		"refresh_token_invalidated",
+		"invalid_refresh_token",
 		"token_revoked",
 		"invalid_grant",
 		"invalid_client",

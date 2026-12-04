@@ -364,3 +364,9 @@ func TestRefreshAuthViaHomeAcceptsAuthEnvelope(t *testing.T) {
 		t.Fatalf("updated auth_index = %q, want home-index-1", updated.Index)
 	}
 }
+
+func TestStatusFromHomeErrorCodeInvalidRefreshToken(t *testing.T) {
+	if got := statusFromHomeErrorCode("invalid_refresh_token"); got != http.StatusUnauthorized {
+		t.Fatalf("statusFromHomeErrorCode(invalid_refresh_token) = %d, want %d", got, http.StatusUnauthorized)
+	}
+}

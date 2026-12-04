@@ -264,7 +264,7 @@ func decodeSIWCRefreshReceipt(value ojson.Result) (*CodexSIWCTokenData, error) {
 
 func refreshRejectionCode(err error) string {
 	raw := strings.ToLower(err.Error())
-	for _, code := range []string{"refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "token_revoked", "invalid_grant", "invalid_client"} {
+	for _, code := range []string{"refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "invalid_refresh_token", "token_revoked", "invalid_grant", "invalid_client"} {
 		if strings.Contains(raw, code) {
 			return code
 		}

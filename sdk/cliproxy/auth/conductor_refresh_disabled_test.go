@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -560,5 +561,103 @@ func TestDisabledCodexRejectedRefreshTokenDoesNotSpin(t *testing.T) {
 	}
 	if _, ok := m.nextRefreshCheckAt(now, gotExp, refreshCheckInterval); ok {
 		t.Fatal("expired disabled credential with rejected refresh token must not be scheduled")
+	}
+}
+
+func TestRefreshAuthForRequest_InvalidRefreshToken_PreservesCodeAndTerminates(t *testing.T) {
+	rawCodex401 := `token refresh failed with status 401: {"error":{"message":"Could not validate your refresh token. Please try signing in again. https://auth.openai.com/authorize?code=secret-auth-code&state=secret-state","type":"invalid_request_error","code":"invalid_refresh_token"}}`
+	sanitized := SanitizeRenewalMessage(rawCodex401)
+	if !strings.Contains(sanitized, `"code":"invalid_refresh_token"`) {
+		t.Fatalf("SanitizeRenewalMessage() redacted invalid_refresh_token: %q", sanitized)
+	}
+	for _, secret := range []string{"secret-auth-code", "secret-state", "https://auth.openai.com"} {
+		if strings.Contains(sanitized, secret) {
+			t.Fatalf("SanitizeRenewalMessage() leaked %q: %q", secret, sanitized)
+		}
+	}
+
+	cases := []struct {
+		name           string
+		disabled       bool
+		errToReturn    error
+		wantHTTPStatus int
+	}{
+		{
+			name:           "codex_401_disabled",
+			disabled:       true,
+			errToReturn:    errors.New(rawCodex401),
+			wantHTTPStatus: http.StatusUnauthorized,
+		},
+		{
+			name:           "non_401_active_expired",
+			disabled:       false,
+			errToReturn:    errors.New(`token refresh failed with status 400: {"error":{"code":"invalid_refresh_token","message":"Refresh token rejected"}}`),
+			wantHTTPStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			executor := &mockOAuthErrorExecutor{id: "codex", errToReturn: tc.errToReturn}
+			manager.RegisterExecutor(executor)
+
+			status := StatusActive
+			if tc.disabled {
+				status = StatusDisabled
+			}
+			auth := &Auth{
+				ID:       "auth-" + tc.name,
+				Provider: "codex",
+				Disabled: tc.disabled,
+				Status:   status,
+				Metadata: map[string]any{
+					"type":          "codex",
+					"access_token":  "expired-token",
+					"refresh_token": "rt-" + tc.name,
+					"expired":       now.Add(-time.Hour).Format(time.RFC3339),
+				},
+			}
+			if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+				t.Fatalf("Register error: %v", errRegister)
+			}
+
+			_, _ = manager.refreshAuthForRequest(ctx, auth.ID, "")
+			current, ok := manager.GetByID(auth.ID)
+			if !ok || current == nil {
+				t.Fatal("auth not found after refresh")
+			}
+			if !current.RequiresSignIn {
+				t.Fatal("RequiresSignIn = false, want true")
+			}
+			if current.RejectedRefreshToken != "rt-"+tc.name {
+				t.Fatalf("RejectedRefreshToken = %q, want %q", current.RejectedRefreshToken, "rt-"+tc.name)
+			}
+			if current.RefreshError == nil || current.RefreshError.Code != "invalid_refresh_token" {
+				t.Fatalf("RefreshError = %+v, want code invalid_refresh_token", current.RefreshError)
+			}
+			if current.RefreshError.HTTPStatus != tc.wantHTTPStatus || current.RefreshError.Retryable {
+				t.Fatalf("RefreshError = %+v, want HTTPStatus=%d Retryable=false", current.RefreshError, tc.wantHTTPStatus)
+			}
+			if !strings.Contains(current.RefreshError.Message, `"code":"invalid_refresh_token"`) {
+				t.Fatalf("RefreshError.Message lost invalid_refresh_token code: %q", current.RefreshError.Message)
+			}
+			if current.LastError == nil || !strings.Contains(current.LastError.Message, `"code":"invalid_refresh_token"`) {
+				t.Fatalf("LastError = %+v, want message preserving invalid_refresh_token code", current.LastError)
+			}
+			if !current.NextRefreshAfter.IsZero() {
+				t.Fatalf("NextRefreshAfter = %v, want zero time", current.NextRefreshAfter)
+			}
+			if _, scheduled := manager.nextRefreshCheckAt(now, current, refreshCheckInterval); scheduled {
+				t.Fatal("credential remained scheduled after invalid_refresh_token rejection")
+			}
+
+			_, _ = manager.refreshAuthForRequest(ctx, auth.ID, "")
+			if calls := executor.refreshCalls.Load(); calls != 1 {
+				t.Fatalf("executor.Refresh called %d times, want 1", calls)
+			}
+		})
 	}
 }
