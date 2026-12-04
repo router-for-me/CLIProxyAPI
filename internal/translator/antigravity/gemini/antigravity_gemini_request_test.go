@@ -2505,3 +2505,233 @@ func TestConvertGeminiRequestToAntigravity_AnthropicAliasesSanitizeUnsignedThoug
 		}
 	})
 }
+
+func TestNormalizeAntigravityInlineDataPart_RequiresObject(t *testing.T) {
+	t.Run("null_inlineData_falls_back_to_inline_data", func(t *testing.T) {
+		part := ojson.Parse(`{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"QUJD"}}`)
+		got, ok := normalizeAntigravityInlineDataPart(part)
+		if !ok {
+			t.Fatalf("normalizeAntigravityInlineDataPart() ok = false, want true")
+		}
+		if mimeType := ojson.GetBytesNoCopy(got, "inlineData.mimeType").String(); mimeType != "image/png" {
+			t.Errorf("inlineData.mimeType = %q, want image/png; got=%s", mimeType, got)
+		}
+		if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "QUJD" {
+			t.Errorf("inlineData.data = %q, want QUJD; got=%s", data, got)
+		}
+	})
+
+	t.Run("non_object_inlineData_falls_back_to_inline_data", func(t *testing.T) {
+		for _, rawVal := range []string{`false`, `"bad"`, `123`, `[]`} {
+			part := ojson.Parse(`{"inlineData":` + rawVal + `,"inline_data":{"mime_type":"image/jpeg","data":"WFlZ"}}`)
+			got, ok := normalizeAntigravityInlineDataPart(part)
+			if !ok {
+				t.Fatalf("inlineData=%s: normalizeAntigravityInlineDataPart() ok = false, want true", rawVal)
+			}
+			if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "WFlZ" {
+				t.Errorf("inlineData=%s: inlineData.data = %q, want WFlZ; got=%s", rawVal, data, got)
+			}
+		}
+	})
+
+	t.Run("null_or_non_object_inline_data_and_part_return_false", func(t *testing.T) {
+		cases := []string{
+			`{"inline_data":null}`,
+			`{"inline_data":"QUJD"}`,
+			`{"inlineData":null,"inline_data":null}`,
+			`null`,
+			`"text"`,
+			`[]`,
+		}
+		for _, raw := range cases {
+			if got, ok := normalizeAntigravityInlineDataPart(ojson.Parse(raw)); ok {
+				t.Errorf("input %s: ok = true (got=%s), want false", raw, got)
+			}
+		}
+	})
+
+	t.Run("camelCase_object_takes_precedence", func(t *testing.T) {
+		part := ojson.Parse(`{"inlineData":{"mimeType":"image/png","data":"CAMEL"},"inline_data":{"mime_type":"image/jpeg","data":"SNAKE"}}`)
+		got, ok := normalizeAntigravityInlineDataPart(part)
+		if !ok {
+			t.Fatalf("normalizeAntigravityInlineDataPart() ok = false, want true")
+		}
+		if data := ojson.GetBytesNoCopy(got, "inlineData.data").String(); data != "CAMEL" {
+			t.Errorf("inlineData.data = %q, want CAMEL; got=%s", data, got)
+		}
+	})
+}
+
+func TestFunctionResponseFieldKey_RequiresObject(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "null_functionResponse_falls_back_to_function_response",
+			raw:  `{"functionResponse":null,"function_response":{"name":"read","response":{"ok":true}}}`,
+			want: "function_response",
+		},
+		{
+			name: "non_object_functionResponse_falls_back_to_function_response",
+			raw:  `{"functionResponse":"bad","function_response":{"name":"read","response":{"ok":true}}}`,
+			want: "function_response",
+		},
+		{
+			name: "null_function_response_returns_empty",
+			raw:  `{"function_response":null}`,
+			want: "",
+		},
+		{
+			name: "non_object_function_response_returns_empty",
+			raw:  `{"function_response":[]}`,
+			want: "",
+		},
+		{
+			name: "both_null_returns_empty",
+			raw:  `{"functionResponse":null,"function_response":null}`,
+			want: "",
+		},
+		{
+			name: "non_object_part_returns_empty",
+			raw:  `[]`,
+			want: "",
+		},
+		{
+			name: "camelCase_object_takes_precedence",
+			raw:  `{"functionResponse":{"name":"a"},"function_response":{"name":"b"}}`,
+			want: "functionResponse",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := functionResponseFieldKey(ojson.Parse(tc.raw)); got != tc.want {
+				t.Errorf("functionResponseFieldKey(%s) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFixCLIToolResponse_NullCamelCaseShadowing(t *testing.T) {
+	t.Run("null_inlineData_does_not_drop_sibling_inline_data_image", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "screenshot", "args": {}}}]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"id": "c1", "name": "screenshot", "response": {"ok": true}}},
+					{"inlineData": null, "inline_data": {"mime_type": "image/png", "data": "QUJD"}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToAntigravity("gemini-3-flash", input, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToAntigravity failed: %v", errConvert)
+		}
+		contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+		if len(contents) != 2 {
+			t.Fatalf("expected 2 contents with image attached to functionResponse, got %d; out=%s", len(contents), out)
+		}
+		inline := contents[1].Get("parts.0.functionResponse.parts.0.inlineData")
+		if got := inline.Get("mimeType").String(); got != "image/png" {
+			t.Errorf("attached inlineData.mimeType = %q, want image/png; out=%s", got, out)
+		}
+		if got := inline.Get("data").String(); got != "QUJD" {
+			t.Errorf("attached inlineData.data = %q, want QUJD; out=%s", got, out)
+		}
+	})
+
+	t.Run("null_functionResponse_attaches_image_and_backfills_name_on_function_response", func(t *testing.T) {
+		input := []byte(`{
+			"request": {
+				"contents": [
+					{"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "screenshot", "args": {}}}]},
+					{"role": "user", "parts": [
+						{"functionResponse": null, "function_response": {"id": "c1", "name": "", "response": {"ok": true}}},
+						{"inlineData": null, "inline_data": {"mime_type": "image/png", "data": "QUJD"}}
+					]}
+				]
+			}
+		}`)
+
+		out, errFix := fixCLIToolResponse(input)
+		if errFix != nil {
+			t.Fatalf("fixCLIToolResponse failed: %v", errFix)
+		}
+		contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+		if len(contents) != 2 {
+			t.Fatalf("expected 2 contents, got %d; out=%s", len(contents), out)
+		}
+		part := contents[1].Get("parts.0")
+		if fr := part.Get("functionResponse"); fr.Type != ojson.Null {
+			t.Errorf("functionResponse should remain null, got type=%v raw=%s; part=%s", fr.Type, fr.Raw, part.Raw)
+		}
+		if got := part.Get("function_response.name").String(); got != "screenshot" {
+			t.Errorf("function_response.name = %q, want screenshot; part=%s", got, part.Raw)
+		}
+		inline := part.Get("function_response.parts.0.inlineData")
+		if got := inline.Get("mimeType").String(); got != "image/png" {
+			t.Errorf("function_response.parts[0].inlineData.mimeType = %q, want image/png; part=%s", got, part.Raw)
+		}
+		if got := inline.Get("data").String(); got != "QUJD" {
+			t.Errorf("function_response.parts[0].inlineData.data = %q, want QUJD; part=%s", got, part.Raw)
+		}
+	})
+
+	t.Run("null_functionResponse_does_not_mutate_when_function_response_has_name", func(t *testing.T) {
+		input := []byte(`{
+			"request": {
+				"contents": [
+					{"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "read", "args": {}}}]},
+					{"role": "user", "parts": [
+						{"functionResponse": null, "function_response": {"id": "c1", "name": "read", "response": {"ok": true}}}
+					]}
+				]
+			}
+		}`)
+
+		out, errFix := fixCLIToolResponse(input)
+		if errFix != nil {
+			t.Fatalf("fixCLIToolResponse failed: %v", errFix)
+		}
+		part := ojson.GetBytesNoCopy(out, "request.contents.1.parts.0")
+		if fr := part.Get("functionResponse"); fr.Type != ojson.Null {
+			t.Errorf("functionResponse should remain null, got type=%v raw=%s; part=%s", fr.Type, fr.Raw, part.Raw)
+		}
+		if got := part.Get("function_response.name").String(); got != "read" {
+			t.Errorf("function_response.name = %q, want read; part=%s", got, part.Raw)
+		}
+	})
+
+	t.Run("null_functionResponse_attaches_valid_inline_data_to_function_response_not_null", func(t *testing.T) {
+		input := []byte(`{
+			"request": {
+				"contents": [
+					{"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "screenshot", "args": {}}}]},
+					{"role": "user", "parts": [
+						{"functionResponse": null, "function_response": {"id": "c1", "name": "screenshot", "response": {"ok": true}}},
+						{"inline_data": {"mime_type": "image/png", "data": "QUJD"}}
+					]}
+				]
+			}
+		}`)
+
+		out, errFix := fixCLIToolResponse(input)
+		if errFix != nil {
+			t.Fatalf("fixCLIToolResponse failed: %v", errFix)
+		}
+		part := ojson.GetBytesNoCopy(out, "request.contents.1.parts.0")
+		if fr := part.Get("functionResponse"); fr.Type != ojson.Null {
+			t.Errorf("functionResponse should remain null, got type=%v raw=%s; part=%s", fr.Type, fr.Raw, part.Raw)
+		}
+		inline := part.Get("function_response.parts.0.inlineData")
+		if got := inline.Get("mimeType").String(); got != "image/png" {
+			t.Errorf("function_response.parts[0].inlineData.mimeType = %q, want image/png; part=%s", got, part.Raw)
+		}
+		if got := inline.Get("data").String(); got != "QUJD" {
+			t.Errorf("function_response.parts[0].inlineData.data = %q, want QUJD; part=%s", got, part.Raw)
+		}
+	})
+}

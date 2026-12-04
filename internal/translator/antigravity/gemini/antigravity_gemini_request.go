@@ -1020,11 +1020,14 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 }
 
 func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
+	if !part.IsObject() {
+		return nil, false
+	}
 	inline := part.Get("inlineData")
-	if !inline.Exists() {
+	if !inline.IsObject() {
 		inline = part.Get("inline_data")
 	}
-	if !inline.Exists() {
+	if !inline.IsObject() {
 		return nil, false
 	}
 	data := inline.Get("data").String()
@@ -1039,10 +1042,13 @@ func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
 }
 
 func functionResponseFieldKey(part ojson.Result) string {
-	if part.Get("functionResponse").Exists() {
+	if !part.IsObject() {
+		return ""
+	}
+	if part.Get("functionResponse").IsObject() {
 		return "functionResponse"
 	}
-	if part.Get("function_response").Exists() {
+	if part.Get("function_response").IsObject() {
 		return "function_response"
 	}
 	return ""
