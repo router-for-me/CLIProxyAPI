@@ -787,8 +787,11 @@ func geminiPartFunctionResponse(part ojson.Result) ojson.Result {
 }
 
 func geminiContents(inputRawJSON []byte) (ojson.Result, string) {
-	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.Exists() {
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.IsArray() {
 		return contents, "contents"
 	}
-	return util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"), "request.contents"
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"); contents.IsArray() {
+		return contents, "request.contents"
+	}
+	return ojson.Result{}, ""
 }

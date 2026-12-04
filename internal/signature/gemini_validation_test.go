@@ -519,6 +519,136 @@ func TestValidateGeminiFunctionCallPairing_IgnoresNullToolFields(t *testing.T) {
 	})
 }
 
+func TestValidateGeminiThoughtSignatures_NonArrayTopLevelContentsFallsThroughToRequestContents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		topValue   string
+		wantErrSub string
+	}{
+		{
+			name:       "null_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "null",
+			wantErrSub: "request.contents[0].parts[0]: missing thoughtSignature on first functionCall",
+		},
+		{
+			name:       "object_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "{}",
+			wantErrSub: "request.contents[0].parts[0]: missing thoughtSignature on first functionCall",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{
+				"contents": ` + tc.topValue + `,
+				"request": {
+					"contents": [{
+						"role": "model",
+						"parts": [
+							{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}}
+						]
+					}]
+				}
+			}`)
+			err := ValidateGeminiThoughtSignatures(input)
+			if err == nil {
+				t.Fatalf("expected validation error on request.contents when top-level contents is %s, got nil", tc.topValue)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("ValidateGeminiThoughtSignatures() err = %v, want substring %q", err, tc.wantErrSub)
+			}
+		})
+	}
+
+	t.Run("null_top_level_contents_accepts_valid_request_contents", func(t *testing.T) {
+		input := []byte(`{
+			"contents": null,
+			"request": {
+				"contents": [{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "thoughtSignature": "skip_thought_signature_validator"}
+					]
+				}]
+			}
+		}`)
+		if err := ValidateGeminiThoughtSignatures(input, GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); err != nil {
+			t.Fatalf("expected valid request.contents with top-level contents=null, got %v", err)
+		}
+	})
+
+	t.Run("top_level_array_contents_takes_precedence_over_request_contents", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{
+				"role": "model",
+				"parts": [
+					{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}}
+				]
+			}],
+			"request": {
+				"contents": [{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "thoughtSignature": "skip_thought_signature_validator"}
+					]
+				}]
+			}
+		}`)
+		err := ValidateGeminiThoughtSignatures(input, GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true})
+		if err == nil {
+			t.Fatal("expected error from top-level contents array")
+		}
+		if !strings.Contains(err.Error(), "contents[0].parts[0]: missing thoughtSignature on first functionCall") || strings.Contains(err.Error(), "request.contents") {
+			t.Fatalf("expected top-level contents path in error, got %v", err)
+		}
+	})
+}
+
+func TestValidateGeminiFunctionCallPairing_NonArrayTopLevelContentsFallsThroughToRequestContents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		topValue   string
+		wantErrSub string
+	}{
+		{
+			name:       "null_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "null",
+			wantErrSub: "request.contents[0].parts[0]: missing functionCall.name",
+		},
+		{
+			name:       "object_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "{}",
+			wantErrSub: "request.contents[0].parts[0]: missing functionCall.name",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{
+				"contents": ` + tc.topValue + `,
+				"request": {
+					"contents": [{
+						"role": "model",
+						"parts": [
+							{"functionCall": {"id": "call-1", "args": {}}}
+						]
+					}]
+				}
+			}`)
+			err := ValidateGeminiFunctionCallPairing(input)
+			if err == nil {
+				t.Fatalf("expected pairing validation error on request.contents when top-level contents is %s, got nil", tc.topValue)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("ValidateGeminiFunctionCallPairing() err = %v, want substring %q", err, tc.wantErrSub)
+			}
+		})
+	}
+
+	t.Run("null_top_level_contents_without_request_contents_returns_nil", func(t *testing.T) {
+		input := []byte(`{"contents": null}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("expected nil when no array contents exists, got %v", err)
+		}
+	})
+}
+
 func TestValidateGeminiFunctionCallPairing_ValidParallelGroup(t *testing.T) {
 	input := []byte(`{
 		"contents": [
