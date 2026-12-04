@@ -145,6 +145,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
 		preserveTOSViolationMetadata(current, merged)
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
@@ -155,6 +156,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 
 		if baseDisabled && !hasNewConcurrentError && !hasActiveCredentialQuota && !hasActiveCooldown {
 			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
 		}
 
 		if hasNewConcurrentError {
@@ -164,21 +166,25 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if hasActiveCredentialQuota {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if hasActiveCooldown {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
 			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -268,6 +274,22 @@ func preserveTOSViolationMetadata(current, target *Auth) {
 	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
 		if val, exists := current.Metadata[key]; exists {
 			target.Metadata[key] = cloneMetadataValue(val)
+		}
+	}
+}
+
+// preserveClaudeAccountOnHoldMetadata restores the persisted account_on_hold
+// disabled_reason marker from current into target while disabled or cooling.
+func preserveClaudeAccountOnHoldMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(current, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		if target.Metadata == nil {
+			target.Metadata = make(map[string]any)
+		}
+		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
+			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
 		}
 	}
 }
