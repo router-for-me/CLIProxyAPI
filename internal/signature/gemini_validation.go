@@ -322,7 +322,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 		parts.ForEach(func(partIndex, part ojson.Result) bool {
 			j := int(partIndex.Int())
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, i, j)
-			if call := geminiPartFunctionCall(part); call.Exists() {
+			if call := geminiPartFunctionCall(part); call.IsObject() {
 				if call.Get("name").String() == "" {
 					validationErr = fmt.Errorf("%s: missing functionCall.name", partPath)
 					return false
@@ -333,7 +333,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 					path: partPath,
 				})
 			}
-			if response := geminiPartFunctionResponse(part); response.Exists() {
+			if response := geminiPartFunctionResponse(part); response.IsObject() {
 				responses = append(responses, geminiFunctionResponseRef{
 					part: part,
 					path: partPath,
@@ -767,17 +767,23 @@ func isASCIIUUIDBytes(decoded []byte) bool {
 }
 
 func geminiPartFunctionCall(part ojson.Result) ojson.Result {
-	if call := part.Get("functionCall"); call.Exists() {
+	if call := part.Get("functionCall"); call.IsObject() {
 		return call
 	}
-	return part.Get("function_call")
+	if call := part.Get("function_call"); call.IsObject() {
+		return call
+	}
+	return ojson.Result{}
 }
 
 func geminiPartFunctionResponse(part ojson.Result) ojson.Result {
-	if response := part.Get("functionResponse"); response.Exists() {
+	if response := part.Get("functionResponse"); response.IsObject() {
 		return response
 	}
-	return part.Get("function_response")
+	if response := part.Get("function_response"); response.IsObject() {
+		return response
+	}
+	return ojson.Result{}
 }
 
 func geminiContents(inputRawJSON []byte) (ojson.Result, string) {
