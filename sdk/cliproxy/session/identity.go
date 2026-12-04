@@ -179,10 +179,10 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 	if userID == "" && gotReq && !contentsVal.Exists() {
 		userID = strings.TrimSpace(getFirstWinsJSONPath(reqObj, "metadata", "user_id").String())
 	}
-	return parseClaudeMetadataIdentities(userID, metaObj)
+	return parseClaudeMetadataIdentities(userID, metaObj, false)
 }
 
-func parseClaudeMetadataIdentities(userID string, metaObj ojson.Result) (sessionID, parentSessionID, agentID string) {
+func parseClaudeMetadataIdentities(userID string, metaObj ojson.Result, requireLegacyUUID bool) (sessionID, parentSessionID, agentID string) {
 	if userID == "" {
 		return "", "", ""
 	}
@@ -202,8 +202,20 @@ func parseClaudeMetadataIdentities(userID string, metaObj ojson.Result) (session
 		}
 		return sessionID, parentSessionID, agentID
 	}
-	if matches := legacyClaudeSessionPattern.FindStringSubmatch(userID); len(matches) >= 2 {
-		sid := NormalizeExplicitID(matches[1])
+	var legacyID string
+	if requireLegacyUUID {
+		const marker = "_session_"
+		if idx := strings.LastIndex(userID, marker); idx >= 0 {
+			suffix := userID[idx+len(marker):]
+			if canonicalUUIDPattern.MatchString(suffix) {
+				legacyID = suffix
+			}
+		}
+	} else if matches := legacyClaudeSessionPattern.FindStringSubmatch(userID); len(matches) >= 2 {
+		legacyID = matches[1]
+	}
+	if legacyID != "" {
+		sid := NormalizeExplicitID(legacyID)
 		pAgent := NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_agent_id").String())
 		if pAgent == "" {
 			pAgent = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_session_id").String())

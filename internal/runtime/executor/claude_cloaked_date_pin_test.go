@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/google/uuid"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -55,11 +56,11 @@ func TestClaudeCloakedDateReminderPinnedToSessionAcrossMidnight(t *testing.T) {
 		ID:         "test-date-pin-cred",
 		Attributes: map[string]string{"timezone": "Asia/Shanghai"},
 	}
-	headers := http.Header{}
+	headers := http.Header{"X-Session-Id": {"sess-midnight"}}
 	ctx := helps.WithClaudeSessionID(context.Background(), "sess-midnight")
 
 	payload1 := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"turn one"}]}`)
-	prevReq1, promptID1, cCtx1, ok1 := resolveClaudeContinuityTags(ctx, nil, auth, headers, payload1, true, "", "")
+	prevReq1, promptID1, cCtx1, ok1 := resolveClaudeContinuityTags(ctx, nil, auth, headers, payload1, false, "", "")
 	if !ok1 {
 		t.Fatal("continuity context not resolved for session request 1")
 	}
@@ -83,7 +84,8 @@ func TestClaudeCloakedDateReminderPinnedToSessionAcrossMidnight(t *testing.T) {
 	if nextDay == cCtx1.PinnedDate {
 		t.Fatalf("test setup: anchor %q must differ from the simulated next day", cCtx1.PinnedDate)
 	}
-	resolved := helps.PinClaudeSessionDate(cCtx1.Key, "sess-midnight", nextDay, 0)
+	datePinSession := helps.ClaudeDatePinSessionForRequest(headers, payload1, nil, false)
+	resolved := helps.PinClaudeSessionDate(cCtx1.Key, datePinSession.ID, nextDay, time.Hour)
 	if resolved != cCtx1.PinnedDate {
 		t.Fatalf("second request resolved date = %q, want session-pinned %q (local midnight flip busts the cached prefix)", resolved, cCtx1.PinnedDate)
 	}
@@ -92,7 +94,7 @@ func TestClaudeCloakedDateReminderPinnedToSessionAcrossMidnight(t *testing.T) {
 		`{"role":"user","content":"turn one"},` +
 		`{"role":"assistant","content":"ok"},` +
 		`{"role":"user","content":"turn two"}]}`)
-	prevReq2, promptID2, cCtx2, ok2 := resolveClaudeContinuityTags(ctx, nil, auth, headers, payload2, true, "", "")
+	prevReq2, promptID2, cCtx2, ok2 := resolveClaudeContinuityTags(ctx, nil, auth, headers, payload2, false, "", "")
 	if !ok2 {
 		t.Fatal("continuity context not resolved for session request 2")
 	}
@@ -345,6 +347,16 @@ func TestClaudeCloakedDateReminderProbeOverrideDoesNotReinitializeSessionDate(t 
 }
 
 func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testing.T) {
+	t.Run("generic session header", func(t *testing.T) {
+		testClaudeCloakedDateReminderPersistsAcrossRestart(t, "X-Session-ID", "header:bbolt-restart-session-1")
+	})
+	t.Run("Pi client request header", func(t *testing.T) {
+		testClaudeCloakedDateReminderPersistsAcrossRestart(t, "X-Client-Request-Id", "clientreq:bbolt-restart-session-1")
+	})
+}
+
+func testClaudeCloakedDateReminderPersistsAcrossRestart(t *testing.T, sessionHeader, legacyIdentity string) {
+	t.Helper()
 	homekv.ClearCurrent()
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatalf("kvstore.ShutdownLocal() setup error = %v", errShutdown)
@@ -434,7 +446,7 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 	}`
 	options := cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FormatClaude,
-		Headers:      http.Header{"X-Session-ID": []string{"bbolt-restart-session-1"}},
+		Headers:      http.Header{sessionHeader: []string{"bbolt-restart-session-1"}},
 	}
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
 	req := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload)}
@@ -443,6 +455,16 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 	mockTime = time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
 	if _, err := exec1.Execute(ctx, authA, req, options); err != nil {
 		t.Fatalf("request 1 failed: %v", err)
+	}
+	legacySessionID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api\x00claude\x00agent-conversation\x00"+legacyIdentity))
+	legacyKey := "cpa:claude:session-date-pin:" + helps.ClaudeSessionDatePinKey(legacySessionID.String())
+	client, active, err := kvstore.CurrentKVClient()
+	if err != nil || !active {
+		t.Fatalf("local KV active = %t, error = %v", active, err)
+	}
+	value, found, err := client.KVGet(ctx, legacyKey)
+	if err != nil || !found || string(value) != "2026-08-01" {
+		t.Fatalf("legacy bbolt date pin = %q, found = %t, error = %v", value, found, err)
 	}
 
 	// 2. Simulate a full CPA restart: close and reopen local bbolt at the same
@@ -460,7 +482,8 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 	// in-memory default and with session-date-pin-days: 0).
 	mockTime = time.Date(2026, 9, 15, 14, 30, 0, 0, time.UTC)
 
-	// 4. Send request 2 for the same session with a different credential.
+	// 4. Resume the same session with an authenticated caller and a different credential.
+	options.Metadata = map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "authenticated-caller"}
 	if _, err := exec2.Execute(ctx, authB, req, options); err != nil {
 		t.Fatalf("request 2 after restart failed: %v", err)
 	}
@@ -485,9 +508,7 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 		t.Fatalf("session date after restart = %q, want anchored 2026-08-01", got)
 	}
 
-	// 5. Verify that a caller-supplied string-form currentDate reminder seeds the
-	// permanent KV anchor, strips the duplicate string reminder while preserving
-	// user text, and survives a restart + 45-day clock jump with session-date-pin-days: 0.
+	// A persisted pin must preserve a later caller reminder after a restart.
 	callerOptions := cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FormatClaude,
 		Headers:      http.Header{"X-Session-ID": []string{"bbolt-restart-caller-session-2"}},
@@ -518,13 +539,9 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 	if len(capturedBodies) != 5 {
 		t.Fatalf("expected 5 captured bodies, got %d", len(capturedBodies))
 	}
-	callerMsg0Before := ojson.GetBytes(capturedBodies[3], "messages.0").Raw
 	callerMsg0After := ojson.GetBytes(capturedBodies[4], "messages.0").Raw
-	if callerMsg0Before != callerMsg0After {
-		t.Fatalf("caller-seeded messages[0] changed across restart:\nbefore: %s\nafter:  %s", callerMsg0Before, callerMsg0After)
-	}
-	if got := extractClaudeCloakDate(t, capturedBodies[4]); got != "2026-07-20" {
-		t.Fatalf("caller-seeded session date after restart = %q, want 2026-07-20", got)
+	if got := extractClaudeCloakDate(t, capturedBodies[4]); got != "2026-09-15" {
+		t.Fatalf("caller session date after restart = %q, want 2026-09-15", got)
 	}
 	if got := strings.Count(callerMsg0After, "Today's date is"); got != 1 {
 		t.Fatalf("caller-seeded messages[0] has %d date reminders, want 1: %s", got, callerMsg0After)

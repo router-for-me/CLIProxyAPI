@@ -4601,18 +4601,14 @@ func TestInjectClaudeCodeCurrentDateIsIdempotentAndAlignsFirstUserCache(t *testi
 	assertEphemeralUserTextBlock(t, content[1], "hello", "1h")
 }
 
-func TestClaudeCallerCurrentDateSeedsOnlyFirstAnchor(t *testing.T) {
+func TestClaudeCallerCurrentDateOverridesPinAndRefreshesRetention(t *testing.T) {
 	helps.ResetClaudeDiagnosticsForTest()
 	t.Cleanup(helps.ResetClaudeDiagnosticsForTest)
 
 	days7 := 7
 	cfg := &config.Config{Claude: config.ClaudeConfig{SessionDatePinDays: &days7}}
 	auth := &cliproxyauth.Auth{ID: "caller-date-cred"}
-	callerPayload := func(date string) []byte {
-		return []byte(`{"messages":[{"role":"user","content":[` +
-			buildTextBlock(claudeCodeCurrentDateReminder(date), nil) + `,` +
-			`{"type":"text","text":"hello"}]}]}`)
-	}
+	session := helps.ClaudeDatePinSessionForRequest(http.Header{"X-Session-ID": {"caller-date-session"}}, nil, nil, false)
 
 	claudeCodeCurrentTimeFunc = func(cfg *config.Config, auth *cliproxyauth.Auth) time.Time {
 		return time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
@@ -4620,12 +4616,12 @@ func TestClaudeCallerCurrentDateSeedsOnlyFirstAnchor(t *testing.T) {
 	t.Cleanup(func() { claudeCodeCurrentTimeFunc = nil })
 
 	keyA, _, _ := helps.BeginClaudeDiagnostics("id:caller-date-cred", "caller-date-session")
-	if got := resolveClaudeSessionPinnedDate(cfg, auth, callerPayload("2026-08-01"), keyA, "caller-date-session"); got != "2026-08-01" {
+	if got := resolveClaudeSessionPinnedDate(cfg, auth, "2026-08-01", keyA, session, false); got != "2026-08-01" {
 		t.Fatalf("first anchor = %q, want caller date 2026-08-01", got)
 	}
 	keyB, _, _ := helps.BeginClaudeDiagnostics("id:other-cred", "caller-date-session")
-	if got := resolveClaudeSessionPinnedDate(cfg, auth, callerPayload("2026-08-02"), keyB, "caller-date-session"); got != "2026-08-01" {
-		t.Fatalf("later caller date = %q, want established anchor 2026-08-01", got)
+	if got := resolveClaudeSessionPinnedDate(cfg, auth, "2026-08-02", keyB, session, false); got != "2026-08-02" {
+		t.Fatalf("later caller date = %q, want caller date 2026-08-02", got)
 	}
 
 	// The resolver refreshes the sliding retention on every hit: shrink the
@@ -4633,51 +4629,51 @@ func TestClaudeCallerCurrentDateSeedsOnlyFirstAnchor(t *testing.T) {
 	// the full retention. Without the refresh the timestamp stays shrunk.
 	nearExpiry := time.Second
 	helps.ExpireClaudeDiagnosticsForTest(true, &nearExpiry)
-	before := helps.ClaudeSessionDatePinExpiryForTest("caller-date-session")
+	before := helps.ClaudeSessionDatePinExpiryForTest(session.ID)
 	if before.IsZero() || time.Until(before) > 2*time.Second {
 		t.Fatalf("pin expiry before refresh = %v, want ~now+1s", before)
 	}
 	keyC, _, _ := helps.BeginClaudeDiagnostics("id:caller-date-cred", "caller-date-session")
-	if got := resolveClaudeSessionPinnedDate(cfg, auth, callerPayload("2026-08-02"), keyC, "caller-date-session"); got != "2026-08-01" {
+	if got := resolveClaudeSessionPinnedDate(cfg, auth, "", keyC, session, false); got != "2026-08-01" {
 		t.Fatalf("post-continuity-expiry anchor = %q, want refreshed 2026-08-01", got)
 	}
-	after := helps.ClaudeSessionDatePinExpiryForTest("caller-date-session")
+	after := helps.ClaudeSessionDatePinExpiryForTest(session.ID)
 	if time.Until(after) < 6*24*time.Hour {
 		t.Fatalf("pin expiry after refresh = %v, want ~now+7d (sliding retention was not refreshed)", after)
 	}
 }
 
-func TestInjectClaudeCodeCurrentDateStripsCallerReminderFromStringContent(t *testing.T) {
-	payload := []byte(`{"messages":[{"role":"user","content":""}]}`)
-	payload, _ = ojson.SetBytes(payload, "messages.0.content", claudeCodeCurrentDateReminder("2026-08-01")+"hello")
+func TestInjectClaudeCodeCurrentDatePreservesStringReminder(t *testing.T) {
+	for _, reminder := range []string{
+		claudeCodeCurrentDateReminder("2026-08-01"),
+		strings.TrimRight(claudeCodeCurrentDateReminder("2026-08-01"), "\n"),
+	} {
+		doc := ojson.NewDocString(`{"messages":[{"role":"user","content":""}]}`)
+		_ = doc.Set("messages.0.content", reminder+"hello")
+		out := injectClaudeCodeCurrentDate(doc.Bytes(), "2026-08-02")
+		content := ojson.GetBytes(out, "messages.0.content").Array()
+		if len(content) != 2 || content[0].Get("text").String() != reminder || content[1].Get("text").String() != "hello" {
+			t.Fatalf("caller reminder or user text changed: %s", out)
+		}
+	}
+}
 
-	if got := claudeCallerCurrentDateReminderDate(payload); got != "2026-08-01" {
-		t.Fatalf("string caller date = %q, want 2026-08-01", got)
+func TestInjectClaudeCodeCurrentDateSkipsWhitespaceAfterStringReminder(t *testing.T) {
+	reminder := claudeCodeCurrentDateReminder("2026-08-01")
+	const trailingWhitespace = " \t "
+	doc := ojson.NewDocString(`{"messages":[{"role":"user","content":""}]}`)
+	if err := doc.Set("messages.0.content", reminder+trailingWhitespace); err != nil {
+		t.Fatal(err)
 	}
-	// Default injection keeps caller text verbatim (duplicate reminders),
-	// matching the pre-retention behavior byte for byte.
-	legacy := injectClaudeCodeCurrentDate(payload, "2026-08-01")
-	if got := strings.Count(string(legacy), "Today's date is"); got != 2 {
-		t.Fatalf("legacy payload has %d date reminders, want 2: %s", got, legacy)
+	out := injectClaudeCodeCurrentDate(doc.Bytes(), "2026-08-02")
+	content := ojson.GetBytes(out, "messages.0.content").Array()
+	if len(content) != 2 || content[0].Get("text").String() != reminder || content[1].Get("text").String() != trailingWhitespace {
+		t.Fatalf("caller reminder or trailing whitespace changed: %s", out)
 	}
-	// Pre-stripping the caller reminder lets one injection leave a single
-	// canonical reminder plus the untouched user text.
-	stripped := injectClaudeCodeCurrentDate(stripFirstUserClaudeCodeCurrentDateReminder(payload), "2026-08-01")
-	if got := strings.Count(string(stripped), "Today's date is"); got != 1 {
-		t.Fatalf("stripped payload has %d date reminders, want 1: %s", got, stripped)
-	}
-	if got := ojson.GetBytes(stripped, "messages.0.content.1.text").String(); got != "hello" {
-		t.Fatalf("user text after strip = %q, want hello: %s", got, stripped)
-	}
-	// A caller reminder without the trailing blank lines is still stripped.
-	noTrailer := []byte(`{"messages":[{"role":"user","content":""}]}`)
-	noTrailer, _ = ojson.SetBytes(noTrailer, "messages.0.content", strings.TrimRight(claudeCodeCurrentDateReminder("2026-08-01"), "\n")+"hello")
-	strippedNoTrailer := injectClaudeCodeCurrentDate(stripFirstUserClaudeCodeCurrentDateReminder(noTrailer), "2026-08-01")
-	if got := strings.Count(string(strippedNoTrailer), "Today's date is"); got != 1 {
-		t.Fatalf("no-trailer payload has %d date reminders, want 1: %s", got, strippedNoTrailer)
-	}
-	if got := ojson.GetBytes(strippedNoTrailer, "messages.0.content.1.text").String(); got != "hello" {
-		t.Fatalf("user text after no-trailer strip = %q, want hello: %s", got, strippedNoTrailer)
+	for _, block := range content {
+		if block.Get("cache_control").Exists() {
+			t.Errorf("unexpected cache breakpoint: %s", block.Raw)
+		}
 	}
 }
 
@@ -4714,7 +4710,39 @@ func TestApplyCloakingStringCallerReminderPreservesUserText(t *testing.T) {
 	}
 }
 
-func TestInjectClaudeCodeCurrentDateMovesExistingCopyToFirstBlock(t *testing.T) {
+func TestApplyCloakingSonnet46CallerDatePreservesFirstUserCache(t *testing.T) {
+	const callerReminder = claudeCodeCurrentDateReminderPrefix + "2026-08-01.\nUse this date for the task.\n</system-reminder>\n"
+	const prompt = "  Explain how the prefix cache works.\n"
+	for _, test := range []struct {
+		name    string
+		content any
+	}{
+		{name: "string", content: callerReminder + prompt},
+		{name: "combined text block", content: []map[string]string{{"type": "text", "text": callerReminder + prompt}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"model":"claude-sonnet-4-6","system":"Use concise answers.","messages":[{"role":"user","content":""}]}`)
+			if err := doc.Set("messages.0.content", test.content); err != nil {
+				t.Fatal(err)
+			}
+			auth := &cliproxyauth.Auth{ID: "sonnet-caller-date", Metadata: map[string]any{"cloak_mode": "always"}}
+			out, didCloak, err := applyCloaking(context.Background(), &config.Config{}, auth, doc.Bytes(), "sk-ant-oat-test", false, false)
+			if err != nil || !didCloak {
+				t.Fatalf("applyCloaking() cloaked = %t, error = %v", didCloak, err)
+			}
+			blocks := ojson.GetBytes(out, "messages.0.content").Array()
+			if len(blocks) != 3 || blocks[0].Get("text").String() != claudeCallerSystemReminder("Use concise answers.") {
+				t.Fatalf("want relocated system prompt, caller date, and user prompt: %s", out)
+			}
+			if got := blocks[1].Get("text").String(); got != callerReminder || blocks[1].Get("cache_control").Exists() {
+				t.Fatalf("caller reminder changed or gained a breakpoint: %s", blocks[1].Raw)
+			}
+			assertEphemeralUserTextBlock(t, blocks[2], prompt, "")
+		})
+	}
+}
+
+func TestInjectClaudeCodeCurrentDateKeepsExistingBlockInPlace(t *testing.T) {
 	fixed := time.Date(2026, time.August, 1, 9, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
 	dateBlock := buildTextBlock(claudeCodeCurrentDateReminder(claudeCodeLocalDate(fixed)), nil)
 	payload := []byte(`{"messages":[{"role":"user","content":[` +
@@ -4725,8 +4753,8 @@ func TestInjectClaudeCodeCurrentDateMovesExistingCopyToFirstBlock(t *testing.T) 
 	if len(content) != 2 {
 		t.Fatalf("content has %d blocks, want one currentDate and user text: %s", len(content), out)
 	}
-	assertClaudeCodeCurrentDateBlockAt(t, content[0], fixed)
-	assertEphemeralUserTextBlock(t, content[1], "hello", "")
+	assertClaudeCodeCurrentDateBlockAt(t, content[1], fixed)
+	assertEphemeralUserTextBlock(t, content[0], "hello", "")
 }
 
 func TestInjectClaudeCodeCurrentDatePrecedesExistingReminder(t *testing.T) {
