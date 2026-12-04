@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -21,6 +22,34 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
+
+// codexWebsocketDuplexNowMu protects codexWebsocketDuplexNow across concurrent tests and goroutines.
+var (
+	codexWebsocketDuplexNowMu sync.RWMutex
+	codexWebsocketDuplexNow   = time.Now
+)
+
+func nowCodexWebsocketDuplex() time.Time {
+	codexWebsocketDuplexNowMu.RLock()
+	fn := codexWebsocketDuplexNow
+	codexWebsocketDuplexNowMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func setCodexWebsocketDuplexNowForTest(fn func() time.Time) func() {
+	codexWebsocketDuplexNowMu.Lock()
+	orig := codexWebsocketDuplexNow
+	codexWebsocketDuplexNow = fn
+	codexWebsocketDuplexNowMu.Unlock()
+	return func() {
+		codexWebsocketDuplexNowMu.Lock()
+		codexWebsocketDuplexNow = orig
+		codexWebsocketDuplexNowMu.Unlock()
+	}
+}
 
 // codexDuplexConnectionError keeps a connection failure from cooling the shared
 // credential. The socket still fails visibly; no reconnect or replay is attempted.
@@ -66,13 +95,26 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// Explicit creates have their own request settings. Automatic successors
 	// inherit the preceding response settings, just as they do upstream.
 	var metadataMu sync.Mutex
-	pending := []*codexWebsocketPrepared{initial}
+	type codexPendingCreate struct {
+		prepared *codexWebsocketPrepared
+		sentAt   time.Time
+	}
+	pending := []codexPendingCreate{{prepared: initial}}
 	// Serialize explicit creates against steering continuations. A response.created
 	// alone does not identify whether upstream created it automatically.
-	type codexSteerSubmission struct{ parent, eventID string }
+	type codexSteerSubmission struct {
+		parent      string
+		eventID     string
+		submittedAt time.Time
+	}
 	// successorID is set once the response that consumes the steer has started; the steer
 	// stays outstanding until that response ends.
-	type codexAcceptedSteer struct{ parent, eventID, successorID string }
+	type codexAcceptedSteer struct {
+		parent      string
+		eventID     string
+		successorID string
+		submittedAt time.Time
+	}
 	var unacknowledgedSteers []codexSteerSubmission
 	acceptedSteers := make(map[string]codexAcceptedSteer)
 	current := initial
@@ -81,6 +123,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	latestTurnResponseID := ""
 	responseSettings := make(map[string]*codexWebsocketPrepared)
 	steeringSettings := make(map[string]*codexWebsocketPrepared)
+	responseEndedAt := make(map[string]time.Time)
 	var responseOrder []string
 	firstResponse := true
 	responseActive := false
@@ -95,7 +138,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		responseSettings[id] = snapshot
 		responseOrder = append(responseOrder, id)
 		if len(responseOrder) > 16 {
-			delete(responseSettings, responseOrder[0])
+			evicted := responseOrder[0]
+			delete(responseSettings, evicted)
+			if _, pinned := steeringSettings[evicted]; !pinned {
+				delete(responseEndedAt, evicted)
+			}
 			responseOrder = responseOrder[1:]
 		}
 	}
@@ -111,6 +158,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 		}
 		delete(steeringSettings, parent)
+		if _, retained := responseSettings[parent]; !retained {
+			delete(responseEndedAt, parent)
+		}
 	}
 	removeAcceptedSteer := func(id string) {
 		parent := acceptedSteers[id].parent
@@ -607,7 +657,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
-			pending = append(pending, prepared)
+			pending = append(pending, codexPendingCreate{
+				prepared: prepared,
+				sentAt:   nowCodexWebsocketDuplex(),
+			})
 			consumedPayload = nil // pending owns it now, including a possibly partial write
 			metadataMu.Unlock()
 			if prepared.optimizeMultiAgentV2 || prepared.multiAgentV2Conflict {
@@ -752,7 +805,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						continue
 					}
 					metadataMu.Lock()
-					unacknowledgedSteers = append(unacknowledgedSteers, codexSteerSubmission{parent: parent, eventID: steerEventID})
+					unacknowledgedSteers = append(unacknowledgedSteers, codexSteerSubmission{
+						parent:      parent,
+						eventID:     steerEventID,
+						submittedAt: nowCodexWebsocketDuplex(),
+					})
 					consumedPayload = nil
 					if settings != nil {
 						steeringSettings[parent] = settings
@@ -858,9 +915,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 								turnErr.Abandoned = append(turnErr.Abandoned, &cliproxyexecutor.UpstreamWebsocketTurnError{EventID: eventID, NotSent: notSent})
 							}
 						}
-						for _, prepared := range pending {
-							if !(firstResponse && prepared == initial) { // the initial create owns the turn error
-								abandon(prepared.originalPayload, false)
+						for _, item := range pending {
+							if !(firstResponse && item.prepared == initial) { // the initial create owns the turn error
+								abandon(item.prepared.originalPayload, false)
 							}
 						}
 						for _, steer := range unacknowledgedSteers {
@@ -941,8 +998,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					current = settings
 				}
 				createdResponseID := strings.Clone(ojson.GetBytesNoCopy(payload, "response.id").String())
+				var earliestSteerAt time.Time
 				for id, accepted := range acceptedSteers {
 					if accepted.parent == parent && accepted.successorID == "" {
+						if !accepted.submittedAt.IsZero() && (earliestSteerAt.IsZero() || accepted.submittedAt.Before(earliestSteerAt)) {
+							earliestSteerAt = accepted.submittedAt
+						}
 						accepted.successorID = createdResponseID
 						acceptedSteers[id] = accepted
 					}
@@ -950,12 +1011,21 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				waitingParent = ""
 				currentSessionReceipt = helps.CodexInstructionReceipt{}
 				if len(pending) == 1 && !responseActive && !automaticActive && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 {
-					currentSessionReceipt = pending[0].sessionReceipt
+					currentSessionReceipt = pending[0].prepared.sessionReceipt
 					currentSessionReceipt.Observe(payload)
 				}
 				automaticActive = !firstResponse && len(pending) == 0
+				var turnStart time.Time
 				if len(pending) > 0 {
-					current, pending = pending[0], pending[1:]
+					var item codexPendingCreate
+					item, pending = pending[0], pending[1:]
+					current = item.prepared
+					turnStart = item.sentAt
+				} else if !firstResponse {
+					turnStart = responseEndedAt[parent]
+					if !earliestSteerAt.IsZero() && (turnStart.IsZero() || earliestSteerAt.After(turnStart)) {
+						turnStart = earliestSteerAt
+					}
 				}
 				responseID = createdResponseID
 				latestTurnResponseID = createdResponseID
@@ -983,14 +1053,24 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if !wasFirstResponse {
+					if turnStart.IsZero() {
+						turnStart = nowCodexWebsocketDuplex()
+					}
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
-					reporter.StartResponseTTFT()
+					reporter.SetRequestedAt(turnStart)
+					reporter.StartResponseTTFTAt(turnStart)
 				}
 				outputItems = make(map[int64][]byte)
 				outputFallback = nil
 			}
-			observeCodexTokenEvent(reporter, payload)
+			metadataMu.Lock()
+			isInitialResponse := firstResponse
+			metadataMu.Unlock()
+			deferFailureObservation := !isInitialResponse && (eventType == "response.failed" || eventType == "error")
+			if !deferFailureObservation {
+				observeCodexTokenEvent(reporter, payload)
+			}
 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			// Steering acknowledgements, pending notifications and failures are opaque:
@@ -1013,7 +1093,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				switch eventType {
 				case "response.steer.accepted":
-					acceptedSteers[id] = codexAcceptedSteer{parent: parent, eventID: consumeSubmission().eventID}
+					sub := consumeSubmission()
+					acceptedSteers[id] = codexAcceptedSteer{
+						parent:      parent,
+						eventID:     sub.eventID,
+						submittedAt: sub.submittedAt,
+					}
 				case "response.steer.failed":
 					if _, accepted := acceptedSteers[id]; accepted {
 						removeAcceptedSteer(id)
@@ -1033,9 +1118,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				continue
 			}
-			metadataMu.Lock()
-			isInitialResponse := firstResponse
-			metadataMu.Unlock()
 			if !isInitialResponse && (eventType == "error" || eventType == "response.failed") {
 				var credentialErr error
 				if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
@@ -1048,6 +1130,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// Account health is independent of which queued request failed.
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
+					observeCodexTokenEvent(reporter, payload)
 					reporter.PublishFailure(ctx, credentialErr)
 					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
@@ -1056,11 +1139,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 			}
 			eventPrepared, eventReporter := current, reporter
+			rejectedPendingCreate := false
 			if !isInitialResponse && (eventType == "response.failed" || eventType == "error") {
 				failedID := ojson.GetBytesNoCopy(payload, "response.id").String()
 				if failedID == "" {
 					failedID = ojson.GetBytesNoCopy(payload, "response_id").String()
 				}
+				var rejectedItem codexPendingCreate
 				metadataMu.Lock()
 				// A failure for the running response must not consume a queued create.
 				// A rejection before response.created instead owns the oldest pending
@@ -1068,9 +1153,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				currentFailure := failedID != "" && failedID == responseID
 				ambiguous := failedID == "" && ((len(pending) > 0 && responseActive) || len(unacknowledgedSteers) > 0)
 				if len(pending) > 0 && !currentFailure && !ambiguous {
-					eventPrepared, pending = pending[0], pending[1:]
-					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
-					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					rejectedItem, pending = pending[0], pending[1:]
+					eventPrepared = rejectedItem.prepared
+					rejectedPendingCreate = true
 					terminalDeliveryPending = true
 				} else if !ambiguous {
 					responseActive = false
@@ -1084,12 +1169,20 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// either request. Preserve the event and fail the socket without
 					// guessing a scope, replaying input, or cooling the credential.
 					connectionErr := &codexDuplexConnectionError{cause: fmt.Errorf("cannot associate websocket failure with a response or pending create")}
+					observeCodexTokenEvent(reporter, payload)
 					reporter.PublishFailure(ctx, connectionErr)
 					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
 						send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 					}
 					return
 				}
+				if rejectedPendingCreate {
+					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					eventReporter.SetRequestedAt(rejectedItem.sentAt)
+					eventReporter.StartResponseTTFTAt(rejectedItem.sentAt)
+				}
+				observeCodexTokenEvent(eventReporter, payload)
 			}
 			restoreMultiAgent := !eventPrepared.multiAgentV2Conflict && (eventPrepared.optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgent)
@@ -1124,9 +1217,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				collectCodexOutputItemDone(payload, outputItems, &outputFallback)
 			}
 			if isCodexTerminalEventType(eventType) {
-				endedID := ojson.GetBytesNoCopy(payload, "response.id").String()
+				endedID := strings.Clone(ojson.GetBytesNoCopy(payload, "response.id").String())
 				if endedID == "" {
-					endedID = ojson.GetBytesNoCopy(payload, "response_id").String()
+					endedID = strings.Clone(ojson.GetBytesNoCopy(payload, "response_id").String())
 				}
 				metadataMu.Lock()
 				if responseActive && endedID != "" && endedID == responseID {
@@ -1135,6 +1228,19 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if endedID == "" && !responseActive {
 					// An id-less failure that ended the running response.
 					endedID = responseID
+				}
+				if !rejectedPendingCreate {
+					recordEndedID := endedID
+					if recordEndedID == "" {
+						recordEndedID = responseID
+					}
+					if recordEndedID != "" {
+						_, inResponse := responseSettings[recordEndedID]
+						_, inSteering := steeringSettings[recordEndedID]
+						if inResponse || inSteering {
+							responseEndedAt[recordEndedID] = nowCodexWebsocketDuplex()
+						}
+					}
 				}
 				// A steer is complete once the response that consumed it has ended.
 				for id, accepted := range acceptedSteers {

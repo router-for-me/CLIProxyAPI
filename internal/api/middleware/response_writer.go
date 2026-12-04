@@ -25,6 +25,10 @@ const requestBodyOverrideContextKey = "REQUEST_BODY_OVERRIDE"
 const responseBodyOverrideContextKey = "RESPONSE_BODY_OVERRIDE"
 const websocketTimelineOverrideContextKey = "WEBSOCKET_TIMELINE_OVERRIDE"
 
+type streamingLogWriterWithRequestTimestamp interface {
+	SetRequestTimestamp(timestamp time.Time)
+}
+
 // RequestInfo holds essential details of an incoming HTTP request for logging purposes.
 type RequestInfo struct {
 	URL                 string                      // URL is the request URL.
@@ -239,7 +243,7 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 		if w.streamWriter == nil {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
-			} else {
+			} else if w.requestInfo != nil {
 				streamWriter, err := w.logger.LogStreamingRequest(
 					w.requestInfo.URL,
 					w.requestInfo.Method,
@@ -247,7 +251,12 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 					w.currentCapturedRequestBody(),
 					w.requestInfo.RequestID,
 				)
-				if err == nil {
+				if err == nil && streamWriter != nil {
+					if !w.requestInfo.Timestamp.IsZero() {
+						if writerWithTimestamp, ok := streamWriter.(streamingLogWriterWithRequestTimestamp); ok {
+							writerWithTimestamp.SetRequestTimestamp(w.requestInfo.Timestamp)
+						}
+					}
 					chunkChan := make(chan []byte, 100) // Buffered channel for async writes
 					doneChan := make(chan struct{})
 					w.streamWriter = streamWriter
