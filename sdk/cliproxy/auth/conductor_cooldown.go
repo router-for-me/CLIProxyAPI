@@ -2134,6 +2134,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 								state.NextRetryAfter = time.Time{}
 							} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
 								state.NextRetryAfter = now.Add(*result.RetryAfter)
+							} else if m.isAntigravityTransientNotFound(auth, result, modelKey) {
+								// A generic NOT_FOUND for a catalog-listed model is transient:
+								// escalate from a short cooldown instead of the 12h default.
+								state.NextRetryAfter = now.Add(antigravityTransientNotFoundCooldown(&state.transientNotFoundLevel))
 							} else {
 								next := now.Add(12 * time.Hour)
 								state.NextRetryAfter = next
@@ -3029,6 +3033,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.quotaForceCooldownUntil = time.Time{}
 	state.nonQuotaCooldownUntil = time.Time{}
 	state.nonCapacityCooldownUntil = time.Time{}
+	state.transientNotFoundLevel = 0
 	state.credentialQuotaShadow = nil
 	state.credentialQuotaPropagated = false
 	state.UpdatedAt = now
