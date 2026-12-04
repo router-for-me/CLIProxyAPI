@@ -3740,6 +3740,110 @@ func TestAntigravityUnaryExecuteContinuation(t *testing.T) {
 		}
 	})
 
+	t.Run("validateAntigravityUnaryContinuationLegPayload_excludes_non_meaningful_finish_reasons", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+			wantErr bool
+		}{
+			{name: "camel_unspecified", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`, wantErr: true},
+			{name: "camel_unspecified_lower", payload: `{"response":{"candidates":[{"finishReason":"  finish_reason_unspecified  "}]}}`, wantErr: true},
+			{name: "snake_unspecified", payload: `{"response":{"candidates":[{"finish_reason":"FINISH_REASON_UNSPECIFIED"}]}}`, wantErr: true},
+			{name: "camel_zero_string", payload: `{"response":{"candidates":[{"finishReason":"0"}]}}`, wantErr: true},
+			{name: "snake_zero_string", payload: `{"response":{"candidates":[{"finish_reason":" 0 "}]}}`, wantErr: true},
+			{name: "camel_continuation", payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION"}]}}`, wantErr: true},
+			{name: "snake_continuation", payload: `{"response":{"candidates":[{"finish_reason":"continuation"}]}}`, wantErr: true},
+			{name: "unspecified_with_parts", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","content":{"parts":[{"text":"ok"}]}}]}}`, wantErr: false},
+			{name: "continuation_with_parts", payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"tok-next","content":{"parts":[{"text":"chunk"}]}}]}}`, wantErr: false},
+			{name: "unspecified_camel_with_terminal_snake", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","finish_reason":"STOP"}]}}`, wantErr: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				errValidate := validateAntigravityUnaryContinuationLegPayload([]byte(tc.payload))
+				if tc.wantErr {
+					if errValidate == nil {
+						t.Fatalf("expected 502 error for payload %s, got nil", tc.payload)
+					}
+					var se statusErr
+					if !errors.As(errValidate, &se) || se.code != http.StatusBadGateway {
+						t.Fatalf("error = %#v, want 502 statusErr", errValidate)
+					}
+					return
+				}
+				if errValidate != nil {
+					t.Fatalf("unexpected error for payload %s: %v", tc.payload, errValidate)
+				}
+			})
+		}
+	})
+
+	t.Run("validateAntigravityUnaryContinuationLegPayload_falls_back_when_response_candidates_is_null", func(t *testing.T) {
+		if errNullFallback := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":null},"candidates":[{"finishReason":"STOP"}]}`)); errNullFallback != nil {
+			t.Fatalf("expected fallback to top-level candidates when response.candidates is null, got %v", errNullFallback)
+		}
+		if errObjFallback := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":{}},"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`)); errObjFallback != nil {
+			t.Fatalf("expected fallback to top-level candidates when response.candidates is not an array, got %v", errObjFallback)
+		}
+		if errEmptyArray := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":[]},"candidates":[{"finishReason":"STOP"}]}`)); errEmptyArray == nil {
+			t.Fatal("expected 502 error when response.candidates is an empty array, got nil")
+		} else {
+			var se statusErr
+			if !errors.As(errEmptyArray, &se) || se.code != http.StatusBadGateway {
+				t.Fatalf("empty response.candidates error = %#v, want 502 statusErr", errEmptyArray)
+			}
+		}
+		if errNullNoTop := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":null}}`)); errNullNoTop == nil {
+			t.Fatal("expected 502 error when response.candidates is null and top-level candidates is missing, got nil")
+		} else {
+			var se statusErr
+			if !errors.As(errNullNoTop, &se) || se.code != http.StatusBadGateway {
+				t.Fatalf("null response.candidates without fallback error = %#v, want 502 statusErr", errNullNoTop)
+			}
+		}
+	})
+
+	t.Run("non_native_leg2_null_response_candidates_falls_back_and_merges_top_level_candidates", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"response":{"responseId":"resp-null-fallback","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"A"}]},"finishReason":"CONTINUATION","continuationToken":"tok-null-fallback-2"}]},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"response":{"candidates":null},"candidates":[{"content":{"role":"model","parts":[{"text":"B"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("issue8757-unary-null-fallback", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"say AB"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2", got)
+		}
+		if content := ojson.GetBytesNoCopy(resp.Payload, "choices.0.message.content").String(); content != "AB" {
+			t.Fatalf("choices[0].message.content = %q, want %q (payload=%s)", content, "AB", resp.Payload)
+		}
+		if finishReason := ojson.GetBytesNoCopy(resp.Payload, "choices.0.finish_reason").String(); finishReason != "stop" {
+			t.Fatalf("choices[0].finish_reason = %q, want %q (payload=%s)", finishReason, "stop", resp.Payload)
+		}
+		if compToks := ojson.GetBytesNoCopy(resp.Payload, "usage.completion_tokens").Int(); compToks != 3 {
+			t.Fatalf("usage.completion_tokens = %d, want 3 (1+2 aggregated across legs)", compToks)
+		}
+	})
+
 	t.Run("convertStreamChunksToNonStream_merges_citationMetadata_arrays_across_legs", func(t *testing.T) {
 		exec := &AntigravityExecutor{}
 		chunks := [][]byte{
