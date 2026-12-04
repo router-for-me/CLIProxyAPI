@@ -397,3 +397,177 @@ func TestValidateConfig_CaseInsensitiveNoneAndAuto(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractThinkingConfig_GeminiNumericProtoJSONEnum(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider string
+		body     string
+		want     ThinkingConfig
+	}{
+		{
+			name:     "gemini_camel_1_low",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":1}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelLow},
+		},
+		{
+			name:     "gemini_camel_2_medium",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":2}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelMedium},
+		},
+		{
+			name:     "gemini_camel_3_high",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":3}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelHigh},
+		},
+		{
+			name:     "gemini_camel_4_minimal",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":4}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelMinimal},
+		},
+		{
+			name:     "gemini_camel_5_xhigh",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":5}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelXHigh},
+		},
+		{
+			name:     "gemini_camel_6_max",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":6}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelMax},
+		},
+		{
+			name:     "gemini_camel_7_xhigh",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":7}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelXHigh},
+		},
+		{
+			name:     "gemini_camel_100_xhigh",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":100}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelXHigh},
+		},
+		{
+			name:     "gemini_snake_case_thinking_level_100",
+			provider: "gemini",
+			body:     `{"generation_config":{"thinking_config":{"thinking_level":100}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelXHigh},
+		},
+		{
+			name:     "gemini_exact_decimal_3_0_high",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":3.0}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelHigh},
+		},
+		{
+			name:     "gemini_exact_scientific_1e2_xhigh",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":1e2}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelXHigh},
+		},
+		{
+			name:     "antigravity_camel_3_high",
+			provider: "antigravity",
+			body:     `{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":3}}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelHigh},
+		},
+		{
+			name:     "antigravity_snake_100_xhigh",
+			provider: "antigravity",
+			body:     `{"request":{"generation_config":{"thinking_config":{"thinking_level":100}}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelXHigh},
+		},
+		{
+			name:     "gemini_0_unspecified_ignored",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":0}}}`,
+			want:     ThinkingConfig{},
+		},
+		{
+			name:     "gemini_0_unspecified_falls_back_to_budget",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":0,"thinkingBudget":4096}}}`,
+			want:     ThinkingConfig{Mode: ModeBudget, Budget: 4096},
+		},
+		{
+			name:     "gemini_0_unspecified_falls_back_to_snake_alias",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":0,"thinking_level":3}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelHigh},
+		},
+		{
+			name:     "gemini_unknown_integer_ignored",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":99}}}`,
+			want:     ThinkingConfig{},
+		},
+		{
+			name:     "gemini_negative_integer_ignored",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":-1}}}`,
+			want:     ThinkingConfig{},
+		},
+		{
+			name:     "gemini_fractional_number_not_truncated",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":3.5}}}`,
+			want:     ThinkingConfig{},
+		},
+		{
+			name:     "gemini_tiny_fractional_offset_rejected",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":100.00000000000000000001}}}`,
+			want:     ThinkingConfig{},
+		},
+		{
+			name:     "gemini_huge_exponent_rejected",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":1e99999999}}}`,
+			want:     ThinkingConfig{},
+		},
+		{
+			name:     "gemini_canonical_numeric_beats_snake_string_and_budget",
+			provider: "gemini",
+			body:     `{"generationConfig":{"thinkingConfig":{"thinkingLevel":3,"thinkingBudget":1024}},"generation_config":{"thinking_config":{"thinking_level":"low"}}}`,
+			want:     ThinkingConfig{Mode: ModeLevel, Level: LevelHigh},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractThinkingConfig([]byte(tc.body), tc.provider)
+			if got != tc.want {
+				t.Fatalf("extractThinkingConfig(%s, %s) = %+v, want %+v", tc.provider, tc.body, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("requested_antigravity_level_and_reasoning_effort_from_numeric_enum", func(t *testing.T) {
+		geminiBody := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":100}}}`)
+		if got := RequestedAntigravityThinkingLevel(geminiBody, "gemini", "gemini-4-neon"); got != LevelXHigh {
+			t.Fatalf("RequestedAntigravityThinkingLevel(gemini, 100) = %q, want %q", got, LevelXHigh)
+		}
+		if got := ExtractReasoningEffort(geminiBody, "gemini", "gemini-4-neon"); got != string(LevelXHigh) {
+			t.Fatalf("ExtractReasoningEffort(gemini, 100) = %q, want %q", got, LevelXHigh)
+		}
+
+		agBody := []byte(`{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":6}}}}`)
+		if got := RequestedAntigravityThinkingLevel(agBody, "antigravity", "gemini-4-neon"); got != LevelMax {
+			t.Fatalf("RequestedAntigravityThinkingLevel(antigravity, 6) = %q, want %q", got, LevelMax)
+		}
+		if got := ExtractReasoningEffort(agBody, "antigravity", "gemini-4-neon"); got != string(LevelMax) {
+			t.Fatalf("ExtractReasoningEffort(antigravity, 6) = %q, want %q", got, LevelMax)
+		}
+
+		openaiBody := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":100}},"messages":[{"role":"user","content":"hi"}]}`)
+		if got := RequestedAntigravityThinkingLevel(openaiBody, "openai", "gemini-4-neon"); got != LevelXHigh {
+			t.Fatalf("RequestedAntigravityThinkingLevel(openai, 100) = %q, want %q", got, LevelXHigh)
+		}
+	})
+}
