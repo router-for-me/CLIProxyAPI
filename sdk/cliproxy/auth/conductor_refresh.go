@@ -2184,6 +2184,11 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if isPureRefreshRequestStopError(base.Provider, err) {
 		return nil, wrapRequestStopError(err)
 	}
+	// Caller context expiration observed before sending an OAuth request
+	// must not mark a healthy credential unavailable or set failure backoff.
+	if preFlightErr, okPreFlight := unwrapPreFlightContextError(err); okPreFlight {
+		return nil, preFlightErr
+	}
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
 	}
@@ -2387,6 +2392,24 @@ func antigravityDeferredRefreshError(auth *Auth, isJobPending bool, now time.Tim
 		return auth.LastError
 	}
 	return errors.New("credential refresh deferred")
+}
+
+func unwrapPreFlightContextError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	type preFlightContextErr interface {
+		IsPreFlightContextError() bool
+		Unwrap() error
+	}
+	var preFlight preFlightContextErr
+	if errors.As(err, &preFlight) && preFlight != nil && preFlight.IsPreFlightContextError() {
+		if cause := preFlight.Unwrap(); cause != nil {
+			return cause, true
+		}
+		return err, true
+	}
+	return nil, false
 }
 
 func isPureRefreshRequestStopError(provider string, err error) bool {
