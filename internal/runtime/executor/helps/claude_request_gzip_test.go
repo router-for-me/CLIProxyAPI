@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -39,6 +40,18 @@ func TestClaudeRejectedRequestEncodingKeepsTTFTUnset(t *testing.T) {
 	}
 	if wire, _ := io.ReadAll(resp.Body); !bytes.Equal(wire, compressed.Bytes()) || !reporter.IsTTFTSet() {
 		t.Fatal("caller must still read the original body through the usage tracker")
+	}
+}
+
+func TestClaudeRejectedRequestEncodingPreservesReadError(t *testing.T) {
+	errCut := errors.New("connection reset mid-body")
+	resp := &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(io.MultiReader(strings.NewReader(`{"error":"Content-Enc`), errReader{errCut}))}
+	if ClaudeRejectedRequestEncoding(resp) {
+		t.Fatal("a truncated body must not trigger the plaintext retry")
+	}
+	partial, errRead := io.ReadAll(resp.Body)
+	if string(partial) != `{"error":"Content-Enc` || !errors.Is(errRead, errCut) {
+		t.Fatalf("caller must see the partial body then the read error, got %q, %v", partial, errRead)
 	}
 }
 

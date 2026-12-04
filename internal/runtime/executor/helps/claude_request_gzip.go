@@ -33,6 +33,11 @@ func CompressClaudeRequest(req *http.Request, body []byte, cfg *config.Config) *
 	return compressedReq
 }
 
+// errReader replays a read error after the bytes buffered before it.
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
 // ClaudeRejectedRequestEncoding reports whether resp rejects the request body encoding.
 // A 400 qualifies only when its error mentions the encoding, so ordinary invalid
 // requests are not uploaded twice; resp.Body stays readable for the caller.
@@ -48,8 +53,12 @@ func ClaudeRejectedRequestEncoding(resp *http.Response) bool {
 	if tracked, ok := resp.Body.(*usageTTFTReadCloser); ok {
 		body = &tracked.ReadCloser
 	}
-	raw, _ := io.ReadAll(*body)
+	raw, errRead := io.ReadAll(*body)
 	_ = (*body).Close()
+	if errRead != nil {
+		*body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), errReader{errRead}))
+		return false
+	}
 	*body = io.NopCloser(bytes.NewReader(raw))
 	decoded, errDecode := DecodeResponseBody(io.NopCloser(bytes.NewReader(raw)), resp.Header)
 	if errDecode != nil {
