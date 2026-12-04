@@ -16,35 +16,118 @@ func HasAntigravityResponsePayload(rawJSON []byte) bool {
 	for _, path := range []string{"response.candidates", "candidates"} {
 		if candidates := ojson.GetBytesNoCopy(rawJSON, path); candidates.IsArray() {
 			for _, cand := range candidates.Array() {
-				if strings.TrimSpace(cand.Get("finishReason").String()) != "" {
+				if !cand.IsObject() {
+					continue
+				}
+				if _, ok := AntigravityCandidateTerminalFinishReason(cand); ok {
 					return true
 				}
-				if chunks := cand.Get("groundingMetadata.groundingChunks"); chunks.IsArray() && len(chunks.Array()) > 0 {
+				if hasAntigravityGroundingChunks(cand) {
 					return true
 				}
-				for _, part := range cand.Get("content.parts").Array() {
-					hasVisibleInlineData := !part.Get("thought").Bool() &&
-						(part.Get("inlineData.data").String() != "" || part.Get("inline_data.data").String() != "")
-					if part.Get("text").String() != "" ||
-						part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
-						hasVisibleInlineData ||
-						part.Get("fileData").Exists() || part.Get("file_data").Exists() ||
-						part.Get("executableCode").Exists() || part.Get("executable_code").Exists() ||
-						part.Get("codeExecutionResult").Exists() || part.Get("code_execution_result").Exists() {
-						return true
+				if parts := cand.Get("content.parts"); parts.IsArray() {
+					for _, part := range parts.Array() {
+						if !part.IsObject() {
+							continue
+						}
+						hasVisibleInlineData := !part.Get("thought").Bool() && hasAntigravityInlineData(part)
+						text := part.Get("text")
+						if (text.Type == ojson.String && text.String() != "") ||
+							part.Get("functionCall").IsObject() || part.Get("function_call").IsObject() ||
+							hasVisibleInlineData ||
+							part.Get("fileData").IsObject() || part.Get("file_data").IsObject() ||
+							part.Get("executableCode").IsObject() || part.Get("executable_code").IsObject() ||
+							part.Get("codeExecutionResult").IsObject() || part.Get("code_execution_result").IsObject() {
+							return true
+						}
 					}
 				}
 			}
 		}
 	}
 	// FilterSSEUsageMetadata renames non-terminal usage to cpaUsageMetadata before
-	// the translator sees it, so both spellings must be accepted.
+	// the translator sees it, so both camelCase and snake_case spellings must be accepted.
 	for _, path := range []string{
-		"response.usageMetadata", "response.cpaUsageMetadata",
-		"usageMetadata", "cpaUsageMetadata",
+		"response.usageMetadata", "response.usage_metadata",
+		"response.cpaUsageMetadata", "response.cpa_usage_metadata",
+		"usageMetadata", "usage_metadata",
+		"cpaUsageMetadata", "cpa_usage_metadata",
 	} {
 		if usage := ojson.GetBytesNoCopy(rawJSON, path); usage.IsObject() {
-			if usage.Get("candidatesTokenCount").Int() > 0 || usage.Get("thoughtsTokenCount").Int() > 0 {
+			if usage.Get("candidatesTokenCount").Int() > 0 ||
+				usage.Get("candidates_token_count").Int() > 0 ||
+				usage.Get("thoughtsTokenCount").Int() > 0 ||
+				usage.Get("thoughts_token_count").Int() > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AntigravityCandidateTerminalFinishReason extracts a terminal finishReason or
+// snake_case finish_reason from a candidate object, ignoring empty,
+// FINISH_REASON_UNSPECIFIED, "0"/numeric 0, and CONTINUATION markers.
+func AntigravityCandidateTerminalFinishReason(cand ojson.Result) (string, bool) {
+	if !cand.IsObject() {
+		return "", false
+	}
+	for _, key := range []string{"finishReason", "finish_reason"} {
+		fr := cand.Get(key)
+		if !fr.Exists() || (fr.Type != ojson.String && fr.Type != ojson.Number) {
+			continue
+		}
+		if fr.Type == ojson.Number {
+			if fr.Float() != 0 {
+				return strings.TrimSpace(fr.String()), true
+			}
+			continue
+		}
+		reason := strings.TrimSpace(fr.String())
+		if reason == "" || reason == "0" ||
+			strings.EqualFold(reason, "FINISH_REASON_UNSPECIFIED") ||
+			strings.EqualFold(reason, "CONTINUATION") {
+			continue
+		}
+		return strings.ToUpper(reason), true
+	}
+	return "", false
+}
+
+// AntigravityTerminalFinishReason extracts the first terminal finishReason or
+// snake_case finish_reason from response.candidates or candidates.
+func AntigravityTerminalFinishReason(rawJSON []byte) (string, bool) {
+	for _, path := range []string{"response.candidates", "candidates"} {
+		if candidates := ojson.GetBytesNoCopy(rawJSON, path); candidates.IsArray() {
+			for _, cand := range candidates.Array() {
+				if reason, ok := AntigravityCandidateTerminalFinishReason(cand); ok {
+					return reason, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func hasAntigravityGroundingChunks(cand ojson.Result) bool {
+	for _, metaKey := range []string{"groundingMetadata", "grounding_metadata"} {
+		gm := cand.Get(metaKey)
+		if !gm.IsObject() {
+			continue
+		}
+		for _, chunksKey := range []string{"groundingChunks", "grounding_chunks"} {
+			if chunks := gm.Get(chunksKey); chunks.IsArray() && len(chunks.Array()) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAntigravityInlineData(part ojson.Result) bool {
+	for _, key := range []string{"inlineData", "inline_data"} {
+		if inline := part.Get(key); inline.IsObject() {
+			if data := inline.Get("data"); data.Type == ojson.String && data.String() != "" {
 				return true
 			}
 		}
