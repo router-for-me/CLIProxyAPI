@@ -14,11 +14,13 @@ import (
 func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
 	var sources registry.CatalogSources
 	home := false
+	proxyURL := ""
 	if h != nil {
 		h.mu.Lock()
 		if h.cfg != nil {
 			sources = h.cfg.Models
 			home = h.cfg.Home.Enabled
+			proxyURL = h.cfg.ProxyURL
 		}
 		h.mu.Unlock()
 	}
@@ -31,7 +33,7 @@ func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
 		return
 	}
 
-	result, errRefresh := registry.RefreshModelCatalogsWithPolicy(c.Request.Context(), sources, home)
+	result, errRefresh := registry.RefreshModelCatalogsWithPolicyAndProxy(c.Request.Context(), sources, home, proxyURL)
 	if errRefresh != nil {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"ok":                false,
