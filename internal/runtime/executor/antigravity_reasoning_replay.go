@@ -1282,15 +1282,21 @@ func (b *antigravityReplayBatch) applyThoughtSignature(itemResult ojson.Result) 
 	if !ok {
 		return false
 	}
-	if antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String()) {
+	if antigravityPartHasNativeThoughtSignature(part) {
 		return true
 	}
-	updated, errSet := ojson.SetBytes([]byte(part.Raw), "thoughtSignature", signature)
-	if errSet != nil {
+	partDoc := ojson.NewDoc([]byte(part.Raw))
+	for partDoc.Get("thought_signature").Exists() {
+		beforeLen := partDoc.Len()
+		if errDelete := partDoc.Delete("thought_signature"); errDelete != nil || partDoc.Len() >= beforeLen {
+			break
+		}
+	}
+	if errSet := partDoc.Set("thoughtSignature", signature); errSet != nil {
 		return false
 	}
 	b.removeThoughtSignatureFromOtherParts(contentIndex, signature, key)
-	b.setPart(key, updated)
+	b.setPart(key, partDoc.Bytes())
 	// The sequential thought-signature path treats any successful Set as an
 	// applied replay, even when a later item restores the original bytes.
 	b.applied = true
@@ -1903,7 +1909,7 @@ func (i *antigravityReplayRequestIndex) hasThoughtSignatureAt(itemResult ojson.R
 		return false
 	}
 	part := i.contents[contentIndex].parts[partIndex]
-	return antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String())
+	return antigravityPartHasNativeThoughtSignature(part)
 }
 
 func (i *antigravityReplayRequestIndex) thoughtSignatureReplayPartPath(itemResult ojson.Result) (string, bool) {
@@ -2019,8 +2025,27 @@ func antigravityHasNativeThoughtSignature(signature string) bool {
 	return signature != "" && signature != "skip_thought_signature_validator"
 }
 
+func antigravityPartHasNativeThoughtSignature(part ojson.Result) bool {
+	return antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String()) ||
+		antigravityHasNativeThoughtSignature(part.Get("thought_signature").String())
+}
+
+func antigravityPartFunctionCall(part ojson.Result) (ojson.Result, bool) {
+	if fc := part.Get("functionCall"); fc.IsObject() {
+		return fc, true
+	}
+	if fc := part.Get("function_call"); fc.IsObject() {
+		return fc, true
+	}
+	return ojson.Result{}, false
+}
+
+func antigravityPartHasFunctionResponse(part ojson.Result) bool {
+	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
+}
+
 func antigravityReplayPartFingerprint(part ojson.Result) (kind, fingerprint string) {
-	if part.Get("functionCall").Exists() || part.Get("functionResponse").Exists() {
+	if _, hasFC := antigravityPartFunctionCall(part); hasFC || antigravityPartHasFunctionResponse(part) {
 		return "", ""
 	}
 	text := part.Get("text")
@@ -2890,14 +2915,21 @@ func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRe
 			if !exists {
 				continue
 			}
-			path := partPath + ".thoughtSignature"
-			if antigravityHasNativeThoughtSignature(ojson.GetBytesNoCopy(out, path).String()) {
+			if antigravityPartHasNativeThoughtSignature(ojson.GetBytesNoCopy(out, partPath)) {
 				continue
 			}
+			path := partPath + ".thoughtSignature"
+			snakePath := partPath + ".thought_signature"
 			ci := int(itemResult.Get("contentIndex").Int())
 			out = antigravityRemoveThoughtSignatureFromOtherParts(out, ci, sig, partPath)
-			updated, err := ojson.SetBytes(out, path, sig)
-			if err != nil {
+			doc := ojson.NewDoc(out)
+			for doc.Get(snakePath).Exists() {
+				beforeLen := doc.Len()
+				if errDelete := doc.Delete(snakePath); errDelete != nil || doc.Len() >= beforeLen {
+					break
+				}
+			}
+			if errSet := doc.Set(path, sig); errSet != nil {
 				// antigravityRemoveThoughtSignatureFromOtherParts may already have
 				// rewritten out, so the index has to be refreshed regardless.
 				if hasSuccessor {
@@ -2905,7 +2937,7 @@ func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRe
 				}
 				continue
 			}
-			out = updated
+			out = doc.Bytes()
 			changed = true
 			if hasSuccessor {
 				index = newAntigravityReplayRequestIndexWithOptions(out, index.logTracker, index.compactionLookup)
@@ -3324,7 +3356,7 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 	functionCallOccurrences := make(map[string]int)
 	if contentIndex >= 0 && contentIndex < len(index.contents) {
 		for _, part := range index.contents[contentIndex].parts {
-			if fc := part.Get("functionCall"); fc.Exists() {
+			if fc, ok := antigravityPartFunctionCall(part); ok {
 				key := antigravityFunctionCallKey(fc.Get("name").String(), fc.Get("args").Raw, "")
 				if key != "" {
 					functionCallOccurrences[key]++
@@ -3375,7 +3407,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 			if !antigravityHasNativeThoughtSignature(signature) {
 				signature = ""
 			}
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall, ok := antigravityPartFunctionCall(part); ok {
 				key := antigravityFunctionCallKey(functionCall.Get("name").String(), functionCall.Get("args").Raw, "")
 				occurrence := functionCallOccurrences[key]
 				if key != "" {
@@ -3386,7 +3418,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 				}
 				continue
 			}
-			if signature == "" {
+			if antigravityPartHasFunctionResponse(part) || signature == "" {
 				continue
 			}
 			targetPart := part
@@ -3516,8 +3548,11 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 		if !antigravityHasNativeThoughtSignature(signature) {
 			signature = ""
 		}
-		if fc := part.Get("functionCall"); fc.Exists() {
+		if fc, ok := antigravityPartFunctionCall(part); ok {
 			a.observeFunctionCallPart(pi, fc, signature)
+			return true
+		}
+		if antigravityPartHasFunctionResponse(part) {
 			return true
 		}
 		if a.activeStreamingFC != nil {
