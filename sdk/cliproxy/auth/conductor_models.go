@@ -380,8 +380,9 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 		}
 	}
 
-	isQuotaExceeded := false
+	isQuotaExceeded := credQuotaSuspended
 	stateSuspended := false
+	stateOpenEnded := false
 	var stateUntil time.Time
 	if state != nil {
 		if stateDisabled {
@@ -391,6 +392,7 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 			stateSuspended = true
 			if retryAfter.IsZero() {
 				openEnded = true
+				stateOpenEnded = true
 			} else {
 				stateUntil = retryAfter
 			}
@@ -431,11 +433,22 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 		case stateSuspended:
 			suspendReason = cooldownReason(state.StatusMessage, state.Quota, state.LastError)
 			suspendUntil = stateUntil
-			if credQuotaSuspended && (strings.EqualFold(suspendReason, "quota") || strings.EqualFold(suspendReason, "credential_quota")) && credQuotaUntil.After(suspendUntil) {
-				suspendUntil = credQuotaUntil
+			credQuotaOpenEnded := credQuotaSuspended && credQuotaUntil.IsZero()
+			credQuotaDominates := false
+			if credQuotaSuspended && !stateOpenEnded {
+				if credQuotaOpenEnded {
+					credQuotaDominates = true
+				} else if credQuotaUntil.After(suspendUntil) {
+					suspendUntil = credQuotaUntil
+					credQuotaDominates = true
+				}
 			}
-			if credRetrySuspended && credRetryUntil.After(suspendUntil) {
+			if credRetrySuspended && !stateOpenEnded && !credQuotaOpenEnded && credRetryUntil.After(suspendUntil) {
 				suspendUntil = credRetryUntil
+				credQuotaDominates = false
+			}
+			if credQuotaDominates && !strings.EqualFold(suspendReason, "quota") && !strings.EqualFold(suspendReason, "credential_quota") {
+				suspendReason = "credential_quota"
 			}
 		default:
 			suspendUntil = authFallbackUntil
