@@ -111,9 +111,12 @@ func ContentHasGeminiFunctionCall(content []byte) bool {
 // GeminiPartsHaveFunctionCall reports whether a parsed Gemini parts array contains any functionCall part
 // without copying or re-parsing the enclosing content raw bytes.
 func GeminiPartsHaveFunctionCall(parts ojson.Result) bool {
+	if !parts.IsArray() {
+		return false
+	}
 	hasFC := false
 	parts.ForEach(func(_, part ojson.Result) bool {
-		if part.Get("functionCall").Exists() || part.Get("function_call").Exists() {
+		if GeminiPartFunctionCall(part).IsObject() {
 			hasFC = true
 			return false
 		}
@@ -130,9 +133,12 @@ func ContentHasGeminiFunctionResponse(content []byte) bool {
 // GeminiPartsHaveFunctionResponse reports whether a parsed Gemini parts array contains any functionResponse part
 // without copying or re-parsing the enclosing content raw bytes.
 func GeminiPartsHaveFunctionResponse(parts ojson.Result) bool {
+	if !parts.IsArray() {
+		return false
+	}
 	hasFR := false
 	parts.ForEach(func(_, part ojson.Result) bool {
-		if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+		if GeminiPartFunctionResponse(part).IsObject() {
 			hasFR = true
 			return false
 		}
@@ -143,18 +149,30 @@ func GeminiPartsHaveFunctionResponse(parts ojson.Result) bool {
 
 // GeminiPartFunctionCall returns the functionCall or snake_case function_call object from a Gemini part.
 func GeminiPartFunctionCall(part ojson.Result) ojson.Result {
-	if fc := part.Get("functionCall"); fc.Exists() {
+	if !part.IsObject() {
+		return ojson.Result{}
+	}
+	if fc := part.Get("functionCall"); fc.IsObject() {
 		return fc
 	}
-	return part.Get("function_call")
+	if fc := part.Get("function_call"); fc.IsObject() {
+		return fc
+	}
+	return ojson.Result{}
 }
 
 // GeminiPartFunctionResponse returns the functionResponse or snake_case function_response object from a Gemini part.
 func GeminiPartFunctionResponse(part ojson.Result) ojson.Result {
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if !part.IsObject() {
+		return ojson.Result{}
+	}
+	if fr := part.Get("functionResponse"); fr.IsObject() {
 		return fr
 	}
-	return part.Get("function_response")
+	if fr := part.Get("function_response"); fr.IsObject() {
+		return fr
+	}
+	return ojson.Result{}
 }
 
 // NormalizeGeminiTurnRole maps a Gemini content role to "user" or "assistant",
