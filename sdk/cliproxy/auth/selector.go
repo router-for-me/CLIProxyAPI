@@ -3525,9 +3525,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 				markKeys = append(markKeys, fallbackKey)
 			}
 			s.cache.MarkCrossAccount(markKeys...)
-			if callerScope == "" {
-				s.cache.MarkSessionCrossAccountForAuth(res.AuthID, markSessionIDs...)
-			}
+			s.cache.MarkSessionCrossAccountForScopeAndAuth(callerScope, res.AuthID, markSessionIDs...)
 		}
 		return
 	}

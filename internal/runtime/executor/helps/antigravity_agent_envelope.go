@@ -31,16 +31,29 @@ type antigravityAgentSession struct {
 	// and aliasKeys are protected strictly by antigravityAgentOwnershipMu (never
 	// session.mu) and bind active-session ID ownership and alias reachability
 	// to this session's lifetime in antigravityAgentSessions.
-	activePinCount int
-	ownedIDs       map[string]struct{}
-	ownedIDOrder   []string
-	lastCascade    string
-	lastTrajectory string
-	lastRoot       string
-	lastParent     string
-	primaryKey     antigravityAgentSessionKey
-	aliasKeys      map[antigravityAgentSessionKey]struct{}
+	activePinCount     int
+	ownedIDs           map[string]struct{}
+	ownedIDOrder       []string
+	ownedPromptIDs     map[string]struct{}
+	ownedPromptIDOrder []string
+	promptRemaps       map[string]string
+	promptRemapOrder   []string
+	lastCascade        string
+	lastTrajectory     string
+	lastRoot           string
+	lastParent         string
+	lastPromptID       string
+	lastRawPromptID    string
+	primaryKey         antigravityAgentSessionKey
+	aliasKeys          map[antigravityAgentSessionKey]struct{}
 }
+
+type antigravityAgentIDKind uint8
+
+const (
+	antigravityAgentIDCascade antigravityAgentIDKind = iota
+	antigravityAgentIDPrompt
+)
 
 type antigravityAgentSessionKey struct {
 	authID, sessionID, homeScope, grantScope string
@@ -59,6 +72,7 @@ type antigravityActiveOwnerEntry struct {
 
 type antigravityAgentCascadeRemapKey struct {
 	owner      antigravityAgentOwnerScope
+	kind       antigravityAgentIDKind
 	rawCascade string
 }
 
@@ -68,6 +82,8 @@ var (
 	antigravityAgentOwnershipMu    sync.Mutex
 	antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
 	antigravityAgentIDOwners       = cache.NewBoundedLRU[string, antigravityAgentOwnerScope](8192, nil)
+	antigravityActivePromptOwners  = make(map[string]antigravityActiveOwnerEntry)
+	antigravityAgentPromptIDOwners = cache.NewBoundedLRU[string, antigravityAgentOwnerScope](8192, nil)
 	antigravityAgentCascadeRemaps  = cache.NewBoundedLRU[antigravityAgentCascadeRemapKey, string](8192, nil)
 )
 
@@ -110,17 +126,23 @@ func isCurrentAntigravitySessionIDLocked(session *antigravityAgentSession, id st
 		id == session.lastParent
 }
 
-func evictOldestNonCurrentPinnedIDLocked(session *antigravityAgentSession) bool {
-	if session == nil || len(session.ownedIDs) == 0 {
+func evictOldestNonCurrentPinnedOwnerLocked(
+	activeOwners map[string]antigravityActiveOwnerEntry,
+	ownedIDs map[string]struct{},
+	ownedIDOrder *[]string,
+	isCurrent func(string) bool,
+) bool {
+	if len(ownedIDs) == 0 {
 		return false
 	}
 	evictID := ""
 	evictIdx := -1
-	for idx, candidate := range session.ownedIDOrder {
-		if _, exists := session.ownedIDs[candidate]; !exists {
+	order := *ownedIDOrder
+	for idx, candidate := range order {
+		if _, exists := ownedIDs[candidate]; !exists {
 			continue
 		}
-		if isCurrentAntigravitySessionIDLocked(session, candidate) {
+		if isCurrent(candidate) {
 			continue
 		}
 		evictID = candidate
@@ -128,8 +150,8 @@ func evictOldestNonCurrentPinnedIDLocked(session *antigravityAgentSession) bool 
 		break
 	}
 	if evictID == "" {
-		for candidate := range session.ownedIDs {
-			if !isCurrentAntigravitySessionIDLocked(session, candidate) {
+		for candidate := range ownedIDs {
+			if !isCurrent(candidate) {
 				evictID = candidate
 				break
 			}
@@ -138,70 +160,182 @@ func evictOldestNonCurrentPinnedIDLocked(session *antigravityAgentSession) bool 
 	if evictID == "" {
 		return false
 	}
-	delete(session.ownedIDs, evictID)
+	delete(ownedIDs, evictID)
 	if evictIdx >= 0 {
-		session.ownedIDOrder = append(session.ownedIDOrder[:evictIdx], session.ownedIDOrder[evictIdx+1:]...)
+		*ownedIDOrder = append(order[:evictIdx], order[evictIdx+1:]...)
 	}
-	if entry, ok := antigravityActiveSessionOwners[evictID]; ok {
+	if entry, ok := activeOwners[evictID]; ok {
 		entry.refCount--
 		if entry.refCount <= 0 {
-			delete(antigravityActiveSessionOwners, evictID)
+			delete(activeOwners, evictID)
 		} else {
-			antigravityActiveSessionOwners[evictID] = entry
+			activeOwners[evictID] = entry
 		}
 	}
 	return true
 }
 
-func pinAntigravityActiveSessionOwnerLocked(session *antigravityAgentSession, id string, ownerScope antigravityAgentOwnerScope) {
+func pinAntigravityActiveOwnerLocked(
+	session *antigravityAgentSession,
+	activeOwners map[string]antigravityActiveOwnerEntry,
+	ownedIDs *map[string]struct{},
+	ownedIDOrder *[]string,
+	isCurrent func(string) bool,
+	id string,
+	ownerScope antigravityAgentOwnerScope,
+) {
 	if session == nil || session.activePinCount <= 0 || id == "" {
 		return
 	}
-	if session.ownedIDs != nil {
-		if _, already := session.ownedIDs[id]; already {
+	if *ownedIDs != nil {
+		if _, already := (*ownedIDs)[id]; already {
 			return
 		}
 	}
-	if existing, ok := antigravityActiveSessionOwners[id]; ok && existing.owner != ownerScope {
+	if existing, ok := activeOwners[id]; ok && existing.owner != ownerScope {
 		return
 	}
-	if len(session.ownedIDs) >= maxAntigravityPinnedIDsPerSession {
-		if !evictOldestNonCurrentPinnedIDLocked(session) {
+	if len(*ownedIDs) >= maxAntigravityPinnedIDsPerSession {
+		if !evictOldestNonCurrentPinnedOwnerLocked(activeOwners, *ownedIDs, ownedIDOrder, isCurrent) {
 			return
 		}
 	}
-	if existing, ok := antigravityActiveSessionOwners[id]; ok {
+	if existing, ok := activeOwners[id]; ok {
 		existing.refCount++
-		antigravityActiveSessionOwners[id] = existing
+		activeOwners[id] = existing
 	} else {
-		antigravityActiveSessionOwners[id] = antigravityActiveOwnerEntry{
+		activeOwners[id] = antigravityActiveOwnerEntry{
 			owner:    ownerScope,
 			refCount: 1,
 		}
 	}
-	if session.ownedIDs == nil {
-		session.ownedIDs = make(map[string]struct{}, 4)
+	if *ownedIDs == nil {
+		*ownedIDs = make(map[string]struct{}, 4)
 	}
-	session.ownedIDs[id] = struct{}{}
-	session.ownedIDOrder = append(session.ownedIDOrder, id)
+	(*ownedIDs)[id] = struct{}{}
+	*ownedIDOrder = append(*ownedIDOrder, id)
 }
 
-func releaseAntigravityActiveSessionOwnersLocked(session *antigravityAgentSession) {
-	if session == nil || len(session.ownedIDs) == 0 {
+func pinAntigravityActiveSessionOwnerLocked(session *antigravityAgentSession, id string, ownerScope antigravityAgentOwnerScope) {
+	if session == nil {
 		return
 	}
-	for id := range session.ownedIDs {
-		if entry, ok := antigravityActiveSessionOwners[id]; ok {
+	pinAntigravityActiveOwnerLocked(
+		session,
+		antigravityActiveSessionOwners,
+		&session.ownedIDs,
+		&session.ownedIDOrder,
+		func(candidate string) bool { return isCurrentAntigravitySessionIDLocked(session, candidate) },
+		id,
+		ownerScope,
+	)
+}
+
+func pinAntigravityActivePromptOwnerLocked(session *antigravityAgentSession, id string, ownerScope antigravityAgentOwnerScope) {
+	if session == nil {
+		return
+	}
+	pinAntigravityActiveOwnerLocked(
+		session,
+		antigravityActivePromptOwners,
+		&session.ownedPromptIDs,
+		&session.ownedPromptIDOrder,
+		func(candidate string) bool { return candidate != "" && candidate == session.lastPromptID },
+		id,
+		ownerScope,
+	)
+}
+
+func releaseAntigravityActiveOwnerSetLocked(
+	activeOwners map[string]antigravityActiveOwnerEntry,
+	ownedIDs *map[string]struct{},
+	ownedIDOrder *[]string,
+) {
+	if len(*ownedIDs) == 0 {
+		return
+	}
+	for id := range *ownedIDs {
+		if entry, ok := activeOwners[id]; ok {
 			entry.refCount--
 			if entry.refCount <= 0 {
-				delete(antigravityActiveSessionOwners, id)
+				delete(activeOwners, id)
 			} else {
-				antigravityActiveSessionOwners[id] = entry
+				activeOwners[id] = entry
 			}
 		}
 	}
-	session.ownedIDs = nil
-	session.ownedIDOrder = nil
+	*ownedIDs = nil
+	*ownedIDOrder = nil
+}
+
+func pinAntigravitySessionPromptRemapLocked(session *antigravityAgentSession, rawPrompt, remappedPrompt string) {
+	if session == nil || session.activePinCount <= 0 || rawPrompt == "" || remappedPrompt == "" {
+		return
+	}
+	if session.promptRemaps != nil {
+		if _, exists := session.promptRemaps[rawPrompt]; exists {
+			session.promptRemaps[rawPrompt] = remappedPrompt
+			return
+		}
+	}
+	if len(session.promptRemaps) >= maxAntigravityPinnedIDsPerSession {
+		evictRaw := ""
+		evictIdx := -1
+		for idx, candidate := range session.promptRemapOrder {
+			if _, exists := session.promptRemaps[candidate]; !exists {
+				continue
+			}
+			if candidate == session.lastRawPromptID {
+				continue
+			}
+			evictRaw = candidate
+			evictIdx = idx
+			break
+		}
+		if evictRaw == "" {
+			for candidate := range session.promptRemaps {
+				if candidate != session.lastRawPromptID {
+					evictRaw = candidate
+					break
+				}
+			}
+		}
+		if evictRaw == "" {
+			return
+		}
+		delete(session.promptRemaps, evictRaw)
+		if evictIdx >= 0 {
+			session.promptRemapOrder = append(session.promptRemapOrder[:evictIdx], session.promptRemapOrder[evictIdx+1:]...)
+		}
+	}
+	if session.promptRemaps == nil {
+		session.promptRemaps = make(map[string]string, 4)
+	}
+	session.promptRemaps[rawPrompt] = remappedPrompt
+	session.promptRemapOrder = append(session.promptRemapOrder, rawPrompt)
+}
+
+func releaseAntigravityActiveSessionOwnersLocked(session *antigravityAgentSession) {
+	if session == nil {
+		return
+	}
+	releaseAntigravityActiveOwnerSetLocked(antigravityActiveSessionOwners, &session.ownedIDs, &session.ownedIDOrder)
+	releaseAntigravityActiveOwnerSetLocked(antigravityActivePromptOwners, &session.ownedPromptIDs, &session.ownedPromptIDOrder)
+	session.promptRemaps = nil
+	session.promptRemapOrder = nil
+}
+
+func deriveAntigravityScopedUUID(owner antigravityAgentOwnerScope, kind antigravityAgentIDKind, rawID string, salt int) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "antigravity-remap\x00%d\x00%s\x00%s\x00%s\x00%d\x00%s\x00%d",
+		kind, owner.authID, owner.homeScope, owner.grantScope, owner.epoch, rawID, salt)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var u uuid.UUID
+	copy(u[:], sum[:16])
+	u[6] = (u[6] & 0x0f) | 0x50
+	u[8] = (u[8] & 0x3f) | 0x80
+	return u.String()
 }
 
 func releaseAntigravityAgentSessionAliasesLocked(session *antigravityAgentSession) {
@@ -543,10 +677,15 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	rawIncomingRoot := doc.Get("request.labels.root_cascade_id").String()
 	rawIncomingParent := doc.Get("request.labels.parent_cascade_id").String()
 	rawIncomingTrajectory := doc.Get("request.labels.trajectory_id").String()
+	rawIncomingPromptID := doc.Get("request.labels.prompt_id").String()
+	if strings.TrimSpace(rawIncomingPromptID) == "" {
+		rawIncomingPromptID = doc.Get("labels.prompt_id").String()
+	}
 	incomingCascade := strings.ReplaceAll(strings.TrimSpace(rawIncomingCascade), ":", "-")
 	incomingRoot := strings.ReplaceAll(strings.TrimSpace(rawIncomingRoot), ":", "-")
 	incomingParent := strings.ReplaceAll(strings.TrimSpace(rawIncomingParent), ":", "-")
 	incomingTrajectory := strings.ReplaceAll(strings.TrimSpace(rawIncomingTrajectory), ":", "-")
+	incomingPromptID := strings.ReplaceAll(strings.TrimSpace(rawIncomingPromptID), ":", "-")
 
 	incomingIDs := make([]string, 0, 4)
 	appendUniqueID := func(id string) {
@@ -578,11 +717,13 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		effectiveTrajectory    string
 		effectiveRoot          string
 		effectiveParent        string
+		effectivePromptID      string
 		stamp                  int64
 		usedClaude             bool
 		usedClaudeConservative bool
 		usedNonGemini          bool
 		idOwnerConflict        bool
+		promptOwnerConflict    bool
 	)
 
 	// Perform session lookup, provenance latching, ownership verification,
@@ -592,7 +733,10 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	// antigravityAgentOwnershipMu (strict lock order: antigravityAgentOwnershipMu ->
 	// session.mu). Keepalive pings remain strictly read-only.
 	antigravityAgentOwnershipMu.Lock()
-	var session *antigravityAgentSession
+	var (
+		session       *antigravityAgentSession
+		activeSession *antigravityAgentSession
+	)
 	if isKeepalive {
 		stamp = time.Now().UnixMilli()
 		existingSession, ok := antigravityAgentSessions.Peek(key)
@@ -600,6 +744,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			existingSession, ok = antigravityAgentSessionAliases.Peek(key)
 		}
 		if ok && existingSession != nil {
+			activeSession = existingSession
 			existingSession.mu.Lock()
 			cascade = existingSession.cascade
 			trajectory = existingSession.trajectory
@@ -658,26 +803,72 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		usedClaude = session.usedClaude
 		usedClaudeConservative = session.usedClaudeConservative
 		usedNonGemini = session.usedNonGeminiModel
+		activeSession = session
 	}
 
 	effectiveCascade = cascade
 	effectiveTrajectory = trajectory
 
+	lookupOwnerLocked := func(
+		activeOwners map[string]antigravityActiveOwnerEntry,
+		idOwners *cache.BoundedLRU[string, antigravityAgentOwnerScope],
+		id string,
+	) (antigravityAgentOwnerScope, bool) {
+		if active, okActive := activeOwners[id]; okActive {
+			return active.owner, true
+		}
+		if isKeepalive {
+			return idOwners.Peek(id)
+		}
+		return idOwners.Get(id)
+	}
+	// Read-only foreign-ownership check used before emitting any cached or
+	// deterministically derived prompt_id so keepalive stays read-only and
+	// never collides with a prompt_id claimed by another credential.
+	isForeignPromptOwnerLocked := func(candidate string) bool {
+		if !hasCredIdentity || candidate == "" {
+			return false
+		}
+		if active, okActive := antigravityActivePromptOwners[candidate]; okActive {
+			return active.owner != ownerScope
+		}
+		if owner, okLRU := antigravityAgentPromptIDOwners.Peek(candidate); okLRU {
+			return owner != ownerScope
+		}
+		return false
+	}
+	lookupExistingPromptRemapLocked := func(rawID string) (string, bool) {
+		if rawID == "" {
+			return "", false
+		}
+		if activeSession != nil && activeSession.promptRemaps != nil {
+			if mapped, ok := activeSession.promptRemaps[rawID]; ok && mapped != "" && mapped != rawID {
+				return mapped, true
+			}
+		}
+		remapKey := antigravityAgentCascadeRemapKey{
+			owner:      ownerScope,
+			kind:       antigravityAgentIDPrompt,
+			rawCascade: rawID,
+		}
+		var mapped string
+		var ok bool
+		if isKeepalive {
+			mapped, ok = antigravityAgentCascadeRemaps.Peek(remapKey)
+		} else {
+			mapped, ok = antigravityAgentCascadeRemaps.Get(remapKey)
+		}
+		if ok && mapped != "" && mapped != rawID {
+			return mapped, true
+		}
+		return "", false
+	}
+
 	if hasCredIdentity {
 		hasForeignOwner := false
 		ownedBySelf := false
 		for _, id := range incomingIDs {
-			var owner antigravityAgentOwnerScope
-			var ok bool
-			if active, okActive := antigravityActiveSessionOwners[id]; okActive {
-				owner = active.owner
-				ok = true
-			} else if isKeepalive {
-				owner, ok = antigravityAgentIDOwners.Peek(id)
-			} else {
-				owner, ok = antigravityAgentIDOwners.Get(id)
-			}
-			if ok {
+			if owner, ok := lookupOwnerLocked(antigravityActiveSessionOwners, antigravityAgentIDOwners, id); ok {
 				if owner != ownerScope {
 					hasForeignOwner = true
 				} else {
@@ -691,35 +882,90 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		// Preserve Account A's own cascade when returning A->B->A even if forceFailover
 		// is set; only remap foreign or unowned IDs during failover.
 		idOwnerConflict = hasForeignOwner || (forceFailover && !ownedBySelf)
+
+		promptHasForeignOwner := false
+		promptOwnedBySelf := false
+		promptHasExistingRemap := false
+		if incomingPromptID != "" {
+			if activeSession != nil && activeSession.promptRemaps != nil {
+				if mapped, ok := activeSession.promptRemaps[incomingPromptID]; ok && mapped != "" && mapped != incomingPromptID {
+					promptHasExistingRemap = true
+				}
+			}
+			if owner, ok := lookupOwnerLocked(antigravityActivePromptOwners, antigravityAgentPromptIDOwners, incomingPromptID); ok {
+				if owner != ownerScope {
+					promptHasForeignOwner = true
+				} else {
+					promptOwnedBySelf = true
+				}
+			}
+			if !promptHasExistingRemap && !promptHasForeignOwner && !promptOwnedBySelf {
+				if _, okRemap := lookupExistingPromptRemapLocked(incomingPromptID); okRemap {
+					promptHasExistingRemap = true
+				}
+			}
+		}
+		promptOwnerConflict = promptHasForeignOwner || promptHasExistingRemap || (idOwnerConflict && !promptOwnedBySelf)
 	}
 
-	remapCascadeLocked := func(rawID string, avoid ...string) string {
+	conflictsWithAvoid := func(candidate, rawID string, avoid []string) bool {
+		if candidate == "" || candidate == rawID {
+			return true
+		}
+		for _, bad := range avoid {
+			if bad != "" && candidate == bad {
+				return true
+			}
+		}
+		return false
+	}
+
+	remapScopedIDLocked := func(kind antigravityAgentIDKind, rawID string, avoid ...string) string {
 		if rawID == "" {
 			return ""
 		}
-		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScope, rawCascade: rawID}
+		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScope, kind: kind, rawCascade: rawID}
+		if kind == antigravityAgentIDPrompt {
+			if remapped, ok := lookupExistingPromptRemapLocked(rawID); ok &&
+				!conflictsWithAvoid(remapped, rawID, avoid) &&
+				!isForeignPromptOwnerLocked(remapped) {
+				if !isKeepalive {
+					antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
+						return remapped
+					})
+				}
+				return remapped
+			}
+			if !isKeepalive {
+				antigravityAgentCascadeRemaps.Delete(remapKey)
+			}
+			for salt := 0; ; salt++ {
+				candidate := deriveAntigravityScopedUUID(ownerScope, kind, rawID, salt)
+				if !conflictsWithAvoid(candidate, rawID, avoid) && !isForeignPromptOwnerLocked(candidate) {
+					if !isKeepalive {
+						antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
+							return candidate
+						})
+					}
+					return candidate
+				}
+			}
+		}
 		if isKeepalive {
-			if remapped, ok := antigravityAgentCascadeRemaps.Peek(remapKey); ok && remapped != "" && remapped != rawID {
+			if remapped, ok := antigravityAgentCascadeRemaps.Peek(remapKey); ok && !conflictsWithAvoid(remapped, rawID, avoid) {
 				return remapped
 			}
 			return ""
 		}
-		if remapped, ok := antigravityAgentCascadeRemaps.Get(remapKey); ok && remapped != "" && remapped != rawID {
-			return remapped
+		if remapped, ok := antigravityAgentCascadeRemaps.Get(remapKey); ok {
+			if !conflictsWithAvoid(remapped, rawID, avoid) {
+				return remapped
+			}
+			antigravityAgentCascadeRemaps.Delete(remapKey)
 		}
 		for {
 			candidate := uuid.NewString()
-			if candidate == rawID {
-				continue
-			}
-			conflict := false
-			for _, bad := range avoid {
-				if bad != "" && candidate == bad {
-					conflict = true
-					break
-				}
-			}
-			if !conflict {
+			if !conflictsWithAvoid(candidate, rawID, avoid) {
 				antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
 					return candidate
 				})
@@ -730,7 +976,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 
 	if idOwnerConflict {
 		if incomingCascade != "" {
-			if mapped := remapCascadeLocked(incomingCascade); mapped != "" {
+			if mapped := remapScopedIDLocked(antigravityAgentIDCascade, incomingCascade); mapped != "" {
 				effectiveCascade = mapped
 			} else if effectiveCascade == incomingCascade {
 				effectiveCascade = uuid.NewString()
@@ -738,7 +984,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		}
 		effectiveRoot = effectiveCascade
 		if incomingRoot != "" && incomingRoot != incomingCascade {
-			if mapped := remapCascadeLocked(incomingRoot, effectiveCascade); mapped != "" {
+			if mapped := remapScopedIDLocked(antigravityAgentIDCascade, incomingRoot, effectiveCascade); mapped != "" {
 				effectiveRoot = mapped
 			} else {
 				for {
@@ -757,7 +1003,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			case incomingRoot:
 				effectiveParent = effectiveRoot
 			default:
-				if mapped := remapCascadeLocked(incomingParent, effectiveCascade); mapped != "" {
+				if mapped := remapScopedIDLocked(antigravityAgentIDCascade, incomingParent, effectiveCascade); mapped != "" {
 					effectiveParent = mapped
 				} else {
 					for {
@@ -793,18 +1039,27 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		}
 	}
 
+	currentRoot := effectiveRoot
+	if currentRoot == "" {
+		currentRoot = incomingRoot
+	}
+	if currentRoot == "" {
+		currentRoot = effectiveCascade
+	}
+	currentParent := effectiveParent
+	if currentParent == "" && !idOwnerConflict {
+		currentParent = incomingParent
+	}
+
+	if incomingPromptID != "" {
+		if promptOwnerConflict {
+			effectivePromptID = remapScopedIDLocked(antigravityAgentIDPrompt, incomingPromptID, effectiveCascade, currentRoot, currentParent, effectiveTrajectory)
+		} else {
+			effectivePromptID = incomingPromptID
+		}
+	}
+
 	if !isKeepalive {
-		currentRoot := effectiveRoot
-		if currentRoot == "" {
-			currentRoot = incomingRoot
-		}
-		if currentRoot == "" {
-			currentRoot = effectiveCascade
-		}
-		currentParent := effectiveParent
-		if currentParent == "" && !idOwnerConflict {
-			currentParent = incomingParent
-		}
 		if session != nil {
 			session.cascade = effectiveCascade
 			session.trajectory = effectiveTrajectory
@@ -813,6 +1068,11 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			session.lastTrajectory = effectiveTrajectory
 			session.lastRoot = currentRoot
 			session.lastParent = currentParent
+			session.lastPromptID = effectivePromptID
+			if promptOwnerConflict && incomingPromptID != "" && effectivePromptID != "" {
+				pinAntigravitySessionPromptRemapLocked(session, incomingPromptID, effectivePromptID)
+				session.lastRawPromptID = incomingPromptID
+			}
 		}
 		if hasCredIdentity {
 			claimOwnerLocked := func(id string) {
@@ -823,6 +1083,15 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 					return ownerScope
 				})
 				pinAntigravityActiveSessionOwnerLocked(session, id, ownerScope)
+			}
+			claimPromptOwnerLocked := func(id string) {
+				if id == "" {
+					return
+				}
+				antigravityAgentPromptIDOwners.GetOrAdd(id, func() antigravityAgentOwnerScope {
+					return ownerScope
+				})
+				pinAntigravityActivePromptOwnerLocked(session, id, ownerScope)
 			}
 			// Claim both accepted incoming IDs and all final emitted IDs (including
 			// proxy-generated and remapped UUIDs) so another account can never reuse
@@ -836,6 +1105,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			claimOwnerLocked(effectiveTrajectory)
 			claimOwnerLocked(currentRoot)
 			claimOwnerLocked(currentParent)
+			claimPromptOwnerLocked(effectivePromptID)
 
 			// Bind verified FNV-1a sessionId alias keys to this session so a later
 			// turn carrying only request.sessionId == HashAntigravitySessionID(C)
@@ -903,6 +1173,22 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		}
 		if strings.TrimSpace(doc.Get("requestId").String()) == "" {
 			_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/%d", reqTypePrefix, effectiveCascade, stamp, effectiveTrajectory, lastStep+1))
+		}
+	}
+	if promptOwnerConflict {
+		if effectivePromptID != "" {
+			_ = doc.Set("request.labels.prompt_id", effectivePromptID)
+		}
+	} else if idOwnerConflict && effectivePromptID != "" && strings.TrimSpace(doc.Get("request.labels.prompt_id").String()) == "" {
+		_ = doc.Set("request.labels.prompt_id", effectivePromptID)
+	}
+	if idOwnerConflict || promptOwnerConflict {
+		if doc.Get("labels.prompt_id").Exists() {
+			_ = doc.Delete("labels.prompt_id")
+		}
+		_ = doc.Delete("request.labels." + ojson.Escape("X-Aicode-Prompt-Id"))
+		if doc.Get("labels." + ojson.Escape("X-Aicode-Prompt-Id")).Exists() {
+			_ = doc.Delete("labels." + ojson.Escape("X-Aicode-Prompt-Id"))
 		}
 	}
 
