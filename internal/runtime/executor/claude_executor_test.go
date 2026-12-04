@@ -4598,7 +4598,7 @@ func TestInjectClaudeCodeCurrentDateIsIdempotentAndAlignsFirstUserCache(t *testi
 	if content[0].Get("cache_control").Exists() {
 		t.Fatalf("currentDate block must not contain cache_control: %s", content[0].Raw)
 	}
-	assertEphemeralUserTextBlock(t, content[1], "hello", "")
+	assertEphemeralUserTextBlock(t, content[1], "hello", "1h")
 }
 
 func TestClaudeCallerCurrentDateSeedsOnlyFirstAnchor(t *testing.T) {
@@ -4745,7 +4745,7 @@ func TestInjectClaudeCodeCurrentDatePrecedesExistingReminder(t *testing.T) {
 	if got := content[1].Get("text").String(); got != reminder {
 		t.Fatalf("content[1].text = %q, want standalone reminder", got)
 	}
-	assertEphemeralUserTextBlock(t, content[2], "continue", "")
+	assertEphemeralUserTextBlock(t, content[2], "continue", "1h")
 }
 
 func TestInjectClaudeCodeCurrentDateFollowsLeadingToolResults(t *testing.T) {
@@ -4918,7 +4918,11 @@ func TestCheckSystemInstructionsWithMode_LegacyModelKeepsSystemBlocksSeparate(t 
 		if got := block.Get("text").String(); got != claudeCallerSystemReminder(want) {
 			t.Fatalf("content[%d].text = %q, want separate caller reminder %q", idx+1, got, want)
 		}
-		if block.Get("cache_control").Exists() {
+		if idx == 0 {
+			if got := block.Get("cache_control.ttl").String(); got != "1h" {
+				t.Fatalf("content[1] caller reminder cache_control.ttl = %q, want explicit 1h preserved: %s", got, block.Raw)
+			}
+		} else if block.Get("cache_control").Exists() {
 			t.Fatalf("content[%d] caller reminder unexpectedly has cache_control: %s", idx+1, block.Raw)
 		}
 	}
@@ -4996,7 +5000,7 @@ func TestCheckSystemInstructionsWithMode_ArraySystemKeepsBlocksAsSeparateMessage
 	}
 	assertClaudeCodeCurrentDateBlock(t, content[0])
 	assertEphemeralUserTextBlock(t, content[1], "hi", "")
-	assertClaudeMidConversationSystemMessage(t, out, 1, "first guidance", "")
+	assertClaudeMidConversationSystemMessage(t, out, 1, "first guidance", "1h")
 	assertClaudeMidConversationSystemMessage(t, out, 2, "second guidance", "")
 }
 
