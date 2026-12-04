@@ -7779,6 +7779,20 @@ func TestResponsesWebsocketWriterCloseInterruptsBlockedPing(t *testing.T) {
 				return errClose
 			},
 		},
+		{
+			name: "closeWithPayloadAndCloseFrame",
+			close: func(w *responsesWebsocketWriter) error {
+				_, errClose := w.closeWithPayloadAndCloseFrame([]byte(`{"type":"error","status":502}`), websocket.CloseTryAgainLater, "overloaded")
+				return errClose
+			},
+		},
+		{
+			name: "closeWithCloseFrame",
+			close: func(w *responsesWebsocketWriter) error {
+				_, errClose := w.closeWithCloseFrame(websocket.CloseTryAgainLater, "overloaded")
+				return errClose
+			},
+		},
 	}
 
 	for _, tc := range cases {

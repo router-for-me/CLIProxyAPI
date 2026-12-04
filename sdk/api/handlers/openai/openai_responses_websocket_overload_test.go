@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -847,5 +848,167 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	var closeErr *websocket.CloseError
 	if !errors.As(errCloseFrame, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
 		t.Fatalf("expected CloseTryAgainLater (1013) close frame after concurrent disconnect race, got extra=%s err=%v", extra, errCloseFrame)
+	}
+}
+
+func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
+	createdPayload := []byte(`{"type":"response.created","response":{"id":"resp-active-write-1","status":"in_progress","output":[]}}`)
+
+	cases := []struct {
+		name           string
+		wantErrorFrame bool
+		closeFn        func(w *responsesWebsocketWriter) (bool, error)
+	}{
+		{
+			name:           "closeWithPayloadAndCloseFrame",
+			wantErrorFrame: true,
+			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
+				return w.closeWithPayloadAndCloseFrame([]byte(issue8663OverloadWSFrame), websocket.CloseTryAgainLater, "overloaded")
+			},
+		},
+		{
+			name:           "closeWithCloseFrame",
+			wantErrorFrame: false,
+			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
+				return w.closeWithCloseFrame(websocket.CloseTryAgainLater, "server is overloaded")
+			},
+		},
+		{
+			name:           "closeForUpstreamDisconnect",
+			wantErrorFrame: true,
+			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
+				disconnectErr := issue8663StatusError{
+					status: http.StatusBadGateway,
+					msg:    issue8663OverloadBody,
+				}
+				timeline := newInMemoryWebsocketTimelineLog()
+				closed := w.closeForUpstreamDisconnect(disconnectErr, timeline)
+				if !closed {
+					return false, errors.New("closeForUpstreamDisconnect returned false")
+				}
+				if !strings.Contains(timeline.String(), "server_is_overloaded") {
+					return false, fmt.Errorf("timeline missing overload payload: %s", timeline.String())
+				}
+				return true, nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			serverErrCh := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, errUpgrade := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+				if errUpgrade != nil {
+					serverErrCh <- errUpgrade
+					return
+				}
+				writer := newResponsesWebsocketWriter(conn)
+
+				// Simulate an in-flight writeResponsesWebsocketPayload holding writeMu.
+				writer.writeMu.Lock()
+				if errWrite := conn.WriteMessage(websocket.TextMessage, createdPayload); errWrite != nil {
+					writer.writeMu.Unlock()
+					serverErrCh <- errWrite
+					return
+				}
+
+				type closeResult struct {
+					wrote bool
+					err   error
+				}
+				closeDone := make(chan closeResult, 1)
+				go func() {
+					wrote, errClose := tc.closeFn(writer)
+					closeDone <- closeResult{wrote: wrote, err: errClose}
+				}()
+
+				deadline := time.Now().Add(time.Second)
+				for !writer.closing.Load() && time.Now().Before(deadline) {
+					runtime.Gosched()
+				}
+				if !writer.closing.Load() {
+					writer.writeMu.Unlock()
+					serverErrCh <- errors.New("terminal close did not claim closing state")
+					return
+				}
+
+				// Ensure the terminal closer waits while writeMu is held instead of returning early.
+				select {
+				case res := <-closeDone:
+					writer.writeMu.Unlock()
+					serverErrCh <- fmt.Errorf("terminal close returned early while writeMu held: wrote=%t err=%v", res.wrote, res.err)
+					return
+				case <-time.After(25 * time.Millisecond):
+				}
+
+				writer.writeMu.Unlock()
+				res := <-closeDone
+				if !res.wrote || res.err != nil {
+					serverErrCh <- fmt.Errorf("terminal close after writeMu unlock failed: wrote=%t err=%v", res.wrote, res.err)
+					return
+				}
+				serverErrCh <- nil
+			}))
+			defer server.Close()
+
+			wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+			conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+			if resp != nil && resp.Body != nil {
+				defer func() {
+					if errClose := resp.Body.Close(); errClose != nil {
+						t.Logf("close handshake response body: %v", errClose)
+					}
+				}()
+			}
+			if errDial != nil {
+				t.Fatalf("dial websocket: %v", errDial)
+			}
+			defer func() {
+				if errClose := conn.Close(); errClose != nil {
+					t.Logf("close client websocket: %v", errClose)
+				}
+			}()
+
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, firstFrame, errFirst := conn.ReadMessage()
+			if errFirst != nil {
+				t.Fatalf("read response.created: %v", errFirst)
+			}
+			if got := ojson.GetBytesNoCopy(firstFrame, "type").String(); got != "response.created" {
+				t.Fatalf("first frame type = %q, want response.created", got)
+			}
+
+			if tc.wantErrorFrame {
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				msgType, errFrame, errRead := conn.ReadMessage()
+				if errRead != nil {
+					t.Fatalf("expected overload JSON error frame after response.created, got: %v", errRead)
+				}
+				if msgType != websocket.TextMessage {
+					t.Fatalf("msgType = %d, want TextMessage (%d)", msgType, websocket.TextMessage)
+				}
+				if got := ojson.GetBytesNoCopy(errFrame, "type").String(); got != wsEventTypeError {
+					t.Fatalf("error frame type = %q, want %q; frame=%s", got, wsEventTypeError, errFrame)
+				}
+				if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
+					t.Fatalf("error frame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
+				}
+				if got := extractRetryAfterHeader(errFrame); got != "347" {
+					t.Fatalf("error frame Retry-After = %q, want 347; frame=%s", got, errFrame)
+				}
+			}
+
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, extra, errCloseFrame := conn.ReadMessage()
+			var closeErr *websocket.CloseError
+			if !errors.As(errCloseFrame, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+				t.Fatalf("expected CloseTryAgainLater (1013) close frame, got extra=%s err=%v", extra, errCloseFrame)
+			}
+
+			if errServer := <-serverErrCh; errServer != nil {
+				t.Fatalf("server error: %v", errServer)
+			}
+		})
 	}
 }
