@@ -589,3 +589,93 @@ func TestAntigravityRequestCredentialScopeSetAndMetadataBackfill(t *testing.T) {
 		assertRejected503(t, verify(t, anonymousBefore, anonymousAfter))
 	})
 }
+
+func TestHasAntigravityBoundRequestMaterialRejectsNonStrings(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "thoughtSignature_false", payload: `{"contents":[{"parts":[{"thoughtSignature":false}]}]}`},
+		{name: "thoughtSignature_true", payload: `{"contents":[{"parts":[{"thoughtSignature":true}]}]}`},
+		{name: "thought_signature_number", payload: `{"contents":[{"parts":[{"thought_signature":0}]}]}`},
+		{name: "signature_object", payload: `{"messages":[{"content":[{"signature":{}}]}]}`},
+		{name: "encrypted_content_array", payload: `{"input":[{"reasoning":{"encrypted_content":[]}}]}`},
+		{name: "continuationToken_number", payload: `{"request":{"continuationToken":0}}`},
+		{name: "continuation_token_bool", payload: `{"continuation_token":false}`},
+		{name: "signature_null", payload: `{"contents":[{"parts":[{"thoughtSignature":null}]}]}`},
+	}
+
+	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
+	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); err != nil {
+				t.Fatalf("non-string field unexpectedly blocked ordinary failover: %v", err)
+			}
+		})
+	}
+
+	mixedPayload := []byte(`{"contents":[{"parts":[{"thoughtSignature":false,"signature":"real-bound-sig"}]}]}`)
+	if !hasAntigravityBoundRequestMaterial(mixedPayload) {
+		t.Fatal("expected valid string signature beside non-string thoughtSignature to remain bound")
+	}
+}
+
+func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testing.T) {
+	boundCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "aicode_direct_thoughtSignature", payload: `{"aicode":{"thoughtSignature":"bound-aicode-sig"}}`},
+		{name: "aicode_nested_contents_sig", payload: `{"aicode":{"contents":[{"parts":[{"thoughtSignature":"bound-aicode-content-sig"}]}]}}`},
+		{name: "request_aicode_continuation", payload: `{"request":{"aicode":{"continuationToken":"aicode-cont-tok"}}}`},
+		{name: "toolCall_thoughtSignature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","thoughtSignature":"bound-toolcall-sig"}}]}]}`},
+		{name: "tool_call_thought_signature", payload: `{"contents":[{"role":"model","parts":[{"tool_call":{"thought_signature":"bound-tool-call-sig"}}]}]}`},
+		{name: "toolResponse_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","signature":"bound-toolresp-sig"}}]}]}`},
+		{name: "tool_response_extra_content_sig", payload: `{"contents":[{"role":"model","parts":[{"tool_response":{"extra_content":{"google":{"thought_signature":"bound-tool-resp-ec-sig"}}}}]}]}`},
+	}
+
+	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
+	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+
+	for _, tc := range boundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = false, want true", tc.payload)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
+				t.Fatalf("bound container did not block cross-account failover: %v", err)
+			}
+		})
+	}
+
+	unboundCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "aicode_ordinary_metadata", payload: `{"aicode":{"experience":"antigravity","enabledCredits":["GOOGLE_ONE_AI"],"files":[{"signature":"source-code"}]}}`},
+		{name: "toolCall_args_signature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"signature":"ordinary tool arg"}}}]}]}`},
+		{name: "toolResponse_response_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"signature":"ordinary tool output"}}}]}]}`},
+		{name: "toolCall_bypass_sentinel", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"thoughtSignature":"skip_thought_signature_validator"}}]}]}`},
+	}
+
+	for _, tc := range unboundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+		})
+	}
+}
