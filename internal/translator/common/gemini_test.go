@@ -8,6 +8,226 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
+func TestHasAntigravityResponsePayload(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		// Non-terminal / unspecified finish reasons must not count as real output.
+		{
+			name:    "camel finishReason FINISH_REASON_UNSPECIFIED",
+			payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "snake finish_reason FINISH_REASON_UNSPECIFIED",
+			payload: `{"response":{"candidates":[{"finish_reason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "camel finishReason zero string",
+			payload: `{"response":{"candidates":[{"finishReason":"0"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "snake finish_reason zero string",
+			payload: `{"candidates":[{"finish_reason":" 0 "}]}`,
+			want:    false,
+		},
+		{
+			name:    "numeric finishReason zero",
+			payload: `{"response":{"candidates":[{"finishReason":0}]}}`,
+			want:    false,
+		},
+		{
+			name:    "camel finishReason CONTINUATION",
+			payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "snake finish_reason continuation lowercase",
+			payload: `{"response":{"candidates":[{"finish_reason":"continuation"}]}}`,
+			want:    false,
+		},
+		{
+			name:    "null and non-scalar finishReason",
+			payload: `{"response":{"candidates":[{"finishReason":null,"finish_reason":false}]}}`,
+			want:    false,
+		},
+		{
+			name:    "camel non-scalar finishReason boolean",
+			payload: `{"response":{"candidates":[{"finishReason":false}]}}`,
+			want:    false,
+		},
+		// Terminal finish reasons in camelCase and snake_case count as output.
+		{
+			name:    "camel finishReason STOP",
+			payload: `{"response":{"candidates":[{"finishReason":"STOP"}]}}`,
+			want:    true,
+		},
+		{
+			name:    "snake finish_reason STOP wrapped",
+			payload: `{"response":{"candidates":[{"finish_reason":"STOP"}]}}`,
+			want:    true,
+		},
+		{
+			name:    "snake finish_reason MAX_TOKENS unwrapped",
+			payload: `{"candidates":[{"finish_reason":"MAX_TOKENS"}]}`,
+			want:    true,
+		},
+		{
+			name:    "unspecified camel finishReason does not shadow terminal snake finish_reason",
+			payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","finish_reason":"STOP"}]}}`,
+			want:    true,
+		},
+		// Grounding metadata in camelCase and snake_case.
+		{
+			name:    "camel groundingMetadata groundingChunks",
+			payload: `{"response":{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"source"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "snake grounding_metadata grounding_chunks wrapped",
+			payload: `{"response":{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "snake grounding_metadata grounding_chunks unwrapped",
+			payload: `{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "null groundingMetadata does not shadow snake grounding_metadata",
+			payload: `{"response":{"candidates":[{"groundingMetadata":null,"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "empty snake grounding_chunks",
+			payload: `{"response":{"candidates":[{"grounding_metadata":{"grounding_chunks":[]}}]}}`,
+			want:    false,
+		},
+		// Usage metadata in camelCase and snake_case.
+		{
+			name:    "snake response.usage_metadata candidates_token_count",
+			payload: `{"response":{"usage_metadata":{"prompt_token_count":100,"candidates_token_count":3}}}`,
+			want:    true,
+		},
+		{
+			name:    "snake top-level usage_metadata thoughts_token_count",
+			payload: `{"usage_metadata":{"prompt_token_count":100,"thoughts_token_count":2}}`,
+			want:    true,
+		},
+		{
+			name:    "snake usage_metadata prompt tokens only",
+			payload: `{"response":{"usage_metadata":{"prompt_token_count":100,"candidates_token_count":0,"thoughts_token_count":0}}}`,
+			want:    false,
+		},
+		{
+			name:    "null usageMetadata does not shadow snake usage_metadata",
+			payload: `{"response":{"usageMetadata":null,"usage_metadata":{"candidates_token_count":1}}}`,
+			want:    true,
+		},
+		// Structured part fields must require JSON object rather than Exists().
+		{
+			name:    "empty part with null functionCall",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"text":"","functionCall":null}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "empty part with null function_call",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"text":"","function_call":null}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "empty part with null fileData and file_data",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"fileData":null,"file_data":null}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "empty part with null executableCode and executable_code",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"executableCode":null,"executable_code":null}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "empty part with null codeExecutionResult and code_execution_result",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"codeExecutionResult":null,"code_execution_result":null}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "empty part with non-object scalar structured fields",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"functionCall":"invalid","fileData":false,"executableCode":[],"codeExecutionResult":123}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "part with object functionCall",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object function_call",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"function_call":{"name":"read"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object fileData",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"fileData":{"fileUri":"gs://bucket/a"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object file_data",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"file_data":{"file_uri":"gs://bucket/a"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object executableCode",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"executableCode":{"code":"print(1)"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object executable_code",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"executable_code":{"code":"print(1)"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object codeExecutionResult",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"codeExecutionResult":{"outcome":"OUTCOME_OK"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with object code_execution_result",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"code_execution_result":{"outcome":"OUTCOME_OK"}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with null inlineData",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"inlineData":null,"inline_data":null}]}}]}}`,
+			want:    false,
+		},
+		{
+			name:    "part with visible snake inline_data",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"inline_data":{"mime_type":"image/png","data":"AA=="}}]}}]}}`,
+			want:    true,
+		},
+		{
+			name:    "part with thought snake inline_data",
+			payload: `{"response":{"candidates":[{"content":{"parts":[{"thought":true,"inline_data":{"mime_type":"image/png","data":"AA=="}}]}}]}}`,
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if !ojson.ValidBytes([]byte(tt.payload)) {
+				t.Fatalf("test fixture is not valid JSON: %s", tt.payload)
+			}
+			if got := HasAntigravityResponsePayload([]byte(tt.payload)); got != tt.want {
+				t.Fatalf("HasAntigravityResponsePayload(%s) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMergeAdjacentGeminiContents(t *testing.T) {
 	t.Run("empty and single item", func(t *testing.T) {
 		if got := MergeAdjacentGeminiContents(nil); len(got) != 0 {

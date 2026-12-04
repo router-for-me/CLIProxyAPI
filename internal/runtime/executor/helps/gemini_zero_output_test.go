@@ -101,6 +101,12 @@ func TestInspectGeminiZeroOutputPayload(t *testing.T) {
 			wantUsage:            false,
 		},
 		{
+			name:                 "antigravity snake_case grounding_metadata grounding_chunks counts as visible output",
+			payload:              `{"response":{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}}`,
+			allowResponseWrapper: true,
+			wantVisible:          true,
+		},
+		{
 			name:                 "antigravity snake_case finish_reason CONTINUATION is recognized",
 			payload:              `{"response":{"candidates":[{"finish_reason":"CONTINUATION","continuation_token":"tok-1"}],"usageMetadata":{"promptTokenCount":120,"totalTokenCount":120}}}`,
 			allowResponseWrapper: true,
@@ -324,6 +330,56 @@ func TestGeminiZeroOutputStreamGuard_EarlyUsageZeroOutputEOF(t *testing.T) {
 					t.Fatalf("Finalize() = (%d, %v), want (0, Emit)", len(finFlush), finAction)
 				}
 			})
+		}
+	})
+}
+
+func TestGeminiZeroOutputStreamGuard_SnakeGroundingAndOutputTokens(t *testing.T) {
+	t.Run("snake_case grounding chunks emit immediately and succeed on EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		frame := []byte(`{"response":{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}}`)
+		flush, action, _ := guard.Observe(frame)
+		if action != GeminiZeroOutputEmit || len(flush) != 0 {
+			t.Fatalf("Observe() = (%d, %v), want (0, Emit)", len(flush), action)
+		}
+		guard.MarkEmitted()
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputEmit || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, Emit)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("snake_case usage_metadata with candidates_token_count flushes on clean EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		frame := []byte(`{"response":{"usage_metadata":{"candidates_token_count":1}}}`)
+		if flush, action, _ := guard.Observe(frame); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("Observe() = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		finFlush, finAction, _ := guard.Finalize()
+		if finAction != GeminiZeroOutputEmit || len(finFlush) != 1 {
+			t.Fatalf("Finalize() = (%d, %v), want (1, Emit)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("snake_case usage_metadata with prompt tokens only fails on EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		frame := []byte(`{"response":{"usage_metadata":{"prompt_token_count":120,"candidates_token_count":0,"thoughts_token_count":0}}}`)
+		if flush, action, _ := guard.Observe(frame); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("Observe() = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputFailNow || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, FailNow)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("preliminary output tokens followed by abnormal finish still fails without early emit", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		first := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]}}],"usage_metadata":{"prompt_token_count":100,"thoughts_token_count":20}}}`)
+		if flush, action, _ := guard.Observe(first); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("first Observe() = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		abnormal := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usage_metadata":{"prompt_token_count":100,"thoughts_token_count":20,"total_token_count":120}}}`)
+		if flush, action, reason := guard.Observe(abnormal); action != GeminiZeroOutputFailNow || len(flush) != 0 || reason != "MALFORMED_FUNCTION_CALL" {
+			t.Fatalf("abnormal Observe() = (%d, %v, %q), want (0, FailNow, MALFORMED_FUNCTION_CALL)", len(flush), action, reason)
 		}
 	})
 }
