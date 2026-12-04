@@ -3855,30 +3855,38 @@ func extractMessageHashIDs(payload []byte) (primaryID, fallbackID string) {
 		}
 	}
 
-	// Gemini format
+	// Gemini format (flat or v1internal request envelope)
 	if systemPrompt == "" && firstUserMsg == "" {
-		sysInstr := ojson.GetBytesNoCopy(payload, "systemInstruction.parts")
-		if sysInstr.Exists() && sysInstr.IsArray() {
-			sysInstr.ForEach(func(_, part ojson.Result) bool {
-				if text := part.Get("text").String(); text != "" && systemPrompt == "" {
-					systemPrompt = truncateString(text, 100)
-					return false
-				}
-				return true
-			})
+		root := util.ParseGJSONBytesNoCopy(payload)
+		geminiRoot := root
+		unwrapped := false
+		if !geminiRoot.Get("contents").IsArray() {
+			if req := geminiRoot.Get("request"); req.Exists() && req.IsObject() {
+				geminiRoot = req
+				unwrapped = true
+			}
 		}
 
-		contents := ojson.GetBytesNoCopy(payload, "contents")
+		contents := geminiRoot.Get("contents")
 		if contents.Exists() && contents.IsArray() {
+			if unwrapped {
+				systemPrompt = extractGeminiSystemPrompt(geminiRoot, root)
+			} else {
+				systemPrompt = extractGeminiSystemPrompt(geminiRoot)
+			}
+
 			contents.ForEach(func(_, msg ojson.Result) bool {
-				role := msg.Get("role").String()
+				role := strings.TrimSpace(msg.Get("role").String())
 				msg.Get("parts").ForEach(func(_, part ojson.Result) bool {
+					if part.Get("thought").Type == ojson.True && part.Get("thought").Bool() {
+						return true
+					}
 					text := part.Get("text").String()
 					if text == "" {
 						return true
 					}
 					switch role {
-					case "user":
+					case "", "user":
 						if firstUserMsg == "" {
 							firstUserMsg = truncateString(text, 100)
 						}
@@ -3981,6 +3989,45 @@ func computeSessionHash(systemPrompt, userMsg, assistantMsg string) string {
 		h.Write([]byte("ast:" + assistantMsg + "\n"))
 	}
 	return fmt.Sprintf("msg:%016x", h.Sum64())
+}
+
+func extractGeminiSystemPrompt(roots ...ojson.Result) string {
+	for _, root := range roots {
+		if !root.Exists() {
+			continue
+		}
+		for _, key := range []string{"systemInstruction", "system_instruction"} {
+			sysInstr := root.Get(key)
+			if !sysInstr.Exists() || sysInstr.Type == ojson.Null {
+				continue
+			}
+			if sysInstr.Type == ojson.String {
+				if text := sysInstr.String(); text != "" {
+					return truncateString(text, 100)
+				}
+				continue
+			}
+			sysParts := sysInstr.Get("parts")
+			if !sysParts.Exists() || !sysParts.IsArray() {
+				continue
+			}
+			var prompt string
+			sysParts.ForEach(func(_, part ojson.Result) bool {
+				if part.Get("thought").Type == ojson.True && part.Get("thought").Bool() {
+					return true
+				}
+				if text := part.Get("text").String(); text != "" {
+					prompt = truncateString(text, 100)
+					return false
+				}
+				return true
+			})
+			if prompt != "" {
+				return prompt
+			}
+		}
+	}
+	return ""
 }
 
 func truncateString(s string, maxLen int) string {

@@ -2499,3 +2499,76 @@ func TestAntigravityBuildRequestFiltersGoogleOneHeliumOnV1InternalAndFallback(t 
 		}
 	})
 }
+
+func TestAntigravityBuildRequest_AnonymousAuthHashesNonInt64SessionID(t *testing.T) {
+	t.Parallel()
+
+	executor := NewAntigravityExecutor(&config.Config{})
+	anonAuth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "project-1"}}
+	const rawNonNumeric = "raw-session-abc"
+	wantHashed := helps.HashAntigravitySessionID([]byte(rawNonNumeric))
+	const rawCascadeUUID = "550e8400-e29b-41d4-a716-446655440000"
+	wantCascadeHashed := helps.HashAntigravitySessionID([]byte(rawCascadeUUID))
+
+	cases := []struct {
+		name    string
+		model   string
+		payload []byte
+		wantSID string
+	}{
+		{
+			name:    "agent_raw_session_id",
+			model:   "gemini-3-flash",
+			payload: []byte(`{"request":{"sessionId":"raw-session-abc","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+			wantSID: wantHashed,
+		},
+		{
+			name:    "non_agent_raw_session_id",
+			model:   "gemini-3-flash",
+			payload: []byte(`{"requestType":"chat","request":{"sessionId":"raw-session-abc","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+			wantSID: wantHashed,
+		},
+		{
+			name:    "non_agent_raw_cascade_id",
+			model:   "gemini-3-flash",
+			payload: []byte(`{"requestType":"chat","request":{"labels":{"cascade_id":"550e8400-e29b-41d4-a716-446655440000"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+			wantSID: wantCascadeHashed,
+		},
+		{
+			name:    "web_search_raw_session_id",
+			model:   "gemini-3.1-flash-lite",
+			payload: []byte(`{"requestType":"web_search","request":{"sessionId":"raw-session-abc","contents":[{"role":"user","parts":[{"text":"weather"}]}],"tools":[{"googleSearch":{}}]}}`),
+			wantSID: wantHashed,
+		},
+		{
+			name:    "image_model_raw_session_id",
+			model:   "gemini-3.1-flash-image",
+			payload: []byte(`{"request":{"sessionId":"raw-session-abc","contents":[{"role":"user","parts":[{"text":"draw"}]}]}}`),
+			wantSID: wantHashed,
+		},
+		{
+			name:    "canonical_int64_preserved",
+			model:   "gemini-3-flash",
+			payload: []byte(`{"requestType":"chat","request":{"sessionId":"-987654321","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+			wantSID: "-987654321",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			req, errReq := executor.buildRequest(context.Background(), anonAuth, "token", tc.model, tc.payload, false, "", "https://example.com")
+			if errReq != nil {
+				t.Fatalf("buildRequest error: %v", errReq)
+			}
+			body := requestBody(t, req)
+			reqObj, ok := body["request"].(map[string]any)
+			if !ok {
+				t.Fatalf("request object missing: %v", body)
+			}
+			if got, _ := reqObj["sessionId"].(string); got != tc.wantSID {
+				t.Fatalf("request.sessionId = %q, want %q", got, tc.wantSID)
+			}
+		})
+	}
+}
