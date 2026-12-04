@@ -150,3 +150,60 @@ func TestApplyClaudeHeaders_ForwardsUnmanagedCallerBetas_OAuth(t *testing.T) {
 		t.Fatalf("Anthropic-Beta = %q, want fable-5-1 per-turn-control assembled", betas)
 	}
 }
+
+func TestClaudePassthroughEntrypoint_ParsesUserAgentWithTrailingFields(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		body    []byte
+		headers http.Header
+		want    string
+	}{
+		{
+			name:    "billing header takes precedence",
+			body:    []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.334.abc; cc_entrypoint=claude-desktop-3p;"}]}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, sdk-cli)"}},
+			want:    "claude-desktop-3p",
+		},
+		{
+			name:    "user-agent fallback with agent-sdk suffix",
+			body:    []byte(`{"system":[{"type":"text","text":"You are a security monitor."}]}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.334)"}},
+			want:    "claude-desktop-3p",
+		},
+		{
+			name:    "user-agent fallback with trailing workload field",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, sdk-cli, workload/cron)"}},
+			want:    "sdk-cli",
+		},
+		{
+			name:    "user-agent fallback case-insensitive external token",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (External, sdk-ts, agent-sdk/0.3.334)"}},
+			want:    "sdk-ts",
+		},
+		{
+			name:    "user-agent fallback simple entrypoint",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.321 (external, sdk-cli)"}},
+			want:    "sdk-cli",
+		},
+		{
+			name:    "non-external or empty entrypoint falls back to cli",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, , agent-sdk/0.3.334)"}},
+			want:    config.ClaudeCloakEntrypointCLI,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := claudePassthroughEntrypoint(tc.body, tc.headers); got != tc.want {
+				t.Fatalf("claudePassthroughEntrypoint() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

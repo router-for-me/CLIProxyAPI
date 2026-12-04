@@ -807,12 +807,14 @@ func claudePassthroughEntrypoint(body []byte, incomingHeaders http.Header) strin
 	if ep := extractClaudeBillingTagValue(billingText, "cc_entrypoint"); ep != "" {
 		return ep
 	}
-	if ua := helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"); ua != "" {
-		if start := strings.Index(ua, "(external,"); start >= 0 {
-			rest := ua[start+len("(external,"):]
-			if end := strings.IndexByte(rest, ')'); end >= 0 {
-				if ep := strings.TrimSpace(rest[:end]); ep != "" {
-					return ep
+	if ua := strings.TrimSpace(helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent")); ua != "" {
+		if _, comment, ok := strings.Cut(ua, "("); ok {
+			if inner, _, okClose := strings.Cut(comment, ")"); okClose {
+				fields := strings.Split(inner, ",")
+				if len(fields) >= 2 && strings.EqualFold(strings.TrimSpace(fields[0]), "external") {
+					if ep := strings.TrimSpace(fields[1]); ep != "" {
+						return ep
+					}
 				}
 			}
 		}
