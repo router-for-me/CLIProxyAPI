@@ -116,7 +116,10 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 			defer m.mu.RUnlock()
 			// The source model's scheduler shard may have an older copy of the
 			// target state. Use the live state only for the same credential.
-			if current := m.auths[auth.ID]; current != nil && current.RegistrationEpoch == auth.RegistrationEpoch && current.CredentialVersion == auth.CredentialVersion {
+			if current := m.auths[auth.ID]; current != nil &&
+				current.RegistrationEpoch == auth.RegistrationEpoch &&
+				strings.EqualFold(strings.TrimSpace(current.Provider), strings.TrimSpace(auth.Provider)) &&
+				(current.CredentialVersion == auth.CredentialVersion || sameAntigravityRequestCredential(auth, current, false)) {
 				auth = current
 			}
 		}
