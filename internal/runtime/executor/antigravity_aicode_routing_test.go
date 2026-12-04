@@ -7523,8 +7523,8 @@ func TestAICodeV1InternalOnlyThinkingLevelRouting(t *testing.T) {
 				name:     "numeric_5_xhigh",
 				srcFmt:   sdktranslator.FormatAntigravity,
 				payload:  `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":5}}}}`,
-				wantType: ojson.Number,
-				wantRaw:  "5",
+				wantType: ojson.String,
+				wantRaw:  `"XHIGH"`,
 			},
 			{
 				name:     "numeric_string_6_max",
@@ -7537,8 +7537,8 @@ func TestAICodeV1InternalOnlyThinkingLevelRouting(t *testing.T) {
 				name:     "numeric_7_xhigh",
 				srcFmt:   sdktranslator.FormatAntigravity,
 				payload:  `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":7}}}}`,
-				wantType: ojson.Number,
-				wantRaw:  "7",
+				wantType: ojson.String,
+				wantRaw:  `"XHIGH"`,
 			},
 		}
 
