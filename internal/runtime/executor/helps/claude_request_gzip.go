@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	log "github.com/sirupsen/logrus"
 )
 
 // claudeGzipMinBytes matches the threshold Claude Code uses for its own gzip request bodies.
@@ -42,13 +43,23 @@ func ClaudeRejectedRequestEncoding(resp *http.Response) bool {
 	if resp.StatusCode != http.StatusBadRequest {
 		return false
 	}
-	raw, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	// Read beneath the usage tracker so this probe does not commit TTFT for a response the retry may discard.
+	body := &resp.Body
+	if tracked, ok := resp.Body.(*usageTTFTReadCloser); ok {
+		body = &tracked.ReadCloser
+	}
+	raw, _ := io.ReadAll(*body)
+	_ = (*body).Close()
+	*body = io.NopCloser(bytes.NewReader(raw))
 	decoded, errDecode := DecodeResponseBody(io.NopCloser(bytes.NewReader(raw)), resp.Header)
 	if errDecode != nil {
 		return false
 	}
+	defer func() {
+		if errClose := decoded.Close(); errClose != nil {
+			log.Errorf("claude request gzip: close decoded rejection body error: %v", errClose)
+		}
+	}()
 	message, _ := io.ReadAll(decoded)
 	message = bytes.ToLower(message)
 	return bytes.Contains(message, []byte("content-encoding")) || bytes.Contains(message, []byte("request_body_encoding"))

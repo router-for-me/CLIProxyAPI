@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -10,6 +11,36 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
+
+func TestClaudeRejectedRequestEncodingKeepsTTFTUnset(t *testing.T) {
+	errorJSON := `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported Content-Encoding \"gzip\""}}`
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, errWrite := writer.Write([]byte(errorJSON)); errWrite != nil || writer.Close() != nil {
+		t.Fatal("gzip error body")
+	}
+	reporter := NewUsageReporter(context.Background(), "claude", "claude-opus-5", nil)
+	client := reporter.TrackHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Encoding": {"gzip"}}, Body: io.NopCloser(bytes.NewReader(compressed.Bytes())), Request: req}, nil
+	})})
+	req, errNewRequest := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader("{}"))
+	if errNewRequest != nil {
+		t.Fatal(errNewRequest)
+	}
+	resp, errDo := client.Do(req)
+	if errDo != nil {
+		t.Fatal(errDo)
+	}
+	if !ClaudeRejectedRequestEncoding(resp) {
+		t.Fatal("gzip-encoded encoding rejection was not detected")
+	}
+	if reporter.IsTTFTSet() {
+		t.Fatal("probing the discarded rejection committed TTFT")
+	}
+	if wire, _ := io.ReadAll(resp.Body); !bytes.Equal(wire, compressed.Bytes()) || !reporter.IsTTFTSet() {
+		t.Fatal("caller must still read the original body through the usage tracker")
+	}
+}
 
 func TestCompressClaudeRequestGates(t *testing.T) {
 	for _, name := range []string{"enabled", "disabled", "custom-url", "below-min", "already-encoded"} {
