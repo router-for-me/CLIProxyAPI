@@ -4028,6 +4028,26 @@ func (a *antigravityReasoningReplayAccumulator) Commit(ctx context.Context) bool
 	return true
 }
 
+func antigravityResponseHasNonTerminalFinishReason(payload []byte) bool {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	for _, prefix := range []string{"response.candidates.0", "candidates.0"} {
+		cand := root.Get(prefix)
+		if !cand.IsObject() {
+			continue
+		}
+		if fr := strings.TrimSpace(cand.Get("finishReason").String()); fr != "" {
+			return helps.IsNonTerminalAntigravityFinishReason(fr)
+		}
+		if fr := strings.TrimSpace(cand.Get("finish_reason").String()); fr != "" {
+			return helps.IsNonTerminalAntigravityFinishReason(fr)
+		}
+	}
+	return false
+}
+
 func cacheAntigravityReasoningReplayFromResponse(ctx context.Context, scope antigravityReasoningReplayScope, requestPayload, body []byte) {
 	if !scope.valid() || len(body) == 0 {
 		return
@@ -4037,7 +4057,7 @@ func cacheAntigravityReasoningReplayFromResponse(ctx context.Context, scope anti
 		return
 	}
 	acc.observeResponsePayload(body)
-	if _, isCont := helps.ExtractAntigravityContinuationToken(body); !isCont && !acc.terminal && (ojson.GetBytesNoCopy(body, "response.candidates.0").Exists() || ojson.GetBytesNoCopy(body, "candidates.0").Exists()) {
+	if _, isCont := helps.ExtractAntigravityContinuationToken(body); !isCont && !acc.terminal && !antigravityResponseHasNonTerminalFinishReason(body) && (ojson.GetBytesNoCopy(body, "response.candidates.0").IsObject() || ojson.GetBytesNoCopy(body, "candidates.0").IsObject()) {
 		acc.terminal = true
 	}
 	acc.Commit(ctx)
@@ -4188,7 +4208,7 @@ func settleAntigravityUnaryContinuationReplay(ctx context.Context, authScope, in
 		}
 		return
 	}
-	if !sawCont && !acc.terminal && (ojson.GetBytesNoCopy(rawResponseBody, "response.candidates.0").Exists() || ojson.GetBytesNoCopy(rawResponseBody, "candidates.0").Exists()) {
+	if !sawCont && !acc.terminal && !antigravityResponseHasNonTerminalFinishReason(rawResponseBody) && (ojson.GetBytesNoCopy(rawResponseBody, "response.candidates.0").IsObject() || ojson.GetBytesNoCopy(rawResponseBody, "candidates.0").IsObject()) {
 		acc.terminal = true
 	}
 	if acc.Commit(ctx) {

@@ -161,11 +161,20 @@ func IsAntigravityContinuationBudgetExhaustedError(statusCode int, body []byte) 
 	return false
 }
 
-// IsNonTerminalAntigravityFinishReason reports whether reason indicates a
-// non-terminal continuation boundary (finishReason == "CONTINUATION") rather
-// than turn completion.
-func IsNonTerminalAntigravityFinishReason(reason string) bool {
+func isAntigravityContinuationFinishReason(reason string) bool {
 	return strings.EqualFold(strings.TrimSpace(reason), "CONTINUATION")
+}
+
+// IsNonTerminalAntigravityFinishReason reports whether reason indicates a
+// non-terminal finish reason ("CONTINUATION", "FINISH_REASON_UNSPECIFIED", or
+// "0") rather than turn completion.
+func IsNonTerminalAntigravityFinishReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "CONTINUATION", "FINISH_REASON_UNSPECIFIED", "0":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsTerminalAntigravityFinishReason reports whether reason indicates a
@@ -352,10 +361,10 @@ func ExtractAntigravityContinuationToken(payload []byte) (token string, isContin
 		}
 	}
 
-	if IsNonTerminalAntigravityFinishReason(finishReason) {
+	if isAntigravityContinuationFinishReason(finishReason) {
 		return strings.Clone(tok), true
 	}
-	if finishReason != "" {
+	if finishReason != "" && !IsNonTerminalAntigravityFinishReason(finishReason) {
 		return "", false
 	}
 	if tok != "" {
@@ -420,15 +429,16 @@ func nextAntigravityContinuationRequestID(current string) string {
 }
 
 // StripAntigravityIntermediateContinuationPayload removes non-terminal
-// finishReason=="CONTINUATION" and continuationToken from an intermediate leg
-// frame before forwarding to non-native downstream translators so they do not
-// prematurely emit finish_reason or message_stop mid-continuation.
+// finishReason values (such as "CONTINUATION", "FINISH_REASON_UNSPECIFIED", or
+// "0") and continuationToken from an intermediate frame before forwarding to
+// non-native downstream translators so they do not prematurely emit
+// finish_reason or message_stop mid-stream.
 func StripAntigravityIntermediateContinuationPayload(payload []byte) []byte {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return payload
 	}
-	if !bytes.Contains(payload, []byte("CONTINUATION")) &&
-		!bytes.Contains(payload, []byte("continuation")) &&
+	if !bytes.Contains(payload, []byte("finishReason")) &&
+		!bytes.Contains(payload, []byte("finish_reason")) &&
 		!bytes.Contains(payload, []byte("continuationToken")) &&
 		!bytes.Contains(payload, []byte("continuation_token")) {
 		return payload
@@ -494,15 +504,18 @@ func AntigravityContinuationFrameHasContent(payload []byte) bool {
 			continue
 		}
 		for _, part := range parts.Array() {
+			if !part.IsObject() {
+				continue
+			}
 			if part.Get("text").String() != "" ||
 				strings.TrimSpace(part.Get("thoughtSignature").String()) != "" ||
 				strings.TrimSpace(part.Get("thought_signature").String()) != "" ||
-				part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
-				part.Get("inlineData").Exists() || part.Get("inline_data").Exists() ||
-				part.Get("fileData").Exists() || part.Get("file_data").Exists() ||
-				part.Get("executableCode").Exists() || part.Get("executable_code").Exists() ||
-				part.Get("codeExecutionResult").Exists() || part.Get("code_execution_result").Exists() ||
-				part.Get("audioTranscription").Exists() || part.Get("audio_transcription").Exists() {
+				part.Get("functionCall").IsObject() || part.Get("function_call").IsObject() ||
+				part.Get("inlineData").IsObject() || part.Get("inline_data").IsObject() ||
+				part.Get("fileData").IsObject() || part.Get("file_data").IsObject() ||
+				part.Get("executableCode").IsObject() || part.Get("executable_code").IsObject() ||
+				part.Get("codeExecutionResult").IsObject() || part.Get("code_execution_result").IsObject() ||
+				part.Get("audioTranscription").IsObject() || part.Get("audio_transcription").IsObject() {
 				return true
 			}
 		}
@@ -526,7 +539,7 @@ func SynthesizeAntigravityMaxTokensPayload(lastPayload []byte) []byte {
 		_ = doc.Delete("response.candidates.0.finish_reason")
 		_ = doc.Delete("response.candidates.0.continuationToken")
 		_ = doc.Delete("response.candidates.0.continuation_token")
-	case doc.Get("candidates.0").Exists():
+	case doc.Get("candidates.0").IsObject():
 		_ = doc.Set("candidates.0.finishReason", "MAX_TOKENS")
 		_ = doc.Delete("candidates.0.finish_reason")
 		_ = doc.Delete("candidates.0.continuationToken")

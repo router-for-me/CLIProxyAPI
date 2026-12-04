@@ -1086,7 +1086,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					}
 
 					forwardPayload := workingPayload
-					if !isNativePassthrough && (isCont || tok != "") {
+					if !isNativePassthrough {
 						forwardPayload = helps.StripAntigravityIntermediateContinuationPayload(workingPayload)
 						if isCont && !helps.AntigravityContinuationFrameHasContent(forwardPayload) {
 							reporter.ObserveResponseModel(workingPayload)
