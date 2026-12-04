@@ -2300,6 +2300,9 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	}
 	switch status {
 	case http.StatusForbidden:
+		if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), ErrorCodeAntigravityAICodeScopeMissing) {
+			return false
+		}
 		return true
 	case http.StatusUnauthorized:
 		if isAntigravityRevokedGrantError(err) {

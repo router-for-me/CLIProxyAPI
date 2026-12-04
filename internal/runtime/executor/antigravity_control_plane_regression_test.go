@@ -114,8 +114,8 @@ func TestAntigravityExplicitScopeDenialStopsBeforeMinting(t *testing.T) {
 	}}
 	selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-2.5-flash"}
 	built, errBuild := e.buildRequestForModelDocRouted(ctx, auth, "broad", selection, ojson.NewDocString(`{"request":{"contents":[]}}`), false, "", "", false)
-	if s, ok := errors.AsType[statusErr](errBuild); !ok || s.StatusCode() != http.StatusForbidden || !s.IsRequestStop() || built.httpReq != nil {
-		t.Fatalf("explicit scope denial = %v, want terminal 403 before minting or fallback", errBuild)
+	if s, ok := errors.AsType[statusErr](errBuild); !ok || s.StatusCode() != http.StatusForbidden || !s.IsCredentialScoped() || s.IsRequestScoped() || s.IsRequestStop() || built.httpReq != nil {
+		t.Fatalf("explicit scope denial = %v, want credential-scoped 403 without requestStop before minting or fallback", errBuild)
 	}
 }
 

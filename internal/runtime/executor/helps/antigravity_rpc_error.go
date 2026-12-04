@@ -693,6 +693,17 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 //
 // TOS_VIOLATION is classified as both credentialTerminal and requestTerminal.
 func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
+	return parseAntigravityPolicyError(0, body)
+}
+
+// ParseAntigravityPolicyErrorForStatus classifies Antigravity policy errors
+// while excluding refreshable ACCESS_TOKEN_EXPIRED details on HTTP 401 so
+// normal OAuth access-token expiry is not treated as terminal.
+func ParseAntigravityPolicyErrorForStatus(statusCode int, body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
+	return parseAntigravityPolicyError(statusCode, body)
+}
+
+func parseAntigravityPolicyError(statusCode int, body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
 	bestPriority := -1
 	bestRequestTerminal := false
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
@@ -703,6 +714,9 @@ func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal
 		}
 		matched, credTerm, reqTerm := classifyAntigravityPolicyReason(info.Reason)
 		if matched == "" {
+			return
+		}
+		if statusCode == http.StatusUnauthorized && matched == "ACCESS_TOKEN_EXPIRED" {
 			return
 		}
 		if priority := info.DenialPriority(); priority > bestPriority || (priority == bestPriority && reqTerm && !bestRequestTerminal) {

@@ -1869,7 +1869,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 			m.mu.Unlock()
 			releaseMutation()
-			m.hook.OnResult(ctx, result)
+			if !result.stateOnly {
+				m.hook.OnResult(ctx, result)
+			}
 			m.publishErrorEvent(result, nil)
 			return false
 		}
@@ -1895,11 +1897,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		modelState := existingModelState(auth, modelKey)
-		auth.recordRecentRequest(now, result.Success)
-		if result.Success {
-			auth.Success++
-		} else {
-			auth.Failed++
+		if !result.stateOnly {
+			auth.recordRecentRequest(now, result.Success)
+			if result.Success {
+				auth.Success++
+			} else {
+				auth.Failed++
+			}
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
@@ -2686,7 +2690,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		reg.ApplyClientModelProjections(result.AuthID, regEpoch, authSnapshot.Generation, projections)
 	}
 
-	m.hook.OnResult(ctx, result)
+	if !result.stateOnly {
+		m.hook.OnResult(ctx, result)
+	}
 	m.publishErrorEvent(result, authSnapshot)
 	m.updateSessionAffinity(result)
 	return appliedVerification
@@ -2741,7 +2747,13 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 	if auth != nil {
 		snapshot = auth.Clone()
 	}
-	m.hook.OnResult(ctx, result)
+	if result.stateOnly {
+		if result.Error != nil {
+			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.Error.HTTPStatus, result.Error.Error())
+		}
+	} else {
+		m.hook.OnResult(ctx, result)
+	}
 	m.publishErrorEvent(result, snapshot)
 	m.updateSessionAffinity(result)
 	if !isCountTokensResult(result) {

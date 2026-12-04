@@ -109,6 +109,11 @@ type Result struct {
 	// observed watermark. Count-tokens requests reuse the credential but are not
 	// generation traffic; their response headers are not a generation snapshot.
 	SkipQuotaObservation bool
+	// stateOnly applies credential state transitions (such as disabling an auth
+	// on a late confirmed TOS_VIOLATION or revoked OAuth grant after post-terminal
+	// success reconciliation) without counting a second upstream execution or
+	// emitting a duplicate OnResult hook.
+	stateOnly bool
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,

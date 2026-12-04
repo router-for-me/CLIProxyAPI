@@ -435,7 +435,12 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		return "", statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
 	if granted, explicit := auth.Metadata["aicode_scope_granted"].(bool); explicit && !granted {
-		return "", statusErr{code: http.StatusForbidden, msg: errAICodeScopeMissing.Error(), requestScoped: true, requestStop: true}
+		return "", statusErr{
+			code:               http.StatusForbidden,
+			msg:                errAICodeScopeMissing.Error(),
+			credentialScoped:   true,
+			aicodeScopeMissing: true,
+		}
 	}
 	rejectedToken = strings.TrimSpace(rejectedToken)
 	// Compute and validate the active credential binding BEFORE checking
@@ -730,6 +735,11 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 		return nil, statusErr{code: http.StatusBadGateway, msg: errGrant.Error(), credentialScoped: true}
 	}
 	return &antigravityTokenRefreshData{AccessToken: token, ExpiresIn: expiresIn, requestedAt: reqStart}, nil
+}
+
+func isAntigravityAICodeScopeMissingError(err error) bool {
+	sErr, ok := errors.AsType[statusErr](err)
+	return ok && sErr.aicodeScopeMissing
 }
 
 func invalidAntigravityAICodeTokenError() statusErr {
