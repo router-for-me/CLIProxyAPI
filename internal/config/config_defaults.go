@@ -9,4 +9,7 @@ const (
 	DefaultDiscoveryServiceType  = "_ai-gateway._tcp"
 	DefaultKVStorePath           = "kv.db"
 	DefaultThoughtSignatureTTL   = 7 * 24 * time.Hour
+	DefaultKVStoreSyncMode       = KVStoreSyncModeSync
+	DefaultKVStoreSyncInterval   = 5 * time.Second
+	MinKVStoreSyncInterval       = 100 * time.Millisecond
 )

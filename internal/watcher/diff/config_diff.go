@@ -49,6 +49,18 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.EffectiveThoughtSignatureTTL() != newCfg.EffectiveThoughtSignatureTTL() {
 		changes = append(changes, fmt.Sprintf("kv-store.thought-signature-ttl: %s -> %s", oldCfg.EffectiveThoughtSignatureTTL(), newCfg.EffectiveThoughtSignatureTTL()))
 	}
+	if oldCfg.EffectiveKVStoreSyncMode() != newCfg.EffectiveKVStoreSyncMode() {
+		changes = append(changes, fmt.Sprintf("kv-store.sync-mode: %s -> %s", oldCfg.EffectiveKVStoreSyncMode(), newCfg.EffectiveKVStoreSyncMode()))
+	}
+	if oldCfg.EffectiveKVStoreSyncInterval() != newCfg.EffectiveKVStoreSyncInterval() {
+		changes = append(changes, fmt.Sprintf("kv-store.sync-interval: %s -> %s", oldCfg.EffectiveKVStoreSyncInterval(), newCfg.EffectiveKVStoreSyncInterval()))
+	}
+	if oldCfg.EffectiveKVStoreTTLRefreshThreshold() != newCfg.EffectiveKVStoreTTLRefreshThreshold() {
+		changes = append(changes, fmt.Sprintf("kv-store.ttl-refresh-threshold: %s -> %s",
+			strconv.FormatFloat(oldCfg.EffectiveKVStoreTTLRefreshThreshold(), 'f', -1, 64),
+			strconv.FormatFloat(newCfg.EffectiveKVStoreTTLRefreshThreshold(), 'f', -1, 64),
+		))
+	}
 	if oldCfg.LoggingToFile != newCfg.LoggingToFile {
 		changes = append(changes, fmt.Sprintf("logging-to-file: %t -> %t", oldCfg.LoggingToFile, newCfg.LoggingToFile))
 	}

@@ -1,6 +1,7 @@
 package kvstore
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
@@ -8,12 +9,15 @@ import (
 )
 
 var (
-	controllerMu sync.RWMutex
-	homeProvider func() (KVClient, bool, error)
-	localEnabled bool
-	localStore   *BoltStore
-	localPath    string
-	localErr     error
+	controllerMu      sync.RWMutex
+	homeProvider      func() (KVClient, bool, error)
+	localEnabled      bool
+	localStore        *BoltStore
+	localPath         string
+	localConfig       boltStoreConfig
+	localOpts         []BoltStoreOption
+	localErr          error
+	openBoltStoreFunc = OpenBoltStore
 )
 
 // RegisterHomeProvider registers the callback used by CurrentKVClient to inspect
@@ -25,13 +29,15 @@ func RegisterHomeProvider(fn func() (KVClient, bool, error)) {
 }
 
 // ConfigureLocal enables, reconfigures, or disables the local bbolt-backed KV store.
-func ConfigureLocal(enabled bool, rawPath string) error {
+func ConfigureLocal(enabled bool, rawPath string, opts ...BoltStoreOption) error {
 	controllerMu.Lock()
 	defer controllerMu.Unlock()
 
 	if !enabled {
 		return shutdownLocalLocked()
 	}
+
+	desiredConfig := resolveBoltStoreConfig(opts...)
 
 	resolvedPath, errResolve := ResolvePath(rawPath)
 	if errResolve != nil {
@@ -41,6 +47,8 @@ func ConfigureLocal(enabled bool, rawPath string) error {
 			}
 			localStore = nil
 			localPath = ""
+			localConfig = boltStoreConfig{}
+			localOpts = nil
 		}
 		localEnabled = true
 		localErr = errResolve
@@ -48,10 +56,14 @@ func ConfigureLocal(enabled bool, rawPath string) error {
 		return errResolve
 	}
 
-	if localStore != nil && localPath == resolvedPath && localErr == nil {
+	if localStore != nil && localPath == resolvedPath && localConfig == desiredConfig && localErr == nil {
 		localEnabled = true
 		return nil
 	}
+
+	samePathReconfigure := localStore != nil && localPath == resolvedPath && localErr == nil
+	prevConfig := localConfig
+	prevOpts := localOpts
 
 	if localStore != nil {
 		if errClose := localStore.Close(); errClose != nil {
@@ -59,10 +71,29 @@ func ConfigureLocal(enabled bool, rawPath string) error {
 		}
 		localStore = nil
 		localPath = ""
+		localConfig = boltStoreConfig{}
+		localOpts = nil
 	}
 
-	store, errOpen := OpenBoltStore(resolvedPath)
+	store, errOpen := openBoltStoreFunc(resolvedPath, opts...)
 	if errOpen != nil {
+		if samePathReconfigure {
+			restored, errRestore := openBoltStoreFunc(resolvedPath, prevOpts...)
+			if errRestore == nil {
+				localEnabled = true
+				localStore = restored
+				localPath = resolvedPath
+				localConfig = prevConfig
+				localOpts = prevOpts
+				localErr = nil
+				log.Errorf("local kv store reconfigure failed (path=%s), restored previous options: %v", resolvedPath, errOpen)
+				return fmt.Errorf("local kv store reconfigure failed (restored previous options): %w", errOpen)
+			}
+			localEnabled = true
+			localErr = errors.Join(errOpen, errRestore)
+			log.Errorf("local kv store reconfigure failed (path=%s) and rollback failed: %v", resolvedPath, localErr)
+			return localErr
+		}
 		localEnabled = true
 		localErr = errOpen
 		log.Errorf("local kv store open failed (path=%s): %v", resolvedPath, errOpen)
@@ -72,6 +103,8 @@ func ConfigureLocal(enabled bool, rawPath string) error {
 	localEnabled = true
 	localStore = store
 	localPath = resolvedPath
+	localConfig = desiredConfig
+	localOpts = append([]BoltStoreOption(nil), opts...)
 	localErr = nil
 	return nil
 }
@@ -91,6 +124,8 @@ func shutdownLocalLocked() error {
 	localEnabled = false
 	localStore = nil
 	localPath = ""
+	localConfig = boltStoreConfig{}
+	localOpts = nil
 	localErr = nil
 	return errClose
 }

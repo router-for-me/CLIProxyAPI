@@ -104,7 +104,8 @@ server:
     # auth-required: true               # Advertise auth=1 (credentials required)
 
   # Local persistent KV store settings (bbolt) and global cache retention defaults.
-  # Local bbolt persistence (disabled/path) is ignored when Home mode is enabled.
+  # Local bbolt settings (disabled/path/sync-mode/sync-interval/ttl-refresh-threshold)
+  # are ignored when Home mode is enabled.
   kv-store:
     # Disable local bbolt KV persistence and fall back to in-memory maps (default: false).
     disabled: false
@@ -114,6 +115,18 @@ server:
     # (Go duration string with whole-second precision, minimum "1s", e.g. "24h", "168h", "720h"; default: "168h").
     # Applies to both persistent KV (local bbolt / Home KV) and in-memory fallback.
     thought-signature-ttl: "168h"
+    # Disk synchronization mode for local bbolt writes (default: "sync"):
+    # - "sync": commit each write via its own fsync'd db.Update (strictest durability, highest fsync rate).
+    # - "batch": coalesce concurrent writes via fsync'd db.Batch (crash-safe durability, fewer fsyncs under concurrency).
+    # - "periodic": open bbolt with NoSync/NoFreelistSync, flush dirty writes via db.Sync every sync-interval
+    #   and on graceful shutdown (lowest fsync/CoW write amplification; abrupt host crash/power loss may require deleting kv.db).
+    sync-mode: "sync"
+    # Periodic db.Sync interval when sync-mode is "periodic" (Go duration string, minimum "100ms"; default: "5s").
+    sync-interval: "5s"
+    # Skip redundant sliding-TTL rewrites (KVExpire and same-value CAS lease renewals) in local bbolt while
+    # remaining TTL is at or above this fraction of the requested TTL.
+    # Range: 0 (default: disabled, refresh on every hit) or (0, 1) (e.g. 0.5 skips rewrites until < 50% TTL remains).
+    ttl-refresh-threshold: 0
 
 # Management API settings
 management:
