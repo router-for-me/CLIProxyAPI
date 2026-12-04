@@ -219,13 +219,22 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	if responseProtocol == "openai-response" {
 		responseSSEValidator = &sseJSONValidationState{}
 	}
+	stopDeliverySupport := coreusage.SupportStreamDelivery(execCtx)
 	go func() {
 		completionOutcome := pluginapi.RequestCompletionSucceeded
 		completionStatus := http.StatusOK
 		var completionErr error
 		var streamUsage helps.StreamUsageBuffer
+		var terminalDelivered bool
+		var terminalBuf []byte
 		defer func() {
+			defer stopDeliverySupport()
 			completionOutcome, completionStatus, completionErr = streamDeliveryCompletion(ctx, completionOutcome, completionStatus, completionErr)
+			if terminalDelivered && errors.Is(completionErr, context.Canceled) {
+				completionOutcome = pluginapi.RequestCompletionSucceeded
+				completionStatus = http.StatusOK
+				completionErr = nil
+			}
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
 			if reporter != nil && !nestedTracker.hasNestedExecution() {
 				if completionOutcome != pluginapi.RequestCompletionSucceeded && completionErr != nil {
@@ -334,10 +343,19 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 					continue
 				}
 			}
+			chunkIsTerminal := !terminalDelivered && helps.ObservePluginExecutorTerminalChunk(payload, &terminalBuf)
+			var historyPayload []byte
+			if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
+				historyPayload = cloneBytes(payload)
+			}
 			select {
 			case dataChan <- payload:
-				if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
-					historyChunks = appendStreamInterceptorHistory(historyChunks, payload)
+				if chunkIsTerminal {
+					terminalDelivered = true
+					terminalBuf = nil
+				}
+				if len(historyPayload) > 0 {
+					historyChunks = appendStreamInterceptorHistory(historyChunks, historyPayload)
 				}
 			case <-done:
 				completionOutcome = pluginapi.RequestCompletionCanceled

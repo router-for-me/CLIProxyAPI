@@ -1884,3 +1884,114 @@ func TestExecutorAdapterExecuteStreamDeliveryErrorAfterTerminalChunkPublishesFai
 		t.Fatal("rec.Failed = false, want true on non-canceled delivery error")
 	}
 }
+
+func TestExecutorAdapterEmptyStreamReleasesDeliverySupportBeforeConsumerAck(t *testing.T) {
+	const provider = "plugin-empty-release-support"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-empty-release-support", plugin)
+
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "executor-empty-release-support"})
+	host := newHostWithRecords(executorRecord)
+
+	streamChunks := make(chan pluginapi.ExecutorStreamChunk)
+	close(streamChunks)
+
+	exec := &fakeExecutor{
+		identifier: provider,
+		executeStream: func(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			return pluginapi.ExecutorStreamResponse{Chunks: streamChunks}, nil
+		},
+	}
+
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "auth-empty-release-support", Provider: provider}
+	deliveryCtx, finishDelivery := coreusage.WithStreamDelivery(context.Background())
+	defer finishDelivery(nil)
+
+	streamRes, err := adapter.ExecuteStream(deliveryCtx, auth, coreexecutor.Request{
+		Model:   "test-model",
+		Payload: []byte("{\"model\":\"test-model\",\"stream\":true}"),
+	}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:         true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+
+	for range streamRes.Chunks {
+	}
+
+	// Before downstream acknowledges delivery (e.g., while AuthManager retries onto
+	// another executor), the abandoned empty attempt must already have released
+	// StreamDeliverySupported.
+	if coreusage.StreamDeliverySupported(deliveryCtx) {
+		t.Fatal("StreamDeliverySupported(deliveryCtx) = true after abandoned empty stream closed, want false")
+	}
+	finishDelivery(nil)
+	_ = plugin.waitRecord(t, 2*time.Second)
+}
+
+func TestExecutorAdapterErrorChunkReleasesDeliverySupportBeforeChunkRead(t *testing.T) {
+	const provider = "plugin-errchunk-release-support"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-errchunk-release-support", plugin)
+
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "executor-errchunk-release-support"})
+	host := newHostWithRecords(executorRecord)
+
+	streamChunks := make(chan pluginapi.ExecutorStreamChunk, 1)
+	streamChunks <- pluginapi.ExecutorStreamChunk{Err: errors.New("bootstrap failed")}
+
+	exec := &fakeExecutor{
+		identifier: provider,
+		executeStream: func(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			return pluginapi.ExecutorStreamResponse{Chunks: streamChunks}, nil
+		},
+	}
+
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "auth-errchunk-release-support", Provider: provider}
+	deliveryCtx, finishDelivery := coreusage.WithStreamDelivery(context.Background())
+	defer finishDelivery(nil)
+
+	streamRes, err := adapter.ExecuteStream(deliveryCtx, auth, coreexecutor.Request{
+		Model:   "test-model",
+		Payload: []byte("{\"model\":\"test-model\",\"stream\":true}"),
+	}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:         true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+
+	chunk, ok := <-streamRes.Chunks
+	if !ok || chunk.Err == nil {
+		t.Fatalf("first chunk = (%+v, ok=%v), want error chunk", chunk, ok)
+	}
+	// Before streamChunks even closes or downstream acknowledges delivery, reading
+	// the error chunk must already observe StreamDeliverySupported == false so an
+	// immediate AuthManager retry cannot inherit early-cancel support.
+	if coreusage.StreamDeliverySupported(deliveryCtx) {
+		t.Fatal("StreamDeliverySupported(deliveryCtx) = true after error chunk read, want false")
+	}
+
+	close(streamChunks)
+	for range streamRes.Chunks {
+	}
+	finishDelivery(nil)
+	_ = plugin.waitRecord(t, 2*time.Second)
+}
