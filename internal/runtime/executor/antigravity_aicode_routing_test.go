@@ -830,14 +830,22 @@ func TestAICodeEndpointRoutingAndFallbackToCCPA(t *testing.T) {
 			t.Fatalf("session_id alias leaked into v1alpha payload: %s", string(seenBodies[0]))
 		}
 
-		// Direct envelope check without authID preserves the literal incoming session_id.
+		// Direct envelope check without authID hashes non-int64 incoming session_id
+		// instead of overwriting it with content-derived session ID, and preserves canonical int64.
 		doc := ojson.NewDocString(`{"session_id":"literal-top-sess-42","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
 		geminiToAntigravityDocForAuth(doc, cliproxyauth.AntigravityModelSelection{ID: "gemini-2.5-flash"}, "proj-1", nil)
-		if got := doc.Get("request.sessionId").String(); got != "literal-top-sess-42" {
-			t.Fatalf("request.sessionId = %q, want literal-top-sess-42 (doc=%s)", got, doc.String())
+		wantHashed := helps.HashAntigravitySessionID([]byte("literal-top-sess-42"))
+		if got := doc.Get("request.sessionId").String(); got != wantHashed {
+			t.Fatalf("request.sessionId = %q, want %q (doc=%s)", got, wantHashed, doc.String())
 		}
 		if doc.Get("session_id").Exists() || doc.Get("request.session_id").Exists() {
 			t.Fatalf("session_id alias was not removed: %s", doc.String())
+		}
+
+		canonicalDoc := ojson.NewDocString(`{"session_id":"-420001","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		geminiToAntigravityDocForAuth(canonicalDoc, cliproxyauth.AntigravityModelSelection{ID: "gemini-2.5-flash"}, "proj-1", nil)
+		if got := canonicalDoc.Get("request.sessionId").String(); got != "-420001" {
+			t.Fatalf("canonical request.sessionId = %q, want -420001 (doc=%s)", got, canonicalDoc.String())
 		}
 	})
 

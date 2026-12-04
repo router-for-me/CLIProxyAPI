@@ -2702,3 +2702,78 @@ func TestExtractExplicitSessionIDs_EnhancedHarnesses(t *testing.T) {
 		t.Fatalf("subagent did not inherit parent task credential: got %s, want %s", subagentAuth.ID, parentAuth.ID)
 	}
 }
+
+func TestExtractMessageHashIDs_V1InternalAndThoughtParts(t *testing.T) {
+	t.Parallel()
+
+	flatTurn1 := []byte(`{"systemInstruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]}]}`)
+	v1Turn1Camel := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]}]}}`)
+	v1Turn1Snake := []byte(`{"request":{"system_instruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]}]}}`)
+	flatTurn1Snake := []byte(`{"system_instruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]}]}`)
+	v1Turn1OmittedRole := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"parts":[{"text":"Explain sticky affinity."}]}]}}`)
+	flatTurn1OmittedRole := []byte(`{"systemInstruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"parts":[{"text":"Explain sticky affinity."}]}]}`)
+
+	flatPrimary1, flatFallback1 := extractMessageHashIDs(flatTurn1)
+	if flatPrimary1 == "" || flatFallback1 != "" {
+		t.Fatalf("flat turn1 extractMessageHashIDs() = (%q, %q), want non-empty primary and empty fallback", flatPrimary1, flatFallback1)
+	}
+
+	for name, payload := range map[string][]byte{
+		"v1internal_camel":        v1Turn1Camel,
+		"v1internal_snake":        v1Turn1Snake,
+		"flat_snake":              flatTurn1Snake,
+		"v1internal_omitted_role": v1Turn1OmittedRole,
+		"flat_omitted_role":       flatTurn1OmittedRole,
+	} {
+		gotPrimary, gotFallback := extractMessageHashIDs(payload)
+		if gotPrimary != flatPrimary1 || gotFallback != "" {
+			t.Fatalf("%s turn1 extractMessageHashIDs() = (%q, %q), want (%q, %q)", name, gotPrimary, gotFallback, flatPrimary1, "")
+		}
+	}
+
+	v1Turn2NoThought := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]},{"role":"model","parts":[{"text":"Sticky affinity pins a session to one credential."}]},{"role":"user","parts":[{"text":"Give an example."}]}]}}`)
+	v1Turn2WithThought := []byte(`{"request":{"system_instruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]},{"role":"model","parts":[{"thought":true,"text":"Internal reasoning that may be scrubbed later."},{"text":"Sticky affinity pins a session to one credential."}]},{"role":"user","parts":[{"text":"Give an example."}]}]}}`)
+
+	primaryNoThought, fallbackNoThought := extractMessageHashIDs(v1Turn2NoThought)
+	if primaryNoThought == "" || fallbackNoThought != flatPrimary1 || primaryNoThought == fallbackNoThought {
+		t.Fatalf("v1Turn2NoThought extractMessageHashIDs() = (%q, %q), want distinct full hash and fallback %q", primaryNoThought, fallbackNoThought, flatPrimary1)
+	}
+	primaryWithThought, fallbackWithThought := extractMessageHashIDs(v1Turn2WithThought)
+	if primaryWithThought != primaryNoThought || fallbackWithThought != fallbackNoThought {
+		t.Fatalf("v1Turn2WithThought extractMessageHashIDs() = (%q, %q), want (%q, %q) skipping thought:true part", primaryWithThought, fallbackWithThought, primaryNoThought, fallbackNoThought)
+	}
+
+	v1Turn2OnlyThought := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"You are a coding assistant."}]},"contents":[{"role":"user","parts":[{"text":"Explain sticky affinity."}]},{"role":"model","parts":[{"thought":true,"text":"Only thinking, no visible reply."}]}]}}`)
+	primaryOnlyThought, fallbackOnlyThought := extractMessageHashIDs(v1Turn2OnlyThought)
+	if primaryOnlyThought != flatPrimary1 || fallbackOnlyThought != "" {
+		t.Fatalf("v1Turn2OnlyThought extractMessageHashIDs() = (%q, %q), want (%q, %q)", primaryOnlyThought, fallbackOnlyThought, flatPrimary1, "")
+	}
+
+	// Ensure a payload with top-level system_instruction + input (no contents) still falls through to Responses extraction.
+	responsesPayload := []byte(`{"system_instruction":"ignored by gemini branch","instructions":"Be concise","input":[{"type":"message","role":"user","content":"hello responses"}]}`)
+	respPrimary, _ := extractMessageHashIDs(responsesPayload)
+	if respPrimary == "" {
+		t.Fatalf("responsesPayload with system_instruction + input returned empty hash")
+	}
+
+	// End-to-end sticky affinity across turn 1 and turn 2 on v1internal payloads.
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	defer selector.Stop()
+	auths := []*Auth{{ID: "auth-a"}, {ID: "auth-b"}}
+	opts1 := cliproxyexecutor.Options{OriginalRequest: v1Turn1Camel}
+	picked1, errPick1 := selector.Pick(context.Background(), "antigravity", "gemini-3-flash", opts1, auths)
+	if errPick1 != nil || picked1 == nil {
+		t.Fatalf("turn1 Pick() failed: %v", errPick1)
+	}
+	selector.OnResult(Result{AuthID: picked1.ID, Provider: "antigravity", Model: "gemini-3-flash", Success: true, Options: opts1})
+
+	opts2 := cliproxyexecutor.Options{OriginalRequest: v1Turn2WithThought}
+	reverseAuths := []*Auth{{ID: "auth-b"}, {ID: "auth-a"}}
+	picked2, errPick2 := selector.Pick(context.Background(), "antigravity", "gemini-3-flash", opts2, reverseAuths)
+	if errPick2 != nil || picked2 == nil {
+		t.Fatalf("turn2 Pick() failed: %v", errPick2)
+	}
+	if picked2.ID != picked1.ID {
+		t.Fatalf("turn2 did not stick to turn1 credential: got %q, want %q", picked2.ID, picked1.ID)
+	}
+}
