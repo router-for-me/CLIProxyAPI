@@ -1620,3 +1620,64 @@ func TestExtractAntigravityAIPolicyRequiredIDNumericAndScalarTypes(t *testing.T)
 		})
 	}
 }
+
+func TestParseAntigravityPolicyErrorContactSupportTOS(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+	}
+
+	for _, targetReason := range contactSupportReasons {
+		t.Run(targetReason, func(t *testing.T) {
+			envelopes := []struct {
+				name string
+				body string
+			}{
+				{
+					name: "object",
+					body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}`,
+				},
+				{
+					name: "array_wrapped",
+					body: `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}]`,
+				},
+				{
+					name: "response_wrapped",
+					body: `{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}}`,
+				},
+				{
+					name: "top_level_details",
+					body: `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}`,
+				},
+				{
+					name: "outranks_unsupported_client_and_validation_required",
+					body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_CLIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"aicode.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}`,
+				},
+			}
+			for _, env := range envelopes {
+				reason, credTerm, reqTerm := ParseAntigravityPolicyError([]byte(env.body))
+				if reason != targetReason || !credTerm || !reqTerm {
+					t.Fatalf("ParseAntigravityPolicyError(%s) = (%q,%v,%v), want (%q,true,true)", env.name, reason, credTerm, reqTerm, targetReason)
+				}
+				if gotStrict, okStrict := HasAntigravityStrictDenialErrorInfo([]byte(env.body)); !okStrict || gotStrict != targetReason {
+					t.Fatalf("HasAntigravityStrictDenialErrorInfo(%s) = (%q,%v), want (%q,true)", env.name, gotStrict, okStrict, targetReason)
+				}
+			}
+
+			// Untyped details must not produce typed policy classification.
+			untypedBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"` + targetReason + `"}]}}`)
+			if reason, credTerm, reqTerm := ParseAntigravityPolicyError(untypedBody); reason != "" || credTerm || reqTerm {
+				t.Fatalf("ParseAntigravityPolicyError(untyped) = (%q,%v,%v), want empty/false/false", reason, credTerm, reqTerm)
+			}
+
+			// Must override ACCESS_TOKEN_SCOPE_INSUFFICIENT and LOCATION_NOT_ELIGIBLE.
+			scopePaired := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"aicode.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"CN"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}`)
+			if gotStrict, okStrict := HasAntigravityStrictDenialErrorInfo(scopePaired); !okStrict || gotStrict != targetReason {
+				t.Fatalf("HasAntigravityStrictDenialErrorInfo(scopePaired) = (%q,%v), want (%q,true)", gotStrict, okStrict, targetReason)
+			}
+			if IsAICodeInsufficientScopeError(http.StatusForbidden, scopePaired) {
+				t.Fatalf("IsAICodeInsufficientScopeError(403, %s paired) = true, want false", targetReason)
+			}
+		})
+	}
+}

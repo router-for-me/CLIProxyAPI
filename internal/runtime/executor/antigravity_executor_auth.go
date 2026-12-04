@@ -2093,7 +2093,7 @@ func preserveAntigravityCauseTOSMetadata(dst *statusErr, cause error, statusCode
 		}
 	}
 	if (!dst.tosViolation || (dst.tosAppealURL == "" && dst.tosAppealURLText == "")) && len(responseBody) > 0 {
-		if violation := parseAntigravityTOSViolation(responseBody); violation != nil {
+		if violation := parseAntigravityTOSViolationForStatus(statusCode, responseBody); violation != nil {
 			dst.tosViolation = true
 			dst.credentialScoped = true
 			dst.requestStop = true

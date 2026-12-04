@@ -484,17 +484,33 @@ func (e GoogleInBandRPCError) IsScopeInsufficientForHTTPStatus(statusCode int) b
 	}
 }
 
+// IsTOSViolationReason reports whether a google.rpc.ErrorInfo reason (or
+// persisted disabled_reason marker) represents a terminal Antigravity
+// Terms-of-Service violation.
+func IsTOSViolationReason(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "TOS_VIOLATION",
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsStrictAICodeDenialReason reports whether a google.rpc.ErrorInfo reason is a
 // strict terminal/account/policy denial that must stop immediately and never
 // fall back from AICode v1alpha to v1internal or trigger scope cooldown.
 func IsStrictAICodeDenialReason(raw string) bool {
+	if IsTOSViolationReason(raw) {
+		return true
+	}
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "ACCOUNT_SUSPENDED",
 		"SERVICE_SUSPENDED",
 		"USER_SUSPENDED",
 		"ACCOUNT_DISABLED",
 		"USER_DISABLED",
-		"TOS_VIOLATION",
 		"AI_POLICY_REQUIRED",
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI",

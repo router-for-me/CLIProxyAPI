@@ -4540,7 +4540,7 @@ func isStructuredAntigravityTOSPayload(httpStatus int, raw string) bool {
 		if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
 			return true
 		}
-		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), antigravityTOSDisabledReason) {
+		if antigravity.IsTOSViolationReason(detail.Get("reason").String()) {
 			matched = true
 			return false
 		}
@@ -4562,7 +4562,7 @@ func hasAntigravityTOSViolation(auth *Auth) bool {
 	if !isDisabled && auth.Status == StatusActive {
 		return false
 	}
-	if strings.EqualFold(authMetadataString(auth, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) ||
+	if antigravity.IsTOSViolationReason(authMetadataString(auth, antigravityTOSDisabledReasonKey)) ||
 		authMetadataBool(auth, antigravityTOSViolationMetaKey) {
 		return true
 	}
@@ -4648,7 +4648,7 @@ func clearTOSViolationMetadata(auth *Auth) bool {
 		return false
 	}
 	changed := false
-	if strings.EqualFold(authMetadataString(auth, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
+	if antigravity.IsTOSViolationReason(authMetadataString(auth, antigravityTOSDisabledReasonKey)) {
 		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
 		changed = true
 	}
