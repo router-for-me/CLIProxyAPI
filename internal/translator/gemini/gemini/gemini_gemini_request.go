@@ -196,23 +196,34 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 		if !ojson.GetBytesNoCopy(out, cfg.container).IsObject() {
 			continue
 		}
-		if responseSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoKey); responseSchema.Exists() {
-			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseSchema.Raw)
-			d := ensureRespSchemaDoc()
-			_ = d.SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
-			_ = d.Delete(cfg.container + "." + cfg.protoKey)
-		} else if responseSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoAltKey); responseSchema.Exists() {
-			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseSchema.Raw)
-			d := ensureRespSchemaDoc()
-			_ = d.SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
-			_ = d.Delete(cfg.container + "." + cfg.protoAltKey)
-		} else if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonKey); responseJSONSchema.Exists() {
-			if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
-				_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+		protoPrimary := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoKey)
+		protoAlt := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoAltKey)
+		copiedProto := false
+		if protoPrimary.IsObject() {
+			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(protoPrimary.Raw)
+			_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+			copiedProto = true
+		} else if protoAlt.IsObject() {
+			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(protoAlt.Raw)
+			_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+			copiedProto = true
+		}
+		if protoPrimary.Exists() {
+			_ = ensureRespSchemaDoc().Delete(cfg.container + "." + cfg.protoKey)
+		}
+		if protoAlt.Exists() {
+			_ = ensureRespSchemaDoc().Delete(cfg.container + "." + cfg.protoAltKey)
+		}
+		if !copiedProto {
+			if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonKey); responseJSONSchema.IsObject() {
+				if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
+					_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+				}
 			}
-		} else if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonAltKey); responseJSONSchema.Exists() {
-			if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
-				_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonAltKey, normalizedSchema)
+			if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonAltKey); responseJSONSchema.IsObject() {
+				if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
+					_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonAltKey, normalizedSchema)
+				}
 			}
 		}
 	}
