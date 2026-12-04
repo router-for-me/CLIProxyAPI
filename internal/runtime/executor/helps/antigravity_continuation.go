@@ -168,6 +168,73 @@ func IsNonTerminalAntigravityFinishReason(reason string) bool {
 	return strings.EqualFold(strings.TrimSpace(reason), "CONTINUATION")
 }
 
+// IsTerminalAntigravityFinishReason reports whether reason indicates a
+// terminal candidate finish reason rather than an empty, unspecified, or
+// continuation marker.
+func IsTerminalAntigravityFinishReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" || trimmed == "0" || strings.EqualFold(trimmed, "FINISH_REASON_UNSPECIFIED") {
+		return false
+	}
+	return !IsNonTerminalAntigravityFinishReason(trimmed)
+}
+
+func antigravityCandidateFinishReason(cand ojson.Result) (string, bool) {
+	for _, key := range []string{"finishReason", "finish_reason"} {
+		fr := cand.Get(key)
+		if !fr.Exists() || (fr.Type != ojson.String && fr.Type != ojson.Number) {
+			continue
+		}
+		if fr.Type == ojson.Number {
+			if fr.Float() == 0 {
+				return "0", true
+			}
+			return strings.TrimSpace(fr.String()), true
+		}
+		if trimmed := strings.TrimSpace(fr.String()); trimmed != "" {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+func antigravityCandidatesHaveTerminalFinishReason(candidates ojson.Result) bool {
+	if !candidates.IsArray() {
+		return false
+	}
+	found := false
+	candidates.ForEach(func(_, cand ojson.Result) bool {
+		if !cand.IsObject() {
+			return true
+		}
+		if reason, ok := antigravityCandidateFinishReason(cand); ok && IsTerminalAntigravityFinishReason(reason) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// HasTerminalAntigravityFinishReason reports whether payload contains any
+// candidate under candidates or response.candidates with a terminal
+// finishReason or finish_reason value.
+func HasTerminalAntigravityFinishReason(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	if !root.IsObject() {
+		return false
+	}
+	for _, path := range []string{"candidates", "response.candidates"} {
+		if antigravityCandidatesHaveTerminalFinishReason(root.Get(path)) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractAntigravityRequestContinuationTokenResult(root ojson.Result) string {
 	if !root.IsObject() {
 		return ""

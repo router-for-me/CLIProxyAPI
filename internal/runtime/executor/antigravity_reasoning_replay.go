@@ -731,30 +731,67 @@ func prepareAntigravityGeminiReasoningReplayPayload(ctx context.Context, modelNa
 	return doc.Bytes(), scope, nil
 }
 
+func antigravityJSONPayloadHasTerminalEvent(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	switch ojson.GetBytesNoCopy(payload, "type").String() {
+	case "response.completed", "response.incomplete", "response.done", "message_stop":
+		return true
+	}
+	if ojson.GetBytesNoCopy(payload, "event_type").String() == "interaction.completed" {
+		return true
+	}
+	if helps.HasTerminalAntigravityFinishReason(payload) {
+		return true
+	}
+	for _, path := range []string{
+		"choices.0.finish_reason",
+		"response.choices.0.finish_reason",
+	} {
+		if finishReason := ojson.GetBytesNoCopy(payload, path); finishReason.Exists() && helps.IsTerminalAntigravityFinishReason(finishReason.String()) {
+			return true
+		}
+	}
+	return false
+}
+
 // antigravityStreamChunksHaveTerminalCommitEvent reports whether translated SSE
 // chunks carry a client-visible terminal completion/truncation event before
 // which accumulated reasoning replay items must be committed to KV.
 func antigravityStreamChunksHaveTerminalCommitEvent(chunks [][]byte) bool {
 	for _, chunk := range chunks {
+		if trimmedChunk := bytes.TrimSpace(chunk); len(trimmedChunk) > 0 && trimmedChunk[0] == '{' {
+			if antigravityJSONPayloadHasTerminalEvent(trimmedChunk) {
+				return true
+			}
+		}
 		for _, line := range bytes.Split(chunk, []byte("\n")) {
 			payload := helps.JSONPayload(line)
 			if len(payload) == 0 {
 				continue
 			}
-			switch ojson.GetBytesNoCopy(payload, "type").String() {
-			case "response.completed", "response.incomplete", "response.done", "message_stop":
+			if antigravityJSONPayloadHasTerminalEvent(payload) {
 				return true
 			}
-			if ojson.GetBytesNoCopy(payload, "event_type").String() == "interaction.completed" {
+		}
+	}
+	return false
+}
+
+func antigravityStreamChunksHaveTerminalDeliveryTailEvent(chunks [][]byte) bool {
+	for _, chunk := range chunks {
+		for _, cLine := range bytes.Split(chunk, []byte("\n")) {
+			trimmed := bytes.TrimSpace(cLine)
+			if bytes.Equal(trimmed, []byte("data: [DONE]")) || bytes.Equal(trimmed, []byte("[DONE]")) {
 				return true
 			}
-			for _, path := range []string{
-				"choices.0.finish_reason",
-				"response.choices.0.finish_reason",
-				"candidates.0.finishReason",
-				"response.candidates.0.finishReason",
-			} {
-				if finishReason := ojson.GetBytesNoCopy(payload, path); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason.String()) {
+			payload := helps.JSONPayload(cLine)
+			if len(payload) == 0 {
+				continue
+			}
+			if ojson.GetBytesNoCopy(payload, "type").String() == "message_delta" {
+				if stopReason := ojson.GetBytesNoCopy(payload, "delta.stop_reason"); stopReason.Exists() && strings.TrimSpace(stopReason.String()) != "" {
 					return true
 				}
 			}
@@ -3529,9 +3566,7 @@ func (a *antigravityReasoningReplayAccumulator) claimPrecedingTurnThoughtSignatu
 }
 
 func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload []byte) {
-	if finishReason := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "response.candidates.0.finishReason").String()); finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason) {
-		a.terminal = true
-	} else if finishReason := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "candidates.0.finishReason").String()); finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason) {
+	if helps.HasTerminalAntigravityFinishReason(payload) {
 		a.terminal = true
 	}
 	parts := ojson.GetBytesNoCopy(payload, "response.candidates.0.content.parts")
