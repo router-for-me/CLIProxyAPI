@@ -29,34 +29,58 @@ func payloadFinalizerKeyPtr(f PayloadFinalizer) uintptr {
 	return reflect.ValueOf(f).Pointer()
 }
 
+type payloadDocProbe struct {
+	doc             *ojson.Doc
+	root            string
+	overriddenPaths []string
+	filteredPaths   []string
+	trackRules      bool
+}
+
 // FinalizeDoc applies the finalizer to doc in place without probing custom wrappers.
 func (f PayloadFinalizer) FinalizeDoc(doc *ojson.Doc) {
+	_, _, _ = f.finalizeDocTracked(doc, false)
+}
+
+func (f PayloadFinalizer) finalizeDocTracked(doc *ojson.Doc, trackRules bool) (string, []string, []string) {
 	if f == nil || doc == nil {
-		return
+		return "", nil, nil
 	}
 	if ptr := payloadFinalizerKeyPtr(f); ptr != 0 && ptr == builtinFinalizerCodePtr.Load() {
-		var probe [1]byte
-		key := &probe[0]
-		payloadDocProbes.Store(key, doc)
-		_ = f(probe[:0])
+		var probeBuf [1]byte
+		key := &probeBuf[0]
+		probe := &payloadDocProbe{doc: doc, trackRules: trackRules}
+		payloadDocProbes.Store(key, probe)
+		_ = f(probeBuf[:0])
 		if _, remaining := payloadDocProbes.LoadAndDelete(key); !remaining {
-			return
+			return probe.root, probe.overriddenPaths, probe.filteredPaths
 		}
 	}
 	updated := f(doc.Bytes())
 	*doc = *ojson.NewDoc(updated)
+	return "", nil, nil
 }
 
 // NewPayloadFinalizer snapshots matching context before built-in request mutations.
 func NewPayloadFinalizer(cfg *config.Config, executor, model, protocol, root string, original []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auths ...*cliproxyauth.Auth) PayloadFinalizer {
-	requestedModel := PayloadRequestedModel(opts, req.Model)
-	requestPath := PayloadRequestPath(opts)
-	headers := opts.Headers.Clone()
-	source := append([]byte(nil), original...)
 	var auth *cliproxyauth.Auth
 	if len(auths) > 0 {
 		auth = auths[0]
 	}
+	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, req, opts, auth, nil)
+}
+
+// NewPayloadFinalizerWithSourceModels includes intermediate resolved model IDs
+// when a provider makes a second model selection after alias resolution.
+func NewPayloadFinalizerWithSourceModels(cfg *config.Config, executor, model, protocol, root string, original []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, sourceModels ...string) PayloadFinalizer {
+	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, req, opts, nil, append([]string(nil), sourceModels...))
+}
+
+func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root string, original []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, sourceModels []string) PayloadFinalizer {
+	requestedModel := PayloadRequestedModel(opts, req.Model)
+	requestPath := PayloadRequestPath(opts)
+	headers := opts.Headers.Clone()
+	source := append([]byte(nil), original...)
 	var formatCallback func(string)
 	if opts.Metadata != nil {
 		formatCallback, _ = opts.Metadata[cliproxyexecutor.FinalizedResponseFormatCallbackMetadataKey].(func(string))
@@ -65,17 +89,27 @@ func NewPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 		if len(body) == 0 && cap(body) == 1 {
 			key := &body[:1][0]
 			if v, ok := payloadDocProbes.LoadAndDelete(key); ok {
-				if doc, okDoc := v.(*ojson.Doc); okDoc && doc != nil {
-					applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, requestedModel, requestPath, headers, auth, nil)
+				if probe, okProbe := v.(*payloadDocProbe); okProbe && probe != nil && probe.doc != nil {
+					probe.root = root
+					var hooks payloadRuleHooks
+					if probe.trackRules {
+						hooks.onOverride = func(overriddenPath string) {
+							probe.overriddenPaths = append(probe.overriddenPaths, overriddenPath)
+						}
+						hooks.onFilter = func(filteredPath string) {
+							probe.filteredPaths = append(probe.filteredPaths, filteredPath)
+						}
+					}
+					applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, executor, model, protocol, opts.SourceFormat.String(), root, probe.doc, source, requestedModel, requestPath, headers, auth, sourceModels, hooks)
 					if formatCallback != nil {
-						formatCallback(strings.Clone(strings.TrimSpace(doc.Get(buildPayloadPath(root, "response_format")).String())))
+						formatCallback(strings.Clone(strings.TrimSpace(probe.doc.Get(buildPayloadPath(root, "response_format")).String())))
 					}
 				}
 				return nil
 			}
 		}
 		doc := ojson.NewDoc(body)
-		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, requestedModel, requestPath, headers, auth, nil)
+		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, requestedModel, requestPath, headers, auth, sourceModels)
 		out := body
 		if mutated {
 			out = doc.Bytes()
@@ -91,26 +125,138 @@ func NewPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 
 type payloadFinalizerKey struct{}
 
+type payloadFinalizerState struct {
+	finalize        PayloadFinalizer
+	mu              sync.RWMutex
+	root            string
+	overriddenPaths []string
+	filteredPaths   []string
+}
+
 // WithPayloadFinalizer carries the final barrier through shared request builders.
 func WithPayloadFinalizer(ctx context.Context, finalize PayloadFinalizer) context.Context {
-	return context.WithValue(ctx, payloadFinalizerKey{}, finalize)
+	return context.WithValue(ctx, payloadFinalizerKey{}, &payloadFinalizerState{finalize: finalize})
 }
 
 // FinalizePayload runs immediately before serialization or transport framing.
 func FinalizePayload(ctx context.Context, body []byte) []byte {
-	if finalize, ok := ctx.Value(payloadFinalizerKey{}).(PayloadFinalizer); ok && finalize != nil {
-		return finalize(body)
+	if ctx == nil {
+		return body
+	}
+	if state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState); ok && state != nil && state.finalize != nil {
+		return state.finalize(body)
 	}
 	return body
 }
 
 // FinalizePayloadDoc runs immediately before serialization or transport framing,
-// mutating doc in place.
+// mutating doc in place and recording which payload paths matched Payload.Override
+// and Payload.Filter rules during this single rule-engine pass.
 func FinalizePayloadDoc(ctx context.Context, doc *ojson.Doc) {
-	if doc == nil {
+	if doc == nil || ctx == nil {
 		return
 	}
-	if finalize, ok := ctx.Value(payloadFinalizerKey{}).(PayloadFinalizer); ok && finalize != nil {
-		finalize.FinalizeDoc(doc)
+	if state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState); ok && state != nil && state.finalize != nil {
+		root, overriddenPaths, filteredPaths := state.finalize.finalizeDocTracked(doc, true)
+		state.mu.Lock()
+		state.root = root
+		state.overriddenPaths = overriddenPaths
+		state.filteredPaths = filteredPaths
+		state.mu.Unlock()
 	}
+}
+
+func payloadFinalizerPathsMatch(ctx context.Context, path string, selectOverride bool, includeAncestors bool) bool {
+	if ctx == nil {
+		return false
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState)
+	if !ok || state == nil {
+		return false
+	}
+	state.mu.RLock()
+	root := state.root
+	paths := state.filteredPaths
+	if selectOverride {
+		paths = state.overriddenPaths
+	}
+	state.mu.RUnlock()
+	target := buildPayloadPath(root, path)
+	if target == "" {
+		return false
+	}
+	for _, recorded := range paths {
+		if recorded == target || (includeAncestors && strings.HasPrefix(target, recorded+".")) {
+			return true
+		}
+	}
+	return false
+}
+
+// PayloadFiltersPath reports whether a matching Payload.Filter rule evaluated
+// during the most recent FinalizePayloadDoc call on ctx targeted path (or an
+// ancestor container of path) under the finalizer's configured root.
+func PayloadFiltersPath(ctx context.Context, path string) bool {
+	return payloadFinalizerPathsMatch(ctx, path, false, true)
+}
+
+// PayloadFiltersExactPath reports whether a matching Payload.Filter rule
+// evaluated during the most recent FinalizePayloadDoc call on ctx explicitly
+// targeted path (without matching ancestor containers) under the finalizer's
+// configured root.
+func PayloadFiltersExactPath(ctx context.Context, path string) bool {
+	return payloadFinalizerPathsMatch(ctx, path, false, false)
+}
+
+// PayloadOverridesPath reports whether a matching Payload.Override or
+// Payload.OverrideRaw rule evaluated during the most recent FinalizePayloadDoc
+// call on ctx targeted path (or an ancestor container of path) under the
+// finalizer's configured root.
+func PayloadOverridesPath(ctx context.Context, path string) bool {
+	return payloadFinalizerPathsMatch(ctx, path, true, true)
+}
+
+// PayloadOverridesPathOrDescendant reports whether a matching Payload.Override
+// or Payload.OverrideRaw rule evaluated during the most recent FinalizePayloadDoc
+// call on ctx targeted path, an ancestor container of path, or a descendant
+// path under path (such as an array index like "enabledCreditTypes.0").
+func PayloadOverridesPathOrDescendant(ctx context.Context, path string) bool {
+	if PayloadOverridesPath(ctx, path) {
+		return true
+	}
+	root, paths := payloadOverriddenPaths(ctx)
+	path = strings.TrimSpace(path)
+	if path == "" || len(paths) == 0 {
+		return false
+	}
+	target := buildPayloadPath(root, path)
+	if target == "" {
+		return false
+	}
+	prefix := target + "."
+	for _, recorded := range paths {
+		if strings.HasPrefix(recorded, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func payloadOverriddenPaths(ctx context.Context) (string, []string) {
+	if ctx == nil {
+		return "", nil
+	}
+	state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState)
+	if !ok || state == nil {
+		return "", nil
+	}
+	state.mu.RLock()
+	root := state.root
+	paths := append([]string(nil), state.overriddenPaths...)
+	state.mu.RUnlock()
+	return root, paths
 }

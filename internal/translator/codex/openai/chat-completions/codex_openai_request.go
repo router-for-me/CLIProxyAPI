@@ -61,13 +61,13 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 	}
 
 	// Map reasoning effort
-	if v := root.Get("reasoning_effort"); v.Exists() {
-		_ = outDoc.Set("reasoning.effort", v.Value())
+	if v := root.Get("reasoning_effort"); v.Type == ojson.String && strings.TrimSpace(v.String()) != "" {
+		_ = outDoc.Set("reasoning.effort", strings.TrimSpace(v.String()))
 	} else if codex {
 		_ = outDoc.Set("reasoning.effort", "medium")
 	}
 	if codex {
-		if serviceTier := normalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
+		if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 			_ = outDoc.Set("service_tier", serviceTier)
 		}
 		_ = outDoc.Set("parallel_tool_calls", root.Get("parallel_tool_calls").Type != ojson.False)
@@ -808,21 +808,6 @@ func buildShortNameMap(names []string) map[string]string {
 		m[n] = uniq
 	}
 	return m
-}
-
-func normalizeCodexServiceTier(result ojson.Result) string {
-	if !result.Exists() || result.Type != ojson.String {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(result.String())) {
-	case "fast", "priority":
-		return "priority"
-	case "ultrafast":
-		return "ultrafast"
-	default:
-		return ""
-	}
 }
 
 // shortenCodexCallIDIfNeeded keeps client tool call IDs within the Codex

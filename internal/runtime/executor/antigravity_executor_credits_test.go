@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -34,6 +35,10 @@ import (
 // sync.Map, because credits hint refreshes run on background goroutines that
 // may still be writing these maps when a test's cleanup runs. Replacing the
 // variable is an unsynchronized write and races with them; Clear is not.
+func antigravityCreditsTestCacheKey(auth *cliproxyauth.Auth) any {
+	return newAntigravityCreditsCacheKey(auth.ID, cliproxyauth.AntigravityCreditsScope(auth))
+}
+
 func resetAntigravityCreditsRetryState() {
 	antigravityTOSPauseUntil.Clear()
 	antigravityCreditsFailureByAuth.Clear()
@@ -391,7 +396,7 @@ func TestAntigravityExecute_CreditsInjectedWhenConductorRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	stateValue, ok := antigravityCreditsHintRefreshByID.Load(auth.ID)
+	stateValue, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth))
 	if !ok {
 		t.Fatal("expected credits refresh state")
 	}
@@ -699,11 +704,8 @@ func TestEnsureAccessToken_WarmTokenLoadsCreditsHint(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for background credits refresh")
 	}
-	if !cliproxyauth.HasKnownAntigravityCreditsHint(auth.ID) {
-		t.Fatal("expected credits hint to be populated for warm token auth")
-	}
-	hint, ok := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
-	if !ok {
+	hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
+	if !ok || !hint.Known {
 		t.Fatal("expected credits hint lookup to succeed")
 	}
 	if !hint.Available {
@@ -729,11 +731,11 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 		},
 	}
 	t.Cleanup(func() {
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 	})
 
 	markAntigravityCreditsPermanentlyDisabled(auth)
-	if _, failed := antigravityCreditsFailureByAuth.Load(auth.ID); !failed {
+	if _, failed := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !failed {
 		t.Fatal("expected auth to be marked permanently disabled for credits")
 	}
 
@@ -758,7 +760,7 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 
 	// Once hint.UpdatedAt is older than antigravityCreditsHintRefreshInterval,
 	// maybeRefreshAntigravityCreditsHint must re-query loadCodeAssist and recover credits.
-	cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{
+	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
 		Known:           true,
 		Available:       false,
 		CreditAmount:    0,
@@ -767,7 +769,7 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 	})
 
 	exec.maybeRefreshAntigravityCreditsHint(ctx, auth, "token")
-	if value, ok := antigravityCreditsHintRefreshByID.Load(auth.ID); ok {
+	if value, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth)); ok {
 		if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
 			waitForAntigravityCreditsRefresh(t, state)
 		}
@@ -776,19 +778,19 @@ func TestMaybeRefreshAntigravityCreditsHint_RefreshesExpiredHintAndRecoversCredi
 	if loadCodeAssistCalls != 1 {
 		t.Fatalf("loadCodeAssist calls for expired hint = %d, want 1", loadCodeAssistCalls)
 	}
-	hint, ok := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
+	hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
 	if !ok || !hint.Known || !hint.Available {
 		t.Fatalf("credits hint after refresh = %#v (ok=%v), want Known=true Available=true", hint, ok)
 	}
 	if hint.CreditAmount != 2516 || hint.MinCreditAmount != 50 {
 		t.Fatalf("hint amounts = (%v, %v), want (2516, 50)", hint.CreditAmount, hint.MinCreditAmount)
 	}
-	if _, failed := antigravityCreditsFailureByAuth.Load(auth.ID); failed {
+	if _, failed := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); failed {
 		t.Fatal("expected permanently disabled credits state to be cleared after recovery")
 	}
 }
 
-func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCooldown(t *testing.T) {
+func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsDoNotBypassQuotaCooldown(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		mode := "execute"
 		if stream {
@@ -800,7 +802,7 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 
 			const model = "claude-sonnet-4-6"
 			var toppedUp atomic.Bool
-			var loadCodeAssistCalls atomic.Int32
+			var loadCodeAssistCalls, generateCalls atomic.Int32
 
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
@@ -819,6 +821,7 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 					return
 				}
 
+				generateCalls.Add(1)
 				hasCreditsFlag := strings.Contains(string(body), `"enabledCreditTypes":["GOOGLE_ONE_AI"]`)
 				if !hasCreditsFlag {
 					w.Header().Set("Content-Type", "application/json")
@@ -870,7 +873,6 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 			registry.GetGlobalRegistry().RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model}})
 			t.Cleanup(func() {
 				registry.GetGlobalRegistry().UnregisterClient(authID)
-				cliproxyauth.SetAntigravityCreditsHint(authID, cliproxyauth.AntigravityCreditsHint{})
 			})
 
 			registered, errRegister := manager.Register(context.Background(), &cliproxyauth.Auth{
@@ -888,6 +890,10 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 			if errRegister != nil {
 				t.Fatalf("register auth: %v", errRegister)
 			}
+			t.Cleanup(func() {
+				cliproxyauth.SetAntigravityCreditsHint(authID, cliproxyauth.AntigravityCreditsHint{}, registered.RegistrationEpoch)
+			})
+			refreshKey := antigravityCreditsRefreshKey(registered)
 
 			req := cliproxyexecutor.Request{
 				Model:   model,
@@ -898,24 +904,28 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 				ResponseFormat: sdktranslator.FormatAntigravity,
 			}
 
-			// Step 1: Exhaust weekly quota (QUOTA_EXHAUSTED) and credits (INSUFFICIENT_G1_CREDITS_BALANCE).
+			// The caller authorizes paid usage up front. The first request is refused for insufficient balance.
 			cliproxyauth.SetAntigravityCreditsHint(authID, cliproxyauth.AntigravityCreditsHint{
-				Known:           true,
-				Available:       true,
-				CreditAmount:    100,
-				MinCreditAmount: 50,
-				UpdatedAt:       time.Now(),
+				Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 50, UpdatedAt: time.Now(),
 			}, registered.RegistrationEpoch)
-			if stream {
-				if _, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, req, opts); errStream == nil {
-					t.Fatal("initial ExecuteStream() succeeded, want 429 after quota and credits exhaustion")
+			run := func(ctx context.Context) error {
+				if stream {
+					_, errStream := manager.ExecuteStream(ctx, []string{"antigravity"}, req, opts)
+					return errStream
 				}
-			} else {
-				if _, errExec := manager.Execute(context.Background(), []string{"antigravity"}, req, opts); errExec == nil {
-					t.Fatal("initial Execute() succeeded, want 429 after quota and credits exhaustion")
-				}
+				_, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts)
+				return errExec
 			}
-			if value, ok := antigravityCreditsHintRefreshByID.Load(authID); ok {
+			errDenied := run(cliproxyauth.WithAntigravityCredits(context.Background()))
+			var refusal interface{ StatusCode() int }
+			if !errors.As(errDenied, &refusal) || refusal.StatusCode() != http.StatusTooManyRequests ||
+				ojson.Get(errDenied.Error(), "error.details.0.reason").String() != "INSUFFICIENT_G1_CREDITS_BALANCE" {
+				t.Fatalf("first request error = %v, want original insufficient balance denial", errDenied)
+			}
+			if got := generateCalls.Load(); got != 1 {
+				t.Fatalf("inference requests = %d, want 1", got)
+			}
+			if value, ok := antigravityCreditsHintRefreshByID.Load(refreshKey); ok {
 				if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
 					waitForAntigravityCreditsRefresh(t, state)
 				}
@@ -928,57 +938,19 @@ func TestAntigravityManagerExecuteAndStream_ToppedUpCreditsRecoverDuringQuotaCoo
 				t.Fatalf("hint after exhaustion = %#v (ok=%v), want Known=true Available=false", hint, ok)
 			}
 
-			// Step 2: Top up credits and expire the cached hint/throttle window while model remains in 1h quota cooldown.
+			// Refresh balance independently. It may change the billing hint, not the model cooldown.
 			toppedUp.Store(true)
 			callsBeforeTopUp := loadCodeAssistCalls.Load()
-			if value, ok := antigravityCreditsHintRefreshByID.Load(authID); ok {
-				if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
-					state.mu.Lock()
-					state.lastAttempt = time.Now().Add(-antigravityCreditsHintRefreshInterval - time.Second)
-					state.mu.Unlock()
-				}
+			exec.updateAntigravityCreditsBalance(context.Background(), registered, "token")
+			if loadCodeAssistCalls.Load() != callsBeforeTopUp+1 {
+				t.Fatalf("balance refresh calls = %d, want exactly one", loadCodeAssistCalls.Load()-callsBeforeTopUp)
 			}
-			cliproxyauth.SetAntigravityCreditsHint(authID, cliproxyauth.AntigravityCreditsHint{
-				Known:           true,
-				Available:       false,
-				CreditAmount:    0,
-				MinCreditAmount: 1,
-				UpdatedAt:       time.Now().Add(-antigravityCreditsHintRefreshInterval - time.Second),
-			}, registered.RegistrationEpoch)
-
-			// Step 3: Request recovers via credits fallback while model cooldown is active and triggers loadCodeAssist refresh.
-			if stream {
-				streamResult, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, req, opts)
-				if errStream != nil {
-					t.Fatalf("ExecuteStream() after top-up error = %v", errStream)
-				}
-				var streamed strings.Builder
-				for chunk := range streamResult.Chunks {
-					if chunk.Err != nil {
-						t.Fatalf("unexpected stream chunk error: %v", chunk.Err)
-					}
-					streamed.Write(chunk.Payload)
-				}
-				if !strings.Contains(streamed.String(), "recovered") {
-					t.Fatalf("ExecuteStream() payload = %s, want recovered", streamed.String())
-				}
-			} else {
-				resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, req, opts)
-				if errExec != nil {
-					t.Fatalf("Execute() after top-up error = %v", errExec)
-				}
-				if !strings.Contains(string(resp.Payload), "recovered") {
-					t.Fatalf("Execute() payload = %s, want recovered", string(resp.Payload))
-				}
+			if errRun := run(context.Background()); errRun == nil ||
+				!strings.Contains(errRun.Error(), "model_cooldown") || !strings.Contains(errRun.Error(), "Insufficient Google One AI credits balance.") {
+				t.Errorf("request during model cooldown = %v, want cooldown with original denial", errRun)
 			}
-
-			if value, ok := antigravityCreditsHintRefreshByID.Load(authID); ok {
-				if state, ok := value.(*antigravityCreditsHintRefreshState); ok && state != nil {
-					waitForAntigravityCreditsRefresh(t, state)
-				}
-			}
-			if loadCodeAssistCalls.Load() <= callsBeforeTopUp {
-				t.Fatalf("loadCodeAssist calls after top-up = %d, want > %d", loadCodeAssistCalls.Load(), callsBeforeTopUp)
+			if got := generateCalls.Load(); got != 1 {
+				t.Errorf("inference requests after top-up = %d, want no additional calls", got)
 			}
 			hint, ok = cliproxyauth.GetAntigravityCreditsHint(authID, registered.RegistrationEpoch)
 			if !ok || !hint.Known || !hint.Available || hint.CreditAmount != 2516 {
@@ -1019,7 +991,7 @@ func TestUpdateAntigravityCreditsBalance_LoadCodeAssistUserAgent(t *testing.T) {
 		}
 		body, _ := io.ReadAll(req.Body)
 		_ = req.Body.Close()
-		if string(body) != `{"metadata":{"ideType":"ANTIGRAVITY"}}` {
+		if string(body) != `{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}` {
 			t.Fatalf("loadCodeAssist body = %s", string(body))
 		}
 		return &http.Response{
@@ -1979,4 +1951,898 @@ func TestUpdateAntigravityCreditsBalanceForTask_ForbiddenTOSViolation(t *testing
 			t.Fatal("antigravityInTOSPause() = true when direct call context was canceled, want false")
 		}
 	})
+}
+
+func TestClearAntigravityCreditsFailureState_DoesNotClobberConcurrentAvailableHint(t *testing.T) {
+	resetAntigravityCreditsRetryState()
+	t.Cleanup(resetAntigravityCreditsRetryState)
+
+	auth := &cliproxyauth.Auth{
+		ID:                fmt.Sprintf("ag-clear-race-%d", time.Now().UnixNano()),
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+	}
+	t.Cleanup(func() {
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
+	})
+
+	for i := 0; i < 1000; i++ {
+		markAntigravityCreditsPermanentlyDisabled(auth)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			clearAntigravityCreditsFailureState(auth)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
+				Known:           true,
+				Available:       true,
+				CreditAmount:    2516,
+				MinCreditAmount: 50,
+				PaidTierID:      "tier-1",
+				UpdatedAt:       time.Now(),
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
+		if !ok || !hint.Known || !hint.Available || hint.CreditAmount != 2516 {
+			t.Fatalf("iteration %d: hint = %#v (ok=%v), want Known=true Available=true CreditAmount=2516", i, hint, ok)
+		}
+	}
+}
+
+func TestQueueAntigravityCreditsRefresh_HomeModeScopeOrdering(t *testing.T) {
+	collectRefreshKeys := func(authID string) []string {
+		var keys []string
+		antigravityCreditsHintRefreshByID.Range(func(key, _ any) bool {
+			if ks, ok := key.(string); ok && (ks == authID || strings.HasPrefix(ks, authID+"|")) {
+				keys = append(keys, ks)
+			}
+			return true
+		})
+		return keys
+	}
+
+	waitSignal := func(t *testing.T, ch <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+
+	waitTaskDone := func(t *testing.T, task *antigravityCreditsRefreshTask) {
+		t.Helper()
+		if task == nil {
+			return
+		}
+		select {
+		case <-task.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for credits refresh task to finish")
+		}
+	}
+
+	t.Run("supersedes and cancels prior Home scope when newer credential replaces it", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		authID := "ag-home-credits-supersede"
+		startedA := make(chan struct{}, 1)
+		canceledA := make(chan struct{}, 1)
+		startedB := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		ctxA := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedA <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				canceledA <- struct{}{}
+				return nil, req.Context().Err()
+			case <-release:
+				return nil, context.Canceled
+			}
+		}))
+		ctxB := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedB <- struct{}{}
+			<-release
+			return nil, context.Canceled
+		}))
+
+		createdAt := time.Now().Add(-time.Hour)
+		authA := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+			Metadata:  map[string]any{"refresh_token": "rt-A", "email": "a@example.com", "access_token": "at-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt.Add(time.Minute),
+			UpdatedAt: createdAt.Add(time.Minute),
+			Metadata:  map[string]any{"refresh_token": "rt-B", "email": "b@example.com", "access_token": "at-B"},
+		}
+
+		e := NewAntigravityExecutor(&config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxA, authA, "at-A", 5*time.Second)
+		waitSignal(t, startedA, "authA loadCodeAssist request to start")
+		keyA := antigravityCreditsRefreshKey(authA)
+		rawStateA, okA := antigravityCreditsHintRefreshByID.Load(keyA)
+		if !okA {
+			t.Fatalf("expected refresh state for key %q", keyA)
+		}
+		stateA := rawStateA.(*antigravityCreditsHintRefreshState)
+		stateA.mu.Lock()
+		taskA := stateA.task
+		stateA.mu.Unlock()
+
+		e.queueAntigravityCreditsRefresh(ctxB, authB, "at-B", 5*time.Second)
+		waitSignal(t, startedB, "authB loadCodeAssist request to start")
+		keyB := antigravityCreditsRefreshKey(authB)
+		rawStateB, okB := antigravityCreditsHintRefreshByID.Load(keyB)
+		if !okB {
+			t.Fatalf("expected refresh state for key %q", keyB)
+		}
+		stateB := rawStateB.(*antigravityCreditsHintRefreshState)
+		stateB.mu.Lock()
+		taskB := stateB.task
+		stateB.mu.Unlock()
+
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			waitTaskDone(t, taskA)
+			waitTaskDone(t, taskB)
+		})
+
+		keys := collectRefreshKeys(authID)
+		if len(keys) != 1 || keys[0] != keyB {
+			t.Fatalf("antigravityCreditsHintRefreshByID keys = %v, want [%s]", keys, keyB)
+		}
+
+		select {
+		case <-canceledA:
+		case <-time.After(2 * time.Second):
+			t.Fatal("superseded Home credential loadCodeAssist task was not canceled")
+		}
+	})
+
+	t.Run("ignores out-of-order older Home credential snapshot without canceling or evicting newer scope", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		authID := "ag-home-credits-stale-order"
+		startedNew := make(chan struct{}, 1)
+		startedStale := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		ctxNew := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedNew <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			case <-release:
+				return nil, context.Canceled
+			}
+		}))
+		ctxStale := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedStale <- struct{}{}
+			return nil, context.Canceled
+		}))
+
+		createdAt := time.Now().Add(-time.Hour)
+		newerAuth := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt.Add(time.Minute),
+			UpdatedAt: createdAt.Add(2 * time.Minute),
+			Metadata:  map[string]any{"refresh_token": "rt-new", "email": "new@example.com", "access_token": "at-new"},
+		}
+		olderCreatedAuth := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt.Add(3 * time.Minute),
+			Metadata:  map[string]any{"refresh_token": "rt-old-created", "email": "old1@example.com", "access_token": "at-old1"},
+		}
+		olderUpdatedAuth := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt.Add(time.Minute),
+			UpdatedAt: createdAt.Add(90 * time.Second),
+			Metadata:  map[string]any{"refresh_token": "rt-old-updated", "email": "old2@example.com", "access_token": "at-old2"},
+		}
+
+		e := NewAntigravityExecutor(&config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxNew, newerAuth, "at-new", 5*time.Second)
+		waitSignal(t, startedNew, "newerAuth loadCodeAssist request to start")
+		keyNew := antigravityCreditsRefreshKey(newerAuth)
+		rawNew, okNew := antigravityCreditsHintRefreshByID.Load(keyNew)
+		if !okNew {
+			t.Fatalf("expected refresh state for key %q", keyNew)
+		}
+		stateNew := rawNew.(*antigravityCreditsHintRefreshState)
+		stateNew.mu.Lock()
+		taskNew := stateNew.task
+		stateNew.mu.Unlock()
+
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			waitTaskDone(t, taskNew)
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxStale, olderCreatedAuth, "at-old1", 5*time.Second)
+		e.queueAntigravityCreditsRefresh(ctxStale, olderUpdatedAuth, "at-old2", 5*time.Second)
+
+		keys := collectRefreshKeys(authID)
+		if len(keys) != 1 || keys[0] != keyNew {
+			t.Fatalf("antigravityCreditsHintRefreshByID keys = %v, want [%s]", keys, keyNew)
+		}
+		if taskNew.ctx.Err() != nil {
+			t.Fatalf("newer Home refresh task was unexpectedly canceled: %v", taskNew.ctx.Err())
+		}
+		select {
+		case <-startedStale:
+			t.Fatal("stale Home credential unexpectedly started a loadCodeAssist request")
+		default:
+		}
+	})
+
+	t.Run("supersedes prior Home scope when timestamps are equal and scope changed", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		authID := "ag-home-credits-equal-ts"
+		startedA := make(chan struct{}, 1)
+		canceledA := make(chan struct{}, 1)
+		startedB := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		ctxA := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedA <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				canceledA <- struct{}{}
+				return nil, req.Context().Err()
+			case <-release:
+				return nil, context.Canceled
+			}
+		}))
+		ctxB := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedB <- struct{}{}
+			<-release
+			return nil, context.Canceled
+		}))
+
+		ts := time.Now().Add(-time.Hour)
+		authA := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+			Metadata:  map[string]any{"refresh_token": "rt-eq-A", "email": "eq-a@example.com", "access_token": "at-eq-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+			Metadata:  map[string]any{"refresh_token": "rt-eq-B", "email": "eq-b@example.com", "access_token": "at-eq-B"},
+		}
+
+		e := NewAntigravityExecutor(&config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxA, authA, "at-eq-A", 5*time.Second)
+		waitSignal(t, startedA, "authA loadCodeAssist request to start")
+		keyA := antigravityCreditsRefreshKey(authA)
+		rawStateA, _ := antigravityCreditsHintRefreshByID.Load(keyA)
+		stateA := rawStateA.(*antigravityCreditsHintRefreshState)
+		stateA.mu.Lock()
+		taskA := stateA.task
+		stateA.mu.Unlock()
+
+		e.queueAntigravityCreditsRefresh(ctxB, authB, "at-eq-B", 5*time.Second)
+		waitSignal(t, startedB, "authB loadCodeAssist request to start")
+		keyB := antigravityCreditsRefreshKey(authB)
+		rawStateB, okB := antigravityCreditsHintRefreshByID.Load(keyB)
+		if !okB {
+			t.Fatalf("expected refresh state for key %q", keyB)
+		}
+		stateB := rawStateB.(*antigravityCreditsHintRefreshState)
+		stateB.mu.Lock()
+		taskB := stateB.task
+		stateB.mu.Unlock()
+
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			waitTaskDone(t, taskA)
+			waitTaskDone(t, taskB)
+		})
+
+		keys := collectRefreshKeys(authID)
+		if len(keys) != 1 || keys[0] != keyB {
+			t.Fatalf("antigravityCreditsHintRefreshByID keys = %v, want [%s]", keys, keyB)
+		}
+		select {
+		case <-canceledA:
+		case <-time.After(2 * time.Second):
+			t.Fatal("superseded equal-timestamp Home credential task was not canceled")
+		}
+	})
+
+	t.Run("superseded Home refresh task cannot arm tos-pause-window on late 403 TOS_VIOLATION", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		cfg := &config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		}
+		cfg.Antigravity.TOSPauseWindow = "1h"
+		e := NewAntigravityExecutor(cfg)
+
+		authID := "ag-home-credits-superseded-tos"
+		oldStarted := make(chan struct{})
+		releaseOld := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseOld) }) })
+
+		createdAt := time.Now().Add(-time.Hour)
+		oldAuth := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+			Metadata:  map[string]any{"refresh_token": "rt-tos-old", "email": "tos-old@example.com", "access_token": "at-tos-old"},
+		}
+		newAuth := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt.Add(time.Minute),
+			UpdatedAt: createdAt.Add(time.Minute),
+			Metadata:  map[string]any{"refresh_token": "rt-tos-new", "email": "tos-new@example.com", "access_token": "at-tos-new"},
+		}
+
+		oldCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			close(oldStarted)
+			<-releaseOld
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(antigravityTOSBody)),
+			}, nil
+		}))
+		newCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"paidTier":{"id":"pro","availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"1500","minimumCreditAmountForUsage":"50"}]}}`)),
+			}, nil
+		}))
+
+		e.queueAntigravityCreditsRefresh(oldCtx, oldAuth, "at-tos-old", 5*time.Second)
+		waitSignal(t, oldStarted, "oldAuth loadCodeAssist request to start")
+		rawOld, _ := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(oldAuth))
+		oldState := rawOld.(*antigravityCreditsHintRefreshState)
+		oldState.mu.Lock()
+		oldTask := oldState.task
+		oldState.mu.Unlock()
+
+		e.queueAntigravityCreditsRefresh(newCtx, newAuth, "at-tos-new", 5*time.Second)
+		rawNew, okNew := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(newAuth))
+		if !okNew {
+			t.Fatal("expected replacement Home refresh state to exist")
+		}
+		newState := rawNew.(*antigravityCreditsHintRefreshState)
+		newState.mu.Lock()
+		newTask := newState.task
+		newState.mu.Unlock()
+		waitTaskDone(t, newTask)
+
+		releaseOnce.Do(func() { close(releaseOld) })
+		waitTaskDone(t, oldTask)
+
+		if antigravityInTOSPause(cfg, newAuth) {
+			t.Fatal("antigravityInTOSPause() = true after late 403 TOS_VIOLATION from superseded Home task, want false")
+		}
+	})
+
+	t.Run("maybeRefreshAntigravityCreditsHint supersedes prior Home task when newer credential already has fresh hint", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		authID := "ag-home-credits-fresh-hint-evict"
+		startedA := make(chan struct{}, 1)
+		canceledA := make(chan struct{}, 1)
+		startedB := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		ctxA := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedA <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				canceledA <- struct{}{}
+				return nil, req.Context().Err()
+			case <-release:
+				return nil, context.Canceled
+			}
+		}))
+		ctxB := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedB <- struct{}{}
+			return nil, context.Canceled
+		}))
+
+		createdAt := time.Now().Add(-time.Hour)
+		authA := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+			Metadata:  map[string]any{"refresh_token": "rt-fresh-A", "email": "fresh-a@example.com", "access_token": "at-fresh-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt.Add(time.Minute),
+			UpdatedAt: createdAt.Add(time.Minute),
+			Metadata:  map[string]any{"refresh_token": "rt-fresh-B", "email": "fresh-b@example.com", "access_token": "at-fresh-B"},
+		}
+
+		e := NewAntigravityExecutor(&config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxA, authA, "at-fresh-A", 5*time.Second)
+		waitSignal(t, startedA, "authA loadCodeAssist request to start")
+		rawStateA, okA := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(authA))
+		if !okA {
+			t.Fatal("expected refresh state for authA")
+		}
+		stateA := rawStateA.(*antigravityCreditsHintRefreshState)
+		stateA.mu.Lock()
+		taskA := stateA.task
+		stateA.mu.Unlock()
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			waitTaskDone(t, taskA)
+		})
+
+		// Simulate another Home node publishing a fresh credits hint for replacement authB.
+		cliproxyauth.SetAntigravityCreditsHintForAuth(authB, cliproxyauth.AntigravityCreditsHint{
+			Known:     true,
+			Available: true,
+			UpdatedAt: time.Now(),
+		})
+
+		e.maybeRefreshAntigravityCreditsHint(ctxB, authB, "at-fresh-B")
+
+		waitSignal(t, canceledA, "superseded authA task cancellation on fresh hint")
+		if keys := collectRefreshKeys(authID); len(keys) != 0 {
+			t.Fatalf("antigravityCreditsHintRefreshByID keys = %v, want empty after fresh-hint eviction", keys)
+		}
+		select {
+		case <-startedB:
+			t.Fatal("authB unexpectedly started loadCodeAssist despite fresh hint")
+		default:
+		}
+	})
+
+	t.Run("maybeRefreshAntigravityCreditsHint supersedes prior Home task when another node holds refresh lock", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		authID := "ag-home-credits-lock-held-evict"
+		startedA := make(chan struct{}, 1)
+		canceledA := make(chan struct{}, 1)
+		startedB := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		ctxA := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedA <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				canceledA <- struct{}{}
+				return nil, req.Context().Err()
+			case <-release:
+				return nil, context.Canceled
+			}
+		}))
+		ctxB := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedB <- struct{}{}
+			return nil, context.Canceled
+		}))
+
+		createdAt := time.Now().Add(-time.Hour)
+		authA := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+			Metadata:  map[string]any{"refresh_token": "rt-lock-A", "email": "lock-a@example.com", "access_token": "at-lock-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:        authID,
+			Provider:  "antigravity",
+			CreatedAt: createdAt.Add(time.Minute),
+			UpdatedAt: createdAt.Add(time.Minute),
+			Metadata:  map[string]any{"refresh_token": "rt-lock-B", "email": "lock-b@example.com", "access_token": "at-lock-B"},
+		}
+
+		e := NewAntigravityExecutor(&config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxA, authA, "at-lock-A", 5*time.Second)
+		waitSignal(t, startedA, "authA loadCodeAssist request to start")
+		rawStateA, okA := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(authA))
+		if !okA {
+			t.Fatal("expected refresh state for authA")
+		}
+		stateA := rawStateA.(*antigravityCreditsHintRefreshState)
+		stateA.mu.Lock()
+		taskA := stateA.task
+		stateA.mu.Unlock()
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			waitTaskDone(t, taskA)
+		})
+
+		// Simulate another Home node holding the KVSetNX refresh lock for authB.
+		kvClient.setNXResult = false
+
+		e.maybeRefreshAntigravityCreditsHint(ctxB, authB, "at-lock-B")
+
+		waitSignal(t, canceledA, "superseded authA task cancellation when refresh lock is held")
+		if keys := collectRefreshKeys(authID); len(keys) != 0 {
+			t.Fatalf("antigravityCreditsHintRefreshByID keys = %v, want empty after lock-held eviction", keys)
+		}
+		select {
+		case <-startedB:
+			t.Fatal("authB unexpectedly started loadCodeAssist despite held Home refresh lock")
+		default:
+		}
+	})
+
+	t.Run("does not cancel or evict distinct auth IDs sharing a pipe-delimited prefix", func(t *testing.T) {
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+
+		kvClient := newFakeAntigravityKVClient()
+		useFakeAntigravityKVClient(t, kvClient, true, nil)
+
+		startedPipe := make(chan struct{}, 1)
+		startedPrefix := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		ctxPipe := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedPipe <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			case <-release:
+				return nil, context.Canceled
+			}
+		}))
+		ctxPrefix := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			startedPrefix <- struct{}{}
+			<-release
+			return nil, context.Canceled
+		}))
+
+		ts := time.Now().Add(-time.Hour)
+		authPipe := &cliproxyauth.Auth{
+			ID:        "team|backup",
+			Provider:  "antigravity",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+			Metadata:  map[string]any{"refresh_token": "rt-pipe", "email": "pipe@example.com", "access_token": "at-pipe"},
+		}
+		authPrefix := &cliproxyauth.Auth{
+			ID:        "team",
+			Provider:  "antigravity",
+			CreatedAt: ts,
+			UpdatedAt: ts,
+			Metadata:  map[string]any{"refresh_token": "rt-prefix", "email": "prefix@example.com", "access_token": "at-prefix"},
+		}
+
+		e := NewAntigravityExecutor(&config.Config{
+			QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+		})
+
+		e.queueAntigravityCreditsRefresh(ctxPipe, authPipe, "at-pipe", 5*time.Second)
+		waitSignal(t, startedPipe, "team|backup loadCodeAssist request to start")
+		keyPipe := antigravityCreditsRefreshKey(authPipe)
+		rawPipe, okPipe := antigravityCreditsHintRefreshByID.Load(keyPipe)
+		if !okPipe {
+			t.Fatalf("expected refresh state for key %q", keyPipe)
+		}
+		statePipe := rawPipe.(*antigravityCreditsHintRefreshState)
+		statePipe.mu.Lock()
+		taskPipe := statePipe.task
+		statePipe.mu.Unlock()
+
+		e.queueAntigravityCreditsRefresh(ctxPrefix, authPrefix, "at-prefix", 5*time.Second)
+		waitSignal(t, startedPrefix, "team loadCodeAssist request to start")
+		keyPrefix := antigravityCreditsRefreshKey(authPrefix)
+		rawPrefix, okPrefix := antigravityCreditsHintRefreshByID.Load(keyPrefix)
+		if !okPrefix {
+			t.Fatalf("expected refresh state for key %q", keyPrefix)
+		}
+		statePrefix := rawPrefix.(*antigravityCreditsHintRefreshState)
+		statePrefix.mu.Lock()
+		taskPrefix := statePrefix.task
+		statePrefix.mu.Unlock()
+
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			waitTaskDone(t, taskPipe)
+			waitTaskDone(t, taskPrefix)
+		})
+
+		if taskPipe.ctx.Err() != nil {
+			t.Fatalf("distinct auth team|backup task was unexpectedly canceled: %v", taskPipe.ctx.Err())
+		}
+		if _, ok := antigravityCreditsHintRefreshByID.Load(keyPipe); !ok {
+			t.Fatalf("distinct auth team|backup refresh key %q was unexpectedly evicted", keyPipe)
+		}
+		if _, ok := antigravityCreditsHintRefreshByID.Load(keyPrefix); !ok {
+			t.Fatalf("auth team refresh key %q missing", keyPrefix)
+		}
+	})
+}
+
+func TestDecideAntigravity429_Hub2360CeilingAndHardBilling(t *testing.T) {
+	t.Run("retryDelay exceeding 240s never returns InstantRetrySameAuth", func(t *testing.T) {
+		for _, reason := range []string{"RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED"} {
+			body := []byte(fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"241s"}]}}`, reason))
+			decision := decideAntigravity429WithHeaders(body, nil)
+			if decision.kind == antigravity429DecisionInstantRetrySameAuth {
+				t.Fatalf("%s with 241s returned InstantRetrySameAuth, must refuse same-auth retry above 240s ceiling", reason)
+			}
+		}
+	})
+
+	t.Run("hard-billing reason without RESOURCE_EXHAUSTED status still returns FullQuotaExhausted", func(t *testing.T) {
+		body := []byte(`[{"error":{"code":429,"status":"FAILED_PRECONDITION","message":"Spend limit reached","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED"}]}}]`)
+		decision := decideAntigravity429WithHeaders(body, nil)
+		if decision.kind != antigravity429DecisionFullQuotaExhausted {
+			t.Fatalf("kind = %q, want %q", decision.kind, antigravity429DecisionFullQuotaExhausted)
+		}
+	})
+
+	t.Run("soft RATE_LIMIT_EXCEEDED with daily-cloudcode-pa domain stays InstantRetrySameAuth", func(t *testing.T) {
+		body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Capacity reset after 0s.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`)
+		decision := decideAntigravity429WithHeaders(body, nil)
+		if decision.kind != antigravity429DecisionInstantRetrySameAuth {
+			t.Fatalf("kind = %q, want %q (daily-cloudcode-pa domain must not false-positive)", decision.kind, antigravity429DecisionInstantRetrySameAuth)
+		}
+	})
+
+	t.Run("C-T1-9b four Hub 2.36.0 hard-quota substrings classify as FullQuotaExhausted across JSON and plaintext", func(t *testing.T) {
+		phrases := []string{
+			"Quota exceeded per day for this model.",
+			"Your daily limit has been exceeded.",
+			"No active billing account configured.",
+			"Individual quota reached for user.",
+		}
+		for _, msg := range phrases {
+			for _, variant := range []struct {
+				name string
+				body []byte
+			}{
+				{name: "resource_exhausted_json", body: []byte(fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":%q}}`, msg))},
+				{name: "missing_status_json", body: []byte(fmt.Sprintf(`{"error":{"code":429,"message":%q}}`, msg))},
+				{name: "plaintext", body: []byte(msg)},
+			} {
+				decision := decideAntigravity429WithHeaders(variant.body, nil)
+				if decision.kind != antigravity429DecisionFullQuotaExhausted {
+					t.Fatalf("variant=%s message=%q kind=%q, want %q", variant.name, msg, decision.kind, antigravity429DecisionFullQuotaExhausted)
+				}
+			}
+		}
+
+		// Negative control: daily-cloudcode-pa hostname must NOT false-positive on missing status JSON or plaintext.
+		for _, variant := range []struct {
+			name string
+			body []byte
+		}{
+			{name: "missing_status_json", body: []byte(`{"error":{"code":429,"message":"Rate limited at daily-cloudcode-pa.googleapis.com"}}`)},
+			{name: "plaintext", body: []byte("Too many requests from daily-cloudcode-pa.googleapis.com")},
+		} {
+			decision := decideAntigravity429WithHeaders(variant.body, nil)
+			if decision.kind == antigravity429DecisionFullQuotaExhausted {
+				t.Fatalf("negative control variant=%s daily-cloudcode-pa unexpectedly classified as FullQuotaExhausted", variant.name)
+			}
+		}
+	})
+
+	t.Run("C-T1-9b 240s ceiling boundary", func(t *testing.T) {
+		now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+		atCeiling := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"240s"}]}}`)
+		if delay := antigravityCeilingRetryAfter(nil, atCeiling, now); delay != nil {
+			t.Fatalf("240s retryDelay triggered ceiling: %v", *delay)
+		}
+		aboveCeiling := []byte(`{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"241s"}]}}`)
+		if delay := antigravityCeilingRetryAfter(nil, aboveCeiling, now); delay == nil || *delay != 241*time.Second {
+			t.Fatalf("241s retryDelay ceiling = %v, want 241s", delay)
+		}
+	})
+
+	t.Run("C-T1-9c retry-after-ms precedes Retry-After in 429 decision", func(t *testing.T) {
+		hdr := http.Header{}
+		hdr.Set("Retry-After-Ms", "500")
+		hdr.Set("Retry-After", "60")
+		body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`)
+		decision := decideAntigravity429WithHeaders(body, hdr)
+		if decision.kind != antigravity429DecisionInstantRetrySameAuth {
+			t.Fatalf("kind = %q, want %q", decision.kind, antigravity429DecisionInstantRetrySameAuth)
+		}
+		if decision.retryAfter == nil || *decision.retryAfter != 500*time.Millisecond {
+			t.Fatalf("retryAfter = %v, want 500ms", decision.retryAfter)
+		}
+	})
+
+	t.Run("NEW-07 numeric gRPC code 8 and 14 and missing error.status", func(t *testing.T) {
+		grpc8Quota := []byte(`{"error":{"code":8,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`)
+		if d := decideAntigravity429WithHeaders(grpc8Quota, nil); d.kind != antigravity429DecisionFullQuotaExhausted {
+			t.Fatalf("gRPC 8 QUOTA_EXHAUSTED kind = %q, want %q", d.kind, antigravity429DecisionFullQuotaExhausted)
+		}
+
+		grpc14Cap := []byte(`{"error":{"code":14,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.5s"}]}}`)
+		if d := decideAntigravity429WithHeaders(grpc14Cap, nil); d.kind != antigravity429DecisionInstantRetrySameAuth {
+			t.Fatalf("gRPC 14 MODEL_CAPACITY_EXHAUSTED kind = %q, want %q", d.kind, antigravity429DecisionInstantRetrySameAuth)
+		}
+
+		missingStatusQuota := []byte(`{"error":{"code":429,"message":"quota_exhausted for project"}}`)
+		if d := decideAntigravity429WithHeaders(missingStatusQuota, nil); d.kind != antigravity429DecisionFullQuotaExhausted {
+			t.Fatalf("missing status quota_exhausted kind = %q, want %q", d.kind, antigravity429DecisionFullQuotaExhausted)
+		}
+
+		plain429 := []byte(`{"error":{"message":"too many requests"}}`)
+		if d := decideAntigravity429WithHeaders(plain429, nil); d.kind != antigravity429DecisionSoftRetry {
+			t.Fatalf("unstructured too many requests kind = %q, want %q", d.kind, antigravity429DecisionSoftRetry)
+		}
+	})
+
+	t.Run("NEW-05 newAntigravityStatusErrWithHeaders redacts plt and inline tokens while preserving tosAppealURL", func(t *testing.T) {
+		const fullAppealURL = "https://accounts.google.com/appeal?plt=SECRET_APPEAL_PLT_999&hl=en"
+		body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Suspended ya29.a0AfB_secretTok 1//0gSecretRef sk-proj-0123456789abcdef9999","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"` + fullAppealURL + `","appeal_url_link_text":"Submit Appeal"}}]}}`)
+		sErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, body)
+		msg := sErr.Error()
+		for _, leaked := range []string{"SECRET_APPEAL_PLT_999", "ya29.a0AfB_secretTok", "1//0gSecretRef", "sk-proj-0123456789abcdef9999"} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("statusErr.Error() leaked %q: %s", leaked, msg)
+			}
+		}
+		meta := sErr.TOSAppealMetadata()
+		if meta["tos_appeal_url"] != fullAppealURL {
+			t.Fatalf("TOSAppealMetadata()[tos_appeal_url] = %q, want %q", meta["tos_appeal_url"], fullAppealURL)
+		}
+	})
+}
+
+func TestSignOutMissingAICodeScopeOperatorWarning(t *testing.T) {
+	resetAntigravityAICodeCaches()
+	t.Cleanup(resetAntigravityAICodeCaches)
+
+	baseNow := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	origNow := antigravityNow
+	antigravityNow = func() time.Time { return curNow }
+	t.Cleanup(func() { antigravityNow = origNow })
+
+	origLevel := log.GetLevel()
+	log.SetLevel(log.WarnLevel)
+	t.Cleanup(func() { log.SetLevel(origLevel) })
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+
+	cfg := &config.Config{}
+	exec := NewAntigravityExecutor(cfg)
+	auth := &cliproxyauth.Auth{
+		ID:                t.Name(),
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+		Metadata: map[string]any{
+			"refresh_token": "1//0gTopSecretRefreshToken_DoNotLog",
+			"access_token":  "ya29.a0AfB_TopSecretAccessToken_DoNotLog",
+		},
+	}
+
+	// Store catalog snapshot with sign-out-missing-aicode-scope enabled.
+	if ok := cliproxyauth.StoreAntigravityModelCatalogFull(
+		context.Background(),
+		auth,
+		map[string]string{"gemini-2.5-flash": "MODEL_GEMINI_25_FLASH"},
+		nil, nil, nil, nil,
+		&cliproxyauth.AntigravityAICodeCatalogMetadata{
+			ExperimentFlags: map[string]bool{
+				cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope: true,
+			},
+			FlagsLoaded:      true,
+			RouteFingerprint: cliproxyauth.AntigravitySnapshotRouteFingerprint(auth, cfg),
+		},
+	); !ok {
+		t.Fatal("StoreAntigravityModelCatalogFull() = false, want true")
+	}
+	t.Cleanup(func() {
+		_, _ = cliproxyauth.ClearStaleRouteAntigravityModelEnumSnapshotWithStatus(context.Background(), auth, "", true)
+	})
+
+	hook.Reset()
+	cacheKey := antigravityAICodeCacheKey(auth)
+	exec.markAICodeScopeMissingWithContext(t.Context(), auth, cacheKey, nil, curNow)
+	exec.markAICodeScopeMissingWithContext(t.Context(), auth, cacheKey, nil, curNow.Add(5*time.Minute))
+
+	countMatching := func() int {
+		n := 0
+		for _, entry := range hook.AllEntries() {
+			if entry.Level == log.WarnLevel && entry.Data["flag"] == cliproxyauth.AntigravityAICodeFlagSignOutMissingAICodeScope {
+				n++
+				if entry.Data["auth_id"] != auth.ID {
+					t.Fatalf("warn entry auth_id = %v, want %q", entry.Data["auth_id"], auth.ID)
+				}
+				if strings.Contains(entry.Message, "TopSecret") {
+					t.Fatalf("warn entry leaked secret token: %s", entry.Message)
+				}
+			}
+		}
+		return n
+	}
+	if got := countMatching(); got != 1 {
+		t.Fatalf("warning count within cooldown window = %d, want 1", got)
+	}
+
+	// After cooldown window expires, a subsequent scope miss may warn again.
+	curNow = baseNow.Add(antigravityAICodeScopeCooldownDuration + time.Minute)
+	exec.markAICodeScopeMissingWithContext(t.Context(), auth, cacheKey, nil, curNow)
+	if got := countMatching(); got != 2 {
+		t.Fatalf("warning count after cooldown expiry = %d, want 2", got)
+	}
 }

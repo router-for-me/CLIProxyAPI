@@ -45,6 +45,24 @@ func TestConvertClaudeRequestToCodex_MaxOutputTokens(t *testing.T) {
 	}
 }
 
+func TestConvertClaudeRequestToCodex_DefaultsMissingToolInputToEmptyObject(t *testing.T) {
+	input := []byte(`{"model":"test-model","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"get_time"}]}]}`)
+
+	out, errConvert := ConvertClaudeRequestToCodex("test-model", input, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertClaudeRequestToCodex() error = %v", errConvert)
+	}
+
+	functionCall := ojson.GetBytesNoCopy(out, `input.#(type=="function_call")`)
+	arguments := functionCall.Get("arguments")
+	if arguments.Type != ojson.String {
+		t.Fatalf("function_call.arguments type = %v, want string; item=%s", arguments.Type, functionCall.Raw)
+	}
+	if got := arguments.String(); got != "{}" {
+		t.Fatalf("function_call.arguments = %q, want %q; item=%s", got, "{}", functionCall.Raw)
+	}
+}
+
 func TestConvertClaudeRequestToCodex_SystemMessageScenarios(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -298,6 +316,18 @@ func TestConvertClaudeRequestToCodex_ServiceTier(t *testing.T) {
 			wantExists:      true,
 		},
 		{
+			name:            "Ultrafast passes through",
+			serviceTierJSON: `"ultrafast"`,
+			want:            "ultrafast",
+			wantExists:      true,
+		},
+		{
+			name:            "Ultrafast trimmed and case insensitive",
+			serviceTierJSON: `"  ULTRAFAST  "`,
+			want:            "ultrafast",
+			wantExists:      true,
+		},
+		{
 			name:            "Unsupported tier is omitted",
 			serviceTierJSON: `"default"`,
 		},
@@ -357,6 +387,25 @@ func TestConvertClaudeRequestToCodex_ServiceTier(t *testing.T) {
 	}
 }
 
+func TestConvertClaudeRequestToResponses_ServiceTierUltrafastStaysCodexOnly(t *testing.T) {
+	input := []byte(`{"model":"gpt-5.4","service_tier":"ultrafast","messages":[{"role":"user","content":"Reply with OK"}]}`)
+
+	responsesOut, errResponses := ConvertClaudeRequestToResponses("gpt-5.4", input, false)
+	if errResponses != nil {
+		t.Fatalf("ConvertClaudeRequestToResponses() error = %v", errResponses)
+	}
+	if tier := ojson.GetBytesNoCopy(responsesOut, "service_tier"); tier.Exists() {
+		t.Fatalf("standard Responses conversion forwarded Codex-only ultrafast tier: %s", responsesOut)
+	}
+
+	codexOut, errCodex := ConvertClaudeRequestToCodex("gpt-5.4", input, false)
+	if errCodex != nil {
+		t.Fatalf("ConvertClaudeRequestToCodex() error = %v", errCodex)
+	}
+	if got := ojson.GetBytesNoCopy(codexOut, "service_tier").String(); got != "ultrafast" {
+		t.Fatalf("codex service_tier = %q, want ultrafast; output=%s", got, codexOut)
+	}
+}
 func TestConvertClaudeRequestToCodex_ShortenLongToolUseIDs(t *testing.T) {
 	longID := "toolu_" + strings.Repeat("a", 62)
 	if len(longID) <= 64 {

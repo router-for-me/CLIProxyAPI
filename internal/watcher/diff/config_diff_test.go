@@ -822,22 +822,25 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	newCfg := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     " ./data/kv.db ",
+			Disabled:            true,
+			Path:                " ./data/kv.db ",
+			ThoughtSignatureTTL: " 48h ",
 		},
 	}
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "kv-store.disabled: false -> true")
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
+	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     "./data/kv.db",
+			Disabled:            true,
+			Path:                "./data/kv.db",
+			ThoughtSignatureTTL: "48h",
 		},
 	}
 	if unchanged := BuildConfigChangeDetails(newCfg, samePathTrimmed); len(unchanged) != 0 {
-		t.Fatalf("whitespace-only path difference produced changes: %v", unchanged)
+		t.Fatalf("whitespace-only path or TTL difference produced changes: %v", unchanged)
 	}
 }
 
@@ -943,5 +946,51 @@ func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
 	}
 	if noDiff := BuildConfigChangeDetails(emptyA, emptyB); len(noDiff) != 0 {
 		t.Fatalf("expected no diff between nil and empty SensitivePatternsReplace slices, got %v", noDiff)
+	}
+}
+
+func TestBuildConfigChangeDetails_DevinModelLevelCooling(t *testing.T) {
+	oldCfg := &config.Config{}
+	newCfg := &config.Config{
+		Devin: config.DevinConfig{ModelLevelCooling: true},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "devin.model-level-cooling: false -> true")
+}
+
+func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
+	ruleA := config.RequestScopedErrorRule{Status: 400, Match: []string{"err_a"}, Action: "stop"}
+	ruleB := config.RequestScopedErrorRule{Status: 500, Match: []string{"err_b"}, Action: "continue"}
+
+	oldCfg := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{ruleA}},
+		},
+	}
+	newCfg := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{ruleA, ruleB}},
+		},
+	}
+
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "vertex[0].request-scoped-errors: updated (1 -> 2 entries)")
+
+	commaOld := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{{Status: 400, Match: []string{"a,b"}, Action: "stop"}}},
+		},
+	}
+	commaNew := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{{Status: 400, Match: []string{"a", "b"}, Action: "stop"}}},
+		},
+	}
+	expectContains(t, BuildConfigChangeDetails(commaOld, commaNew), "vertex[0].request-scoped-errors: updated (1 -> 1 entries)")
+
+	emptyNil := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "v1"}}}
+	emptySlice := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{}}}}
+	if noDiff := BuildConfigChangeDetails(emptyNil, emptySlice); len(noDiff) != 0 {
+		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
 	}
 }

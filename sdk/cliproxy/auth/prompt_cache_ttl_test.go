@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
@@ -134,7 +135,7 @@ func TestSessionAffinityCacheAwareTTLFollowsPromptCache(t *testing.T) {
 	if !selector.cache.TouchTTL(key, first.ID, time.Minute) {
 		t.Fatal("TouchTTL() missed selected binding")
 	}
-	if refreshed := selector.cache.entries[key]; refreshed.binding != binding || refreshed.expiresAt.Before(expiresAt) {
+	if refreshed := selector.cache.entries[key]; !reflect.DeepEqual(refreshed.binding, binding) || refreshed.expiresAt.Before(expiresAt) {
 		t.Fatalf("result refresh changed selection metadata or shortened expiry: %+v", refreshed)
 	}
 	reused, err := selector.Pick(context.Background(), "claude", "claude-opus-5-5", opts, auths)

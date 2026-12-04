@@ -92,9 +92,12 @@ func TestConvertClaudeRequestToCodex_CommentaryMarkerRestoresCommentaryMessage(t
 		if got := commentary.Get("content.0.text").String(); got != "COMMENTARY_SENTINEL" {
 			t.Fatalf("stream=%v: commentary text = %q, want COMMENTARY_SENTINEL", stream, got)
 		}
+		if inputs[0].Get("phase").Exists() || inputs[3].Get("phase").Exists() {
+			t.Fatalf("stream=%v: user messages must not carry phase: %s", stream, result)
+		}
 		final := inputs[2]
-		if final.Get("type").String() != "message" || final.Get("role").String() != "assistant" || final.Get("phase").Exists() {
-			t.Fatalf("stream=%v: third input should be a plain assistant message, got %s", stream, final.Raw)
+		if final.Get("type").String() != "message" || final.Get("role").String() != "assistant" || final.Get("phase").String() != "final_answer" {
+			t.Fatalf("stream=%v: third input should be a final_answer assistant message, got %s", stream, final.Raw)
 		}
 		if got := final.Get("content.0.text").String(); got != "FINAL_SENTINEL" {
 			t.Fatalf("stream=%v: final text = %q, want FINAL_SENTINEL", stream, got)
@@ -159,6 +162,223 @@ func TestConvertClaudeRequestToCodex_CommentaryMarkerRoundTripFromResponse(t *te
 	if strings.Contains(string(result), testCommentaryMarkerSignature) {
 		t.Fatalf("internal marker leaked into upstream request: %s", result)
 	}
+	inputs := ojson.GetBytesNoCopy(result, "input").Array()
+	if len(inputs) != 4 {
+		t.Fatalf("got %d input items, want 4: %s", len(inputs), result)
+	}
+	if inputs[1].Get("phase").String() != "commentary" {
+		t.Fatalf("round trip lost commentary phase: %s", inputs[1].Raw)
+	}
+	if inputs[2].Get("phase").String() != "final_answer" {
+		t.Fatalf("round trip lost final_answer phase: %s", inputs[2].Raw)
+	}
+}
+
+func TestConvertClaudeRequestToCodex_AssistantTextPhaseInference(t *testing.T) {
+	t.Run("plain assistant string and array text close with final_answer", func(t *testing.T) {
+		payload := []byte(`{"model":"gpt-6.2-sol","max_tokens":128,"messages":[
+			{"role":"user","content":"Turn 1"},
+			{"role":"assistant","content":"String reply"},
+			{"role":"user","content":"Turn 2"},
+			{"role":"assistant","content":[{"type":"text","text":"Array reply"}]},
+			{"role":"user","content":"Turn 3"}
+		]}`)
+		result, errConvert := ConvertClaudeRequestToCodex("gpt-6.2-sol", payload, false)
+		if errConvert != nil {
+			t.Fatalf("conversion error: %v", errConvert)
+		}
+		inputs := ojson.GetBytesNoCopy(result, "input").Array()
+		if len(inputs) != 5 {
+			t.Fatalf("got %d input items, want 5: %s", len(inputs), result)
+		}
+		for _, idx := range []int{0, 2, 4} {
+			if inputs[idx].Get("phase").Exists() {
+				t.Fatalf("user input[%d] must not carry phase: %s", idx, inputs[idx].Raw)
+			}
+		}
+		for _, idx := range []int{1, 3} {
+			if got := inputs[idx].Get("phase").String(); got != "final_answer" {
+				t.Fatalf("assistant input[%d].phase = %q, want final_answer: %s", idx, got, inputs[idx].Raw)
+			}
+		}
+	})
+
+	t.Run("preamble text before tool_use reasoning or commentary uses commentary phase", func(t *testing.T) {
+		sig := validCodexReasoningSignature()
+		payload := []byte(`{"model":"gpt-6.2-astra","messages":[
+			{"role":"user","content":"Check repo"},
+			{"role":"assistant","content":[
+				{"type":"text","text":"Before reasoning"},
+				{"type":"thinking","thinking":"r","signature":"` + sig + `"},
+				{"type":"text","text":"Before commentary"},
+				{"type":"thinking","thinking":"Relayed commentary","signature":"` + testCommentaryMarkerSignature + `"},
+				{"type":"text","text":"Before tool"},
+				{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"pwd"}},
+				{"type":"text","text":"Closing text"}
+			]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}
+		]}`)
+		result, errConvert := ConvertClaudeRequestToCodex("gpt-6.2-astra", payload, false)
+		if errConvert != nil {
+			t.Fatalf("conversion error: %v", errConvert)
+		}
+		inputs := ojson.GetBytesNoCopy(result, "input").Array()
+		// user, msg(Before reasoning), reasoning, msg(Before commentary), msg(Relayed commentary), msg(Before tool), function_call, msg(Closing text), function_call_output
+		if len(inputs) != 9 {
+			t.Fatalf("got %d input items, want 9: %s", len(inputs), result)
+		}
+		wantPhases := map[int]string{
+			1: "commentary",
+			3: "commentary",
+			4: "commentary",
+			5: "commentary",
+			7: "final_answer",
+		}
+		for idx, want := range wantPhases {
+			if got := inputs[idx].Get("phase").String(); got != want {
+				t.Fatalf("input[%d].phase = %q, want %q: %s", idx, got, want, inputs[idx].Raw)
+			}
+		}
+	})
+
+	t.Run("trailing dropped foreign thinking does not demote final_answer", func(t *testing.T) {
+		payload := []byte(`{"model":"gpt-6.2-sol","messages":[
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":[
+				{"type":"text","text":"Done"},
+				{"type":"thinking","thinking":"claude thought","signature":"EqoBCkgIARABGAIqQ"}
+			]},
+			{"role":"user","content":"Next"}
+		]}`)
+		result, errConvert := ConvertClaudeRequestToCodex("gpt-6.2-sol", payload, false)
+		if errConvert != nil {
+			t.Fatalf("conversion error: %v", errConvert)
+		}
+		inputs := ojson.GetBytesNoCopy(result, "input").Array()
+		if len(inputs) != 3 {
+			t.Fatalf("got %d input items, want 3: %s", len(inputs), result)
+		}
+		if got := inputs[1].Get("phase").String(); got != "final_answer" {
+			t.Fatalf("assistant input[1].phase = %q, want final_answer: %s", got, inputs[1].Raw)
+		}
+	})
+
+	t.Run("no-output tool_search_tool_result and unknown tool_reference do not demote final_answer", func(t *testing.T) {
+		payload := []byte(`{"model":"gpt-6.2-sol","messages":[
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":[
+				{"type":"text","text":"Done"},
+				{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[]}},
+				{"type":"tool_reference","tool_name":"UnknownDeferredTool"}
+			]}
+		]}`)
+		result, errConvert := ConvertClaudeRequestToCodex("gpt-6.2-sol", payload, false)
+		if errConvert != nil {
+			t.Fatalf("conversion error: %v", errConvert)
+		}
+		inputs := ojson.GetBytesNoCopy(result, "input").Array()
+		if len(inputs) != 2 {
+			t.Fatalf("got %d input items, want 2: %s", len(inputs), result)
+		}
+		if got := inputs[1].Get("phase").String(); got != "final_answer" {
+			t.Fatalf("assistant input[1].phase = %q, want final_answer: %s", got, inputs[1].Raw)
+		}
+	})
+
+	t.Run("consecutive split assistant messages demote earlier text to commentary", func(t *testing.T) {
+		payload := []byte(`{"model":"gpt-6.2-sol","messages":[
+			{"role":"user","content":"Run checks"},
+			{"role":"assistant","content":[{"type":"text","text":"Let me check first."}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]},
+			{"role":"assistant","content":[{"type":"text","text":"Part one"}]},
+			{"role":"assistant","content":[{"type":"text","text":"Final part"}]},
+			{"role":"assistant","content":[{"type":"thinking","thinking":"foreign","signature":"EqoBCkgIARABGAIqQ"}]},
+			{"role":"user","content":"Thanks"}
+		]}`)
+		result, errConvert := ConvertClaudeRequestToCodex("gpt-6.2-sol", payload, false)
+		if errConvert != nil {
+			t.Fatalf("conversion error: %v", errConvert)
+		}
+		inputs := ojson.GetBytesNoCopy(result, "input").Array()
+		// user, commentary("Let me check first."), function_call, function_call_output, commentary("Part one"), final_answer("Final part"), user
+		if len(inputs) != 7 {
+			t.Fatalf("got %d input items, want 7: %s", len(inputs), result)
+		}
+		if got := inputs[1].Get("phase").String(); got != "commentary" {
+			t.Fatalf("split preamble input[1].phase = %q, want commentary: %s", got, inputs[1].Raw)
+		}
+		if got := inputs[4].Get("phase").String(); got != "commentary" {
+			t.Fatalf("split first text input[4].phase = %q, want commentary: %s", got, inputs[4].Raw)
+		}
+		if got := inputs[5].Get("phase").String(); got != "final_answer" {
+			t.Fatalf("split closing text input[5].phase = %q, want final_answer: %s", got, inputs[5].Raw)
+		}
+	})
+
+	t.Run("non-GPT responses targets do not receive inferred phase while GPT and aliases do", func(t *testing.T) {
+		payload := []byte(`{"model":"placeholder","messages":[
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":[{"type":"text","text":"Answer"}]},
+			{"role":"user","content":"Next"}
+		]}`)
+		for _, tc := range []struct {
+			name string
+			fn   func() ([]byte, error)
+		}{
+			{
+				name: "codex grok",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToCodex("grok-4.5", payload, false) },
+			},
+			{
+				name: "codex meta muse",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToCodex("muse-spark-1.3", payload, false) },
+			},
+			{
+				name: "codex kimi",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToCodex("kimi-k2.5", payload, false) },
+			},
+			{
+				name: "generic responses unknown model",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToResponses("my-unknown-model", payload, false) },
+			},
+		} {
+			result, errConvert := tc.fn()
+			if errConvert != nil {
+				t.Fatalf("%s conversion error: %v", tc.name, errConvert)
+			}
+			inputs := ojson.GetBytesNoCopy(result, "input").Array()
+			if inputs[1].Get("phase").Exists() {
+				t.Fatalf("%s must not receive inferred assistant phase: %s", tc.name, inputs[1].Raw)
+			}
+		}
+		for _, tc := range []struct {
+			name string
+			fn   func() ([]byte, error)
+		}{
+			{
+				name: "codex gpt",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToCodex("gpt-6.2-sol", payload, false) },
+			},
+			{
+				name: "responses gpt",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToResponses("gpt-6.2-sol", payload, false) },
+			},
+			{
+				name: "codex unmapped deployment alias",
+				fn:   func() ([]byte, error) { return ConvertClaudeRequestToCodex("my-deployment", payload, false) },
+			},
+		} {
+			result, errConvert := tc.fn()
+			if errConvert != nil {
+				t.Fatalf("%s conversion error: %v", tc.name, errConvert)
+			}
+			inputs := ojson.GetBytesNoCopy(result, "input").Array()
+			if got := inputs[1].Get("phase").String(); got != "final_answer" {
+				t.Fatalf("%s assistant phase = %q, want final_answer: %s", tc.name, got, inputs[1].Raw)
+			}
+		}
+	})
 }
 
 func TestConvertClaudeRequestToCodexWithCompat_CommentaryMarkerRestoresTextNotReasoning(t *testing.T) {

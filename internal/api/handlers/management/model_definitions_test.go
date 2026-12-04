@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -276,6 +277,93 @@ func TestRefreshModelDefinitions_UpdatesCatalogAndReportsChangedProviders(t *tes
 	}
 }
 
+func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
+	modelsDir := filepath.Join("..", "..", "..", "registry", "models")
+	baseModels, errReadModels := os.ReadFile(filepath.Join(modelsDir, "models.json"))
+	if errReadModels != nil {
+		t.Fatal(errReadModels)
+	}
+	baseCodex, errReadCodex := os.ReadFile(filepath.Join(modelsDir, "codex_client_models.json"))
+	if errReadCodex != nil {
+		t.Fatal(errReadCodex)
+	}
+	baseDevin, errReadDevin := os.ReadFile(filepath.Join(modelsDir, "devin_models.json"))
+	if errReadDevin != nil {
+		t.Fatal(errReadDevin)
+	}
+
+	generalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseModels)
+	}))
+	t.Cleanup(generalSrv.Close)
+
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseCodex)
+	}))
+	t.Cleanup(codexSrv.Close)
+
+	devinSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseDevin)
+	}))
+	t.Cleanup(devinSrv.Close)
+
+	var proxiedHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedHits.Add(1)
+		outbound, errReq := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
+		if errReq != nil {
+			http.Error(w, errReq.Error(), http.StatusBadGateway)
+			return
+		}
+		outbound.Header = r.Header.Clone()
+		direct := &http.Client{Transport: &http.Transport{Proxy: nil}}
+		resp, errDo := direct.Do(outbound)
+		if errDo != nil {
+			http.Error(w, errDo.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Errorf("proxy upstream response body close error: %v", errClose)
+			}
+		}()
+		for key, values := range resp.Header {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	cfg := &config.Config{
+		AuthDir: t.TempDir(),
+		SDKConfig: config.SDKConfig{
+			ProxyURL: proxySrv.URL,
+		},
+		Models: config.ModelCatalogs{
+			Catalog:      generalSrv.URL,
+			CodexCatalog: codexSrv.URL,
+			DevinCatalog: devinSrv.URL,
+		},
+	}
+	h := NewHandlerWithoutConfigFilePath(cfg, nil)
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/model-definitions/refresh", nil)
+	h.RefreshModelDefinitions(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if proxiedHits.Load() != 3 {
+		t.Fatalf("proxiedHits = %d, want 3 (all three catalogs routed via configured proxy-url)", proxiedHits.Load())
+	}
+}
+
 type oauthCatalogPlugin struct {
 	provider string
 	models   []pluginapi.ModelInfo
@@ -375,5 +463,58 @@ func TestGetStaticModelDefinitions_OAuthPluginCatalogDecoupledFromRegistry(t *te
 				t.Fatalf("models = %#v, want [demo-a demo-blocked]", body.Models)
 			}
 		})
+	}
+}
+
+func TestGetStaticModelDefinitions_V8NamespacesCopilotAndDevin(t *testing.T) {
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+
+	invokeV8 := func(channel string, v8 bool) []registry.ModelInfo {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		if v8 {
+			ctx.Set(ConfigV8ContextKey, true)
+		}
+		ctx.Params = gin.Params{{Key: "channel", Value: channel}}
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/"+channel, nil)
+		h.GetStaticModelDefinitions(ctx)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("channel=%s v8=%t status=%d body=%s", channel, v8, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Models []registry.ModelInfo `json:"models"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &body); errUnmarshal != nil {
+			t.Fatalf("unmarshal %s: %v", channel, errUnmarshal)
+		}
+		if len(body.Models) == 0 {
+			t.Fatalf("channel=%s v8=%t returned no models", channel, v8)
+		}
+		return body.Models
+	}
+
+	for _, channel := range []string{"copilot", "devin"} {
+		prefix := channel + "/"
+		v8Models := invokeV8(channel, true)
+		v0Models := invokeV8(channel, false)
+		if len(v8Models) != len(v0Models) {
+			t.Fatalf("%s lengths: v8=%d v0=%d", channel, len(v8Models), len(v0Models))
+		}
+		for i := range v8Models {
+			if strings.HasPrefix(v0Models[i].ID, prefix) {
+				t.Fatalf("%s v0 model unexpectedly prefixed: %q", channel, v0Models[i].ID)
+			}
+			if want := prefix + v0Models[i].ID; v8Models[i].ID != want {
+				t.Fatalf("%s v8 model[%d] = %q, want %q", channel, i, v8Models[i].ID, want)
+			}
+		}
+	}
+
+	claudeV8 := invokeV8("claude", true)
+	claudeV0 := invokeV8("claude", false)
+	if claudeV8[0].ID != claudeV0[0].ID || strings.HasPrefix(claudeV8[0].ID, "claude/") {
+		t.Fatalf("claude models should remain unprefixed: v8=%q v0=%q", claudeV8[0].ID, claudeV0[0].ID)
 	}
 }

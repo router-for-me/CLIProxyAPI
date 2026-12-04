@@ -109,3 +109,52 @@ func TestSafeErrorDiagnosticDoesNotExtractURLQueryValues(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeDiagnosticForLogRedactsBareGoogleTokensAPIKeysAndAppealPLT(t *testing.T) {
+	diagnostic := "upstream failed with ya29.a0AfB_secretAccessToken123 and 1//0gSecretRefreshToken_456 and sk-proj-0123456789abcdef9999 " +
+		"appeal https://accounts.google.com/appeal?plt=SECRET_PLT_TOKEN_789&hl=en"
+	got := SafeDiagnosticForLog(diagnostic)
+	for _, leaked := range []string{
+		"ya29.a0AfB_secretAccessToken123",
+		"1//0gSecretRefreshToken_456",
+		"sk-proj-0123456789abcdef9999",
+		"SECRET_PLT_TOKEN_789",
+	} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("SafeDiagnosticForLog() leaked %q in %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "?plt=[REDACTED]&hl=en") {
+		t.Fatalf("SafeDiagnosticForLog() = %q, want plt=[REDACTED] preserved in URL", got)
+	}
+
+	// RedactInlineSecrets preserves surrounding JSON syntax including \u0026-escaped query params.
+	rawJSON := `{"error":{"message":"bad ya29.a0AfB_jsonTok","appeal_url":"https://accounts.google.com/appeal?hl=en\u0026plt=JSON_PLT_SECRET"}}`
+	redactedJSON := RedactInlineSecrets(rawJSON)
+	if strings.Contains(redactedJSON, "ya29.a0AfB_jsonTok") || strings.Contains(redactedJSON, "JSON_PLT_SECRET") {
+		t.Fatalf("RedactInlineSecrets() leaked secret in JSON: %s", redactedJSON)
+	}
+	if !strings.Contains(redactedJSON, `\u0026plt=[REDACTED]"`) {
+		t.Fatalf("RedactInlineSecrets() corrupted JSON escaped plt param: %s", redactedJSON)
+	}
+
+	// Standalone and start-of-string plt= values must be redacted and remain idempotent.
+	for _, sample := range []string{
+		"appeal denied: plt=PRIVATE_VALUE",
+		"plt=PRIVATE_VALUE",
+		"appeal denied: plt=PRIVATE_VALUE, retry later",
+	} {
+		gotDiag := SafeDiagnosticForLog(sample)
+		if strings.Contains(gotDiag, "PRIVATE_VALUE") {
+			t.Fatalf("SafeDiagnosticForLog(%q) leaked PRIVATE_VALUE: %q", sample, gotDiag)
+		}
+		if !strings.Contains(gotDiag, "plt=[REDACTED]") || strings.Contains(gotDiag, "[REDACTED]]") {
+			t.Fatalf("SafeDiagnosticForLog(%q) = %q, want idempotent plt=[REDACTED]", sample, gotDiag)
+		}
+		redactedOnce := RedactCredentialSecrets(sample)
+		redactedTwice := RedactCredentialSecrets(redactedOnce)
+		if redactedOnce != redactedTwice {
+			t.Fatalf("RedactCredentialSecrets(%q) is not idempotent: once=%q twice=%q", sample, redactedOnce, redactedTwice)
+		}
+	}
+}

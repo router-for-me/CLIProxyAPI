@@ -96,6 +96,9 @@ const (
 	SessionAffinityProviderMetadataKey = "session_affinity_provider"
 	// SessionAffinityModelMetadataKey carries the model used during session affinity selection.
 	SessionAffinityModelMetadataKey = "session_affinity_model"
+	// CrossAccountFailoverMetadataKey indicates that the current execution attempt failed over
+	// to a different credential than the session's previously bound or attempted auth.
+	CrossAccountFailoverMetadataKey = "cross_account_failover"
 )
 
 // Request encapsulates the translated payload that will be sent to a provider executor.
@@ -229,11 +232,18 @@ type Options struct {
 	OriginalRequest []byte
 	// SourceFormat identifies the inbound schema.
 	SourceFormat sdktranslator.Format
+	// AntigravityNativeSafetyEnums identifies native AICode numeric safety categories
+	// for SDK callers providing FormatAntigravity. Set it only when the producer
+	// is known to use the AICode schema, not for Vertex or mixed-format input.
+	AntigravityNativeSafetyEnums bool
 	// ResponseFormat identifies the downstream response schema.
 	// Empty means responses should use SourceFormat for backward compatibility.
 	ResponseFormat sdktranslator.Format
 	// Metadata carries extra execution hints shared across selection and executors.
 	Metadata map[string]any
+	// WebsocketCallerScope records frontend authentication before Home dispatch updates
+	// the usage identity. An empty captured scope delegates to the forwarded credentials.
+	WebsocketCallerScope *string
 	// RequestBeforeAuthInterceptor runs before after-auth interception on bound follow-up turns.
 	RequestBeforeAuthInterceptor RequestBeforeAuthInterceptor
 	// RequestAfterAuthInterceptor runs after credential selection and before executor translation.

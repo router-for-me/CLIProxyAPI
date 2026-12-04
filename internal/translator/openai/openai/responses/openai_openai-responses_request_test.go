@@ -24,6 +24,37 @@ func prettyJSONForTest(raw []byte) string {
 	return out.String()
 }
 
+func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_DefaultsEmptyFunctionArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		argumentsField string
+	}{
+		{name: "omitted"},
+		{name: "empty", argumentsField: `,"arguments":""`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"input": [
+					{"type":"function_call","call_id":"call_1","name":"ping"%s},
+					{"type":"function_call_output","call_id":"call_1","output":"pong"}
+				]
+			}`, tc.argumentsField))
+
+			out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-4o", raw, false)
+			if err != nil {
+				t.Fatalf("convert request: %v", err)
+			}
+			arguments := ojson.GetBytesNoCopy(out, "messages.0.tool_calls.0.function.arguments")
+			if arguments.Type != ojson.String {
+				t.Fatalf("function.arguments type = %v, want string; output=%s", arguments.Type, out)
+			}
+			if got := arguments.String(); got != "{}" {
+				t.Fatalf("function.arguments = %q, want %q; output=%s", got, "{}", out)
+			}
+		})
+	}
+}
+
 func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_MergeConsecutiveFunctionCalls(t *testing.T) {
 	raw := []byte(`{
 		"input": [
@@ -2815,6 +2846,168 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 					t.Fatalf("err = %v, want UnsupportedPartError{Type:%q}", err, tc.wantType)
 				}
 			})
+		}
+	})
+}
+
+func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_PreservesJSONStringToolOutputsAsText(t *testing.T) {
+	jsonOutputs := []struct {
+		name   string
+		output string
+	}{
+		{
+			name:   "directory listing array with file and dir",
+			output: `[{"type":"file","name":".gitignore","path":".gitignore","size":194},{"type":"dir","name":"src","path":"src"}]`,
+		},
+		{
+			name:   "audio object record",
+			output: `{"type":"audio","title":"Intro","duration":215}`,
+		},
+		{
+			name:   "video object record",
+			output: `{"type":"video","title":"Clip","duration":42}`,
+		},
+		{
+			name:   "file record with file_id",
+			output: `{"type":"file","file_id":"file-abc","filename":"notes.txt"}`,
+		},
+		{
+			name:   "single input_image object record",
+			output: `{"type":"input_image","image_url":"https://example.com/photo.png"}`,
+		},
+		{
+			name:   "array with file_id record",
+			output: `[{"type":"file","file_id":"file-abc","filename":"notes.txt"}]`,
+		},
+		{
+			name:   "mixed array with valid image and unknown type",
+			output: `[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"dir","name":"src"}]`,
+		},
+		{
+			name:   "mixed array with valid image and non-object element",
+			output: `[{"type":"input_image","image_url":"data:image/png;base64,AA=="},"extra"]`,
+		},
+		{
+			name:   "non-URL image string",
+			output: `[{"type":"input_image","image_url":"not an image URL"}]`,
+		},
+		{
+			name:   "opaque non-URL image filename",
+			output: `[{"type":"input_image","image_url":"avatar.png"}]`,
+		},
+		{
+			name:   "hostless https URL",
+			output: `[{"type":"input_image","image_url":"https://:443/image.png"}]`,
+		},
+		{
+			name:   "non-image data URL",
+			output: `[{"type":"image_url","image_url":{"url":"data:text/plain;base64,SGVsbG8="}}]`,
+		},
+		{
+			name:   "unsupported explicit input_image detail",
+			output: `[{"type":"input_image","image_url":"https://example.com/generated.png","detail":"medium"}]`,
+		},
+		{
+			name:   "unsupported explicit image_url detail",
+			output: `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"medium"}}]`,
+		},
+		{
+			name:   "leading non-JSON NBSP whitespace before image array",
+			output: "\u00a0" + `[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]`,
+		},
+	}
+
+	for _, tc := range jsonOutputs {
+		t.Run("function_call_output/"+tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"model": "gpt-5",
+				"input": [
+					{"type": "function_call", "call_id": "call_1", "name": "inspect", "arguments": "{}"},
+					{"type": "function_call_output", "call_id": "call_1", "output": %q}
+				]
+			}`, tc.output))
+
+			out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+			if errConvert != nil {
+				t.Fatalf("unexpected error: %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+				t.Fatalf("messages count = %d, want 2 (no relayed user message); out=%s", got, out)
+			}
+			content := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if content.Type != ojson.String || content.String() != tc.output {
+				t.Fatalf("tool content = %s (type=%v), want string %q; out=%s", content.Raw, content.Type, tc.output, out)
+			}
+		})
+
+		t.Run("custom_tool_call_output/"+tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"model": "gpt-5",
+				"input": [
+					{"type": "custom_tool_call", "call_id": "call_1", "name": "inspect", "input": "{}"},
+					{"type": "custom_tool_call_output", "call_id": "call_1", "output": %q}
+				]
+			}`, tc.output))
+
+			out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+			if errConvert != nil {
+				t.Fatalf("unexpected error: %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+				t.Fatalf("messages count = %d, want 2 (no relayed user message); out=%s", got, out)
+			}
+			content := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if content.Type != ojson.String || content.String() != tc.output {
+				t.Fatalf("custom tool content = %s (type=%v), want string %q; out=%s", content.Raw, content.Type, tc.output, out)
+			}
+		})
+
+		t.Run("inline_tool_media/"+tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"model": "gpt-5",
+				"input": [
+					{"type": "function_call", "call_id": "call_1", "name": "inspect", "arguments": "{}"},
+					{"type": "function_call_output", "call_id": "call_1", "output": %q}
+				]
+			}`, tc.output))
+
+			out, errConvert := convertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false, true)
+			if errConvert != nil {
+				t.Fatalf("unexpected error: %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+				t.Fatalf("messages count = %d, want 2; out=%s", got, out)
+			}
+			content := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if content.Type != ojson.String || content.String() != tc.output {
+				t.Fatalf("inline tool content = %s (type=%v), want string %q; out=%s", content.Raw, content.Type, tc.output, out)
+			}
+		})
+	}
+
+	t.Run("standalone orphan string tool outputs stay plain text", func(t *testing.T) {
+		listing := `[{"type":"file","name":".gitignore","path":".gitignore","size":194},{"type":"dir","name":"src","path":"src"}]`
+		fileRec := `{"type":"file","file_id":"file-abc","filename":"notes.txt"}`
+		raw := []byte(fmt.Sprintf(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_1", "output": %q},
+				{"type": "custom_tool_call_output", "call_id": "orphan_2", "output": %q}
+			]
+		}`, listing, fileRec))
+
+		out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if errConvert != nil {
+			t.Fatalf("unexpected error: %v", errConvert)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+			t.Fatalf("messages count = %d, want 2; out=%s", got, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.content"); got.Type != ojson.String || got.String() != listing {
+			t.Fatalf("messages.0.content = %s (type=%v), want string %q", got.Raw, got.Type, listing)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content"); got.Type != ojson.String || got.String() != fileRec {
+			t.Fatalf("messages.1.content = %s (type=%v), want string %q", got.Raw, got.Type, fileRec)
 		}
 	})
 }
