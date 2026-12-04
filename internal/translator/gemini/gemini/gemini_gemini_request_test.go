@@ -1154,3 +1154,274 @@ func TestConvertGeminiRequestToGemini_PreservesInvalidFunctionCallInNonModelTurn
 		})
 	}
 }
+
+func TestConvertGeminiRequestToGemini_NullResponseSchema_Issue8767(t *testing.T) {
+	t.Run("null responseSchema preserves and normalizes responseJsonSchema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"responseSchema": null,
+				"responseJsonSchema": {
+					"type": 6,
+					"properties": {
+						"answer": {"type": 1, "minLength": "3"}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.responseSchema").Exists() {
+			t.Fatalf("expected generationConfig.responseSchema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generationConfig.responseJsonSchema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generationConfig.responseJsonSchema to remain a JSON object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("type"); got.Type != ojson.String || got.String() != "object" {
+			t.Errorf("responseJsonSchema.type = %s (type %v), want string object", got.Raw, got.Type)
+		}
+		if got := respSchema.Get("properties.answer.type"); got.Type != ojson.String || got.String() != "string" {
+			t.Errorf("responseJsonSchema.properties.answer.type = %s (type %v), want string", got.Raw, got.Type)
+		}
+		if got := respSchema.Get("properties.answer.minLength"); got.Type != ojson.Number || got.Int() != 3 {
+			t.Errorf("responseJsonSchema.properties.answer.minLength = %s (type %v), want number 3", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("null responseSchema alone is deleted without creating null responseJsonSchema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"responseSchema": null
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.responseSchema").Exists() {
+			t.Fatalf("expected generationConfig.responseSchema to be deleted, got: %s", out)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.responseJsonSchema").Exists() {
+			t.Fatalf("expected generationConfig.responseJsonSchema not to be created, got: %s", out)
+		}
+	})
+
+	t.Run("null responseSchema falls through to valid response_schema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"responseSchema": null,
+				"response_schema": {
+					"type": 6,
+					"properties": {
+						"title": {"type": 1}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.responseSchema").Exists() {
+			t.Fatalf("expected generationConfig.responseSchema to be deleted, got: %s", out)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.response_schema").Exists() {
+			t.Fatalf("expected generationConfig.response_schema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generationConfig.responseJsonSchema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generationConfig.responseJsonSchema object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("properties.title.type"); got.Type != ojson.String || got.String() != "string" {
+			t.Errorf("responseJsonSchema.properties.title.type = %s (type %v), want string", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("null response_schema in generationConfig preserves responseJsonSchema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"response_schema": null,
+				"responseJsonSchema": {
+					"type": 6,
+					"properties": {
+						"ok": {"type": 4}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.response_schema").Exists() {
+			t.Fatalf("expected generationConfig.response_schema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generationConfig.responseJsonSchema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generationConfig.responseJsonSchema object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("properties.ok.type"); got.Type != ojson.String || got.String() != "boolean" {
+			t.Errorf("responseJsonSchema.properties.ok.type = %s (type %v), want boolean", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("snake_case generation_config null response_schema preserves response_json_schema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generation_config": {
+				"response_schema": null,
+				"response_json_schema": {
+					"type": 6,
+					"properties": {
+						"score": {"type": 2}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generation_config.response_schema").Exists() {
+			t.Fatalf("expected generation_config.response_schema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generation_config.response_json_schema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generation_config.response_json_schema object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("properties.score.type"); got.Type != ojson.String || got.String() != "number" {
+			t.Errorf("response_json_schema.properties.score.type = %s (type %v), want number", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("snake_case generation_config null responseSchema preserves response_json_schema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generation_config": {
+				"responseSchema": null,
+				"response_json_schema": {
+					"type": 6,
+					"properties": {
+						"count": {"type": 3}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generation_config.responseSchema").Exists() {
+			t.Fatalf("expected generation_config.responseSchema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generation_config.response_json_schema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generation_config.response_json_schema object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("properties.count.type"); got.Type != ojson.String || got.String() != "integer" {
+			t.Errorf("response_json_schema.properties.count.type = %s (type %v), want integer", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("null responseJsonSchema does not shadow response_json_schema normalization", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"responseJsonSchema": null,
+				"response_json_schema": {
+					"type": 6,
+					"properties": {
+						"name": {"type": 1}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generationConfig.response_json_schema")
+		if got := respSchema.Get("type"); got.Type != ojson.String || got.String() != "object" {
+			t.Errorf("response_json_schema.type = %s (type %v), want string object", got.Raw, got.Type)
+		}
+		if got := respSchema.Get("properties.name.type"); got.Type != ojson.String || got.String() != "string" {
+			t.Errorf("response_json_schema.properties.name.type = %s (type %v), want string", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("non-object responseSchema is deleted without overwriting valid responseJsonSchema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"responseSchema": "invalid",
+				"responseJsonSchema": {
+					"type": "object",
+					"properties": {
+						"answer": {"type": "string", "minLength": "2"}
+					}
+				}
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.responseSchema").Exists() {
+			t.Fatalf("expected generationConfig.responseSchema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generationConfig.responseJsonSchema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generationConfig.responseJsonSchema to remain object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("properties.answer.minLength"); got.Type != ojson.Number || got.Int() != 2 {
+			t.Errorf("responseJsonSchema.properties.answer.minLength = %s (type %v), want number 2", got.Raw, got.Type)
+		}
+	})
+
+	t.Run("valid responseSchema object deletes coexisting null response_schema", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"generationConfig": {
+				"responseSchema": {
+					"type": 6,
+					"properties": {
+						"summary": {"type": 1}
+					}
+				},
+				"response_schema": null
+			}
+		}`)
+
+		out, err := ConvertGeminiRequestToGemini("gemini-3-flash", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.responseSchema").Exists() {
+			t.Fatalf("expected generationConfig.responseSchema to be deleted, got: %s", out)
+		}
+		if ojson.GetBytesNoCopy(out, "generationConfig.response_schema").Exists() {
+			t.Fatalf("expected generationConfig.response_schema to be deleted, got: %s", out)
+		}
+		respSchema := ojson.GetBytesNoCopy(out, "generationConfig.responseJsonSchema")
+		if !respSchema.IsObject() {
+			t.Fatalf("expected generationConfig.responseJsonSchema object, got raw=%s out=%s", respSchema.Raw, out)
+		}
+		if got := respSchema.Get("properties.summary.type"); got.Type != ojson.String || got.String() != "string" {
+			t.Errorf("responseJsonSchema.properties.summary.type = %s (type %v), want string", got.Raw, got.Type)
+		}
+	})
+}
