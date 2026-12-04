@@ -225,6 +225,8 @@ func TestCodexModelOverrideRemovalAndHome(t *testing.T) {
 func TestCodexModelOverrideNotifiesCodexRefresh(t *testing.T) {
 	useCodexOverrideTestCatalogs(t)
 	changes := make(chan []string, 4)
+	// Flush notifications queued by earlier tests while no callback was set.
+	SetModelRefreshCallback(func([]string) {})
 	SetModelRefreshCallback(func(providers []string) { changes <- providers })
 	t.Cleanup(func() { SetModelRefreshCallback(nil) })
 
