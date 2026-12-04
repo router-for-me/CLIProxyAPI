@@ -848,7 +848,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		businessMode = helps.IsAntigravityBusinessAICodeHost(aicodeBaseURL)
 		experience := helps.AntigravityAICodeExperienceWithSelection(auth, selection)
 		userTier := resolveAntigravityUserTierWithSelection(auth, selection)
-		quotaProject = helps.AntigravityAICodeQuotaProject(auth, reqOpts.headers, projectID)
+		quotaProject = helps.AntigravityAICodeQuotaProject(auth, projectID)
 		businessParent := ""
 		if businessMode {
 			businessParent = helps.FormatAntigravityBusinessParent(quotaProject)
