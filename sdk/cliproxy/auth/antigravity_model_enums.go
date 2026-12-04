@@ -940,6 +940,19 @@ func ResolveAntigravityAICodeQuotaProject(auth *Auth) string {
 	return ""
 }
 
+// ResolveAntigravityAICodeLocation resolves the Gemini Enterprise license
+// location of an Antigravity credential from Attributes["aicode_location"] or
+// Metadata["aicode_location"], or "" when neither holds a valid location.
+func ResolveAntigravityAICodeLocation(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if location := antigravity.NormalizeBusinessAICodeLocation(auth.Attributes["aicode_location"]); location != "" {
+		return location
+	}
+	return antigravity.NormalizeBusinessAICodeLocation(authMetadataString(auth, "aicode_location"))
+}
+
 func resolveAntigravityAICodeQuotaProjectForSnapshot(auth *Auth) string {
 	return ResolveAntigravityAICodeQuotaProject(auth)
 }
@@ -984,11 +997,16 @@ func antigravityAdminEndpointCandidates(auth *Auth, preferList bool) []string {
 
 // ResolveAntigravityCustomAICodeBaseURL accepts only validated AICode endpoints
 // from administrator attributes, never endpoints from OAuth credential metadata.
+// Without one, a credential's license location selects the Business AICode
+// endpoint that serves it, built from a fixed template.
 func ResolveAntigravityCustomAICodeBaseURL(auth *Auth) (string, bool) {
 	for _, candidate := range antigravityAdminEndpointCandidates(auth, false) {
 		if validated, ok := antigravity.ValidateAntigravityCustomAICodeBaseURL(candidate); ok {
 			return validated, true
 		}
+	}
+	if endpoint := antigravity.BusinessAICodeEndpointForLocation(ResolveAntigravityAICodeLocation(auth)); endpoint != "" {
+		return endpoint, true
 	}
 	return "", false
 }

@@ -1145,7 +1145,9 @@ func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Cont
 		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
 	rejectedToken = strings.TrimSpace(rejectedToken)
-	if usingAICode {
+	// A Business AICode license is called with the credential's own OAuth token,
+	// so it is renewed by the standard refresh below.
+	if aicodeBaseURL, _ := resolveAntigravityAICodeBaseURL(auth); usingAICode && helps.AntigravityBusinessAICodeLocation(auth, aicodeBaseURL) == "" {
 		tok, errAI := e.ensureAICodeAccessTokenWithRejected(ctx, auth, rejectedToken)
 		return tok, nil, errAI
 	}

@@ -687,6 +687,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	hasExplicitValidatedMode := antigravityToolChoiceModeIsValidatedDoc(doc)
 	hasV1InternalOnlyThinkingLevel := antigravityThinkingLevelRequiresV1InternalDoc(doc)
 	_, wantAICode, usePreprod := resolveAntigravityAICodeTarget(e.cfg, auth, selection)
+	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
+	licenseLocation := helps.AntigravityBusinessAICodeLocation(auth, aicodeBaseURL)
 	useAICode := false
 	aicodeToken := ""
 	if !isContinuationReq && !hasExplicitValidatedMode && !hasV1InternalOnlyThinkingLevel && wantAICode {
@@ -694,6 +696,10 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			log.Debugf("antigravity executor: missing verified paidTier for %s, routing via v1internal", antigravityAuthID(auth))
 		} else if e.isAICodeLocationBlocked(auth) {
 			return out, statusErr{code: http.StatusForbidden, msg: "antigravity: upstream location not eligible", requestStop: true}
+		} else if licenseLocation != "" {
+			// A license takes the credential's own OAuth token, not a downscoped one.
+			useAICode = true
+			aicodeToken = token
 		} else if mintedToken, errMint := e.ensureAICodeAccessTokenWithFlags(ctx, auth, selection.AICodeExperimentFlags); errMint == nil {
 			if strings.TrimSpace(mintedToken) == "" {
 				return out, invalidAntigravityAICodeTokenError()
@@ -830,7 +836,6 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	}
 
 	var (
-		aicodeBaseURL   string
 		businessMode    bool
 		quotaProject    string
 		defaultExp      = strings.TrimSpace(helps.AntigravityAICodeDefaultExperience(selection, doc.Get("requestType").String()))
@@ -844,11 +849,15 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 				return out, statusErr{code: http.StatusBadRequest, msg: errSafety.Error(), requestScoped: true, requestStop: true}
 			}
 		}
-		aicodeBaseURL, _ = resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
 		businessMode = helps.IsAntigravityBusinessAICodeHost(aicodeBaseURL)
 		experience := helps.AntigravityAICodeExperienceWithSelection(auth, selection)
 		userTier := resolveAntigravityUserTierWithSelection(auth, selection)
-		quotaProject = helps.AntigravityAICodeQuotaProject(auth, reqOpts.headers, projectID)
+		quotaHeaders := reqOpts.headers
+		if licenseLocation != "" {
+			// A license is addressed by the credential's own project, never by an inbound header.
+			quotaHeaders = nil
+		}
+		quotaProject = helps.AntigravityAICodeQuotaProject(auth, quotaHeaders, projectID)
 		businessParent := ""
 		if businessMode {
 			businessParent = helps.FormatAntigravityBusinessParent(quotaProject)
@@ -962,6 +971,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	aicodePath := antigravityAICodeGeneratePath
 	if stream {
 		aicodePath = antigravityAICodeStreamPath
+	}
+	if licenseLocation != "" {
+		aicodePath = antigravity.BusinessAICodeResourcePath(quotaProject, licenseLocation, aicodePath)
 	}
 	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
 		ctx, auth, aicodeBaseURL, aicodePath, stream, alt, aicodeToken, aicodePayload, reqOpts, quotaProject, extraHeaders,

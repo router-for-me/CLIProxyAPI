@@ -476,3 +476,28 @@ func TestShouldOmitAntigravityUserProjectHeader_PaygoAndEnterprise(t *testing.T)
 		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, cloudcode-pa) = false, want true")
 	}
 }
+
+func TestAntigravityBusinessAICodeLocation(t *testing.T) {
+	license := &cliproxyauth.Auth{Metadata: map[string]any{"aicode_location": "eu"}}
+	for _, tc := range []struct {
+		name    string
+		auth    *cliproxyauth.Auth
+		baseURL string
+		want    string
+	}{
+		{name: "regional business host", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com", want: "eu"},
+		{name: "regional business host with a path", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com/v1alpha:generateContent", want: "eu"},
+		{name: "global business host for an eu license", auth: license, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
+		{name: "other regional business host", auth: license, baseURL: "https://businessaicode.us.rep.googleapis.com", want: ""},
+		{name: "non-Google host naming businessaicode", auth: license, baseURL: "https://businessaicode.example.com", want: ""},
+		{name: "non-Google host with the license host as prefix", auth: license, baseURL: "https://businessaicode.eu.rep.googleapis.com.example.com", want: ""},
+		{name: "plain http", auth: license, baseURL: "http://businessaicode.eu.rep.googleapis.com", want: ""},
+		{name: "consumer host", auth: license, baseURL: antigravity.AICodeAPIEndpoint, want: ""},
+		{name: "no location", auth: &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "pj-1"}}, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
+		{name: "nil auth", auth: nil, baseURL: antigravity.BusinessAICodeAPIEndpoint, want: ""},
+	} {
+		if got := AntigravityBusinessAICodeLocation(tc.auth, tc.baseURL); got != tc.want {
+			t.Errorf("%s: AntigravityBusinessAICodeLocation() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

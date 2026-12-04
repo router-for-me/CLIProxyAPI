@@ -1368,6 +1368,11 @@ oauth:
                                          # (overridden by USE_AICODE=true|false)
       # Administrators can set ANTIGRAVITY_MODEL_ENDPOINT_URL for v1internal or AICODE_ENDPOINT_URL for v1alpha.
       # These are trusted service-wide origins. Endpoint URLs in credential metadata are not used.
+      # A Gemini Enterprise credential instead names its license with aicode_location (e.g. eu, us, global)
+      # next to project_id: v1alpha calls then use projects/<project>/locations/<location> on the Business AICode
+      # endpoint of that location (businessaicode.<location>.rep.googleapis.com, or businessaicode.googleapis.com for global),
+      # with the credential's own OAuth token and X-Goog-User-Project: <project>; auth_mode is not needed.
+      # An administrator endpoint other than that one keeps the credential on the collection-level calls.
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)

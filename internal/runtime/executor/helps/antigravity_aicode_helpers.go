@@ -65,6 +65,10 @@ const (
 // must be omitted for auth and targetURL per Hub 2.36.0 rules (always omitted
 // for business_agent_platform_paygo and non-AICode Google hosts).
 func ShouldOmitAntigravityUserProjectHeader(auth *cliproxyauth.Auth, targetURL string) bool {
+	if AntigravityBusinessAICodeLocation(auth, targetURL) != "" {
+		// A Gemini Enterprise license call always names the license project.
+		return false
+	}
 	return antigravity.ShouldOmitAntigravityUserProjectHeader(AntigravityAuthMode(auth), targetURL)
 }
 
@@ -73,6 +77,22 @@ func ShouldOmitAntigravityUserProjectHeader(auth *cliproxyauth.Auth, targetURL s
 // sessionId is omitted from the request proto.
 func IsAntigravityBusinessAICodeHost(rawURL string) bool {
 	return strings.Contains(extractAntigravityLowerHostname(rawURL), "businessaicode")
+}
+
+// AntigravityBusinessAICodeLocation returns the credential's Gemini Enterprise
+// license location when baseURL is the Business AICode endpoint of that
+// location, or "" otherwise. With a location, v1alpha calls address the license
+// resource projects/{project}/locations/{location}, name the license project in
+// X-Goog-User-Project and carry the credential's own OAuth token: Business
+// AICode rejects the downscoped auth/aicode token with
+// ACCESS_TOKEN_SCOPE_INSUFFICIENT. Binding the location to its exact Google
+// endpoint keeps that token away from any other origin.
+func AntigravityBusinessAICodeLocation(auth *cliproxyauth.Auth, baseURL string) string {
+	location := cliproxyauth.ResolveAntigravityAICodeLocation(auth)
+	if !antigravity.IsBusinessAICodeEndpointForLocation(location, baseURL) {
+		return ""
+	}
+	return location
 }
 
 // IsAntigravityPreprodAICodeHost reports whether rawURL targets a preprod
