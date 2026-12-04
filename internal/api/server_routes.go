@@ -777,6 +777,7 @@ func (s *Server) handleHomeCodexClientModels(c *gin.Context, clientVersion strin
 	if len(decisions) != 0 && home.Current().SupportsDecisions() {
 		s.handlers.ApplyDecisionsModelCapabilities(c, payload, decisions)
 	}
+	codexmodels.ApplyUltrafastAvailability(payload, manager.HasCodexUltrafast())
 	body, errMarshal := codexmodels.MarshalCompact(payload)
 	if errMarshal != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMarshal.Error()})

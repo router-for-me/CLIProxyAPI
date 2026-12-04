@@ -1020,8 +1020,12 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errSession != nil {
 		return nil, errSession
 	}
+	helps.NormalizeCodexServiceTierDoc(doc, auth)
 	helps.FinalizePayloadDoc(ctx, doc)
 	body = doc.Bytes()
+	if errTier := helps.ValidateCodexServiceTier(body, auth); errTier != nil {
+		return nil, errTier
+	}
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {
 		return nil, errMarker
 	}

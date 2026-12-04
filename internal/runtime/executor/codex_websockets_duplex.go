@@ -723,11 +723,18 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
 					}
 					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts))
+					helps.NormalizeCodexServiceTierDoc(steerDoc, auth)
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
 					_ = steerDoc.Set("type", "response.steer")
 					parent := strings.Clone(steerDoc.Get("previous_response_id").String())
 					steerEventID := strings.Clone(steerDoc.Get("event_id").String())
 					payload = steerDoc.Bytes()
+					if errTier := helps.ValidateCodexServiceTier(payload, auth); errTier != nil {
+						if !reject(errTier.Error()) {
+							return
+						}
+						continue
+					}
 					if errMarker := helps.ValidateCodexSessionInstructionMarker(payload, opts.SourceFormat); errMarker != nil {
 						if !reject(errMarker.Error()) {
 							return
