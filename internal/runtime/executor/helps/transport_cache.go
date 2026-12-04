@@ -94,12 +94,13 @@ func NewTransportCache[K comparable](capacity int) *TransportCache[K] {
 	}
 }
 
-// Get returns the transport cached under key, calling build on the first use of
-// that key. Concurrent callers observe the same instance.
+// Get returns the transport cached under key, invoking build outside the cache
+// lock on a miss. Concurrent callers for the same key may run build in parallel,
+// but only the first inserted transport is retained; duplicates have their idle
+// connections closed so concurrent callers observe the same instance.
 //
 // A build error is propagated without being cached, so a later call can retry and
-// a failed lookup never occupies a cache slot. build must not call back into the
-// same cache.
+// a failed lookup never occupies a cache slot.
 func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*http.Transport, error) {
 	if c == nil {
 		return nil, errors.New("transport cache: nil cache")
@@ -109,17 +110,13 @@ func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*
 	}
 
 	c.mu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			c.mu.Unlock()
-		}
-	}()
 	if element, ok := c.items[key]; ok {
 		c.order.MoveToFront(element)
 		transport := element.Value.(*transportCacheEntry[K]).transport
+		c.mu.Unlock()
 		return transport, nil
 	}
+	c.mu.Unlock()
 
 	transport, errBuild := build()
 	if errBuild != nil {
@@ -129,13 +126,15 @@ func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*
 		return nil, errors.New("transport cache: build returned no transport")
 	}
 
-	// Double check in case key was populated while build was running
+	c.mu.Lock()
+	// Double check in case key was populated while build was running.
 	if element, ok := c.items[key]; ok {
 		c.order.MoveToFront(element)
 		existing := element.Value.(*transportCacheEntry[K]).transport
-		locked = false
 		c.mu.Unlock()
-		transport.CloseIdleConnections()
+		if transport != existing {
+			transport.CloseIdleConnections()
+		}
 		return existing, nil
 	}
 
@@ -143,7 +142,6 @@ func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*
 	attachTransportRetirementGuard(transport, &entry.retired)
 	c.items[key] = c.order.PushFront(entry)
 	evicted := c.evictLocked()
-	locked = false
 	c.mu.Unlock()
 
 	for _, t := range evicted {
