@@ -466,35 +466,36 @@ func ReadMetadataHomeCloak(metadata *map[string]any) (
 	return mode, strictMode, sensitiveWords, sensitiveWordsReplace, cacheUserID, true
 }
 
-// ReadMetadataHomeCloakExtensions extracts entrypoint and inline system-prompt-prefix
-// fields from credential_options.cloak under the metadata lock.
+// ReadMetadataHomeCloakExtensions extracts entrypoint, inline system-prompt-prefix,
+// and cache-ttl fields from credential_options.cloak under the metadata lock.
 // File paths (system-prompt-prefix-file) are intentionally not read from remote/Home
 // metadata so credentials cannot instruct the proxy to read arbitrary host files.
-func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, systemPromptPrefix string) {
+func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, systemPromptPrefix, cacheTTL string) {
 	if metadata == nil {
-		return "", ""
+		return "", "", ""
 	}
 	claudeDevicePoolMu.Lock()
 	defer claudeDevicePoolMu.Unlock()
 
 	if *metadata == nil {
-		return "", ""
+		return "", "", ""
 	}
 	opts, ok := (*metadata)["credential_options"].(map[string]any)
 	if !ok || opts == nil {
-		return "", ""
+		return "", "", ""
 	}
 	rawCloak, exists := opts["cloak"]
 	if !exists || rawCloak == nil {
-		return "", ""
+		return "", "", ""
 	}
 	cloakMap, ok := rawCloak.(map[string]any)
 	if !ok {
-		return "", ""
+		return "", "", ""
 	}
 	entrypoint, _ = cloakMap["entrypoint"].(string)
 	systemPromptPrefix, _ = cloakMap["system-prompt-prefix"].(string)
-	return strings.TrimSpace(entrypoint), systemPromptPrefix
+	cacheTTL, _ = cloakMap["cache-ttl"].(string)
+	return strings.TrimSpace(entrypoint), systemPromptPrefix, strings.TrimSpace(cacheTTL)
 }
 
 // StoreMetadataString writes a string-valued metadata entry under the metadata

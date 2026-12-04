@@ -206,6 +206,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if strings.TrimSpace(oldCfg.Claude.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(newCfg.Claude.Cloak.SystemPromptPrefixFile) {
 		changes = append(changes, fmt.Sprintf("claude.cloak.system-prompt-prefix-file: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.SystemPromptPrefixFile), displayOptionalValue(newCfg.Claude.Cloak.SystemPromptPrefixFile)))
 	}
+	if strings.TrimSpace(oldCfg.Claude.Cloak.CacheTTL) != strings.TrimSpace(newCfg.Claude.Cloak.CacheTTL) {
+		changes = append(changes, fmt.Sprintf("claude.cloak.cache-ttl: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.CacheTTL), displayOptionalValue(newCfg.Claude.Cloak.CacheTTL)))
+	}
 	if oldCfg.XAI.InjectXSearch != newCfg.XAI.InjectXSearch {
 		changes = append(changes, fmt.Sprintf("xai.inject-x-search: %t -> %t", oldCfg.XAI.InjectXSearch, newCfg.XAI.InjectXSearch))
 	}
@@ -399,6 +402,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				}
 				if strings.TrimSpace(o.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(n.Cloak.SystemPromptPrefixFile) {
 					changes = append(changes, fmt.Sprintf("claude[%d].cloak.system-prompt-prefix-file: %s -> %s", i, displayOptionalValue(o.Cloak.SystemPromptPrefixFile), displayOptionalValue(n.Cloak.SystemPromptPrefixFile)))
+				}
+				if strings.TrimSpace(o.Cloak.CacheTTL) != strings.TrimSpace(n.Cloak.CacheTTL) {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.cache-ttl: %s -> %s", i, displayOptionalValue(o.Cloak.CacheTTL), displayOptionalValue(n.Cloak.CacheTTL)))
 				}
 			}
 		}
