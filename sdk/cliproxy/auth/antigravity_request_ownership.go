@@ -266,6 +266,9 @@ func hasAntigravityBoundRequestMaterial(payload []byte) bool {
 	}
 	var scan func(ojson.Result) bool
 	scan = func(node ojson.Result) bool {
+		if !node.IsObject() && !node.IsArray() {
+			return false
+		}
 		found := false
 		node.ForEach(func(key, value ojson.Result) bool {
 			if node.IsArray() {
@@ -274,9 +277,11 @@ func hasAntigravityBoundRequestMaterial(payload []byte) bool {
 			}
 			switch key.Str {
 			case "thoughtSignature", "thought_signature", "signature", "encrypted_content", "continuationToken", "continuation_token":
-				s := strings.TrimSpace(value.String())
-				found = s != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(s))
-			case "request", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
+				if value.Type == ojson.String {
+					s := strings.TrimSpace(value.String())
+					found = s != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(s))
+				}
+			case "request", "aicode", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "toolCall", "tool_call", "toolResponse", "tool_response", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
 				found = scan(value)
 			}
 			return !found
