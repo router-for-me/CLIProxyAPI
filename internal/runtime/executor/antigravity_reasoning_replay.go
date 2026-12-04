@@ -2322,7 +2322,7 @@ func (i *antigravityReplayRequestIndex) pendingModelContentIndex() (contentIndex
 	if strings.EqualFold(strings.TrimSpace(last.content.Get("role").String()), "model") {
 		hasFunctionResponse := false
 		for _, part := range last.parts {
-			if part.Get("functionResponse").Exists() {
+			if part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject() {
 				hasFunctionResponse = true
 				break
 			}
