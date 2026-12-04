@@ -1241,3 +1241,81 @@ func TestApplyAntigravityReasoningReplayItems_ContextHashRejectionSkipsBatchRetr
 		t.Fatalf("expected exactly 1 rejection log, got %d", detailCount)
 	}
 }
+
+func TestAntigravityReplayRequestIndexPendingModelContentIndex(t *testing.T) {
+	tests := []struct {
+		name              string
+		payload           string
+		wantContentIndex  int
+		wantBasePartIndex int
+	}{
+		{
+			name: "trailing model part with null functionResponse appends to last model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"text":"partial","functionResponse":null}]}
+			]}}`,
+			wantContentIndex:  1,
+			wantBasePartIndex: 1,
+		},
+		{
+			name: "trailing model part with null snake_case function_response appends to last model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"text":"partial","function_response":null}]}
+			]}}`,
+			wantContentIndex:  1,
+			wantBasePartIndex: 1,
+		},
+		{
+			name: "trailing model part with non-object functionResponse appends to last model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"text":"partial","functionResponse":"invalid"}]}
+			]}}`,
+			wantContentIndex:  1,
+			wantBasePartIndex: 1,
+		},
+		{
+			name: "trailing model turn with camelCase functionResponse starts new model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"functionResponse":{"id":"call-1","name":"lookup","response":{"result":"ok"}}}]}
+			]}}`,
+			wantContentIndex:  2,
+			wantBasePartIndex: 0,
+		},
+		{
+			name: "trailing model turn with snake_case function_response starts new model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"function_response":{"id":"call-1","name":"lookup","response":{"result":"ok"}}}]}
+			]}}`,
+			wantContentIndex:  2,
+			wantBasePartIndex: 0,
+		},
+	}
+
+	scope := antigravityReasoningReplayScope{modelName: "gemini-test", sessionKey: "session:pending-index"}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.payload)
+			index := newAntigravityReplayRequestIndex(raw)
+			gotContentIndex, gotBasePartIndex := index.pendingModelContentIndex()
+			if gotContentIndex != tc.wantContentIndex || gotBasePartIndex != tc.wantBasePartIndex {
+				t.Fatalf("pendingModelContentIndex() = (%d, %d), want (%d, %d)", gotContentIndex, gotBasePartIndex, tc.wantContentIndex, tc.wantBasePartIndex)
+			}
+
+			acc := newAntigravityReasoningReplayAccumulator(scope, raw)
+			if acc == nil {
+				t.Fatal("accumulator is nil")
+			}
+			if acc.contentIndex != tc.wantContentIndex || acc.nextPartIndex != tc.wantBasePartIndex {
+				t.Fatalf("accumulator (contentIndex, nextPartIndex) = (%d, %d), want (%d, %d)", acc.contentIndex, acc.nextPartIndex, tc.wantContentIndex, tc.wantBasePartIndex)
+			}
+			if wantHash := index.contextFingerprint(tc.wantContentIndex); acc.responseContextHash != wantHash {
+				t.Fatalf("accumulator responseContextHash = %q, want %q", acc.responseContextHash, wantHash)
+			}
+		})
+	}
+}
