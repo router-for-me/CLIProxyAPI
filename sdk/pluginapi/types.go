@@ -2,6 +2,7 @@
 package pluginapi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -102,6 +103,9 @@ type Capabilities struct {
 	// in SchedulerPickRequest.Candidates. When false (default), Candidates only contains
 	// credentials from the highest available priority tier.
 	SchedulerAcrossPriorities bool
+	// SchedulerPickCancel opts into receiving scheduler.pick.cancel push notifications
+	// when a request context is canceled while scheduler.pick is in flight (schema v11+).
+	SchedulerPickCancel bool
 	// SchedulerContinuity optionally evaluates bounded pre-admission continuity when
 	// eligible Codex credentials are waiting for quota recovery or after a pre-output 429.
 	SchedulerContinuity SchedulerContinuity
@@ -116,6 +120,9 @@ type Capabilities struct {
 	// When AuthProvider/AuthProviders is declared, only ExecutorModelScopeStatic registers an
 	// unauthenticated static model client in ModelRegistry.
 	ExecutorModelScope ExecutorModelScope
+	// ExecutorAuthProviders lists credential providers whose Home-selected auth can
+	// be passed to Executor. An empty list leaves this capability disabled.
+	ExecutorAuthProviders []string
 	// ExecutorInputFormats lists request protocols accepted directly by Executor. Executors must declare at least one.
 	ExecutorInputFormats []string
 	// ExecutorOutputFormats lists response protocols emitted directly by Executor. Executors must declare at least one.
@@ -227,7 +234,12 @@ type ModelInfo struct {
 	Thinking *ThinkingSupport
 	// UserDefined reports whether the model was provided by user configuration.
 	UserDefined bool
+	// SupportsDecisions declares that the executor accepts openai-decisions requests for this model.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
 }
+
+// GetSupportsDecisions lets hosts discover the declaration across SDK versions.
+func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 // ThinkingSupport describes supported reasoning budget controls.
 type ThinkingSupport struct {
@@ -587,6 +599,17 @@ type ModelRouter interface {
 	RouteModel(context.Context, ModelRouteRequest) (ModelRouteResponse, error)
 }
 
+// SchedulerPickCancelRequest notifies a scheduler plugin that an in-flight
+// scheduler.pick request context was canceled or exceeded its deadline.
+type SchedulerPickCancelRequest struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// SelectionID matches the selection_id metadata carried on SchedulerPickRequest.
+	SelectionID string `json:"selection_id"`
+	// Reason describes why the pick context ended ("canceled", "deadline_exceeded", or "done").
+	Reason string `json:"reason,omitempty"`
+}
+
 // SchedulerPickRequest describes the routing context offered to a scheduler plugin.
 type SchedulerPickRequest struct {
 	// Plugin is the metadata of the plugin being executed.
@@ -645,6 +668,15 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode is an optional machine-readable error code for the rejection (defaults to "auth_unavailable").
 	RejectCode string
+	// RejectHTTPStatus optionally sets the HTTP status code (400-599) returned to the client
+	// when Reject is true and Handled is true.
+	RejectHTTPStatus int
+	// RejectRetryAfterSeconds optionally sets a Retry-After delay in seconds when
+	// Reject is true and Handled is true.
+	RejectRetryAfterSeconds int
+	// RejectBody optionally carries a structured JSON object error body when
+	// Reject is true and Handled is true.
+	RejectBody json.RawMessage
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
 	ExcludeCandidates []string
@@ -653,20 +685,26 @@ type SchedulerPickResponse struct {
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID               *string         `json:"AuthID"`
-		AltAuthID            *string         `json:"auth_id"`
-		DelegateBuiltin      *string         `json:"DelegateBuiltin"`
-		AltDelegate          *string         `json:"delegate_builtin"`
-		Handled              *bool           `json:"Handled"`
-		AltHandled           *bool           `json:"handled"`
-		Reject               *bool           `json:"Reject"`
-		AltReject            *bool           `json:"reject"`
-		RejectReason         *string         `json:"RejectReason"`
-		AltRejectReason      *string         `json:"reject_reason"`
-		RejectCode           *string         `json:"RejectCode"`
-		AltRejectCode        *string         `json:"reject_code"`
-		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
-		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
+		AuthID                     *string         `json:"AuthID"`
+		AltAuthID                  *string         `json:"auth_id"`
+		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
+		AltDelegate                *string         `json:"delegate_builtin"`
+		Handled                    *bool           `json:"Handled"`
+		AltHandled                 *bool           `json:"handled"`
+		Reject                     *bool           `json:"Reject"`
+		AltReject                  *bool           `json:"reject"`
+		RejectReason               *string         `json:"RejectReason"`
+		AltRejectReason            *string         `json:"reject_reason"`
+		RejectCode                 *string         `json:"RejectCode"`
+		AltRejectCode              *string         `json:"reject_code"`
+		RejectHTTPStatus           *int            `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        *int            `json:"reject_http_status"`
+		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
+		RejectBody                 json.RawMessage `json:"RejectBody"`
+		AltRejectBody              json.RawMessage `json:"reject_body"`
+		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
+		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -702,6 +740,21 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
 	}
+	if raw.RejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.RejectHTTPStatus
+	} else if raw.AltRejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.AltRejectHTTPStatus
+	}
+	if raw.RejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.RejectRetryAfterSeconds
+	} else if raw.AltRejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
+	}
+	if len(raw.RejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody)
+	} else if len(raw.AltRejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
+	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
 		if errExclude != nil {
@@ -716,6 +769,22 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.ExcludeCandidates = excluded
 	}
 	return nil
+}
+
+func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return nil
+	}
+	parsed := ojson.ParseBytes(trimmed)
+	if !parsed.IsObject() {
+		return nil
+	}
+	var compact bytes.Buffer
+	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
+		return json.RawMessage(compact.Bytes())
+	}
+	return json.RawMessage(bytes.Clone(trimmed))
 }
 
 func parseExcludeCandidatesJSON(raw []byte) ([]string, error) {
@@ -1181,6 +1250,42 @@ type HostAffinityLookupResponse struct {
 	Disabled bool `json:"disabled,omitempty"`
 	// Unavailable reports whether the bound credential is currently unavailable.
 	Unavailable bool `json:"unavailable,omitempty"`
+}
+
+// HostContextDoneRequest asks the host whether the request context bound to host_callback_id is done.
+type HostContextDoneRequest struct {
+	// HostCallbackID identifies the active host callback context supplied on the plugin RPC request.
+	HostCallbackID string `json:"host_callback_id"`
+}
+
+// HostContextDoneResponse reports whether the host callback context is done.
+type HostContextDoneResponse struct {
+	// Done reports whether the bound context has been canceled, timed out, or closed.
+	Done bool `json:"done"`
+	// Reason classifies why the context ended ("canceled", "deadline_exceeded", "closed", or "done").
+	Reason string `json:"reason,omitempty"`
+	// Error carries the underlying context error text when Done is true.
+	Error string `json:"error,omitempty"`
+}
+
+// HostContextWaitRequest asks the host to wait until the request context bound to host_callback_id is done or timeout_ms elapses.
+type HostContextWaitRequest struct {
+	// HostCallbackID identifies the active host callback context supplied on the plugin RPC request.
+	HostCallbackID string `json:"host_callback_id"`
+	// TimeoutMS bounds the wait in milliseconds. Zero waits until the context or callback scope ends.
+	TimeoutMS int64 `json:"timeout_ms,omitempty"`
+}
+
+// HostContextWaitResponse reports the outcome of waiting on a host callback context.
+type HostContextWaitResponse struct {
+	// Done reports whether the bound context has been canceled, timed out, or closed.
+	Done bool `json:"done"`
+	// TimedOut reports whether timeout_ms elapsed while the context was still active.
+	TimedOut bool `json:"timed_out,omitempty"`
+	// Reason classifies why the context ended ("canceled", "deadline_exceeded", "closed", or "done").
+	Reason string `json:"reason,omitempty"`
+	// Error carries the underlying context error text when Done is true.
+	Error string `json:"error,omitempty"`
 }
 
 // HostRoutingResetCooldownRequest asks the host to clear quota and cooldown routing state for one credential.

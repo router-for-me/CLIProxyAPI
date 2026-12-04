@@ -90,6 +90,8 @@ type ModelInfo struct {
 	// SupportsWebSearch indicates this Antigravity model is listed by
 	// fetchAvailableModels.webSearchModelIds and can execute native googleSearch.
 	SupportsWebSearch bool `json:"supports_web_search,omitempty"`
+	// SupportsDecisions declares that this route accepts the Decisions protocol.
+	SupportsDecisions bool `json:"-"`
 
 	// SupportConfigurationUpdate reports internal support for configuration_update.
 	SupportConfigurationUpdate bool `json:"-"`
@@ -128,12 +130,14 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 	type modelInfoAlias ModelInfo
 	aux := struct {
 		*modelInfoAlias
+		SupportsDecisions          bool                `json:"supports_decisions"`
 		NativeCapabilities         *NativeCapabilities `json:"native_capabilities"`
 		SupportConfigurationUpdate bool                `json:"support_configuration_update"`
 	}{modelInfoAlias: (*modelInfoAlias)(m)}
 	if errUnmarshal := json.Unmarshal(data, &aux); errUnmarshal != nil {
 		return errUnmarshal
 	}
+	m.SupportsDecisions = aux.SupportsDecisions
 	m.NativeCapabilities = aux.NativeCapabilities
 	m.SupportConfigurationUpdate = aux.SupportConfigurationUpdate
 	return nil
@@ -899,7 +903,7 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Config != nil {
 		copyConfig := *model.Config
-		if len(model.Config.OverrideHeader) > 0 {
+		if model.Config.OverrideHeader != nil {
 			copyConfig.OverrideHeader = make(map[string]string, len(model.Config.OverrideHeader))
 			for key, value := range model.Config.OverrideHeader {
 				copyConfig.OverrideHeader[key] = value
@@ -1487,13 +1491,14 @@ func (r *ModelRegistry) ClientModelRoute(clientID string, modelIDs ...string) (m
 	return route.MetadataModelID, route.OAuthAlias
 }
 
-// ClientModelRouteInfo describes the source and alias of a registered route.
+// ClientModelRouteInfo describes the source, alias and protocol capabilities of a registered route.
 type ClientModelRouteInfo struct {
-	ID               string
-	SourceModelID    string
-	MetadataModelID  string
-	OAuthAlias       string
-	OAuthAliasSource string
+	ID                string
+	SourceModelID     string
+	MetadataModelID   string
+	OAuthAlias        string
+	OAuthAliasSource  string
+	SupportsDecisions bool
 }
 
 // LookupClientModelRoute returns the first matching route registered by this client.
@@ -1520,11 +1525,12 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 		}
 		if info != nil {
 			return ClientModelRouteInfo{
-				ID:               info.ID,
-				SourceModelID:    info.SourceModelID,
-				MetadataModelID:  info.MetadataModelID,
-				OAuthAlias:       info.OAuthAlias,
-				OAuthAliasSource: info.OAuthAliasSource,
+				ID:                info.ID,
+				SourceModelID:     info.SourceModelID,
+				MetadataModelID:   info.MetadataModelID,
+				OAuthAlias:        info.OAuthAlias,
+				OAuthAliasSource:  info.OAuthAliasSource,
+				SupportsDecisions: info.SupportsDecisions,
 			}
 		}
 	}
@@ -1792,8 +1798,9 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 	defer r.mutex.RUnlock()
 
 	type providerModel struct {
-		count int
-		info  *ModelInfo
+		count             int
+		info              *ModelInfo
+		supportsWebSearch bool
 	}
 
 	providerModels := make(map[string]*providerModel)
@@ -1818,15 +1825,13 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 				providerModels[modelID] = entry
 			}
 			entry.count++
-			if entry.info == nil {
-				if clientInfos != nil {
-					if info := clientInfos[modelID]; info != nil {
+			if clientInfos != nil {
+				if info := clientInfos[modelID]; info != nil {
+					if entry.info == nil {
 						entry.info = info
 					}
-				}
-				if entry.info == nil {
-					if reg, ok := r.models[modelID]; ok && reg != nil && reg.Info != nil {
-						entry.info = reg.Info
+					if info.SupportsWebSearch {
+						entry.supportsWebSearch = true
 					}
 				}
 			}
@@ -1895,12 +1900,21 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		}
 
 		if effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0) {
+			var cloned *ModelInfo
 			if entry.info != nil {
-				result = append(result, cloneModelInfo(entry.info))
-				continue
+				cloned = cloneModelInfo(entry.info)
+			} else if ok && registration != nil {
+				if registration.InfoByProvider != nil && registration.InfoByProvider[provider] != nil {
+					cloned = cloneModelInfo(registration.InfoByProvider[provider])
+				} else if registration.Info != nil {
+					cloned = cloneModelInfo(registration.Info)
+				}
 			}
-			if ok && registration != nil && registration.Info != nil {
-				result = append(result, cloneModelInfo(registration.Info))
+			if cloned != nil {
+				if entry.supportsWebSearch {
+					cloned.SupportsWebSearch = true
+				}
+				result = append(result, cloned)
 			}
 		}
 	}
@@ -2201,30 +2215,35 @@ func (r *ModelRegistry) CleanupExpiredQuotas() {
 //   - string: The model ID of the first available model, or empty string if none available
 //   - error: An error if no models are available
 func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, error) {
-
-	// Get all available models for this handler type
-	models := r.GetAvailableModels(handlerType)
+	// Get all available models while preserving canonical ID and creation timestamps
+	// across handler types (e.g., gemini uses "name" without "id" or "created", and
+	// claude formats "created_at" instead of numeric "created").
+	models := r.GetAvailableModelInfos()
 	if len(models) == 0 {
 		return "", fmt.Errorf("no models available for handler type: %s", handlerType)
 	}
 
-	// Sort models by creation timestamp (newest first)
+	// Sort models using a strict weak ordering: models with a creation timestamp
+	// sort before those without, then newest first, with lexicographical ID tie-breaking.
 	sort.Slice(models, func(i, j int) bool {
-		// Extract created timestamps from map
-		createdI, okI := models[i]["created"].(int64)
-		createdJ, okJ := models[j]["created"].(int64)
-		if !okI || !okJ {
-			return false
+		hasCreatedI := models[i].Created != 0
+		hasCreatedJ := models[j].Created != 0
+		if hasCreatedI != hasCreatedJ {
+			return hasCreatedI
 		}
-		return createdI > createdJ
+		if hasCreatedI && models[i].Created != models[j].Created {
+			return models[i].Created > models[j].Created
+		}
+		return models[i].ID < models[j].ID
 	})
 
 	// Find the first model with available clients
 	for _, model := range models {
-		if modelID, ok := model["id"].(string); ok {
-			if count := r.GetModelCount(modelID); count > 0 {
-				return modelID, nil
-			}
+		if model.ID == "" {
+			continue
+		}
+		if count := r.GetModelCount(model.ID); count > 0 {
+			return model.ID, nil
 		}
 	}
 

@@ -28,8 +28,11 @@ func TestCopilotResponsesRoutesArePrivate(t *testing.T) {
 	const model = "claude-opus-5"
 	e := NewCopilotExecutor(nil)
 	auth := copilotTestAuth(t, "account", model, copilot.Responses)
-	for _, source := range []tr.Format{tr.FormatOpenAI, tr.FormatClaude} {
-		const input = `{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}]}`
+	for _, source := range []tr.Format{tr.FormatOpenAI, tr.FormatClaude, tr.FormatGemini} {
+		input := `{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}]}`
+		if source == tr.FormatGemini {
+			input = `{"model":"claude-opus-5","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+		}
 		req := cliproxyexecutor.Request{Model: model, Payload: []byte(input)}
 		p, err := e.prepare(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: source}, false, false)
 		if err != nil || !ojson.GetBytesNoCopy(p.body, "input.0").Exists() {
@@ -103,10 +106,11 @@ func TestCopilotChatToClaudeExecuteStreamUsesExecutionMode(t *testing.T) {
 func TestCopilotProtocolMatrix(t *testing.T) {
 	executor := NewCopilotExecutor(&config.Config{})
 	const model = "claude-opus-5"
-	versions := []struct {
+	type protocol struct {
 		format                   tr.Format
 		path, req, response, sse string
-	}{
+	}
+	versions := []protocol{
 		{tr.FormatOpenAI, copilot.Chat, `{"messages":[{"role":"user","content":"hello"}]}`,
 			`{"id":"chat-1","model":"claude-opus-5","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"success"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`,
 			"data: {\"id\":\"chat-1\",\"model\":\"test-model\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"success\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chat-1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"},
@@ -117,13 +121,17 @@ func TestCopilotProtocolMatrix(t *testing.T) {
 			`{"id":"resp_1","object":"response","model":"claude-opus-5","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"success"}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}`,
 			"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"test-model\",\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"success\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"test-model\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"},
 	}
-	for _, from := range versions {
+	sources := append(versions, protocol{format: tr.FormatGemini, req: `{"contents":[{"parts":[{"text":"first"}]},{"parts":[{"text":"hello"}]}]}`})
+	for _, from := range sources {
 		for _, to := range versions {
 			t.Run(from.format.String()+" to "+to.format.String(), func(t *testing.T) {
 				auth := copilotTestAuth(t, to.path, model, to.path)
 				req := cliproxyexecutor.Request{Model: copilot.ModelPrefix + model, Payload: []byte(from.req)}
 				for _, stream := range []bool{false, true} {
-					opts := executor.PlanRequestRoute(auth, req, cliproxyexecutor.Options{SourceFormat: from.format, Stream: stream})
+					opts, errPlan := executor.PlanRequestRoute(t.Context(), auth, req, cliproxyexecutor.Options{SourceFormat: from.format, Stream: stream}, false)
+					if errPlan != nil {
+						t.Fatal(errPlan)
+					}
 					if got := executor.RequestToFormat(req, opts); got != to.format {
 						t.Fatalf("planned format = %s, want %s", got, to.format)
 					}
@@ -423,6 +431,75 @@ func TestCopilotCLIGeminiEfforts(t *testing.T) {
 	}
 }
 
+func TestCopilotChatClampsThinkingBudget(t *testing.T) {
+	const id = "gemini-4-argon"
+	auth := copilotTestAuth(t, "account", id, copilot.Chat)
+	model := copilot.Model{ID: id, Endpoints: []string{copilot.Chat}}
+	model.Capabilities.Supports.MinBudget = 128
+	model.Capabilities.Supports.MaxBudget = 128000
+	model.Capabilities.Supports.Reasoning = json.RawMessage(`["low","high","xhigh"]`)
+	auth.CopilotCatalog = copilot.NewCatalog([]copilot.Model{model}, time.Now())
+	exec := NewCopilotExecutor(&config.Config{})
+
+	for _, tc := range []struct {
+		name, model, body string
+		format            tr.Format
+	}{
+		{"Gemini body", id, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":64000}}}`, tr.FormatGemini},
+		{"Claude body", id, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":65536,"thinking":{"type":"enabled","budget_tokens":64000}}`, tr.FormatClaude},
+		{"numeric suffix", id + "(64000)", `{"messages":[{"role":"user","content":"hi"}]}`, tr.FormatOpenAI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: copilot.ModelPrefix + tc.model, Payload: []byte(tc.body)}
+			prepared, err := exec.prepare(t.Context(), auth, req, cliproxyexecutor.Options{SourceFormat: tc.format}, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ojson.GetBytesNoCopy(prepared.body, "reasoning_effort").String(); got != "xhigh" {
+				t.Errorf("reasoning_effort = %q, want xhigh", got)
+			}
+			if support := prepared.route.Info.Thinking; support == nil || support.Min != 128 || support.Max != 128000 {
+				t.Errorf("route thinking capabilities changed: %+v", support)
+			}
+		})
+	}
+}
+
+func TestCopilotResponsesClampsThinkingBudget(t *testing.T) {
+	const id = "gemini-4-argon"
+	auth := copilotTestAuth(t, "account", id, copilot.Responses)
+	model := copilot.Model{ID: id, Endpoints: []string{copilot.Responses}}
+	model.Capabilities.Supports.MinBudget = 128
+	model.Capabilities.Supports.MaxBudget = 128000
+	model.Capabilities.Supports.Reasoning = json.RawMessage(`["low","high","xhigh"]`)
+	auth.CopilotCatalog = copilot.NewCatalog([]copilot.Model{model}, time.Now())
+	exec := NewCopilotExecutor(&config.Config{})
+
+	for _, tc := range []struct {
+		name, model, body, want string
+		format                  tr.Format
+	}{
+		{"Claude body", id, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":65536,"thinking":{"type":"enabled","budget_tokens":64000}}`, "xhigh", tr.FormatClaude},
+		{"Chat numeric suffix", id + "(64000)", `{"messages":[{"role":"user","content":"hi"}]}`, "xhigh", tr.FormatOpenAI},
+		{"numeric suffix", id + "(64000)", `{"input":"hi"}`, "xhigh", tr.FormatOpenAIResponse},
+		{"auto suffix", id + "(auto)", `{"input":"hi"}`, "low", tr.FormatOpenAIResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: copilot.ModelPrefix + tc.model, Payload: []byte(tc.body)}
+			prepared, err := exec.prepare(t.Context(), auth, req, cliproxyexecutor.Options{SourceFormat: tc.format}, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ojson.GetBytesNoCopy(prepared.body, "reasoning.effort").String(); got != tc.want {
+				t.Errorf("reasoning.effort = %q, want %q", got, tc.want)
+			}
+			if support := prepared.route.Info.Thinking; support == nil || support.Min != 128 || support.Max != 128000 {
+				t.Errorf("route thinking capabilities changed: %+v", support)
+			}
+		})
+	}
+}
+
 func TestCopilotCLIWireOptions(t *testing.T) {
 	const fn = `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`
 	for _, tc := range []struct {
@@ -473,6 +550,7 @@ func TestCopilotPayloadRulesWinOverCLIDefaults(t *testing.T) {
 		body, remove, change, want string
 	}{
 		{"mai-code-2-flash", copilot.Responses, tr.FormatOpenAIResponse, `{"input":"hi","tools":[{"type":"function","name":"lookup"}]}`, "parallel_tool_calls", "text.verbosity", "high"},
+		{"gpt-5.3-codex", copilot.Responses, tr.FormatGemini, `{"contents":[{"role":"model","parts":[{"functionCall":{"callId":"issued","name":"lookup"}}]},{"role":"user","parts":[{"functionResponse":{"callId":"issued","name":"lookup","response":{"result":"value"}}}]}],"tools":[{"functionDeclarations":[{"name":"lookup"}]}]}`, "parallel_tool_calls", "input.1.call_id", "configured-id"},
 		{"gemini-4-neon", copilot.Chat, tr.FormatOpenAI, `{"messages":[],"tools":[{"type":"function","function":{"name":"lookup"}}]}`, "tool_choice", "reasoning_effort", "xhigh"},
 		{"claude-fable-5.2", copilot.Messages, tr.FormatClaude, `{"system":"prefix","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup"}]}`, "system.0.cache_control", "tools.0.cache_control.ttl", "1h"},
 	} {
@@ -519,8 +597,8 @@ func TestCopilotColdRouteUsesPresetCapabilitiesAndDefaults(t *testing.T) {
 	const id = "claude-haiku-4.5"
 	auth := &cliproxyauth.Auth{ID: "cold", Provider: copilot.Provider, Metadata: map[string]any{"base_url": "https://api.business.githubcopilot.com", "access_token": "account-token"}}
 	req := cliproxyexecutor.Request{Model: copilot.ModelPrefix + id, Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`)}
-	opts := e.PlanRequestRoute(auth, req, cliproxyexecutor.Options{SourceFormat: tr.FormatClaude})
-	if e.RequestToFormat(req, opts) != tr.FormatClaude {
+	opts, errPlan := e.PlanRequestRoute(t.Context(), auth, req, cliproxyexecutor.Options{SourceFormat: tr.FormatClaude}, false)
+	if errPlan != nil || e.RequestToFormat(req, opts) != tr.FormatClaude {
 		t.Fatal("cold start did not plan the Messages route")
 	}
 	p, err := e.prepare(t.Context(), auth, req, opts, false, false)

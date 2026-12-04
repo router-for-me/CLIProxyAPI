@@ -4,7 +4,61 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 )
+
+func TestApplyAuthFailureState_TOSViolationIsAlwaysTerminal(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name           string
+		httpStatus     int
+		disableCooling bool
+		wantTerminal   bool
+	}{
+		{name: "forbidden default cooling", httpStatus: http.StatusForbidden, disableCooling: false, wantTerminal: true},
+		{name: "forbidden disabled cooling", httpStatus: http.StatusForbidden, disableCooling: true, wantTerminal: true},
+		{name: "internal server error", httpStatus: http.StatusInternalServerError, wantTerminal: false},
+		{name: "service unavailable", httpStatus: http.StatusServiceUnavailable, wantTerminal: false},
+		{name: "request error status", httpStatus: http.StatusBadRequest, wantTerminal: false},
+		{name: "missing http status", httpStatus: 0, wantTerminal: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := &Auth{Status: StatusActive}
+			applyAuthFailureState(auth, &Error{
+				HTTPStatus: tt.httpStatus,
+				Code:       "tos_violation",
+				Message:    "TOS_VIOLATION",
+			}, nil, now, tt.disableCooling)
+
+			if tt.wantTerminal {
+				if !auth.Disabled || auth.Status != StatusDisabled {
+					t.Fatalf("disabled=%v status=%q, want true / %q", auth.Disabled, auth.Status, StatusDisabled)
+				}
+				if !auth.Unavailable {
+					t.Fatal("auth.Unavailable = false, want true")
+				}
+				if !auth.NextRetryAfter.IsZero() {
+					t.Fatalf("auth.NextRetryAfter = %v, want zero", auth.NextRetryAfter)
+				}
+				if gotReason := authMetadataString(auth, antigravityTOSDisabledReasonKey); gotReason != antigravityTOSDisabledReason {
+					t.Fatalf("Metadata[disabled_reason] = %q, want %q", gotReason, antigravityTOSDisabledReason)
+				}
+				return
+			}
+			if auth.Disabled || auth.Status == StatusDisabled {
+				t.Fatalf("non-403 status %d unexpectedly disabled credential: disabled=%v status=%q", tt.httpStatus, auth.Disabled, auth.Status)
+			}
+			if auth.StatusMessage == "tos_violation" {
+				t.Fatalf("non-403 status %d unexpectedly set StatusMessage=tos_violation", tt.httpStatus)
+			}
+			if gotReason := authMetadataString(auth, antigravityTOSDisabledReasonKey); gotReason != "" {
+				t.Fatalf("non-403 status %d unexpectedly persisted disabled_reason=%q", tt.httpStatus, gotReason)
+			}
+		})
+	}
+}
 
 // TestMarkResult_TOSViolation_DisablesCredential verifies that a 403
 // PERMISSION_DENIED carrying the tos_violation error code (produced by the
@@ -431,5 +485,103 @@ func TestMarkResult_TOSViolation_DisableCoolingPreservesUnavailable(t *testing.T
 	}
 	if state := updated.ModelStates["gemini-4-neon"]; state == nil || state.Status != StatusDisabled || !state.Unavailable {
 		t.Fatalf("gemini-4-neon state = %+v, want StatusDisabled and Unavailable=true", state)
+	}
+}
+
+func TestAntigravityContactSupportTOSViolationConductor(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+	}
+
+	for _, reason := range contactSupportReasons {
+		t.Run(reason, func(t *testing.T) {
+			structured403 := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`
+			structuredGRPC7 := `{"error":{"code":7,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`
+			respWrapped := `{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_CLIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}}`
+
+			if got := classifyAntigravityPolicyStopFromBody(structured403); got != antigravityPolicyStopTOS {
+				t.Fatalf("classifyAntigravityPolicyStopFromBody(403) = %v, want antigravityPolicyStopTOS", got)
+			}
+			if got := classifyAntigravityPolicyStopFromBody(respWrapped); got != antigravityPolicyStopTOS {
+				t.Fatalf("classifyAntigravityPolicyStopFromBody(response.error) = %v, want antigravityPolicyStopTOS", got)
+			}
+
+			err403 := &Error{HTTPStatus: http.StatusForbidden, Message: structured403}
+			if !isTOSViolationErrorForProvider("antigravity", err403) {
+				t.Fatalf("isTOSViolationErrorForProvider(antigravity, 403 %s) = false, want true", reason)
+			}
+			if isTOSViolationErrorForProvider("antigravity", &Error{HTTPStatus: http.StatusInternalServerError, Message: structured403}) {
+				t.Fatalf("isTOSViolationErrorForProvider(antigravity, 500 %s) = true, want false", reason)
+			}
+
+			res := &Result{Provider: "antigravity", Error: &Error{HTTPStatus: http.StatusForbidden, Message: structured403}}
+			applyRequestScopedActionToResult(err403, "", false, res)
+			if res.Error.Code != "tos_violation" || !res.CredentialScope {
+				t.Fatalf("applyRequestScopedActionToResult = (code=%q credScope=%v), want (tos_violation, true)", res.Error.Code, res.CredentialScope)
+			}
+
+			if !isStructuredAntigravityTOSPayload(http.StatusForbidden, structured403) {
+				t.Fatalf("isStructuredAntigravityTOSPayload(403) = false, want true")
+			}
+			if !isStructuredAntigravityTOSPayload(http.StatusForbidden, structuredGRPC7) {
+				t.Fatalf("isStructuredAntigravityTOSPayload(gRPC 7) = false, want true")
+			}
+			if isStructuredAntigravityTOSPayload(http.StatusInternalServerError, structured403) {
+				t.Fatalf("isStructuredAntigravityTOSPayload(500) = true, want false")
+			}
+
+			authMeta := &Auth{
+				ID:       "meta-" + reason,
+				Provider: "antigravity",
+				Disabled: true,
+				Status:   StatusDisabled,
+				Metadata: map[string]any{"disabled_reason": reason},
+			}
+			if !hasAntigravityTOSViolation(authMeta) {
+				t.Fatalf("hasAntigravityTOSViolation(disabled_reason=%q) = false, want true", reason)
+			}
+
+			authPayload := &Auth{
+				ID:        "payload-" + reason,
+				Provider:  "antigravity",
+				Status:    StatusError,
+				LastError: &Error{HTTPStatus: http.StatusForbidden, Message: structured403},
+			}
+			if !hasAntigravityTOSViolation(authPayload) {
+				t.Fatalf("hasAntigravityTOSViolation(structured LastError %q) = false, want true", reason)
+			}
+
+			target := &Auth{ID: authMeta.ID, Provider: "antigravity", Metadata: map[string]any{}}
+			preserveTOSViolationMetadata(authMeta, target)
+			if got := authMetadataString(target, antigravityTOSDisabledReasonKey); got != reason {
+				t.Fatalf("preserveTOSViolationMetadata disabled_reason = %q, want %q", got, reason)
+			}
+
+			if !clearTOSViolationMetadata(target) {
+				t.Fatalf("clearTOSViolationMetadata(%q) = false, want true", reason)
+			}
+			if got := authMetadataString(target, antigravityTOSDisabledReasonKey); got != "" {
+				t.Fatalf("after clearTOSViolationMetadata disabled_reason = %q, want empty", got)
+			}
+		})
+	}
+
+	// Unrelated disabled_reason must not be treated as TOS, preserved as TOS, or cleared by TOS cleanup.
+	other := &Auth{
+		ID:       "other-disabled",
+		Provider: "antigravity",
+		Disabled: true,
+		Status:   StatusDisabled,
+		Metadata: map[string]any{"disabled_reason": "MANUAL_OPERATOR_HOLD"},
+	}
+	if hasAntigravityTOSViolation(other) {
+		t.Fatal("hasAntigravityTOSViolation(MANUAL_OPERATOR_HOLD) = true, want false")
+	}
+	if clearTOSViolationMetadata(other) {
+		t.Fatal("clearTOSViolationMetadata(MANUAL_OPERATOR_HOLD) = true, want false")
+	}
+	if got := authMetadataString(other, antigravityTOSDisabledReasonKey); got != "MANUAL_OPERATOR_HOLD" {
+		t.Fatalf("unrelated disabled_reason mutated to %q, want MANUAL_OPERATOR_HOLD", got)
 	}
 }

@@ -619,7 +619,7 @@ func TestIssue7749CreditsRefreshPreservesContextValuesAndExcludesRequestProxy(t 
 		})
 		exec.maybeRefreshAntigravityCreditsHint(ctx, auth, "warm-token-7749")
 
-		value, ok := antigravityCreditsHintRefreshByID.Load(auth.ID)
+		value, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth))
 		if !ok {
 			t.Fatal("expected credits refresh task state")
 		}
@@ -722,7 +722,7 @@ func TestIssue7749CreditsRefreshPreservesContextValuesAndExcludesRequestProxy(t 
 		})
 		exec.queueAntigravityCreditsRefresh(ctx, auth, "warm-token-7749", 0)
 
-		value, ok := antigravityCreditsHintRefreshByID.Load(auth.ID)
+		value, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth))
 		if !ok {
 			t.Fatal("expected post-refresh credits task state")
 		}

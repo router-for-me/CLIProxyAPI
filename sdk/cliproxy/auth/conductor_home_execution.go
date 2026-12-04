@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 func (m *Manager) executeHome(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countTokens bool) (cliproxyexecutor.Response, error) {
 	ctx = withRequestRefusedAuths(ctx)
+	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 		defer unlockSession()
 	}
@@ -51,6 +55,9 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 			return response, nil
 		}
 		if isTerminalRequestStopError(errExecute) {
+			if isAntigravityCredentialReplayError(errExecute) && (lastErr != nil || preferredUpstreamErr != nil) {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			}
 			return cliproxyexecutor.Response{}, errExecute
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errExecute)
@@ -100,8 +107,8 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 		if retryRoundPending {
 			if wait, okWait := pendingHomeRetryRoundDelay(errExecute, maxWait, &homeRetryLimit, pinnedAuthIDFromMetadata(opts.Metadata) == ""); okWait && m.homeRetryAllowed(attempt-1, homeRetryLimit) {
 				if retryRoundWaited {
-					if preferredUpstreamErr != nil && isHomeRetryRoundExhausted(errExecute) {
-						errExecute = preferredExecutionAttemptError(errExecute, preferredUpstreamErr)
+					if priorErr := preferredExecutionAttemptError(lastErr, preferredUpstreamErr); priorErr != nil && (isHomeRetryRoundExhausted(errExecute) || (!upstreamAttempted && committedAntigravityCredentialID(ctx) != "")) {
+						errExecute = preferredExecutionAttemptError(errExecute, priorErr)
 					}
 					return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 				}
@@ -129,13 +136,16 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 			if lastErr != nil || preferredUpstreamErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 			}
-			return cliproxyexecutor.Response{}, errExecute
+			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 		}
-		lastErr = keepPreferredCandidateError(lastErr, errExecute)
+		priorErr := preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
+		if !(lastErr != nil && !upstreamAttempted && committedAntigravityCredentialID(ctx) != "" && !errors.Is(errExecute, context.Canceled) && !errors.Is(errExecute, context.DeadlineExceeded)) {
+			lastErr = keepPreferredCandidateError(lastErr, errExecute)
+		}
 		wait, shouldRetry := m.shouldRetryAfterErrorWithHomeRetryLimit(ctx, opts, errExecute, attempt, providers, retryModel, maxWait, homeRetryLimit, defaultRequestRetry)
 		if !shouldRetry {
-			if preferredUpstreamErr != nil && isHomeRetryRoundExhausted(errExecute) {
-				errExecute = preferredExecutionAttemptError(errExecute, preferredUpstreamErr)
+			if priorErr != nil && (isHomeRetryRoundExhausted(errExecute) || (!upstreamAttempted && committedAntigravityCredentialID(ctx) != "")) {
+				errExecute = preferredExecutionAttemptError(errExecute, priorErr)
 			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExecute)
 		}
@@ -168,6 +178,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 	for authID := range requestRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 	}
+	for authID := range requestRetryRefusedAuthsFromContext(ctx) {
+		tried[authID] = struct{}{}
+	}
 	attempted := make(map[string]struct{})
 	var lastErr error
 	var upstreamErr error
@@ -184,9 +197,20 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		opts.Metadata = cloneRequestMetadata(baseMetadata)
+		keepalivePayload := opts.OriginalRequest
+		if len(keepalivePayload) == 0 {
+			keepalivePayload = req.Payload
+		}
+		isAntigravityKeepalive := !countTokens && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload) && mayRouteAntigravityKeepalive(providers)
+		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive)
+		setCountTokensOperationMetadata(&opts, countTokens)
 		pickOpts := withHomeRetryRound(opts, retryRound)
 		pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 		pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
+		if len(pickOpts.OriginalRequest) == 0 && isAntigravityKeepalive {
+			pickOpts.OriginalRequest = req.Payload
+		}
+		pickOpts = withHomeAffinityProvider(pickOpts, providers)
 		selection, errSelection := m.pickHomeDispatchSelection(ctx, routeModel, pickOpts)
 		if errSelection != nil {
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -209,6 +233,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			return cliproxyexecutor.Response{}, errSelection
 		}
+		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive && canonicalSchedulingProvider(selection.Provider) == "antigravity")
 		auth := selection.CloneAuthForRoute(routeModel)
 		if auth == nil || selection.Executor == nil {
 			selection.End("missing_execution_target")
@@ -229,7 +254,6 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			return cliproxyexecutor.Response{}, repeatedHomeAuthError()
 		}
 		tried[auth.ID] = struct{}{}
-		attempted[auth.ID] = struct{}{}
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, selection.Provider, routeModel)
 		if errRuntimeAuth := m.bindHomeSelectionRuntimeAuth(ctx, opts, selection); errRuntimeAuth != nil {
@@ -273,7 +297,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			roundTiming.Observe(noModelsErr)
 			continue
 		}
-		preparedAuth, errPrepare := m.prepareHomeRequestAuth(execCtx, selection.Executor, selection)
+		crossAccountFailover := selection.crossAccount || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), auth.ID)
+		if crossAccountFailover {
+			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
+		}
+		preparedAuth, errPrepare := m.prepareHomeRequestAuth(execCtx, selection, models[0])
 		if errPrepare != nil {
 			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
 			if errCtx := execCtx.Err(); errCtx != nil {
@@ -281,11 +309,27 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("attempt_canceled")
 				return cliproxyexecutor.Response{}, errCtx
 			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				releaseAttempt()
+				selection.End("request_stopped")
+				if lastErr != nil || upstreamErr != nil {
+					preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
+					if isCredentialTerminatedError(preferredErr) {
+						return cliproxyexecutor.Response{}, preferredErr
+					}
+					return cliproxyexecutor.Response{}, markHomeRetryRoundExhausted(preferredErr, roundTiming.RetryAfter(), false)
+				}
+				return cliproxyexecutor.Response{}, errPrepare
+			}
 			stateModel := m.selectionModelKeyForAuth(auth, routeModel)
-			if stateModel == "" {
+			if selection.ExecutorPlugin != "" {
+				stateModel = models[0]
+			} else if stateModel == "" {
 				stateModel = canonicalModelKey(routeModel)
 			}
-			result := Result{AuthID: auth.ID, Provider: selection.Provider, Model: stateModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(errPrepare), Options: opts}
+			prepareOpts := opts
+			prepareOpts.Metadata = applyHomeSelectionSessionMetadata(opts.Metadata, selection)
+			result := Result{AuthID: auth.ID, Provider: selection.Provider, Model: stateModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(errPrepare), Options: prepareOpts, SkipQuotaObservation: countTokens}
 			if ra := retryAfterFromError(errPrepare); ra != nil {
 				result.RetryAfter = ra
 			}
@@ -293,11 +337,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				result.CredentialScope = true
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
-			applyRequestScopedActionToResult(action, okAction, &result)
+			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.reportHomeResult(execCtx, result, auth)
 			releaseAttempt()
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
-			if okAction && !isRequestStopError(errPrepare) && !isRequestScopedStop(action, okAction) {
+			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(selection.Provider, errPrepare) && !isRequestScopedStop(action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
 			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
@@ -305,11 +349,15 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("request_stopped")
 				return cliproxyexecutor.Response{}, errPrepare
 			}
+			if isAntigravityTerminalPolicyStopError(selection.Provider, errPrepare) {
+				selection.End("request_stopped")
+				return cliproxyexecutor.Response{}, wrapRequestStopError(errPrepare)
+			}
 			if isRequestScopedStop(action, okAction) {
 				selection.End("request_stopped")
 				return cliproxyexecutor.Response{}, wrapRequestStopError(errPrepare)
 			}
-			if isTerminalRequestStopError(errPrepare) || (!okAction && isRequestInvalidError(errPrepare)) {
+			if isTerminalRequestStopErrorForProvider(selection.Provider, errPrepare) || (!okAction && !isCredentialScopedError(errPrepare) && isRequestInvalidError(errPrepare)) {
 				selection.End("request_invalid")
 				return cliproxyexecutor.Response{}, errPrepare
 			}
@@ -321,28 +369,19 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			continue
 		}
 		var refusedErr error
+		restoreModel := restoreExecutionModel && selection.ExecutorPlugin == ""
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
 			resultModel := m.stateModelForExecution(preparedAuth, routeModel, upstreamModel, pooled)
 			execReq := req
 			execReq.Model = upstreamModel
-			if restoreExecutionModel {
+			if restoreModel {
 				execReq.Model = executionModel
 			}
 			execOpts := opts
 			execOpts.ExecutionLifecycle = selection
-			if selection != nil && selection.CanonicalSessionID != "" {
-				meta := make(map[string]any, len(execOpts.Metadata)+2)
-				for k, v := range execOpts.Metadata {
-					meta[k] = v
-				}
-				meta[cliproxyexecutor.CanonicalSessionIDMetadataKey] = selection.CanonicalSessionID
-				if selection.ParentSessionID != "" && selection.ParentSessionID != selection.CanonicalSessionID {
-					meta[cliproxyexecutor.ParentSessionIDMetadataKey] = selection.ParentSessionID
-				} else {
-					delete(meta, cliproxyexecutor.ParentSessionIDMetadataKey)
-				}
-				execOpts.Metadata = meta
+			if selection != nil && (selection.CanonicalSessionID != "" || selection.lcpAffinitySessionID != "" || selection.crossAccount) {
+				execOpts.Metadata = applyHomeSelectionSessionMetadata(execOpts.Metadata, selection)
 			} else {
 				payload := execOpts.OriginalRequest
 				if len(payload) == 0 {
@@ -350,13 +389,17 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				}
 				execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 			}
-			execReq = attachResolvedExecutionModelInfo(routing, execReq, preparedAuth, routeModel, upstreamModel, restoreExecutionModel)
-			if !restoreExecutionModel {
+			if crossAccountFailover || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), preparedAuth.ID) {
+				execOpts.Metadata = setCrossAccountFailoverMetadata(execOpts.Metadata)
+			}
+			execReq = attachResolvedExecutionModelInfo(routing, execReq, preparedAuth, routeModel, upstreamModel, restoreModel)
+			if !restoreModel {
 				execReq = attachResolvedHomeModelInfo(execReq, preparedAuth, routeModel, selection.modelInfo, selection.configurationUpdateSupport)
 			}
 			var errIntercept error
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, selection.Executor, preparedAuth, selection.Provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-			if errIntercept != nil {
+			var routeErr *requestRouteError
+			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				if isCredentialTerminatedError(errIntercept) {
 					refusedErr = errIntercept
 					break
@@ -412,8 +455,19 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				}
 				return executor.Execute(execCtx, preparedAuth, execReq, execOpts)
 			}
+			attemptedAuthID := strings.TrimSpace(preparedAuth.ID)
+			if attemptedAuthID == "" {
+				attemptedAuthID = strings.TrimSpace(auth.ID)
+			}
+			if attemptedAuthID != "" {
+				attempted[attemptedAuthID] = struct{}{}
+				recordRequestAttemptedAuth(ctx, attemptedAuthID)
+			}
 			startHomeExec := time.Now()
-			response, errExecute = execute()
+			errExecute = errIntercept
+			if errExecute == nil {
+				response, errExecute = execute()
+			}
 			if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != preparedAuth {
 				preparedAuth = currentAuth
 			}
@@ -424,7 +478,12 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("attempt_canceled")
 				return cliproxyexecutor.Response{}, errCtx
 			}
-			if countTokens {
+			if isHomeExecutorPluginUnavailableError(errExecute) {
+				releaseAttempt()
+				selection.End("executor_plugin_unavailable")
+				return cliproxyexecutor.Response{}, errExecute
+			}
+			if countTokens && selection.ExecutorPlugin == "" {
 				if _, fingerprint := getEffectiveAuth(); isUnauthorizedError(errExecute) {
 					m.reportHomeUnauthorized(execCtx, preparedAuth, selection.Provider, resultModel, fingerprint, extractErrorBody(errExecute))
 				}
@@ -433,7 +492,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				syncPreferredUpstreamError(&upstreamErr, errExecute)
 				warnLogUpstreamFailure(execCtx, entry, selection.Provider, upstreamModel, preparedAuth, durationHomeExec, errExecute)
 			}
-			result := Result{AuthID: preparedAuth.ID, Provider: selection.Provider, Model: resultModel, RouteModel: routeModel, Success: errExecute == nil, CompletedResponse: errExecute == nil && !countTokens && !response.Incomplete && isCompletedExecutionPayload(response.Payload), Options: execOpts, AccessToken: authAccessTokenForRequest(execCtx, preparedAuth, execOpts.Headers), RefreshToken: authRefreshToken(preparedAuth), CredentialVersion: preparedAuth.CredentialVersion, RegistrationEpoch: preparedAuth.RegistrationEpoch}
+			result := Result{AuthID: preparedAuth.ID, Provider: selection.Provider, Model: resultModel, RouteModel: routeModel, Success: errExecute == nil, CompletedResponse: errExecute == nil && !countTokens && !response.Incomplete && isCompletedExecutionPayload(response.Payload), Options: execOpts, SkipQuotaObservation: countTokens, AccessToken: authAccessTokenForRequest(execCtx, preparedAuth, execOpts.Headers), RefreshToken: authRefreshToken(preparedAuth), CredentialVersion: preparedAuth.CredentialVersion, RegistrationEpoch: preparedAuth.RegistrationEpoch}
 			if errExecute == nil {
 				m.reportHomeResult(execCtx, result, preparedAuth)
 				releaseAttempt()
@@ -449,8 +508,14 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if isCredentialScopedError(errExecute) {
 				result.CredentialScope = true
 			}
+			lockAntigravityRequestAfterUnauthorized(ctx, selection.Provider, errExecute)
+			if statusCodeFromError(errExecute) == http.StatusPaymentRequired && auth != nil {
+				recordRequestRefusedAuth(ctx, auth.ID)
+			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
+				recordRequestRetryRefusedAuth(ctx, auth.ID)
+			}
 			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
-			applyRequestScopedActionToResult(action, okAction, &result)
+			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()
 				selection.End("attempt_canceled")
@@ -465,6 +530,14 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				releaseAttempt()
 				selection.End("request_stopped")
 				return cliproxyexecutor.Response{}, errExecute
+			}
+			if isAntigravityTerminalPolicyStopError(selection.Provider, errExecute) {
+				errExecute = annotateTrustedRetryAfterByHint(errExecute)
+				syncPreferredUpstreamError(&upstreamErr, errExecute)
+				lastErr = errExecute
+				releaseAttempt()
+				selection.End("request_stopped")
+				return cliproxyexecutor.Response{}, wrapRequestStopError(errExecute)
 			}
 			if okAction {
 				if isRequestScopedStop(action, okAction) {
@@ -484,12 +557,12 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				continue
 			}
 			lastErr = keepPreferredCandidateError(lastErr, errExecute)
-			if isRequestInvalidError(errExecute) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errExecute) {
+			if isTerminalRequestStopErrorForProvider(selection.Provider, errExecute) || (!isCredentialScopedError(errExecute) && isRequestInvalidError(errExecute)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errExecute) {
 				releaseAttempt()
 				selection.End("request_invalid")
 				return cliproxyexecutor.Response{}, errExecute
 			}
-			if result.CredentialScope {
+			if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				break
 			}
 		}

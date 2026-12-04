@@ -12,6 +12,7 @@ import (
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -26,7 +27,7 @@ func (e *antigravityCreditsFallbackExecutor) Execute(ctx context.Context, _ *Aut
 	creditsRequested := AntigravityCreditsRequested(ctx)
 	e.executeCreditsRequested = append(e.executeCreditsRequested, creditsRequested)
 	if !creditsRequested {
-		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 	}
 	return cliproxyexecutor.Response{
 		Payload: []byte("credits fallback"),
@@ -39,7 +40,7 @@ func (e *antigravityCreditsFallbackExecutor) ExecuteStream(ctx context.Context, 
 	e.streamCreditsRequested = append(e.streamCreditsRequested, creditsRequested)
 	ch := make(chan cliproxyexecutor.StreamChunk, 1)
 	if !creditsRequested {
-		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}}
+		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}}
 		close(ch)
 		return &cliproxyexecutor.StreamResult{Headers: http.Header{"X-Initial": {req.Model}}, Chunks: ch}, nil
 	}
@@ -344,6 +345,7 @@ func TestManagerExecuteAndStream_ExpiredNegativeCreditsHintRecoversDuringModelCo
 				Available: false,
 				UpdatedAt: time.Now().Add(-AntigravityCreditsHintRefreshInterval - time.Second),
 			}, registered.RegistrationEpoch)
+
 			if stream {
 				streamResult, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				if errStream != nil {
@@ -376,4 +378,536 @@ func TestManagerExecuteAndStream_ExpiredNegativeCreditsHintRecoversDuringModelCo
 			}
 		})
 	}
+}
+
+func TestClearAntigravityCreditsUnavailableHintForAuth(t *testing.T) {
+	auth := &Auth{
+		ID:                fmt.Sprintf("ag-clear-hint-%d", time.Now().UnixNano()),
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+	}
+	t.Cleanup(func() {
+		SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{})
+	})
+
+	// Preserve available hints even when clearFresh is true.
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:           true,
+		Available:       true,
+		CreditAmount:    2516,
+		MinCreditAmount: 50,
+		PaidTierID:      "tier-1",
+		UpdatedAt:       time.Now(),
+	})
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, true)
+	hint, ok := GetAntigravityCreditsHintForAuth(auth)
+	if !ok || !hint.Known || !hint.Available || hint.CreditAmount != 2516 {
+		t.Fatalf("after clearing with available hint = %#v (ok=%v), want Known=true Available=true CreditAmount=2516", hint, ok)
+	}
+
+	// Preserve fresh unavailable hints when clearFresh is false.
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: false,
+		UpdatedAt: time.Now(),
+	})
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, false)
+	hint, ok = GetAntigravityCreditsHintForAuth(auth)
+	if !ok || !hint.Known || hint.Available {
+		t.Fatalf("after clearFresh=false on fresh unavailable hint = %#v (ok=%v), want Known=true Available=false", hint, ok)
+	}
+
+	// Clear fresh unavailable hints when clearFresh is true.
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, true)
+	hint, ok = GetAntigravityCreditsHintForAuth(auth)
+	if !ok || hint.Known || hint.Available {
+		t.Fatalf("after clearFresh=true on fresh unavailable hint = %#v (ok=%v), want Known=false Available=false", hint, ok)
+	}
+
+	// Clear expired unavailable hints even when clearFresh is false.
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: false,
+		UpdatedAt: time.Now().Add(-AntigravityCreditsHintRefreshInterval - time.Second),
+	})
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, false)
+	hint, ok = GetAntigravityCreditsHintForAuth(auth)
+	if !ok || hint.Known || hint.Available {
+		t.Fatalf("after clearFresh=false on stale unavailable hint = %#v (ok=%v), want Known=false Available=false", hint, ok)
+	}
+}
+
+func TestAntigravityCreditsAnthropicAliasModels(t *testing.T) {
+	auth := &Auth{
+		ID:                "ag-anthropic-alias-credits",
+		Provider:          "antigravity",
+		Status:            StatusActive,
+		RegistrationEpoch: 1,
+	}
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: true,
+		UpdatedAt: time.Now(),
+	})
+	t.Cleanup(func() {
+		SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{})
+	})
+
+	for _, model := range []string{"claude-sonnet-5-5", "fable-1-high", "opus-4-6", "sonnet-4-6", "haiku-4-5", "anthropic/custom"} {
+		if !IsAntigravityAnthropicModel(model) {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = false, want true", model)
+		}
+		if !antigravityCreditsAvailableForModel(auth, model) {
+			t.Errorf("antigravityCreditsAvailableForModel(%q) = false, want true", model)
+		}
+	}
+	for _, model := range []string{"gemini-4-carbon-high", "gpt-5", "fable", "my-opus-model", ""} {
+		if IsAntigravityAnthropicModel(model) {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = true, want false", model)
+		}
+		if antigravityCreditsAvailableForModel(auth, model) {
+			t.Errorf("antigravityCreditsAvailableForModel(%q) = true, want false", model)
+		}
+	}
+
+	manager := NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&antigravityCreditsFallbackExecutor{})
+	const aliasModel = "fable-5-1"
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: aliasModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	candidates, errCand := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), aliasModel, cliproxyexecutor.Options{})
+	if errCand != nil {
+		t.Fatalf("findAllAntigravityCreditsCandidateAuths(%q) error = %v", aliasModel, errCand)
+	}
+	if len(candidates) != 1 || candidates[0].auth.ID != auth.ID {
+		t.Fatalf("findAllAntigravityCreditsCandidateAuths(%q) = %d candidates, want 1 (%s)", aliasModel, len(candidates), auth.ID)
+	}
+}
+
+func TestAntigravityCreditsAllowsTargetQuotaGuards(t *testing.T) {
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	future := now.Add(5 * time.Minute)
+	past := now.Add(-5 * time.Minute)
+
+	const quota429Body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
+
+	newBaselineAuth := func() *Auth {
+		return &Auth{
+			ID:       "ag-quota-baseline",
+			Provider: "antigravity",
+			Status:   StatusActive,
+		}
+	}
+
+	newPureQuota429State := func() *ModelState {
+		return &ModelState{
+			Status:         StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: future,
+			LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quota429Body},
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "quota",
+				NextRecoverAt: future,
+			},
+		}
+	}
+
+	// Prove the baseline fixture is positively eligible before mutating individual guards.
+	if !antigravityCreditsAllowsTargetQuota(newBaselineAuth(), newPureQuota429State(), now) {
+		t.Fatal("baseline pure-quota-429 fixture must be allowed by antigravityCreditsAllowsTargetQuota")
+	}
+	if !antigravityCreditsAllowsSwitchedModelState(newBaselineAuth(), newPureQuota429State(), now) {
+		t.Fatal("baseline pure-quota-429 fixture must be allowed by antigravityCreditsAllowsSwitchedModelState")
+	}
+
+	cases := []struct {
+		name  string
+		auth  *Auth
+		state *ModelState
+		want  bool
+	}{
+		{
+			name:  "nil_auth",
+			auth:  nil,
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name:  "nil_state",
+			auth:  newBaselineAuth(),
+			state: nil,
+			want:  false,
+		},
+		{
+			name: "requires_sign_in_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.RequiresSignIn = true
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_credential_retry_after_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_non_auth_credential_retry_after_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.nonAuthCredentialRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_auth_402_cooldown_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.LastError = &Error{HTTPStatus: http.StatusPaymentRequired, Message: "prepaid balance exhausted"}
+				a.NextRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_state_402_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.LastError = &Error{HTTPStatus: http.StatusPaymentRequired, Message: "prepaid balance exhausted"}
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name: "disabled_state_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.Status = StatusDisabled
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name: "active_non_capacity_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.nonCapacityCooldownUntil = future
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name:  "pure_quota_429_still_allows_credits",
+			auth:  newBaselineAuth(),
+			state: newPureQuota429State(),
+			want:  true,
+		},
+		{
+			name: "expired_credential_and_402_cooldowns_allow_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = past
+				a.nonAuthCredentialRetryAfter = past
+				a.LastError = &Error{HTTPStatus: http.StatusPaymentRequired}
+				a.NextRetryAfter = past
+				return a
+			}(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.nonCapacityCooldownUntil = past
+				return st
+			}(),
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := antigravityCreditsAllowsTargetQuota(tc.auth, tc.state, now); got != tc.want {
+				t.Fatalf("antigravityCreditsAllowsTargetQuota() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("switched_model_state_rejects_active_non_capacity_and_non_quota_cooldowns", func(t *testing.T) {
+		auth := newBaselineAuth()
+
+		nonCapState := newPureQuota429State()
+		nonCapState.nonCapacityCooldownUntil = future
+		if antigravityCreditsAllowsSwitchedModelState(auth, nonCapState, now) {
+			t.Fatal("expected switched model state with active nonCapacityCooldownUntil to be rejected")
+		}
+
+		nonQuotaState := newPureQuota429State()
+		nonQuotaState.nonQuotaCooldownUntil = future
+		if antigravityCreditsAllowsSwitchedModelState(auth, nonQuotaState, now) {
+			t.Fatal("expected switched model state with active nonQuotaCooldownUntil to be rejected")
+		}
+
+		expiredState := newPureQuota429State()
+		expiredState.nonCapacityCooldownUntil = past
+		expiredState.nonQuotaCooldownUntil = past
+		if !antigravityCreditsAllowsSwitchedModelState(auth, expiredState, now) {
+			t.Fatal("expected switched model state with pure quota 429 and expired non-capacity/non-quota cooldowns to be allowed")
+		}
+	})
+}
+
+func TestAntigravityCreditsSwitchedVariantCapacity503_Issue8700(t *testing.T) {
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	future := now.Add(5 * time.Minute)
+	past := now.Add(-5 * time.Minute)
+
+	const capacity503Body = `{"error":{"code":503,"status":"UNAVAILABLE","message":"No capacity available","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+
+	newBaselineAuth := func() *Auth {
+		return &Auth{
+			ID:       "ag-issue8700-baseline",
+			Provider: "antigravity",
+			Status:   StatusActive,
+		}
+	}
+
+	newCapacity503State := func() *ModelState {
+		return &ModelState{
+			Status:                StatusError,
+			Unavailable:           true,
+			NextRetryAfter:        future,
+			nonQuotaCooldownUntil: future,
+			LastError:             &Error{HTTPStatus: http.StatusServiceUnavailable, Message: capacity503Body},
+		}
+	}
+
+	cases := []struct {
+		name         string
+		auth         *Auth
+		state        *ModelState
+		wantTarget   bool
+		wantSwitched bool
+	}{
+		{
+			name:         "non_forced_capacity_503_allows_credits",
+			auth:         newBaselineAuth(),
+			state:        newCapacity503State(),
+			wantTarget:   true,
+			wantSwitched: true,
+		},
+		{
+			name: "forced_capacity_503_error_code_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.LastError = &Error{
+					Code:       ErrorCodeForceCooldown,
+					HTTPStatus: http.StatusServiceUnavailable,
+					Message:    capacity503Body,
+				}
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "forced_capacity_503_deadline_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.forceCooldownSeeded = true
+				st.forceCooldownUntil = future
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "capacity_503_with_active_non_capacity_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.nonCapacityCooldownUntil = future
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "capacity_503_permanent_unavailability_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.NextRetryAfter = time.Time{}
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "capacity_503_with_credential_lockout_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = future
+				return a
+			}(),
+			state:        newCapacity503State(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "capacity_503_with_active_credential_quota_state_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.Quota = QuotaState{
+					Exceeded:      true,
+					Reason:        "credential_quota",
+					NextRecoverAt: future,
+				}
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "non_capacity_503_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.LastError = &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "upstream unavailable"}
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: false,
+		},
+		{
+			name: "expired_capacity_503_not_active_target_quota_but_healthy_switched",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newCapacity503State()
+				st.NextRetryAfter = past
+				st.nonQuotaCooldownUntil = past
+				return st
+			}(),
+			wantTarget:   false,
+			wantSwitched: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := antigravityCreditsAllowsTargetQuota(tc.auth, tc.state, now); got != tc.wantTarget {
+				t.Fatalf("antigravityCreditsAllowsTargetQuota() = %v, want %v", got, tc.wantTarget)
+			}
+			if got := antigravityCreditsAllowsSwitchedModelState(tc.auth, tc.state, now); got != tc.wantSwitched {
+				t.Fatalf("antigravityCreditsAllowsSwitchedModelState() = %v, want %v", got, tc.wantSwitched)
+			}
+		})
+	}
+
+	t.Run("switched_variant_503_end_to_end_admission", func(t *testing.T) {
+		const (
+			high  = "claude-opus-5-5-high"
+			low   = "claude-opus-5-5-low"
+			group = "claude-opus-5-5"
+		)
+		authID := "ag-issue8700-switched-503"
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: high}, {ID: low}})
+		t.Cleanup(func() {
+			reg.UnregisterClient(authID)
+			SetAntigravityCreditsHint(authID, AntigravityCreditsHint{})
+		})
+
+		m := NewManager(nil, nil, nil)
+		cfg := &internalconfig.Config{
+			QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+		}
+		m.SetConfig(cfg)
+		m.RegisterExecutor(schedulerTestExecutor{provider: "antigravity"})
+
+		registered, errReg := m.Register(context.Background(), &Auth{
+			ID:       authID,
+			Provider: "antigravity",
+			Status:   StatusActive,
+		})
+		if errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+		if !m.StoreAntigravityModelCatalog(context.Background(), registered, map[string]string{high: "HIGH", low: "LOW"}, map[string]map[string]int{group: {"low": 50000, "high": 60000}}, nil) {
+			t.Fatal("failed to publish catalog")
+		}
+
+		retryAfter := 30 * time.Second
+		m.MarkResult(context.Background(), Result{
+			AuthID:     registered.ID,
+			Provider:   "antigravity",
+			Model:      low,
+			Success:    false,
+			RetryAfter: &retryAfter,
+			Error:      &Error{HTTPStatus: http.StatusServiceUnavailable, Message: capacity503Body},
+		})
+
+		checkNow := time.Now()
+		liveAuth, okAuth := m.GetByID(registered.ID)
+		if !okAuth || liveAuth == nil {
+			t.Fatal("expected registered auth in manager")
+		}
+
+		// Direct target-model check must admit credits fallback while still rejecting non-credits attempts.
+		if errCredits := CheckAntigravityTargetModel(context.Background(), liveAuth, low, checkNow, true); errCredits != nil {
+			t.Fatalf("CheckAntigravityTargetModel(..., useCredits=true) = %v, want nil", errCredits)
+		}
+		if errNonCredits := CheckAntigravityTargetModel(context.Background(), liveAuth, low, checkNow, false); errNonCredits == nil {
+			t.Fatal("CheckAntigravityTargetModel(..., useCredits=false) = nil, want cooldown error")
+		}
+
+		lowOpts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatClaude,
+			OriginalRequest: []byte(`{"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`),
+		}
+
+		// Candidate selection via payload-inferred variant switch must admit the credential.
+		candidates, errCand := m.findAllAntigravityCreditsCandidateAuths(context.Background(), high, lowOpts)
+		if errCand != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(payload) error = %v", errCand)
+		}
+		if len(candidates) != 1 || candidates[0].auth.ID != registered.ID {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(payload) = %d candidates, want 1 (%s)", len(candidates), registered.ID)
+		}
+
+		// Active bypassable cooldown check for switched variant must return true.
+		if !antigravityCreditsHasActiveBypassableCooldown(context.Background(), liveAuth, high, high, lowOpts, cfg, checkNow) {
+			t.Fatal("antigravityCreditsHasActiveBypassableCooldown(payload) = false, want true")
+		}
+
+		// Candidate selection via observed attempted model must also admit the credential.
+		observedCtx := withAntigravityAttemptedModels(context.Background())
+		recordAntigravityAttemptedModel(observedCtx, registered.ID, low)
+		observedCandidates, errObs := m.findAllAntigravityCreditsCandidateAuths(observedCtx, high, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+		if errObs != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(observed) error = %v", errObs)
+		}
+		if len(observedCandidates) != 1 || observedCandidates[0].auth.ID != registered.ID {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(observed) = %d candidates, want 1 (%s)", len(observedCandidates), registered.ID)
+		}
+		if !antigravityCreditsHasActiveBypassableCooldown(observedCtx, liveAuth, high, high, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, cfg, checkNow) {
+			t.Fatal("antigravityCreditsHasActiveBypassableCooldown(observed) = false, want true")
+		}
+	})
 }

@@ -18,9 +18,16 @@ type copilotResponsesEntry struct {
 }
 
 type CopilotResponsesCapture struct {
-	claude    bool
-	cache     *CopilotTurnLinks
-	prefix    uuid.UUID
+	DraftOutput ojson.Result // Unfiltered output bound to the tool-only public projection.
+	claude      bool
+	cache       *CopilotTurnLinks
+	prefix      uuid.UUID
+	CopilotResponsesOutput
+}
+
+// CopilotResponsesOutput recovers complete output from bounded item.done
+// events when the terminal event omits the output array.
+type CopilotResponsesOutput struct {
 	done      map[int]string
 	size      int
 	itemCount int
@@ -67,7 +74,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 				}
 				content.WriteString(part.Get("text").String())
 			}
-		case "function_call":
+		case "function_call", "custom_tool_call":
 			calls = append(calls, item)
 		default:
 			return uuid.Nil, false
@@ -84,7 +91,16 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 			return uuid.Nil, false
 		}
 		seen[id] = true
-		key = copilotCallDigest(key, id, call.Get("name").String(), call.Get("arguments").String())
+		args := call.Get("arguments").String()
+		if call.Get("type").String() == "custom_tool_call" {
+			input := call.Get("input")
+			if input.Type != ojson.String {
+				return uuid.Nil, false
+			}
+			key = uuid.NewSHA1(key, []byte("custom_tool_call"))
+			args = input.Raw
+		}
+		key = copilotCallDigest(key, id, call.Get("name").String(), args)
 		if key == uuid.Nil {
 			return uuid.Nil, false
 		}
@@ -92,7 +108,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 	return key, private || keepCallItems && len(calls) > 0
 }
 
-func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Result) {
+func (c *CopilotResponsesOutput) Observe(event ojson.Result) ojson.Result {
 	var output ojson.Result
 	if index := event.Get("output_index"); index.Type == ojson.Number && index.Int() >= 0 && index.Int() < 128 {
 		c.itemCount = max(c.itemCount, int(index.Int())+1)
@@ -103,7 +119,7 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 	case "response.output_item.done":
 		index, item := event.Get("output_index"), event.Get("item")
 		if c.size > copilotReplayLimit {
-			return
+			return ojson.Result{}
 		}
 		i := int(index.Int())
 		c.size += len(item.Raw)
@@ -113,32 +129,46 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 		if index.Type != ojson.Number || i < 0 || i >= 128 || !item.IsObject() || c.done[i] != "" || c.size > copilotReplayLimit {
 			c.done = nil
 			c.size = copilotReplayLimit + 1
-			return
+			return ojson.Result{}
 		}
 		c.done[i] = strings.Clone(item.Raw)
-		return
+		return ojson.Result{}
 	case "response.completed", "response.incomplete":
 		output = event.Get("response.output")
 	case "":
 		output = event.Get("output")
 	default:
-		return
+		return ojson.Result{}
 	}
-	if output.Get("#").Int() == 0 && len(c.done) > 0 && len(c.done) == c.itemCount {
+	if output.Get("#").Int() < int64(c.itemCount) {
+		if len(c.done) != c.itemCount {
+			return ojson.Result{}
+		}
 		items := make([][]byte, len(c.done))
 		for i := range items {
 			if c.done[i] == "" {
-				return
+				return ojson.Result{}
 			}
 			items[i] = []byte(c.done[i])
 		}
 		output = ojson.ParseBytes(common.JoinRawArray(items))
 	}
 	if !output.IsArray() || len(output.Raw) > copilotReplayLimit {
+		return ojson.Result{}
+	}
+	return output
+}
+
+func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Result) {
+	output := c.CopilotResponsesOutput.Observe(event)
+	if !output.Exists() {
 		return
 	}
 	items := output.Array()
 	key, keepOutput := responsesAssistantKey(c.prefix, items, c.claude)
+	if c.DraftOutput.Exists() {
+		output, keepOutput = c.DraftOutput, true
+	}
 	entry := &copilotResponsesEntry{}
 	if c.claude {
 		// Bind the original output to what this client actually received, including
@@ -180,12 +210,12 @@ func (c *CopilotTurnLinks) RestoreResponsesReplay(doc *ojson.Doc, authID string,
 	for i := 0; i < len(items); {
 		end := i + 1
 		item := items[i]
-		assistant := item.Get("role").String() == "assistant" || item.Get("type").String() == "function_call"
+		assistant := item.Get("role").String() == "assistant" || fusionToolBlock(item)
 		if isClaude && item.Get("type").String() == "reasoning" {
 			assistant = true
 		}
 		if assistant {
-			for end < len(items) && (items[end].Get("type").String() == "function_call" || isClaude && (items[end].Get("role").String() == "assistant" || items[end].Get("type").String() == "reasoning")) {
+			for end < len(items) && (fusionToolBlock(items[end]) || isClaude && (items[end].Get("role").String() == "assistant" || items[end].Get("type").String() == "reasoning")) {
 				end++
 			}
 		}

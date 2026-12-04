@@ -100,6 +100,21 @@ func TestInspectGeminiZeroOutputPayload(t *testing.T) {
 			wantThought:          false,
 			wantUsage:            false,
 		},
+		{
+			name:                 "antigravity snake_case grounding_metadata grounding_chunks counts as visible output",
+			payload:              `{"response":{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}}`,
+			allowResponseWrapper: true,
+			wantVisible:          true,
+		},
+		{
+			name:                 "antigravity snake_case finish_reason CONTINUATION is recognized",
+			payload:              `{"response":{"candidates":[{"finish_reason":"CONTINUATION","continuation_token":"tok-1"}],"usageMetadata":{"promptTokenCount":120,"totalTokenCount":120}}}`,
+			allowResponseWrapper: true,
+			wantReason:           "CONTINUATION",
+			wantVisible:          false,
+			wantThought:          false,
+			wantUsage:            true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -228,6 +243,143 @@ func TestGeminiZeroOutputStreamGuard_ShellBufferingAndSplitUsage(t *testing.T) {
 		guard.MarkEmitted()
 		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputEmit || len(finFlush) != 0 {
 			t.Fatalf("Finalize() = (%d, %v), want (0, Emit)", len(finFlush), finAction)
+		}
+	})
+}
+
+func TestGeminiZeroOutputStreamGuard_EarlyUsageZeroOutputEOF(t *testing.T) {
+	t.Run("leading contentless usage shell fails on EOF without finishReason", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatOpenAI)
+		frame := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]}}],"usageMetadata":{"promptTokenCount":120,"totalTokenCount":120}}}`)
+		if flush, action, _ := guard.ObserveWithEarlyUsage(frame, true); action != GeminiZeroOutputEmit || len(flush) != 0 {
+			t.Fatalf("early usage shell observe = (%d, %v), want (0, Emit)", len(flush), action)
+		}
+		guard.MarkEmitted()
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputFailNow || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, FailNow)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("buffered shell flushed by contentless usage frame fails on EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		shell := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[]}}]}}`)
+		if flush, action, _ := guard.ObserveWithEarlyUsage(shell, true); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("leading shell observe = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		usageOnly := []byte(`{"response":{"usageMetadata":{"promptTokenCount":50,"totalTokenCount":50}}}`)
+		if flush, action, _ := guard.ObserveWithEarlyUsage(usageOnly, true); action != GeminiZeroOutputEmit || len(flush) != 1 {
+			t.Fatalf("usage flush observe = (%d, %v), want (1, Emit)", len(flush), action)
+		}
+		guard.MarkEmitted()
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputFailNow || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, FailNow)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("leading usage-only frame without candidates fails on EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatAntigravity)
+		usageOnly := []byte(`{"response":{"usageMetadata":{"promptTokenCount":777}}}`)
+		if flush, action, _ := guard.ObserveWithEarlyUsage(usageOnly, true); action != GeminiZeroOutputEmit || len(flush) != 0 {
+			t.Fatalf("usage-only observe = (%d, %v), want (0, Emit)", len(flush), action)
+		}
+		guard.MarkEmitted()
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputFailNow || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, FailNow)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("early usage shell followed by meaningful output or normal finishReason succeeds on EOF", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			second string
+		}{
+			{
+				name:   "visible_text",
+				second: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}}`,
+			},
+			{
+				name:   "thought_output",
+				second: `{"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"thinking"}]}}]}}`,
+			},
+			{
+				name:   "prompt_block",
+				second: `{"response":{"promptFeedback":{"blockReason":"SAFETY"}}}`,
+			},
+			{
+				name:   "normal_finish_reason",
+				second: `{"response":{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}]}}`,
+			},
+			{
+				name:   "snake_case_continuation_finish_reason",
+				second: `{"response":{"candidates":[{"finish_reason":"CONTINUATION","continuation_token":"tok-cont-1"}],"usageMetadata":{"promptTokenCount":120,"totalTokenCount":120}}}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatOpenAI)
+				first := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]}}],"usageMetadata":{"promptTokenCount":120,"totalTokenCount":120}}}`)
+				if _, action, _ := guard.ObserveWithEarlyUsage(first, true); action != GeminiZeroOutputEmit {
+					t.Fatalf("first observe action = %v, want Emit", action)
+				}
+				guard.MarkEmitted()
+				if _, action, _ := guard.ObserveWithEarlyUsage([]byte(tc.second), true); action != GeminiZeroOutputEmit {
+					t.Fatalf("second observe action = %v, want Emit", action)
+				}
+				guard.MarkEmitted()
+				if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputEmit || len(finFlush) != 0 {
+					t.Fatalf("Finalize() = (%d, %v), want (0, Emit)", len(finFlush), finAction)
+				}
+			})
+		}
+	})
+}
+
+func TestGeminiZeroOutputStreamGuard_SnakeGroundingAndOutputTokens(t *testing.T) {
+	t.Run("snake_case grounding chunks emit immediately and succeed on EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		frame := []byte(`{"response":{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}}`)
+		flush, action, _ := guard.Observe(frame)
+		if action != GeminiZeroOutputEmit || len(flush) != 0 {
+			t.Fatalf("Observe() = (%d, %v), want (0, Emit)", len(flush), action)
+		}
+		guard.MarkEmitted()
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputEmit || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, Emit)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("snake_case usage_metadata with candidates_token_count flushes on clean EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		frame := []byte(`{"response":{"usage_metadata":{"candidates_token_count":1}}}`)
+		if flush, action, _ := guard.Observe(frame); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("Observe() = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		finFlush, finAction, _ := guard.Finalize()
+		if finAction != GeminiZeroOutputEmit || len(finFlush) != 1 {
+			t.Fatalf("Finalize() = (%d, %v), want (1, Emit)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("snake_case usage_metadata with prompt tokens only fails on EOF", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		frame := []byte(`{"response":{"usage_metadata":{"prompt_token_count":120,"candidates_token_count":0,"thoughts_token_count":0}}}`)
+		if flush, action, _ := guard.Observe(frame); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("Observe() = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputFailNow || len(finFlush) != 0 {
+			t.Fatalf("Finalize() = (%d, %v), want (0, FailNow)", len(finFlush), finAction)
+		}
+	})
+
+	t.Run("preliminary output tokens followed by abnormal finish still fails without early emit", func(t *testing.T) {
+		guard := NewGeminiZeroOutputStreamGuard(true, sdktranslator.FormatGemini)
+		first := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]}}],"usage_metadata":{"prompt_token_count":100,"thoughts_token_count":20}}}`)
+		if flush, action, _ := guard.Observe(first); action != GeminiZeroOutputContinue || len(flush) != 0 {
+			t.Fatalf("first Observe() = (%d, %v), want (0, Continue)", len(flush), action)
+		}
+		abnormal := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usage_metadata":{"prompt_token_count":100,"thoughts_token_count":20,"total_token_count":120}}}`)
+		if flush, action, reason := guard.Observe(abnormal); action != GeminiZeroOutputFailNow || len(flush) != 0 || reason != "MALFORMED_FUNCTION_CALL" {
+			t.Fatalf("abnormal Observe() = (%d, %v, %q), want (0, FailNow, MALFORMED_FUNCTION_CALL)", len(flush), action, reason)
 		}
 	})
 }

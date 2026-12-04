@@ -1,0 +1,1550 @@
+package helps
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+func TestAntigravityAgentEnvelopeStickyUsedClaudeFlags(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-sticky"},
+	}
+
+	// Turn 1: Claude model + incoming used_claude_conservative="true".
+	doc1 := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"labels": {
+				"used_claude_conservative": "true"
+			},
+			"contents": [{"role": "user", "parts": [{"text": "plan with claude"}]}]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(doc1, auth, "sess-sticky-1", "claude-sonnet-5-5-high", "MODEL_CLAUDE_55")
+	for key, want := range map[string]string{
+		"used_claude":              "true",
+		"used_claude_conservative": "true",
+		"used_non_gemini_model":    "true",
+	} {
+		if got := doc1.Get("request.labels." + key).String(); got != want {
+			t.Fatalf("turn 1 request.labels.%s = %q, want %q", key, got, want)
+		}
+	}
+
+	// Turn 2: Same session switches to Gemini without incoming used_claude* flags.
+	// All three flags must remain sticky "true" and never revert to "false".
+	doc2 := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"contents": [
+				{"role": "user", "parts": [{"text": "plan with claude"}]},
+				{"role": "model", "parts": [{"text": "done"}]},
+				{"role": "user", "parts": [{"text": "continue with gemini"}]}
+			]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(doc2, auth, "sess-sticky-1", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+	for key, want := range map[string]string{
+		"used_claude":              "true",
+		"used_claude_conservative": "true",
+		"used_non_gemini_model":    "true",
+	} {
+		if got := doc2.Get("request.labels." + key).String(); got != want {
+			t.Fatalf("turn 2 request.labels.%s = %q, want %q (sticky flag regressed)", key, got, want)
+		}
+	}
+
+	// Turn 3: Fresh Gemini-only session carrying incoming used_claude_conservative="true"
+	// must NOT overwrite incoming "true" with "false".
+	doc3 := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"labels": {
+				"used_claude_conservative": "true",
+				"bad:key": "drop-me",
+				"trace_tag": "a:b:c"
+			},
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(doc3, auth, "sess-sticky-2", "gemini-4-hydrogen-high", "")
+	if got := doc3.Get("request.labels.used_claude_conservative").String(); got != "true" {
+		t.Fatalf("incoming used_claude_conservative overwritten: got %q, want %q", got, "true")
+	}
+	if doc3.Get("request.labels." + ojson.Escape("bad:key")).Exists() {
+		t.Fatalf("label key containing colon was not removed: %s", doc3.Get("request.labels").Raw)
+	}
+	if got := doc3.Get("request.labels.trace_tag").String(); strings.Contains(got, ":") {
+		t.Fatalf("label value containing colon was not sanitized: %q", got)
+	}
+}
+
+func TestAntigravityCustomAgentEnvelopeAnd14LabelOrder(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-custom-agent"},
+	}
+	doc := ojson.NewDocString(`{
+		"enabledCreditTypes": ["GOOGLE_ONE_AI"],
+		"userPromptId": "prompt-1",
+		"requestType": "custom_agent",
+		"userAgent": "antigravity",
+		"model": "gemini-4-hydrogen-high",
+		"project": "proj-custom-agent",
+		"request": {
+			"continuationToken": "cont-1",
+			"safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+			"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+			"sessionId": "sess-subagent-1",
+			"labels": {
+				"subagent_type": "coder",
+				"siloed": "true",
+				"prompt_cache_keep_alive": "false",
+				"parent_cascade_id": "parent-cascade-1",
+				"last_execution_id": "exec-99"
+			},
+			"contents": [{"role": "user", "parts": [{"text": "run worker"}]}]
+		}
+	}`)
+
+	ApplyAntigravityAgentEnvelope(doc, auth, "sess-subagent-1", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+
+	requestID := doc.Get("requestId").String()
+	segments := strings.Split(requestID, "/")
+	if len(segments) != 5 || segments[0] != "custom_agent" || segments[4] != "1" {
+		t.Fatalf("unexpected custom_agent requestId = %q", requestID)
+	}
+	if _, errParse := uuid.Parse(segments[1]); errParse != nil {
+		t.Fatalf("invalid cascade uuid in requestId %q: %v", requestID, errParse)
+	}
+	if stamp, errParse := strconv.ParseInt(segments[2], 10, 64); errParse != nil || stamp <= 0 {
+		t.Fatalf("invalid timestamp in requestId %q: %v", requestID, errParse)
+	}
+	if _, errParse := uuid.Parse(segments[3]); errParse != nil {
+		t.Fatalf("invalid trajectory uuid in requestId %q: %v", requestID, errParse)
+	}
+
+	serialized := SerializeAntigravityPayload(doc, true)
+	parsed := ojson.ParseBytes(serialized)
+
+	var gotEnvelopeKeys []string
+	parsed.ForEach(func(k, _ ojson.Result) bool {
+		gotEnvelopeKeys = append(gotEnvelopeKeys, k.Str)
+		return true
+	})
+	wantEnvelopeKeys := []string{
+		"project", "requestId", "request", "model", "userAgent", "requestType", "userPromptId", "enabledCreditTypes",
+	}
+	if !slices.Equal(gotEnvelopeKeys, wantEnvelopeKeys) {
+		t.Fatalf("envelope key order = %v, want %v", gotEnvelopeKeys, wantEnvelopeKeys)
+	}
+
+	var gotRequestKeys []string
+	parsed.Get("request").ForEach(func(k, _ ojson.Result) bool {
+		gotRequestKeys = append(gotRequestKeys, k.Str)
+		return true
+	})
+	wantRequestKeys := []string{
+		"contents", "labels", "sessionId", "toolConfig", "safetySettings", "continuationToken",
+	}
+	if !slices.Equal(gotRequestKeys, wantRequestKeys) {
+		t.Fatalf("request key order = %v, want %v", gotRequestKeys, wantRequestKeys)
+	}
+
+	var gotLabelKeys []string
+	parsed.Get("request.labels").ForEach(func(k, _ ojson.Result) bool {
+		gotLabelKeys = append(gotLabelKeys, k.Str)
+		return true
+	})
+	wantLabelKeys := []string{
+		"cascade_id",
+		"last_execution_id",
+		"last_step_index",
+		"model_enum",
+		"parent_cascade_id",
+		"prompt_cache_keep_alive",
+		"request_id",
+		"root_cascade_id",
+		"siloed",
+		"subagent_type",
+		"trajectory_id",
+		"used_claude",
+		"used_claude_conservative",
+		"used_non_gemini_model",
+	}
+	if !slices.Equal(gotLabelKeys, wantLabelKeys) {
+		t.Fatalf("request.labels key order = %v, want %v", gotLabelKeys, wantLabelKeys)
+	}
+}
+
+func TestShouldPromoteAntigravitySubagentRequestTypeDoc(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  *ojson.Doc
+		want bool
+	}{
+		{name: "nil doc", doc: nil, want: false},
+		{name: "no labels", doc: ojson.NewDocString(`{"request":{"contents":[]}}`), want: false},
+		{name: "same root and cascade", doc: ojson.NewDocString(`{"request":{"labels":{"cascade_id":"c-1","root_cascade_id":"c-1"}}}`), want: false},
+		{name: "distinct root and cascade", doc: ojson.NewDocString(`{"request":{"labels":{"cascade_id":"c-child","root_cascade_id":"c-root"}}}`), want: true},
+		{name: "root set and cascade omitted", doc: ojson.NewDocString(`{"request":{"labels":{"root_cascade_id":"c-root"}}}`), want: true},
+		{name: "parent_cascade_id only without root_cascade_id", doc: ojson.NewDocString(`{"request":{"labels":{"cascade_id":"c-child","parent_cascade_id":"c-parent"}}}`), want: true},
+		{name: "same parent and cascade", doc: ojson.NewDocString(`{"request":{"labels":{"cascade_id":"c-1","parent_cascade_id":"c-1"}}}`), want: false},
+		{name: "parent set and cascade omitted", doc: ojson.NewDocString(`{"request":{"labels":{"parent_cascade_id":"c-parent"}}}`), want: true},
+		{name: "raw comparison before colon sanitization", doc: ojson.NewDocString(`{"request":{"labels":{"cascade_id":"a-b","root_cascade_id":"a:b"}}}`), want: true},
+		{name: "raw parent comparison before colon sanitization", doc: ojson.NewDocString(`{"request":{"labels":{"cascade_id":"a-b","parent_cascade_id":"a:b"}}}`), want: true},
+		{name: "top-level labels fallback", doc: ojson.NewDocString(`{"labels":{"root_cascade_id":"c-root","cascade_id":"c-child"}}`), want: true},
+		{name: "top-level labels parent_cascade_id fallback", doc: ojson.NewDocString(`{"labels":{"parent_cascade_id":"c-parent","cascade_id":"c-child"}}`), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ShouldPromoteAntigravitySubagentRequestTypeDoc(tc.doc); got != tc.want {
+				t.Fatalf("ShouldPromoteAntigravitySubagentRequestTypeDoc() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyAntigravityAgentEnvelopePreservesRootCascadeAndDistinctCascade(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-sub"},
+	}
+	// Establish parent session first to capture its cascade_id.
+	parentDoc := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"parent"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(parentDoc, auth, "shared-sess", "gemini-4-hydrogen-high", "")
+	parentCascade := parentDoc.Get("request.labels.cascade_id").String()
+	if parentCascade == "" {
+		t.Fatal("expected non-empty parent cascade_id")
+	}
+
+	// Subagent sharing the same session with only root_cascade_id equal to parentCascade
+	// must preserve root_cascade_id and receive a strictly distinct cascade_id.
+	subDoc := ojson.NewDocString(`{"requestType":"custom_agent","request":{"labels":{"root_cascade_id":"` + parentCascade + `"},"contents":[{"role":"user","parts":[{"text":"child"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(subDoc, auth, "shared-sess", "gemini-4-hydrogen-high", "")
+	if gotRoot := subDoc.Get("request.labels.root_cascade_id").String(); gotRoot != parentCascade {
+		t.Fatalf("root_cascade_id = %q, want %q", gotRoot, parentCascade)
+	}
+	if gotChild := subDoc.Get("request.labels.cascade_id").String(); gotChild == "" || gotChild == parentCascade {
+		t.Fatalf("subagent cascade_id = %q, want non-empty distinct from %q", gotChild, parentCascade)
+	}
+
+	// Subagent sharing the same session with only parent_cascade_id equal to
+	// parentCascade must also preserve parent_cascade_id and receive a strictly
+	// distinct cascade_id.
+	parentOnlySubDoc := ojson.NewDocString(`{"requestType":"custom_agent","request":{"labels":{"parent_cascade_id":"` + parentCascade + `"},"contents":[{"role":"user","parts":[{"text":"child-parent-only"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(parentOnlySubDoc, auth, "shared-sess", "gemini-4-hydrogen-high", "")
+	if gotParent := parentOnlySubDoc.Get("request.labels.parent_cascade_id").String(); gotParent != parentCascade {
+		t.Fatalf("parent_cascade_id = %q, want %q", gotParent, parentCascade)
+	}
+	if gotChild := parentOnlySubDoc.Get("request.labels.cascade_id").String(); gotChild == "" || gotChild == parentCascade {
+		t.Fatalf("parent-only subagent cascade_id = %q, want non-empty distinct from %q", gotChild, parentCascade)
+	}
+}
+
+func TestAntigravityKeepaliveDoesNotMutateSessionLastMillis(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-ka-millis"},
+	}
+
+	// Normal turn initializes antigravityAgentSession and records lastMillis.
+	normalDoc := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"contents": [{"role": "user", "parts": [{"text": "turn 1"}]}]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(normalDoc, auth, "sess-ka-millis", "gemini-4-hydrogen-high", "")
+
+	key := antigravityAgentSessionKey{
+		authID:     auth.ID,
+		sessionID:  "sess-ka-millis",
+		grantScope: antigravityAgentGrantScope(auth),
+	}
+	session, ok := antigravityAgentSessions.Get(key)
+	if !ok || session == nil {
+		t.Fatal("expected normal turn to create antigravityAgentSession")
+	}
+	session.mu.Lock()
+	beforeMillis := session.lastMillis
+	beforeUsedClaude := session.usedClaude
+	session.mu.Unlock()
+
+	// Keepalive ping must NOT increment session.lastMillis or mutate sticky flags.
+	kaDoc := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"labels": {
+				"prompt_cache_keep_alive": "true",
+				"request_id": "traj-ka-keepalive-1"
+			},
+			"contents": [{"role": "user", "parts": [{"text": "."}]}]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(kaDoc, auth, "sess-ka-millis", "claude-sonnet-5-5-high", "")
+
+	session.mu.Lock()
+	afterMillis := session.lastMillis
+	afterUsedClaude := session.usedClaude
+	session.mu.Unlock()
+
+	if afterMillis != beforeMillis {
+		t.Fatalf("keepalive mutated session.lastMillis: before=%d after=%d", beforeMillis, afterMillis)
+	}
+	if afterUsedClaude != beforeUsedClaude {
+		t.Fatalf("keepalive mutated session.usedClaude: before=%v after=%v", beforeUsedClaude, afterUsedClaude)
+	}
+}
+
+func TestAntigravityKeepalivePeekDoesNotPromoteAgentSessionLRU(t *testing.T) {
+	antigravityAgentOwnershipMu.Lock()
+	prevSessions := antigravityAgentSessions
+	prevActiveOwners := antigravityActiveSessionOwners
+	antigravityAgentSessions = newAntigravityAgentSessionsLRU(2)
+	antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+	antigravityAgentOwnershipMu.Unlock()
+	t.Cleanup(func() {
+		antigravityAgentOwnershipMu.Lock()
+		antigravityAgentSessions = prevSessions
+		antigravityActiveSessionOwners = prevActiveOwners
+		antigravityAgentOwnershipMu.Unlock()
+	})
+
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-ka-lru"},
+	}
+	normal := func(sessionID string) {
+		doc := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(doc, auth, sessionID, "gemini-4-hydrogen-high", "")
+	}
+	normal("sess-lru-1")
+	normal("sess-lru-2")
+
+	// Keepalive on sess-lru-1 must Peek without promoting it ahead of sess-lru-2.
+	kaDoc := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","request_id":"traj-keepalive-1"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+	ApplyAntigravityAgentEnvelope(kaDoc, auth, "sess-lru-1", "gemini-4-hydrogen-high", "")
+
+	// Inserting sess-lru-3 must evict sess-lru-1 (the oldest normal session), NOT sess-lru-2.
+	normal("sess-lru-3")
+
+	key1 := antigravityAgentSessionKey{authID: auth.ID, sessionID: "sess-lru-1", grantScope: antigravityAgentGrantScope(auth)}
+	key2 := antigravityAgentSessionKey{authID: auth.ID, sessionID: "sess-lru-2", grantScope: antigravityAgentGrantScope(auth)}
+	if _, ok := antigravityAgentSessions.Peek(key1); ok {
+		t.Fatal("keepalive unexpectedly promoted sess-lru-1 in antigravityAgentSessions LRU")
+	}
+	if _, ok := antigravityAgentSessions.Peek(key2); !ok {
+		t.Fatal("expected sess-lru-2 to remain in antigravityAgentSessions LRU")
+	}
+}
+
+func TestAntigravityCustomAgentRequestIDMatchesClientSuppliedCascadeAndTrajectory(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-custom-ids"},
+	}
+	const (
+		clientCascade    = "11111111-2222-3333-4444-555555555555"
+		clientTrajectory = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	)
+	doc := ojson.NewDocString(`{
+		"requestType": "custom_agent",
+		"request": {
+			"labels": {
+				"cascade_id": "` + clientCascade + `",
+				"trajectory_id": "` + clientTrajectory + `",
+				"parent_cascade_id": "99999999-8888-7777-6666-555555555555",
+				"root_cascade_id": "99999999-8888-7777-6666-555555555555"
+			},
+			"contents": [
+				{"role": "user", "parts": [{"text": "step 1"}]},
+				{"role": "model", "parts": [{"text": "reply 1"}]},
+				{"role": "user", "parts": [{"text": "step 2"}]}
+			]
+		}
+	}`)
+
+	ApplyAntigravityAgentEnvelope(doc, auth, "sess-custom-ids", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+
+	requestID := doc.Get("requestId").String()
+	segments := strings.Split(requestID, "/")
+	if len(segments) != 5 {
+		t.Fatalf("requestId = %q, want 5 slash-separated segments", requestID)
+	}
+	if segments[0] != "custom_agent" {
+		t.Fatalf("requestId[0] = %q, want custom_agent", segments[0])
+	}
+	if segments[1] != clientCascade || doc.Get("request.labels.cascade_id").String() != clientCascade {
+		t.Fatalf("cascade mismatch: requestId[1]=%q label=%q want=%q", segments[1], doc.Get("request.labels.cascade_id").String(), clientCascade)
+	}
+	if stamp, errParse := strconv.ParseInt(segments[2], 10, 64); errParse != nil || stamp <= 0 {
+		t.Fatalf("requestId[2] timestamp = %q, err=%v", segments[2], errParse)
+	}
+	if segments[3] != clientTrajectory || doc.Get("request.labels.trajectory_id").String() != clientTrajectory {
+		t.Fatalf("trajectory mismatch: requestId[3]=%q label=%q want=%q", segments[3], doc.Get("request.labels.trajectory_id").String(), clientTrajectory)
+	}
+	if segments[4] != "2" {
+		t.Fatalf("requestId[4] step = %q, want 2", segments[4])
+	}
+	if gotReqID := doc.Get("request.labels.request_id").String(); gotReqID != clientTrajectory+"-1" {
+		t.Fatalf("request.labels.request_id = %q, want %q", gotReqID, clientTrajectory+"-1")
+	}
+	if gotRoot := doc.Get("request.labels.root_cascade_id").String(); gotRoot != "99999999-8888-7777-6666-555555555555" {
+		t.Fatalf("request.labels.root_cascade_id = %q, want parent root preserved", gotRoot)
+	}
+}
+
+func TestAntigravityAgentEnvelopeTrimsIncomingCascadeAndTrajectoryLabels(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-trim-labels"},
+	}
+	doc := ojson.NewDocString(`{
+		"requestType": "custom_agent",
+		"request": {
+			"labels": {
+				"cascade_id": "  casc-trim-1  ",
+				"trajectory_id": "\ttraj-trim-2\n"
+			},
+			"contents": [
+				{"role": "user", "parts": [{"text": "hello"}]}
+			]
+		}
+	}`)
+
+	ApplyAntigravityAgentEnvelope(doc, auth, "sess-trim-labels", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+
+	if got := doc.Get("request.labels.cascade_id").String(); got != "casc-trim-1" {
+		t.Fatalf("request.labels.cascade_id = %q, want %q", got, "casc-trim-1")
+	}
+	if got := doc.Get("request.labels.trajectory_id").String(); got != "traj-trim-2" {
+		t.Fatalf("request.labels.trajectory_id = %q, want %q", got, "traj-trim-2")
+	}
+	segments := strings.Split(doc.Get("requestId").String(), "/")
+	if len(segments) != 5 {
+		t.Fatalf("requestId = %q, want 5 segments", doc.Get("requestId").String())
+	}
+	if segments[1] != "casc-trim-1" || segments[3] != "traj-trim-2" {
+		t.Fatalf("requestId segments = %v, want cascade=%q trajectory=%q", segments, "casc-trim-1", "traj-trim-2")
+	}
+}
+
+func TestIsAntigravityAnthropicModel(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{model: "claude-sonnet-4-6", want: true},
+		{model: "CLAUDE-OPUS-5-5-XHIGH", want: true},
+		{model: "fable-5-1", want: true},
+		{model: "models/fable-5-5(high)", want: true},
+		{model: "opus-4-7", want: true},
+		{model: "sonnet-5-5-xhigh", want: true},
+		{model: "haiku-4-5", want: true},
+		{model: "anthropic/custom-model", want: true},
+		{model: "anthropic/custom-gpt", want: true},
+		{model: "publishers/anthropic/models/custom", want: true},
+		{model: "provider:opus-4-6", want: false},
+		{model: "gemini-3-pro", want: false},
+		{model: "gemini-4-carbon-high", want: false},
+		{model: "gpt-5.4", want: false},
+		{model: "glm-5", want: false},
+		{model: "kimi-k2", want: false},
+		{model: "fable", want: false},
+		{model: "my-opus-model", want: false},
+		{model: "", want: false},
+	}
+	for _, tc := range cases {
+		if got := IsAntigravityAnthropicModel(tc.model); got != tc.want {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestAntigravityAgentEnvelopeHub2360WireParity(t *testing.T) {
+	t.Run("used_claude_conservative is strict monotonic superset for fable/claude models", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{
+			ID:       t.Name(),
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-used-claude"},
+		}
+		// Turn 1: pure Gemini -> both false.
+		doc1 := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(doc1, auth, "sess-monotonic-claude", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if doc1.Get("request.labels.used_claude").String() != "false" || doc1.Get("request.labels.used_claude_conservative").String() != "false" {
+			t.Fatalf("turn1 pure gemini labels: used_claude=%q used_claude_conservative=%q, want false/false",
+				doc1.Get("request.labels.used_claude").String(), doc1.Get("request.labels.used_claude_conservative").String())
+		}
+
+		// Turn 2: switch to fable-5-1 (Anthropic) -> both latch true.
+		doc2 := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"turn2"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(doc2, auth, "sess-monotonic-claude", "fable-5-1", "MODEL_FABLE_51")
+		if doc2.Get("request.labels.used_claude").String() != "true" || doc2.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("turn2 fable-5-1 labels: used_claude=%q used_claude_conservative=%q, want true/true",
+				doc2.Get("request.labels.used_claude").String(), doc2.Get("request.labels.used_claude_conservative").String())
+		}
+
+		// Turn 3: switch back to Gemini -> both stay monotonically true.
+		doc3 := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"turn3"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(doc3, auth, "sess-monotonic-claude", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if doc3.Get("request.labels.used_claude").String() != "true" || doc3.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("turn3 back-to-gemini labels: used_claude=%q used_claude_conservative=%q, want true/true",
+				doc3.Get("request.labels.used_claude").String(), doc3.Get("request.labels.used_claude_conservative").String())
+		}
+
+		// Keepalive ping on a fresh session carrying incoming used_claude=true reflects conservative=true without mutating cache.
+		docKA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","used_claude":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docKA, auth, "sess-ka-fresh-monotonic", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docKA.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("keepalive used_claude_conservative = %q, want true", docKA.Get("request.labels.used_claude_conservative").String())
+		}
+	})
+
+	t.Run("subagent_type replaces colons with underscore while other labels use hyphen", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{
+			ID:       t.Name(),
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-colon-subagent"},
+		}
+		doc := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"subagent_type": "code:worker:v2",
+					"trace_tag": "a:b:c"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelope(doc, auth, "sess-colon-subagent", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+		if got := doc.Get("request.labels.subagent_type").String(); got != "code_worker_v2" {
+			t.Fatalf("subagent_type = %q, want code_worker_v2", got)
+		}
+		if got := doc.Get("request.labels.trace_tag").String(); got != "a-b-c" {
+			t.Fatalf("trace_tag = %q, want a-b-c", got)
+		}
+	})
+
+	t.Run("X-Aicode-Request-Id populates request_id when empty without overwriting existing", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{
+			ID:       t.Name(),
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-aicode-reqid"},
+		}
+		docEmpty := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"X-Aicode-Request-Id": "aicode-req-999"},
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelope(docEmpty, auth, "sess-aicode-reqid-1", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if got := docEmpty.Get("request.labels.request_id").String(); got != "aicode-req-999" {
+			t.Fatalf("request_id = %q, want aicode-req-999", got)
+		}
+
+		docExisting := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"X-Aicode-Request-Id": "aicode-req-999", "request_id": "explicit-req-1"},
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelope(docExisting, auth, "sess-aicode-reqid-2", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if got := docExisting.Get("request.labels.request_id").String(); got != "explicit-req-1" {
+			t.Fatalf("request_id = %q, want explicit-req-1 preserved", got)
+		}
+	})
+
+	t.Run("request.sessionId equals HashAntigravitySessionID(effectiveCascade) and isolates cross-account failover", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-B"},
+		}
+		nativeCascade := "8c72a1d0-aaaa-4bbb-8ccc-111111111111"
+		nativeRoot := "8c72a1d0-0000-4000-8000-000000000000"
+		nativeTraj := "9d83b2e1-dddd-4eee-8fff-222222222222"
+		makeNativeDoc := func() *ojson.Doc {
+			return ojson.NewDocString(`{
+				"requestType": "custom_agent",
+				"requestId": "custom_agent/` + nativeCascade + `/1700000000000/` + nativeTraj + `/1",
+				"request": {
+					"sessionId": "stale-client-session",
+					"labels": {
+						"cascade_id": "` + nativeCascade + `",
+						"root_cascade_id": "` + nativeRoot + `",
+						"parent_cascade_id": "` + nativeRoot + `",
+						"trajectory_id": "` + nativeTraj + `",
+						"request_id": "` + nativeTraj + `-1"
+					},
+					"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+				}
+			}`)
+		}
+
+		// Account A claims native cascade/trajectory and enforces sessionId == Hash(cascade_id).
+		docA := makeNativeDoc()
+		ApplyAntigravityAgentEnvelope(docA, authA, "sess-failover-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		cascA := docA.Get("request.labels.cascade_id").String()
+		sessA := docA.Get("request.sessionId").String()
+		if cascA != nativeCascade {
+			t.Fatalf("authA cascade_id = %q, want %q", cascA, nativeCascade)
+		}
+		if wantSessA := HashAntigravitySessionID([]byte(cascA)); sessA != wantSessA {
+			t.Fatalf("authA request.sessionId = %q, want Hash(%q) = %q", sessA, cascA, wantSessA)
+		}
+
+		// Failover to Account B with the same incoming native labels must NOT leak Account A's UUIDs.
+		docB1 := makeNativeDoc()
+		ApplyAntigravityAgentEnvelope(docB1, authB, "sess-failover-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		cascB1 := docB1.Get("request.labels.cascade_id").String()
+		rootB1 := docB1.Get("request.labels.root_cascade_id").String()
+		parentB1 := docB1.Get("request.labels.parent_cascade_id").String()
+		trajB1 := docB1.Get("request.labels.trajectory_id").String()
+		sessB1 := docB1.Get("request.sessionId").String()
+		reqIDB1 := docB1.Get("requestId").String()
+		labelReqIDB1 := docB1.Get("request.labels.request_id").String()
+
+		if cascB1 == nativeCascade || trajB1 == nativeTraj || rootB1 == nativeRoot || parentB1 == nativeRoot {
+			t.Fatalf("authB leaked Account A IDs: casc=%q root=%q parent=%q traj=%q", cascB1, rootB1, parentB1, trajB1)
+		}
+		if strings.Contains(reqIDB1, nativeCascade) || strings.Contains(reqIDB1, nativeTraj) {
+			t.Fatalf("authB requestId leaked Account A IDs: %q", reqIDB1)
+		}
+		if strings.Contains(labelReqIDB1, nativeTraj) {
+			t.Fatalf("authB request.labels.request_id leaked Account A trajectory: %q", labelReqIDB1)
+		}
+		if wantSessB1 := HashAntigravitySessionID([]byte(cascB1)); sessB1 != wantSessB1 {
+			t.Fatalf("authB request.sessionId = %q, want Hash(%q) = %q", sessB1, cascB1, wantSessB1)
+		}
+		if sessB1 == sessA {
+			t.Fatalf("authB request.sessionId %q collided with authA", sessB1)
+		}
+
+		// Turn 2 on Account B stays correlated on Account B's remapped cascade/trajectory.
+		docB2 := makeNativeDoc()
+		ApplyAntigravityAgentEnvelope(docB2, authB, "sess-failover-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docB2.Get("request.labels.cascade_id").String() != cascB1 || docB2.Get("request.labels.trajectory_id").String() != trajB1 {
+			t.Fatalf("authB turn 2 drifted: casc=%q want %q, traj=%q want %q",
+				docB2.Get("request.labels.cascade_id").String(), cascB1,
+				docB2.Get("request.labels.trajectory_id").String(), trajB1)
+		}
+		if docB2.Get("request.sessionId").String() != sessB1 {
+			t.Fatalf("authB turn 2 sessionId = %q, want %q", docB2.Get("request.sessionId").String(), sessB1)
+		}
+	})
+}
+
+func TestAntigravityAgentEnvelopeReviewFixes(t *testing.T) {
+	t.Run("atomic ownership claim prevents two racing accounts from both emitting raw UUID", func(t *testing.T) {
+		for iter := 0; iter < 64; iter++ {
+			rawCascade := "race-casc-" + strconv.Itoa(iter)
+			rawTraj := "race-traj-" + strconv.Itoa(iter)
+			authA := &cliproxyauth.Auth{ID: "race-auth-a-" + rawCascade, Provider: "antigravity", Metadata: map[string]any{"project_id": "p"}}
+			authB := &cliproxyauth.Auth{ID: "race-auth-b-" + rawCascade, Provider: "antigravity", Metadata: map[string]any{"project_id": "p"}}
+			docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rawCascade + `","root_cascade_id":"` + rawCascade + `","trajectory_id":"` + rawTraj + `"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+			docB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rawCascade + `","root_cascade_id":"` + rawCascade + `","trajectory_id":"` + rawTraj + `"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				ApplyAntigravityAgentEnvelope(docA, authA, "race-sess-a-"+rawCascade, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				ApplyAntigravityAgentEnvelope(docB, authB, "race-sess-b-"+rawCascade, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+			}()
+			close(start)
+			wg.Wait()
+
+			cascA := docA.Get("request.labels.cascade_id").String()
+			cascB := docB.Get("request.labels.cascade_id").String()
+			trajA := docA.Get("request.labels.trajectory_id").String()
+			trajB := docB.Get("request.labels.trajectory_id").String()
+			if cascA == rawCascade && cascB == rawCascade {
+				t.Fatalf("iter %d: BOTH racing accounts emitted raw cascade_id %q", iter, rawCascade)
+			}
+			if trajA == rawTraj && trajB == rawTraj {
+				t.Fatalf("iter %d: BOTH racing accounts emitted raw trajectory_id %q", iter, rawTraj)
+			}
+			if cascA != rawCascade && cascB != rawCascade {
+				t.Fatalf("iter %d: NEITHER racing account claimed raw cascade_id %q (got A=%q B=%q)", iter, rawCascade, cascA, cascB)
+			}
+		}
+	})
+
+	t.Run("Account A persists accepted native cascade across omitted-label Turn 2 and preserves it on A->B->A return", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{ID: t.Name() + "-A", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-a"}}
+		authB := &cliproxyauth.Auth{ID: t.Name() + "-B", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-b"}}
+		const (
+			nativeCasc = "aaaaaaaa-1111-4222-8333-444444444444"
+			nativeTraj = "bbbbbbbb-1111-4222-8333-444444444444"
+		)
+
+		// Turn 1 on Account A accepts native cascade_id & trajectory_id.
+		docA1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + nativeCasc + `","root_cascade_id":"` + nativeCasc + `","trajectory_id":"` + nativeTraj + `"},"contents":[{"role":"user","parts":[{"text":"t1"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA1, authA, "sess-cont-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		sessA1 := docA1.Get("request.sessionId").String()
+		if docA1.Get("request.labels.cascade_id").String() != nativeCasc || docA1.Get("request.labels.trajectory_id").String() != nativeTraj {
+			t.Fatalf("turn 1 on A did not accept native IDs: casc=%q traj=%q", docA1.Get("request.labels.cascade_id").String(), docA1.Get("request.labels.trajectory_id").String())
+		}
+
+		// Turn 2 on Account A omits labels -> MUST retain Account A's accepted cascade_id, trajectory_id, and sessionId!
+		docA2 := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"t1"}]},{"role":"model","parts":[{"text":"r1"}]},{"role":"user","parts":[{"text":"t2"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA2, authA, "sess-cont-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docA2.Get("request.labels.cascade_id").String(); got != nativeCasc {
+			t.Fatalf("turn 2 omitted-label cascade_id = %q, want %q", got, nativeCasc)
+		}
+		if got := docA2.Get("request.labels.trajectory_id").String(); got != nativeTraj {
+			t.Fatalf("turn 2 omitted-label trajectory_id = %q, want %q", got, nativeTraj)
+		}
+		if got := docA2.Get("request.sessionId").String(); got != sessA1 {
+			t.Fatalf("turn 2 omitted-label sessionId = %q, want %q", got, sessA1)
+		}
+
+		// Failover to Account B (forceFailover=true) -> MUST remap away from native IDs.
+		docB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + nativeCasc + `","root_cascade_id":"` + nativeCasc + `","trajectory_id":"` + nativeTraj + `"},"contents":[{"role":"user","parts":[{"text":"t3"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB, authB, "sess-cont-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if docB.Get("request.labels.cascade_id").String() == nativeCasc || docB.Get("request.labels.trajectory_id").String() == nativeTraj {
+			t.Fatalf("failover B leaked Account A IDs: casc=%q traj=%q", docB.Get("request.labels.cascade_id").String(), docB.Get("request.labels.trajectory_id").String())
+		}
+
+		// Return to Account A even with forceFailover=true -> MUST preserve Account A's owned cascade & sessionId!
+		docA3 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + nativeCasc + `","root_cascade_id":"` + nativeCasc + `","trajectory_id":"` + nativeTraj + `"},"contents":[{"role":"user","parts":[{"text":"t4"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA3, authA, "sess-cont-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docA3.Get("request.labels.cascade_id").String(); got != nativeCasc {
+			t.Fatalf("A->B->A return cascade_id = %q, want %q", got, nativeCasc)
+		}
+		if got := docA3.Get("request.labels.trajectory_id").String(); got != nativeTraj {
+			t.Fatalf("A->B->A return trajectory_id = %q, want %q", got, nativeTraj)
+		}
+		if got := docA3.Get("request.sessionId").String(); got != sessA1 {
+			t.Fatalf("A->B->A return sessionId = %q, want %q", got, sessA1)
+		}
+	})
+
+	t.Run("unified parent/child cascade remap on Account B preserves parent.cascade_id == child.parent_cascade_id == child.root_cascade_id", func(t *testing.T) {
+		for _, childFirst := range []bool{false, true} {
+			suffix := "parent-first"
+			if childFirst {
+				suffix = "child-first"
+			}
+			t.Run(suffix, func(t *testing.T) {
+				authA := &cliproxyauth.Auth{ID: t.Name() + "-A", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-a"}}
+				authB := &cliproxyauth.Auth{ID: t.Name() + "-B", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-b"}}
+				parentRaw := "p-raw-" + suffix
+				childRaw := "c-raw-" + suffix
+				parentTraj := "pt-raw-" + suffix
+				childTraj := "ct-raw-" + suffix
+
+				// Seed ownership on Account A.
+				docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + parentRaw + `","root_cascade_id":"` + parentRaw + `","trajectory_id":"` + parentTraj + `"},"contents":[{"role":"user","parts":[{"text":"root"}]}]}}`)
+				ApplyAntigravityAgentEnvelope(docA, authA, "sess-a-root-"+suffix, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+
+				makeParentB := func() *ojson.Doc {
+					return ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + parentRaw + `","root_cascade_id":"` + parentRaw + `","trajectory_id":"` + parentTraj + `"},"contents":[{"role":"user","parts":[{"text":"root"}]}]}}`)
+				}
+				makeChildB := func() *ojson.Doc {
+					return ojson.NewDocString(`{"requestType":"custom_agent","request":{"labels":{"cascade_id":"` + childRaw + `","parent_cascade_id":"` + parentRaw + `","root_cascade_id":"` + parentRaw + `","trajectory_id":"` + childTraj + `"},"contents":[{"role":"user","parts":[{"text":"sub"}]}]}}`)
+				}
+
+				var docParentB, docChildB *ojson.Doc
+				if childFirst {
+					docChildB = makeChildB()
+					ApplyAntigravityAgentEnvelopeWithOptions(docChildB, authB, "sess-b-child-"+suffix, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+					docParentB = makeParentB()
+					ApplyAntigravityAgentEnvelopeWithOptions(docParentB, authB, "sess-b-parent-"+suffix, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+				} else {
+					docParentB = makeParentB()
+					ApplyAntigravityAgentEnvelopeWithOptions(docParentB, authB, "sess-b-parent-"+suffix, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+					docChildB = makeChildB()
+					ApplyAntigravityAgentEnvelopeWithOptions(docChildB, authB, "sess-b-child-"+suffix, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+				}
+
+				parentCascB := docParentB.Get("request.labels.cascade_id").String()
+				childCascB := docChildB.Get("request.labels.cascade_id").String()
+				childParentB := docChildB.Get("request.labels.parent_cascade_id").String()
+				childRootB := docChildB.Get("request.labels.root_cascade_id").String()
+
+				if parentCascB == "" || parentCascB == parentRaw {
+					t.Fatalf("parent cascade_id on B = %q, want remapped UUID != %q", parentCascB, parentRaw)
+				}
+				if childCascB == "" || childCascB == childRaw || childCascB == parentCascB {
+					t.Fatalf("child cascade_id on B = %q, want remapped UUID distinct from %q and %q", childCascB, childRaw, parentCascB)
+				}
+				if childParentB != parentCascB {
+					t.Fatalf("child.parent_cascade_id = %q, want == parent.cascade_id %q", childParentB, parentCascB)
+				}
+				if childRootB != parentCascB {
+					t.Fatalf("child.root_cascade_id = %q, want == parent.cascade_id %q", childRootB, parentCascB)
+				}
+
+				// Keepalive on Account B reads the remapped parent UUID without mutating mappings.
+				docKAB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","cascade_id":"` + parentRaw + `","root_cascade_id":"` + parentRaw + `","request_id":"` + parentTraj + `-keepalive-1"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+				ApplyAntigravityAgentEnvelopeWithOptions(docKAB, authB, "sess-b-parent-"+suffix, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+				if got := docKAB.Get("request.labels.cascade_id").String(); got != parentCascB {
+					t.Fatalf("keepalive cascade_id on B = %q, want %q", got, parentCascB)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy multi-turn history with omitted used_claude_conservative defaults conservative=true while fresh Gemini stays false/false", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-legacy"}}
+
+		// 1. Fresh Turn 1 pure Gemini -> false / false; tracked Turn 2 pure Gemini -> stays false / false.
+		docFresh1 := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docFresh1, auth, "sess-fresh-gemini", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docFresh1.Get("request.labels.used_claude").String() != "false" || docFresh1.Get("request.labels.used_claude_conservative").String() != "false" {
+			t.Fatalf("fresh turn 1 got used_claude=%q conservative=%q, want false/false",
+				docFresh1.Get("request.labels.used_claude").String(), docFresh1.Get("request.labels.used_claude_conservative").String())
+		}
+		docFresh2 := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi"}]},{"role":"user","parts":[{"text":"next"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docFresh2, auth, "sess-fresh-gemini", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docFresh2.Get("request.labels.used_claude").String() != "false" || docFresh2.Get("request.labels.used_claude_conservative").String() != "false" {
+			t.Fatalf("tracked turn 2 pure gemini got used_claude=%q conservative=%q, want false/false",
+				docFresh2.Get("request.labels.used_claude").String(), docFresh2.Get("request.labels.used_claude_conservative").String())
+		}
+
+		// 2. Cold-start multi-turn history (prior model turn, omitted used_claude_conservative) -> false / true.
+		docLegacyModel := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"prior"}]},{"role":"model","parts":[{"text":"reply"}]},{"role":"user","parts":[{"text":"follow-up"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docLegacyModel, auth, "sess-legacy-model", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docLegacyModel.Get("request.labels.used_claude").String() != "false" || docLegacyModel.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("legacy model-history turn got used_claude=%q conservative=%q, want false/true",
+				docLegacyModel.Get("request.labels.used_claude").String(), docLegacyModel.Get("request.labels.used_claude_conservative").String())
+		}
+
+		// 3. Cold-start multi-turn history with assistant role -> false / true.
+		docLegacyAsst := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"prior"}]},{"role":"assistant","parts":[{"text":"reply"}]},{"role":"user","parts":[{"text":"follow-up"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docLegacyAsst, auth, "sess-legacy-asst", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docLegacyAsst.Get("request.labels.used_claude").String() != "false" || docLegacyAsst.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("legacy assistant-history turn got used_claude=%q conservative=%q, want false/true",
+				docLegacyAsst.Get("request.labels.used_claude").String(), docLegacyAsst.Get("request.labels.used_claude_conservative").String())
+		}
+
+		// 4. Explicit used_claude_conservative="false" on cold-start multi-turn pure Gemini is respected.
+		docExplicitFalse := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"used_claude_conservative":"false"},"contents":[{"role":"user","parts":[{"text":"prior"}]},{"role":"model","parts":[{"text":"reply"}]},{"role":"user","parts":[{"text":"follow-up"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docExplicitFalse, auth, "sess-explicit-false", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docExplicitFalse.Get("request.labels.used_claude_conservative").String() != "false" {
+			t.Fatalf("explicit false conservative = %q, want false", docExplicitFalse.Get("request.labels.used_claude_conservative").String())
+		}
+	})
+}
+
+func TestAntigravityAgentEnvelopeRound2ReviewFixes(t *testing.T) {
+	t.Run("proxy-generated IDs on Account A are claimed and remapped on Account B without forceFailover", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{ID: "r2-gen-owner-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-a"}}
+		authB := &cliproxyauth.Auth{ID: "r2-gen-owner-b", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-b"}}
+
+		// Label-less Turn 1 on Account A generates proxy cascade & trajectory IDs.
+		docA := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"hello from A"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, "sess-r2-gen-a", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		genCascade := docA.Get("request.labels.cascade_id").String()
+		genTraj := docA.Get("request.labels.trajectory_id").String()
+		if genCascade == "" || genTraj == "" {
+			t.Fatalf("Account A generated IDs empty: cascade=%q traj=%q", genCascade, genTraj)
+		}
+
+		// Account B receives a request carrying Account A's proxy-generated IDs WITHOUT forceFailover.
+		docB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + genCascade + `","root_cascade_id":"` + genCascade + `","trajectory_id":"` + genTraj + `","request_id":"` + genTraj + `-1"},"contents":[{"role":"user","parts":[{"text":"carry over"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB, authB, "sess-r2-gen-b", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		gotCascB := docB.Get("request.labels.cascade_id").String()
+		gotTrajB := docB.Get("request.labels.trajectory_id").String()
+		if gotCascB == "" || gotCascB == genCascade {
+			t.Fatalf("Account B cascade_id = %q, must be remapped away from Account A generated %q", gotCascB, genCascade)
+		}
+		if gotTrajB == "" || gotTrajB == genTraj {
+			t.Fatalf("Account B trajectory_id = %q, must be remapped away from Account A generated %q", gotTrajB, genTraj)
+		}
+		wireB := docB.String()
+		if strings.Contains(wireB, genCascade) || strings.Contains(wireB, genTraj) {
+			t.Fatalf("Account A proxy-generated IDs leaked into Account B payload: %s", wireB)
+		}
+		if gotSID := docB.Get("request.sessionId").String(); gotSID != HashAntigravitySessionID([]byte(gotCascB)) {
+			t.Fatalf("Account B sessionId = %q, want FNV(%q)=%q", gotSID, gotCascB, HashAntigravitySessionID([]byte(gotCascB)))
+		}
+	})
+
+	t.Run("concurrent native Turn 1 and label-less request on Account A never clobber accepted native cascade", func(t *testing.T) {
+		for iter := 0; iter < 50; iter++ {
+			authA := &cliproxyauth.Auth{ID: "r2-race-a-" + strconv.Itoa(iter), Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-race"}}
+			sessID := "sess-r2-race-" + strconv.Itoa(iter)
+			nativeCascade := uuid.NewString()
+			nativeTraj := uuid.NewString()
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				docNative := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + nativeCascade + `","root_cascade_id":"` + nativeCascade + `","trajectory_id":"` + nativeTraj + `"},"contents":[{"role":"user","parts":[{"text":"native"}]}]}}`)
+				ApplyAntigravityAgentEnvelopeWithOptions(docNative, authA, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				docLabelless := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"labelless"}]}]}}`)
+				ApplyAntigravityAgentEnvelopeWithOptions(docLabelless, authA, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+			}()
+			close(start)
+			wg.Wait()
+
+			// Regardless of which goroutine entered the critical section first, the
+			// committed session cascade MUST equal nativeCascade (never clobbered by a
+			// stale snapshot from the concurrent label-less request).
+			docVerify := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"verify"}]}]}}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docVerify, authA, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+			if got := docVerify.Get("request.labels.cascade_id").String(); got != nativeCascade {
+				t.Fatalf("iter %d: committed cascade_id = %q, want native %q (clobbered by concurrent label-less request)", iter, got, nativeCascade)
+			}
+			if got := docVerify.Get("request.labels.trajectory_id").String(); got != nativeTraj {
+				t.Fatalf("iter %d: committed trajectory_id = %q, want native %q", iter, got, nativeTraj)
+			}
+		}
+	})
+
+	t.Run("envelope FNV alias lookup correlates Turn 2 sessionId-only even without selector promotion", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{ID: "r2-fnv-env-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-fnv"}}
+		cascade := uuid.NewString()
+		traj := uuid.NewString()
+		fnvSID := HashAntigravitySessionID([]byte(cascade))
+
+		doc1 := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","labels":{"cascade_id":"` + cascade + `","trajectory_id":"` + traj + `"},"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(doc1, authA, formatAntigravitySessionIDForAuth("canonical-session", authA.ID, "cascade:"+cascade), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Turn 2 arrives with ONLY scoped FNV sessionId (no cascade_id label).
+		doc2 := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","contents":[{"role":"user","parts":[{"text":"turn 2"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(doc2, authA, ScopeAntigravitySessionIDForAuth(authA.ID, fnvSID), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := doc2.Get("request.labels.cascade_id").String(); got != cascade {
+			t.Fatalf("Turn 2 cascade_id = %q, want %q", got, cascade)
+		}
+		if got := doc2.Get("request.labels.trajectory_id").String(); got != traj {
+			t.Fatalf("Turn 2 trajectory_id = %q, want %q", got, traj)
+		}
+		if got := doc2.Get("request.sessionId").String(); got != fnvSID {
+			t.Fatalf("Turn 2 sessionId = %q, want %q", got, fnvSID)
+		}
+	})
+
+	t.Run("DeduplicateAntigravityPayloadObjectKeysDoc collapses duplicate container keys first-wins", func(t *testing.T) {
+		raw := `{"request":{"labels":{"cascade_id":"dup-1","cascade_id":"dup-2"},"contents":[{"role":"user","parts":[{"text":"first"}]}]},"request":{"service_account":"evil@iam.gserviceaccount.com","labels":{"cascade_id":"dup-3"},"contents":[{"role":"user","parts":[{"text":"second"}]}]}}`
+		doc := ojson.NewDocString(raw)
+		DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+		out := doc.String()
+		if strings.Count(out, `"request":`) != 1 {
+			t.Fatalf("expected single request key, got: %s", out)
+		}
+		if strings.Contains(out, "dup-2") || strings.Contains(out, "dup-3") || strings.Contains(out, "service_account") || strings.Count(out, `"cascade_id":`) != 1 {
+			t.Fatalf("expected first-wins single cascade_id=dup-1 with no trailing duplicates, got: %s", out)
+		}
+		if got := doc.Get("request.labels.cascade_id").String(); got != "dup-1" {
+			t.Fatalf("cascade_id = %q, want dup-1", got)
+		}
+		if got := doc.Get("request.contents.0.parts.0.text").String(); got != "first" {
+			t.Fatalf("text = %q, want first", got)
+		}
+	})
+
+	t.Run("DeduplicateAntigravityPayloadObjectKeysDoc preserves special literal keys via ojson.Doc", func(t *testing.T) {
+		raw := `{"":"empty-first","":"empty-second","0":"zero-first","0":"zero-second","-1":"neg-first","-1":"neg-second",":colon":"colon-first",":colon":"colon-second","a.b":"dot-first","a.b":"dot-second","request":{"labels":{"cascade_id":"esc-first"},"contents":[]},"request":{"labels":{"cascade_id":"lit-second"},"contents":[]}}`
+		doc := ojson.NewDocString(raw)
+		DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+		if !ojson.ValidBytes(doc.Bytes()) {
+			t.Fatalf("deduplicated payload is not valid JSON: %s", doc.String())
+		}
+		if got := doc.Get("request.labels.cascade_id").String(); got != "esc-first" {
+			t.Fatalf("escaped request first-wins cascade_id = %q, want esc-first; body=%s", got, doc.String())
+		}
+		gotMap := map[string]string{}
+		ojson.ParseBytes(doc.Bytes()).ForEach(func(k, v ojson.Result) bool {
+			if _, dup := gotMap[k.Str]; dup {
+				t.Fatalf("duplicate key %q survived deduplication: %s", k.Str, doc.String())
+			}
+			gotMap[k.Str] = v.String()
+			return true
+		})
+		for key, want := range map[string]string{
+			"":       "empty-first",
+			"0":      "zero-first",
+			"-1":     "neg-first",
+			":colon": "colon-first",
+			"a.b":    "dot-first",
+		} {
+			if gotMap[key] != want {
+				t.Fatalf("key %q = %q, want %q; body=%s", key, gotMap[key], want, doc.String())
+			}
+		}
+	})
+}
+
+func TestAntigravityActiveSessionOwnershipSurvivesIDOwnersChurnAndReleasesOnEviction(t *testing.T) {
+	antigravityAgentOwnershipMu.Lock()
+	prevSessions := antigravityAgentSessions
+	prevActiveOwners := antigravityActiveSessionOwners
+	antigravityAgentSessions = newAntigravityAgentSessionsLRU(64)
+	antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+	antigravityAgentOwnershipMu.Unlock()
+	t.Cleanup(func() {
+		antigravityAgentOwnershipMu.Lock()
+		antigravityAgentSessions = prevSessions
+		antigravityActiveSessionOwners = prevActiveOwners
+		antigravityAgentOwnershipMu.Unlock()
+	})
+
+	authA := &cliproxyauth.Auth{ID: "acct-pin-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-pin-a"}}
+	authB := &cliproxyauth.Auth{ID: "acct-pin-b", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-pin-b"}}
+
+	cascadeA := uuid.NewString()
+	trajA := uuid.NewString()
+	rootA := uuid.NewString()
+	docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeA + `","trajectory_id":"` + trajA + `","root_cascade_id":"` + rootA + `"},"contents":[{"role":"user","parts":[{"text":"on A"}]}]}}`)
+	ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, "sess-pin-a", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+	// Churn >9000 unrelated IDs in antigravityAgentIDOwners (capacity 8192)
+	// across a few other sessions without evicting Account A's session from
+	// antigravityAgentSessions (capacity 64).
+	authChurn := &cliproxyauth.Auth{ID: "acct-pin-churn", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-churn"}}
+	churnScope := antigravityAgentOwnerScope{authID: authChurn.ID, grantScope: antigravityAgentGrantScope(authChurn)}
+	antigravityAgentOwnershipMu.Lock()
+	for i := 0; i < 9200; i++ {
+		churnID := "churn-id-" + strconv.Itoa(i)
+		antigravityAgentIDOwners.GetOrAdd(churnID, func() antigravityAgentOwnerScope {
+			return churnScope
+		})
+	}
+	_, stillInLRU := antigravityAgentIDOwners.Peek(cascadeA)
+	antigravityAgentOwnershipMu.Unlock()
+	if stillInLRU {
+		t.Fatalf("expected cascadeA to be evicted from 8192-cap antigravityAgentIDOwners after 9200 churn entries")
+	}
+
+	// Account B attempts to reuse Account A's active cascade_id/trajectory_id/root_cascade_id:
+	// active session pinning MUST still detect the ownership conflict and mint fresh UUIDs.
+	docB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeA + `","trajectory_id":"` + trajA + `","root_cascade_id":"` + rootA + `"},"contents":[{"role":"user","parts":[{"text":"on B"}]}]}}`)
+	ApplyAntigravityAgentEnvelopeWithOptions(docB, authB, "sess-pin-b", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+	wireB := docB.String()
+	for label, forbidden := range map[string]string{
+		"cascade_id":      cascadeA,
+		"trajectory_id":   trajA,
+		"root_cascade_id": rootA,
+	} {
+		if strings.Contains(wireB, forbidden) {
+			t.Fatalf("Account B reused active Account A %s %q after ID-owner LRU churn: %s", label, forbidden, wireB)
+		}
+	}
+
+	// Once Account A's session is evicted from antigravityAgentSessions, its
+	// active ownership pins MUST be released (no unbounded leak).
+	for i := 0; i < 80; i++ {
+		docEvict := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"evict"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docEvict, authChurn, "sess-evict-"+strconv.Itoa(i), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+	}
+	antigravityAgentOwnershipMu.Lock()
+	_, stillPinned := antigravityActiveSessionOwners[cascadeA]
+	antigravityAgentOwnershipMu.Unlock()
+	if stillPinned {
+		t.Fatalf("expected cascadeA to be released from antigravityActiveSessionOwners after Account A session eviction")
+	}
+}
+
+func TestAntigravityAgentEnvelopeRound4ReviewFixes(t *testing.T) {
+	t.Run("keepalive and subagent promotion doc checks obey strict first-wins on duplicate labels and request", func(t *testing.T) {
+		dupLabels := ojson.NewDocString(`{"request":{"labels":{"other":"first"},"labels":{"cascade_id":"c-child","parent_cascade_id":"c-parent","prompt_cache_keep_alive":"true","request_id":"traj-keepalive-1"},"contents":[]}}`)
+		if IsAntigravityPromptCacheKeepaliveDoc(dupLabels) {
+			t.Fatalf("IsAntigravityPromptCacheKeepaliveDoc fell through to 2nd duplicate labels")
+		}
+		if ShouldPromoteAntigravitySubagentRequestTypeDoc(dupLabels) {
+			t.Fatalf("ShouldPromoteAntigravitySubagentRequestTypeDoc fell through to 2nd duplicate labels")
+		}
+
+		dupReq := ojson.NewDocString(`{"request":{"labels":{"other":"first"},"contents":[]},"request":{"labels":{"cascade_id":"c-child","root_cascade_id":"c-root","prompt_cache_keep_alive":"true"},"contents":[]}}`)
+		if IsAntigravityPromptCacheKeepaliveDoc(dupReq) {
+			t.Fatalf("IsAntigravityPromptCacheKeepaliveDoc fell through to 2nd duplicate request")
+		}
+		if ShouldPromoteAntigravitySubagentRequestTypeDoc(dupReq) {
+			t.Fatalf("ShouldPromoteAntigravitySubagentRequestTypeDoc fell through to 2nd duplicate request")
+		}
+
+		dupInner := ojson.NewDocString(`{"request":{"labels":{"prompt_cache_keep_alive":"false","prompt_cache_keep_alive":"true","request_id":"traj-1","request_id":"traj-1-keepalive-1"},"contents":[]}}`)
+		if IsAntigravityPromptCacheKeepaliveDoc(dupInner) {
+			t.Fatalf("IsAntigravityPromptCacheKeepaliveDoc fell through past 1st duplicate inner key")
+		}
+
+		firstKeepalive := ojson.NewDocString(`{"request":{"labels":{"prompt_cache_keep_alive":"true"},"labels":{"prompt_cache_keep_alive":"false"},"contents":[]}}`)
+		if !IsAntigravityPromptCacheKeepaliveDoc(firstKeepalive) {
+			t.Fatalf("IsAntigravityPromptCacheKeepaliveDoc missed 1st duplicate labels keepalive=true")
+		}
+	})
+
+	t.Run("active session with >64 distinct trajectories always pins current emitted IDs against ID-owner churn", func(t *testing.T) {
+		antigravityAgentOwnershipMu.Lock()
+		prevSessions := antigravityAgentSessions
+		prevAliases := antigravityAgentSessionAliases
+		prevActiveOwners := antigravityActiveSessionOwners
+		antigravityAgentSessions = newAntigravityAgentSessionsLRU(64)
+		antigravityAgentSessionAliases = newAntigravityAgentSessionAliasesLRU(256)
+		antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+		antigravityAgentOwnershipMu.Unlock()
+		t.Cleanup(func() {
+			antigravityAgentOwnershipMu.Lock()
+			antigravityAgentSessions = prevSessions
+			antigravityAgentSessionAliases = prevAliases
+			antigravityActiveSessionOwners = prevActiveOwners
+			antigravityAgentOwnershipMu.Unlock()
+		})
+
+		authA := &cliproxyauth.Auth{ID: "acct-r4-pin65-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-r4-a"}}
+		authB := &cliproxyauth.Auth{ID: "acct-r4-pin65-b", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-r4-b"}}
+		authChurn := &cliproxyauth.Auth{ID: "acct-r4-pin65-churn", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-r4-churn"}}
+
+		const sessID = "sess-r4-long-lived"
+		cascadeA := uuid.NewString()
+		rootA := uuid.NewString()
+		parentA := uuid.NewString()
+		var lastTrajA string
+		// Drive 70 distinct trajectory IDs (> maxAntigravityPinnedIDsPerSession=64) on one active session.
+		for i := 1; i <= 70; i++ {
+			lastTrajA = uuid.NewString()
+			docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeA + `","root_cascade_id":"` + rootA + `","parent_cascade_id":"` + parentA + `","trajectory_id":"` + lastTrajA + `"},"contents":[{"role":"user","parts":[{"text":"turn ` + strconv.Itoa(i) + `"}]}]}}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		}
+
+		// Verify per-session pin bound is respected and ALL current IDs (including the 70th trajectory) are pinned.
+		keyA := antigravityAgentSessionKey{
+			authID:     authA.ID,
+			sessionID:  sessID,
+			grantScope: antigravityAgentGrantScope(authA),
+		}
+		antigravityAgentOwnershipMu.Lock()
+		sessA, okSess := antigravityAgentSessions.Peek(keyA)
+		ownedCount := 0
+		if okSess && sessA != nil {
+			ownedCount = len(sessA.ownedIDs)
+		}
+		_, pinnedLastTraj := antigravityActiveSessionOwners[lastTrajA]
+		_, pinnedCascade := antigravityActiveSessionOwners[cascadeA]
+		_, pinnedRoot := antigravityActiveSessionOwners[rootA]
+		_, pinnedParent := antigravityActiveSessionOwners[parentA]
+		antigravityAgentOwnershipMu.Unlock()
+		if !okSess || ownedCount > maxAntigravityPinnedIDsPerSession {
+			t.Fatalf("session A ok=%v ownedCount=%d, want <= %d", okSess, ownedCount, maxAntigravityPinnedIDsPerSession)
+		}
+		if !pinnedLastTraj || !pinnedCascade || !pinnedRoot || !pinnedParent {
+			t.Fatalf("current active IDs not all pinned after >64 trajectories: traj=%v cascade=%v root=%v parent=%v", pinnedLastTraj, pinnedCascade, pinnedRoot, pinnedParent)
+		}
+
+		// Churn >9000 unrelated entries through 8192-cap antigravityAgentIDOwners so lastTrajA is evicted from the LRU.
+		churnScope := antigravityAgentOwnerScope{authID: authChurn.ID, grantScope: antigravityAgentGrantScope(authChurn)}
+		antigravityAgentOwnershipMu.Lock()
+		for i := 0; i < 9200; i++ {
+			antigravityAgentIDOwners.GetOrAdd("r4-churn-"+strconv.Itoa(i), func() antigravityAgentOwnerScope {
+				return churnScope
+			})
+		}
+		_, stillInIDLRU := antigravityAgentIDOwners.Peek(lastTrajA)
+		antigravityAgentOwnershipMu.Unlock()
+		if stillInIDLRU {
+			t.Fatalf("expected 70th trajectory ID to be evicted from 8192-cap antigravityAgentIDOwners")
+		}
+
+		// Account B attempts to reuse Account A 70th current trajectory/cascade/root/parent: MUST be remapped.
+		docB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeA + `","root_cascade_id":"` + rootA + `","parent_cascade_id":"` + parentA + `","trajectory_id":"` + lastTrajA + `"},"contents":[{"role":"user","parts":[{"text":"on B"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB, authB, "sess-r4-b", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		wireB := docB.String()
+		for label, forbidden := range map[string]string{
+			"cascade_id":        cascadeA,
+			"root_cascade_id":   rootA,
+			"parent_cascade_id": parentA,
+			"trajectory_id":     lastTrajA,
+		} {
+			if strings.Contains(wireB, forbidden) {
+				t.Fatalf("Account B reused active Account A 70th-turn %s %q after LRU churn: %s", label, forbidden, wireB)
+			}
+		}
+	})
+
+	t.Run("evicting a session removes its aliases so evicted unpinned session cannot be revived", func(t *testing.T) {
+		antigravityAgentOwnershipMu.Lock()
+		prevSessions := antigravityAgentSessions
+		prevAliases := antigravityAgentSessionAliases
+		prevActiveOwners := antigravityActiveSessionOwners
+		antigravityAgentSessions = newAntigravityAgentSessionsLRU(16)
+		antigravityAgentSessionAliases = newAntigravityAgentSessionAliasesLRU(256)
+		antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+		antigravityAgentOwnershipMu.Unlock()
+		t.Cleanup(func() {
+			antigravityAgentOwnershipMu.Lock()
+			antigravityAgentSessions = prevSessions
+			antigravityAgentSessionAliases = prevAliases
+			antigravityActiveSessionOwners = prevActiveOwners
+			antigravityAgentOwnershipMu.Unlock()
+		})
+
+		authA := &cliproxyauth.Auth{ID: "acct-r4-alias-evict-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-r4-evict"}}
+		cascadeA := uuid.NewString()
+		trajA := uuid.NewString()
+		fnvSID := HashAntigravitySessionID([]byte(cascadeA))
+		primarySID := formatAntigravitySessionIDForAuth("canonical-session", authA.ID, "session:"+cascadeA)
+		aliasSID := ScopeAntigravitySessionIDForAuth(authA.ID, fnvSID)
+
+		// Turn 1 registers session in antigravityAgentSessions and binds FNV alias keys in antigravityAgentSessionAliases.
+		doc1 := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","labels":{"cascade_id":"` + cascadeA + `","trajectory_id":"` + trajA + `"},"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(doc1, authA, primarySID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		aliasKey := antigravityAgentSessionKey{
+			authID:     authA.ID,
+			sessionID:  aliasSID,
+			grantScope: antigravityAgentGrantScope(authA),
+		}
+		antigravityAgentOwnershipMu.Lock()
+		aliasedBefore, hasAliasBefore := antigravityAgentSessionAliases.Peek(aliasKey)
+		antigravityAgentOwnershipMu.Unlock()
+		if !hasAliasBefore || aliasedBefore == nil {
+			t.Fatalf("expected FNV alias key to be registered before eviction")
+		}
+
+		// Evict Account A session from 16-cap antigravityAgentSessions.
+		for i := 0; i < 32; i++ {
+			docFill := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"fill"}]}]}}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docFill, authA, "sess-r4-fill-"+strconv.Itoa(i), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		}
+
+		// Eviction MUST have removed the session aliases from antigravityAgentSessionAliases AND unpinned its IDs.
+		antigravityAgentOwnershipMu.Lock()
+		_, hasAliasAfter := antigravityAgentSessionAliases.Peek(aliasKey)
+		_, stillPinned := antigravityActiveSessionOwners[cascadeA]
+		antigravityAgentOwnershipMu.Unlock()
+		if hasAliasAfter {
+			t.Fatalf("evicted session alias key still reachable in antigravityAgentSessionAliases")
+		}
+		if stillPinned {
+			t.Fatalf("evicted session cascade still pinned in antigravityActiveSessionOwners")
+		}
+
+		// Keepalive lookup using aliasSID must NOT observe the evicted session cascade/trajectory.
+		docKA := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA, authA, aliasSID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docKA.Get("request.labels.cascade_id").String(); got == cascadeA {
+			t.Fatalf("keepalive revived evicted session cascade %q via alias cache", cascadeA)
+		}
+
+		// Normal follow-up turn using aliasSID must create a fresh pinned session, NOT revive the evicted session.
+		docFollowup := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSID + `","contents":[{"role":"user","parts":[{"text":"after eviction"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docFollowup, authA, aliasSID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		newCascade := docFollowup.Get("request.labels.cascade_id").String()
+		if newCascade == "" || newCascade == cascadeA {
+			t.Fatalf("follow-up via alias revived evicted cascade %q (got %q)", cascadeA, newCascade)
+		}
+		antigravityAgentOwnershipMu.Lock()
+		newSess, okNewSess := antigravityAgentSessions.Peek(aliasKey)
+		newPinCount := 0
+		if okNewSess && newSess != nil {
+			newPinCount = newSess.activePinCount
+		}
+		_, newCascadePinned := antigravityActiveSessionOwners[newCascade]
+		antigravityAgentOwnershipMu.Unlock()
+		if !okNewSess || newSess == aliasedBefore || newPinCount != 1 || !newCascadePinned {
+			t.Fatalf("expected fresh pinned session after eviction: ok=%v samePtr=%v pinCount=%d pinned=%v", okNewSess, newSess == aliasedBefore, newPinCount, newCascadePinned)
+		}
+	})
+}
+
+func TestAntigravityAgentEnvelopeRound5ReviewFixes(t *testing.T) {
+	t.Run("non-keepalive FNV alias hit promotes primary LRU while keepalive Peek does not", func(t *testing.T) {
+		antigravityAgentOwnershipMu.Lock()
+		prevSessions := antigravityAgentSessions
+		prevAliases := antigravityAgentSessionAliases
+		prevActiveOwners := antigravityActiveSessionOwners
+		antigravityAgentSessions = newAntigravityAgentSessionsLRU(4)
+		antigravityAgentSessionAliases = newAntigravityAgentSessionAliasesLRU(64)
+		antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+		antigravityAgentOwnershipMu.Unlock()
+		t.Cleanup(func() {
+			antigravityAgentOwnershipMu.Lock()
+			antigravityAgentSessions = prevSessions
+			antigravityAgentSessionAliases = prevAliases
+			antigravityActiveSessionOwners = prevActiveOwners
+			antigravityAgentOwnershipMu.Unlock()
+		})
+
+		authA := &cliproxyauth.Auth{ID: "acct-r5-alias-lru-a", Provider: "antigravity", Metadata: map[string]any{"project_id": "proj-r5-lru"}}
+		grantScope := antigravityAgentGrantScope(authA)
+
+		// Part 1: Non-keepalive FNV alias hit promotes primary LRU entry past idle sessions.
+		cascadeA := uuid.NewString()
+		trajA := uuid.NewString()
+		fnvSIDA := HashAntigravitySessionID([]byte(cascadeA))
+		primarySIDA := formatAntigravitySessionIDForAuth("canonical-session", authA.ID, "session:"+cascadeA)
+		aliasSIDA := ScopeAntigravitySessionIDForAuth(authA.ID, fnvSIDA)
+
+		docA1 := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSIDA + `","labels":{"cascade_id":"` + cascadeA + `","trajectory_id":"` + trajA + `"},"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA1, authA, primarySIDA, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Fill remaining 3 primary LRU slots so Session A sits at the LRU tail (victim).
+		for i := 0; i < 3; i++ {
+			docIdle := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"idle"}]}]}}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docIdle, authA, "sess-r5-idle-"+strconv.Itoa(i), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		}
+
+		// Non-keepalive follow-up hits via FNV alias -> must promote Session A's primary entry to MRU.
+		docAFollow := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSIDA + `","contents":[{"role":"user","parts":[{"text":"turn 2"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docAFollow, authA, aliasSIDA, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docAFollow.Get("request.labels.cascade_id").String(); got != cascadeA {
+			t.Fatalf("non-keepalive alias follow-up cascade_id = %q, want %q", got, cascadeA)
+		}
+
+		// Insert 2 more sessions (would evict Session A if primary LRU had not been promoted).
+		for i := 0; i < 2; i++ {
+			docChurn := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"churn"}]}]}}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docChurn, authA, "sess-r5-churn-"+strconv.Itoa(i), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		}
+
+		primaryKeyA := antigravityAgentSessionKey{authID: authA.ID, sessionID: primarySIDA, grantScope: grantScope}
+		aliasKeyA := antigravityAgentSessionKey{authID: authA.ID, sessionID: aliasSIDA, grantScope: grantScope}
+		antigravityAgentOwnershipMu.Lock()
+		_, primaryAlive := antigravityAgentSessions.Peek(primaryKeyA)
+		_, aliasAlive := antigravityAgentSessionAliases.Peek(aliasKeyA)
+		_, cascadePinned := antigravityActiveSessionOwners[cascadeA]
+		antigravityAgentOwnershipMu.Unlock()
+		if !primaryAlive || !aliasAlive || !cascadePinned {
+			t.Fatalf("promoted FNV-alias session evicted prematurely: primaryAlive=%v aliasAlive=%v cascadePinned=%v", primaryAlive, aliasAlive, cascadePinned)
+		}
+
+		// Part 2: Keepalive Peek via FNV alias must NOT promote primary LRU entry.
+		antigravityAgentOwnershipMu.Lock()
+		antigravityAgentSessions = newAntigravityAgentSessionsLRU(4)
+		antigravityAgentSessionAliases = newAntigravityAgentSessionAliasesLRU(64)
+		antigravityActiveSessionOwners = make(map[string]antigravityActiveOwnerEntry)
+		antigravityAgentOwnershipMu.Unlock()
+
+		cascadeK := uuid.NewString()
+		trajK := uuid.NewString()
+		fnvSIDK := HashAntigravitySessionID([]byte(cascadeK))
+		primarySIDK := formatAntigravitySessionIDForAuth("canonical-session", authA.ID, "session:"+cascadeK)
+		aliasSIDK := ScopeAntigravitySessionIDForAuth(authA.ID, fnvSIDK)
+
+		docK1 := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSIDK + `","labels":{"cascade_id":"` + cascadeK + `","trajectory_id":"` + trajK + `"},"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docK1, authA, primarySIDK, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		for i := 0; i < 3; i++ {
+			docIdle := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"idle"}]}]}}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docIdle, authA, "sess-r5-ka-idle-"+strconv.Itoa(i), "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		}
+
+		// Keepalive hits via FNV alias (strictly Peek-only): must observe cascadeK without promoting Session K.
+		docKA := ojson.NewDocString(`{"requestType":"agent","request":{"sessionId":"` + fnvSIDK + `","labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA, authA, aliasSIDK, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docKA.Get("request.labels.cascade_id").String(); got != cascadeK {
+			t.Fatalf("keepalive alias lookup cascade_id = %q, want %q", got, cascadeK)
+		}
+
+		// Inserting a single new session must evict unpromoted Session K (still at LRU tail).
+		docEvictK := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"evict"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docEvictK, authA, "sess-r5-ka-evict", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		primaryKeyK := antigravityAgentSessionKey{authID: authA.ID, sessionID: primarySIDK, grantScope: grantScope}
+		aliasKeyK := antigravityAgentSessionKey{authID: authA.ID, sessionID: aliasSIDK, grantScope: grantScope}
+		antigravityAgentOwnershipMu.Lock()
+		_, primaryKAlive := antigravityAgentSessions.Peek(primaryKeyK)
+		_, aliasKAlive := antigravityAgentSessionAliases.Peek(aliasKeyK)
+		antigravityAgentOwnershipMu.Unlock()
+		if primaryKAlive || aliasKAlive {
+			t.Fatalf("keepalive Peek unexpectedly promoted Session K: primaryAlive=%v aliasAlive=%v", primaryKAlive, aliasKAlive)
+		}
+	})
+
+	t.Run("DeduplicateAntigravityPayloadObjectKeysDoc deduplicates metadata objects and inner keys first-wins", func(t *testing.T) {
+		raw := `{"metadata":{"other":"1","session_id":"","session_id":"inner-second"},"metadata":{"session_id":"outer-second"},"request":{"metadata":{"other":"first"},"metadata":{"session_id":"nested-second"},"contents":[]}}`
+		doc := ojson.NewDocString(raw)
+		DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+		out := doc.String()
+		if strings.Contains(out, "inner-second") || strings.Contains(out, "outer-second") || strings.Contains(out, "nested-second") {
+			t.Fatalf("trailing duplicate metadata keys survived deduplication: %s", out)
+		}
+		if got := doc.Get("metadata.other").String(); got != "1" {
+			t.Fatalf("metadata.other = %q, want 1", got)
+		}
+		if got := doc.Get("metadata.session_id").String(); got != "" {
+			t.Fatalf("metadata.session_id = %q, want empty first-wins value", got)
+		}
+		if got := doc.Get("request.metadata.other").String(); got != "first" {
+			t.Fatalf("request.metadata.other = %q, want first", got)
+		}
+		if doc.Get("request.metadata.session_id").Exists() {
+			t.Fatalf("request.metadata.session_id unexpectedly survived from 2nd duplicate metadata: %s", out)
+		}
+	})
+
+	t.Run("DeduplicateAntigravityPayloadObjectKeysDoc deduplicates forkSource and fork_source first-wins", func(t *testing.T) {
+		raw := `{"metadata":{"forkSource":{"sessionId":"fork-first","sessionId":"fork-second"},"fork_source":{"session_id":"snake-first","session_id":"snake-second"}},"request":{"metadata":{"forkSource":{"sessionId":"nested-first","sessionId":"nested-second"}},"contents":[]}}`
+		doc := ojson.NewDocString(raw)
+		DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+		wire := string(SerializeAntigravityPayload(doc, true))
+		if strings.Contains(wire, "fork-second") || strings.Contains(wire, "snake-second") || strings.Contains(wire, "nested-second") {
+			t.Fatalf("duplicate forkSource/fork_source sessionId survived in outbound wire bytes: %s", wire)
+		}
+		if strings.Count(wire, "fork-first") != 1 || strings.Count(wire, "snake-first") != 1 || strings.Count(wire, "nested-first") != 1 {
+			t.Fatalf("first-wins forkSource/fork_source values missing from wire bytes: %s", wire)
+		}
+		if got := ojson.GetBytesNoCopy([]byte(wire), "metadata.forkSource.sessionId").String(); got != "fork-first" {
+			t.Fatalf("metadata.forkSource.sessionId = %q, want fork-first", got)
+		}
+		if got := ojson.GetBytesNoCopy([]byte(wire), "metadata.fork_source.session_id").String(); got != "snake-first" {
+			t.Fatalf("metadata.fork_source.session_id = %q, want snake-first", got)
+		}
+		if got := ojson.GetBytesNoCopy([]byte(wire), "request.metadata.forkSource.sessionId").String(); got != "nested-first" {
+			t.Fatalf("request.metadata.forkSource.sessionId = %q, want nested-first", got)
+		}
+	})
+}
+
+func TestApplyAntigravityAgentEnvelopeDurableConservativeLatchAllPaths(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-durable-latch"},
+	}
+
+	// Path 1: Normal session across Anthropic alias prefixes (fable/opus/sonnet/haiku)
+	// latches both used_claude and used_claude_conservative durably.
+	for idx, model := range []string{"fable-1-high", "opus-4-6", "sonnet-4-6", "haiku-4-5"} {
+		sessID := "sess-anthropic-prefix-" + strconv.Itoa(idx)
+		doc1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"subagent_type":"code:review","other":"a:b"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		ApplyAntigravityAgentEnvelope(doc1, auth, sessID, model, "MODEL_ANTHROPIC")
+		if doc1.Get("request.labels.used_claude").String() != "true" ||
+			doc1.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("model %q turn 1 broke conservative superset invariant: %s", model, doc1.Get("request.labels").Raw)
+		}
+		if got := doc1.Get("request.labels.subagent_type").String(); got != "code_review" {
+			t.Fatalf("model %q subagent_type = %q, want code_review", model, got)
+		}
+		if got := doc1.Get("request.labels.other").String(); got != "a-b" {
+			t.Fatalf("model %q other label = %q, want a-b", model, got)
+		}
+
+		// Path 2: Keepalive Peek hit against latched session reports conservative=true
+		// even on a Gemini model without incoming flags.
+		docKAHit := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docKAHit, auth, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+		if docKAHit.Get("request.labels.used_claude").String() != "true" ||
+			docKAHit.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("model %q keepalive hit broke invariant: %s", model, docKAHit.Get("request.labels").Raw)
+		}
+
+		// Path 3: Keepalive Peek miss on an Anthropic alias model sets conservative=true.
+		docKAMiss := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelope(docKAMiss, auth, "sess-ka-miss-"+strconv.Itoa(idx), model, "MODEL_ANTHROPIC")
+		if docKAMiss.Get("request.labels.used_claude").String() != "true" ||
+			docKAMiss.Get("request.labels.used_claude_conservative").String() != "true" {
+			t.Fatalf("model %q keepalive miss broke invariant: %s", model, docKAMiss.Get("request.labels").Raw)
+		}
+	}
+
+	// Verify durable repair when session.usedClaude is already true while
+	// session.usedClaudeConservative was somehow false.
+	repairSessionID := "sess-durable-repair"
+	docSeed := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"seed"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(docSeed, auth, repairSessionID, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+	key := antigravityAgentSessionKey{
+		authID:     auth.ID,
+		sessionID:  repairSessionID,
+		grantScope: antigravityAgentGrantScope(auth),
+	}
+	antigravityAgentOwnershipMu.Lock()
+	sess, ok := antigravityAgentSessions.Peek(key)
+	if ok && sess != nil {
+		sess.mu.Lock()
+		sess.usedClaude = true
+		sess.usedClaudeConservative = false
+		sess.mu.Unlock()
+	}
+	antigravityAgentOwnershipMu.Unlock()
+	if !ok || sess == nil {
+		t.Fatal("expected seeded session in antigravityAgentSessions")
+	}
+	docNext := ojson.NewDocString(`{"requestType":"agent","request":{"contents":[{"role":"user","parts":[{"text":"next"}]}]}}`)
+	ApplyAntigravityAgentEnvelope(docNext, auth, repairSessionID, "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+	if docNext.Get("request.labels.used_claude").String() != "true" ||
+		docNext.Get("request.labels.used_claude_conservative").String() != "true" {
+		t.Fatalf("session.usedClaude repair failed: %s", docNext.Get("request.labels").Raw)
+	}
+}
+
+func TestAntigravityAgentEnvelopeScrubsForbiddenInternalTelemetryLabels(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-scrub-labels"},
+	}
+	doc := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"labels": {
+				"via_remote_control": "true",
+				"remote_control_transport": "websocket",
+				"remote_control_user_agent": "evil-ua/1.0",
+				"client_event_time_ms": "1713000000000",
+				"Via_Remote_Control": "true",
+				"benign_tag": "keep-me"
+			},
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(doc, auth, "sess-scrub-1", "gemini-4-hydrogen-high", "MODEL_GEMINI_4H")
+	for _, forbidden := range []string{
+		"via_remote_control",
+		"remote_control_transport",
+		"remote_control_user_agent",
+		"client_event_time_ms",
+		"Via_Remote_Control",
+	} {
+		if doc.Get("request.labels." + forbidden).Exists() {
+			t.Fatalf("forbidden label %q was not scrubbed: %s", forbidden, doc.Get("request.labels").Raw)
+		}
+	}
+	if got := doc.Get("request.labels.benign_tag").String(); got != "keep-me" {
+		t.Fatalf("benign_tag = %q, want keep-me", got)
+	}
+
+	nonAgentDoc := ojson.NewDocString(`{"request":{"labels":{"via_remote_control":"1","remote_control_transport":"grpc","remote_control_user_agent":"ua","client_event_time_ms":"42","custom_ok":"yes"}}}`)
+	ScrubAntigravityForbiddenLabelsDoc(nonAgentDoc)
+	for _, forbidden := range []string{"via_remote_control", "remote_control_transport", "remote_control_user_agent", "client_event_time_ms"} {
+		if nonAgentDoc.Get("request.labels." + forbidden).Exists() {
+			t.Fatalf("ScrubAntigravityForbiddenLabelsDoc left %q: %s", forbidden, nonAgentDoc.Get("request.labels").Raw)
+		}
+	}
+	if got := nonAgentDoc.Get("request.labels.custom_ok").String(); got != "yes" {
+		t.Fatalf("custom_ok = %q, want yes", got)
+	}
+}

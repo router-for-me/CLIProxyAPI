@@ -42,6 +42,7 @@ func TestPluginModelInfoToRegistryModelInfoClonesThinkingAndSlices(t *testing.T)
 		ContextLength:              300,
 		MaxCompletionTokens:        400,
 		SupportedParameters:        []string{"temperature"},
+		SupportsDecisions:          true,
 		SupportedInputModalities:   []string{"text"},
 		SupportedOutputModalities:  []string{"image"},
 		Thinking: &pluginapi.ThinkingSupport{
@@ -55,6 +56,9 @@ func TestPluginModelInfoToRegistryModelInfoClonesThinkingAndSlices(t *testing.T)
 	}
 
 	got := pluginModelInfoToRegistryModelInfo(model)
+	if !got.SupportsDecisions || !registryModelInfoToPluginModelInfo(got).SupportsDecisions {
+		t.Fatal("lost the plugin model's Decisions declaration")
+	}
 	if got.ID != model.ID || got.Object != model.Object || got.Created != model.Created || got.OwnedBy != model.OwnedBy || got.Type != model.Type ||
 		got.DisplayName != model.DisplayName || got.Name != model.Name || got.Version != model.Version || got.Description != model.Description ||
 		got.InputTokenLimit != int(model.InputTokenLimit) || got.OutputTokenLimit != int(model.OutputTokenLimit) ||
@@ -4298,7 +4302,7 @@ func TestExecutorAdapterPanicFusesAndReturnsError(t *testing.T) {
 func TestMapExecutorStreamChunksExitsWhenContextCanceledWithoutDownstreamConsumer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	in := make(chan pluginapi.ExecutorStreamChunk)
-	out := mapExecutorStreamChunks(ctx, in)
+	out := (&executorAdapter{}).mapExecutorStreamChunks(ctx, in)
 	sent := make(chan struct{})
 
 	go func() {
@@ -4334,6 +4338,19 @@ func setHostSnapshotForTest(host *Host, enabled bool, records ...capabilityRecor
 	records = normalizeTestCapabilityRecords(records)
 	sortRecords(records)
 	host.mu.Lock()
+	for i := range records {
+		record := &records[i]
+		if len(record.plugin.Capabilities.ExecutorAuthProviders) == 0 {
+			continue
+		}
+		if record.loaded == nil {
+			record.loaded = host.loaded[record.id]
+			if record.loaded == nil {
+				record.loaded = &loadedPlugin{id: record.id, path: record.path, version: record.version}
+			}
+		}
+		host.loaded[record.id] = record.loaded
+	}
 	host.rebuildActivePluginMapsLocked(records)
 	host.snapshot.Store(&Snapshot{enabled: enabled, records: records, quotaSupportedProviders: make(map[string][]string)})
 	host.mu.Unlock()

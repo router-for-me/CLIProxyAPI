@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -46,6 +47,7 @@ func (e *issue7749HomeRefreshExecutor) refreshIfExpiring(ctx context.Context, au
 			out.Metadata = map[string]any{}
 		}
 		out.Metadata["access_token"] = "home-refreshed-token"
+		RecordAntigravityOAuthRefresh(latest, out)
 		return out, nil
 	})
 	if err != nil {
@@ -359,6 +361,263 @@ func TestIssue7749PrepareRequestPreservesHostMutation(t *testing.T) {
 		}
 		if fn, ok := req.Context().Value(executionAuthRefreshContextKey{}).(executionAuthRefreshHandler); ok && fn != nil {
 			t.Fatal("PrepareHttpRequest leaked executionAuthRefreshContextKey onto request context")
+		}
+	})
+}
+
+type issue8712RefreshEvaluatorSpy struct {
+	mu       sync.Mutex
+	snapshot *Auth
+}
+
+func (s *issue8712RefreshEvaluatorSpy) ShouldRefresh(_ time.Time, auth *Auth) bool {
+	s.mu.Lock()
+	if auth != nil {
+		s.snapshot = auth.Clone()
+	}
+	s.mu.Unlock()
+	return false
+}
+
+func (s *issue8712RefreshEvaluatorSpy) lastSnapshot() *Auth {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshot.Clone()
+}
+
+func TestIssue8712ExecutionAuthRefreshPreservesActiveCooldowns(t *testing.T) {
+	runRefresh := func(t *testing.T, seed func(now time.Time) *Auth) (preCommit *Auth, saved *Auth) {
+		t.Helper()
+		now := time.Now()
+		spy := &issue8712RefreshEvaluatorSpy{}
+		manager := NewManager(nil, nil, nil)
+		auth := seed(now)
+		auth.Runtime = spy
+		registered, errReg := manager.Register(context.Background(), auth)
+		if errReg != nil {
+			t.Fatalf("Register auth: %v", errReg)
+		}
+
+		ctx := manager.withExecutionAuthRefresh(context.Background(), executionAuthRefreshOptions{})
+		_, errRefresh := RefreshExecutionAuth(ctx, registered.Clone(), func(_ context.Context, latest *Auth) (*Auth, error) {
+			out := latest.Clone()
+			if out.Metadata == nil {
+				out.Metadata = map[string]any{}
+			}
+			out.Metadata["access_token"] = "refreshed-access-token"
+			RecordAntigravityOAuthRefresh(latest, out)
+			return out, nil
+		})
+		if errRefresh != nil {
+			t.Fatalf("RefreshExecutionAuth error = %v", errRefresh)
+		}
+
+		got, ok := manager.GetByID(registered.ID)
+		if !ok || got == nil {
+			t.Fatalf("auth %s missing after refresh", registered.ID)
+		}
+		return spy.lastSnapshot(), got
+	}
+
+	t.Run("preserves active forceCooldownUntil", func(t *testing.T) {
+		var forceUntil time.Time
+		preCommit, saved := runRefresh(t, func(now time.Time) *Auth {
+			forceUntil = now.Add(20 * time.Minute)
+			return &Auth{
+				ID:                  "cred-8712-force",
+				Provider:            "antigravity",
+				Status:              StatusError,
+				StatusMessage:       ErrorCodeForceCooldown,
+				Unavailable:         true,
+				LastError:           &Error{Code: ErrorCodeForceCooldown, Message: "force cooldown", HTTPStatus: http.StatusTooManyRequests},
+				forceCooldownSeeded: true,
+				forceCooldownUntil:  forceUntil,
+				Metadata:            map[string]any{"access_token": "old-token", "refresh_token": "rt-1"},
+			}
+		})
+		if preCommit == nil {
+			t.Fatal("expected pre-commit snapshot via RefreshEvaluator")
+		}
+		if preCommit.Status != StatusError || !preCommit.Unavailable {
+			t.Fatalf("pre-commit status/unavailable = %q/%v, want %q/true", preCommit.Status, preCommit.Unavailable, StatusError)
+		}
+		if preCommit.LastError == nil || preCommit.LastError.Code != ErrorCodeForceCooldown {
+			t.Fatalf("pre-commit LastError = %+v, want %q", preCommit.LastError, ErrorCodeForceCooldown)
+		}
+		if !preCommit.NextRetryAfter.Equal(forceUntil) {
+			t.Fatalf("pre-commit NextRetryAfter = %v, want %v (via updateAggregatedAvailability)", preCommit.NextRetryAfter, forceUntil)
+		}
+		if saved.Status != StatusError || !saved.Unavailable {
+			t.Fatalf("saved status/unavailable = %q/%v, want %q/true", saved.Status, saved.Unavailable, StatusError)
+		}
+		if saved.LastError == nil || saved.LastError.Code != ErrorCodeForceCooldown {
+			t.Fatalf("saved LastError = %+v, want %q", saved.LastError, ErrorCodeForceCooldown)
+		}
+		if saved.StatusMessage != ErrorCodeForceCooldown {
+			t.Fatalf("saved StatusMessage = %q, want %q", saved.StatusMessage, ErrorCodeForceCooldown)
+		}
+		if !effectiveAuthForceUntil(saved).Equal(forceUntil) {
+			t.Fatalf("saved effectiveAuthForceUntil = %v, want %v", effectiveAuthForceUntil(saved), forceUntil)
+		}
+	})
+
+	t.Run("preserves active quota cooldown", func(t *testing.T) {
+		var recoverAt time.Time
+		preCommit, saved := runRefresh(t, func(now time.Time) *Auth {
+			recoverAt = now.Add(15 * time.Minute)
+			return &Auth{
+				ID:            "cred-8712-quota",
+				Provider:      "antigravity",
+				Status:        StatusError,
+				StatusMessage: "quota",
+				Unavailable:   true,
+				LastError:     &Error{Code: "quota", Message: "quota exceeded", HTTPStatus: http.StatusTooManyRequests},
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: recoverAt,
+				},
+				Metadata: map[string]any{"access_token": "old-token", "refresh_token": "rt-1"},
+			}
+		})
+		if preCommit == nil {
+			t.Fatal("expected pre-commit snapshot via RefreshEvaluator")
+		}
+		if preCommit.Status != StatusError || !preCommit.Unavailable {
+			t.Fatalf("pre-commit status/unavailable = %q/%v, want %q/true", preCommit.Status, preCommit.Unavailable, StatusError)
+		}
+		if saved.Status != StatusError || !saved.Unavailable {
+			t.Fatalf("saved status/unavailable = %q/%v, want %q/true", saved.Status, saved.Unavailable, StatusError)
+		}
+		if saved.LastError == nil || saved.LastError.Code != "quota" {
+			t.Fatalf("saved LastError = %+v, want quota error", saved.LastError)
+		}
+		if saved.StatusMessage != "quota" {
+			t.Fatalf("saved StatusMessage = %q, want %q", saved.StatusMessage, "quota")
+		}
+		if !saved.Quota.Exceeded || !saved.Quota.NextRecoverAt.Equal(recoverAt) {
+			t.Fatalf("saved Quota = %+v, want Exceeded=true NextRecoverAt=%v", saved.Quota, recoverAt)
+		}
+	})
+
+	t.Run("reconciles overlapping 401 while preserving active 403 VALIDATION_REQUIRED credentialRetryAfter", func(t *testing.T) {
+		var validationUntil time.Time
+		preCommit, saved := runRefresh(t, func(now time.Time) *Auth {
+			validationUntil = now.Add(15 * time.Minute)
+			unauthUntil := now.Add(30 * time.Minute)
+			valErr := &Error{Code: "validation_required", Message: "VALIDATION_REQUIRED", HTTPStatus: http.StatusForbidden}
+			return &Auth{
+				ID:                          "cred-8712-val-overlap",
+				Provider:                    "antigravity",
+				Status:                      StatusError,
+				StatusMessage:               "unauthorized",
+				Unavailable:                 true,
+				NextRetryAfter:              unauthUntil,
+				LastError:                   &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized},
+				credentialRetryAfter:        unauthUntil,
+				nonAuthCredentialRetryAfter: validationUntil,
+				nonAuthCredentialLastError:  valErr,
+				Metadata:                    map[string]any{"access_token": "old-token", "refresh_token": "rt-1"},
+			}
+		})
+		if preCommit == nil {
+			t.Fatal("expected pre-commit snapshot via RefreshEvaluator")
+		}
+		if preCommit.Status != StatusError || !preCommit.Unavailable {
+			t.Fatalf("pre-commit status/unavailable = %q/%v, want %q/true", preCommit.Status, preCommit.Unavailable, StatusError)
+		}
+		if !preCommit.credentialRetryAfter.Equal(validationUntil) || !preCommit.NextRetryAfter.Equal(validationUntil) {
+			t.Fatalf("pre-commit credRetry/nextRetry = %v/%v, want %v", preCommit.credentialRetryAfter, preCommit.NextRetryAfter, validationUntil)
+		}
+		if preCommit.LastError == nil || preCommit.LastError.Message != "VALIDATION_REQUIRED" {
+			t.Fatalf("pre-commit LastError = %+v, want VALIDATION_REQUIRED", preCommit.LastError)
+		}
+		if saved.Status != StatusError || !saved.Unavailable {
+			t.Fatalf("saved status/unavailable = %q/%v, want %q/true", saved.Status, saved.Unavailable, StatusError)
+		}
+		if !saved.credentialRetryAfter.Equal(validationUntil) || !saved.NextRetryAfter.Equal(validationUntil) {
+			t.Fatalf("saved credRetry/nextRetry = %v/%v, want %v", saved.credentialRetryAfter, saved.NextRetryAfter, validationUntil)
+		}
+		if saved.LastError == nil || saved.LastError.Message != "VALIDATION_REQUIRED" {
+			t.Fatalf("saved LastError = %+v, want VALIDATION_REQUIRED", saved.LastError)
+		}
+	})
+
+	t.Run("preserves pure 403 VALIDATION_REQUIRED credentialRetryAfter when NextRetryAfter is unset", func(t *testing.T) {
+		var validationUntil time.Time
+		preCommit, saved := runRefresh(t, func(now time.Time) *Auth {
+			validationUntil = now.Add(15 * time.Minute)
+			valErr := &Error{Code: "validation_required", Message: "VALIDATION_REQUIRED", HTTPStatus: http.StatusForbidden}
+			return &Auth{
+				ID:                          "cred-8712-val-only",
+				Provider:                    "antigravity",
+				Status:                      StatusError,
+				StatusMessage:               "VALIDATION_REQUIRED",
+				Unavailable:                 true,
+				LastError:                   valErr,
+				credentialRetryAfter:        validationUntil,
+				nonAuthCredentialRetryAfter: validationUntil,
+				nonAuthCredentialLastError:  valErr,
+				Metadata:                    map[string]any{"access_token": "old-token", "refresh_token": "rt-1"},
+			}
+		})
+		if preCommit == nil {
+			t.Fatal("expected pre-commit snapshot via RefreshEvaluator")
+		}
+		if preCommit.Status != StatusError || !preCommit.Unavailable {
+			t.Fatalf("pre-commit status/unavailable = %q/%v, want %q/true", preCommit.Status, preCommit.Unavailable, StatusError)
+		}
+		if !preCommit.NextRetryAfter.Equal(validationUntil) {
+			t.Fatalf("pre-commit NextRetryAfter = %v, want %v", preCommit.NextRetryAfter, validationUntil)
+		}
+		if saved.Status != StatusError || !saved.Unavailable {
+			t.Fatalf("saved status/unavailable = %q/%v, want %q/true", saved.Status, saved.Unavailable, StatusError)
+		}
+		if !saved.credentialRetryAfter.Equal(validationUntil) || !saved.NextRetryAfter.Equal(validationUntil) {
+			t.Fatalf("saved credRetry/nextRetry = %v/%v, want %v", saved.credentialRetryAfter, saved.NextRetryAfter, validationUntil)
+		}
+		if saved.LastError == nil || saved.LastError.Message != "VALIDATION_REQUIRED" {
+			t.Fatalf("saved LastError = %+v, want VALIDATION_REQUIRED", saved.LastError)
+		}
+	})
+
+	t.Run("clears pure 401 unauthorized cooldown on successful execution refresh", func(t *testing.T) {
+		_, saved := runRefresh(t, func(now time.Time) *Auth {
+			unauthUntil := now.Add(30 * time.Minute)
+			unauthErr := &Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized}
+			return &Auth{
+				ID:                   "cred-8712-unauth-clear",
+				Provider:             "antigravity",
+				Status:               StatusError,
+				StatusMessage:        "unauthorized",
+				Unavailable:          true,
+				NextRetryAfter:       unauthUntil,
+				RefreshFailures:      2,
+				LastError:            unauthErr,
+				credentialRetryAfter: unauthUntil,
+				ModelStates: map[string]*ModelState{
+					"gemini-2.5-pro": {
+						Status:         StatusError,
+						StatusMessage:  "unauthorized",
+						Unavailable:    true,
+						NextRetryAfter: unauthUntil,
+						LastError:      cloneError(unauthErr),
+					},
+				},
+				Metadata: map[string]any{"access_token": "old-token", "refresh_token": "rt-1"},
+			}
+		})
+		if saved.Status != StatusActive || saved.Unavailable {
+			t.Fatalf("saved status/unavailable = %q/%v, want %q/false", saved.Status, saved.Unavailable, StatusActive)
+		}
+		if saved.LastError != nil || saved.StatusMessage != "" || saved.RefreshFailures != 0 {
+			t.Fatalf("saved error/msg/failures = %+v/%q/%d, want nil/empty/0", saved.LastError, saved.StatusMessage, saved.RefreshFailures)
+		}
+		if !saved.credentialRetryAfter.IsZero() || !saved.NextRetryAfter.IsZero() {
+			t.Fatalf("saved credRetry/nextRetry = %v/%v, want zero", saved.credentialRetryAfter, saved.NextRetryAfter)
+		}
+		if ms := saved.ModelStates["gemini-2.5-pro"]; ms != nil && (ms.Unavailable || ms.Status != StatusActive || ms.LastError != nil) {
+			t.Fatalf("model state not cleared: %+v", ms)
 		}
 	})
 }

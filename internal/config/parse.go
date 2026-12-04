@@ -107,6 +107,13 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.Codex.LiveMediaRelay.Validate(); errValidate != nil {
 		return nil, errValidate
 	}
+	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
+		return nil, errAntigravity
+	}
+	cfg.KVStore.ThoughtSignatureTTL = strings.TrimSpace(cfg.KVStore.ThoughtSignatureTTL)
+	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
+		return nil, errKVStore
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}
