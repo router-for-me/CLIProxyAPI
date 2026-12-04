@@ -581,9 +581,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	localInterrupt := newResponsesLocalInterrupt()
 	// Advanced on every upstream loss: input read under an older epoch predates the loss.
 	var inputEpoch atomic.Uint64
+	var clientDisconnected atomic.Bool
 	input, inputDone := readResponsesWebsocketInput(socketCtx, cancelSocket, conn, func(payload []byte) error {
 		return h.forwardResponsesWebsocketInterrupt(socketCtx, passthroughSessionID, payload)
-	}, localInterrupt, writer, wsTimelineLog, &inputEpoch)
+	}, localInterrupt, writer, wsTimelineLog, &inputEpoch, &clientDisconnected)
 	var duplexInput <-chan cliproxyexecutor.WebsocketInput
 	if codexResponseSteering {
 		duplexInput = input
@@ -1084,8 +1085,19 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			codexDuplexStream.Store(false)
 			pinnedAuthAttempted = false
 			turnStartEpoch := inputEpoch.Load()
-			var cliCancel handlers.APIHandlerCancelFunc
-			cliCtx, cliCancel = h.GetContextWithCancel(h, c, turnExecutionParent)
+			deliveryCtx, finishDelivery := usage.WithStreamDelivery(turnExecutionParent)
+			var cancelExecution handlers.APIHandlerCancelFunc
+			cliCtx, cancelExecution = h.GetContextWithCancel(h, c, deliveryCtx)
+			cliCancel := func(params ...interface{}) {
+				var deliveryErr error
+				if len(params) > 0 {
+					if errParam, ok := params[0].(error); ok {
+						deliveryErr = errParam
+					}
+				}
+				finishDelivery(deliveryErr)
+				cancelExecution(params...)
+			}
 			cliCtx = cliproxyexecutor.WithDownstreamWebsocket(cliCtx)
 			if !nativeWebsocketPassthrough && !ojson.GetBytesNoCopy(payload, "instructions").Exists() {
 				if inherited := ojson.GetBytesNoCopy(requestJSON, "instructions"); inherited.Exists() {
@@ -1245,6 +1257,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					websocketOwned: func() bool {
 						return attemptedUpstreamMode == responsesWebsocketUpstreamModeWS && !cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)
 					},
+					canComplete: func() bool {
+						return usage.StreamDeliverySupported(cliCtx)
+					},
+					clientDisconnected: clientDisconnected.Load,
 				},
 			)
 			cliCancel(nil)
@@ -1252,6 +1268,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				wsTerminateErr = errForward
 				switch {
 				case errors.Is(errForward, websocket.ErrCloseSent):
+				case websocket.IsCloseError(errForward, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived):
+					log.Infof("responses websocket: client disconnected during forward id=%s error=%v", passthroughSessionID, errForward)
 				case isWebsocketConnectionClosedError(errForward):
 					// The client hung up while a downstream write was in flight. This is a
 					// normal shutdown race, not a proxy failure.
