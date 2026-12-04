@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -270,7 +271,12 @@ func appendCopilotAutoResponses(prefix []json.RawMessage, inputs ...ojson.Result
 		}
 		for _, item := range input.Array() {
 			switch item.Get("type").String() {
-			case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+			case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "additional_tools":
+				items = append(items, json.RawMessage(item.Raw))
+			case util.ResponsesToolSearchCallType, util.ResponsesToolSearchOutputType:
+				if !util.IsResponsesClientToolSearchItem(item) {
+					return nil, false
+				}
 				items = append(items, json.RawMessage(item.Raw))
 			default:
 				return nil, false

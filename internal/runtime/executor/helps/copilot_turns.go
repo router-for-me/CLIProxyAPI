@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -195,6 +196,8 @@ func isCopilotCallOutput(msg ojson.Result) bool {
 	switch msg.Get("type").String() {
 	case "function_call_output", "custom_tool_call_output":
 		return true
+	case util.ResponsesToolSearchOutputType:
+		return util.IsResponsesClientToolSearchItem(msg)
 	}
 	return false
 }
