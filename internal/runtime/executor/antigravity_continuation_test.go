@@ -4747,3 +4747,220 @@ func TestAntigravityContinuationV1InternalSuppressedInitialPaidCredits(t *testin
 		}
 	})
 }
+
+func TestAntigravityStreamNonNativeStripsPlaceholderFinishReason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reasonJSON string
+	}{
+		{name: "FINISH_REASON_UNSPECIFIED", reasonJSON: `"FINISH_REASON_UNSPECIFIED"`},
+		{name: "string zero", reasonJSON: `"0"`},
+		{name: "numeric zero", reasonJSON: `0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sseBody := strings.Join([]string{
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello "}]},"finishReason":` + tc.reasonJSON + `}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}}`,
+				``,
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"world"}]}}]}}`,
+				``,
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}}}`,
+				``,
+				``,
+			}, "\n")
+
+			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sseBody)),
+				}, nil
+			})
+
+			cfg := &config.Config{
+				Antigravity: config.AntigravityConfig{
+					PreserveStreamUsageMetadata: true,
+				},
+			}
+			exec := NewAntigravityExecutor(cfg)
+			auth := &cliproxyauth.Auth{
+				ID:                "stream-placeholder-finish-" + tc.name,
+				Provider:          "antigravity",
+				RegistrationEpoch: 1,
+				Metadata: map[string]any{
+					"access_token":  "tok-placeholder-stream",
+					"refresh_token": "rt-placeholder-stream",
+					"project_id":    "proj-placeholder-stream",
+					"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+				},
+			}
+
+			origReq := []byte(`{"model":"gemini-2.5-pro","input":"hi","stream":true}`)
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+			res, errStream := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+				Model:   "gemini-2.5-pro",
+				Payload: origReq,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatInteractions,
+				ResponseFormat:  sdktranslator.FormatInteractions,
+				OriginalRequest: origReq,
+				Stream:          true,
+			})
+			if errStream != nil {
+				t.Fatalf("ExecuteStream() error = %v", errStream)
+			}
+
+			var out strings.Builder
+			for chunk := range res.Chunks {
+				if chunk.Err != nil {
+					t.Fatalf("stream chunk error = %v", chunk.Err)
+				}
+				out.Write(chunk.Payload)
+				out.WriteByte('\n')
+			}
+			joined := out.String()
+
+			for _, wantText := range []string{`"hello "`, `"world"`, `"!"`} {
+				if !strings.Contains(joined, wantText) {
+					t.Fatalf("stream output missing text %s; output:\n%s", wantText, joined)
+				}
+			}
+			completedIdx := strings.Index(joined, "interaction.completed")
+			worldIdx := strings.Index(joined, `"world"`)
+			bangIdx := strings.Index(joined, `"!"`)
+			if completedIdx < 0 {
+				t.Fatalf("stream output missing interaction.completed; output:\n%s", joined)
+			}
+			if completedIdx < worldIdx || completedIdx < bangIdx {
+				t.Fatalf("interaction.completed emitted prematurely before subsequent content chunks (completed=%d, world=%d, bang=%d); output:\n%s", completedIdx, worldIdx, bangIdx, joined)
+			}
+			if gotCount := strings.Count(joined, "event: interaction.completed"); gotCount != 1 {
+				t.Fatalf("event: interaction.completed count = %d, want 1; output:\n%s", gotCount, joined)
+			}
+			if gotDone := strings.Count(joined, "data: [DONE]"); gotDone != 1 {
+				t.Fatalf("data: [DONE] count = %d, want 1; output:\n%s", gotDone, joined)
+			}
+		})
+	}
+}
+
+func TestAntigravityUnaryReplayDoesNotCommitNonTerminalPlaceholderFinishReason(t *testing.T) {
+	const model = "gemini-4-carbon-high"
+	existingSig := issue4959GeminiThoughtSignature()
+	incompleteSig := existingSig[:len(existingSig)-4] + "AAAA"
+	if incompleteSig == existingSig {
+		incompleteSig = existingSig[:len(existingSig)-4] + "BBBB"
+	}
+
+	cases := []struct {
+		name      string
+		useSettle bool
+		body      string
+	}{
+		{
+			name:      "settle with FINISH_REASON_UNSPECIFIED",
+			useSettle: true,
+			body:      `{"response":{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:      "settle with string zero",
+			useSettle: true,
+			body:      `{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"0"}]}`,
+		},
+		{
+			name:      "settle with numeric zero",
+			useSettle: true,
+			body:      `{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":0}]}`,
+		},
+		{
+			name:      "settle with snake_case finish_reason unspecified",
+			useSettle: true,
+			body:      `{"response":{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finish_reason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:      "cacheFromResponse with FINISH_REASON_UNSPECIFIED",
+			useSettle: false,
+			body:      `{"response":{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:      "cacheFromResponse with string zero",
+			useSettle: false,
+			body:      `{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"0"}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionID := "sess-p2-nonterminal-" + strings.ReplaceAll(tc.name, " ", "-")
+			ctx := internalcache.WithSignatureCacheScope(context.Background(), "auth-p2-"+sessionID)
+			opts := cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAI,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey: "caller-p2-" + sessionID,
+				},
+			}
+			turn1Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]}]}}`)
+			turn2Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]},{"role":"model","parts":[{"text":"answer one"}]},{"role":"user","parts":[{"text":"turn two"}]}]}}`)
+
+			// Seed existing committed replay record with existingSig.
+			turn1Doc := ojson.NewDoc(turn1Payload)
+			scope, _, errPrep := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, turn1Doc)
+			if errPrep != nil {
+				t.Fatalf("turn 1 prepare error = %v", errPrep)
+			}
+			seedBody := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"answer one","thoughtSignature":"` + existingSig + `"}]},"finishReason":"STOP"}]}}`)
+			cacheAntigravityReasoningReplayFromResponse(ctx, scope, turn1Doc.Bytes(), seedBody)
+
+			// Prepare a fresh scope against the seeded cache (fresh cacheSnapshot),
+			// then attempt to settle/cache an incomplete response with a non-terminal placeholder finishReason.
+			retryDoc := ojson.NewDoc(turn1Payload)
+			scope2, _, errPrep2 := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, retryDoc)
+			if errPrep2 != nil {
+				t.Fatalf("retry prepare error = %v", errPrep2)
+			}
+			if tc.useSettle {
+				settleAntigravityUnaryContinuationReplay(ctx, "auth-p2-"+sessionID, "", false, false, "", scope2, retryDoc.Bytes(), []byte(tc.body))
+			} else {
+				cacheAntigravityReasoningReplayFromResponse(ctx, scope2, retryDoc.Bytes(), []byte(tc.body))
+			}
+
+			// Verify the existing committed replay signature was NOT overwritten by the incomplete turn.
+			verifyDoc := ojson.NewDoc(turn2Payload)
+			if _, _, errVerify := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, verifyDoc); errVerify != nil {
+				t.Fatalf("verify prepare error = %v", errVerify)
+			}
+			if got := verifyDoc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != existingSig {
+				t.Fatalf("existing replay signature overwritten: got %q, want %q", got, existingSig)
+			}
+		})
+	}
+
+	// Verify an omitted finishReason still commits via fallback.
+	t.Run("omitted finishReason still commits", func(t *testing.T) {
+		sessionID := "sess-p2-omitted-finish"
+		ctx := internalcache.WithSignatureCacheScope(context.Background(), "auth-p2-"+sessionID)
+		opts := cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FormatOpenAI,
+			Metadata: map[string]any{
+				cliproxyexecutor.CallerScopeMetadataKey: "caller-p2-" + sessionID,
+			},
+		}
+		turn1Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]}]}}`)
+		turn2Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]},{"role":"model","parts":[{"text":"answer omitted"}]},{"role":"user","parts":[{"text":"turn two"}]}]}}`)
+
+		turn1Doc := ojson.NewDoc(turn1Payload)
+		scope, _, errPrep := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, turn1Doc)
+		if errPrep != nil {
+			t.Fatalf("turn 1 prepare error = %v", errPrep)
+		}
+		omittedBody := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"answer omitted","thoughtSignature":"` + existingSig + `"}]}}]}}`)
+		settleAntigravityUnaryContinuationReplay(ctx, "auth-p2-"+sessionID, "", false, false, "", scope, turn1Doc.Bytes(), omittedBody)
+
+		turn2Doc := ojson.NewDoc(turn2Payload)
+		if _, _, errPrep2 := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, turn2Doc); errPrep2 != nil {
+			t.Fatalf("turn 2 prepare error = %v", errPrep2)
+		}
+		if got := turn2Doc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != existingSig {
+			t.Fatalf("omitted finishReason replay signature = %q, want %q", got, existingSig)
+		}
+	})
+}
