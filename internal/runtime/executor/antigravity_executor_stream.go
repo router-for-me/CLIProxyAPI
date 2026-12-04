@@ -326,7 +326,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if isContinuationReq && incomingContToken != "" {
 		resumedReplayAcc = peekAntigravityPendingContinuationReplay(sigOwnershipScope, incomingContToken)
 	}
-	out := make(chan cliproxyexecutor.StreamChunk)
+	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	headersReady := make(chan http.Header, 1)
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	handedOff = true
@@ -349,6 +349,45 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		}
 		emitChunk := func(chunk cliproxyexecutor.StreamChunk) bool {
 			publishHeaders(activeHeaders)
+			if chunk.Err != nil {
+				queueErrorChunk := func() bool {
+					select {
+					case out <- chunk:
+						return true
+					default:
+					}
+					// When ctx is already canceled and an unread non-error payload
+					// chunk occupies the single buffer slot, evict it so the
+					// classified upstream error reaches the conductor drain without
+					// blocking.
+					select {
+					case stale := <-out:
+						if stale.Err != nil {
+							select {
+							case out <- stale:
+							default:
+							}
+							return false
+						}
+					default:
+					}
+					select {
+					case out <- chunk:
+						return true
+					default:
+						return false
+					}
+				}
+				if ctx.Err() != nil {
+					return queueErrorChunk()
+				}
+				select {
+				case out <- chunk:
+					return true
+				case <-ctx.Done():
+					return queueErrorChunk()
+				}
+			}
 			select {
 			case out <- chunk:
 				return true
