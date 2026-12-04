@@ -171,8 +171,13 @@ func (h *GeminiAPIHandler) handleInteractionsStream(c *gin.Context, cliCtx conte
 		for waiting := true; waiting; {
 			select {
 			case <-c.Request.Context().Done():
-				cliCancel(c.Request.Context().Err())
+				reqErr := c.Request.Context().Err()
+				cliCancel(reqErr)
 				<-resultChan
+				if !committed {
+					h.WriteErrorResponse(c, handlers.ExecutionErrorMessage(reqErr))
+					cliCancel(reqErr)
+				}
 				return
 			case res := <-resultChan:
 				stream, errMsg = res.stream, res.errMsg
@@ -187,6 +192,10 @@ func (h *GeminiAPIHandler) handleInteractionsStream(c *gin.Context, cliCtx conte
 	stopKeepAlive()
 	if errMsg != nil {
 		if committed {
+			if c.Request != nil && c.Request.Context().Err() != nil {
+				cliCancel(c.Request.Context().Err())
+				return
+			}
 			pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 			pendingErrors <- errMsg
 			close(pendingErrors)
