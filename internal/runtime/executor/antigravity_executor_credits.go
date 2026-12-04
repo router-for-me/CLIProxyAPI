@@ -2099,7 +2099,7 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 
 	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
 	projectID := antigravityProjectIDFromAuth(auth)
-	quotaProject := helps.AntigravityAICodeQuotaProject(auth, nil, projectID)
+	quotaProject := helps.AntigravityAICodeQuotaProject(auth, projectID)
 	userTier := resolveAntigravityUserTierWithSelection(auth, selection)
 
 	quotaClient, cleanupQuotaClient := newAntigravityAICodeCreditsProbeHTTPClient(probeCtx, e.cfg, auth)
