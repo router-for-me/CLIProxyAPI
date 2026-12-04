@@ -230,6 +230,80 @@ func TestSplitGeminiFunctionResponseTurns(t *testing.T) {
 			t.Fatalf("expected 2 parts in single function response turn, got %s", got[1])
 		}
 	})
+
+	t.Run("splits mixed turn with uppercase user and model roles", func(t *testing.T) {
+		input := [][]byte{
+			[]byte(`{"role":"MODEL","parts":[{"functionCall":{"name":"Bash"}}]}`),
+			[]byte(`{"role":"USER","parts":[{"text":"reminder"},{"functionResponse":{"name":"Bash"}}]}`),
+		}
+		got := SplitGeminiFunctionResponseTurns(input)
+		if len(got) != 3 {
+			t.Fatalf("got %d turns, want 3: %s", len(got), JoinRawArray(got))
+		}
+		if gotName := ojson.GetBytesNoCopy(got[1], "parts.0.functionResponse.name").String(); gotName != "Bash" {
+			t.Fatalf("expected function response immediately after model turn, got %s", got[1])
+		}
+		if gotText := ojson.GetBytesNoCopy(got[2], "parts.0.text").String(); gotText != "reminder" {
+			t.Fatalf("expected text reminder after function response, got %s", got[2])
+		}
+	})
+
+	t.Run("hoists function response across mixed-case user and model roles", func(t *testing.T) {
+		input := [][]byte{
+			[]byte(`{"role":"Model","parts":[{"functionCall":{"name":"Bash"}}]}`),
+			[]byte(`{"role":"User","parts":[{"text":"system reminder"}]}`),
+			[]byte(`{"role":"USER","parts":[{"functionResponse":{"name":"Bash"}}]}`),
+		}
+		got := SplitGeminiFunctionResponseTurns(input)
+		if len(got) != 3 {
+			t.Fatalf("got %d turns, want 3: %s", len(got), JoinRawArray(got))
+		}
+		if gotName := ojson.GetBytesNoCopy(got[1], "parts.0.functionResponse.name").String(); gotName != "Bash" {
+			t.Fatalf("expected function response immediately after model turn, got %s", got[1])
+		}
+		if gotText := ojson.GetBytesNoCopy(got[2], "parts.0.text").String(); gotText != "system reminder" {
+			t.Fatalf("expected text reminder after function response, got %s", got[2])
+		}
+	})
+
+	t.Run("keeps text part with null functionResponse out of responseParts", func(t *testing.T) {
+		input := [][]byte{
+			[]byte(`{"role":"model","parts":[{"functionCall":{"name":"Bash"}}]}`),
+			[]byte(`{"role":"user","parts":[{"text":"reminder","functionResponse":null},{"functionResponse":{"name":"Bash"}}]}`),
+		}
+		got := SplitGeminiFunctionResponseTurns(input)
+		if len(got) != 3 {
+			t.Fatalf("got %d turns, want 3: %s", len(got), JoinRawArray(got))
+		}
+		respParts := ojson.GetBytesNoCopy(got[1], "parts").Array()
+		if len(respParts) != 1 || respParts[0].Get("functionResponse.name").String() != "Bash" {
+			t.Fatalf("expected only real functionResponse in turn 1, got %s", got[1])
+		}
+		otherParts := ojson.GetBytesNoCopy(got[2], "parts").Array()
+		if len(otherParts) != 1 || otherParts[0].Get("text").String() != "reminder" {
+			t.Fatalf("expected text part with null functionResponse in turn 2, got %s", got[2])
+		}
+	})
+
+	t.Run("does not treat null or non-object functionResponse as response parts or turns", func(t *testing.T) {
+		input := [][]byte{
+			[]byte(`{"role":"model","parts":[{"functionCall":{"name":"Bash"}}]}`),
+			[]byte(`{"role":"user","parts":[{"text":"note","functionResponse":null},{"text":"note2","function_response":"not-an-object"}]}`),
+			[]byte(`{"role":"user","parts":[{"functionResponse":null,"function_response":{"name":"Bash"}}]}`),
+		}
+		got := SplitGeminiFunctionResponseTurns(input)
+		if len(got) != 3 {
+			t.Fatalf("got %d turns, want 3: %s", len(got), JoinRawArray(got))
+		}
+		respParts := ojson.GetBytesNoCopy(got[1], "parts").Array()
+		if len(respParts) != 1 || respParts[0].Get("function_response.name").String() != "Bash" {
+			t.Fatalf("expected real snake_case function_response hoisted to turn 1, got %s", got[1])
+		}
+		otherParts := ojson.GetBytesNoCopy(got[2], "parts").Array()
+		if len(otherParts) != 2 || otherParts[0].Get("text").String() != "note" || otherParts[1].Get("text").String() != "note2" {
+			t.Fatalf("expected non-response text turn preserved in turn 2, got %s", got[2])
+		}
+	})
 }
 
 func TestReorderGeminiUserParts(t *testing.T) {

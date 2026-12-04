@@ -503,6 +503,14 @@ func MergeAdjacentGeminiUserContents(contents [][]byte) [][]byte {
 	return merged
 }
 
+func isGeminiRole(content []byte, target string) bool {
+	return strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(content, "role").String()), target)
+}
+
+func isGeminiFunctionResponsePart(part ojson.Result) bool {
+	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
+}
+
 // SplitGeminiFunctionResponseTurns separates functionResponse parts from
 // other user parts. Gemini/Antigravity requires a function response turn to
 // immediately follow the model turn containing the corresponding call; text
@@ -513,40 +521,56 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 		return contents
 	}
 	split := make([][]byte, 0, len(contents))
+	splitHasFR := make([]bool, 0, len(contents))
 	for _, content := range contents {
-		if ojson.GetBytesNoCopy(content, "role").String() != "user" || !ContentHasGeminiFunctionResponse(content) {
+		if !isGeminiRole(content, "user") {
 			split = append(split, content)
+			splitHasFR = append(splitHasFR, false)
 			continue
 		}
-		parts := ojson.GetBytesNoCopy(content, "parts").Array()
+		partsResult := ojson.GetBytesNoCopy(content, "parts")
+		if !partsResult.IsArray() {
+			split = append(split, content)
+			splitHasFR = append(splitHasFR, false)
+			continue
+		}
+		hasFRPart := false
+		hasOtherPart := false
+		partsResult.ForEach(func(_, part ojson.Result) bool {
+			if isGeminiFunctionResponsePart(part) {
+				hasFRPart = true
+			} else {
+				hasOtherPart = true
+			}
+			return !(hasFRPart && hasOtherPart)
+		})
+		if !hasFRPart || !hasOtherPart {
+			split = append(split, content)
+			splitHasFR = append(splitHasFR, hasFRPart)
+			continue
+		}
+		parts := partsResult.Array()
 		responseParts := make([][]byte, 0, len(parts))
 		otherParts := make([][]byte, 0, len(parts))
 		for _, part := range parts {
-			if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+			if isGeminiFunctionResponsePart(part) {
 				responseParts = append(responseParts, []byte(part.Raw))
 			} else {
 				otherParts = append(otherParts, []byte(part.Raw))
 			}
 		}
-		var responseTurn, otherTurn []byte
-		var responseErr, otherErr error
-		if len(responseParts) > 0 {
-			responseTurn, responseErr = ojson.SetRawBytes(content, "parts", JoinRawArray(responseParts))
-		}
-		if len(otherParts) > 0 {
-			otherTurn, otherErr = ojson.SetRawBytes(content, "parts", JoinRawArray(otherParts))
-		}
+		responseDoc := ojson.NewDoc(content)
+		responseErr := responseDoc.SetRawBytes("parts", JoinRawArray(responseParts))
+		otherDoc := ojson.NewDoc(content)
+		otherErr := otherDoc.SetRawBytes("parts", JoinRawArray(otherParts))
 		if responseErr != nil || otherErr != nil {
 			// Preserve the original turn if rebuilding either split turn fails.
 			split = append(split, content)
+			splitHasFR = append(splitHasFR, true)
 			continue
 		}
-		if len(responseTurn) > 0 {
-			split = append(split, responseTurn)
-		}
-		if len(otherTurn) > 0 {
-			split = append(split, otherTurn)
-		}
+		split = append(split, responseDoc.Bytes(), otherDoc.Bytes())
+		splitHasFR = append(splitHasFR, true, false)
 	}
 
 	// For any consecutive block of user turns immediately following a model turn
@@ -557,19 +581,19 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 	out := make([][]byte, 0, len(split))
 	n := len(split)
 	for i := 0; i < n; {
-		if ojson.GetBytesNoCopy(split[i], "role").String() != "user" {
+		if !isGeminiRole(split[i], "user") {
 			out = append(out, split[i])
 			i++
 			continue
 		}
 		precedingModelHasFC := len(out) > 0 &&
-			ojson.GetBytesNoCopy(out[len(out)-1], "role").String() == "model" &&
+			isGeminiRole(out[len(out)-1], "model") &&
 			ContentHasGeminiFunctionCall(out[len(out)-1])
 
 		j := i
 		hasFR := false
-		for j < n && ojson.GetBytesNoCopy(split[j], "role").String() == "user" {
-			if ContentHasGeminiFunctionResponse(split[j]) {
+		for j < n && isGeminiRole(split[j], "user") {
+			if splitHasFR[j] {
 				hasFR = true
 			}
 			j++
@@ -578,10 +602,11 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 		if precedingModelHasFC && hasFR && len(userRun) > 1 {
 			var combinedFRParts [][]byte
 			otherTurns := make([][]byte, 0, len(userRun))
-			for _, turn := range userRun {
-				if ContentHasGeminiFunctionResponse(turn) {
-					parts := ojson.GetBytesNoCopy(turn, "parts").Array()
-					for _, p := range parts {
+			for idx := i; idx < j; idx++ {
+				turn := split[idx]
+				if splitHasFR[idx] {
+					turnParts := ojson.GetBytesNoCopy(turn, "parts").Array()
+					for _, p := range turnParts {
 						combinedFRParts = append(combinedFRParts, []byte(p.Raw))
 					}
 				} else {
@@ -589,9 +614,9 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 				}
 			}
 			if len(combinedFRParts) > 0 {
-				frTurn := []byte(`{"role":"user","parts":[]}`)
-				frTurn, _ = ojson.SetRawBytes(frTurn, "parts", JoinRawArray(combinedFRParts))
-				out = append(out, frTurn)
+				frDoc := ojson.NewDocString(`{"role":"user","parts":[]}`)
+				_ = frDoc.SetRawBytes("parts", JoinRawArray(combinedFRParts))
+				out = append(out, frDoc.Bytes())
 			}
 			out = append(out, otherTurns...)
 		} else {
