@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1943,6 +1944,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 			if !isDisabled {
 				clearTOSViolationMetadata(auth)
+				clearClaudeAccountOnHoldMetadata(auth)
 			}
 			if isDisabled {
 				// A disabled credential (operator action or terminal TOS) stays
@@ -3387,6 +3389,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 		}
 	}
 	clearTOSViolationMetadata(auth)
+	clearClaudeAccountOnHoldMetadata(auth)
 	auth.Unavailable = false
 	auth.Status = StatusActive
 	auth.StatusMessage = ""
@@ -3890,6 +3893,7 @@ func isKnownSafeOAuthErrorCode(code string) bool {
 		"insufficient_quota",
 		"billing_hard_limit_reached",
 		"account_deactivated",
+		claudeAccountOnHoldCode,
 		"context_length_exceeded",
 		"server_error",
 		"service_unavailable",
@@ -3956,7 +3960,96 @@ func isTerminalRefreshGrantMessage(message string) bool {
 	return false
 }
 
-const antigravityTerminalOAuthGrantCode = "antigravity_terminal_oauth_grant"
+// ClaudeAccountOnHoldErrorCode is the canonical error code for Anthropic OAuth
+// Trust & Safety account hold / restricted account responses.
+const ClaudeAccountOnHoldErrorCode = "account_on_hold"
+
+const (
+	antigravityTerminalOAuthGrantCode = "antigravity_terminal_oauth_grant"
+	claudeAccountOnHoldCode           = ClaudeAccountOnHoldErrorCode
+	claudeAccountOnHoldDisabledReason = ClaudeAccountOnHoldErrorCode
+)
+
+// IsClaudeAccountOnHoldOAuthBody reports whether an Anthropic OAuth error payload
+// carries a structured JSON invalid_grant rejection due to an account hold or restriction.
+func IsClaudeAccountOnHoldOAuthBody(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	jsonPart := trimmed
+	if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
+		jsonPart = strings.TrimSpace(trimmed[idx:])
+		if !ojson.Valid(jsonPart) {
+			if lastBrace := strings.LastIndexByte(jsonPart, '}'); lastBrace > 0 {
+				jsonPart = strings.TrimSpace(jsonPart[:lastBrace+1])
+			}
+		}
+	}
+	if !ojson.Valid(jsonPart) || !strings.HasPrefix(jsonPart, "{") {
+		return false
+	}
+	errRes := ojson.Get(jsonPart, "error")
+	if !errRes.Exists() || errRes.Type != ojson.String || !strings.EqualFold(strings.TrimSpace(errRes.String()), "invalid_grant") {
+		return false
+	}
+	descRes := ojson.Get(jsonPart, "error_description")
+	if descRes.Exists() && descRes.Type == ojson.String && strings.EqualFold(strings.TrimSpace(descRes.String()), claudeAccountOnHoldCode) {
+		return true
+	}
+	uriRes := ojson.Get(jsonPart, "error_uri")
+	if uriRes.Exists() && uriRes.Type == ojson.String {
+		return isClaudeRestrictedErrorURI(uriRes.String())
+	}
+	return false
+}
+
+func isClaudeRestrictedErrorURI(rawURI string) bool {
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return false
+	}
+	parsed, errParse := url.Parse(trimmed)
+	if errParse != nil || parsed == nil {
+		return false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") || !strings.EqualFold(parsed.Hostname(), "claude.ai") {
+		return false
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return false
+	}
+	path := strings.ToLower(parsed.Path)
+	return path == "/restricted" || strings.HasPrefix(path, "/restricted/")
+}
+
+func isClaudeAccountOnHoldRefreshError(auth *Auth, err error) bool {
+	if err == nil || codex.IsRefreshPreSendError(err) {
+		return false
+	}
+	if auth != nil && !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	status := statusCodeFromError(err)
+	if status != 0 && status != http.StatusBadRequest {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), claudeAccountOnHoldCode) {
+		return true
+	}
+	return IsClaudeAccountOnHoldOAuthBody(err.Error())
+}
+
+func isClaudeAccountOnHoldResultError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	status := statusCodeFromResult(err)
+	if status != 0 && status != http.StatusBadRequest {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(err.Code), claudeAccountOnHoldCode)
+}
 
 func isTerminalRefreshError(auth *Auth, err error) bool {
 	if err == nil || codex.IsRefreshPreSendError(err) {
@@ -3973,6 +4066,9 @@ func isTerminalRefreshError(auth *Auth, err error) bool {
 	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		_, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](err)
 		return terminal || statusCodeFromError(err) == http.StatusUnauthorized
+	}
+	if isClaudeAccountOnHoldRefreshError(auth, err) {
+		return true
 	}
 	var authErr *Error
 	if errors.As(err, &authErr) && authErr != nil && isTerminalRefreshGrantMessage(authErr.Code) {
@@ -4031,22 +4127,26 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 		}
 	}
 	raw := err.Error()
+	accountOnHold := isClaudeAccountOnHoldRefreshError(auth, err)
 	statusCode := statusCodeFromError(err)
 	if statusCode == 0 {
 		if isUnauthorizedError(err) {
 			statusCode = http.StatusUnauthorized
-		} else if isInvalidGrantError(err) || isTerminalRefreshGrantMessage(raw) {
+		} else if accountOnHold || isInvalidGrantError(err) || isTerminalRefreshGrantMessage(raw) {
 			statusCode = http.StatusBadRequest
 		}
 	}
 	terminal := isTerminalRefreshError(auth, err)
 	code := terminalRefreshErrorCode(raw, statusCode)
-	if _, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
-		code = antigravityTerminalOAuthGrantCode
-	}
 	var existingAuthErr *Error
 	if errors.As(err, &existingAuthErr) && existingAuthErr != nil && isKnownSafeOAuthErrorCode(existingAuthErr.Code) {
 		code = strings.ToLower(strings.TrimSpace(existingAuthErr.Code))
+	}
+	if accountOnHold {
+		code = claudeAccountOnHoldCode
+	}
+	if _, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
+		code = antigravityTerminalOAuthGrantCode
 	}
 	sanitized := &Error{
 		Code:       code,
@@ -4659,6 +4759,54 @@ func clearTOSViolationMetadata(auth *Auth) bool {
 		}
 	}
 	return changed
+}
+
+// HasClaudeAccountOnHoldDisabled reports whether a Claude OAuth credential is
+// disabled due to an Anthropic account_on_hold / restricted rejection.
+func HasClaudeAccountOnHoldDisabled(auth *Auth) bool {
+	return hasClaudeAccountOnHoldDisabled(auth)
+}
+
+func hasClaudeAccountOnHoldDisabled(auth *Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	if !auth.Disabled && auth.Status != StatusDisabled {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(auth, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		return true
+	}
+	if isClaudeAccountOnHoldResultError(auth.RefreshError) || isClaudeAccountOnHoldResultError(auth.LastError) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(auth.StatusMessage), claudeAccountOnHoldCode)
+}
+
+// persistClaudeAccountOnHoldMetadata records explicit disabled metadata so
+// process restarts preserve the account_on_hold disablement and skip refreshes.
+func persistClaudeAccountOnHoldMetadata(auth *Auth) {
+	if auth == nil {
+		return
+	}
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
+	}
+	auth.Metadata["disabled"] = true
+	auth.Metadata[antigravityTOSDisabledReasonKey] = claudeAccountOnHoldDisabledReason
+}
+
+// clearClaudeAccountOnHoldMetadata removes the persisted account_on_hold
+// disabled_reason marker when a credential is re-enabled or recovers.
+func clearClaudeAccountOnHoldMetadata(auth *Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(auth, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
+		return true
+	}
+	return false
 }
 
 func nextCloudflareCooldown(backoffLevel int, disableCooling bool, now time.Time) (time.Time, int) {

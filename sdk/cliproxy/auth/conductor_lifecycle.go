@@ -939,6 +939,13 @@ func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
 		return false
 	}
 	changed := clearTOSViolationMetadata(auth)
+	if clearClaudeAccountOnHoldMetadata(auth) {
+		changed = true
+	}
+	if isClaudeAccountOnHoldResultError(auth.RefreshError) {
+		auth.RefreshError = nil
+		changed = true
+	}
 	for _, state := range auth.ModelStates {
 		if state == nil || state.Status != StatusDisabled {
 			continue
