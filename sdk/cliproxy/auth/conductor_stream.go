@@ -293,6 +293,15 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(chunk.Err, action, okAction, &result)
 				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				poolProviders := routeProvidersFromContext(ctx)
+				if len(poolProviders) == 0 && strings.TrimSpace(provider) != "" {
+					poolProviders = []string{provider}
+				}
+				poolModel := routeModel
+				if strings.TrimSpace(poolModel) == "" {
+					poolModel = resultModel
+				}
+				chunk.Err = m.AnnotateMidStreamOverloadRetryAfter(ctx, poolProviders, poolModel, opts, auth.ID, chunk.Err)
 				if okAction && !isRequestTerminatedError(chunk.Err) && !isRequestStopError(chunk.Err) && !isAntigravityTerminalPolicyStopError(provider, chunk.Err) {
 					if isRequestScopedStop(action, okAction) {
 						chunk.Err = wrapRequestStopError(chunk.Err)

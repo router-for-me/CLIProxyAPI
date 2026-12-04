@@ -452,11 +452,7 @@ func responsesWebsocketErrorBody(err error) string {
 	return body
 }
 
-func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
-	if errMsg == nil || errMsg.Error == nil {
-		return false
-	}
-	body := responsesWebsocketErrorBody(errMsg.Error)
+func isResponsesWebsocketOverloadJSONBody(body string) bool {
 	if body == "" || !ojson.Valid(body) {
 		return false
 	}
@@ -473,7 +469,47 @@ func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
 	return false
 }
 
+const responsesWebsocketCanonicalOverloadMessage = "Our servers are currently overloaded. Please try again later."
+
+const responsesWebsocketCanonicalOverloadBody = `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`
+
+func isResponsesWebsocketAllCoolingOverloadError(err error) bool {
+	if err == nil || !coreauth.HasTrustedRetryDeadline(err) {
+		return false
+	}
+	var authErr *coreauth.Error
+	if !errors.As(err, &authErr) || authErr == nil ||
+		!strings.EqualFold(strings.TrimSpace(authErr.Code), "auth_unavailable") {
+		return false
+	}
+	for cur := errors.Unwrap(err); cur != nil; cur = errors.Unwrap(cur) {
+		if candidate := responsesWebsocketErrorBody(cur); isResponsesWebsocketOverloadJSONBody(candidate) {
+			return true
+		}
+		var innerAuthErr *coreauth.Error
+		if errors.As(cur, &innerAuthErr) && innerAuthErr != nil {
+			if msg := strings.TrimSpace(innerAuthErr.Message); isResponsesWebsocketOverloadJSONBody(msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	if isResponsesWebsocketOverloadJSONBody(responsesWebsocketErrorBody(errMsg.Error)) {
+		return true
+	}
+	return isResponsesWebsocketAllCoolingOverloadError(errMsg.Error)
+}
+
 func responsesWebsocketOverloadCloseReason(errMsg *interfaces.ErrorMessage, payload []byte) string {
+	if errMsg != nil && isResponsesWebsocketAllCoolingOverloadError(errMsg.Error) {
+		return responsesWebsocketCanonicalOverloadMessage
+	}
 	if len(payload) > 0 && ojson.ValidBytes(payload) {
 		if msg := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "error.message").String()); msg != "" {
 			return msg
@@ -888,6 +924,11 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		errCause = errMsg.Error
 	}
 	body := handlers.BuildErrorResponseBodyWithError(status, errText, errCause)
+	if isResponsesWebsocketAllCoolingOverloadError(errCause) {
+		// Return a canonical sanitized overload error object rather than copying
+		// a raw historical error payload captured from another caller's request.
+		body = []byte(responsesWebsocketCanonicalOverloadBody)
+	}
 	payloadDoc := ojson.NewDoc([]byte(`{}`))
 	if errSet := payloadDoc.Set("type", wsEventTypeError); errSet != nil {
 		return nil, errSet

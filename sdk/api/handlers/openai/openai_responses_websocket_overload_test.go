@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const issue8663OverloadBody = `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"},"headers":{"retry-after":"347","retry-after-ms":"347000"}}`
@@ -1010,5 +1011,1047 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 				t.Fatalf("server error: %v", errServer)
 			}
 		})
+	}
+}
+
+func TestResponsesWebsocketMidStreamOverloadSuppressesRetryAfterWithHealthyAlternative(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			t.Error(errUpgrade)
+			return
+		}
+		defer func() {
+			if errClose := c.Close(); errClose != nil {
+				t.Logf("close upstream websocket: %v", errClose)
+			}
+		}()
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, _, errRead := c.ReadMessage(); errRead != nil {
+			return
+		}
+		_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-8789-mid-1","status":"in_progress","output":[]}}`))
+		_ = c.WriteMessage(websocket.TextMessage, []byte(issue8663OverloadWSFrame))
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 2,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+
+	modelName := "codex-issue8789-midstream-healthy-sibling"
+	for _, spec := range []struct {
+		id  string
+		key string
+	}{
+		{id: "auth-8789-mid-a", key: "key-a"},
+		{id: "auth-8789-mid-b", key: "key-b"},
+	} {
+		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:       spec.id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+			Attributes: map[string]string{
+				"api_key":    spec.key,
+				"base_url":   upstream.URL,
+				"websockets": "true",
+			},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: modelName}})
+		authID := spec.id
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	}
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Logf("close handshake response body: %v", errClose)
+			}
+		}()
+	}
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close downstream websocket: %v", errClose)
+		}
+	}()
+
+	req := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"hello"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req)); errWrite != nil {
+		t.Fatalf("write request: %v", errWrite)
+	}
+
+	var errFrame []byte
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, frame, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("expected overload JSON error frame, got read error: %v", errRead)
+		}
+		eventType := ojson.GetBytesNoCopy(frame, "type").String()
+		if eventType == "response.created" {
+			continue
+		}
+		if eventType == wsEventTypeError {
+			errFrame = frame
+			break
+		}
+		t.Fatalf("unexpected frame before overload error: %s", frame)
+	}
+
+	if got := int(ojson.GetBytesNoCopy(errFrame, "status").Int()); got != http.StatusBadGateway {
+		t.Fatalf("errFrame status = %d, want 502; frame=%s", got, errFrame)
+	}
+	if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
+		t.Fatalf("errFrame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
+	}
+	if got := extractRetryAfterHeader(errFrame); got != "" {
+		t.Fatalf("single-credential Retry-After leaked despite healthy alternative: %q; frame=%s", got, errFrame)
+	}
+	if got := strings.TrimSpace(ojson.GetBytesNoCopy(errFrame, "headers.retry-after-ms").String()); got != "" {
+		t.Fatalf("single-credential retry-after-ms leaked despite healthy alternative: %q; frame=%s", got, errFrame)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, extra, errClose := conn.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("expected CloseTryAgainLater (1013), got extra=%s err=%v", extra, errClose)
+	}
+}
+
+type issue8789PinnedRaceExecutor struct {
+	websocketUpstreamDisconnectExecutor
+	turn         atomic.Int32
+	turn2Created chan struct{}
+	streamErrCh  <-chan error
+}
+
+func (e *issue8789PinnedRaceExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	turn := e.turn.Add(1)
+	chunks := make(chan coreexecutor.StreamChunk, 3)
+	if turn == 1 {
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte(`{"type":"response.created","response":{"id":"resp-8789-pin-1","status":"in_progress","output":[]}}`),
+		}
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte(`{"type":"response.completed","response":{"id":"resp-8789-pin-1","status":"completed","output":[{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}`),
+		}
+		close(chunks)
+		return &coreexecutor.StreamResult{Chunks: chunks}, nil
+	}
+	go func() {
+		defer close(chunks)
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte(`{"type":"response.created","response":{"id":"resp-8789-pin-2","status":"in_progress","output":[]}}`),
+		}
+		if e.turn2Created != nil {
+			close(e.turn2Created)
+		}
+		if errStream := <-e.streamErrCh; errStream != nil {
+			chunks <- coreexecutor.StreamChunk{Err: errStream}
+		}
+	}()
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func TestResponsesWebsocketPinnedContinuationMidStreamOverloadReplays1012InsteadOfDisconnect502(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	streamErrCh := make(chan error, 1)
+	subscribedCh := make(chan string, 1)
+	turn2Created := make(chan struct{})
+	exec := &issue8789PinnedRaceExecutor{
+		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
+			provider:   "codex",
+			subscribed: subscribedCh,
+		},
+		turn2Created: turn2Created,
+		streamErrCh:  streamErrCh,
+	}
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 2,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(exec)
+
+	modelName := "codex-issue8789-pinned-race"
+	for _, spec := range []struct {
+		id  string
+		key string
+	}{
+		{id: "auth-8789-pin-a", key: "key-a"},
+		{id: "auth-8789-pin-b", key: "key-b"},
+	} {
+		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:       spec.id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+			Attributes: map[string]string{
+				"api_key":    spec.key,
+				"websockets": "true",
+			},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: modelName}})
+		authID := spec.id
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	}
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Logf("close handshake response body: %v", errClose)
+			}
+		}()
+	}
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close downstream websocket: %v", errClose)
+		}
+	}()
+
+	var sessionID string
+	select {
+	case sessionID = <-subscribedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream disconnect subscription")
+	}
+
+	// Turn 1 completes on auth-8789-pin-a and pins the websocket session.
+	req1 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"turn 1"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req1)); errWrite != nil {
+		t.Fatalf("write turn 1: %v", errWrite)
+	}
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, frame, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("turn 1 read error: %v", errRead)
+		}
+		if ojson.GetBytesNoCopy(frame, "type").String() == "response.completed" {
+			break
+		}
+	}
+
+	// Turn 2 continues on the pinned credential and emits response.created before 502 overload.
+	req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-8789-pin-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn 2"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
+		t.Fatalf("write turn 2: %v", errWrite)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, createdFrame, errCreated := conn.ReadMessage()
+	if errCreated != nil {
+		t.Fatalf("turn 2 response.created read error: %v", errCreated)
+	}
+	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
+		t.Fatalf("turn 2 first frame = %q, want response.created", got)
+	}
+
+	overloadErr := issue8663StatusError{
+		status: http.StatusBadGateway,
+		msg:    issue8663OverloadBody,
+	}
+	// Fire disconnectCh ahead of streamErrCh so the subscriber races first.
+	exec.TriggerDisconnect(sessionID, overloadErr)
+	streamErrCh <- overloadErr
+
+	// Healthy alternative auth-8789-pin-b is available, so the handler must close with
+	// 1012 (replay on a fresh socket) instead of hijacking with 502 + Retry-After + 1013.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, unexpectedFrame, errClose := conn.ReadMessage()
+	if errClose == nil {
+		t.Fatalf("expected 1012 replay close instead of error payload frame: %s", unexpectedFrame)
+	}
+	var closeErr *websocket.CloseError
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
+		t.Fatalf("expected CloseServiceRestart (1012) for pinned continuation failover, got err=%v", errClose)
+	}
+}
+
+func TestResponsesWebsocketAllCoolingOverloadAuthUnavailableExposesOverloadAnd1013(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 2,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+
+	modelName := "codex-issue8789-all-cooling-overload"
+	for _, spec := range []struct {
+		id       string
+		key      string
+		cooldown time.Duration
+	}{
+		{id: "auth-8789-cool-a", key: "key-a", cooldown: 25 * time.Second},
+		{id: "auth-8789-cool-b", key: "key-b", cooldown: 347 * time.Second},
+	} {
+		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:       spec.id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+			Attributes: map[string]string{
+				"api_key":    spec.key,
+				"websockets": "true",
+			},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: modelName}})
+		authID := spec.id
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+		retryAfter := spec.cooldown
+		manager.MarkResult(context.Background(), coreauth.Result{
+			AuthID:     spec.id,
+			Provider:   "codex",
+			Model:      modelName,
+			Success:    false,
+			RetryAfter: &retryAfter,
+			Error: &coreauth.Error{
+				HTTPStatus: http.StatusBadGateway,
+				Message:    issue8663OverloadBody,
+			},
+		})
+	}
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Logf("close handshake response body: %v", errClose)
+			}
+		}()
+	}
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close downstream websocket: %v", errClose)
+		}
+	}()
+
+	req := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"all cooling"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req)); errWrite != nil {
+		t.Fatalf("write request: %v", errWrite)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	msgType, errFrame, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("expected overload JSON error frame when all credentials are in overload cooldown, got read error: %v", errRead)
+	}
+	if msgType != websocket.TextMessage {
+		t.Fatalf("msgType = %d, want TextMessage (%d)", msgType, websocket.TextMessage)
+	}
+	if got := int(ojson.GetBytesNoCopy(errFrame, "status").Int()); got != http.StatusServiceUnavailable {
+		t.Fatalf("errFrame status = %d, want 503; frame=%s", got, errFrame)
+	}
+	if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
+		t.Fatalf("errFrame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
+	}
+	if got := ojson.GetBytesNoCopy(errFrame, "error.type").String(); got != "service_unavailable_error" {
+		t.Fatalf("errFrame error.type = %q, want service_unavailable_error; frame=%s", got, errFrame)
+	}
+	retryAfterStr := extractRetryAfterHeader(errFrame)
+	retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
+	if errConv != nil || retryAfterSec <= 0 || retryAfterSec > 30 {
+		t.Fatalf("errFrame Retry-After = %q, want earliest pool cooldown (~25s, not 347s); frame=%s", retryAfterStr, errFrame)
+	}
+	if got := strings.TrimSpace(ojson.GetBytesNoCopy(errFrame, "headers.retry-after-ms").String()); got != "" {
+		t.Fatalf("stale embedded retry-after-ms leaked into all-cooling 503 payload: %q; frame=%s", got, errFrame)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, extra, errClose := conn.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("expected CloseTryAgainLater (1013), got extra=%s err=%v", extra, errClose)
+	}
+}
+
+func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceReplays1012(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	streamErrCh := make(chan error, 1)
+	subscribedCh := make(chan string, 1)
+	turn2Created := make(chan struct{})
+	exec := &issue8789PinnedRaceExecutor{
+		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
+			provider:   "codex",
+			subscribed: subscribedCh,
+		},
+		turn2Created: turn2Created,
+		streamErrCh:  streamErrCh,
+	}
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 2,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(exec)
+
+	modelName := "codex-issue8789-pinned-stream-first-race"
+	for _, spec := range []struct {
+		id  string
+		key string
+	}{
+		{id: "auth-8789-sf-a", key: "key-a"},
+		{id: "auth-8789-sf-b", key: "key-b"},
+	} {
+		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:       spec.id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+			Attributes: map[string]string{
+				"api_key":    spec.key,
+				"websockets": "true",
+			},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: modelName}})
+		authID := spec.id
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	}
+
+	replayPaused := make(chan struct{})
+	releaseReplay := make(chan struct{})
+	disconnectDone := make(chan struct{})
+
+	beforeReplayHook := func() {
+		close(replayPaused)
+		<-releaseReplay
+	}
+	afterDisconnectHook := func() {
+		close(disconnectDone)
+	}
+	responsesWebsocketBeforeReplayCloseHook.Store(&beforeReplayHook)
+	responsesWebsocketAfterDisconnectSubscriberHook.Store(&afterDisconnectHook)
+	t.Cleanup(func() {
+		responsesWebsocketBeforeReplayCloseHook.Store(nil)
+		responsesWebsocketAfterDisconnectSubscriberHook.Store(nil)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Logf("close handshake response body: %v", errClose)
+			}
+		}()
+	}
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close downstream websocket: %v", errClose)
+		}
+	}()
+
+	var sessionID string
+	select {
+	case sessionID = <-subscribedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream disconnect subscription")
+	}
+
+	// Turn 1 completes on auth-8789-sf-a and pins the websocket session.
+	req1 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"turn 1"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req1)); errWrite != nil {
+		t.Fatalf("write turn 1: %v", errWrite)
+	}
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, frame, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("turn 1 read error: %v", errRead)
+		}
+		if ojson.GetBytesNoCopy(frame, "type").String() == "response.completed" {
+			break
+		}
+	}
+
+	// Turn 2 continues on the pinned credential and emits response.created before 502 overload.
+	req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-8789-pin-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn 2"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
+		t.Fatalf("write turn 2: %v", errWrite)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, createdFrame, errCreated := conn.ReadMessage()
+	if errCreated != nil {
+		t.Fatalf("turn 2 response.created read error: %v", errCreated)
+	}
+	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
+		t.Fatalf("turn 2 first frame = %q, want response.created", got)
+	}
+
+	overloadErr := issue8663StatusError{
+		status: http.StatusBadGateway,
+		msg:    issue8663OverloadBody,
+	}
+	// Deliver streamErrCh FIRST so forwardResponsesWebsocket returns and enters the
+	// window right before writer.closeForUpstreamError(replayErr).
+	streamErrCh <- overloadErr
+
+	select {
+	case <-replayPaused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for handler to reach replay close window")
+	}
+
+	// Fire disconnectCh while the handler is paused in that exact window and wait for
+	// the disconnect subscriber to finish before releasing the 1012 replay close.
+	exec.TriggerDisconnect(sessionID, overloadErr)
+	select {
+	case <-disconnectDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for disconnect subscriber to complete")
+	}
+	close(releaseReplay)
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, unexpectedFrame, errClose := conn.ReadMessage()
+	if errClose == nil {
+		t.Fatalf("expected 1012 replay close instead of disconnect error payload frame: %s", unexpectedFrame)
+	}
+	var closeErr *websocket.CloseError
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
+		t.Fatalf("expected CloseServiceRestart (1012) for stream-first pinned continuation failover, got err=%v", errClose)
+	}
+}
+
+func TestResponsesWebsocketAllCoolingOverloadDoesNotLeakPriorCallerErrorObject(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sensitiveCaller1OverloadBody = `{"error":{"message":"Overloaded on shard https://internal.example/trace?secret=caller1","type":"service_unavailable_error","code":"server_is_overloaded","param":"caller1_secret_param","request_id":"req_caller_1_private"},"headers":{"retry-after":"25","retry-after-ms":"25000"}}`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "25")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(sensitiveCaller1OverloadBody))
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 1,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+
+	modelName := "codex-issue8789-no-cross-caller-leak"
+	authID := "auth-8789-noleak-a"
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       authID,
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":    "key-a",
+			"base_url":   upstream.URL,
+			"websockets": "true",
+		},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelName}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	// Caller 1 hits the upstream 502 overload and puts the credential into cooldown.
+	conn1, resp1, errDial1 := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp1 != nil && resp1.Body != nil {
+		defer func() {
+			if errClose := resp1.Body.Close(); errClose != nil {
+				t.Logf("close caller1 handshake body: %v", errClose)
+			}
+		}()
+	}
+	if errDial1 != nil {
+		t.Fatalf("dial caller1 websocket: %v", errDial1)
+	}
+	defer func() {
+		if errClose := conn1.Close(); errClose != nil {
+			t.Logf("close caller1 websocket: %v", errClose)
+		}
+	}()
+	req1 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-c1","role":"user","content":"caller 1"}]}`, modelName)
+	if errWrite := conn1.WriteMessage(websocket.TextMessage, []byte(req1)); errWrite != nil {
+		t.Fatalf("write caller1 request: %v", errWrite)
+	}
+	_ = conn1.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, errRead1 := conn1.ReadMessage(); errRead1 != nil {
+		t.Fatalf("caller1 expected error frame, got %v", errRead1)
+	}
+
+	// Independent Caller 2 arrives while the pool is in all-cooling overload state.
+	conn2, resp2, errDial2 := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp2 != nil && resp2.Body != nil {
+		defer func() {
+			if errClose := resp2.Body.Close(); errClose != nil {
+				t.Logf("close caller2 handshake body: %v", errClose)
+			}
+		}()
+	}
+	if errDial2 != nil {
+		t.Fatalf("dial caller2 websocket: %v", errDial2)
+	}
+	defer func() {
+		if errClose := conn2.Close(); errClose != nil {
+			t.Logf("close caller2 websocket: %v", errClose)
+		}
+	}()
+	req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-c2","role":"user","content":"caller 2"}]}`, modelName)
+	if errWrite := conn2.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
+		t.Fatalf("write caller2 request: %v", errWrite)
+	}
+
+	_ = conn2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame2, errRead2 := conn2.ReadMessage()
+	if errRead2 != nil {
+		t.Fatalf("caller2 expected sanitized overload error frame, got %v", errRead2)
+	}
+	if got := int(ojson.GetBytesNoCopy(frame2, "status").Int()); got != http.StatusServiceUnavailable {
+		t.Fatalf("caller2 status = %d, want 503; frame=%s", got, frame2)
+	}
+	if got := ojson.GetBytesNoCopy(frame2, "error.code").String(); got != "server_is_overloaded" {
+		t.Fatalf("caller2 error.code = %q, want server_is_overloaded; frame=%s", got, frame2)
+	}
+	if got := ojson.GetBytesNoCopy(frame2, "error.type").String(); got != "service_unavailable_error" {
+		t.Fatalf("caller2 error.type = %q, want service_unavailable_error; frame=%s", got, frame2)
+	}
+	if got := ojson.GetBytesNoCopy(frame2, "error.message").String(); got != responsesWebsocketCanonicalOverloadMessage {
+		t.Fatalf("caller2 error.message = %q, want canonical %q; frame=%s", got, responsesWebsocketCanonicalOverloadMessage, frame2)
+	}
+	retryAfterStr := extractRetryAfterHeader(frame2)
+	retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
+	if errConv != nil || retryAfterSec <= 0 || retryAfterSec > 30 {
+		t.Fatalf("caller2 Retry-After = %q, want pool cooldown (~25s); frame=%s", retryAfterStr, frame2)
+	}
+	frameText := string(frame2)
+	for _, secret := range []string{"internal.example", "secret=caller1", "caller1_secret_param", "req_caller_1_private"} {
+		if strings.Contains(frameText, secret) {
+			t.Fatalf("caller2 frame leaked prior caller detail %q: %s", secret, frameText)
+		}
+	}
+
+	_ = conn2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, extra2, errClose2 := conn2.ReadMessage()
+	var closeErr2 *websocket.CloseError
+	if !errors.As(errClose2, &closeErr2) || closeErr2.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("caller2 expected CloseTryAgainLater (1013), got extra=%s err=%v", extra2, errClose2)
+	}
+	for _, secret := range []string{"internal.example", "secret=caller1", "caller1_secret_param", "req_caller_1_private"} {
+		if strings.Contains(closeErr2.Text, secret) {
+			t.Fatalf("caller2 close reason leaked prior caller detail %q: %q", secret, closeErr2.Text)
+		}
+	}
+}
+
+type issue8789StaticModelRouter struct {
+	targetProvider string
+	targetModel    string
+}
+
+func (*issue8789StaticModelRouter) HasModelRouters() bool { return true }
+
+func (r *issue8789StaticModelRouter) RouteModel(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+	return pluginapi.ModelRouteResponse{
+		Handled:     true,
+		TargetKind:  pluginapi.ModelRouteTargetProvider,
+		Target:      r.targetProvider,
+		TargetModel: r.targetModel,
+	}, true
+}
+
+type issue8789DisconnectFirstExecutor struct {
+	websocketUpstreamDisconnectExecutor
+	createdSent chan struct{}
+	streamHold  <-chan struct{}
+}
+
+func (e *issue8789DisconnectFirstExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	chunks := make(chan coreexecutor.StreamChunk, 2)
+	go func() {
+		defer close(chunks)
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte(`{"type":"response.created","response":{"id":"resp-8789-routed-1","status":"in_progress","output":[]}}`),
+		}
+		if e.createdSent != nil {
+			close(e.createdSent)
+		}
+		<-e.streamHold
+	}()
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func TestResponsesWebsocketDisconnectReconcilesRetryAfterUsingResolvedModelRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	subscribedCh := make(chan string, 1)
+	createdSent := make(chan struct{})
+	streamHold := make(chan struct{})
+	defer close(streamHold)
+
+	exec := &issue8789DisconnectFirstExecutor{
+		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
+			provider:   "codex",
+			subscribed: subscribedCh,
+		},
+		createdSent: createdSent,
+		streamHold:  streamHold,
+	}
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 2,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(exec)
+
+	routedModel := "codex-issue8789-routed-target"
+	for _, spec := range []struct {
+		id  string
+		key string
+	}{
+		{id: "auth-8789-route-a", key: "key-a"},
+		{id: "auth-8789-route-b", key: "key-b"},
+	} {
+		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:       spec.id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+			Attributes: map[string]string{
+				"api_key":    spec.key,
+				"websockets": "true",
+			},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: routedModel}})
+		authID := spec.id
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	}
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	base.SetModelRouterHost(&issue8789StaticModelRouter{
+		targetProvider: "codex",
+		targetModel:    routedModel,
+	})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Logf("close handshake response body: %v", errClose)
+			}
+		}()
+	}
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close downstream websocket: %v", errClose)
+		}
+	}()
+
+	var sessionID string
+	select {
+	case sessionID = <-subscribedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream disconnect subscription")
+	}
+
+	// Client sends virtual model "auto" which routes to routedModel on codex.
+	req := `{"type":"response.create","model":"auto","input":[{"type":"message","id":"msg-1","role":"user","content":"hello routed"}]}`
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req)); errWrite != nil {
+		t.Fatalf("write request: %v", errWrite)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, createdFrame, errCreated := conn.ReadMessage()
+	if errCreated != nil {
+		t.Fatalf("response.created read error: %v", errCreated)
+	}
+	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
+		t.Fatalf("first frame = %q, want response.created", got)
+	}
+
+	// Trigger disconnectCh directly while stream stays open so disconnectCh owns closure.
+	exec.TriggerDisconnect(sessionID, issue8663StatusError{
+		status: http.StatusBadGateway,
+		msg:    issue8663OverloadBody,
+	})
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, errFrame, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("expected overload JSON error frame, got %v", errRead)
+	}
+	if got := int(ojson.GetBytesNoCopy(errFrame, "status").Int()); got != http.StatusBadGateway {
+		t.Fatalf("errFrame status = %d, want 502; frame=%s", got, errFrame)
+	}
+	if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
+		t.Fatalf("errFrame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
+	}
+	if got := extractRetryAfterHeader(errFrame); got != "" {
+		t.Fatalf("disconnectCh leaked single-credential Retry-After=%q for routed model with healthy sibling; frame=%s", got, errFrame)
+	}
+	if got := strings.TrimSpace(ojson.GetBytesNoCopy(errFrame, "headers.retry-after-ms").String()); got != "" {
+		t.Fatalf("disconnectCh leaked retry-after-ms=%q for routed model with healthy sibling; frame=%s", got, errFrame)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, extra, errClose := conn.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("expected CloseTryAgainLater (1013), got extra=%s err=%v", extra, errClose)
+	}
+}
+
+type issue8789RewriteUAInterceptorHost struct {
+	handlers.PluginInterceptorHost
+	userAgent string
+}
+
+func (*issue8789RewriteUAInterceptorHost) HasRequestInterceptors() bool { return true }
+func (*issue8789RewriteUAInterceptorHost) HasStreamInterceptors() bool  { return false }
+
+func (h *issue8789RewriteUAInterceptorHost) InterceptRequestBeforeAuth(_ context.Context, req pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	headers := req.Headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	headers.Set("User-Agent", h.userAgent)
+	return pluginapi.RequestInterceptResponse{Headers: headers}
+}
+
+func (*issue8789RewriteUAInterceptorHost) InterceptRequestAfterAuth(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{}
+}
+
+func TestResponsesWebsocketDisconnectUsesPostBeforeAuthInterceptorHeadersForPoolEligibility(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	subscribedCh := make(chan string, 1)
+	createdSent := make(chan struct{})
+	streamHold := make(chan struct{})
+	defer close(streamHold)
+
+	exec := &issue8789DisconnectFirstExecutor{
+		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
+			provider:   "codex",
+			subscribed: subscribedCh,
+		},
+		createdSent: createdSent,
+		streamHold:  streamHold,
+	}
+
+	cfg := &config.Config{
+		RequestRetry:        0,
+		MaxRetryCredentials: 2,
+	}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+	manager.RegisterExecutor(exec)
+
+	modelName := "codex-issue8789-intercepted-ua-eligibility"
+	// auth-a serves the request; auth-b is a SIWC credential whose nested SIWC
+	// token is valid (healthy for non-Codex User-Agent) while its outer token is
+	// expired (ineligible/blocked once InterceptRequestBeforeAuth rewrites
+	// User-Agent to a Codex CLI identifier).
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       "auth-8789-ua-a",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":    "key-a",
+			"websockets": "true",
+		},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       "auth-8789-ua-b",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"websockets": "true",
+		},
+		Metadata: map[string]any{
+			"use_siwc":     true,
+			"access_token": "expired-outer-token",
+			"expired":      time.Now().Add(-1 * time.Hour).Format(time.RFC3339),
+			"siwc": map[string]any{
+				"access_token": "valid-siwc-token",
+				"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			},
+		},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	for _, authID := range []string{"auth-8789-ua-a", "auth-8789-ua-b"} {
+		id := authID
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: modelName}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	base.SetPluginHost(&issue8789RewriteUAInterceptorHost{userAgent: "codex_cli_rs/0.100.0"})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	dialHeaders := http.Header{}
+	dialHeaders.Set("User-Agent", "custom-client/1.0")
+	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, dialHeaders)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Logf("close handshake response body: %v", errClose)
+			}
+		}()
+	}
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close downstream websocket: %v", errClose)
+		}
+	}()
+
+	var sessionID string
+	select {
+	case sessionID = <-subscribedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream disconnect subscription")
+	}
+
+	req := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"hello intercepted ua"}]}`, modelName)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req)); errWrite != nil {
+		t.Fatalf("write request: %v", errWrite)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, createdFrame, errCreated := conn.ReadMessage()
+	if errCreated != nil {
+		t.Fatalf("response.created read error: %v", errCreated)
+	}
+	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
+		t.Fatalf("first frame = %q, want response.created", got)
+	}
+
+	exec.TriggerDisconnect(sessionID, issue8663StatusError{
+		status: http.StatusBadGateway,
+		msg:    issue8663OverloadBody,
+	})
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, errFrame, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("expected overload JSON error frame, got %v", errRead)
+	}
+	if got := int(ojson.GetBytesNoCopy(errFrame, "status").Int()); got != http.StatusBadGateway {
+		t.Fatalf("errFrame status = %d, want 502; frame=%s", got, errFrame)
+	}
+	// Because the pre-auth interceptor rewrote User-Agent to codex_cli_rs/0.100.0,
+	// auth-8789-ua-b's expired outer token makes it ineligible. Disconnect handling
+	// must therefore preserve Retry-After instead of suppressing it as if auth-b
+	// were healthy.
+	retryAfterStr := extractRetryAfterHeader(errFrame)
+	retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
+	if errConv != nil || retryAfterSec < 340 || retryAfterSec > 347 {
+		t.Fatalf("errFrame Retry-After = %q, want preserved ~347s because intercepted User-Agent makes SIWC sibling ineligible; frame=%s", retryAfterStr, errFrame)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, extra, errClose := conn.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("expected CloseTryAgainLater (1013), got extra=%s err=%v", extra, errClose)
 	}
 }

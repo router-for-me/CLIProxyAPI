@@ -4199,7 +4199,7 @@ func retryAfterFromError(err error) *time.Duration {
 	// expiry is not an invalid provider hint, so fall through to the wrapped
 	// error's own hint instead of surfacing the negative value.
 	switch rap.(type) {
-	case *poolCooldownTerminalError, *trustedRetryAfterError:
+	case *poolCooldownTerminalError, *poolRetryAfterError, *trustedRetryAfterError:
 		if inner := errors.Unwrap(err); inner != nil {
 			return retryAfterFromError(inner)
 		}
