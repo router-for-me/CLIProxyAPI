@@ -19,24 +19,34 @@ import (
 func TestClaudeExecutor_MainCacheTTL1hUpgradesNativeMainConversation(t *testing.T) {
 	const userID = `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"","session_id":"11111111-2222-4333-8444-555555555555"}`
 	payload := []byte(`{"model":"claude-opus-4-6","system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"metadata":{"user_id":` + fmt.Sprintf("%q", userID) + `}}`)
+	// A caller that chose 5m explicitly, with no 1h marker, stays on the 5m
+	// pool: dev keeps such requests off 1h (#8737), and the opt-in follows.
+	payload5m := []byte(`{"model":"claude-opus-4-6","system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"5m"}}]}],"metadata":{"user_id":` + fmt.Sprintf("%q", userID) + `}}`)
 
 	tests := []struct {
-		name     string
-		enabled  bool
-		oauth    bool
-		subagent bool
-		stream   bool
-		want1h   bool
+		name       string
+		enabled    bool
+		oauth      bool
+		subagent   bool
+		stream     bool
+		explicit5m bool
+		want1h     bool
 	}{
 		{name: "enabled main", enabled: true, oauth: true, want1h: true},
 		{name: "enabled main stream", enabled: true, oauth: true, stream: true, want1h: true},
 		{name: "disabled main", oauth: true},
 		{name: "enabled subagent", enabled: true, oauth: true, subagent: true},
 		{name: "enabled api key credential", enabled: true},
+		{name: "enabled main explicit 5m", enabled: true, oauth: true, explicit5m: true},
+		{name: "enabled main explicit 5m stream", enabled: true, oauth: true, stream: true, explicit5m: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			payload := payload
+			if tt.explicit5m {
+				payload = payload5m
+			}
 			var seenBody []byte
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				seenBody, _ = io.ReadAll(r.Body)
