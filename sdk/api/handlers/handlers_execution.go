@@ -64,6 +64,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errMsg
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	var providers []string
@@ -81,6 +84,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
+	}
+	if execOptions.UpstreamPath != "" {
+		reqMeta[coreexecutor.PluginUpstreamPathMetadataKey] = execOptions.UpstreamPath
 	}
 	addCallerScopeMetadata(reqMeta, execOptions.CallerScope)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
@@ -129,6 +135,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errGrant
 	}
 	if grant != nil {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+		}
 		if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin}); errMsg != nil {
 			lifecycle.completeError(ctx, errMsg)
 			return nil, nil, errMsg
@@ -139,6 +148,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	}
 	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	resp, err := h.AuthManager.Execute(ctx, providers, req, opts)
+	if execOptions.responseStatus != nil && resp.StatusCode != 0 {
+		*execOptions.responseStatus = resp.StatusCode
+	}
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
@@ -178,6 +190,9 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
+	}
+	if execOptions.UpstreamPath != "" {
+		reqMeta[coreexecutor.PluginUpstreamPathMetadataKey] = execOptions.UpstreamPath
 	}
 	addCallerScopeMetadata(reqMeta, execOptions.CallerScope)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
@@ -371,6 +386,9 @@ func (h *BaseAPIHandler) preparePluginExecutorRequest(ctx context.Context, entry
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
+	}
+	if execOptions.UpstreamPath != "" {
+		reqMeta[coreexecutor.PluginUpstreamPathMetadataKey] = execOptions.UpstreamPath
 	}
 	addCallerScopeMetadata(reqMeta, execOptions.CallerScope)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel

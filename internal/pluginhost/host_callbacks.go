@@ -431,9 +431,33 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 	if executor == nil {
 		return nil, fmt.Errorf("host model executor is unavailable")
 	}
+	// A callback ID names a request scope owned by one plugin instance. Refuse
+	// another plugins ID so a caller cannot borrow that requests context (and
+	// with it the data-plane upstream path declared for that route).
+	// One lookup, used both for the ownership check and as the execution
+	// context: re-resolving after the check would race with a concurrent open of
+	// the same callback ID.
+	var callbackCtx context.Context
+	if req.HostCallbackID != "" {
+		if stored, callbackPluginID, callbackInstance, exists := h.lookupCallbackContext(req.HostCallbackID); exists {
+			callerPluginID := hostCallbackPluginIDFromContext(ctx)
+			callerInstance := hostCallbackInstanceFromContext(ctx)
+			if callerPluginID != "" && callbackPluginID != "" && callerPluginID != callbackPluginID {
+				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin")
+			}
+			if callerInstance != nil && callbackInstance != nil && callerInstance != callbackInstance {
+				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin instance")
+			}
+			callbackCtx = stored
+		}
+	}
 	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
-	ctx = h.resolveCallbackContext(req.HostCallbackID, ctx)
-	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID))
+	if callbackCtx != nil {
+		ctx = callbackCtx
+	} else {
+		ctx = h.resolveCallbackContext(req.HostCallbackID, ctx)
+	}
+	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPluginContext(ctx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		return nil, modelExecutionError(errMsg)
 	}
@@ -462,6 +486,20 @@ func modelExecutionRequestFromPlugin(req pluginapi.HostModelExecutionRequest, sk
 		Path:                    strings.TrimSpace(req.Path),
 		CallerScope:             strings.TrimSpace(req.CallerScope),
 	}
+}
+
+// modelExecutionRequestFromPluginContext converts a plugin model execution
+// request and, when ctx belongs to a plugin data-plane request, attaches the
+// upstream path declared for the matched route. The declared route value is
+// authoritative: a per-call Path from the plugin cannot override it, so a
+// plugin can only forward to the target it registered. Path is still carried
+// for request-path consumers such as image endpoint detection.
+func modelExecutionRequestFromPluginContext(ctx context.Context, req pluginapi.HostModelExecutionRequest, skipPluginID string) handlers.ModelExecutionRequest {
+	out := modelExecutionRequestFromPlugin(req, skipPluginID)
+	if routeUpstream := dataPlaneUpstreamPathFromContext(ctx); routeUpstream != "" {
+		out.UpstreamPath = routeUpstream
+	}
+	return out
 }
 
 func validateHostModelProxy(raw string) error {

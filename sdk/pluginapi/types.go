@@ -177,6 +177,8 @@ type Capabilities struct {
 	CommandLinePlugin CommandLinePlugin
 	// ManagementAPI declares plugin-owned diagnostic Management API and resource routes.
 	ManagementAPI ManagementAPI
+	// DataPlaneAPI declares plugin-owned public data-plane routes.
+	DataPlaneAPI DataPlaneAPI
 	// QuotaProvider surfaces credential quota and billing information for management clients.
 	QuotaProvider QuotaProvider
 }
@@ -2015,6 +2017,79 @@ type ManagementResponse struct {
 	// On schema_version < 6, JSON response string values are HTML-escaped for legacy compatibility.
 	Body []byte
 }
+
+// DataPlaneAPI declares plugin-owned public data-plane routes.
+type DataPlaneAPI interface {
+	RegisterDataPlane(context.Context, DataPlaneRegistrationRequest) (DataPlaneRegistrationResponse, error)
+}
+
+// DataPlaneRegistrationRequest carries host context for public data-plane registration.
+type DataPlaneRegistrationRequest struct {
+	// Plugin is the metadata of the plugin being registered.
+	Plugin Metadata
+	// BasePath is the conventional public data-plane prefix. It is informational:
+	// routes may use any absolute path except the reserved management namespaces.
+	BasePath string
+}
+
+// DataPlaneRegistrationResponse lists plugin-owned public data-plane routes.
+type DataPlaneRegistrationResponse struct {
+	// Routes contains the exact data-plane routes to expose.
+	Routes []DataPlaneRoute
+}
+
+// DataPlaneRoute describes one plugin-owned public data-plane route.
+type DataPlaneRoute struct {
+	// Method is the HTTP method, for example GET or POST.
+	Method string
+	// Path is the exact path to expose.
+	Path string
+	// UpstreamPath is the optional backend target path (relative to the provider
+	// base URL) that requests for Path should be forwarded to, e.g. "/embeddings".
+	// When empty, core falls back to deriving it from Path by stripping a leading "/v1".
+	UpstreamPath string `json:"upstream_path,omitempty"`
+	// Handler processes matching data-plane requests.
+	Handler DataPlaneHandler `json:"-"`
+}
+
+// dataPlaneRouteWire is the JSON form of DataPlaneRoute. Both the snake_case and
+// the Go-style spelling of UpstreamPath are accepted: the registration payload
+// is hand-written by plugin authors, and a silently dropped target would make
+// the route forward to the wrong endpoint.
+type dataPlaneRouteWire struct {
+	Method         string `json:"Method"`
+	Path           string `json:"Path"`
+	UpstreamPath   string `json:"upstream_path"`
+	UpstreamPathGo string `json:"UpstreamPath"`
+}
+
+// UnmarshalJSON decodes a route declaration, accepting both UpstreamPath spellings.
+func (r *DataPlaneRoute) UnmarshalJSON(data []byte) error {
+	var wire dataPlaneRouteWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	r.Method = wire.Method
+	r.Path = wire.Path
+	r.UpstreamPath = wire.UpstreamPath
+	if r.UpstreamPath == "" {
+		r.UpstreamPath = wire.UpstreamPathGo
+	}
+	return nil
+}
+
+// DataPlaneHandler handles one plugin-owned public data-plane route.
+type DataPlaneHandler interface {
+	HandleDataPlane(context.Context, DataPlaneRequest) (DataPlaneResponse, error)
+}
+
+// DataPlaneRequest describes a public data-plane request.
+// It shares the Management API request transport contract.
+type DataPlaneRequest = ManagementRequest
+
+// DataPlaneResponse describes a public data-plane response.
+// It shares the Management API response transport contract.
+type DataPlaneResponse = ManagementResponse
 
 // UsageRecord describes request usage and billing metadata.
 type UsageRecord struct {

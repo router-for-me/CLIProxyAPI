@@ -126,6 +126,64 @@ func TestHostHTTPDoCallbackRestoresRegisteredRequestContext(t *testing.T) {
 	}
 }
 
+func TestHostHTTPDoIsCanceledWhenInboundRequestContextIsCanceled(t *testing.T) {
+	requestStarted := make(chan struct{})
+	requestCanceled := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(requestStarted)
+		select {
+		case <-r.Context().Done():
+			close(requestCanceled)
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	host := New()
+	inboundCtx, cancelInbound := context.WithCancel(context.Background())
+	callbackID, closeCallback := host.openCallbackContext(inboundCtx)
+	defer closeCallback()
+
+	rawRequest, errMarshal := json.Marshal(rpcHostHTTPRequest{
+		HostCallbackID: callbackID,
+		Method:         http.MethodGet,
+		URL:            server.URL,
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal request: %v", errMarshal)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, errCall := host.callFromPlugin(context.Background(), pluginabi.MethodHostHTTPDo, rawRequest)
+		done <- errCall
+	}()
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request did not start")
+	}
+
+	// Cancel only the inbound request context; the callback scope stays open
+	// until the plugin handler returns. An active host.http.do must follow the
+	// inbound request rather than outliving it.
+	cancelInbound()
+	select {
+	case <-requestCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inbound request cancellation did not cancel the host.http.do upstream request")
+	}
+	select {
+	case errCall := <-done:
+		if !errors.Is(errCall, context.Canceled) {
+			t.Fatalf("host.http.do error = %v, want context.Canceled", errCall)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("host.http.do did not return after inbound request cancellation")
+	}
+}
+
 func TestHostHTTPDoStreamCallbackReturnsBeforeUpstreamCompletes(t *testing.T) {
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1001,6 +1059,56 @@ func TestHostModelExecuteCallback(t *testing.T) {
 	}
 	if got.Alt != "raw" {
 		t.Fatalf("alt = %q, want raw", got.Alt)
+	}
+}
+
+func TestHostModelExecuteRejectsForeignCallbackScope(t *testing.T) {
+	host := New()
+	calls := 0
+	host.SetModelExecutor(&fakeHostModelExecutor{
+		executeModel: func(ctx context.Context, req handlers.ModelExecutionRequest) (handlers.ModelExecutionResponse, *interfaces.ErrorMessage) {
+			calls++
+			return handlers.ModelExecutionResponse{StatusCode: http.StatusOK, Body: []byte(`{}`)}, nil
+		},
+	})
+
+	ownerCtx := withHostCallbackPluginID(context.Background(), "plugin-a")
+	callbackID, closeScope := host.openCallbackContextForPlugin(ownerCtx, "plugin-a")
+	defer closeScope()
+	if callbackID == "" {
+		t.Fatal("callback ID is empty")
+	}
+
+	rawReq, errMarshal := json.Marshal(rpcHostModelExecutionRequest{
+		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
+			EntryProtocol: "openai",
+			ExitProtocol:  "openai",
+			Model:         "model-1",
+			Body:          []byte(`{"input":"x"}`),
+		},
+		HostCallbackID: callbackID,
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal request: %v", errMarshal)
+	}
+
+	foreignCtx := withHostCallbackPluginID(context.Background(), "plugin-b")
+	if _, errCall := host.callFromPlugin(foreignCtx, pluginabi.MethodHostModelExecute, rawReq); errCall == nil || !strings.Contains(errCall.Error(), "does not belong") {
+		t.Fatalf("foreign plugin call error = %v, want ownership rejection", errCall)
+	}
+	if calls != 0 {
+		t.Fatalf("executor calls = %d, want 0 for a foreign callback scope", calls)
+	}
+
+	rawResp, errOwner := host.callFromPlugin(ownerCtx, pluginabi.MethodHostModelExecute, rawReq)
+	if errOwner != nil {
+		t.Fatalf("owner call error = %v, want success", errOwner)
+	}
+	if _, errDecode := decodeRPCEnvelope[pluginapi.HostModelExecutionResponse](rawResp); errDecode != nil {
+		t.Fatalf("decode response: %v", errDecode)
+	}
+	if calls != 1 {
+		t.Fatalf("executor calls = %d, want 1 for the owning plugin", calls)
 	}
 }
 

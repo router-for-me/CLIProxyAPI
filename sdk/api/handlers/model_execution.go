@@ -28,9 +28,13 @@ type modelExecutionOptions struct {
 	AuthSelectionModel      string
 	ProxyURL                string
 	Path                    string
+	UpstreamPath            string
 	CallerScope             string
-	AllowSpeechModel        bool
-	homeLocalExecutor       *homeLocalExecution
+	// responseStatus receives the upstream HTTP status when the caller must
+	// forward it verbatim (plugin host model execution).
+	responseStatus    *int
+	AllowSpeechModel  bool
+	homeLocalExecutor *homeLocalExecution
 }
 
 // ProtocolExecutionRequest describes a route-level model execution request with explicit protocols.
@@ -64,7 +68,11 @@ type ModelExecutionRequest struct {
 	AuthID                  string
 	ProxyURL                string
 	Path                    string
-	CallerScope             string
+	// UpstreamPath is the backend target path resolved for a plugin data-plane
+	// request. When non-empty it is exposed to executors through
+	// coreexecutor.PluginUpstreamPathMetadataKey.
+	UpstreamPath string
+	CallerScope  string
 }
 
 // ModelExecutionResponse describes a non-streaming internal model execution response.
@@ -122,6 +130,7 @@ func (h *BaseAPIHandler) ExecuteModel(ctx context.Context, req ModelExecutionReq
 		ctx = WithPinnedAuthID(ctx, req.AuthID)
 	}
 	allowImageModel := isModelExecutionImageProtocol(req.EntryProtocol) || isModelExecutionImageProtocol(req.ExitProtocol)
+	var responseStatus int
 	body, headers, errMsg := h.executeWithAuthManagerFormats(ctx, req.EntryProtocol, req.ExitProtocol, req.Model, cloneBytes(req.Body), req.Alt, allowImageModel, modelExecutionOptions{
 		Headers:                 req.Headers,
 		Query:                   req.Query,
@@ -131,13 +140,19 @@ func (h *BaseAPIHandler) ExecuteModel(ctx context.Context, req ModelExecutionReq
 		ForcedProvider:          req.ForcedProvider,
 		ProxyURL:                strings.TrimSpace(req.ProxyURL),
 		Path:                    strings.TrimSpace(req.Path),
+		UpstreamPath:            strings.TrimSpace(req.UpstreamPath),
 		CallerScope:             strings.TrimSpace(req.CallerScope),
+		responseStatus:          &responseStatus,
 	})
 	if errMsg != nil {
 		return ModelExecutionResponse{}, errMsg
 	}
+	status := http.StatusOK
+	if responseStatus != 0 {
+		status = responseStatus
+	}
 	return ModelExecutionResponse{
-		StatusCode: http.StatusOK,
+		StatusCode: status,
 		Headers:    cloneHeader(headers),
 		Body:       cloneBytes(body),
 	}, nil
@@ -169,6 +184,7 @@ func (h *BaseAPIHandler) ExecuteModelStream(ctx context.Context, req ModelExecut
 		ForcedProvider:          req.ForcedProvider,
 		ProxyURL:                strings.TrimSpace(req.ProxyURL),
 		Path:                    strings.TrimSpace(req.Path),
+		UpstreamPath:            strings.TrimSpace(req.UpstreamPath),
 		CallerScope:             strings.TrimSpace(req.CallerScope),
 	})
 	chunks, errMsg := prepareModelExecutionStream(ctx, dataChan, errChan)
