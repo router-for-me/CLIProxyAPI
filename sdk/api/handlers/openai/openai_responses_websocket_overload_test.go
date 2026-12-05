@@ -2055,3 +2055,283 @@ func TestResponsesWebsocketDisconnectUsesPostBeforeAuthInterceptorHeadersForPool
 		t.Fatalf("expected CloseTryAgainLater (1013), got extra=%s err=%v", extra, errClose)
 	}
 }
+
+const issue8837NestedOverloadBody = `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"344","retry-after-ms":"344000"}},"sequence_number":3}`
+
+type issue8837SafeHeaderStatusError struct {
+	status      int
+	msg         string
+	safeHeaders http.Header
+}
+
+func (e issue8837SafeHeaderStatusError) Error() string {
+	return e.msg
+}
+
+func (e issue8837SafeHeaderStatusError) StatusCode() int {
+	return e.status
+}
+
+func (e issue8837SafeHeaderStatusError) SafeResponseHeaders() http.Header {
+	return e.safeHeaders.Clone()
+}
+
+func TestBuildResponsesWebsocketErrorPayloadDropsNestedRetryAfterWhenSiblingReady(t *testing.T) {
+	const modelName = "codex-issue8837-sibling-ready"
+	ctx := context.Background()
+
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(&config.Config{}))
+	for _, id := range []string{"auth-8837-a", "auth-8837-b"} {
+		if _, errRegister := manager.Register(ctx, &coreauth.Auth{
+			ID:       id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+		}); errRegister != nil {
+			t.Fatalf("Register(%s) error = %v", id, errRegister)
+		}
+		authID := id
+		registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelName}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	}
+
+	upstreamErr := issue8663StatusError{
+		status: http.StatusBadGateway,
+		msg:    issue8837NestedOverloadBody,
+	}
+	annotated := manager.AnnotateMidStreamOverloadRetryAfter(ctx, []string{"codex"}, modelName, coreexecutor.Options{}, "auth-8837-a", upstreamErr)
+	if !coreauth.HasTrustedRetryDeadline(annotated) {
+		t.Fatalf("expected HasTrustedRetryDeadline(annotated) = true when sibling credential is ready; got %T", annotated)
+	}
+
+	payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+		StatusCode: http.StatusBadGateway,
+		Error:      annotated,
+	})
+	if errBuild != nil {
+		t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+	}
+
+	if got := extractRetryAfterHeader(payload); got != "" {
+		t.Fatalf("top-level Retry-After = %q, want empty; payload=%s", got, payload)
+	}
+	if ojson.GetBytesNoCopy(payload, "headers").Exists() {
+		t.Fatalf("top-level headers should be omitted when sibling is ready; payload=%s", payload)
+	}
+	if ojson.GetBytesNoCopy(payload, "error.headers").Exists() {
+		t.Fatalf("nested error.headers leaked stale retry-after when sibling is ready; payload=%s", payload)
+	}
+	if got := ojson.GetBytesNoCopy(payload, "error.code").String(); got != "server_is_overloaded" {
+		t.Fatalf("error.code = %q, want server_is_overloaded; payload=%s", got, payload)
+	}
+	if got := ojson.GetBytesNoCopy(payload, "error.type").String(); got != "service_unavailable_error" {
+		t.Fatalf("error.type = %q, want service_unavailable_error; payload=%s", got, payload)
+	}
+}
+
+func TestBuildResponsesWebsocketErrorPayloadReplacesNestedRetryAfterWhenAllCooling(t *testing.T) {
+	const modelName = "codex-issue8837-all-cooling"
+	ctx := context.Background()
+
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(&config.Config{}))
+	for _, id := range []string{"auth-8837-cool-a", "auth-8837-cool-b"} {
+		if _, errRegister := manager.Register(ctx, &coreauth.Auth{
+			ID:       id,
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+		}); errRegister != nil {
+			t.Fatalf("Register(%s) error = %v", id, errRegister)
+		}
+		authID := id
+		registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelName}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	}
+
+	siblingCooldown := 15 * time.Second
+	manager.MarkResult(ctx, coreauth.Result{
+		AuthID:     "auth-8837-cool-b",
+		Provider:   "codex",
+		Model:      modelName,
+		Success:    false,
+		RetryAfter: &siblingCooldown,
+		Error: &coreauth.Error{
+			HTTPStatus: http.StatusBadGateway,
+			Message:    issue8837NestedOverloadBody,
+		},
+	})
+
+	upstreamErr := issue8663StatusError{
+		status: http.StatusBadGateway,
+		msg:    issue8837NestedOverloadBody,
+	}
+	annotated := manager.AnnotateMidStreamOverloadRetryAfter(ctx, []string{"codex"}, modelName, coreexecutor.Options{}, "auth-8837-cool-a", upstreamErr)
+	if !coreauth.HasTrustedRetryDeadline(annotated) {
+		t.Fatalf("expected HasTrustedRetryDeadline(annotated) = true when all credentials are cooling; got %T", annotated)
+	}
+
+	payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+		StatusCode: http.StatusBadGateway,
+		Error:      annotated,
+	})
+	if errBuild != nil {
+		t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+	}
+
+	topRetry := extractRetryAfterHeader(payload)
+	topSec, errConv := strconv.Atoi(topRetry)
+	if errConv != nil || topSec < 1 || topSec > 20 {
+		t.Fatalf("top-level Retry-After = %q, want pool earliest recovery (1..20s); payload=%s", topRetry, payload)
+	}
+	nestedRetry := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "error.headers.retry-after").String())
+	if nestedRetry != topRetry {
+		t.Fatalf("nested error.headers.retry-after = %q, want match top-level %q; payload=%s", nestedRetry, topRetry, payload)
+	}
+	if ojson.GetBytesNoCopy(payload, "error.headers.retry-after-ms").Exists() {
+		t.Fatalf("stale nested error.headers.retry-after-ms should be removed when trusted headers only supply Retry-After; payload=%s", payload)
+	}
+}
+
+func TestBuildResponsesWebsocketErrorPayloadNestedRetryAfterEdgeCases(t *testing.T) {
+	t.Run("preserves sibling non-retry headers and clears mixed-case retry headers when suppressed", func(t *testing.T) {
+		const modelName = "codex-issue8837-preserve-other-headers"
+		ctx := context.Background()
+
+		manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+		manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(&config.Config{}))
+		for _, id := range []string{"auth-8837-edge-a", "auth-8837-edge-b"} {
+			if _, errRegister := manager.Register(ctx, &coreauth.Auth{
+				ID:       id,
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+			}); errRegister != nil {
+				t.Fatalf("Register(%s) error = %v", id, errRegister)
+			}
+			authID := id
+			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelName}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+		}
+
+		body := `{"error":{"message":"Overloaded","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"Retry-After":"344","RETRY-AFTER-MS":"344000","x-request-id":"req-8837"}}}`
+		annotated := manager.AnnotateMidStreamOverloadRetryAfter(ctx, []string{"codex"}, modelName, coreexecutor.Options{}, "auth-8837-edge-a", issue8663StatusError{
+			status: http.StatusBadGateway,
+			msg:    body,
+		})
+		payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+			StatusCode: http.StatusBadGateway,
+			Error:      annotated,
+		})
+		if errBuild != nil {
+			t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+		}
+		for _, path := range []string{"error.headers.Retry-After", "error.headers.retry-after", "error.headers.RETRY-AFTER-MS", "error.headers.retry-after-ms"} {
+			if ojson.GetBytesNoCopy(payload, path).Exists() {
+				t.Fatalf("%s should be removed; payload=%s", path, payload)
+			}
+		}
+		if got := ojson.GetBytesNoCopy(payload, "error.headers.x-request-id").String(); got != "req-8837" {
+			t.Fatalf("error.headers.x-request-id = %q, want req-8837; payload=%s", got, payload)
+		}
+	})
+
+	t.Run("replaces mixed-case nested retry headers with trusted Retry-After and drops stale ms hint", func(t *testing.T) {
+		body := `{"error":{"message":"Overloaded","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"Retry-After":"344","RETRY-AFTER-MS":"344000","x-request-id":"req-8837"}}}`
+		payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+			StatusCode: http.StatusBadGateway,
+			Error: issue8837SafeHeaderStatusError{
+				status:      http.StatusBadGateway,
+				msg:         body,
+				safeHeaders: http.Header{"Retry-After": {"12"}},
+			},
+		})
+		if errBuild != nil {
+			t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+		}
+		if got := ojson.GetBytesNoCopy(payload, "error.headers.retry-after").String(); got != "12" {
+			t.Fatalf("error.headers.retry-after = %q, want 12; payload=%s", got, payload)
+		}
+		for _, path := range []string{"error.headers.Retry-After", "error.headers.RETRY-AFTER-MS", "error.headers.retry-after-ms"} {
+			if ojson.GetBytesNoCopy(payload, path).Exists() {
+				t.Fatalf("stale nested header %s should not survive; payload=%s", path, payload)
+			}
+		}
+		if got := ojson.GetBytesNoCopy(payload, "error.headers.x-request-id").String(); got != "req-8837" {
+			t.Fatalf("error.headers.x-request-id = %q, want req-8837; payload=%s", got, payload)
+		}
+	})
+
+	t.Run("reconciles promoted response.error.headers when sibling is ready", func(t *testing.T) {
+		const modelName = "codex-issue8837-response-error-headers"
+		ctx := context.Background()
+
+		manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+		manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(&config.Config{}))
+		for _, id := range []string{"auth-8837-resp-a", "auth-8837-resp-b"} {
+			if _, errRegister := manager.Register(ctx, &coreauth.Auth{
+				ID:       id,
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+			}); errRegister != nil {
+				t.Fatalf("Register(%s) error = %v", id, errRegister)
+			}
+			authID := id
+			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelName}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+		}
+
+		body := `{"type":"response.failed","response":{"error":{"message":"Overloaded","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"344","retry-after-ms":"344000"}}}}`
+		annotated := manager.AnnotateMidStreamOverloadRetryAfter(ctx, []string{"codex"}, modelName, coreexecutor.Options{}, "auth-8837-resp-a", issue8663StatusError{
+			status: http.StatusBadGateway,
+			msg:    body,
+		})
+		payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+			StatusCode: http.StatusBadGateway,
+			Error:      annotated,
+		})
+		if errBuild != nil {
+			t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+		}
+		if ojson.GetBytesNoCopy(payload, "error.headers").Exists() {
+			t.Fatalf("promoted response.error.headers should be removed when sibling is ready; payload=%s", payload)
+		}
+	})
+
+	t.Run("does not fabricate error.headers when upstream error object has no headers", func(t *testing.T) {
+		payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+			StatusCode: http.StatusServiceUnavailable,
+			Error: issue8837SafeHeaderStatusError{
+				status:      http.StatusServiceUnavailable,
+				msg:         issue8663OverloadBodyWithoutHeaders,
+				safeHeaders: http.Header{"Retry-After": {"18"}},
+			},
+		})
+		if errBuild != nil {
+			t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+		}
+		if got := extractRetryAfterHeader(payload); got != "18" {
+			t.Fatalf("top-level Retry-After = %q, want 18; payload=%s", got, payload)
+		}
+		if ojson.GetBytesNoCopy(payload, "error.headers").Exists() {
+			t.Fatalf("error.headers should not be created when absent from upstream error object; payload=%s", payload)
+		}
+	})
+
+	t.Run("leaves untrusted nested error.headers intact", func(t *testing.T) {
+		payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
+			StatusCode: http.StatusBadGateway,
+			Error: issue8663StatusError{
+				status: http.StatusBadGateway,
+				msg:    issue8837NestedOverloadBody,
+			},
+		})
+		if errBuild != nil {
+			t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
+		}
+		if got := ojson.GetBytesNoCopy(payload, "error.headers.retry-after").String(); got != "344" {
+			t.Fatalf("untrusted error.headers.retry-after = %q, want 344; payload=%s", got, payload)
+		}
+		if got := ojson.GetBytesNoCopy(payload, "error.headers.retry-after-ms").String(); got != "344000" {
+			t.Fatalf("untrusted error.headers.retry-after-ms = %q, want 344000; payload=%s", got, payload)
+		}
+	})
+}

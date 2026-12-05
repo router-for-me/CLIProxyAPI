@@ -87,8 +87,8 @@ func (g *CopilotGrokResponses) reasoningKey(item ojson.Result) uuid.UUID {
 
 func (g *CopilotGrokResponses) restoreReasoning(doc *ojson.Doc, path string, item ojson.Result) {
 	if key := g.reasoningKey(item); key != uuid.Nil {
-		if entry, ok := g.turns.responses.Get(key); ok && !entry.ambiguous.Load() {
-			_ = doc.SetRaw(path, entry.output)
+		if output := g.turns.lookupReplay(responsesReplay, key).Output; output != "" {
+			_ = doc.SetRaw(path, output)
 			return
 		}
 	}
@@ -106,16 +106,7 @@ func (g *CopilotGrokResponses) rememberReasoning(item ojson.Result) {
 	if (key == uuid.Nil && early == uuid.Nil) || len(item.Raw) > copilotReplayLimit {
 		return
 	}
-	entry := &copilotResponsesEntry{output: strings.Clone(item.Raw)}
-	for _, alias := range []uuid.UUID{key, early} {
-		if alias == uuid.Nil {
-			continue
-		}
-		old := g.turns.responses.GetOrAdd(alias, func() *copilotResponsesEntry { return entry })
-		if old.output != entry.output {
-			old.ambiguous.Store(true)
-		}
-	}
+	g.turns.rememberReplay(responsesReplay, copilotReplayEntry{Output: strings.Clone(item.Raw)}, key, early)
 }
 
 // RestoreStream restores one upstream event before downstream translation. An

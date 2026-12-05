@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -1293,4 +1295,224 @@ func TestHandlerPluginExecutorStreamNilContextDoesNotPanic(t *testing.T) {
 			t.Fatalf("unexpected stream error: %+v", errMsg)
 		}
 	}
+}
+
+func TestHandlerDirectPluginExecutorPropagatesUsageMeasurementsNonStreamAndStream(t *testing.T) {
+	targetPluginID := "workbuddy-direct"
+	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
+	registerUsagePluginForTest(t, "test-handler-plugin-executor-measurements", plugin)
+
+	credit := 0.01
+	zero := 0.0
+	mockHost := &mockPluginUsageHost{
+		execFunc: func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+			helps.ObservePluginUsageMeasurements(ctx, targetPluginID, []pluginapi.UsageMeasurement{
+				{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+				{Name: "zero_check", Value: &zero},
+			})
+			return coreexecutor.Response{
+				Payload: []byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[],"usage":{"credit":0.01}}`),
+			}, nil
+		},
+		streamFunc: func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 3)
+			go func() {
+				defer close(chunks)
+				chunks <- coreexecutor.StreamChunk{
+					Payload: []byte("data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+				}
+				chunks <- coreexecutor.StreamChunk{
+					Payload: []byte("data: {\"id\":\"chatcmpl-2\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n"),
+				}
+				chunks <- coreexecutor.StreamChunk{
+					Payload: []byte("data: [DONE]\n\n"),
+				}
+				helps.ObservePluginUsageMeasurements(ctx, targetPluginID, []pluginapi.UsageMeasurement{
+					{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+				})
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	mockHost.hasRouters = true
+	mockHost.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{
+			Handled:    true,
+			TargetKind: pluginapi.ModelRouteTargetExecutor,
+			Target:     targetPluginID,
+		}, true
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(mockHost)
+
+	if _, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai", "wb-model", []byte(`{"model":"wb-model"}`), ""); errMsg != nil {
+		t.Fatalf("ExecuteWithAuthManager() error = %+v", errMsg)
+	}
+	nonStreamRec := plugin.waitRecord(t)
+	nonStreamMeasurements := nonStreamRec.Detail.MeasurementSlice()
+	if len(nonStreamMeasurements) != 2 {
+		t.Fatalf("non-stream measurements = %+v, want 2", nonStreamMeasurements)
+	}
+	if nonStreamMeasurements[0].Name != "workbuddy-direct:workbuddy.credits" || *nonStreamMeasurements[0].Value != 0.01 {
+		t.Fatalf("non-stream measurement[0] = %+v", nonStreamMeasurements[0])
+	}
+	if nonStreamMeasurements[1].Name != "workbuddy-direct:zero_check" || nonStreamMeasurements[1].Value == nil || *nonStreamMeasurements[1].Value != 0 {
+		t.Fatalf("non-stream measurement[1] = %+v, want explicit 0", nonStreamMeasurements[1])
+	}
+
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai", "wb-model", []byte(`{"model":"wb-model","stream":true}`), "")
+	for range dataChan {
+	}
+	for errMsg := range errChan {
+		if errMsg != nil {
+			t.Fatalf("unexpected stream error: %+v", errMsg)
+		}
+	}
+	streamRec := plugin.waitRecord(t)
+	if streamRec.Detail.InputTokens != 7 || streamRec.Detail.OutputTokens != 3 || streamRec.Detail.TotalTokens != 10 {
+		t.Fatalf("stream tokens = %+v, want 7/3/10", streamRec.Detail)
+	}
+	streamMeasurements := streamRec.Detail.MeasurementSlice()
+	if len(streamMeasurements) != 1 || streamMeasurements[0].Name != "workbuddy-direct:workbuddy.credits" || *streamMeasurements[0].Value != 0.01 {
+		t.Fatalf("stream measurements = %+v, want workbuddy-direct:workbuddy.credits=0.01", streamMeasurements)
+	}
+}
+
+func TestHandlerDirectPluginExecutorStreamCloseMeasurementsSurvivePostTerminalCancel(t *testing.T) {
+	targetPluginID := "workbuddy-direct-pt"
+	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
+	registerUsagePluginForTest(t, "test-handler-direct-plugin-post-terminal-measurements", plugin)
+
+	credit := 0.01
+	terminalRead := make(chan struct{})
+	closeAcked := make(chan struct{})
+
+	mockHost := &mockPluginUsageHost{
+		streamFunc: func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 3)
+			chunks <- coreexecutor.StreamChunk{
+				Payload: []byte("data: {\"id\":\"chatcmpl-pt\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"),
+			}
+			chunks <- coreexecutor.StreamChunk{
+				Payload: []byte("data: {\"id\":\"chatcmpl-pt\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n"),
+			}
+			chunks <- coreexecutor.StreamChunk{
+				Payload: []byte("data: {\"id\":\"chatcmpl-pt\",\"choices\":[{\"delta\":{\"content\":\"unread\"}}]}\n\n"),
+			}
+			go func() {
+				defer close(chunks)
+				<-terminalRead
+				// Simulate streamBridge recording close measurements into execCtx before acking close.
+				helps.ObservePluginUsageMeasurements(ctx, targetPluginID, []pluginapi.UsageMeasurement{
+					{Name: "credits", Value: &credit, Unit: "credits"},
+				})
+				close(closeAcked)
+				<-ctx.Done()
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	mockHost.hasRouters = true
+	mockHost.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{
+			Handled:    true,
+			TargetKind: pluginapi.ModelRouteTargetExecutor,
+			Target:     targetPluginID,
+		}, true
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(mockHost)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(ctx, "openai", "wb-model", []byte(`{"model":"wb-model","stream":true}`), "")
+
+	// Reading both the terminal chunk and second chunk guarantees terminalDelivered is set
+	// before cancellation while leaving the third chunk unread.
+	for i := 0; i < 2; i++ {
+		select {
+		case _, ok := <-dataChan:
+			if !ok {
+				t.Fatalf("dataChan closed early at chunk %d", i)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for dataChan chunk %d", i)
+		}
+	}
+
+	close(terminalRead)
+	select {
+	case <-closeAcked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for simulated stream close ack")
+	}
+	cancel()
+	for range dataChan {
+	}
+	for errMsg := range errChan {
+		if errMsg != nil {
+			t.Fatalf("unexpected errChan error: %+v", errMsg)
+		}
+	}
+
+	rec := plugin.waitRecord(t)
+	if rec.Failed {
+		t.Fatalf("rec.Failed = true, want false after post-terminal disconnect")
+	}
+	got := rec.Detail.MeasurementSlice()
+	if len(got) != 1 || got[0].Name != "workbuddy-direct-pt:credits" || got[0].Value == nil || *got[0].Value != 0.01 || got[0].Unit != "credits" {
+		t.Fatalf("stream measurements = %+v, want workbuddy-direct-pt:credits=0.01 credits", got)
+	}
+}
+
+func TestHandlerDirectPluginExecutorStreamSetupFailurePreservesAcceptedMeasurements(t *testing.T) {
+	targetPluginID := "workbuddy-direct-setup-fail"
+	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
+	registerUsagePluginForTest(t, "test-handler-direct-plugin-setup-fail-measurements", plugin)
+
+	credit := 0.01
+	mockHost := &mockPluginUsageHost{
+		streamFunc: func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			helps.ObservePluginUsageMeasurements(ctx, targetPluginID, []pluginapi.UsageMeasurement{
+				{Name: "credits", Value: &credit, Unit: "credits"},
+			})
+			return nil, errors.New("stream setup failed after charge")
+		},
+	}
+	mockHost.hasRouters = true
+	mockHost.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{
+			Handled:    true,
+			TargetKind: pluginapi.ModelRouteTargetExecutor,
+			Target:     targetPluginID,
+		}, true
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(mockHost)
+
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai", "wb-model", []byte(`{"model":"wb-model","stream":true}`), "")
+	if dataChan != nil {
+		for range dataChan {
+		}
+	}
+	var gotErr *interfaces.ErrorMessage
+	for errMsg := range errChan {
+		gotErr = errMsg
+	}
+	if gotErr == nil {
+		t.Fatal("expected error from ExecuteStreamWithAuthManager")
+	}
+
+	rec := plugin.waitRecord(t)
+	if !rec.Failed {
+		t.Fatal("rec.Failed = false, want true")
+	}
+	got := rec.Detail.MeasurementSlice()
+	if len(got) != 1 || got[0].Name != "workbuddy-direct-setup-fail:credits" || *got[0].Value != 0.01 {
+		t.Fatalf("failed setup measurements = %+v, want workbuddy-direct-setup-fail:credits=0.01", got)
+	}
+	plugin.assertNoRecord(t)
 }

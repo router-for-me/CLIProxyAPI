@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
@@ -62,6 +63,23 @@ func (e *refreshHTTPError) Error() string {
 
 func (e *refreshHTTPError) Retryable() bool {
 	return e != nil && e.retryable
+}
+
+func (e *refreshHTTPError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.status
+}
+
+func (e *refreshHTTPError) ErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	if e.status == http.StatusBadRequest && cliproxyauth.IsClaudeAccountOnHoldOAuthBody(e.message) {
+		return cliproxyauth.ClaudeAccountOnHoldErrorCode
+	}
+	return ""
 }
 
 func resetClaudeRefreshState() {

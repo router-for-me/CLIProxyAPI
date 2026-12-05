@@ -160,9 +160,10 @@ func (e *AntigravityExecutor) matchesAnyRequestScopedErrorRule(ctx context.Conte
 }
 
 // A mismatched HTTP status must not erase a structured denial. Status-sensitive
-// deactivation and appeal handling occur separately.
-func parseAntigravityPolicyErrorForStatus(_ int, body []byte) (string, bool, bool) {
-	return helps.ParseAntigravityPolicyError(body)
+// deactivation and appeal handling occur separately, while refreshable
+// ACCESS_TOKEN_EXPIRED on HTTP 401 is excluded as non-terminal.
+func parseAntigravityPolicyErrorForStatus(statusCode int, body []byte) (string, bool, bool) {
+	return helps.ParseAntigravityPolicyErrorForStatus(statusCode, body)
 }
 
 func antigravityReadErrorRetryBlocked(statusCode int, headers http.Header, partialBody []byte) bool {
@@ -174,7 +175,7 @@ func antigravityReadErrorRetryBlocked(statusCode int, headers http.Header, parti
 		return true
 	}
 	if isNon2xx {
-		if _, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(partialBody); credentialTerminal || requestTerminal {
+		if _, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, partialBody); credentialTerminal || requestTerminal {
 			return true
 		}
 	}
@@ -186,12 +187,16 @@ func antigravityReadErrorRetryBlocked(statusCode int, headers http.Header, parti
 
 func hasAntigravityModelCapacityExhausted(body []byte) bool {
 	unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
+	for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
 		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
 		if !details.IsArray() {
 			continue
 		}
 		for _, detail := range details.Array() {
+			detailType := strings.TrimSpace(detail.Get("@type").String())
+			if detailType != "" && detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
+				continue
+			}
 			if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), "MODEL_CAPACITY_EXHAUSTED") {
 				return true
 			}
@@ -236,7 +241,7 @@ func classifyAntigravity429ErrorInfoReason(reason string) (retryable bool, nonCa
 }
 
 func scanAntigravityErrorInfoDetails(payload []byte) (hasRetryable bool, hasNonCapacity bool) {
-	for _, detailsPath := range []string{"error.details", "response.error.details"} {
+	for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
 		details := ojson.GetBytesNoCopy(payload, detailsPath)
 		if !details.IsArray() {
 			continue
@@ -501,6 +506,9 @@ func classifyPartialAntigravity429ErrorInfo(payload []byte) (hasRetryable bool, 
 			}
 		}
 	}
+	if detailsPos, okDetails := findPartialJSONObjectField(trimmed, 0, "details"); okDetails && detailsPos < len(trimmed) && trimmed[detailsPos] == '[' {
+		detailStarts = append(detailStarts, detailsPos)
+	}
 	for _, detailsPos := range detailStarts {
 		pos := detailsPos + 1
 		for pos < len(trimmed) {
@@ -561,7 +569,7 @@ func antigravityContinuationReadErrorRetryBlocked(statusCode int, headers http.H
 		return true
 	}
 	if isNon2xx {
-		if _, credentialTerminal, requestTerminal := helps.ParseAntigravityPolicyError(partialBody); credentialTerminal || requestTerminal {
+		if _, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, partialBody); credentialTerminal || requestTerminal {
 			return true
 		}
 	}
@@ -2084,8 +2092,8 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 	defer cancelToken()
 	aicodeToken, errMint := e.ensureAICodeAccessTokenWithFlags(tokenCtx, auth, selection.AICodeExperimentFlags)
 	if errMint != nil {
-		if errors.Is(errMint, errAICodeScopeMissing) {
-			return nil, "", "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errMint
+		if errors.Is(errMint, errAICodeScopeMissing) || isAntigravityAICodeScopeMissingError(errMint) {
+			return nil, "", "", sdkAuth.AntigravityProbeStatusScopeInsufficient, errAICodeScopeMissing
 		}
 		if _, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](errMint); terminal {
 			return nil, "", "", sdkAuth.AntigravityProbeStatusAuthError, errMint
@@ -2099,7 +2107,7 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 
 	aicodeBaseURL, _ := resolveAntigravityAICodeBaseURLWithPreprod(auth, usePreprod)
 	projectID := antigravityProjectIDFromAuth(auth)
-	quotaProject := helps.AntigravityAICodeQuotaProject(auth, nil, projectID)
+	quotaProject := helps.AntigravityAICodeQuotaProject(auth, projectID)
 	userTier := resolveAntigravityUserTierWithSelection(auth, selection)
 
 	quotaClient, cleanupQuotaClient := newAntigravityAICodeCreditsProbeHTTPClient(probeCtx, e.cfg, auth)
@@ -2151,7 +2159,7 @@ func (e *AntigravityExecutor) shadowProbeAntigravityCreditsViaAICode(
 		if status == sdkAuth.AntigravityProbeStatusForbidden {
 			var httpErr *antigravity.HTTPStatusError
 			if errors.As(errFetch, &httpErr) {
-				if violation := parseAntigravityTOSViolation(httpErr.Body); violation != nil {
+				if violation := parseAntigravityTOSViolationForStatus(httpErr.StatusCode(), httpErr.Body); violation != nil {
 					log.WithFields(log.Fields{
 						"auth_id": antigravityAuthID(auth),
 						"probe":   helps.AntigravityAICodeFlagDarkLaunchQuotaStatus,
@@ -2289,7 +2297,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceViaAICode(
 		switch status {
 		case sdkAuth.AntigravityProbeStatusForbidden:
 			var httpErr *antigravity.HTTPStatusError
-			if errors.As(errFetch, &httpErr) && parseAntigravityTOSViolation(httpErr.Body) != nil {
+			if errors.As(errFetch, &httpErr) && parseAntigravityTOSViolationForStatus(httpErr.StatusCode(), httpErr.Body) != nil {
 				runIfCurrentTask(func() {
 					e.applyAntigravityTOSState(e.cfg, auth, httpErr.Body)
 				})
@@ -2592,7 +2600,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	}
 	if rpcErr, hasErr := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasErr {
 		httpCode := antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
-		if httpCode == http.StatusForbidden && parseAntigravityTOSViolation(bodyBytes) != nil {
+		if parseAntigravityTOSViolationForStatus(httpCode, bodyBytes) != nil {
 			loadRunIfCurrent(func() {
 				e.applyAntigravityTOSState(e.cfg, auth, bodyBytes)
 			})

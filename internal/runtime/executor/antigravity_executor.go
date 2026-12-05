@@ -496,15 +496,11 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 	// The refresh token is preferred over the access token because it stays stable
 	// across access-token rotation. Refresh requests also run before any access token
 	// exists, so this keeps their connection in the same credential pool.
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, key)); refresh != "" {
-			return antigravityCredentialScope("refresh:", refresh)
-		}
+	if refresh := helps.AuthMetadataRefreshToken(auth.Metadata); refresh != "" {
+		return antigravityCredentialScope("refresh:", refresh)
 	}
-	for _, key := range []string{"access_token", "accessToken"} {
-		if access := strings.TrimSpace(metaStringValue(auth.Metadata, key)); access != "" {
-			return antigravityCredentialScope("token:", access)
-		}
+	if access := helps.AuthMetadataAccessToken(auth.Metadata); access != "" {
+		return antigravityCredentialScope("token:", access)
 	}
 	return ""
 }
@@ -639,7 +635,11 @@ func recordAntigravityResponseThoughtSignatures(ctx context.Context, auth *clipr
 }
 
 func validateAntigravityRequestSignatureOwnership(ctx context.Context, doc *ojson.Doc) error {
-	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+	return validateAntigravityRequestSignatureOwnershipForModel(ctx, doc, "")
+}
+
+func validateAntigravityRequestSignatureOwnershipForModel(ctx context.Context, doc *ojson.Doc, modelName string) error {
+	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, modelName) {
 		if errContext := ctx.Err(); errContext != nil {
 			return errContext
 		}

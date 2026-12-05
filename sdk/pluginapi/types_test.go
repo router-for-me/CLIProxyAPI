@@ -1409,3 +1409,93 @@ func TestResponseInterceptRequestKindFieldOrderAndJSON(t *testing.T) {
 		t.Fatalf("decoded = %+v, want Kind=%q RequestID=%q", decoded, ResponseInterceptKindModelList, "req-1")
 	}
 }
+
+func TestUsageMeasurementJSONRoundTripAndExplicitZero(t *testing.T) {
+	credit := 0.01
+	zero := 0.0
+	resp := ExecutorResponse{
+		Payload: []byte(`{"id":"resp-1"}`),
+		UsageMeasurements: []UsageMeasurement{
+			{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+			{Name: "workbuddy.zero_check", Value: &zero},
+		},
+	}
+
+	raw, errMarshal := json.Marshal(resp)
+	if errMarshal != nil {
+		t.Fatalf("marshal ExecutorResponse: %v", errMarshal)
+	}
+	if !strings.Contains(string(raw), `"usage_measurements":[{"name":"workbuddy.credits","value":0.01,"unit":"credits"},{"name":"workbuddy.zero_check","value":0}]`) {
+		t.Fatalf("marshaled ExecutorResponse = %s, want fractional and explicit zero measurements", raw)
+	}
+
+	var decoded ExecutorResponse
+	if errUnmarshal := json.Unmarshal(raw, &decoded); errUnmarshal != nil {
+		t.Fatalf("unmarshal ExecutorResponse: %v", errUnmarshal)
+	}
+	if len(decoded.UsageMeasurements) != 2 {
+		t.Fatalf("decoded.UsageMeasurements len = %d, want 2", len(decoded.UsageMeasurements))
+	}
+	if decoded.UsageMeasurements[0].Value == nil || *decoded.UsageMeasurements[0].Value != 0.01 || decoded.UsageMeasurements[0].Unit != "credits" {
+		t.Fatalf("measurement[0] = %+v, want value=0.01 unit=credits", decoded.UsageMeasurements[0])
+	}
+	if decoded.UsageMeasurements[1].Value == nil || *decoded.UsageMeasurements[1].Value != 0 {
+		t.Fatalf("measurement[1] = %+v, want explicit non-nil zero", decoded.UsageMeasurements[1])
+	}
+
+	// Compile-time and runtime comparability checks for public UsageDetail.
+	comparableUsageDetailMap := map[UsageDetail]struct{}{
+		{InputTokens: 12}: {},
+	}
+	if _, ok := comparableUsageDetailMap[UsageDetail{InputTokens: 12}]; !ok {
+		t.Fatal("UsageDetail map lookup failed")
+	}
+	if (UsageDetail{InputTokens: 12}) != (UsageDetail{InputTokens: 12}) {
+		t.Fatal("UsageDetail equality comparison failed")
+	}
+
+	emptyDetailRaw, errMarshalEmpty := json.Marshal(UsageDetail{InputTokens: 12})
+	if errMarshalEmpty != nil {
+		t.Fatalf("marshal empty UsageDetail: %v", errMarshalEmpty)
+	}
+	if strings.Contains(string(emptyDetailRaw), "measurements") {
+		t.Fatalf("empty UsageDetail JSON = %s, want measurements omitted", emptyDetailRaw)
+	}
+
+	detailWithMeasurements := UsageDetail{
+		InputTokens: 12,
+		Measurements: UsageMeasurementsPtr([]UsageMeasurement{
+			{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+			{Name: "workbuddy.zero_check", Value: &zero},
+		}),
+	}
+	detailRaw, errMarshalDetail := json.Marshal(detailWithMeasurements)
+	if errMarshalDetail != nil {
+		t.Fatalf("marshal UsageDetail with measurements: %v", errMarshalDetail)
+	}
+	if !strings.Contains(string(detailRaw), `"measurements":[{"name":"workbuddy.credits","value":0.01,"unit":"credits"},{"name":"workbuddy.zero_check","value":0}]`) {
+		t.Fatalf("marshaled UsageDetail = %s, want measurements JSON array", detailRaw)
+	}
+	var decodedDetail UsageDetail
+	if errUnmarshalDetail := json.Unmarshal(detailRaw, &decodedDetail); errUnmarshalDetail != nil {
+		t.Fatalf("unmarshal UsageDetail: %v", errUnmarshalDetail)
+	}
+	decodedSlice := decodedDetail.MeasurementSlice()
+	if len(decodedSlice) != 2 || decodedSlice[0].Value == nil || *decodedSlice[0].Value != 0.01 || decodedSlice[1].Value == nil || *decodedSlice[1].Value != 0 {
+		t.Fatalf("decoded UsageDetail measurements = %+v", decodedSlice)
+	}
+
+	chunkRaw, errMarshalChunk := json.Marshal(ExecutorStreamChunk{
+		UsageMeasurements: []UsageMeasurement{{Name: "workbuddy.credits", Value: &credit, Unit: "credits"}},
+	})
+	if errMarshalChunk != nil {
+		t.Fatalf("marshal ExecutorStreamChunk: %v", errMarshalChunk)
+	}
+	var decodedChunk ExecutorStreamChunk
+	if errUnmarshalChunk := json.Unmarshal(chunkRaw, &decodedChunk); errUnmarshalChunk != nil {
+		t.Fatalf("unmarshal ExecutorStreamChunk: %v", errUnmarshalChunk)
+	}
+	if len(decodedChunk.UsageMeasurements) != 1 || decodedChunk.UsageMeasurements[0].Value == nil || *decodedChunk.UsageMeasurements[0].Value != 0.01 {
+		t.Fatalf("decodedChunk.UsageMeasurements = %+v, want workbuddy.credits=0.01", decodedChunk.UsageMeasurements)
+	}
+}

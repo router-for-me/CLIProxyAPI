@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -1547,4 +1548,615 @@ func TestAntigravityAgentEnvelopeScrubsForbiddenInternalTelemetryLabels(t *testi
 	if got := nonAgentDoc.Get("request.labels.custom_ok").String(); got != "yes" {
 		t.Fatalf("custom_ok = %q, want yes", got)
 	}
+}
+
+func TestApplyAntigravityAgentEnvelopeRemapsPromptIDOnCrossAccountFailover(t *testing.T) {
+	t.Run("remaps request.labels.prompt_id and clears stale labels.prompt_id on idOwnerConflict", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-prompt-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-prompt-B"},
+		}
+		nativeCascade := "11111111-aaaa-4bbb-8ccc-111111111111"
+		nativeTraj := "22222222-dddd-4eee-8fff-222222222222"
+		nativePrompt := "33333333-1111-4222-8333-444444444444"
+
+		docA := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + nativeCascade + `",
+					"root_cascade_id": "` + nativeCascade + `",
+					"trajectory_id": "` + nativeTraj + `",
+					"request_id": "` + nativeTraj + `-1",
+					"prompt_id": "` + nativePrompt + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 1 on A"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, "sess-prompt-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docA.Get("request.labels.prompt_id").String(); got != nativePrompt {
+			t.Fatalf("authA prompt_id = %q, want %q", got, nativePrompt)
+		}
+
+		// Failover to Account B carrying Account A's prompt_id plus stale top-level labels.prompt_id.
+		docB1 := ojson.NewDocString(`{
+			"requestType": "agent",
+			"labels": {
+				"prompt_id": "` + nativePrompt + `"
+			},
+			"request": {
+				"labels": {
+					"cascade_id": "` + nativeCascade + `",
+					"root_cascade_id": "` + nativeCascade + `",
+					"trajectory_id": "` + nativeTraj + `",
+					"request_id": "` + nativeTraj + `-1",
+					"prompt_id": "` + nativePrompt + `",
+					"X-Aicode-Prompt-Id": "` + nativePrompt + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "failover to B"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB1, authB, "sess-prompt-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+
+		promptB1 := docB1.Get("request.labels.prompt_id").String()
+		if promptB1 == "" || promptB1 == nativePrompt {
+			t.Fatalf("authB request.labels.prompt_id = %q, must be remapped away from Account A %q", promptB1, nativePrompt)
+		}
+		if docB1.Get("labels.prompt_id").Exists() {
+			t.Fatalf("authB stale top-level labels.prompt_id was not cleared: %s", docB1.Get("labels").Raw)
+		}
+		if docB1.Get("request.labels." + ojson.Escape("X-Aicode-Prompt-Id")).Exists() {
+			t.Fatalf("authB stale request.labels.X-Aicode-Prompt-Id was not deleted: %s", docB1.Get("request.labels").Raw)
+		}
+		if promptB1 == docB1.Get("request.labels.cascade_id").String() || promptB1 == docB1.Get("request.labels.trajectory_id").String() {
+			t.Fatalf("authB remapped prompt_id %q collided with cascade/trajectory", promptB1)
+		}
+
+		// Verify Business AICode framing emits Account B's remapped prompt_id in X-Aicode-Prompt-Id.
+		_, extraHeaders, errFrame := ToAICodeGenerateContentDocWithOptions(docB1, AICodeFramingOptions{
+			Experience:   "ANTIGRAVITY",
+			BusinessMode: true,
+		})
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDocWithOptions error: %v", errFrame)
+		}
+		if gotHdr := extraHeaders.Get("X-Aicode-Prompt-Id"); gotHdr != promptB1 || gotHdr == nativePrompt {
+			t.Fatalf("X-Aicode-Prompt-Id = %q, want remapped %q (not %q)", gotHdr, promptB1, nativePrompt)
+		}
+
+		// Follow-up turn on Account B for the same prompt stays correlated on promptB1.
+		docB2 := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + nativeCascade + `",
+					"root_cascade_id": "` + nativeCascade + `",
+					"trajectory_id": "` + nativeTraj + `",
+					"prompt_id": "` + nativePrompt + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 2 on B"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB2, authB, "sess-prompt-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docB2.Get("request.labels.prompt_id").String(); got != promptB1 {
+			t.Fatalf("authB follow-up prompt_id = %q, want stable %q", got, promptB1)
+		}
+
+		// Keepalive ping on Account B must not leak Account A's prompt_id.
+		docKA := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {
+					"prompt_cache_keep_alive": "true",
+					"cascade_id": "` + nativeCascade + `",
+					"prompt_id": "` + nativePrompt + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "."}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA, authB, "sess-prompt-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docKA.Get("request.labels.prompt_id").String(); got != promptB1 {
+			t.Fatalf("authB keepalive prompt_id = %q, want %q", got, promptB1)
+		}
+
+		// Failover without prompt_id must not fabricate one.
+		docNoPrompt := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + nativeCascade + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "no prompt_id"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docNoPrompt, authB, "sess-prompt-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if docNoPrompt.Get("request.labels.prompt_id").Exists() {
+			t.Fatalf("unexpected fabricated request.labels.prompt_id: %s", docNoPrompt.Get("request.labels").Raw)
+		}
+
+		// Returning A->B->A preserves Account A's own cascade and prompt_id.
+		docReturnA := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + nativeCascade + `",
+					"root_cascade_id": "` + nativeCascade + `",
+					"trajectory_id": "` + nativeTraj + `",
+					"prompt_id": "` + nativePrompt + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "return to A"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docReturnA, authA, "sess-prompt-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docReturnA.Get("request.labels.prompt_id").String(); got != nativePrompt {
+			t.Fatalf("A->B->A return prompt_id = %q, want %q", got, nativePrompt)
+		}
+	})
+
+	t.Run("remaps top-level labels.prompt_id on direct failover call and clears top-level key", func(t *testing.T) {
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-top-B"},
+		}
+		const rawPrompt = "prompt-top-only-1"
+		doc := ojson.NewDocString(`{
+			"requestType": "agent",
+			"labels": {"prompt_id": "` + rawPrompt + `"},
+			"request": {
+				"labels": {"cascade_id": "casc-top-1"},
+				"contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(doc, authB, "sess-top-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := doc.Get("request.labels.prompt_id").String(); got == "" || got == rawPrompt {
+			t.Fatalf("request.labels.prompt_id = %q, want non-empty remapped value != %q", got, rawPrompt)
+		}
+		if doc.Get("labels.prompt_id").Exists() {
+			t.Fatalf("top-level labels.prompt_id was not cleared: %s", doc.Get("labels").Raw)
+		}
+	})
+
+	t.Run("remaps foreign-owned prompt_id even without forceFailover", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-own-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-own-B"},
+		}
+		const foreignPrompt = "55555555-6666-4777-8888-999999999999"
+		docA := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"prompt_id": "` + foreignPrompt + `"},
+				"contents": [{"role": "user", "parts": [{"text": "on A"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, "sess-own-prompt-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docA.Get("request.labels.prompt_id").String(); got != foreignPrompt {
+			t.Fatalf("authA prompt_id = %q, want %q", got, foreignPrompt)
+		}
+
+		docB := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"prompt_id": "` + foreignPrompt + `"},
+				"contents": [{"role": "user", "parts": [{"text": "on B"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB, authB, "sess-own-prompt-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docB.Get("request.labels.prompt_id").String(); got == "" || got == foreignPrompt {
+			t.Fatalf("authB prompt_id = %q, want remapped != %q", got, foreignPrompt)
+		}
+	})
+
+	t.Run("clears stale X-Aicode-Prompt-Id and labels.prompt_id when cascade conflicts but prompt_id belongs to self", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-stale-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-stale-B"},
+		}
+		const (
+			cascadeA = "aaaa1111-1111-4111-8111-111111111111"
+			promptB  = "bbbb2222-2222-4222-8222-222222222222"
+			staleA   = "aaaa9999-9999-4999-8999-999999999999"
+		)
+		docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeA + `"},"contents":[{"role":"user","parts":[{"text":"on A"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, "sess-stale-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		docBInit := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_id":"` + promptB + `"},"contents":[{"role":"user","parts":[{"text":"claim B prompt"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBInit, authB, "sess-stale-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Cascade belongs to A (idOwnerConflict=true), primary prompt_id belongs to B (promptOwnerConflict=false),
+		// while stale labels.prompt_id and X-Aicode-Prompt-Id still carry Account A's ID.
+		docMixed := ojson.NewDocString(`{
+			"requestType": "agent",
+			"labels": {"prompt_id": "` + staleA + `", "X-Aicode-Prompt-Id": "` + staleA + `"},
+			"request": {
+				"labels": {
+					"cascade_id": "` + cascadeA + `",
+					"prompt_id": "` + promptB + `",
+					"X-Aicode-Prompt-Id": "` + staleA + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "mixed"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docMixed, authB, "sess-stale-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		if got := docMixed.Get("request.labels.prompt_id").String(); got != promptB {
+			t.Fatalf("request.labels.prompt_id = %q, want preserved self-owned %q", got, promptB)
+		}
+		if docMixed.Get("labels.prompt_id").Exists() {
+			t.Fatalf("stale labels.prompt_id was not cleared: %s", docMixed.Get("labels").Raw)
+		}
+		if docMixed.Get("request.labels." + ojson.Escape("X-Aicode-Prompt-Id")).Exists() {
+			t.Fatalf("stale request.labels.X-Aicode-Prompt-Id was not cleared: %s", docMixed.Get("request.labels").Raw)
+		}
+		if docMixed.Get("labels." + ojson.Escape("X-Aicode-Prompt-Id")).Exists() {
+			t.Fatalf("stale labels.X-Aicode-Prompt-Id was not cleared: %s", docMixed.Get("labels").Raw)
+		}
+		outDoc, extraHeaders, errFrame := ToAICodeGenerateContentDocWithOptions(docMixed, AICodeFramingOptions{
+			Experience:   "ANTIGRAVITY",
+			BusinessMode: true,
+		})
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDocWithOptions error: %v", errFrame)
+		}
+		if gotHdr := extraHeaders.Get("X-Aicode-Prompt-Id"); gotHdr != promptB {
+			t.Fatalf("X-Aicode-Prompt-Id header = %q, want %q", gotHdr, promptB)
+		}
+		if outDoc.Get("labels." + ojson.Escape("X-Aicode-Prompt-Id")).Exists() {
+			t.Fatalf("stale X-Aicode-Prompt-Id remained in Business AICode body: %s", outDoc.Get("labels").Raw)
+		}
+	})
+
+	t.Run("reuses established prompt remap on follow-up turn carrying Account B cascade and unclaimed raw prompt_id", func(t *testing.T) {
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-followup-B"},
+		}
+		const (
+			rawCascade = "cccc1111-1111-4111-8111-111111111111"
+			rawPrompt  = "dddd2222-2222-4222-8222-222222222222"
+		)
+		// First forced failover arrives cold (no prior Account A owner record in this process).
+		docB1 := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"cascade_id": "` + rawCascade + `", "prompt_id": "` + rawPrompt + `"},
+				"contents": [{"role": "user", "parts": [{"text": "turn 1 on B"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB1, authB, "sess-followup-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		cascadeB := docB1.Get("request.labels.cascade_id").String()
+		promptB1 := docB1.Get("request.labels.prompt_id").String()
+		if promptB1 == "" || promptB1 == rawPrompt {
+			t.Fatalf("turn 1 prompt_id = %q, want remapped != %q", promptB1, rawPrompt)
+		}
+
+		// Turn 2 sends Account B's own cascade_id alongside the same unclaimed rawPrompt.
+		for _, force := range []bool{true, false} {
+			docB2 := ojson.NewDocString(`{
+				"requestType": "agent",
+				"request": {
+					"labels": {"cascade_id": "` + cascadeB + `", "prompt_id": "` + rawPrompt + `"},
+					"contents": [{"role": "user", "parts": [{"text": "turn 2 on B"}]}]
+				}
+			}`)
+			ApplyAntigravityAgentEnvelopeWithOptions(docB2, authB, "sess-followup-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", force)
+			if got := docB2.Get("request.labels.prompt_id").String(); got != promptB1 {
+				t.Fatalf("turn 2 (force=%v) prompt_id = %q, want established remap %q (not raw %q)", force, got, promptB1, rawPrompt)
+			}
+		}
+	})
+
+	t.Run("cold keepalives before first normal turn stay read-only and derive identical deterministic prompt_id", func(t *testing.T) {
+		runID := uuid.NewString()
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-cold-ka-B-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		rawPrompt := uuid.NewString()
+		sessID := "sess-cold-ka-B-" + runID
+		makeKA := func() *ojson.Doc {
+			return ojson.NewDocString(`{
+				"requestType": "agent",
+				"request": {
+					"labels": {
+						"prompt_cache_keep_alive": "true",
+						"cascade_id": "` + rawCascade + `",
+						"prompt_id": "` + rawPrompt + `"
+					},
+					"contents": [{"role": "user", "parts": [{"text": "."}]}]
+				}
+			}`)
+		}
+		docKA1 := makeKA()
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA1, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		promptKA1 := docKA1.Get("request.labels.prompt_id").String()
+		if promptKA1 == "" || promptKA1 == rawPrompt {
+			t.Fatalf("cold keepalive #1 prompt_id = %q, want remapped != %q", promptKA1, rawPrompt)
+		}
+
+		// Verify keepalive did not mutate prompt ownership or remap caches using the real ownerScope.
+		ownerScopeB := antigravityAgentOwnerScope{
+			authID:     authB.ID,
+			grantScope: antigravityAgentGrantScope(authB),
+		}
+		if ownerScopeB.grantScope == "" {
+			t.Fatal("expected non-empty grantScope for authB with project_id")
+		}
+		remapKey := antigravityAgentCascadeRemapKey{
+			owner:      ownerScopeB,
+			kind:       antigravityAgentIDPrompt,
+			rawCascade: rawPrompt,
+		}
+		antigravityAgentOwnershipMu.Lock()
+		_, cachedAfterKA := antigravityAgentCascadeRemaps.Peek(remapKey)
+		_, ownerAfterKA := antigravityAgentPromptIDOwners.Peek(promptKA1)
+		_, activeAfterKA := antigravityActivePromptOwners[promptKA1]
+		antigravityAgentOwnershipMu.Unlock()
+		if cachedAfterKA || ownerAfterKA || activeAfterKA {
+			t.Fatalf("cold keepalive mutated caches: remap=%v owner=%v active=%v", cachedAfterKA, ownerAfterKA, activeAfterKA)
+		}
+
+		docKA2 := makeKA()
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA2, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docKA2.Get("request.labels.prompt_id").String(); got != promptKA1 {
+			t.Fatalf("cold keepalive #2 prompt_id = %q, want deterministic %q", got, promptKA1)
+		}
+
+		docNormal := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"cascade_id": "` + rawCascade + `", "prompt_id": "` + rawPrompt + `"},
+				"contents": [{"role": "user", "parts": [{"text": "first normal turn"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docNormal, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docNormal.Get("request.labels.prompt_id").String(); got != promptKA1 {
+			t.Fatalf("first normal turn prompt_id = %q, want same deterministic %q as cold keepalive", got, promptKA1)
+		}
+
+		// Positive control: first normal turn must populate the exact same remapKey and ownership caches.
+		antigravityAgentOwnershipMu.Lock()
+		cachedVal, cachedAfterNormal := antigravityAgentCascadeRemaps.Peek(remapKey)
+		ownerVal, ownerAfterNormal := antigravityAgentPromptIDOwners.Peek(promptKA1)
+		activeVal, activeAfterNormal := antigravityActivePromptOwners[promptKA1]
+		antigravityAgentOwnershipMu.Unlock()
+		if !cachedAfterNormal || cachedVal != promptKA1 {
+			t.Fatalf("normal turn remap cache = (%q, %v), want (%q, true)", cachedVal, cachedAfterNormal, promptKA1)
+		}
+		if !ownerAfterNormal || ownerVal != ownerScopeB || !activeAfterNormal || activeVal.owner != ownerScopeB {
+			t.Fatalf("normal turn prompt ownership not recorded for %+v: lru=(%+v,%v) active=(%+v,%v)",
+				ownerScopeB, ownerVal, ownerAfterNormal, activeVal, activeAfterNormal)
+		}
+	})
+
+	t.Run("isolates cascade and prompt namespaces against identical or NUL-prefixed IDs", func(t *testing.T) {
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-ns-A"},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-ns-B"},
+		}
+		const rawPrompt = "shared-id-kind-isolation"
+		const rawCascadeWithPrefix = "prompt\x00shared-id-kind-isolation"
+
+		// Account A owns rawCascadeWithPrefix (with embedded NUL) as a cascade_id.
+		docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{},"contents":[{"role":"user","parts":[{"text":"claim cascade on A"}]}]}}`)
+		_ = docA.Set("request.labels.cascade_id", rawCascadeWithPrefix)
+		if parsed := docA.Get("request.labels.cascade_id").String(); parsed != rawCascadeWithPrefix || !strings.ContainsRune(parsed, '\x00') {
+			t.Fatalf("expected valid JSON cascade_id containing NUL, got %q", parsed)
+		}
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, "sess-ns-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Account B sends rawCascadeWithPrefix as cascade_id (remapped) AND rawPrompt as prompt_id:
+		// cascade and prompt remaps must stay strictly distinct.
+		docB := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{},"contents":[{"role":"user","parts":[{"text":"failover on B"}]}]}}`)
+		_ = docB.Set("request.labels.cascade_id", rawCascadeWithPrefix)
+		_ = docB.Set("request.labels.prompt_id", rawPrompt)
+		if parsed := docB.Get("request.labels.cascade_id").String(); parsed != rawCascadeWithPrefix || !strings.ContainsRune(parsed, '\x00') {
+			t.Fatalf("expected valid JSON cascade_id containing NUL on docB, got %q", parsed)
+		}
+		ApplyAntigravityAgentEnvelopeWithOptions(docB, authB, "sess-ns-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		cascB := docB.Get("request.labels.cascade_id").String()
+		promptB := docB.Get("request.labels.prompt_id").String()
+		if cascB == "" || promptB == "" || cascB == promptB {
+			t.Fatalf("cascade/prompt remap collision: cascade=%q prompt=%q", cascB, promptB)
+		}
+
+		// Account A owning a cascade_id equal to sharedID must NOT trigger prompt ownership conflict on Account B.
+		const sharedID = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+		docAShared := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + sharedID + `"},"contents":[{"role":"user","parts":[{"text":"A cascade"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docAShared, authA, "sess-ns-shared-A", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		docBPrompt := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_id":"` + sharedID + `"},"contents":[{"role":"user","parts":[{"text":"B prompt"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBPrompt, authB, "sess-ns-shared-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docBPrompt.Get("request.labels.prompt_id").String(); got != sharedID {
+			t.Fatalf("cascade ownership leaked into prompt namespace: got %q, want %q", got, sharedID)
+		}
+	})
+
+	t.Run("active session retains established prompt remap even after global remap LRU eviction", func(t *testing.T) {
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-lru-evict-B"},
+		}
+		const (
+			rawCascade = "12121212-1111-4111-8111-111111111111"
+			rawPrompt  = "34343434-2222-4222-8222-222222222222"
+		)
+		antigravityAgentOwnershipMu.Lock()
+		prevRemaps := antigravityAgentCascadeRemaps
+		antigravityAgentCascadeRemaps = cache.NewBoundedLRU[antigravityAgentCascadeRemapKey, string](2, nil)
+		antigravityAgentOwnershipMu.Unlock()
+		defer func() {
+			antigravityAgentOwnershipMu.Lock()
+			antigravityAgentCascadeRemaps = prevRemaps
+			antigravityAgentOwnershipMu.Unlock()
+		}()
+
+		docB1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rawCascade + `","prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB1, authB, "sess-lru-evict-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		cascadeB := docB1.Get("request.labels.cascade_id").String()
+		promptB1 := docB1.Get("request.labels.prompt_id").String()
+		if promptB1 == "" || promptB1 == rawPrompt {
+			t.Fatalf("turn 1 prompt_id = %q, want remapped != %q", promptB1, rawPrompt)
+		}
+
+		// Churn the small 2-entry global remap LRU so rawPrompt is evicted from antigravityAgentCascadeRemaps.
+		ownerScopeB := antigravityAgentOwnerScope{authID: authB.ID, grantScope: antigravityAgentGrantScope(authB)}
+		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDPrompt, rawCascade: rawPrompt}
+		antigravityAgentOwnershipMu.Lock()
+		for i := 0; i < 4; i++ {
+			churnKey := antigravityAgentCascadeRemapKey{
+				owner:      antigravityAgentOwnerScope{authID: "churn-" + strconv.Itoa(i)},
+				kind:       antigravityAgentIDPrompt,
+				rawCascade: "churn-prompt-" + strconv.Itoa(i),
+			}
+			antigravityAgentCascadeRemaps.GetOrAdd(churnKey, func() string { return "churn-val-" + strconv.Itoa(i) })
+		}
+		_, stillInGlobalLRU := antigravityAgentCascadeRemaps.Peek(remapKey)
+		antigravityAgentOwnershipMu.Unlock()
+		if stillInGlobalLRU {
+			t.Fatal("expected prompt remap to be evicted from small 2-entry global remap LRU")
+		}
+
+		// Even if a second session on Account B natively claims rawPrompt after global LRU eviction,
+		// the first active session must still reuse its session-pinned promptB1 remap.
+		docBOther := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"other B session claims rawPrompt"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBOther, authB, "sess-lru-evict-B-other", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docBOther.Get("request.labels.prompt_id").String(); got != rawPrompt {
+			t.Fatalf("second B session native claim prompt_id = %q, want %q", got, rawPrompt)
+		}
+
+		// Follow-up turn on the first active session carrying Account B's own cascade must still reuse promptB1.
+		docB2 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + cascadeB + `","prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"turn 2 after LRU eviction"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB2, authB, "sess-lru-evict-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docB2.Get("request.labels.prompt_id").String(); got != promptB1 {
+			t.Fatalf("turn 2 after global LRU eviction and sibling claim prompt_id = %q, want session-pinned %q", got, promptB1)
+		}
+	})
+
+	t.Run("avoids collision with emitted root_cascade_id and parent_cascade_id on prompt-only conflict", func(t *testing.T) {
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-avoid-B"},
+		}
+		const (
+			rawCascade = "56565656-1111-4111-8111-111111111111"
+			rawPrompt  = "78787878-2222-4222-8222-222222222222"
+		)
+		docB1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rawCascade + `","prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"establish remap"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB1, authB, "sess-avoid-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		cascadeB := docB1.Get("request.labels.cascade_id").String()
+		cachedPromptB := docB1.Get("request.labels.prompt_id").String()
+
+		// Turn 2: Account B's own cascade (idOwnerConflict=false) + root_cascade_id equal to cachedPromptB.
+		docRootCollide := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"cascade_id": "` + cascadeB + `", "root_cascade_id": "` + cachedPromptB + `", "prompt_id": "` + rawPrompt + `"},
+				"contents": [{"role": "user", "parts": [{"text": "root collision"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docRootCollide, authB, "sess-avoid-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		gotAfterRoot := docRootCollide.Get("request.labels.prompt_id").String()
+		if gotAfterRoot == "" || gotAfterRoot == rawPrompt || gotAfterRoot == cachedPromptB {
+			t.Fatalf("prompt_id collided with emitted root_cascade_id: got %q, root=%q raw=%q", gotAfterRoot, cachedPromptB, rawPrompt)
+		}
+
+		// Turn 3: Account B's own cascade (idOwnerConflict=false) + parent_cascade_id equal to gotAfterRoot.
+		docParentCollide := ojson.NewDocString(`{
+			"requestType": "agent",
+			"request": {
+				"labels": {"cascade_id": "` + cascadeB + `", "parent_cascade_id": "` + gotAfterRoot + `", "prompt_id": "` + rawPrompt + `"},
+				"contents": [{"role": "user", "parts": [{"text": "parent collision"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docParentCollide, authB, "sess-avoid-B", "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		gotAfterParent := docParentCollide.Get("request.labels.prompt_id").String()
+		if gotAfterParent == "" || gotAfterParent == rawPrompt || gotAfterParent == gotAfterRoot {
+			t.Fatalf("prompt_id collided with emitted parent_cascade_id: got %q, parent=%q raw=%q", gotAfterParent, gotAfterRoot, rawPrompt)
+		}
+	})
+
+	t.Run("skips salt when deterministic prompt candidate is owned by foreign credential", func(t *testing.T) {
+		runID := uuid.NewString()
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-salt-A-" + runID},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-salt-B-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		rawPrompt := uuid.NewString()
+		sessA := "sess-salt-A-" + runID
+		sessB := "sess-salt-B-" + runID
+		// Step 1: Cold keepalive on B emits salt=0 candidate P0 without claiming ownership.
+		docKA1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","cascade_id":"` + rawCascade + `","prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA1, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		candidateP0 := docKA1.Get("request.labels.prompt_id").String()
+		if candidateP0 == "" || candidateP0 == rawPrompt {
+			t.Fatalf("cold keepalive P0 = %q, want remapped != %q", candidateP0, rawPrompt)
+		}
+
+		// Step 2: Account A natively claims P0 as its own prompt_id.
+		docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_id":"` + candidateP0 + `"},"contents":[{"role":"user","parts":[{"text":"A claims P0"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, sessA, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docA.Get("request.labels.prompt_id").String(); got != candidateP0 {
+			t.Fatalf("authA native claim prompt_id = %q, want %q", got, candidateP0)
+		}
+
+		// Step 3: Cold keepalive on B must skip foreign-owned P0 (staying read-only) and match the first normal turn.
+		docKA2 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","cascade_id":"` + rawCascade + `","prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA2, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		candidateP1KA := docKA2.Get("request.labels.prompt_id").String()
+		if candidateP1KA == "" || candidateP1KA == rawPrompt || candidateP1KA == candidateP0 {
+			t.Fatalf("keepalive after A claimed P0 = %q, must skip foreign P0=%q and raw=%q", candidateP1KA, candidateP0, rawPrompt)
+		}
+		ownerScopeB := antigravityAgentOwnerScope{authID: authB.ID, grantScope: antigravityAgentGrantScope(authB)}
+		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDPrompt, rawCascade: rawPrompt}
+		antigravityAgentOwnershipMu.Lock()
+		_, cachedAfterKA2 := antigravityAgentCascadeRemaps.Peek(remapKey)
+		antigravityAgentOwnershipMu.Unlock()
+		if cachedAfterKA2 {
+			t.Fatal("keepalive mutated remap cache while skipping foreign-owned P0")
+		}
+
+		docBNormal := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rawCascade + `","prompt_id":"` + rawPrompt + `"},"contents":[{"role":"user","parts":[{"text":"B normal turn"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBNormal, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docBNormal.Get("request.labels.prompt_id").String(); got != candidateP1KA || got == candidateP0 {
+			t.Fatalf("B normal turn prompt_id = %q, want %q (distinct from foreign P0=%q)", got, candidateP1KA, candidateP0)
+		}
+	})
 }

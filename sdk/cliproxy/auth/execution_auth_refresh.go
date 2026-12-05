@@ -251,13 +251,16 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		if errRefresh != nil {
 			statusCode := statusCodeFromError(errRefresh)
 			terminalOrRevoked := isTerminalRefreshError(base, errRefresh) || isAntigravityRevokedGrantError(errRefresh)
+			_, preFlightCtxErr := unwrapPreFlightContextError(errRefresh)
+			callerDeadlineExceeded := errors.Is(errRefresh, context.DeadlineExceeded) &&
+				callCtx != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)
 			shouldRecordFailure := !m.HomeEnabled() &&
+				!preFlightCtxErr &&
 				!errors.Is(errRefresh, context.Canceled) &&
-				!errors.Is(errRefresh, context.DeadlineExceeded) &&
+				!callerDeadlineExceeded &&
 				!errors.Is(errRefresh, baseauth.ErrRefreshDeferred) &&
 				!errors.Is(errRefresh, codex.ErrSIWCRefreshDeferred) &&
-				!isPureRefreshRequestStopError(base.Provider, errRefresh) &&
-				(terminalOrRevoked || statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden || statusCode == http.StatusBadRequest)
+				!isPureRefreshRequestStopError(base.Provider, errRefresh)
 			if shouldRecordFailure {
 				failedToken := ""
 				if terminalOrRevoked || statusCode == http.StatusUnauthorized {
