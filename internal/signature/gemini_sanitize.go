@@ -202,7 +202,7 @@ func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 			return true
 		}
 
-		isModelTurn := content.Get("role").String() == "model"
+		isModelTurn := isGeminiModelTurnRole(content)
 		firstFunctionCallSeen := false
 		partIdx := 0
 		parts.ForEach(func(_, part ojson.Result) bool {
@@ -228,7 +228,7 @@ func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 			if !isModelTurn {
 				return true
 			}
-			if part.Get("toolCall").Exists() || part.Get("tool_call").Exists() || part.Get("toolResponse").Exists() || part.Get("tool_response").Exists() {
+			if geminiPartHasServerSideTool(part) {
 				return true
 			}
 
@@ -349,7 +349,7 @@ func geminiContentsThoughtSignaturesNeedSanitize(contents ojson.Result, opts gem
 		if !parts.IsArray() {
 			return true
 		}
-		isModelTurn := content.Get("role").String() == "model"
+		isModelTurn := isGeminiModelTurnRole(content)
 		firstFunctionCallSeen := false
 		parts.ForEach(func(_, part ojson.Result) bool {
 			rawSignature, hasSignature := geminiPartThoughtSignature(part)
@@ -360,7 +360,7 @@ func geminiContentsThoughtSignaturesNeedSanitize(contents ojson.Result, opts gem
 			if !isModelTurn {
 				return true
 			}
-			if part.Get("toolCall").Exists() || part.Get("tool_call").Exists() || part.Get("toolResponse").Exists() || part.Get("tool_response").Exists() {
+			if geminiPartHasServerSideTool(part) {
 				return true
 			}
 			hasFunctionCall := geminiPartHasFunctionCall(part)
@@ -405,6 +405,17 @@ var geminiPartThoughtSignaturePaths = []string{
 	"function_response.thoughtSignature",
 	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
+}
+
+func isGeminiModelTurnRole(content ojson.Result) bool {
+	return strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model")
+}
+
+func geminiPartHasServerSideTool(part ojson.Result) bool {
+	return part.Get("toolCall").IsObject() ||
+		part.Get("tool_call").IsObject() ||
+		part.Get("toolResponse").IsObject() ||
+		part.Get("tool_response").IsObject()
 }
 
 func geminiPartHasFunctionCall(part ojson.Result) bool {
