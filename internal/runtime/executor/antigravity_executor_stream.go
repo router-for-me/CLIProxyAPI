@@ -26,6 +26,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
+	// Antigravity has no previous_response_id; translation would drop it.
+	if errReplay := helps.RejectUnforwardedResponsesContinuation(ctx, opts, req.Payload); errReplay != nil {
+		return nil, errReplay
+	}
 	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
 		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
 			return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
