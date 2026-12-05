@@ -209,6 +209,10 @@ func (e AutoSelectionError) Error() string       { return "copilot: Fusion routi
 func (e AutoSelectionError) StatusCode() int     { return e.Status }
 func (e AutoSelectionError) IsRequestStop() bool { return true }
 
+// ContinuationErrorMetadataKey defers a lookup error for a name whose provider
+// and Fusion tier are only known after Home dispatch.
+const ContinuationErrorMetadataKey = "_copilot_continuation_error"
+
 func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc), lookup *PlanLookup) (AutoSelection, error) {
 	if token == "" || !TrustedAPI(base) {
 		return AutoSelection{}, AutoSelectionError{http.StatusUnauthorized, "requires a usable Copilot credential"}

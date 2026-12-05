@@ -34,8 +34,10 @@ func TestCopilotStandaloneConcreteContinuationFastPath(t *testing.T) {
 			req := x.Request{Model: tc.model, Payload: payload}
 			opts := x.Options{SourceFormat: tr.FormatOpenAI}
 			var owner string
-			allocs := testing.AllocsPerRun(5, func() { owner = e.ContinuationAuth(req, opts) })
-			if owner != "" || allocs != 0 {
+			var err error
+			ctx := t.Context()
+			allocs := testing.AllocsPerRun(5, func() { owner, err = e.ContinuationAuth(ctx, req, opts) })
+			if owner != "" || err != nil || allocs != 0 {
 				t.Fatalf("ordinary model continuation owner = %q, allocations = %v; want empty owner and zero allocations", owner, allocs)
 			}
 		})

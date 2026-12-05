@@ -20,12 +20,13 @@ var (
 	openBoltStoreFunc = OpenBoltStore
 )
 
-// RegisterHomeProvider registers the callback used by CurrentKVClient to inspect
-// whether Home mode is active and obtain the active Home KV client.
-func RegisterHomeProvider(fn func() (KVClient, bool, error)) {
+// RegisterHomeProvider installs the Home KV lookup and returns the previous one.
+func RegisterHomeProvider(fn func() (KVClient, bool, error)) func() (KVClient, bool, error) {
 	controllerMu.Lock()
+	previous := homeProvider
 	homeProvider = fn
 	controllerMu.Unlock()
+	return previous
 }
 
 // ConfigureLocal enables, reconfigures, or disables the local bbolt-backed KV store.
@@ -135,14 +136,8 @@ func shutdownLocalLocked() error {
 //  2. Local BoltStore when server.kv-store.disabled is false.
 //  3. (nil, false, nil) for default in-memory storage.
 func CurrentKVClient() (KVClient, bool, error) {
-	controllerMu.RLock()
-	provider := homeProvider
-	controllerMu.RUnlock()
-
-	if provider != nil {
-		if client, homeMode, errHome := provider(); homeMode {
-			return client, true, errHome
-		}
+	if client, homeMode, errHome := CurrentHomeKVClient(); homeMode {
+		return client, true, errHome
 	}
 
 	controllerMu.RLock()
@@ -158,4 +153,16 @@ func CurrentKVClient() (KVClient, bool, error) {
 		return nil, true, fmt.Errorf("local kv store unavailable: %w", errStoreClosed)
 	}
 	return localStore, true, nil
+}
+
+// CurrentHomeKVClient returns the Home backend without using a process-local store.
+func CurrentHomeKVClient() (KVClient, bool, error) {
+	controllerMu.RLock()
+	provider := homeProvider
+	controllerMu.RUnlock()
+
+	if provider != nil {
+		return provider()
+	}
+	return nil, false, nil
 }
