@@ -260,6 +260,7 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, false))
+	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, false, execOptions)
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
@@ -299,10 +300,14 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 		lifecycle.completeError(execCtx, errMsg)
 		return nil, nil, errMsg
 	}
+	finalMeasurements := measurementCollector.Finalize()
 	if reporter != nil && !nestedTracker.hasNestedExecution() {
 		reporter.ApplyPluginExecutorAttribution(executorPluginID, attribution)
 		reporter.RecordFirstPacket()
 		detail := parsePluginExecutorResponseUsage(responseProtocol, resp.Payload)
+		if len(finalMeasurements) > 0 {
+			detail.Measurements = coreusage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), finalMeasurements))
+		}
 		reporter.Publish(execCtx, detail)
 		reporter.EnsurePublished(execCtx)
 	}

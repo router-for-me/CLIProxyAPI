@@ -1435,6 +1435,54 @@ type UsageAttribution struct {
 	Source string `json:"source,omitempty"`
 }
 
+// UsageMeasurement reports an optional upstream-metered usage value
+// emitted by a plugin executor alongside standard token accounting.
+type UsageMeasurement struct {
+	// Name identifies the measurement (for example, "credits" or "workbuddy:credits").
+	// The host canonically namespaces measurements as "<pluginID>:<metric>".
+	Name string `json:"name"`
+	// Value is the finite numeric measurement value. A pointer preserves fractional
+	// values and distinguishes an explicit zero from a missing value.
+	Value *float64 `json:"value"`
+	// Unit optionally describes the measurement unit (for example, "credits", "requests", "seconds").
+	Unit string `json:"unit,omitempty"`
+}
+
+// Clone returns a deep copy of UsageMeasurement.
+func (m UsageMeasurement) Clone() UsageMeasurement {
+	var valPtr *float64
+	if m.Value != nil {
+		v := *m.Value
+		valPtr = &v
+	}
+	return UsageMeasurement{
+		Name:  m.Name,
+		Value: valPtr,
+		Unit:  m.Unit,
+	}
+}
+
+// CloneUsageMeasurements returns a deep copy of a slice of UsageMeasurement values.
+func CloneUsageMeasurements(items []UsageMeasurement) []UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]UsageMeasurement, len(items))
+	for i := range items {
+		out[i] = items[i].Clone()
+	}
+	return out
+}
+
+// UsageMeasurementsPtr returns a pointer to a cloned non-empty UsageMeasurement slice, or nil when empty.
+func UsageMeasurementsPtr(items []UsageMeasurement) *[]UsageMeasurement {
+	cloned := CloneUsageMeasurements(items)
+	if len(cloned) == 0 {
+		return nil
+	}
+	return &cloned
+}
+
 // ExecutorResponse returns a non-streaming executor result.
 type ExecutorResponse struct {
 	// Payload contains the raw response body.
@@ -1445,6 +1493,8 @@ type ExecutorResponse struct {
 	Metadata map[string]any
 	// Attribution reports optional upstream credential identity for usage tracking.
 	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	// UsageMeasurements reports optional upstream-metered usage values for this execution.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamResponse returns a streaming executor result.
@@ -1455,6 +1505,8 @@ type ExecutorStreamResponse struct {
 	Chunks <-chan ExecutorStreamChunk
 	// Attribution reports optional upstream credential identity for usage tracking.
 	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	// UsageMeasurements reports optional upstream-metered usage values known when the stream starts.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamChunk carries one streaming payload chunk or an error.
@@ -1463,6 +1515,9 @@ type ExecutorStreamChunk struct {
 	Payload []byte
 	// Err reports a stream error associated with this chunk.
 	Err error
+	// UsageMeasurements reports optional upstream-metered usage values observed with this chunk
+	// (including measurements known only at the end of a stream).
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // RequestTranslator converts canonical request payloads to another format.
@@ -2080,6 +2135,17 @@ type UsageDetail struct {
 	ImageOutputTokens *int64
 	// AudioOutputTokens is the optional audio output token count.
 	AudioOutputTokens *int64
+	// Measurements holds optional upstream-metered usage values reported alongside token accounting.
+	// Stored as a slice pointer so UsageDetail remains comparable.
+	Measurements *[]UsageMeasurement `json:"measurements,omitempty"`
+}
+
+// MeasurementSlice returns a deep copy of UsageDetail.Measurements when present.
+func (d UsageDetail) MeasurementSlice() []UsageMeasurement {
+	if d.Measurements == nil {
+		return nil
+	}
+	return CloneUsageMeasurements(*d.Measurements)
 }
 
 // QuotaProvider surfaces credential quota, balance, and billing information for management clients.
