@@ -1037,6 +1037,7 @@ func resolveUsageAuthType(auth *cliproxyauth.Auth) string {
 type StreamUsageBuffer struct {
 	detail                       usage.Detail
 	ok                           bool
+	measurements                 []usage.Measurement
 	responseModel                string
 	seenClaudeToolUseIDs         map[string]struct{}
 	seenClaudeToolResultIDs      map[string]struct{}
@@ -1111,6 +1112,13 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 	if b == nil || !ok {
 		return
 	}
+	if incoming := detail.MeasurementSlice(); len(incoming) > 0 {
+		b.ObserveMeasurements(incoming)
+		detail.Measurements = nil
+		if detail == (usage.Detail{}) {
+			return
+		}
+	}
 	responseServiceTier := strings.TrimSpace(detail.ResponseServiceTier)
 	if responseServiceTier == "" || hasNonZeroTokenUsage(detail) || hasStructuredUsageDetail(detail) {
 		preservedTier := b.detail.ResponseServiceTier
@@ -1130,6 +1138,35 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 	}
 	b.applyGeminiStreamObservations()
 	b.ok = true
+}
+
+// ObserveMeasurements attaches optional upstream-metered usage measurements to
+// the stream buffer without altering token accounting or token observation state.
+func (b *StreamUsageBuffer) ObserveMeasurements(items []usage.Measurement) {
+	if b == nil || len(items) == 0 {
+		return
+	}
+	merged := MergeUsageMeasurements(b.measurements, items)
+	if len(merged) == 0 {
+		return
+	}
+	b.measurements = merged
+}
+
+// Measurements returns a deep copy of the stream's observed upstream measurements.
+func (b *StreamUsageBuffer) Measurements() []usage.Measurement {
+	if b == nil || len(b.measurements) == 0 {
+		return nil
+	}
+	return usage.CloneMeasurements(b.measurements)
+}
+
+func (b *StreamUsageBuffer) publishDetail() usage.Detail {
+	detail := b.detail
+	if len(b.measurements) > 0 {
+		detail.Measurements = usage.MeasurementsPtr(b.measurements)
+	}
+	return detail
 }
 
 func (b *StreamUsageBuffer) rememberGeminiCandidateArtifacts(detail *usage.Detail) {
@@ -1582,13 +1619,13 @@ func (b *StreamUsageBuffer) applyClaudeStreamToolObservations() {
 
 // Publish emits the latest observed usage detail, if any.
 func (b *StreamUsageBuffer) Publish(ctx context.Context, reporter *UsageReporter) bool {
-	if b == nil || !b.ok || reporter == nil {
+	if b == nil || (!b.ok && len(b.measurements) == 0) || reporter == nil {
 		return false
 	}
 	if b.responseModel != "" && reporter.ResponseModel() == "" {
 		reporter.SetResponseModel(b.responseModel)
 	}
-	reporter.Publish(ctx, b.detail)
+	reporter.Publish(ctx, b.publishDetail())
 	return true
 }
 
@@ -1600,7 +1637,7 @@ func (b *StreamUsageBuffer) PublishFailure(ctx context.Context, reporter *UsageR
 	if b.responseModel != "" && reporter.ResponseModel() == "" {
 		reporter.SetResponseModel(b.responseModel)
 	}
-	reporter.PublishFailureWithDetail(ctx, b.detail, errs...)
+	reporter.PublishFailureWithDetail(ctx, b.publishDetail(), errs...)
 	return true
 }
 

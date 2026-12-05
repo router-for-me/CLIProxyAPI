@@ -178,6 +178,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, true))
+	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, true, execOptions)
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
@@ -216,8 +217,13 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		streamResult, errStream = host.ExecutePluginExecutorStream(execCtx, executorPluginID, req, opts)
 	}
 	if errStream != nil {
+		finalMeasurements := measurementCollector.Finalize()
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
-			reporter.PublishFailure(execCtx, errStream)
+			if len(finalMeasurements) > 0 {
+				reporter.PublishFailureWithDetail(execCtx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(finalMeasurements)}, errStream)
+			} else {
+				reporter.PublishFailure(execCtx, errStream)
+			}
 		}
 		errMsg := executionErrorMessage(errStream)
 		lifecycle.completeError(execCtx, errMsg)
@@ -227,9 +233,14 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		return nil, nil, errChan
 	}
 	if streamResult == nil {
+		finalMeasurements := measurementCollector.Finalize()
 		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("plugin executor returned nil stream")}
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
-			reporter.PublishFailure(execCtx, errMsg.Error)
+			if len(finalMeasurements) > 0 {
+				reporter.PublishFailureWithDetail(execCtx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(finalMeasurements)}, errMsg.Error)
+			} else {
+				reporter.PublishFailure(execCtx, errMsg.Error)
+			}
 		}
 		lifecycle.completeError(execCtx, errMsg)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
@@ -311,7 +322,11 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				completionErr = nil
 			}
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
+			finalMeasurements := measurementCollector.Finalize()
 			if reporter != nil && !nestedTracker.hasNestedExecution() {
+				if len(finalMeasurements) > 0 {
+					streamUsage.ObserveMeasurements(finalMeasurements)
+				}
 				if completionOutcome != pluginapi.RequestCompletionSucceeded && completionErr != nil {
 					if !streamUsage.PublishFailure(execCtx, reporter, completionErr) {
 						reporter.PublishFailure(execCtx, completionErr)
