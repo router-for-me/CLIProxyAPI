@@ -29,11 +29,19 @@ const (
 // reasoning items whose IDs exceed the Codex limit, and deterministically shortens
 // other overlong input item IDs.
 func SanitizeCodexInputItemIDs(body []byte) []byte {
+	return SanitizeCodexInputItemIDsWithCompat(body, false)
+}
+
+// SanitizeCodexInputItemIDsWithCompat is SanitizeCodexInputItemIDs for a model whose
+// compatibility mode may be enabled. A compatible upstream issues its own item IDs,
+// and some exceed the Codex limit, so with isCompat an overlong ID is kept verbatim:
+// it is neither prefixed nor shortened, and encrypted reasoning carrying one is not removed.
+func SanitizeCodexInputItemIDsWithCompat(body []byte, isCompat bool) []byte {
 	if len(body) == 0 {
 		return body
 	}
 	doc := ojson.NewDoc(body)
-	if !SanitizeCodexInputItemIDsDoc(doc) {
+	if !SanitizeCodexInputItemIDsWithCompatDoc(doc, isCompat) {
 		return body
 	}
 	return doc.Bytes()
@@ -43,6 +51,12 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 // removes encrypted reasoning items whose IDs exceed the Codex limit, and deterministically
 // shortens other overlong input item IDs.
 func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
+	return SanitizeCodexInputItemIDsWithCompatDoc(doc, false)
+}
+
+// SanitizeCodexInputItemIDsWithCompatDoc applies the ID rules in place on doc, preserving
+// overlong upstream-issued IDs for compatibility models.
+func SanitizeCodexInputItemIDsWithCompatDoc(doc *ojson.Doc, isCompat bool) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
@@ -52,9 +66,16 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 	}
 
 	items := input.Array()
+	verbatim := func(item ojson.Result) bool {
+		itemID := item.Get("id")
+		return isCompat && itemID.Type == ojson.String && len([]rune(itemID.String())) > codexInputItemIDLimit
+	}
 	idStates := make(map[string]uint8, len(items))
 	hasDropped := false
 	for _, item := range items {
+		if verbatim(item) {
+			continue
+		}
 		if shouldDropCodexEncryptedReasoningItem(item) {
 			hasDropped = true
 			continue
@@ -87,6 +108,9 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 	}
 	changed := false
 	for idx, item := range items {
+		if verbatim(item) {
+			continue
+		}
 		if shouldDropCodexEncryptedReasoningItem(item) {
 			dropped[idx] = true
 			changed = true
