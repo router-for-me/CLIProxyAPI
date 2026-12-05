@@ -788,28 +788,127 @@ type MerklePrefixMatcherConfig struct {
 // prompt is not enough evidence that two requests belong to the same conversation.
 // It is safe for concurrent use and has no background goroutine.
 type MerklePrefixMatcher struct {
-	mu               sync.RWMutex
-	ttl              time.Duration
-	maxTurns         int
-	maxGroups        int
-	maxPrefixes      int
-	nowFunc          func() time.Time
-	groups           map[string]*lcpNamespace
-	sessionGroups    map[string]map[*lcpGroup]struct{}
-	lru              *list.List
-	lruElements      map[*lcpGroup]*list.Element
-	groupCount       int
-	prefixCount      int
-	accessCounter    uint64
-	operations       uint64
-	releasedSessions *lcpReleaseTracker
-	releasedAuths    *lcpReleaseTracker
-	releasedHistory  *lcpHistoryTracker
+	mu                  sync.RWMutex
+	ttl                 time.Duration
+	maxTurns            int
+	maxGroups           int
+	maxPrefixes         int
+	nowFunc             func() time.Time
+	groups              map[string]*lcpNamespace
+	sessionGroups       map[string]map[*lcpGroup]struct{}
+	lru                 *list.List
+	lruElements         map[*lcpGroup]*list.Element
+	groupCount          int
+	prefixCount         int
+	accessCounter       uint64
+	operations          uint64
+	releasedSessions    *lcpReleaseTracker
+	releasedAuths       *lcpReleaseTracker
+	releasedAuthFilters *lcpFilteredReleaseTracker
+	releasedHistory     *lcpHistoryTracker
 }
 
 type lcpReleaseEntry struct {
 	key string
 	gen uint64
+}
+
+type lcpFilteredReleaseEntry struct {
+	authID       string
+	gen          uint64
+	shouldRemove func(namespace string) bool
+}
+
+type lcpFilteredReleaseTracker struct {
+	maxEntries    int
+	order         *list.List
+	byAuth        map[string][]*list.Element
+	evictedMaxGen uint64
+}
+
+func newLCPFilteredReleaseTracker(maxEntries int) *lcpFilteredReleaseTracker {
+	if maxEntries <= 0 {
+		maxEntries = defaultMatcherMaxGroups
+	}
+	return &lcpFilteredReleaseTracker{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		byAuth:     make(map[string][]*list.Element),
+	}
+}
+
+func (t *lcpFilteredReleaseTracker) record(authID string, gen uint64, shouldRemove func(namespace string) bool) {
+	if t == nil || authID == "" || gen == 0 || shouldRemove == nil {
+		return
+	}
+	elem := t.order.PushBack(lcpFilteredReleaseEntry{
+		authID:       authID,
+		gen:          gen,
+		shouldRemove: shouldRemove,
+	})
+	t.byAuth[authID] = append(t.byAuth[authID], elem)
+	for t.order.Len() > t.maxEntries {
+		oldest := t.order.Front()
+		if oldest == nil {
+			break
+		}
+		t.order.Remove(oldest)
+		if entry, ok := oldest.Value.(lcpFilteredReleaseEntry); ok {
+			t.removeElementForAuth(entry.authID, oldest)
+			if entry.gen > t.evictedMaxGen {
+				t.evictedMaxGen = entry.gen
+			}
+		}
+	}
+}
+
+func (t *lcpFilteredReleaseTracker) removeElementForAuth(authID string, target *list.Element) {
+	elems := t.byAuth[authID]
+	for i, elem := range elems {
+		if elem == target {
+			elems[i] = nil
+			elems = append(elems[:i], elems[i+1:]...)
+			if len(elems) == 0 {
+				delete(t.byAuth, authID)
+			} else {
+				t.byAuth[authID] = elems
+			}
+			return
+		}
+	}
+}
+
+func (t *lcpFilteredReleaseTracker) deleteAuth(authID string) {
+	if t == nil || authID == "" {
+		return
+	}
+	for _, elem := range t.byAuth[authID] {
+		t.order.Remove(elem)
+	}
+	delete(t.byAuth, authID)
+}
+
+func (t *lcpFilteredReleaseTracker) isReleased(authID, namespace string, minGeneration uint64) bool {
+	if t == nil || authID == "" || namespace == "" {
+		return false
+	}
+	if t.evictedMaxGen > minGeneration {
+		return true
+	}
+	elems := t.byAuth[authID]
+	for i := len(elems) - 1; i >= 0; i-- {
+		entry, ok := elems[i].Value.(lcpFilteredReleaseEntry)
+		if !ok {
+			continue
+		}
+		if entry.gen <= minGeneration {
+			break
+		}
+		if entry.shouldRemove != nil && entry.shouldRemove(namespace) {
+			return true
+		}
+	}
+	return false
 }
 
 type lcpReleaseTracker struct {
@@ -1505,6 +1604,40 @@ func (m *MerklePrefixMatcher) InvalidateAuthCount(authID string) int {
 	}
 	gen := m.nextAccessNumberLocked()
 	m.releasedAuths.record(authID, gen)
+	m.releasedAuthFilters.deleteAuth(authID)
+	return removed
+}
+
+// InvalidateAuthWhere removes LCP bindings owned by authID in namespaces for
+// which shouldRemove returns true and records a filtered release generation so
+// older in-flight touches cannot recreate removed namespaces while preserving
+// protected namespaces. When shouldRemove is nil, it delegates to
+// InvalidateAuthCount.
+func (m *MerklePrefixMatcher) InvalidateAuthWhere(authID string, shouldRemove func(namespace string) bool) int {
+	if m == nil || authID == "" {
+		return 0
+	}
+	if shouldRemove == nil {
+		return m.InvalidateAuthCount(authID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	removed := 0
+	for ns, namespace := range m.groups {
+		if !shouldRemove(ns) {
+			continue
+		}
+		for _, group := range namespace.groups {
+			if group.authID == authID {
+				m.recordReleasedGroupHistoryLocked(group)
+				m.removeGroupLocked(group)
+				removed++
+			}
+		}
+	}
+	gen := m.nextAccessNumberLocked()
+	m.releasedAuthFilters.record(authID, gen, shouldRemove)
 	return removed
 }
 
@@ -1606,6 +1739,9 @@ func (m *MerklePrefixMatcher) ReleasedHistory(namespace string, fingerprints []s
 
 func (m *MerklePrefixMatcher) isReleasedAfterLocked(namespace string, fingerprints []string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64) bool {
 	if m.releasedAuths != nil && m.releasedAuths.generation(authID) > minGeneration {
+		return true
+	}
+	if m.releasedAuthFilters != nil && m.releasedAuthFilters.isReleased(authID, namespace, minGeneration) {
 		return true
 	}
 	if m.releasedSessions == nil {
@@ -1924,6 +2060,9 @@ func (m *MerklePrefixMatcher) prepareLocked() {
 	}
 	if m.releasedAuths == nil {
 		m.releasedAuths = newLCPReleaseTracker(m.maxGroups)
+	}
+	if m.releasedAuthFilters == nil {
+		m.releasedAuthFilters = newLCPFilteredReleaseTracker(m.maxGroups)
 	}
 	if m.releasedHistory == nil {
 		m.releasedHistory = newLCPHistoryTracker(m.maxGroups)
