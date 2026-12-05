@@ -114,6 +114,61 @@ func TestCrossRepoAlignmentHomeKVCapabilityFields(t *testing.T) {
 		}
 	})
 
+	t.Run("Home KV snapshot parses numeric thinkingLevel 100 as xhigh", func(t *testing.T) {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Fatal(errShutdown)
+		}
+		if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "home-caps-100.db")); errConfigure != nil {
+			t.Fatal(errConfigure)
+		}
+		t.Cleanup(func() {
+			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+				t.Error(errShutdown)
+			}
+		})
+
+		client, active, errClient := kvstore.CurrentKVClient()
+		if errClient != nil || !active {
+			t.Fatalf("CurrentKVClient() active=%v err=%v", active, errClient)
+		}
+
+		homeScope := strings.Repeat("b", 64)
+		auth := &Auth{
+			ID:       "home-caps-100",
+			Provider: "antigravity",
+			Attributes: map[string]string{
+				AntigravityModelEnumHomeScopeAttribute: homeScope,
+			},
+			Metadata: map[string]any{"refresh_token": "rt-home-caps-100"},
+		}
+		payload := `{
+			"scope": "` + homeScope + `",
+			"models": {
+				"gemini-4-neon-xhigh": "MODEL_PLACEHOLDER_M535"
+			},
+			"modelThinkingLevels": {
+				"gemini-4-neon-xhigh": 100
+			}
+		}`
+		key := antigravityModelEnumHomeKey + kvstore.HashKeyPart(auth.ID) + ":" + homeScope
+		if written, errSet := client.KVSet(t.Context(), key, []byte(payload), kvstore.KVSetOptions{PX: time.Minute}); errSet != nil || !written {
+			t.Fatalf("KVSet() = (%v, %v), want (true, nil)", written, errSet)
+		}
+
+		caps, okCaps := LookupAntigravityModelCapabilities(t.Context(), auth)
+		if !okCaps {
+			t.Fatal("LookupAntigravityModelCapabilities() ok = false, want true")
+		}
+		if got := caps.ModelThinkingLevels["gemini-4-neon-xhigh"]; got != "xhigh" {
+			t.Fatalf("caps.ModelThinkingLevels[gemini-4-neon-xhigh] = %q, want xhigh", got)
+		}
+
+		sel := SelectAntigravityModel(t.Context(), auth, "gemini-4-neon-xhigh", "", nil)
+		if sel.ModelThinkingLevel != "xhigh" {
+			t.Fatalf("sel.ModelThinkingLevel = %q, want xhigh", sel.ModelThinkingLevel)
+		}
+	})
+
 	t.Run("local StoreAntigravityModelCatalogWithCapabilities round-trips in memory and local KV", func(t *testing.T) {
 		for _, mode := range []string{"memory", "local-kv"} {
 			t.Run(mode, func(t *testing.T) {

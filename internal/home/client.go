@@ -196,6 +196,7 @@ type Client struct {
 	releaseReady bool
 
 	schedulerProtocol atomic.Int64
+	decisions         atomic.Bool
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
 	releaseFenced     atomic.Bool
@@ -914,6 +915,7 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
 		return false
 	}
 	c.releaseReady = false
+	c.decisions.Store(false)
 	c.homeCfg.Host = host
 	c.homeCfg.Port = node.Port
 	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
@@ -1028,6 +1030,10 @@ func (c *Client) GetModels(ctx context.Context, headers http.Header, query url.V
 		Type:    "models",
 		Headers: headersToLowerMap(headers),
 		Query:   queryToLowerMap(query),
+	}
+	if query.Has("client_version") {
+		// Match the HTTP handler's first value when the parameter is repeated.
+		req.Query["client_version"] = query.Get("client_version")
 	}
 	keyBytes, err := json.Marshal(&req)
 	if err != nil {

@@ -152,6 +152,7 @@ func (e *HTTPStatusError) ResponseBody() []byte {
 
 // AntigravityAuth handles Antigravity OAuth authentication
 type AntigravityAuth struct {
+	platform               string
 	httpClient             *http.Client
 	endpointMu             sync.RWMutex
 	endpointURL            string
@@ -483,17 +484,33 @@ func (e GoogleInBandRPCError) IsScopeInsufficientForHTTPStatus(statusCode int) b
 	}
 }
 
+// IsTOSViolationReason reports whether a google.rpc.ErrorInfo reason (or
+// persisted disabled_reason marker) represents a terminal Antigravity
+// Terms-of-Service violation.
+func IsTOSViolationReason(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "TOS_VIOLATION",
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsStrictAICodeDenialReason reports whether a google.rpc.ErrorInfo reason is a
 // strict terminal/account/policy denial that must stop immediately and never
 // fall back from AICode v1alpha to v1internal or trigger scope cooldown.
 func IsStrictAICodeDenialReason(raw string) bool {
+	if IsTOSViolationReason(raw) {
+		return true
+	}
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "ACCOUNT_SUSPENDED",
 		"SERVICE_SUSPENDED",
 		"USER_SUSPENDED",
 		"ACCOUNT_DISABLED",
 		"USER_DISABLED",
-		"TOS_VIOLATION",
 		"AI_POLICY_REQUIRED",
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI",
@@ -651,197 +668,26 @@ func FormatOAuthErrorBody(body []byte) string {
 // whitespace or leading zeros). Fractional values and values outside
 // [math.MinInt64, math.MaxInt64] return (0, false).
 func ParseExactJSONInt64(res ojson.Result) (int64, bool) {
-	if !res.Exists() || res.Type == ojson.Null {
-		return 0, false
-	}
-	var raw string
-	switch res.Type {
-	case ojson.Number:
-		raw = strings.TrimSpace(res.Raw)
+	return util.ParseExactJSONInt64(res)
+}
+
+func isNonEmptyNonObjectRPCError(errNode ojson.Result) bool {
+	switch errNode.Type {
 	case ojson.String:
-		raw = res.Str
+		return strings.TrimSpace(errNode.Str) != ""
+	case ojson.True:
+		return true
+	case ojson.Number:
+		n, okNum := ParseExactJSONInt64(errNode)
+		return !(okNum && n == 0)
+	case ojson.JSON:
+		return errNode.IsArray() && len(errNode.Array()) > 0
 	default:
-		return 0, false
-	}
-	if !isStrictJSONNumber(raw) {
-		return 0, false
-	}
-	if n, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
-		return n, true
-	}
-	return parseExactDecimalInt64(raw)
-}
-
-// isStrictJSONNumber validates s against RFC 8259 JSON number grammar:
-// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-func isStrictJSONNumber(s string) bool {
-	n := len(s)
-	if n == 0 {
 		return false
 	}
-	i := 0
-	if s[i] == '-' {
-		i++
-		if i == n {
-			return false
-		}
-	}
-	if s[i] == '0' {
-		i++
-	} else if s[i] >= '1' && s[i] <= '9' {
-		i++
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	} else {
-		return false
-	}
-	if i < n && s[i] == '.' {
-		i++
-		if i == n || s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	}
-	if i < n && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		if i < n && (s[i] == '+' || s[i] == '-') {
-			i++
-		}
-		if i == n || s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	}
-	return i == n
 }
 
-func parseExactDecimalInt64(raw string) (int64, bool) {
-	if !strings.ContainsAny(raw, ".eE") {
-		return 0, false
-	}
-	s := raw
-	neg := false
-	if strings.HasPrefix(s, "-") {
-		neg = true
-		s = s[1:]
-	} else if strings.HasPrefix(s, "+") {
-		return 0, false
-	}
-	if s == "" {
-		return 0, false
-	}
-
-	mantissa := s
-	var exp int64
-	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
-		mantissa = s[:idx]
-		expPart := s[idx+1:]
-		if expPart == "" {
-			return 0, false
-		}
-		parsedExp, errExp := strconv.ParseInt(expPart, 10, 64)
-		if errExp != nil {
-			return 0, false
-		}
-		exp = parsedExp
-	}
-
-	intPart := mantissa
-	fracPart := ""
-	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
-		if strings.IndexByte(mantissa[dot+1:], '.') >= 0 {
-			return 0, false
-		}
-		intPart = mantissa[:dot]
-		fracPart = mantissa[dot+1:]
-		if intPart == "" || fracPart == "" {
-			return 0, false
-		}
-	}
-	if intPart == "" {
-		return 0, false
-	}
-	for i := 0; i < len(intPart); i++ {
-		if intPart[i] < '0' || intPart[i] > '9' {
-			return 0, false
-		}
-	}
-	for i := 0; i < len(fracPart); i++ {
-		if fracPart[i] < '0' || fracPart[i] > '9' {
-			return 0, false
-		}
-	}
-
-	digits := strings.TrimLeft(intPart+fracPart, "0")
-	if digits == "" {
-		return 0, true
-	}
-
-	fracLen := int64(len(fracPart))
-	if exp < math.MinInt64+fracLen {
-		return 0, false
-	}
-	shift := exp - fracLen
-	if shift < 0 {
-		if shift < -int64(len(digits)) {
-			return 0, false
-		}
-		cut := len(digits) + int(shift)
-		for i := cut; i < len(digits); i++ {
-			if digits[i] != '0' {
-				return 0, false
-			}
-		}
-		digits = digits[:cut]
-		if digits == "" {
-			return 0, true
-		}
-	} else if shift > 0 {
-		if shift > 19 || int64(len(digits))+shift > 19 {
-			return 0, false
-		}
-		digits += strings.Repeat("0", int(shift))
-	}
-
-	if neg {
-		digits = "-" + digits
-	}
-	n, errParse := strconv.ParseInt(digits, 10, 64)
-	if errParse != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-// ParseGoogleInBandRPCError inspects an HTTP response payload for an object
-// ({"error":{...}}), response-wrapped ({"response":{"error":{...}}}), or
-// array-wrapped ([{"error":{...}}]) Google RPC error envelope.
-func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		return GoogleInBandRPCError{}, false
-	}
-	top := ojson.ParseBytes(trimmed)
-	var obj ojson.Result
-	switch {
-	case top.IsObject():
-		obj = top
-	case top.IsArray():
-		arr := top.Array()
-		if len(arr) == 0 || !arr[0].IsObject() {
-			return GoogleInBandRPCError{}, false
-		}
-		obj = arr[0]
-	default:
-		return GoogleInBandRPCError{}, false
-	}
-
-	info := SummarizeGoogleRPCErrorInfo(trimmed)
+func parseGoogleInBandRPCErrorObject(obj ojson.Result, info GoogleRPCErrorInfoSummary, singleObject bool) (GoogleInBandRPCError, bool) {
 	errNode := obj.Get("error")
 	if !errNode.Exists() || errNode.Type == ojson.Null {
 		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
@@ -849,13 +695,16 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		}
 	}
 	if !errNode.Exists() || errNode.Type == ojson.Null {
-		if !obj.Get("details").IsArray() && info.StrictDenialReason == "" {
+		if !obj.Get("details").IsArray() && (!singleObject || info.StrictDenialReason == "") {
 			return GoogleInBandRPCError{}, false
 		}
 		errNode = obj
 	}
 	// A structured denial also takes precedence over an OAuth string envelope.
 	if !errNode.IsObject() && info.StrictDenialReason != "" {
+		if !singleObject && !isNonEmptyNonObjectRPCError(errNode) {
+			return GoogleInBandRPCError{}, false
+		}
 		return GoogleInBandRPCError{HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
 	}
 	switch errNode.Type {
@@ -923,8 +772,11 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	}
 	details := errNode.Get("details")
 	hasDetails := details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !info.HasErrorInfo && !hasNonEmptyRPCErrorFields(errNode) {
-		return GoogleInBandRPCError{}, false
+	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !HasNonEmptyGoogleRPCErrorFields(errNode) {
+		hasOwnErrorInfo := info.HasErrorInfo && (singleObject || SummarizeGoogleRPCErrorInfo([]byte(obj.Raw)).HasErrorInfo)
+		if !hasOwnErrorInfo {
+			return GoogleInBandRPCError{}, false
+		}
 	}
 	out.HasErrorInfo = info.HasErrorInfo
 	out.ErrorInfoReasons = info.Reasons
@@ -943,11 +795,60 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	return out, true
 }
 
-// hasNonEmptyRPCErrorFields reports whether a JSON error object contains at
-// least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
+// ParseGoogleInBandRPCError inspects an HTTP response payload for an object
+// ({"error":{...}}), response-wrapped ({"response":{"error":{...}}}), or
+// array-wrapped ([{"error":{...}}] or [{"candidates":[]},{"error":{...}}])
+// Google RPC error envelope.
+func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return GoogleInBandRPCError{}, false
+	}
+	top := ojson.ParseBytes(trimmed)
+	info := SummarizeGoogleRPCErrorInfo(trimmed)
+	switch {
+	case top.IsObject():
+		return parseGoogleInBandRPCErrorObject(top, info, true)
+	case top.IsArray():
+		var (
+			matched   GoogleInBandRPCError
+			okMatched bool
+			hasObject bool
+		)
+		top.ForEach(func(_, item ojson.Result) bool {
+			if !item.IsObject() {
+				return true
+			}
+			hasObject = true
+			if parsed, okParsed := parseGoogleInBandRPCErrorObject(item, info, false); okParsed {
+				matched = parsed
+				okMatched = true
+				return false
+			}
+			return true
+		})
+		if okMatched {
+			return matched, true
+		}
+		if hasObject && info.StrictDenialReason != "" {
+			return GoogleInBandRPCError{
+				HasErrorInfo:       info.HasErrorInfo,
+				HasStrictDenial:    true,
+				StrictDenialReason: info.StrictDenialReason,
+				ErrorInfoReasons:   info.Reasons,
+			}, true
+		}
+		return GoogleInBandRPCError{}, false
+	default:
+		return GoogleInBandRPCError{}, false
+	}
+}
+
+// HasNonEmptyGoogleRPCErrorFields reports whether a JSON error object contains
+// at least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
 // error envelopes with only non-string or nested fields are still detected as
 // upstream failures without serializing their contents into public summaries.
-func hasNonEmptyRPCErrorFields(errNode ojson.Result) bool {
+func HasNonEmptyGoogleRPCErrorFields(errNode ojson.Result) bool {
 	hasField := false
 	errNode.ForEach(func(k, v ojson.Result) bool {
 		if !v.Exists() || v.Type == ojson.Null {
@@ -1087,10 +988,10 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 		cfg = &config.Config{}
 	}
 	if httpClient != nil {
-		return &AntigravityAuth{httpClient: httpClient}
+		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform}
 	}
 	return &AntigravityAuth{
-		httpClient: newAntigravityAuthHTTPClient(cfg),
+		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform,
 	}
 }
 
@@ -1137,11 +1038,11 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
-	return misc.AntigravityRequestUserAgent("")
+	return misc.AntigravityUserAgentForPlatform(o.platform)
 }
 
 func (o *AntigravityAuth) onboardUserAgent() string {
-	return misc.AntigravityOnboardUserUserAgent("")
+	return misc.AntigravityOnboardUserUserAgent(o.shortUserAgent())
 }
 
 func extractCloudaicompanionProject(data map[string]any) string {

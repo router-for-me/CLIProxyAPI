@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -273,6 +274,93 @@ func TestRefreshModelDefinitions_UpdatesCatalogAndReportsChangedProviders(t *tes
 	h.RefreshModelDefinitions(ctxFail)
 	if recFail.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d; body = %s", recFail.Code, http.StatusBadGateway, recFail.Body.String())
+	}
+}
+
+func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
+	modelsDir := filepath.Join("..", "..", "..", "registry", "models")
+	baseModels, errReadModels := os.ReadFile(filepath.Join(modelsDir, "models.json"))
+	if errReadModels != nil {
+		t.Fatal(errReadModels)
+	}
+	baseCodex, errReadCodex := os.ReadFile(filepath.Join(modelsDir, "codex_client_models.json"))
+	if errReadCodex != nil {
+		t.Fatal(errReadCodex)
+	}
+	baseDevin, errReadDevin := os.ReadFile(filepath.Join(modelsDir, "devin_models.json"))
+	if errReadDevin != nil {
+		t.Fatal(errReadDevin)
+	}
+
+	generalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseModels)
+	}))
+	t.Cleanup(generalSrv.Close)
+
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseCodex)
+	}))
+	t.Cleanup(codexSrv.Close)
+
+	devinSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseDevin)
+	}))
+	t.Cleanup(devinSrv.Close)
+
+	var proxiedHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedHits.Add(1)
+		outbound, errReq := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
+		if errReq != nil {
+			http.Error(w, errReq.Error(), http.StatusBadGateway)
+			return
+		}
+		outbound.Header = r.Header.Clone()
+		direct := &http.Client{Transport: &http.Transport{Proxy: nil}}
+		resp, errDo := direct.Do(outbound)
+		if errDo != nil {
+			http.Error(w, errDo.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Errorf("proxy upstream response body close error: %v", errClose)
+			}
+		}()
+		for key, values := range resp.Header {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	cfg := &config.Config{
+		AuthDir: t.TempDir(),
+		SDKConfig: config.SDKConfig{
+			ProxyURL: proxySrv.URL,
+		},
+		Models: config.ModelCatalogs{
+			Catalog:      generalSrv.URL,
+			CodexCatalog: codexSrv.URL,
+			DevinCatalog: devinSrv.URL,
+		},
+	}
+	h := NewHandlerWithoutConfigFilePath(cfg, nil)
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/model-definitions/refresh", nil)
+	h.RefreshModelDefinitions(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if proxiedHits.Load() != 3 {
+		t.Fatalf("proxiedHits = %d, want 3 (all three catalogs routed via configured proxy-url)", proxiedHits.Load())
 	}
 }
 

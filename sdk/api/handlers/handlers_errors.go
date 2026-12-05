@@ -19,6 +19,9 @@ func statusFromError(err error) int {
 }
 
 func isAuthSelectionUnavailable(err error) bool {
+	if coreauth.IsExplicitSchedulerRejection(err) {
+		return false
+	}
 	type modelCooldownMarker interface {
 		IsModelCooldown() bool
 	}
@@ -36,8 +39,8 @@ func isAuthSelectionUnavailable(err error) bool {
 }
 
 func enrichAuthSelectionError(err error, providers []string, model string) error {
-	if err == nil {
-		return nil
+	if err == nil || coreauth.IsExplicitSchedulerRejection(err) {
+		return err
 	}
 
 	type modelCooldownMarker interface {
@@ -134,8 +137,9 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 				continue
 			}
 			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+			// Retry-After / Retry-After-Ms; keep the value written above.
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
 				continue
 			}
 			c.Writer.Header().Del(key)
@@ -201,7 +205,8 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
 				continue
 			}
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
 				continue
 			}
 			c.Writer.Header().Del(key)

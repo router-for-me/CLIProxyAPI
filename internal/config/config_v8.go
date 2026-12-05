@@ -1265,5 +1265,8 @@ func ValidateV8Config(data []byte) error {
 	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
 		return errAntigravity
 	}
+	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
+		return errKVStore
+	}
 	return nil
 }

@@ -1651,3 +1651,57 @@ func TestConvertOpenAIRequestToAntigravityMapsStopSequences(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertOpenAIRequestToAntigravity_AnthropicAliasesSanitizeUnsignedReasoning(t *testing.T) {
+	models := []string{
+		"claude-opus-5-5-high",
+		"fable-5",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom",
+		"anthropic/custom-gpt",
+	}
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			inputJSON := []byte(`{
+				"model": "` + model + `",
+				"messages": [
+					{"role": "user", "content": "hi"},
+					{"role": "assistant", "reasoning_content": "secret thought", "content": "hello"},
+					{"role": "user", "content": "continue"}
+				]
+			}`)
+			out, errConvert := ConvertOpenAIRequestToAntigravity(model, inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertOpenAIRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+			if len(parts) != 1 {
+				t.Fatalf("model %q: expected unsigned reasoning_content thought part to be stripped leaving 1 part, got %d: %s", model, len(parts), string(out))
+			}
+			if parts[0].Get("thought").Bool() || parts[0].Get("text").String() != "hello" {
+				t.Fatalf("model %q: expected only plain text hello, got: %s", model, parts[0].Raw)
+			}
+		})
+	}
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "provider:opus-4-6",
+			"messages": [
+				{"role": "user", "content": "hi"},
+				{"role": "assistant", "reasoning_content": "secret thought", "content": "hello"},
+				{"role": "user", "content": "continue"}
+			]
+		}`)
+		out, errConvert := ConvertOpenAIRequestToAntigravity("provider:opus-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToAntigravity(provider:opus-4-6) error = %v", errConvert)
+		}
+		parts := ojson.GetBytesNoCopy(out, "request.contents.1.parts").Array()
+		if len(parts) != 2 || !parts[0].Get("thought").Bool() {
+			t.Fatalf("expected provider:opus-4-6 to follow non-Claude branch matching executor, got: %s", string(out))
+		}
+	})
+}
