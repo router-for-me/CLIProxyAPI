@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -2076,6 +2077,78 @@ func isTypedTOSViolationError(err error) bool {
 // IsTOSViolationError reports whether err represents a terminal Antigravity TOS_VIOLATION.
 func IsTOSViolationError(err error) bool {
 	return isTOSViolationError(err)
+}
+
+// ParseStructuredTOSViolationBody reports whether body is valid JSON carrying a
+// typed google.rpc.ErrorInfo detail with a TOS_VIOLATION reason, returning any
+// extracted operator-facing appeal URL and link text.
+func ParseStructuredTOSViolationBody(body []byte) (bool, string, string) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return false, "", ""
+	}
+	matched := false
+	appealURL := ""
+	appealURLText := ""
+	antigravity.VisitGoogleRPCErrorInfo(trimmed, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Untyped || !antigravity.IsTOSViolationReason(info.Reason) {
+			return
+		}
+		matched = true
+		if appealURL == "" {
+			if urlVal := strings.TrimSpace(info.Metadata.Get("appeal_url").Str); urlVal != "" {
+				appealURL = strings.Clone(urlVal)
+			}
+		}
+		if appealURLText == "" {
+			if textVal := strings.TrimSpace(info.Metadata.Get("appeal_url_link_text").Str); textVal != "" {
+				appealURLText = strings.Clone(textVal)
+			}
+		}
+	})
+	return matched, appealURL, appealURLText
+}
+
+// TOSAppealMetadata extracts operator-facing TOS appeal metadata from typed
+// executor errors, core auth errors, or structured Google RPC ErrorInfo bodies.
+func TOSAppealMetadata(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	appealURL := ""
+	appealURLText := ""
+	type tosMetadataProvider interface {
+		TOSAppealMetadata() map[string]string
+	}
+	var tmp tosMetadataProvider
+	if errors.As(err, &tmp) && tmp != nil {
+		if meta := tmp.TOSAppealMetadata(); len(meta) > 0 {
+			appealURL = strings.TrimSpace(meta[antigravityTOSAppealURLMetaKey])
+			appealURLText = strings.TrimSpace(meta[antigravityTOSAppealTextMetaKey])
+		}
+	}
+	var authErr *Error
+	if errors.As(err, &authErr) && authErr != nil && len(authErr.Metadata) > 0 {
+		if appealURL == "" {
+			appealURL = strings.TrimSpace(authErr.Metadata[antigravityTOSAppealURLMetaKey])
+		}
+		if appealURLText == "" {
+			appealURLText = strings.TrimSpace(authErr.Metadata[antigravityTOSAppealTextMetaKey])
+		}
+	}
+	if appealURL == "" || appealURLText == "" {
+		if body := antigravityGoogleRPCErrorBodyFromError(err); body != "" {
+			if matched, bodyURL, bodyText := ParseStructuredTOSViolationBody([]byte(body)); matched {
+				if appealURL == "" {
+					appealURL = bodyURL
+				}
+				if appealURLText == "" {
+					appealURLText = bodyText
+				}
+			}
+		}
+	}
+	return appealURL, appealURLText
 }
 
 func isTOSViolationError(err error) bool {

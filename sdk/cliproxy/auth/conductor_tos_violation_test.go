@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -583,5 +584,66 @@ func TestAntigravityContactSupportTOSViolationConductor(t *testing.T) {
 	}
 	if got := authMetadataString(other, antigravityTOSDisabledReasonKey); got != "MANUAL_OPERATOR_HOLD" {
 		t.Fatalf("unrelated disabled_reason mutated to %q, want MANUAL_OPERATOR_HOLD", got)
+	}
+}
+
+type tosAppealProviderStub struct {
+	msg        string
+	appealURL  string
+	appealText string
+}
+
+func (e tosAppealProviderStub) Error() string { return e.msg }
+func (e tosAppealProviderStub) TOSAppealMetadata() map[string]string {
+	return map[string]string{
+		"tos_appeal_url":      e.appealURL,
+		"tos_appeal_url_text": e.appealText,
+	}
+}
+
+func TestParseStructuredTOSViolationBodyAndAppealMetadata(t *testing.T) {
+	const (
+		appealURL  = "https://forms.gle/test-appeal"
+		appealText = "Submit appeal"
+	)
+	objBody := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/test-appeal","appeal_url_link_text":"Submit appeal"}}]}}`
+	arrBody := "[" + objBody + "]"
+	envBody := `{"response":` + objBody + "}"
+	untypedBody := `{"error":{"code":403,"details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/test-appeal"}}]}}`
+	nonTOSBody := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED"}]}}`
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantOK   bool
+		wantURL  string
+		wantText string
+	}{
+		{name: "object", body: objBody, wantOK: true, wantURL: appealURL, wantText: appealText},
+		{name: "array", body: arrBody, wantOK: true, wantURL: appealURL, wantText: appealText},
+		{name: "response_envelope", body: envBody, wantOK: true, wantURL: appealURL, wantText: appealText},
+		{name: "untyped_rejected", body: untypedBody, wantOK: false},
+		{name: "non_tos_rejected", body: nonTOSBody, wantOK: false},
+		{name: "invalid_json", body: "not-json", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOK, gotURL, gotText := ParseStructuredTOSViolationBody([]byte(tc.body))
+			if gotOK != tc.wantOK || gotURL != tc.wantURL || gotText != tc.wantText {
+				t.Fatalf("ParseStructuredTOSViolationBody() = (%t, %q, %q), want (%t, %q, %q)", gotOK, gotURL, gotText, tc.wantOK, tc.wantURL, tc.wantText)
+			}
+		})
+	}
+
+	if u, txt := TOSAppealMetadata(nil); u != "" || txt != "" {
+		t.Fatalf("TOSAppealMetadata(nil) = (%q, %q), want empty", u, txt)
+	}
+	if u, txt := TOSAppealMetadata(tosAppealProviderStub{msg: "suspended", appealURL: appealURL, appealText: appealText}); u != appealURL || txt != appealText {
+		t.Fatalf("TOSAppealMetadata(provider) = (%q, %q), want (%q, %q)", u, txt, appealURL, appealText)
+	}
+	if u, txt := TOSAppealMetadata(&Error{Code: "tos_violation", HTTPStatus: http.StatusForbidden, Metadata: map[string]string{"tos_appeal_url": appealURL, "tos_appeal_url_text": appealText}}); u != appealURL || txt != appealText {
+		t.Fatalf("TOSAppealMetadata(*Error) = (%q, %q), want (%q, %q)", u, txt, appealURL, appealText)
+	}
+	if u, txt := TOSAppealMetadata(errors.New(objBody)); u != appealURL || txt != appealText {
+		t.Fatalf("TOSAppealMetadata(body) = (%q, %q), want (%q, %q)", u, txt, appealURL, appealText)
 	}
 }
