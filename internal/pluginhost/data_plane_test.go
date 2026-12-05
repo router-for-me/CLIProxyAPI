@@ -927,3 +927,22 @@ func TestServeDataPlaneHTTPRejectsInvalidPluginStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestHasDataPlaneRouteKeepsExactPath(t *testing.T) {
+	route := pluginapi.DataPlaneRoute{
+		Method: http.MethodPost,
+		Path:   "/custom",
+		Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+			return pluginapi.DataPlaneResponse{}, nil
+		}),
+	}
+	host := newDataPlaneHostForTest("tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+	host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+	if !host.HasDataPlaneRoute(http.MethodPost, "/custom") {
+		t.Fatal("declared route is not registered")
+	}
+	if host.HasDataPlaneRoute(http.MethodPost, "/custom ") {
+		t.Fatal("a trailing space matched the declared route")
+	}
+}
