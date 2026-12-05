@@ -233,8 +233,13 @@ func setOutputTimingInterval(timing *usage.OutputTiming, end *int64) {
 }
 
 func (t *outputTimingTracker) hiddenReasoning(detail usage.Detail) string {
+	// A signature-only thinking block still open at EOF is opaque reasoning too.
+	opaque := t.opaqueReasoning
+	for _, block := range t.claudeThinking {
+		opaque = opaque || (block.signature && !block.text)
+	}
 	switch {
-	case t.opaqueReasoning:
+	case opaque:
 		return usage.OutputTimingHiddenReasoningPresent
 	case detail.ReasoningTokensReported && detail.ReasoningTokens > 0 && !t.rawReasoning:
 		return usage.OutputTimingHiddenReasoningPresent

@@ -230,6 +230,7 @@ func TestOutputTimingHiddenReasoning(t *testing.T) {
 	}{
 		{"redacted", OutputProtocolClaude, []string{`{"type":"content_block_start","content_block":{"type":"redacted_thinking","data":"opaque"}}`}, usage.Detail{ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningPresent, 0},
 		{"signature only", OutputProtocolClaude, []string{thinkingStart, signature, thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningPresent, 0},
+		{"signature only at EOF", OutputProtocolClaude, []string{`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`, thinkingStart, signature}, usage.Detail{}, usage.OutputTimingHiddenReasoningPresent, 1},
 		{"summary and signature", OutputProtocolClaude, []string{thinkingStart, thinkingText, signature, thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningUnknown, 1},
 		{"no thinking blocks", OutputProtocolClaude, []string{`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`}, usage.Detail{}, usage.OutputTimingHiddenReasoningAbsent, 1},
 		{"Claude no output", OutputProtocolClaude, []string{thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningUnknown, 0},
