@@ -1972,7 +1972,8 @@ type DataPlaneAPI interface {
 type DataPlaneRegistrationRequest struct {
 	// Plugin is the metadata of the plugin being registered.
 	Plugin Metadata
-	// BasePath is the public data-plane prefix plugins may register under.
+	// BasePath is the conventional public data-plane prefix. It is informational:
+	// routes may use any absolute path except the reserved management namespaces.
 	BasePath string
 }
 
