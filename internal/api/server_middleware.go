@@ -371,6 +371,12 @@ func (s *Server) exampleAPIKeySafeModeMiddleware() gin.HandlerFunc {
 		}
 
 		path := c.Request.URL.Path
+		// A plugin route can live anywhere, including next to the management
+		// page, so it is never exempt from safe mode.
+		if s.isPluginDataPlaneRoute(c.Request.Method, path) {
+			s.abortExampleAPIKeySafeMode(c)
+			return
+		}
 		if path == exampleAPIKeyManagementPath && c.Query("safe-mode") == "configure" {
 			c.Next()
 			return
@@ -379,18 +385,21 @@ func (s *Server) exampleAPIKeySafeModeMiddleware() gin.HandlerFunc {
 			s.serveExampleAPIKeyWarningPage(c)
 			return
 		}
-		if !isExampleAPIKeySafeModeProxyPath(path) && !s.isPluginDataPlaneRoute(c.Request.Method, path) {
+		if !isExampleAPIKeySafeModeProxyPath(path) {
 			c.Next()
 			return
 		}
-
-		closeUnconsumedRequestOnAbort(c)
-		c.Header("X-CPA-SAFE-MODE", "example-api-key")
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-			"error":   "unsafe_example_api_key",
-			"message": "Proxy API endpoints are disabled because api-keys contains template values. Open /management.html?safe-mode=configure, update api-keys in Management, then retry.",
-		})
+		s.abortExampleAPIKeySafeMode(c)
 	}
+}
+
+func (s *Server) abortExampleAPIKeySafeMode(c *gin.Context) {
+	closeUnconsumedRequestOnAbort(c)
+	c.Header("X-CPA-SAFE-MODE", "example-api-key")
+	c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+		"error":   "unsafe_example_api_key",
+		"message": "Proxy API endpoints are disabled because api-keys contains template values. Open /management.html?safe-mode=configure, update api-keys in Management, then retry.",
+	})
 }
 
 func (s *Server) serveExampleAPIKeyWarningPage(c *gin.Context) {
