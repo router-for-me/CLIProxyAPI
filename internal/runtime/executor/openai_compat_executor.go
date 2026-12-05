@@ -628,11 +628,16 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 
-	body, errRead := io.ReadAll(httpResp.Body)
+	const maxRawResponseBytes = 64 << 20
+	body, errRead := io.ReadAll(io.LimitReader(httpResp.Body, maxRawResponseBytes+1))
 	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		err = errRead
+		return resp, err
+	}
+	if int64(len(body)) > maxRawResponseBytes {
+		err = statusErr{code: http.StatusBadGateway, msg: "upstream response exceeds the raw path limit"}
 		return resp, err
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
