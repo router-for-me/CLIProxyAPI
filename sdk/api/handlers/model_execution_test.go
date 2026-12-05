@@ -2110,3 +2110,34 @@ func TestExecuteModelPluginUpstreamPathMetadata(t *testing.T) {
 		t.Fatalf("request without UpstreamPath carried plugin upstream path metadata %v", got)
 	}
 }
+
+func TestExecuteModelForwardsUpstreamStatus(t *testing.T) {
+	model := "status-model"
+	executor := &modelExecutionCaptureExecutor{
+		provider: "openai-compatible-test",
+		execute: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{Payload: []byte(`{}`), StatusCode: http.StatusCreated}, nil
+		},
+		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`data: {}`)}
+			close(chunks)
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+
+	resp, errMsg := handler.ExecuteModel(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Body:          []byte(`{"model":"status-model"}`),
+		UpstreamPath:  "/embeddings",
+	})
+	if errMsg != nil {
+		t.Fatalf("ExecuteModel() error = %+v", errMsg)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("StatusCode = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+}
