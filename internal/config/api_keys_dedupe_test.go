@@ -225,3 +225,53 @@ api-keys:
 		t.Fatalf("second weight = %q, want 5", got)
 	}
 }
+
+func TestDedupeAPIKeyGroupsKeepsMalformedDuplicateKeys(t *testing.T) {
+	root := parseDedupeDoc(t, `
+api-keys:
+  claude:
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: key-one
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        api-key: key-two
+`)
+
+	if removed := DedupeAPIKeyGroups(root); removed != 0 {
+		t.Fatalf("removed = %d, want 0", removed)
+	}
+	if entries := sequenceEntries(t, root, "api-keys.claude"); len(entries) != 2 {
+		t.Fatalf("entries = %d, want both entries kept for validation", len(entries))
+	}
+}
+
+func TestDedupeAPIKeyGroupsFingerprintHasNoCollisions(t *testing.T) {
+	root := parseDedupeDoc(t, `
+api-keys:
+  claude:
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: "x;weight=!!int=5"
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: x
+          weight: 5
+`)
+
+	if removed := DedupeAPIKeyGroups(root); removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	entries := sequenceEntries(t, root, "api-keys.claude")
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	keys := yamlPath(entries[0], "keys")
+	if keys == nil || keys.Kind != yaml.SequenceNode || len(keys.Content) != 2 {
+		t.Fatalf("keys = %#v, want both distinct key mappings", keys)
+	}
+}

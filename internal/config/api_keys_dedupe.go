@@ -2,6 +2,7 @@ package config
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -44,7 +45,13 @@ func dedupeProviderSequence(seq *yaml.Node) int {
 			out = append(out, item)
 			continue
 		}
-		mergeProviderKeys(kept, item)
+		// Keep the duplicate when its keys cannot be merged safely. Schema
+		// validation runs after this pass and will report the malformed entry
+		// instead of the save silently discarding it.
+		if !mergeProviderKeys(kept, item) {
+			out = append(out, item)
+			continue
+		}
 		removed++
 	}
 	seq.Content = out
@@ -89,19 +96,24 @@ func providerField(node *yaml.Node, key string) string {
 }
 
 // mergeProviderKeys appends every key of dup that kept does not already carry.
-func mergeProviderKeys(kept, dup *yaml.Node) {
+// It reports false when either key list has a shape it cannot inspect safely;
+// the caller then keeps the duplicate so validation can reject it.
+func mergeProviderKeys(kept, dup *yaml.Node) bool {
 	dupKeys := yamlPath(dup, "keys")
-	if dupKeys == nil || dupKeys.Kind != yaml.SequenceNode {
-		return
+	if dupKeys == nil {
+		return true
+	}
+	if dupKeys.Kind != yaml.SequenceNode {
+		return false
 	}
 	keptKeys := yamlPath(kept, "keys")
 	if keptKeys == nil {
 		kept.Content = append(kept.Content,
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "keys"}, dupKeys)
-		return
+		return true
 	}
 	if keptKeys.Kind != yaml.SequenceNode {
-		return
+		return false
 	}
 	seen := make(map[string]struct{}, len(keptKeys.Content))
 	for _, key := range keptKeys.Content {
@@ -119,6 +131,7 @@ func mergeProviderKeys(kept, dup *yaml.Node) {
 		}
 		keptKeys.Content = append(keptKeys.Content, key)
 	}
+	return true
 }
 
 // providerKeyIdentity fingerprints the whole key mapping, so one secret with
@@ -131,8 +144,9 @@ func providerKeyIdentity(node *yaml.Node) string {
 	return fingerprintNode(node)
 }
 
-// fingerprintNode renders a node as an order-independent string. Comments are
-// excluded so cosmetic edits do not change identity.
+// fingerprintNode renders a node as an unambiguous, order-independent string.
+// Every part carries its byte length, so scalar contents cannot collide with
+// separators; comments are excluded so cosmetic edits do not change identity.
 func fingerprintNode(node *yaml.Node) string {
 	if node == nil {
 		return "~"
@@ -141,19 +155,24 @@ func fingerprintNode(node *yaml.Node) string {
 	case yaml.MappingNode:
 		pairs := make([]string, 0, len(node.Content)/2)
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			pairs = append(pairs, node.Content[i].Value+"="+fingerprintNode(node.Content[i+1]))
+			pairs = append(pairs, fingerprintPart(node.Content[i].Value)+fingerprintPart(fingerprintNode(node.Content[i+1])))
 		}
 		sort.Strings(pairs)
-		return "{" + strings.Join(pairs, ";") + "}"
+		return "M" + fingerprintPart(strings.Join(pairs, ""))
 	case yaml.SequenceNode:
-		items := make([]string, 0, len(node.Content))
+		var b strings.Builder
+		b.WriteString("S")
 		for _, item := range node.Content {
-			items = append(items, fingerprintNode(item))
+			b.WriteString(fingerprintPart(fingerprintNode(item)))
 		}
-		return "[" + strings.Join(items, ",") + "]"
+		return b.String()
 	case yaml.AliasNode:
-		return fingerprintNode(node.Alias)
+		return "A" + fingerprintNode(node.Alias)
 	default:
-		return node.Tag + "=" + node.Value
+		return "V" + fingerprintPart(node.Tag) + fingerprintPart(node.Value)
 	}
+}
+
+func fingerprintPart(value string) string {
+	return strconv.Itoa(len(value)) + ":" + value
 }
