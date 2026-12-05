@@ -176,6 +176,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
@@ -264,7 +265,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	sawOutputDelta := false
-	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	if buffering {
 		for scanner.Scan() {
 			line := scanner.Bytes()

@@ -451,7 +451,8 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				continue
 			}
-			observeCodexTokenEvent(reporter, payload)
+			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
+			helps.ObserveResponsesTTFT(reporter, payload)
 			frameHeaders := recordCodexWebsocketFrame(ctx, e.cfg, payload, frame.stamp)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
@@ -753,7 +754,8 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if len(payload) == 0 {
 				continue
 			}
-			observeCodexTokenEvent(reporter, payload)
+			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
+			helps.ObserveResponsesTTFT(reporter, payload)
 			frameHeaders := recordCodexWebsocketFrame(ctx, e.cfg, payload, frame.stamp)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)

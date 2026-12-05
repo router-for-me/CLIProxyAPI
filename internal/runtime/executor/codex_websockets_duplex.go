@@ -1038,7 +1038,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			// Steering acknowledgements, pending notifications and failures are opaque:
 			// preserve their IDs, input, sequence numbers and event types byte-for-byte.
 			if strings.HasPrefix(eventType, "response.steer.") {
-				helps.ObserveOutputFrame(reporter, helps.OutputProtocolResponses, payload)
+				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
 				id := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.id").String())
 				parent := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.previous_response_id").String())
 				metadataMu.Lock()
@@ -1126,7 +1126,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				eventReporter.SetUpstreamID(failedID)
 				if credentialFailure != nil {
 					if !ambiguous {
-						observeCodexTokenEvent(eventReporter, payload)
+						helps.ObserveOutputFrameAt(eventReporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
+						helps.ObserveResponsesTTFT(eventReporter, payload)
 						logging.MergeResponseHeaders(eventCtx, frameHeaders)
 						eventReporter.PublishFailure(eventCtx, credentialFailure)
 					}
@@ -1148,7 +1149,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return
 				}
 			}
-			observeCodexTokenEvent(eventReporter, payload)
+			helps.ObserveOutputFrameAt(eventReporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
+			helps.ObserveResponsesTTFT(eventReporter, payload)
 			logging.MergeResponseHeaders(eventCtx, frameHeaders)
 			restoreMultiAgent := !eventPrepared.multiAgentV2Conflict && (eventPrepared.optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgent)

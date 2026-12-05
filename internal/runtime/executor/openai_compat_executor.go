@@ -473,6 +473,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	// Early role/empty frames are only first-packet fallbacks, not effective tokens.
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolChat)
 	httpResp, err := helps.DoHTTP(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -616,7 +617,6 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return false
 		}
 
-		reporter.BeginOutputTiming(helps.OutputProtocolChat)
 	scanLoop:
 		for scanner.Scan() {
 			line := scanner.Bytes()

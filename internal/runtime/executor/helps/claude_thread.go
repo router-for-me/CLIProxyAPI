@@ -194,13 +194,13 @@ func claudeThreadBetaKVKey(key claudeThreadBetaKey) string {
 // StreamReader withholds terminal events until message_stop confirms success.
 // This is before translation, so even translators that finish on message_delta
 // cannot expose completion before the next turn can load its Thread profile.
-func (r *ClaudeThreadBetaRequest) StreamReader(body io.Reader, beforeComplete func(string)) io.Reader {
+func (r *ClaudeThreadBetaRequest) StreamReader(body io.Reader, beforeComplete func(string), observeFrames ...func([]byte)) io.Reader {
 	if r == nil {
 		return body
 	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(nil, claudeThreadEventLimit)
-	return &claudeThreadStreamReader{scanner: scanner, commit: func(messageID string) {
+	return &claudeThreadStreamReader{scanner: scanner, observeFrames: observeFrames, commit: func(messageID string) {
 		if beforeComplete != nil {
 			beforeComplete(messageID)
 		}
@@ -209,13 +209,14 @@ func (r *ClaudeThreadBetaRequest) StreamReader(body io.Reader, beforeComplete fu
 }
 
 type claudeThreadStreamReader struct {
-	scanner   *bufio.Scanner
-	commit    func(string)
-	ready     bytes.Buffer
-	pending   bytes.Buffer
-	messageID string
-	failed    bool
-	finished  bool
+	scanner       *bufio.Scanner
+	observeFrames []func([]byte)
+	commit        func(string)
+	ready         bytes.Buffer
+	pending       bytes.Buffer
+	messageID     string
+	failed        bool
+	finished      bool
 }
 
 func (r *claudeThreadStreamReader) Read(p []byte) (int, error) {
@@ -246,8 +247,13 @@ func (r *claudeThreadStreamReader) Read(p []byte) (int, error) {
 			return 0, io.ErrUnexpectedEOF
 		}
 		payload := claudeThreadEventPayload(event.Bytes())
-		if bytes.HasPrefix(payload, []byte("{")) && !ojson.ValidBytes(payload) {
-			return 0, errors.New("malformed Claude Thread stream event")
+		if bytes.HasPrefix(payload, []byte("{")) {
+			if !ojson.ValidBytes(payload) {
+				return 0, errors.New("malformed Claude Thread stream event")
+			}
+			for _, observeFrame := range r.observeFrames {
+				observeFrame(payload)
+			}
 		}
 		if r.pending.Len()+event.Len() > claudeThreadEventLimit {
 			return 0, errors.New("Claude Thread completion exceeds buffer limit")

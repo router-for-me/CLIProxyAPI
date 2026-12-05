@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"math"
 	"net/http"
 	"testing"
 
@@ -9,6 +10,18 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestOutputTimingCalibrationCodexWebsocketBackpressure(t *testing.T) {
+	upstream := codexTimingUpstream(true)
+	upstream.metadata = nil
+	upstream.drainPause = 2 * calibrationDelay
+	record, written := upstream.run(t, calibrationChunkCount, 0, 0, false)
+	timing := requireCalibrationTiming(t, record, usage.OutputTimingMeasured, calibrationChunkCount)
+	measured := *timing.LastOutputMs - *timing.FirstOutputMs
+	if diff := math.Abs(measured - calibrationMilliseconds(written)); diff > calibrationMilliseconds(calibrationTolerance) {
+		t.Errorf("output span %.3f ms, upstream span %v, difference %.3f ms", measured, written, diff)
+	}
+}
 
 func codexTimingUpstream(ws bool) calibrationUpstream {
 	return calibrationUpstream{

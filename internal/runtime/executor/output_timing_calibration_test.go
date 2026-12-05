@@ -36,10 +36,12 @@ type calibrationUpstream struct {
 	model       string
 	format      sdktranslator.Format
 	payload     string
+	headers     http.Header
 	metadata    []string
 	content     func(int) string
 	terminal    []string
 	websocket   bool
+	drainPause  time.Duration
 }
 
 func TestOutputTimingCalibration(t *testing.T) {
@@ -98,6 +100,76 @@ func TestOutputTimingCalibration(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestOutputTimingCalibrationClaudeThreadGate(t *testing.T) {
+	upstream := claudeTimingUpstream()
+	upstream.payload = `{"max_tokens":128,"thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}`
+	upstream.headers = http.Header{"Anthropic-Beta": []string{"message-threads-2026-08-12"}}
+	upstream.metadata[0] = `{"type":"message_start","message":{"id":"msg_timing","model":"claude-haiku-5-5","role":"assistant","content":[]}}`
+	content := upstream.content(0)
+	closeBlock, messageDelta, messageStop := upstream.terminal[0], upstream.terminal[1], upstream.terminal[2]
+	upstream.content = func(i int) string {
+		if i == 0 {
+			return content
+		}
+		return content + "\n\ndata: " + closeBlock + "\n\ndata: " + messageDelta
+	}
+	t.Run("completed", func(t *testing.T) {
+		upstream.terminal = []string{messageStop}
+		record, _ := upstream.run(t, 2, 0, calibrationDelay, false)
+		timing := requireCalibrationTiming(t, record, usage.OutputTimingMeasured, 2)
+		if timing.UsageMs == nil || timing.TerminalMs == nil ||
+			*timing.TerminalMs-*timing.UsageMs < calibrationMilliseconds(calibrationDelay-calibrationTolerance) {
+			t.Errorf("usage-bearing message_delta should precede delayed message_stop: %s", calibrationTimingSummary(timing))
+		}
+	})
+	t.Run("truncated", func(t *testing.T) {
+		upstream.terminal = nil
+		record, _ := upstream.run(t, 2, 0, 0, true)
+		timing := requireCalibrationTiming(t, record, usage.OutputTimingIncomplete, 2)
+		if timing.UsageMs == nil || timing.TerminalMs != nil {
+			t.Errorf("truncated thread should observe message_delta without message_stop: %s", calibrationTimingSummary(timing))
+		}
+	})
+}
+
+// A wired stream rejected before its body reports no_output, not unsupported.
+func TestOutputTimingCalibrationRejectedBeforeStream(t *testing.T) {
+	for name, upstream := range map[string]calibrationUpstream{
+		"claude": claudeTimingUpstream(), "gemini": geminiTimingUpstream(),
+		"chat": chatTimingUpstream(), "codex_http": codexTimingUpstream(false),
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`)
+			}))
+			t.Cleanup(server.Close)
+			capture := &multiProviderUsageCapture{alias: t.Name(), records: make(chan usage.Record, 1)}
+			usage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() { usage.RegisterNamedPlugin(t.Name(), multiProviderNoopUsagePlugin{}) })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx = usage.WithRequestedModelAlias(usage.WithStream(ctx, true), capture.alias)
+			auth := &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"base_url": server.URL}}
+			result, errStream := upstream.newExecutor(&config.Config{}).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+				Model: upstream.model, Payload: []byte(upstream.payload),
+			}, cliproxyexecutor.Options{SourceFormat: upstream.format, Headers: upstream.headers, Stream: true})
+			if result != nil {
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						errStream = chunk.Err
+					}
+				}
+			}
+			if errStream == nil {
+				t.Fatal("rejected stream returned no error")
+			}
+			requireCalibrationTiming(t, capture.await(t), usage.OutputTimingNoOutput, 0)
 		})
 	}
 }
@@ -167,12 +239,15 @@ func (upstream calibrationUpstream) run(t *testing.T, chunks int, preamble, tail
 	auth := &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"base_url": server.URL}}
 	result, streamErr := upstream.newExecutor(cfg).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 		Model: upstream.model, Payload: []byte(upstream.payload),
-	}, cliproxyexecutor.Options{SourceFormat: upstream.format, Stream: true})
+	}, cliproxyexecutor.Options{SourceFormat: upstream.format, Headers: upstream.headers, Stream: true})
 	if result != nil {
+		pause := upstream.drainPause
 		for chunk := range result.Chunks {
 			if chunk.Err != nil {
 				streamErr = chunk.Err
 			}
+			time.Sleep(pause)
+			pause = 0
 		}
 	}
 	if (streamErr != nil) != wantFailure {

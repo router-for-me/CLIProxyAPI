@@ -65,10 +65,16 @@ func (r *UsageReporter) outputTimingBegun() bool {
 
 // ObserveOutputFrame captures an upstream frame before translation or delivery.
 func ObserveOutputFrame(r *UsageReporter, p OutputProtocol, payload []byte) {
+	ObserveOutputFrameAt(r, p, payload, time.Now())
+}
+
+// ObserveOutputFrameAt captures an upstream frame using its receipt time.
+func ObserveOutputFrameAt(r *UsageReporter, p OutputProtocol, payload []byte, at time.Time) {
 	if r == nil || len(payload) == 0 {
 		return
 	}
-	elapsed := time.Since(r.requestedAt).Round(time.Microsecond)
+	// A duplex follow-up reporter starts after its first frame was stamped; clamp to its origin.
+	elapsed := max(at.Sub(r.requestedAt), 0).Round(time.Microsecond)
 	offset := float64(elapsed) / float64(time.Millisecond)
 	tracker := &r.outputTiming
 	tracker.mu.Lock()

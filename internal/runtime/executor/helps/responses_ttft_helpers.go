@@ -116,15 +116,18 @@ func IsResponsesTokenEvent(payload []byte) bool {
 
 // ObserveResponsesTokenEvent tracks the frame for enabled output timing and records TTFT.
 func ObserveResponsesTokenEvent(reporter *UsageReporter, payload []byte) {
-	if reporter != nil && len(payload) > 0 {
-		reporter.ObserveResponseModel(payload)
+	if reporter != nil && reporter.outputTimingBegun() {
+		ObserveOutputFrame(reporter, OutputProtocolResponses, payload)
 	}
+	ObserveResponsesTTFT(reporter, payload)
+}
+
+// ObserveResponsesTTFT records the response model and observes the event for TTFT.
+func ObserveResponsesTTFT(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
-	if reporter.outputTimingBegun() {
-		ObserveOutputFrame(reporter, OutputProtocolResponses, payload)
-	}
+	reporter.ObserveResponseModel(payload)
 	if reporter.IsTTFTSet() {
 		return
 	}
@@ -133,12 +136,13 @@ func ObserveResponsesTokenEvent(reporter *UsageReporter, payload []byte) {
 
 func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOutput bool) outputFrame {
 	frame := outputFrame{usage: root.Get("response.usage").IsObject()}
-	event := root.Get("type").String()
+	event := CodexResponseEventType(payload)
 	switch event {
-	case "response.completed", "response.done":
-		frame.terminal = true
+	case "response.completed", "response.done", "response.incomplete":
+		frame.terminalError = event == "response.incomplete"
+		frame.terminal = !frame.terminalError
 		frame.outputDone = !hasPriorOutput && hasResponsesTerminalOutput(root.Get("response.output"))
-	case "response.incomplete", "response.failed", "error":
+	case "response.failed", "error":
 		frame.terminalError = true
 	case "response.reasoning_text.delta", "response.reasoning.delta":
 		frame.rawReasoning = hasOutputText(root, "delta")

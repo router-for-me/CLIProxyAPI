@@ -147,6 +147,12 @@ func TestOutputTimingStatus(t *testing.T) {
 		{"terminal error", OutputProtocolResponses, []string{
 			`{"type":"response.output_text.delta","delta":"partial"}`, `{"type":"response.incomplete","response":{}}`,
 		}, false, usage.OutputTimingIncomplete, 1, true},
+		{"terminal-only incomplete output", OutputProtocolResponses, []string{
+			`{"type":"response.incomplete","response":{"id":"r_buf","status":"incomplete","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}}`,
+		}, false, usage.OutputTimingIncomplete, 1, true},
+		{"typeless Codex error", OutputProtocolResponses, []string{
+			`{"error":{"type":"rate_limit_error","message":"Too many requests"},"headers":{"retry-after":"11","x-request-id":"req-inferred-type"}}`,
+		}, true, usage.OutputTimingNoOutput, 0, true},
 		{"failed record", OutputProtocolChat, []string{timingChatText, timingChatDone}, true, usage.OutputTimingIncomplete, 1, true},
 	}
 	for _, test := range tests {
