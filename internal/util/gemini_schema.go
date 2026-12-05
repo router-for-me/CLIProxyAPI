@@ -1830,12 +1830,12 @@ var numericSchemaConstraintKeywords = []string{
 // NormalizeJSONSchemaNumericConstraints converts string-encoded integer values on JSON Schema
 // numeric constraint keywords (minLength, maxLength, minItems, maxItems, minProperties,
 // maxProperties) to JSON numbers, and converts numeric Google Protobuf Schema.Type enum values
-// (1..7) on schema "type" keywords to standard lowercase JSON Schema type strings.
+// (1..7) and known string type names to standard lowercase JSON Schema type strings.
 // Google's Protobuf Schema wire/JSON format can emit int64 constraints as strings and enum
-// types as integers, whereas standard JSON Schema carriers (such as parametersJsonSchema)
-// require numeric constraints and string type names.
+// types as integers or uppercase strings, whereas standard JSON Schema carriers (such as
+// parametersJsonSchema) require numeric constraints and lowercase type names.
 func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
-	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasNumericSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
+	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
 		return jsonStr
 	}
 	root := ojson.Parse(jsonStr)
@@ -1860,12 +1860,25 @@ func normalizeNumericSchemaNodeDoc(raw string, node ojson.Result, prefix string,
 	walkJSONSchemaFields(node, prefix, func(key string, val ojson.Result, path string) {
 		switch key {
 		case "type":
-			if val.Type == ojson.Number {
-				if n, ok := parseSchemaNonNegativeInt(val.Raw); ok {
-					if typeName, okType := protoSchemaTypeName(n); okType {
-						_ = ensureDoc().Set(path, typeName)
+			normalizeType := func(value ojson.Result, valuePath string) {
+				if value.Type == ojson.Number {
+					if n, ok := parseSchemaNonNegativeInt(value.Raw); ok {
+						if typeName, okType := protoSchemaTypeName(n); okType {
+							_ = ensureDoc().Set(valuePath, typeName)
+						}
+					}
+				} else if value.Type == ojson.String {
+					if typeName, okType := normalizedJSONSchemaTypeName(value.String()); okType && typeName != value.String() {
+						_ = ensureDoc().Set(valuePath, typeName)
 					}
 				}
+			}
+			if val.IsArray() {
+				for i, item := range val.Array() {
+					normalizeType(item, joinOJSONSetPath(path, strconv.Itoa(i)))
+				}
+			} else {
+				normalizeType(val, path)
 			}
 		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
 			if val.Type == ojson.String {
@@ -1960,7 +1973,7 @@ func hasNumericSchemaConstraintKeyword(jsonStr string) bool {
 	return false
 }
 
-func hasNumericSchemaTypeCandidate(jsonStr string) bool {
+func hasSchemaTypeCandidate(jsonStr string) bool {
 	const token = `"type"`
 	search := jsonStr
 	for {
@@ -1977,7 +1990,7 @@ func hasNumericSchemaTypeCandidate(jsonStr string) bool {
 			for i < len(search) && isJSONWhitespace(search[i]) {
 				i++
 			}
-			if i < len(search) && search[i] >= '1' && search[i] <= '7' {
+			if i < len(search) && (search[i] == '"' || search[i] == '[' || (search[i] >= '1' && search[i] <= '7')) {
 				return true
 			}
 		}
@@ -2005,6 +2018,16 @@ func protoSchemaTypeName(n int64) (string, bool) {
 		return "object", true
 	case 7:
 		return "null", true
+	default:
+		return "", false
+	}
+}
+
+func normalizedJSONSchemaTypeName(typeName string) (string, bool) {
+	normalized := strings.ToLower(typeName)
+	switch normalized {
+	case "string", "number", "integer", "boolean", "array", "object", "null":
+		return normalized, true
 	default:
 		return "", false
 	}
