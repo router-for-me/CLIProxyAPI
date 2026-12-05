@@ -256,3 +256,147 @@ func TestMerklePrefixMatcher_PeekLatestSessionBinding_PrefersLatestAndRejectsTie
 		}
 	})
 }
+
+func TestMerklePrefixMatcher_MatchCompactionLineage_IndexedSemantics(t *testing.T) {
+	now := time.Date(2026, 9, 9, 10, 0, 0, 0, time.UTC)
+	tail := []string{"tail-1", "tail-2", "tail-3"}
+	query := append([]string{"env-sys", "summary-query"}, tail...)
+	queryEnv := fallbackEnvironmentDigest(query, 2)
+	queryKeys := rollingPrefixKeys(query)
+
+	t.Run("selects unique leaf across deep chain and ignores cross-namespace parent", func(t *testing.T) {
+		m := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{TTL: time.Hour})
+		m.nowFunc = func() time.Time { return now }
+		ns := "lcp:v1::claude::default"
+		otherNS := "lcp:v1::openai::default"
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		nsObj := m.namespaceLocked(ns)
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "s0", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-root",
+			fingerprints:      []string{"env-sys", "s0", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "s1", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-mid",
+			parentSessionID:   "sess-root",
+			isCompaction:      true,
+			fingerprints:      []string{"env-sys", "s1", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "s2", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-leaf",
+			parentSessionID:   "sess-mid",
+			isCompaction:      true,
+			fingerprints:      []string{"env-sys", "s2", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+		// Same session ID in another namespace points to sess-leaf as its parent;
+		// must not treat sess-leaf as an ancestor within ns.
+		m.addGroupLocked(&lcpGroup{
+			namespace:         otherNS,
+			key:               sequenceKey([]string{"env-sys", "other", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-2",
+			sessionID:         "sess-mid",
+			parentSessionID:   "sess-leaf",
+			fingerprints:      []string{"env-sys", "other", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+
+		match, ok := m.matchCompactionLocked(nsObj, ns, query, tail, queryEnv, queryKeys, 2, 0, now, false)
+		if !ok || match.BoundSessionID != "sess-leaf" {
+			t.Fatalf("matchCompactionLocked() = (%+v, %v), want BoundSessionID=sess-leaf", match, ok)
+		}
+	})
+
+	t.Run("mutual parent cycle leaves no unique candidate", func(t *testing.T) {
+		m := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{TTL: time.Hour})
+		m.nowFunc = func() time.Time { return now }
+		ns := "lcp:v1::claude::cycle"
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		nsObj := m.namespaceLocked(ns)
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "a", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-a",
+			parentSessionID:   "sess-b",
+			fingerprints:      []string{"env-sys", "a", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "b", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-b",
+			parentSessionID:   "sess-a",
+			fingerprints:      []string{"env-sys", "b", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+
+		if match, ok := m.matchCompactionLocked(nsObj, ns, query, tail, queryEnv, queryKeys, 2, 0, now, false); ok {
+			t.Fatalf("expected cyclic lineage to be ambiguous, got %+v", match)
+		}
+	})
+
+	t.Run("self-parent edge does not eliminate a unique candidate", func(t *testing.T) {
+		m := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{TTL: time.Hour})
+		m.nowFunc = func() time.Time { return now }
+		ns := "lcp:v1::claude::self"
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		nsObj := m.namespaceLocked(ns)
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "root", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-root",
+			parentSessionID:   "sess-root",
+			fingerprints:      []string{"env-sys", "root", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+		m.addGroupLocked(&lcpGroup{
+			namespace:         ns,
+			key:               sequenceKey([]string{"env-sys", "child", "tail-1", "tail-2", "tail-3"}),
+			authID:            "auth-1",
+			sessionID:         "sess-child",
+			parentSessionID:   "sess-root",
+			fingerprints:      []string{"env-sys", "child", "tail-1", "tail-2", "tail-3"},
+			tailFingerprints:  tail,
+			environmentDigest: queryEnv,
+			expiresAt:         now.Add(time.Hour),
+		})
+
+		match, ok := m.matchCompactionLocked(nsObj, ns, query, tail, queryEnv, queryKeys, 2, 0, now, false)
+		if !ok || match.BoundSessionID != "sess-child" {
+			t.Fatalf("matchCompactionLocked() = (%+v, %v), want BoundSessionID=sess-child", match, ok)
+		}
+	})
+}
