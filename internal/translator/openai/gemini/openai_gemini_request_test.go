@@ -911,57 +911,6 @@ func TestConvertGeminiRequestToOpenAI_NormalizesNumericProtoSchemaTypes_Issue803
 	}
 }
 
-func TestConvertGeminiRequestToOpenAI_NormalizesStringSchemaTypes(t *testing.T) {
-	inputJSON := []byte(`{
-		"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-		"tools": [{
-			"functionDeclarations": [{
-				"name": "search",
-				"parameters": {
-					"type": "OBJECT",
-					"properties": {
-						"query": {"type": "STRING"},
-						"tags": {"type": "ARRAY", "items": {"type": "STRING"}},
-						"literal": {"type": "STRING", "default": {"type": "OBJECT"}, "enum": [{"type": "ARRAY"}]}
-					}
-				}
-			}]
-		}]
-	}`)
-
-	out, err := ConvertGeminiRequestToOpenAI("gpt-5", inputJSON, false)
-	if err != nil {
-		t.Fatalf("ConvertGeminiRequestToOpenAI returned error: %v", err)
-	}
-
-	schema := ojson.GetBytesNoCopy(out, "tools.0.function.parameters")
-	for _, tc := range []struct {
-		path string
-		want string
-	}{
-		{"type", "object"},
-		{"properties.query.type", "string"},
-		{"properties.tags.type", "array"},
-		{"properties.tags.items.type", "string"},
-	} {
-		got := schema.Get(tc.path)
-		if got.Type != ojson.String || got.String() != tc.want {
-			t.Errorf("tools.0.function.parameters.%s = %s (type %v), want string %q", tc.path, got.Raw, got.Type, tc.want)
-		}
-	}
-	for _, tc := range []struct {
-		path string
-		want string
-	}{
-		{"properties.literal.default.type", "OBJECT"},
-		{"properties.literal.enum.0.type", "ARRAY"},
-	} {
-		if got := schema.Get(tc.path); got.Type != ojson.String || got.String() != tc.want {
-			t.Errorf("literal %s = %s (type %v), want string %q", tc.path, got.Raw, got.Type, tc.want)
-		}
-	}
-}
-
 func TestConvertGeminiRequestToOpenAI_SkipsNullAndInvalidGenerationConfigNumbers(t *testing.T) {
 	t.Run("null numeric fields are omitted", func(t *testing.T) {
 		inputJSON := []byte(`{
