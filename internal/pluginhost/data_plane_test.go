@@ -906,7 +906,7 @@ func TestValidPluginAcceptsDataPlaneOnlyPlugin(t *testing.T) {
 }
 
 func TestServeDataPlaneHTTPRejectsInvalidPluginStatus(t *testing.T) {
-	for _, status := range []int{-1, 42, 1000} {
+	for _, status := range []int{-1, 42, 103, 1000} {
 		route := pluginapi.DataPlaneRoute{
 			Method: http.MethodPost,
 			Path:   "/v1/tools",
@@ -944,5 +944,39 @@ func TestHasDataPlaneRouteKeepsExactPath(t *testing.T) {
 	}
 	if host.HasDataPlaneRoute(http.MethodPost, "/custom ") {
 		t.Fatal("a trailing space matched the declared route")
+	}
+}
+
+func TestServeDataPlaneHTTPSkipsBodyForNoContentAndHead(t *testing.T) {
+	route := pluginapi.DataPlaneRoute{
+		Method: http.MethodPost,
+		Path:   "/v1/tools",
+		Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
+			return pluginapi.DataPlaneResponse{
+				StatusCode: http.StatusNoContent,
+				Headers:    http.Header{"X-Kept": []string{"yes"}},
+				Body:       []byte(`should-not-be-sent`),
+			}, nil
+		}),
+	}
+	host := newDataPlaneHostForTest("tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
+	host.RegisterDataPlaneRoutes(context.Background(), nil)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/tools", strings.NewReader(`{}`))
+	if served := host.ServeDataPlaneHTTP(rec, req); !served {
+		t.Fatal("ServeDataPlaneHTTP() = false, want true")
+	}
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want empty", rec.Body.String())
+	}
+	if rec.Header().Get("Content-Length") != "" {
+		t.Fatalf("Content-Length = %q, want unset", rec.Header().Get("Content-Length"))
+	}
+	if rec.Header().Get("X-Kept") != "yes" {
+		t.Fatalf("X-Kept = %q, want kept", rec.Header().Get("X-Kept"))
 	}
 }

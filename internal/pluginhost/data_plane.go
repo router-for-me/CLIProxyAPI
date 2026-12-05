@@ -23,6 +23,8 @@ const (
 	// dataPlaneManagementRootV8 is the active management namespace served by
 	// registerManagementV8Routes; plugin routes must never live inside it.
 	dataPlaneManagementRootV8 = "/v8/management"
+	// dataPlaneManagementPage is the native management page path.
+	dataPlaneManagementPage = "/management.html"
 )
 
 // RoutePattern describes one native host route that plugin data-plane routes must not shadow.
@@ -186,6 +188,12 @@ func validDataPlanePublicPath(path string) bool {
 		}
 	}
 	if strings.Contains(path, ":") || strings.Contains(path, "*") || strings.Contains(path, "..") {
+		return false
+	}
+	// The management page is served natively (GET only); reserving it stops a
+	// plugin from claiming another method and reaching the safe-mode and Home
+	// heartbeat exemptions.
+	if path == dataPlaneManagementPage {
 		return false
 	}
 	for _, root := range []string{dataPlaneManagementRoot, dataPlaneManagementRootV8} {
@@ -369,14 +377,23 @@ func (h *Host) ServeDataPlaneHTTP(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	writeDataPlaneResponseHeaders(w.Header(), resp.Headers)
 	statusCode := resp.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
 	}
-	if statusCode < 100 || statusCode > 599 {
+	// Validate before writing anything: a 1xx or an out-of-range code makes
+	// net/http misbehave on the response writer, and the plugin's headers must
+	// not leak alongside the gateway error.
+	if statusCode < 200 || statusCode > 599 {
 		log.Warnf("pluginhost: plugin %s returned invalid data-plane status %d", record.pluginID, resp.StatusCode)
-		statusCode = http.StatusBadGateway
+		http.Error(w, "plugin returned an invalid status code", http.StatusBadGateway)
+		return true
+	}
+	writeDataPlaneResponseHeaders(w.Header(), resp.Headers)
+	// A body is not allowed on 204/304 and must not be sent for HEAD.
+	if r.Method == http.MethodHead || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
+		w.WriteHeader(statusCode)
+		return true
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
 	w.WriteHeader(statusCode)
