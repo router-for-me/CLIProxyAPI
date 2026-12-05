@@ -605,3 +605,43 @@ func TestOpenAICompatRawPath_ResolvesMultipartModel(t *testing.T) {
 		t.Fatalf("language field = %q, want en", fields["language"])
 	}
 }
+
+func TestOpenAICompatRawPath_PreservesUpstreamStatus(t *testing.T) {
+	status := http.StatusCreated
+	respond := `{"ok":true}`
+	server, _ := newRawPathServer(t, &status, &respond)
+	exec, auth := newRawPathExecutor(server.URL)
+
+	resp, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"upstream-model","input":"x"}`),
+	}, rawPathOpts("/embeddings"))
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("StatusCode = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+}
+
+func TestOpenAICompatRawPath_ArrayBodyWithPayloadRules(t *testing.T) {
+	status := http.StatusOK
+	respond := `{"ok":true}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	exec, auth := newRawPathExecutor(server.URL)
+	exec.cfg.Payload.Default = []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "upstream-model"}},
+		Params: map[string]any{"metadata.user_id": "configured"},
+	}}
+
+	payload := []byte(`[{"model":"upstream-model","input":"x"}]`)
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: payload,
+	}, rawPathOpts("/embeddings")); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !bytes.Equal(capture.body, payload) {
+		t.Fatalf("array body was rewritten: %s", capture.body)
+	}
+}
