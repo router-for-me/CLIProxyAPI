@@ -1322,16 +1322,6 @@
       "supportedOutputModalities": [
         "text"
       ]
-    },
-    {
-      "id": "claude-3-5-haiku-20241022",
-      "object": "model",
-      "created": 1729555200,
-      "owned_by": "anthropic",
-      "type": "claude",
-      "display_name": "Claude 3.5 Haiku",
-      "context_length": 128000,
-      "max_completion_tokens": 8192
     }
   ],
   "gemini": [
