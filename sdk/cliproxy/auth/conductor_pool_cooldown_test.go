@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -456,4 +457,347 @@ func TestExecutePoolCooldownIncludesTransientNonCooldownBlock(t *testing.T) {
 	// the attempt's own 2h hint.
 	_, errExec := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{})
 	assertIssue7521PoolCooldownError(t, errExec, "last credential rate limited", shortTransient)
+}
+
+func newIssue8789Upstream502(retryAfter time.Duration) error {
+	hint := retryAfter
+	return customStatusError{
+		code:       http.StatusBadGateway,
+		msg:        `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`,
+		retryAfter: &hint,
+	}
+}
+
+func TestExecuteStreamOverload502CarriesEarliestPoolRecovery(t *testing.T) {
+	shortCooldown := 25 * time.Second
+	longHint := 361 * time.Second
+
+	for _, mode := range []string{"direct", "bootstrap"} {
+		t.Run(mode, func(t *testing.T) {
+			coolingAuth := &Auth{
+				ID:         "8789-pool-cooling-" + mode,
+				Provider:   "codex",
+				Status:     StatusActive,
+				Attributes: map[string]string{"api_key": "key-cooling"},
+			}
+			activeAuth := &Auth{
+				ID:         "8789-pool-active-" + mode,
+				Provider:   "codex",
+				Status:     StatusActive,
+				Attributes: map[string]string{"api_key": "key-active"},
+			}
+
+			exec := &customStreamMockExecutor{
+				identifier: "codex",
+				streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+					cliproxyexecutor.MarkUpstreamAttempt(ctx)
+					if mode == "direct" {
+						return nil, newIssue8789Upstream502(longHint)
+					}
+					chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+					chunks <- cliproxyexecutor.StreamChunk{Err: newIssue8789Upstream502(longHint)}
+					close(chunks)
+					return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+				},
+			}
+			manager := newIssue7521Manager(t, &FillFirstSelector{}, exec, coolingAuth, activeAuth)
+			manager.SetRetryConfig(0, 0, 2)
+
+			manager.MarkResult(context.Background(), Result{
+				AuthID:     coolingAuth.ID,
+				Provider:   "codex",
+				Model:      issue7521PoolModel,
+				Success:    false,
+				RetryAfter: &shortCooldown,
+				Error: &Error{
+					HTTPStatus: http.StatusBadGateway,
+					Message:    `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`,
+				},
+			})
+
+			res, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{Stream: true})
+			gotErr := errStream
+			if gotErr == nil && res != nil {
+				chunk, ok := <-res.Chunks
+				if !ok || chunk.Err == nil {
+					t.Fatal("expected bootstrap error chunk")
+				}
+				gotErr = chunk.Err
+			}
+			if gotErr == nil {
+				t.Fatal("expected terminal 502 error")
+			}
+			if got := statusCodeFromError(gotErr); got != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", got)
+			}
+			var marker interface{ IsModelCooldown() bool }
+			if errors.As(gotErr, &marker) && marker != nil && marker.IsModelCooldown() {
+				t.Fatalf("502 overload must not report IsModelCooldown() == true: %T (%v)", gotErr, gotErr)
+			}
+			if !HasTrustedRetryDeadline(gotErr) {
+				t.Fatal("HasTrustedRetryDeadline(gotErr) = false, want true")
+			}
+			retryAfter := SafeResponseHeaders(gotErr).Get("Retry-After")
+			seconds, errParse := strconv.ParseInt(retryAfter, 10, 64)
+			if errParse != nil || seconds <= 0 || seconds > 30 {
+				t.Fatalf("SafeResponseHeaders Retry-After = %q, want near earliest pool recovery (~25s, not 361s)", retryAfter)
+			}
+		})
+	}
+}
+
+func TestExecuteStreamMidStreamOverload502ReconcilesPoolRetryAfter(t *testing.T) {
+	longHint := 361 * time.Second
+	shortCooldown := 25 * time.Second
+
+	t.Run("suppresses Retry-After when healthy alternative exists", func(t *testing.T) {
+		authA := &Auth{
+			ID:         "8789-mid-a",
+			Provider:   "codex",
+			Status:     StatusActive,
+			Attributes: map[string]string{"api_key": "key-a"},
+		}
+		authB := &Auth{
+			ID:         "8789-mid-b",
+			Provider:   "codex",
+			Status:     StatusActive,
+			Attributes: map[string]string{"api_key": "key-b"},
+		}
+		exec := &customStreamMockExecutor{
+			identifier: "codex",
+			streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
+				chunks := make(chan cliproxyexecutor.StreamChunk, 2)
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created","response":{"id":"resp-mid-1"}}`)}
+				chunks <- cliproxyexecutor.StreamChunk{Err: newIssue8789Upstream502(longHint)}
+				close(chunks)
+				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+			},
+		}
+		manager := newIssue7521Manager(t, &FillFirstSelector{}, exec, authA, authB)
+		manager.SetRetryConfig(0, 0, 2)
+
+		res, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{Stream: true})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		var midErr error
+		for chunk := range res.Chunks {
+			if chunk.Err != nil {
+				midErr = chunk.Err
+			}
+		}
+		if midErr == nil {
+			t.Fatal("expected mid-stream 502 error chunk")
+		}
+		if !HasTrustedRetryDeadline(midErr) {
+			t.Fatalf("HasTrustedRetryDeadline(midErr) = false, want true so raw Retry-After is suppressed")
+		}
+		if got := SafeResponseHeaders(midErr).Get("Retry-After"); got != "" {
+			t.Fatalf("SafeResponseHeaders Retry-After = %q, want empty when healthy sibling exists", got)
+		}
+	})
+
+	t.Run("advertises earliest pool recovery when all credentials cooling", func(t *testing.T) {
+		authA := &Auth{
+			ID:         "8789-mid-all-a",
+			Provider:   "codex",
+			Status:     StatusActive,
+			Attributes: map[string]string{"api_key": "key-a"},
+		}
+		authB := &Auth{
+			ID:         "8789-mid-all-b",
+			Provider:   "codex",
+			Status:     StatusActive,
+			Attributes: map[string]string{"api_key": "key-b"},
+		}
+		exec := &customStreamMockExecutor{
+			identifier: "codex",
+			streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
+				chunks := make(chan cliproxyexecutor.StreamChunk, 2)
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created","response":{"id":"resp-mid-2"}}`)}
+				chunks <- cliproxyexecutor.StreamChunk{Err: newIssue8789Upstream502(longHint)}
+				close(chunks)
+				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+			},
+		}
+		manager := newIssue7521Manager(t, &FillFirstSelector{}, exec, authA, authB)
+		manager.SetRetryConfig(0, 0, 2)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:     authB.ID,
+			Provider:   "codex",
+			Model:      issue7521PoolModel,
+			Success:    false,
+			RetryAfter: &shortCooldown,
+			Error: &Error{
+				HTTPStatus: http.StatusBadGateway,
+				Message:    `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`,
+			},
+		})
+
+		res, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{Stream: true})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		var midErr error
+		for chunk := range res.Chunks {
+			if chunk.Err != nil {
+				midErr = chunk.Err
+			}
+		}
+		if midErr == nil {
+			t.Fatal("expected mid-stream 502 error chunk")
+		}
+		if !HasTrustedRetryDeadline(midErr) {
+			t.Fatal("HasTrustedRetryDeadline(midErr) = false, want true")
+		}
+		retryAfter := SafeResponseHeaders(midErr).Get("Retry-After")
+		seconds, errParse := strconv.ParseInt(retryAfter, 10, 64)
+		if errParse != nil || seconds <= 0 || seconds > 30 {
+			t.Fatalf("SafeResponseHeaders Retry-After = %q, want near earliest pool recovery (~25s, not 361s)", retryAfter)
+		}
+	})
+}
+
+func TestExecuteStreamOverload502SuppressesRetryAfterWhenHealthyAlternativeUntried(t *testing.T) {
+	longHint := 361 * time.Second
+
+	for _, disableCooling := range []bool{false, true} {
+		coolingLabel := "cooling_enabled"
+		if disableCooling {
+			coolingLabel = "cooling_disabled"
+		}
+		for _, mode := range []string{"direct", "bootstrap", "execute"} {
+			t.Run(coolingLabel+"/"+mode, func(t *testing.T) {
+				authA := &Auth{
+					ID:         "8789-untried-a-" + coolingLabel + "-" + mode,
+					Provider:   "codex",
+					Status:     StatusActive,
+					Attributes: map[string]string{"api_key": "key-a"},
+				}
+				authB := &Auth{
+					ID:         "8789-untried-b-" + coolingLabel + "-" + mode,
+					Provider:   "codex",
+					Status:     StatusActive,
+					Attributes: map[string]string{"api_key": "key-b"},
+				}
+
+				exec := &customStreamMockExecutor{
+					identifier: "codex",
+					mockCustomErrorExecutor: mockCustomErrorExecutor{
+						identifier: "codex",
+						executeFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+							cliproxyexecutor.MarkUpstreamAttempt(ctx)
+							return cliproxyexecutor.Response{}, newIssue8789Upstream502(longHint)
+						},
+					},
+					streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+						cliproxyexecutor.MarkUpstreamAttempt(ctx)
+						if mode == "direct" {
+							return nil, newIssue8789Upstream502(longHint)
+						}
+						chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+						chunks <- cliproxyexecutor.StreamChunk{Err: newIssue8789Upstream502(longHint)}
+						close(chunks)
+						return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+					},
+				}
+				manager := newIssue7521Manager(t, &FillFirstSelector{}, exec, authA, authB)
+				if disableCooling {
+					manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+				}
+				manager.SetRetryConfig(0, 0, 1)
+
+				var gotErr error
+				if mode == "execute" {
+					_, gotErr = manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{})
+				} else {
+					res, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{Stream: true})
+					gotErr = errStream
+					if gotErr == nil && res != nil {
+						chunk, ok := <-res.Chunks
+						if !ok || chunk.Err == nil {
+							t.Fatal("expected bootstrap error chunk")
+						}
+						gotErr = chunk.Err
+					}
+				}
+				if gotErr == nil {
+					t.Fatal("expected terminal 502 error")
+				}
+				if got := statusCodeFromError(gotErr); got != http.StatusBadGateway {
+					t.Fatalf("status = %d, want 502", got)
+				}
+				if !HasTrustedRetryDeadline(gotErr) {
+					t.Fatalf("HasTrustedRetryDeadline(gotErr) = false, want true so single-credential Retry-After is suppressed")
+				}
+				if got := SafeResponseHeaders(gotErr).Get("Retry-After"); got != "" {
+					t.Fatalf("SafeResponseHeaders Retry-After = %q, want empty while untried healthy sibling exists", got)
+				}
+			})
+		}
+	}
+}
+
+func TestExecuteStreamMidStreamOverload502ChecksAllRoutedProviders(t *testing.T) {
+	longHint := 361 * time.Second
+
+	codexAuth := &Auth{
+		ID:         "8789-multi-prov-codex",
+		Provider:   "codex",
+		Status:     StatusActive,
+		Attributes: map[string]string{"api_key": "key-codex"},
+	}
+	altAuth := &Auth{
+		ID:         "8789-multi-prov-alt",
+		Provider:   "openai-compatibility",
+		Status:     StatusActive,
+		Attributes: map[string]string{"api_key": "key-alt"},
+	}
+
+	codexExec := &customStreamMockExecutor{
+		identifier: "codex",
+		streamFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			cliproxyexecutor.MarkUpstreamAttempt(ctx)
+			chunks := make(chan cliproxyexecutor.StreamChunk, 2)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created","response":{"id":"resp-mp-1"}}`)}
+			chunks <- cliproxyexecutor.StreamChunk{Err: newIssue8789Upstream502(longHint)}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	altExec := &customStreamMockExecutor{
+		identifier: "openai-compatibility",
+	}
+
+	manager := newIssue7521Manager(t, &FillFirstSelector{}, codexExec, codexAuth, altAuth)
+	manager.RegisterExecutor(altExec)
+	manager.SetRetryConfig(0, 0, 2)
+
+	res, errStream := manager.ExecuteStream(
+		context.Background(),
+		[]string{"codex", "openai-compatibility"},
+		cliproxyexecutor.Request{Model: issue7521PoolModel},
+		cliproxyexecutor.Options{Stream: true},
+	)
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	var midErr error
+	for chunk := range res.Chunks {
+		if chunk.Err != nil {
+			midErr = chunk.Err
+		}
+	}
+	if midErr == nil {
+		t.Fatal("expected mid-stream 502 error chunk")
+	}
+	if !HasTrustedRetryDeadline(midErr) {
+		t.Fatal("HasTrustedRetryDeadline(midErr) = false, want true because alternative routed provider has a healthy credential")
+	}
+	if got := SafeResponseHeaders(midErr).Get("Retry-After"); got != "" {
+		t.Fatalf("SafeResponseHeaders Retry-After = %q, want empty when another routed provider is healthy", got)
+	}
 }

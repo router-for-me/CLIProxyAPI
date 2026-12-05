@@ -25,7 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -489,6 +489,9 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		if cached, ok := getFreshAICodeCachedToken(cacheKey, rejectedToken, now); ok {
 			return cached, nil
 		}
+		if errCtx := ctx.Err(); errCtx != nil {
+			return "", errCtx
+		}
 
 		// Normal mint and 401 force-refresh share the exact same singleflight key
 		// (cacheKey) so concurrent callers coalesce onto one /token exchange and
@@ -582,7 +585,12 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		if hook := antigravityAICodeFlightRegisteredHook; hook != nil {
 			hook(cacheKey)
 		}
-		sfRes := <-flightCh
+		var sfRes singleflight.Result
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case sfRes = <-flightCh:
+		}
 		result, errDo, shared := sfRes.Val, sfRes.Err, sfRes.Shared
 		if errDo != nil {
 			if !errors.Is(errDo, errAICodeScopeMissing) && !errors.Is(errDo, errAntigravity401UnchangedToken) {
@@ -616,6 +624,28 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		return flightRes.token, nil
 	}
 	return "", newAntigravityAICodeUnchangedTokenError()
+}
+
+// antigravityPreFlightContextErr marks a caller context cancellation or deadline
+// observed before an OAuth refresh HTTP request starts so outer refresh
+// coordinators do not record it as an upstream acquisition timeout.
+type antigravityPreFlightContextErr struct {
+	err error
+}
+
+func (e antigravityPreFlightContextErr) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e antigravityPreFlightContextErr) Unwrap() error {
+	return e.err
+}
+
+func (e antigravityPreFlightContextErr) IsPreFlightContextError() bool {
+	return e.err != nil
 }
 
 func newAntigravityAICodeUnchangedTokenError() error {
@@ -792,10 +822,10 @@ func (e *AntigravityExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) 
 }
 
 func (e *AntigravityExecutor) ShouldPrepareHomePluginRequestAuth(auth *cliproxyauth.Auth) bool {
-	return e.ShouldPrepareRequestAuth(auth) || (e.cfg != nil && e.cfg.Home.Enabled && antigravityNeedsAccessTokenRefresh(auth))
+	return e.ShouldPrepareRequestAuth(auth) || (e.cfg != nil && e.cfg.Home.Enabled && antigravityNeedsAccessTokenRefresh(auth, e.cfg))
 }
 
-func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth) bool {
+func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config.Config) bool {
 	if auth == nil {
 		return false
 	}
@@ -804,7 +834,13 @@ func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth) bool {
 		return true
 	}
 	expiry, _ := auth.ExpirationTime()
-	return !expiry.After(antigravityNow().Add(antigravityRequestTokenSafetyWindow))
+	window := antigravityRequestTokenSafetyWindow
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		if d, errParse := time.ParseDuration(cfgs[0].Antigravity.RefreshLead); errParse == nil && d > 0 {
+			window = d
+		}
+	}
+	return !expiry.After(antigravityNow().Add(window))
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
@@ -888,7 +924,7 @@ func (e *AntigravityExecutor) ensureAccessTokenWithOptions(ctx context.Context, 
 	if auth == nil {
 		return "", nil, false, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
-	if !antigravityNeedsAccessTokenRefresh(auth) {
+	if !antigravityNeedsAccessTokenRefresh(auth, e.cfg) {
 		accessToken := metaStringValue(auth.Metadata, "access_token")
 		if discoverProject {
 			e.maybeRefreshAntigravityCreditsHint(ctx, auth, accessToken)
@@ -900,7 +936,7 @@ func (e *AntigravityExecutor) ensureAccessTokenWithOptions(ctx context.Context, 
 	var refreshedLocal bool
 	var refreshedViaHome bool
 	updated, errRefresh := cliproxyauth.RefreshExecutionAuth(ctx, auth, func(callCtx context.Context, latest *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
-		if !antigravityNeedsAccessTokenRefresh(latest) {
+		if !antigravityNeedsAccessTokenRefresh(latest, e.cfg) {
 			if e.cfg != nil && e.cfg.Home.Enabled {
 				if errContinuity := verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSHA256, latest); errContinuity != nil {
 					return nil, errContinuity
@@ -1084,6 +1120,9 @@ func antigravity401RefreshErrorToReturn(err error) (error, bool) {
 	if err == nil {
 		return nil, false
 	}
+	if _, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](err); terminal {
+		return err, true
+	}
 	if cliproxyauth.IsRequestStopError(err) {
 		return err, true
 	}
@@ -1113,9 +1152,9 @@ func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Cont
 	expectedGrant := antigravityHomeGrantScope(auth)
 	expectedAccessTokenSHA256 := strings.TrimSpace(cliproxyauth.AccessTokenSHA256(auth))
 	var reusedAuth *cliproxyauth.Auth
-	updated, errRefresh := cliproxyauth.RefreshExecutionAuth(ctx, auth, func(callCtx context.Context, latest *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	updated, errRefresh := cliproxyauth.RefreshExecutionAuth(cliproxyauth.WithRejectedAccessToken(ctx, rejectedToken), auth, func(callCtx context.Context, latest *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
 		latestToken := strings.TrimSpace(metaStringValue(latest.Metadata, "access_token"))
-		if latestToken != "" && rejectedToken != "" && subtle.ConstantTimeCompare([]byte(latestToken), []byte(rejectedToken)) != 1 && !antigravityNeedsAccessTokenRefresh(latest) {
+		if latestToken != "" && rejectedToken != "" && subtle.ConstantTimeCompare([]byte(latestToken), []byte(rejectedToken)) != 1 && !antigravityNeedsAccessTokenRefresh(latest, e.cfg) {
 			if e.cfg != nil && e.cfg.Home.Enabled {
 				if errContinuity := verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSHA256, latest); errContinuity != nil {
 					return nil, errContinuity
@@ -1214,9 +1253,19 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return auth, antigravityPreFlightContextErr{err: errCtx}
+	}
+	if requestCtx != nil {
+		if errReqCtx := requestCtx.Err(); errReqCtx != nil {
+			return auth, antigravityPreFlightContextErr{err: errReqCtx}
+		}
+	}
 	ctx = cliproxyexecutor.WithoutRequestProxyURL(ctx)
 	flightKey := antigravityRefreshSingleFlightKey(ctx, e.cfg, auth, refreshToken)
 
+	// Once the broad OAuth refresh starts, wait for the bounded flight so outer
+	// coordinators always persist any rotated refresh_token before releasing locks.
 	result, errRefresh, _ := antigravityRefreshGroup.Do(flightKey, func() (interface{}, error) {
 		// A caller may leave, but shared credential acquisition must still be bounded.
 		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), antigravityCredentialAcquisitionTimeout)
@@ -1653,7 +1702,7 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, paidTierID, errFetch := sdkAuth.FetchAntigravityProjectIDWithTier(acquisitionCtx, token, tracedClient)
+	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch
@@ -1688,10 +1737,11 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 			return strings.TrimSpace(cached.projectID), nil
 		}
 	}
-	if ctx != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return "", errCtx
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return "", errCtx
 	}
 
 	runDiscovery := func(callCtx context.Context) (string, error) {
@@ -1733,9 +1783,16 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 	if cacheKey == "" {
 		return runDiscovery(ctx)
 	}
-	result, errDo, _ := aicodeProjectDiscoveryGroup.Load().Do(cacheKey, func() (any, error) {
+	flightCh := aicodeProjectDiscoveryGroup.Load().DoChan(cacheKey, func() (any, error) {
 		return runDiscovery(detachedAntigravityCredentialContext(ctx))
 	})
+	var sfRes singleflight.Result
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case sfRes = <-flightCh:
+	}
+	result, errDo := sfRes.Val, sfRes.Err
 	if errDo != nil {
 		return "", errDo
 	}
@@ -2036,7 +2093,7 @@ func preserveAntigravityCauseTOSMetadata(dst *statusErr, cause error, statusCode
 		}
 	}
 	if (!dst.tosViolation || (dst.tosAppealURL == "" && dst.tosAppealURLText == "")) && len(responseBody) > 0 {
-		if violation := parseAntigravityTOSViolation(responseBody); violation != nil {
+		if violation := parseAntigravityTOSViolationForStatus(statusCode, responseBody); violation != nil {
 			dst.tosViolation = true
 			dst.credentialScoped = true
 			dst.requestStop = true

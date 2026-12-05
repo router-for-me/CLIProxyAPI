@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -25,6 +26,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1152,6 +1154,20 @@ func sendExecutorPluginStreamChunk(ctx context.Context, out chan<- pluginapi.Exe
 	}
 }
 
+// debugLogStaticSelection covers plugin routes that bypass credential selection.
+func (a *executorAdapter) debugLogStaticSelection(ctx context.Context, auth *coreauth.Auth, model string) {
+	if auth != nil || !log.IsLevelEnabled(log.DebugLevel) {
+		return
+	}
+	entry := log.NewEntry(log.StandardLogger())
+	if ctx != nil {
+		if requestID := logging.GetRequestID(ctx); requestID != "" {
+			entry = entry.WithField("request_id", requestID)
+		}
+	}
+	entry.Debugf("Use plugin executor plugin=%s provider=%s for model %s", a.pluginID, a.Identifier(), model)
+}
+
 func (a *executorAdapter) Execute(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	resp, _, err := a.executeWithAttribution(ctx, auth, req, opts)
 	return resp, err
@@ -1191,6 +1207,7 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
@@ -1271,6 +1288,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return nil, nil, errPrepare
@@ -1457,11 +1475,19 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 
 	translatedOut := a.translateExecutorStreamChunks(ctx, prepared, observedIn)
 	out := make(chan coreexecutor.StreamChunk)
+	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	go func() {
 		var terminalDelivered bool
 		var terminalBuf []byte
 		defer func() {
+			defer stopDeliverySupport()
 			exitCtxErr := ctx.Err()
+			if !terminalDelivered {
+				// Release delivery support before closing out so a subsequent
+				// AuthManager retry onto an executor without early cancellation
+				// does not inherit StreamDeliverySupported from an abandoned attempt.
+				stopDeliverySupport()
+			}
 			// Close out before WaitStreamDelivery so downstream consumers observe EOF
 			// and can acknowledge delivery without deadlocking.
 			close(out)
@@ -1482,76 +1508,26 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
+			if mapped.Err != nil {
+				// Release delivery support before sending the error chunk so an immediate
+				// AuthManager retry onto an executor without early cancellation cannot
+				// transiently observe StreamDeliverySupported == true.
+				stopDeliverySupport()
+			}
+			chunkIsTerminal := mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered &&
+				helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
 			select {
 			case <-ctx.Done():
 				return
 			case out <- mapped:
-				if mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered {
-					if observePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf) {
-						terminalDelivered = true
-						terminalBuf = nil
-					}
+				if chunkIsTerminal {
+					terminalDelivered = true
+					terminalBuf = nil
 				}
 			}
 		}
 	}()
 	return out
-}
-
-func observePluginExecutorTerminalChunk(payload []byte, lineBuf *[]byte) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	if lineBuf == nil || (len(*lineBuf) == 0 && payload[len(payload)-1] == '\n') {
-		return isPluginExecutorTerminalChunk(payload)
-	}
-	*lineBuf = append(*lineBuf, payload...)
-	for {
-		idx := bytes.IndexByte(*lineBuf, '\n')
-		if idx < 0 {
-			break
-		}
-		line := (*lineBuf)[:idx+1]
-		*lineBuf = (*lineBuf)[idx+1:]
-		if isPluginExecutorTerminalChunk(line) {
-			return true
-		}
-	}
-	if len(*lineBuf) > 0 {
-		if jsonBytes := helps.ExtractStreamJSONPayload(*lineBuf); len(jsonBytes) > 0 && ojson.ValidBytes(jsonBytes) {
-			matched := isPluginExecutorTerminalChunk(*lineBuf)
-			*lineBuf = nil
-			return matched
-		}
-		const maxTerminalLineBuf = 1 << 20
-		if len(*lineBuf) > maxTerminalLineBuf {
-			*lineBuf = nil
-		}
-	}
-	return false
-}
-
-func isPluginExecutorTerminalChunk(chunk []byte) bool {
-	if helps.IsGeminiTerminalStreamChunk(chunk) {
-		return true
-	}
-	for _, line := range bytes.Split(chunk, []byte("\n")) {
-		payload := helps.JSONPayload(line)
-		if len(payload) == 0 {
-			continue
-		}
-		for _, field := range []string{"type", "event_type"} {
-			switch ojson.GetBytesNoCopy(payload, field).String() {
-			case "interaction.complete", "interaction.completed", "interaction.done":
-				return true
-			}
-		}
-		switch ojson.GetBytesNoCopy(payload, "interaction.status").String() {
-		case "completed", "incomplete":
-			return true
-		}
-	}
-	return false
 }
 
 func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (refreshed *coreauth.Auth, err error) {
@@ -1664,6 +1640,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare

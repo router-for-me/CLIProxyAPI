@@ -116,7 +116,10 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 			defer m.mu.RUnlock()
 			// The source model's scheduler shard may have an older copy of the
 			// target state. Use the live state only for the same credential.
-			if current := m.auths[auth.ID]; current != nil && current.RegistrationEpoch == auth.RegistrationEpoch && current.CredentialVersion == auth.CredentialVersion {
+			if current := m.auths[auth.ID]; current != nil &&
+				current.RegistrationEpoch == auth.RegistrationEpoch &&
+				strings.EqualFold(strings.TrimSpace(current.Provider), strings.TrimSpace(auth.Provider)) &&
+				(current.CredentialVersion == auth.CredentialVersion || sameAntigravityRequestCredential(auth, current, false)) {
 				auth = current
 			}
 		}
@@ -177,6 +180,31 @@ func isNonForcedAntigravityCapacity503ResultError(err *Error) bool {
 		isAntigravityCreditsCapacity503(err)
 }
 
+// hasActiveAntigravityCredentialLockout reports whether auth is subject to a
+// credential-wide lockout (disabled, sign-in required, unauthorized failure,
+// credential retry/forced cooldown, credential_quota, active 402, or permanent
+// auth unavailability) that credits fallback must never bypass even when the
+// target model has no per-model state.
+func hasActiveAntigravityCredentialLockout(auth *Auth, now time.Time) bool {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
+		hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
+		return true
+	}
+	if effectiveAuthForceUntil(auth).After(now) {
+		return true
+	}
+	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+		return true
+	}
+	if statusCodeFromResult(auth.LastError) == http.StatusPaymentRequired && (auth.Unavailable || auth.NextRetryAfter.After(now)) {
+		return true
+	}
+	if auth.Unavailable && !auth.Quota.Exceeded && auth.NextRetryAfter.IsZero() {
+		return true
+	}
+	return false
+}
+
 // antigravityCreditsAllowsModelState reports whether a direct Antigravity
 // model's per-model state is eligible for credits fallback. It rejects
 // disabled models, permanent unavailability, active forced cooldowns, and
@@ -199,9 +227,7 @@ func antigravityCreditsAllowsModelState(auth *Auth, state *ModelState, now time.
 	if next.IsZero() {
 		return false
 	}
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
-		hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) ||
-		(statusCodeFromResult(auth.LastError) == http.StatusPaymentRequired && (auth.Unavailable || auth.NextRetryAfter.After(now))) ||
+	if hasActiveAntigravityCredentialLockout(auth, now) ||
 		(statusCodeFromResult(state.LastError) == http.StatusPaymentRequired && (state.Unavailable || state.NextRetryAfter.After(now))) {
 		return false
 	}
@@ -226,8 +252,11 @@ func antigravityCreditsAllowsSwitchedModelState(auth *Auth, state *ModelState, n
 	if state == nil {
 		return true
 	}
-	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) ||
-		state.nonCapacityCooldownUntil.After(now) || state.nonQuotaCooldownUntil.After(now) {
+	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) {
+		return false
+	}
+	isCapacity503 := isNonForcedAntigravityCapacity503ResultError(state.LastError)
+	if state.nonQuotaCooldownUntil.After(now) && !isCapacity503 {
 		return false
 	}
 	blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
@@ -241,7 +270,7 @@ func antigravityCreditsAllowsSwitchedModelState(auth *Auth, state *ModelState, n
 }
 
 func antigravityCreditsAllowsCandidateModel(ctx context.Context, auth *Auth, routeModel, targetModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config, now time.Time) bool {
-	if auth == nil {
+	if hasActiveAntigravityCredentialLockout(auth, now) {
 		return false
 	}
 	if observedModel := antigravityAttemptedModelForAuth(ctx, auth.ID); observedModel != "" {
@@ -266,22 +295,77 @@ func antigravityCreditsAllowsCandidateModel(ctx context.Context, auth *Auth, rou
 	return antigravityCreditsAllowsModelState(auth, existingModelState(auth, targetModel), now)
 }
 
-// An admitted credits retry can pay for model quota, but not bypass an
-// independent, forced, or credential-level cooldown on the selected variant.
-func antigravityCreditsAllowsTargetQuota(auth *Auth, state *ModelState, now time.Time) bool {
-	if auth == nil || state == nil ||
-		auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
-		hasUnauthorizedAuthFailure(auth) ||
-		auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) ||
-		(statusCodeFromResult(auth.LastError) == http.StatusPaymentRequired && (auth.Unavailable || auth.NextRetryAfter.After(now))) ||
-		(statusCodeFromResult(state.LastError) == http.StatusPaymentRequired && (state.Unavailable || state.NextRetryAfter.After(now))) ||
-		state.Status == StatusDisabled || state.nonCapacityCooldownUntil.After(now) ||
-		!state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) ||
-		state.NextRetryAfter.After(state.Quota.NextRecoverAt) || state.nonQuotaCooldownUntil.After(now) ||
-		effectiveModelForceUntil(state).After(now) || !isQuotaCooldownResultError(state.LastError) {
+func antigravityCreditsStateHasActiveBypassableCooldown(auth *Auth, state *ModelState, switched bool, now time.Time) bool {
+	if state == nil {
 		return false
 	}
-	return isAntigravityCreditsQuota429(state.LastError, antigravityCreditsRetryHintFromError(state.LastError))
+	blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+	if !blocked || next.IsZero() {
+		return false
+	}
+	if switched {
+		return antigravityCreditsAllowsSwitchedModelState(auth, state, now)
+	}
+	return antigravityCreditsAllowsModelState(auth, state, now)
+}
+
+// antigravityCreditsHasActiveBypassableCooldown reports whether auth already
+// has active quota/capacity cooldown evidence on the resolved target model (or
+// model-agnostic auth quota) that credits fallback is permitted to bypass.
+// Healthy or untried credentials return false so paid credits are never used
+// before free-tier quota is exhausted.
+func antigravityCreditsHasActiveBypassableCooldown(ctx context.Context, auth *Auth, routeModel, targetModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config, now time.Time) bool {
+	if hasActiveAntigravityCredentialLockout(auth, now) {
+		return false
+	}
+	if observedModel := antigravityAttemptedModelForAuth(ctx, auth.ID); observedModel != "" {
+		return antigravityCreditsStateHasActiveBypassableCooldown(auth, existingModelState(auth, observedModel), !sameCanonicalModelKey(observedModel, targetModel), now)
+	}
+	if requestedModel := antigravityRequestedTargetModel(ctx, auth, routeModel, targetModel, opts, cfg); requestedModel != "" {
+		if antigravityCreditsStateHasActiveBypassableCooldown(auth, existingModelState(auth, requestedModel), true, now) {
+			return true
+		}
+	} else if antigravityCreditsStateHasActiveBypassableCooldown(auth, existingModelState(auth, targetModel), false, now) {
+		return true
+	}
+	// Only treat auth.Quota as target-model exhaustion evidence when auth has no
+	// per-model states; otherwise auth.Quota may summarize exhaustion of a
+	// different model while the target model's free tier is still healthy.
+	if len(auth.ModelStates) == 0 && auth.Quota.Exceeded && (auth.Quota.Reason == "" || auth.Quota.Reason == "quota") && auth.Quota.NextRecoverAt.After(now) {
+		if auth.LastError == nil {
+			return true
+		}
+		if isQuotaCooldownResultError(auth.LastError) && isAntigravityCreditsQuota429(auth.LastError, antigravityCreditsRetryHintFromError(auth.LastError)) {
+			return true
+		}
+	}
+	return false
+}
+
+// An admitted credits retry can pay for model quota or non-forced 503 capacity
+// exhaustion, but not bypass an independent, forced, or credential-level
+// cooldown on the selected variant.
+func antigravityCreditsAllowsTargetQuota(auth *Auth, state *ModelState, now time.Time) bool {
+	if hasActiveAntigravityCredentialLockout(auth, now) || state == nil ||
+		(statusCodeFromResult(state.LastError) == http.StatusPaymentRequired && (state.Unavailable || state.NextRetryAfter.After(now))) ||
+		state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) ||
+		state.nonCapacityCooldownUntil.After(now) {
+		return false
+	}
+	blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+	if !blocked || next.IsZero() {
+		return false
+	}
+	if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
+		if state.Quota.Reason != "quota" ||
+			state.NextRetryAfter.After(state.Quota.NextRecoverAt) ||
+			state.nonQuotaCooldownUntil.After(now) ||
+			!isQuotaCooldownResultError(state.LastError) {
+			return false
+		}
+		return isAntigravityCreditsQuota429(state.LastError, antigravityCreditsRetryHintFromError(state.LastError))
+	}
+	return isNonForcedAntigravityCapacity503ResultError(state.LastError)
 }
 
 const antigravityCreditsRetryHintKey = "antigravity_credits_retry_hint_ns"

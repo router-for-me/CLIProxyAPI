@@ -136,10 +136,13 @@ func TestIssue7000AntigravityModelAndPlainRequestBoundaries(t *testing.T) {
 		{"claude-opus-5-5-reasoning", true}, {"claude-sonnet-5-5(high)", true},
 		{"claude-opus-5-5-20261001", true}, {"claude-sonnet-5-5[1m]", true},
 		{"claude-opus-5-5-20261001[1m](high)", true}, {"claude-opus-5-5-max-20261001[1m](max)", true},
+		{"claude-fable-5", true}, {"claude-fable-5-1", true}, {"claude-fable-5-2", true},
+		{"claude-fable-5-1[1m](high)", true},
 		{"claude-opus-5-5-custom", false},
 		{"claude-opus-5-50-high", false}, {"claude-sonnet-5-50", false},
 		{"claude-opus-4-6", false}, {"claude-haiku-5-5", false},
 		{"gemini-3.8-flash-high", false}, {"other/claude-opus-5-5-high", false},
+		{"other/claude-fable-5-1", false}, {"claude-fable-", false}, {"claude-fable", false},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			payload := []byte(`{"request":{"generationConfig":{"responseSchema":{"type":"object","properties":{"title":{"type":"string"}}},"responseMimeType":"application/json"}}}`)

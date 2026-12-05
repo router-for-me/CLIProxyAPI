@@ -875,14 +875,25 @@ func TestInvalidateAICodeAccessTokenCompareAndDeleteAndRefreshClear(t *testing.T
 		setAICodeCachedToken(key, "healthy-aicode-tok", antigravityNow().Add(time.Hour))
 
 		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.String() != "https://ag-count-401.test/v1internal:countTokens" {
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				// Simulate refresh failure so CountTokens finishes on the broad 401 error path
+				// without a successful broad refresh intentionally clearing stale aicode cache.
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"temporarily_unavailable"}`)),
+				}, nil
+			case "https://ag-count-401.test/v1internal:countTokens":
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)),
+				}, nil
+			default:
 				t.Fatalf("unexpected CountTokens URL: %s", req.URL.String())
+				return nil, nil
 			}
-			return &http.Response{
-				StatusCode: http.StatusUnauthorized,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)),
-			}, nil
 		})
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 		_, errCount := exec.CountTokens(ctx, auth, cliproxyexecutor.Request{

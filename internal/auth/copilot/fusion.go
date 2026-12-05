@@ -12,7 +12,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -72,12 +71,15 @@ func (c *Catalog) fusionRoute(id string) (Route, bool) {
 	if info == nil {
 		info = &registry.ModelInfo{ID: id, DisplayName: id}
 	}
+	if slices.Contains(m.Endpoints, Decisions) {
+		m.Endpoints = slices.DeleteFunc(slices.Clone(m.Endpoints), func(endpoint string) bool { return endpoint == Decisions })
+	}
 	return m.route(info, false)
 }
 
 // SelectFusion resolves one user turn. A bad plan cannot grant access to a
 // model outside this credential's catalog, including on local fallback.
-func SelectFusion(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc)) (AutoSelection, error) {
+func SelectFusion(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc), lookup *PlanLookup) (AutoSelection, error) {
 	mode := input.Tier
 	if !catalog.HasTier(mode) {
 		return AutoSelection{}, HTTPError{http.StatusNotFound}
@@ -101,32 +103,36 @@ func SelectFusion(ctx context.Context, client *http.Client, base, token string, 
 		var raw json.RawMessage
 		headers, err := doJSONWithHeaders(client, req, &raw)
 		if ctx.Err() != nil {
+			lookup.recordAttempt(ctx.Err(), "")
 			return AutoSelection{}, ctx.Err()
 		}
 		if err == nil {
-			if selected, ok := parseFusionPlan(raw, headers.Get("Copilot-Session-Token"), mode, catalog, now()); ok {
+			if selected, ok := parseFusionPlan(raw, headers.Get("Copilot-Session-Token"), mode, catalog, now(), lookup); ok {
+				lookup.recordAttempt(nil, "")
 				return selected, nil
 			}
-		} else {
-			var status HTTPError
-			if errors.As(err, &status) {
-				if IsCredentialStatus(status.Code) {
-					return AutoSelection{}, status
-				}
-				if status.Code == http.StatusServiceUnavailable && attempt == 0 {
-					continue
-				}
+			err = errInvalidJSON
+		}
+		lookup.recordAttempt(err, "invalid_plan")
+		var status HTTPError
+		if errors.As(err, &status) {
+			if IsCredentialStatus(status.Code) {
+				return AutoSelection{}, status
+			}
+			if status.Code == http.StatusServiceUnavailable && attempt == 0 {
+				continue
 			}
 		}
 		return catalog.fusionFallback(mode)
 	}
 }
 
-func parseFusionPlan(raw []byte, header, mode string, catalog *Catalog, now time.Time) (AutoSelection, bool) {
+func parseFusionPlan(raw []byte, header, mode string, catalog *Catalog, now time.Time, lookup *PlanLookup) (AutoSelection, bool) {
 	var wire struct {
-		Mode    string `json:"fusion_mode"`
-		Pattern string `json:"fusion_pattern"`
-		Version string `json:"plan_version"`
+		Mode    string          `json:"fusion_mode"`
+		Pattern string          `json:"fusion_pattern"`
+		Version string          `json:"plan_version"`
+		Scores  json.RawMessage `json:"hydra_scores"`
 		Session struct {
 			Token     string          `json:"token"`
 			ExpiresAt json.RawMessage `json:"expires_at"`
@@ -185,7 +191,7 @@ func parseFusionPlan(raw []byte, header, mode string, catalog *Catalog, now time
 		}
 		plan.Steps = append(plan.Steps, FusionStep{Role: step.Role, Route: route, Effort: effort})
 	}
-	return AutoSelection{Plan: plan, Route: plan.Steps[0].Route, SessionToken: token, ExpiresAt: expires}, true
+	return AutoSelection{Plan: plan, Route: plan.Steps[0].Route, SessionToken: token, ExpiresAt: expires, Scores: parseAutoScores(wire.Scores, lookup)}, true
 }
 
 // FusionPlanError is request-scoped. A bad plan must not cool down an account.
@@ -208,7 +214,6 @@ func (c *Catalog) fusionFallback(mode string) (AutoSelection, error) {
 				continue
 			}
 			if route, ok := c.fusionRoute(id); ok {
-				log.WithFields(log.Fields{"tier": mode, "model": id}).Debug("Copilot Fusion used a catalog fallback")
 				return AutoSelection{Route: route, ExpiresAt: c.ExpiresAt(), Plan: &FusionPlan{Pattern: "solo", Steps: []FusionStep{{Role: "generation", Route: route}}}}, nil
 			}
 		}

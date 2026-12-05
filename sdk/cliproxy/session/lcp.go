@@ -145,7 +145,7 @@ func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
 func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLevelSystem bool) {
 	if includeTopLevelSystem {
 		if system := root.Get("system"); system.Exists() {
-			appendTurn(turns, "system", canonicalPartsFromJSON(system))
+			appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 		}
 	}
 	root.Get("messages").ForEach(func(_, message ojson.Result) bool {
@@ -156,15 +156,16 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLe
 		if role == "" {
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		content := message.Get("content")
-		parts := canonicalPartsFromJSON(content)
+		parts := canonicalPartsFromJSON(content, maskSystem)
 		for _, key := range []string{"tool_calls", "tool_call", "function_call", "tool_use"} {
 			if value := message.Get(key); value.Exists() {
-				parts = append(parts, canonicalPartsFromJSON(value)...)
+				parts = append(parts, canonicalPartsFromJSON(value, maskSystem)...)
 			}
 		}
 		if len(parts) == 0 && !content.Exists() {
-			parts = canonicalPartsFromJSON(message)
+			parts = canonicalPartsFromJSON(message, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -173,7 +174,7 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLe
 
 func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
 	if instructions := root.Get("instructions"); instructions.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(instructions))
+		appendTurn(turns, "system", canonicalPartsFromJSON(instructions, true))
 	}
 	if !hasCanonicalTurnCapacity(turns) {
 		return
@@ -183,7 +184,7 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
 		return
 	}
 	if input.Type == ojson.String {
-		appendTurn(turns, "user", canonicalPartsFromJSON(input))
+		appendTurn(turns, "user", canonicalPartsFromJSON(input, false))
 		return
 	}
 	input.ForEach(func(_, item ojson.Result) bool {
@@ -206,10 +207,11 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
 		default:
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		content := item.Get("content")
-		parts := canonicalPartsFromJSON(content)
+		parts := canonicalPartsFromJSON(content, maskSystem)
 		if len(parts) == 0 && !content.Exists() {
-			parts = canonicalPartsFromJSON(item)
+			parts = canonicalPartsFromJSON(item, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -228,9 +230,9 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
 		appendTurn(turns, "system", []CanonicalPart{canonicalResourcePart(cached)})
 	}
 	if system := root.Get("systemInstruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	} else if system := root.Get("system_instruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
 	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
 		if !hasCanonicalTurnCapacity(turns) {
@@ -240,10 +242,11 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
 		if role == "" {
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		contentParts := content.Get("parts")
-		parts := canonicalPartsFromJSON(contentParts)
+		parts := canonicalPartsFromJSON(contentParts, maskSystem)
 		if len(parts) == 0 && !contentParts.Exists() {
-			parts = canonicalPartsFromJSON(content)
+			parts = canonicalPartsFromJSON(content, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -252,9 +255,9 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
 
 func appendInteractionTurns(turns *[]CanonicalTurn, root ojson.Result) {
 	if system := root.Get("system_instruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	} else if system := root.Get("systemInstruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
 	appendInteractionValue(turns, root.Get("input"), "")
 }
@@ -273,7 +276,8 @@ func appendInteractionValue(turns *[]CanonicalTurn, value ojson.Result, inherite
 		return hasCanonicalTurnCapacity(turns)
 	}
 	if value.Type != ojson.JSON {
-		appendTurn(turns, defaultInteractionRole(inheritedRole), canonicalPartsFromJSON(value))
+		role := defaultInteractionRole(inheritedRole)
+		appendTurn(turns, role, canonicalPartsFromJSON(value, role == "system"))
 		return hasCanonicalTurnCapacity(turns)
 	}
 	if steps := value.Get("steps"); steps.IsArray() {
@@ -302,10 +306,11 @@ func appendInteractionValue(turns *[]CanonicalTurn, value ojson.Result, inherite
 			role = defaultInteractionRole(inheritedRole)
 		}
 	}
+	maskSystem := role == "system"
 	content := value.Get("content")
-	parts := canonicalPartsFromJSON(content)
+	parts := canonicalPartsFromJSON(content, maskSystem)
 	if len(parts) == 0 && !content.Exists() {
-		parts = canonicalPartsFromJSON(value)
+		parts = canonicalPartsFromJSON(value, maskSystem)
 	}
 	appendTurn(turns, role, parts)
 	return hasCanonicalTurnCapacity(turns)
@@ -329,13 +334,13 @@ func hasCanonicalTurnCapacity(turns *[]CanonicalTurn) bool {
 	return turns != nil && len(*turns) < maxCanonicalTurns
 }
 
-func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
+func canonicalPartsFromJSON(value ojson.Result, maskSystemDynamics bool) []CanonicalPart {
 	if !value.Exists() {
 		return nil
 	}
 	switch value.Type {
 	case ojson.String:
-		return []CanonicalPart{canonicalTextPart(value)}
+		return []CanonicalPart{canonicalTextPart(value, maskSystemDynamics)}
 	case ojson.Number, ojson.True, ojson.False:
 		return []CanonicalPart{{Kind: "value", Value: strings.Clone(value.Raw), OriginalSize: len(value.Raw)}}
 	case ojson.JSON:
@@ -350,7 +355,7 @@ func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
 					droppedCount++
 					return true
 				}
-				childParts := canonicalPartsFromJSON(child)
+				childParts := canonicalPartsFromJSON(child, maskSystemDynamics)
 				parts = limitCanonicalParts(parts, childParts)
 				return true
 			})
@@ -359,28 +364,39 @@ func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
 			}
 			return parts
 		}
-		if text := value.Get("text"); text.Type == ojson.String {
-			return []CanonicalPart{canonicalTextPart(text)}
-		}
-		if content := value.Get("content"); content.Exists() {
-			return canonicalPartsFromJSON(content)
-		}
-		if parts := value.Get("parts"); parts.Exists() {
-			return canonicalPartsFromJSON(parts)
+		if kind := geminiToolPartKind(value); kind != "" {
+			parts := make([]CanonicalPart, 0, 2)
+			if text := value.Get("text"); text.Type == ojson.String {
+				if textPart := canonicalTextPart(text, maskSystemDynamics); textPart.Value != "" {
+					parts = append(parts, textPart)
+				}
+			}
+			parts = append(parts, canonicalToolJSONPart(kind, value, true))
+			return parts
 		}
 		typ := strings.ToLower(strings.TrimSpace(value.Get("type").String()))
+		if text := value.Get("text"); text.Type == ojson.String {
+			textPart := canonicalTextPart(text, maskSystemDynamics)
+			if textPart.Value != "" ||
+				(!value.Get("content").Exists() && !value.Get("parts").Exists() && !isToolPartType(typ) && !hasMediaField(value)) {
+				return []CanonicalPart{textPart}
+			}
+		}
+		if content := value.Get("content"); content.Exists() {
+			return canonicalPartsFromJSON(content, maskSystemDynamics)
+		}
+		if parts := value.Get("parts"); parts.Exists() {
+			return canonicalPartsFromJSON(parts, maskSystemDynamics)
+		}
 		if typ == "input_text" || typ == "output_text" || typ == "text" {
 			if text := value.Get("text"); text.Exists() {
-				return []CanonicalPart{canonicalTextPart(text)}
+				return []CanonicalPart{canonicalTextPart(text, maskSystemDynamics)}
 			}
 		}
 		if isToolPartType(typ) {
-			return []CanonicalPart{canonicalJSONPart("tool:"+typ, value)}
+			return []CanonicalPart{canonicalToolJSONPart("tool:"+typ, value, false)}
 		}
-		if kind := geminiToolPartKind(value); kind != "" {
-			return []CanonicalPart{canonicalJSONPart(kind, value)}
-		}
-		if value.Get("image_url").Exists() || value.Get("inlineData").Exists() || value.Get("inline_data").Exists() || value.Get("fileData").Exists() || value.Get("file_data").Exists() || value.Get("source").Exists() {
+		if hasMediaField(value) {
 			return []CanonicalPart{canonicalJSONPart("media", value)}
 		}
 		return []CanonicalPart{canonicalJSONPart("json", value)}
@@ -389,8 +405,17 @@ func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
 	}
 }
 
-func canonicalTextPart(value ojson.Result) CanonicalPart {
-	text := normalizeText(value.String(), false)
+func hasMediaField(value ojson.Result) bool {
+	return value.Get("image_url").Exists() ||
+		value.Get("inlineData").Exists() ||
+		value.Get("inline_data").Exists() ||
+		value.Get("fileData").Exists() ||
+		value.Get("file_data").Exists() ||
+		value.Get("source").Exists()
+}
+
+func canonicalTextPart(value ojson.Result, maskSystemDynamics bool) CanonicalPart {
+	text := normalizeText(value.String(), maskSystemDynamics)
 	if len(text) > largePartThreshold {
 		return CanonicalPart{
 			Kind:         "text",
@@ -404,13 +429,123 @@ func canonicalTextPart(value ojson.Result) CanonicalPart {
 }
 
 func canonicalResourcePart(value ojson.Result) CanonicalPart {
-	part := canonicalTextPart(value)
+	part := canonicalTextPart(value, false)
 	part.Kind = "resource"
 	return part
 }
 
 func canonicalJSONPart(kind string, value ojson.Result) CanonicalPart {
-	raw := value.Raw
+	return canonicalJSONPartRaw(kind, value.Raw)
+}
+
+func canonicalToolJSONPart(kind string, value ojson.Result, stripText bool) CanonicalPart {
+	return canonicalJSONPartRaw(kind, stripVolatileToolFields(value, stripText))
+}
+
+func stripVolatileToolFields(value ojson.Result, stripText bool) string {
+	if !value.IsObject() {
+		return value.Raw
+	}
+	var pairs []string
+	changed := false
+	value.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			changed = true
+			return true
+		case "text":
+			if stripText {
+				changed = true
+				return true
+			}
+		case "extra_content":
+			if val.IsObject() {
+				rebuiltExtra, keepExtra, extraChanged := stripVolatileExtraContentObject(val)
+				if !keepExtra {
+					changed = true
+					return true
+				}
+				if extraChanged {
+					changed = true
+					pairs = append(pairs, key.Raw+":"+rebuiltExtra)
+					return true
+				}
+			}
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if !changed {
+		return value.Raw
+	}
+	return "{" + strings.Join(pairs, ",") + "}"
+}
+
+func stripVolatileExtraContentObject(extra ojson.Result) (string, bool, bool) {
+	var pairs []string
+	changed := false
+	extra.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			changed = true
+			return true
+		case "google":
+			if val.IsObject() {
+				rebuiltGoogle, keepGoogle, googleChanged := stripVolatileGoogleObject(val)
+				if !keepGoogle {
+					changed = true
+					return true
+				}
+				if googleChanged {
+					changed = true
+					pairs = append(pairs, key.Raw+":"+rebuiltGoogle)
+					return true
+				}
+			}
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(pairs) == 0 {
+		return "", false, true
+	}
+	if !changed {
+		return "", true, false
+	}
+	return "{" + strings.Join(pairs, ",") + "}", true, true
+}
+
+func stripVolatileGoogleObject(google ojson.Result) (string, bool, bool) {
+	var pairs []string
+	changed := false
+	google.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			changed = true
+			return true
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(pairs) == 0 {
+		return "", false, true
+	}
+	if !changed {
+		return "", true, false
+	}
+	return "{" + strings.Join(pairs, ",") + "}", true, true
+}
+
+func canonicalJSONPartRaw(kind, raw string) CanonicalPart {
 	clonedKind := strings.Clone(kind)
 	if len(raw) > largePartThreshold {
 		return CanonicalPart{
@@ -1665,6 +1800,20 @@ func (m *MerklePrefixMatcher) PeekSession(sessionID string) (authIDs []string, n
 // or deleting expired entries. If multiple distinct non-pending auth IDs tie on both
 // lastAccessNumber and expiresAt, Ambiguous is set and ok is false.
 func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (MerkleSessionBinding, bool) {
+	return m.peekLatestSessionBinding("", sessionID)
+}
+
+// PeekLatestSessionBindingInNamespace returns the most recently accessed non-expired,
+// non-pending credential bound to sessionID within the specified namespace without
+// mutating state.
+func (m *MerklePrefixMatcher) PeekLatestSessionBindingInNamespace(namespace, sessionID string) (MerkleSessionBinding, bool) {
+	if strings.TrimSpace(namespace) == "" {
+		return MerkleSessionBinding{}, false
+	}
+	return m.peekLatestSessionBinding(namespace, sessionID)
+}
+
+func (m *MerklePrefixMatcher) peekLatestSessionBinding(namespace, sessionID string) (MerkleSessionBinding, bool) {
 	if m == nil || sessionID == "" {
 		return MerkleSessionBinding{}, false
 	}
@@ -1681,6 +1830,9 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	crossAccount := false
 	var latestUnboundAccess uint64
 	for group := range m.sessionGroups[sessionID] {
+		if namespace != "" && group.namespace != namespace {
+			continue
+		}
 		if !now.Before(group.expiresAt) {
 			continue
 		}

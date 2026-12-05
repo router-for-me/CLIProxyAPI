@@ -204,6 +204,38 @@ func TestApplyClaudeDeviceProfileHeadersKeepsCurrentUserAgentFields(t *testing.T
 	}
 }
 
+func TestApplyClaudeDeviceProfileHeadersPreservesCurrentEntrypoint(t *testing.T) {
+	profile := defaultClaudeDeviceProfile(nil)
+	profile.UserAgent = "claude-cli/2.1.321 (external, cli)"
+	for _, testCase := range []struct {
+		name, userAgent, want string
+	}{
+		{
+			name:      "sdk-cli entrypoint preserved on baseline fallback",
+			userAgent: "claude-cli/2.1.331 (external, sdk-cli)",
+			want:      "claude-cli/2.1.321 (external, sdk-cli)",
+		},
+		{
+			name:      "sdk-cli entrypoint and request fields preserved",
+			userAgent: "claude-cli/2.1.331 (external, sdk-cli, workload/cron)",
+			want:      "claude-cli/2.1.321 (external, sdk-cli, workload/cron)",
+		},
+		{
+			name:      "claude-vscode entrypoint preserved without adopting unmeasured agent-sdk",
+			userAgent: "claude-cli/2.1.331 (external, claude-vscode, agent-sdk/0.3.299)",
+			want:      "claude-cli/2.1.321 (external, claude-vscode)",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			request := httptest.NewRequest("POST", "https://example.invalid/messages", nil)
+			ApplyClaudeDeviceProfileHeaders(request, profile, testCase.userAgent)
+			if got := request.Header.Get("User-Agent"); got != testCase.want {
+				t.Fatalf("upstream UA = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
 func FuzzParseClaudeCodeUserAgent(f *testing.F) {
 	for _, seed := range []string{
 		"claude-cli/2.1.353 (external, cli)",

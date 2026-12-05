@@ -398,3 +398,194 @@ func TestReleasePreventsLateMixedLCPResultFromRecreatingUntouchedMirror(t *testi
 		}
 	}
 }
+
+func TestAntigravityRequestCredentialScopeSetAndMetadataBackfill(t *testing.T) {
+	const (
+		scopeCloud  = "https://www.googleapis.com/auth/cloud-platform"
+		scopeAICode = "https://www.googleapis.com/auth/aicode"
+	)
+
+	baseCredential := func() *Auth {
+		return &Auth{
+			ID:       "ag-same-account",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"refresh_token": "grant-stable",
+				"access_token":  "access-v1",
+				"account_id":    "acct-1",
+				"project_id":    "proj-1",
+				"scope":         scopeCloud + " " + scopeAICode,
+			},
+		}
+	}
+
+	verify := func(t *testing.T, before, after *Auth) error {
+		t.Helper()
+		ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{}, cliproxyexecutor.Options{})
+		if errCommit := verifyAntigravityRequestCredential(ctx, before.Provider, before, true); errCommit != nil {
+			t.Fatalf("commit before credential: %v", errCommit)
+		}
+		return verifyPreparedAntigravityCredential(ctx, before.Provider, before, after)
+	}
+
+	assertRejected503 := func(t *testing.T, err error) {
+		t.Helper()
+		if !isRequestStopError(err) || !isAntigravityCredentialReplayError(err) || statusCodeFromError(err) != http.StatusServiceUnavailable {
+			t.Fatalf("err = %v (status=%d, stop=%t, replay=%t), want HTTP 503 replay stop error", err, statusCodeFromError(err), isRequestStopError(err), isAntigravityCredentialReplayError(err))
+		}
+	}
+
+	t.Run("allows reordered and whitespace-normalized OAuth scope set", func(t *testing.T) {
+		before := baseCredential()
+		after := before.Clone()
+		after.Metadata["access_token"] = "access-v2"
+		after.Metadata["scope"] = "  " + scopeAICode + "   " + scopeCloud + "  " + scopeAICode
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("reordered scope was rejected: %v", err)
+		}
+	})
+
+	t.Run("allows empty-to-non-empty email and aicode_scope_granted backfill on matching identity", func(t *testing.T) {
+		before := baseCredential()
+		after := before.Clone()
+		after.Metadata["access_token"] = "access-v2"
+		after.Metadata["email"] = "User@Example.com"
+		after.Attributes = map[string]string{"email": "user@example.com"}
+		after.Metadata["aicode_scope_granted"] = true
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("same-account metadata backfill was rejected: %v", err)
+		}
+	})
+
+	t.Run("allows lazy aicode_scope_granted backfill when scope is absent", func(t *testing.T) {
+		for _, granted := range []bool{true, false} {
+			before := baseCredential()
+			delete(before.Metadata, "scope")
+			after := before.Clone()
+			after.Metadata["aicode_scope_granted"] = granted
+			if err := verify(t, before, after); err != nil {
+				t.Fatalf("lazy aicode_scope_granted=%t backfill was rejected: %v", granted, err)
+			}
+		}
+	})
+
+	t.Run("allows rotated refresh_token with verified lineage plus scope reorder and backfill", func(t *testing.T) {
+		before := baseCredential()
+		after := before.Clone()
+		after.Metadata["refresh_token"] = "grant-rotated"
+		after.Metadata["access_token"] = "access-v2"
+		after.Metadata["scope"] = scopeAICode + " " + scopeCloud
+		after.Metadata["email"] = "user@example.com"
+		after.Metadata["aicode_scope_granted"] = true
+		RecordAntigravityOAuthRefresh(before, after)
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("verified refresh with scope reorder and backfill was rejected: %v", err)
+		}
+	})
+
+	t.Run("allows case-normalized email sync into attributes", func(t *testing.T) {
+		before := baseCredential()
+		before.Metadata["email"] = "User@Example.com"
+		after := before.Clone()
+		after.Metadata["email"] = "user@example.com"
+		after.Attributes = map[string]string{"email": "user@example.com"}
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("case-normalized email sync was rejected: %v", err)
+		}
+	})
+
+	t.Run("rejects added or removed scope tokens", func(t *testing.T) {
+		before := baseCredential()
+		removed := before.Clone()
+		removed.Metadata["scope"] = scopeCloud
+		assertRejected503(t, verify(t, before, removed))
+
+		added := before.Clone()
+		added.Metadata["scope"] = scopeCloud + " " + scopeAICode + " openid"
+		assertRejected503(t, verify(t, before, added))
+
+		emptyBefore := baseCredential()
+		delete(emptyBefore.Metadata, "scope")
+		populatedAfter := emptyBefore.Clone()
+		populatedAfter.Metadata["scope"] = scopeAICode
+		assertRejected503(t, verify(t, emptyBefore, populatedAfter))
+	})
+
+	t.Run("rejects email change, removal, or conflicting metadata and attributes", func(t *testing.T) {
+		before := baseCredential()
+		before.Metadata["email"] = "alice@example.com"
+
+		changed := before.Clone()
+		changed.Metadata["email"] = "bob@example.com"
+		assertRejected503(t, verify(t, before, changed))
+
+		cleared := before.Clone()
+		delete(cleared.Metadata, "email")
+		assertRejected503(t, verify(t, before, cleared))
+
+		beforeEmpty := baseCredential()
+		conflicting := beforeEmpty.Clone()
+		conflicting.Metadata["email"] = "alice@example.com"
+		conflicting.Attributes = map[string]string{"email": "bob@example.com"}
+		assertRejected503(t, verify(t, beforeEmpty, conflicting))
+	})
+
+	t.Run("rejects aicode_scope_granted flip, removal, or contradiction with known scope", func(t *testing.T) {
+		beforeTrue := baseCredential()
+		beforeTrue.Metadata["aicode_scope_granted"] = true
+		flipped := beforeTrue.Clone()
+		flipped.Metadata["aicode_scope_granted"] = false
+		assertRejected503(t, verify(t, beforeTrue, flipped))
+
+		cleared := beforeTrue.Clone()
+		delete(cleared.Metadata, "aicode_scope_granted")
+		assertRejected503(t, verify(t, beforeTrue, cleared))
+
+		beforeNoAICodeScope := baseCredential()
+		beforeNoAICodeScope.Metadata["scope"] = scopeCloud
+		contradictory := beforeNoAICodeScope.Clone()
+		contradictory.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, beforeNoAICodeScope, contradictory))
+
+		beforeAttrOnlyContradiction := baseCredential()
+		beforeAttrOnlyContradiction.Metadata["scope"] = scopeCloud
+		beforeAttrOnlyContradiction.Attributes = map[string]string{"aicode_scope_granted": "true"}
+		afterSyncContradiction := beforeAttrOnlyContradiction.Clone()
+		afterSyncContradiction.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, beforeAttrOnlyContradiction, afterSyncContradiction))
+	})
+
+	t.Run("rejects backfill when underlying identity mismatches or is absent", func(t *testing.T) {
+		before := baseCredential()
+
+		diffGrant := before.Clone()
+		diffGrant.Metadata["refresh_token"] = "other-grant"
+		diffGrant.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, before, diffGrant))
+
+		diffAccount := before.Clone()
+		diffAccount.Metadata["account_id"] = "acct-2"
+		diffAccount.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, before, diffAccount))
+
+		diffProject := before.Clone()
+		diffProject.Metadata["project_id"] = "proj-2"
+		diffProject.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, before, diffProject))
+
+		projectOnlyBefore := &Auth{ID: "ag-shared-proj", Provider: "antigravity", Metadata: map[string]any{"project_id": "shared-proj"}}
+		projectOnlyAfterEmail := projectOnlyBefore.Clone()
+		projectOnlyAfterEmail.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, projectOnlyBefore, projectOnlyAfterEmail))
+
+		projectOnlyAfterFlag := projectOnlyBefore.Clone()
+		projectOnlyAfterFlag.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, projectOnlyBefore, projectOnlyAfterFlag))
+
+		anonymousBefore := &Auth{ID: "ag-anon", Provider: "antigravity", Metadata: map[string]any{}}
+		anonymousAfter := anonymousBefore.Clone()
+		anonymousAfter.Metadata["email"] = "user@example.com"
+		anonymousAfter.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, anonymousBefore, anonymousAfter))
+	})
+}
