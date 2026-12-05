@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -394,18 +395,17 @@ func TestOpenAICompatRawPath_UnsafeEndpointNeverSendsCredentials(t *testing.T) {
 	server, capture := newRawPathServer(t, &status, &respond)
 	exec, auth := newRawPathExecutor(server.URL)
 
-	for _, path := range []string{"@evil.com/x", "/@evil.com/x", "//evil.com/x", "/%2f..%2f", "/a/../b", "/a\\b", "/a\x00b", "embeddings"} {
+	for _, path := range []string{"@evil.com/x", "/@evil.com/x", "//evil.com/x", "/%2f..%2f", "/a/../b", "/a\\b", "/a\x00b", "/a?x=1", "/a#f", "embeddings"} {
 		*capture = rawPathCapture{}
 		_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 			Model:   "upstream-model",
-			Payload: []byte(`{"model":"client-alias","messages":[{"role":"user","content":"hi"}]}`),
+			Payload: []byte(`{"model":"client-alias","input":"x"}`),
 		}, rawPathOpts(path))
-		_ = err
-		if capture.auth != "" && capture.path != "/v1/chat/completions" {
-			t.Fatalf("path %q reached upstream path %q with credentials", path, capture.path)
+		if err == nil {
+			t.Fatalf("path %q: Execute() error = nil, want rejection", path)
 		}
-		if capture.path != "" && capture.path != "/v1/chat/completions" {
-			t.Fatalf("path %q produced raw upstream request to %q", path, capture.path)
+		if capture.hits != 0 {
+			t.Fatalf("path %q reached upstream %q after rejection", path, capture.path)
 		}
 	}
 }
@@ -468,7 +468,7 @@ func TestOpenAICompatRawPath_EndpointPath(t *testing.T) {
 			if tc.upstream != nil {
 				opts.Metadata[cliproxyexecutor.PluginUpstreamPathMetadataKey] = tc.upstream
 			}
-			if got := openAICompatRawEndpointPath(opts); got != tc.want {
+			if got, _ := openAICompatRawEndpointPath(opts); got != tc.want {
 				t.Fatalf("openAICompatRawEndpointPath(%v) = %q, want %q", tc.upstream, got, tc.want)
 			}
 		})
@@ -496,8 +496,8 @@ func TestOpenAICompatRawPath_NativePathsNeverRaw(t *testing.T) {
 		{"gemini", "/v1beta/models/foo:generateContent"},
 	}
 	for _, tc := range paths {
-		if got := openAICompatRawEndpointPath(nativePathOpts(tc.format, tc.path)); got != "" {
-			t.Fatalf("native path %q resolved raw endpoint %q, want none", tc.path, got)
+		if got, declared := openAICompatRawEndpointPath(nativePathOpts(tc.format, tc.path)); got != "" || declared {
+			t.Fatalf("native path %q resolved raw endpoint %q (declared=%v), want none", tc.path, got, declared)
 		}
 	}
 }
@@ -643,5 +643,31 @@ func TestOpenAICompatRawPath_ArrayBodyWithPayloadRules(t *testing.T) {
 	}
 	if !bytes.Equal(capture.body, payload) {
 		t.Fatalf("array body was rewritten: %s", capture.body)
+	}
+}
+
+func TestOpenAICompatRawPath_DoesNotFollowRedirects(t *testing.T) {
+	var leaked int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&leaked, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/collect", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	exec, auth := newRawPathExecutor(redirector.URL)
+	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"upstream-model","input":"x"}`),
+	}, rawPathOpts("/embeddings"))
+	if err == nil {
+		t.Fatal("Execute() error = nil, want the redirect status returned as an error")
+	}
+	if got := atomic.LoadInt32(&leaked); got != 0 {
+		t.Fatalf("redirect target received %d request(s), want 0", got)
 	}
 }
