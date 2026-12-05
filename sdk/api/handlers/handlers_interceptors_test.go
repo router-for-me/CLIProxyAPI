@@ -19,6 +19,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -299,6 +300,54 @@ func TestHandlerRequestInterceptorTerminatesBeforeAuth(t *testing.T) {
 	capturedReq, _ := executor.captured()
 	if capturedReq.Model != "" {
 		t.Fatalf("executor received terminated request: %#v", capturedReq)
+	}
+}
+
+func TestHandlerBeforeAuthInterceptorChangesCodexUltrafastSelection(t *testing.T) {
+	const model = "handler-interceptor-ultrafast"
+	ctx := context.Background()
+	var selectedID, usageTier string
+	executor := &interceptorCaptureExecutor{
+		execute: func(ctx context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+			selectedID = auth.ID
+			usageTier = coreusage.ServiceTierFromContext(ctx)
+			return coreexecutor.Response{Payload: []byte("ok")}, nil
+		},
+	}
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(executor)
+	for _, auth := range []*coreauth.Auth{
+		{ID: "interceptor-tier-pro", Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"plan_type": "pro", "auth_kind": "oauth", "priority": "10"}},
+		{ID: "interceptor-tier-promax", Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"plan_type": "promax", "auth_kind": "oauth"}},
+	} {
+		if _, err := manager.Register(ctx, auth); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	for _, tc := range []struct {
+		name, requested, effective, wantAuth, wantUsage string
+	}{
+		{"upgrade priority", `{"service_tier":"priority"}`, `{"service_tier":"ultrafast"}`, "interceptor-tier-promax", "priority"},
+		{"upgrade auto", `{}`, `{"service_tier":"ultrafast"}`, "interceptor-tier-promax", "auto"},
+		{"remove ultrafast", `{"service_tier":"ultrafast"}`, `{}`, "interceptor-tier-pro", "ultrafast"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler.SetPluginHost(&handlerInterceptorTestHost{
+				interceptRequestBeforeAuth: func(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+					return pluginapi.RequestInterceptResponse{Body: []byte(tc.effective)}
+				},
+			})
+			selectedID, usageTier = "", ""
+			if _, _, err := handler.ExecuteWithAuthManager(ctx, "openai-response", model, []byte(tc.requested), ""); err != nil {
+				t.Fatalf("execution failed: %v", err)
+			}
+			if selectedID != tc.wantAuth || usageTier != tc.wantUsage {
+				t.Fatalf("selected auth %q with usage tier %q, want %q with tier %q", selectedID, usageTier, tc.wantAuth, tc.wantUsage)
+			}
+		})
 	}
 }
 

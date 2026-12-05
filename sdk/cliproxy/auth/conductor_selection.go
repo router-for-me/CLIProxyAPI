@@ -114,9 +114,12 @@ func (m *Manager) shouldProbeCodexUltrafast(providers []string, model string, op
 	if m.HomeEnabled() {
 		return false
 	}
-	tier := serviceTierFromOptions(opts)
-	if tier == "" {
-		tier = requestmeta.ServiceTier(opts.OriginalRequest, opts.SourceFormat)
+	tier, intercepted := opts.Metadata[cliproxyexecutor.InterceptedServiceTierMetadataKey].(string)
+	if !intercepted {
+		tier = serviceTierFromOptions(opts)
+		if tier == "" {
+			tier = requestmeta.ServiceTier(opts.OriginalRequest, opts.SourceFormat)
+		}
 	}
 	if !strings.EqualFold(tier, "ultrafast") {
 		return false
