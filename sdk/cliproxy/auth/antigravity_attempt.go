@@ -461,21 +461,30 @@ func isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx context.Context, auth *
 	if isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, checkModel, now, clientHeaders...) {
 		return true
 	}
+	if targetModel := antigravityRequestTargetModelForAuth(ctx, auth, routeModel, checkModel, opts, cfg); targetModel != "" {
+		return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, targetModel, now, clientHeaders...)
+	}
+	return false
+}
+
+// antigravityRequestTargetModelForAuth returns the upstream variant this request
+// runs on auth when it differs from checkModel, or "" when there is none.
+func antigravityRequestTargetModelForAuth(ctx context.Context, auth *Auth, routeModel, checkModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config) string {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || len(auth.ModelStates) == 0 {
-		return false
+		return ""
 	}
 	// Prefer the actual target model observed on this request over inferring from
 	// the pre-interceptor request body so a cooldown on a different variant cannot
 	// override the executed variant's classification.
 	if observedModel := antigravityAttemptedModelForAuth(ctx, auth.ID); observedModel != "" {
 		if sameCanonicalModelKey(observedModel, checkModel) {
-			return false
+			return ""
 		}
-		return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, observedModel, now, clientHeaders...)
+		return observedModel
 	}
 	requestedModel := antigravityRequestedTargetModel(ctx, auth, routeModel, checkModel, opts, cfg)
 	if requestedModel != "" && !sameCanonicalModelKey(requestedModel, checkModel) {
-		return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, requestedModel, now, clientHeaders...)
+		return requestedModel
 	}
-	return false
+	return ""
 }
