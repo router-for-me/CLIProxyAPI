@@ -2128,8 +2128,12 @@ func isCredentialRetryRoundStatus(status int) bool {
 		http.StatusGatewayTimeout:
 		return true
 	default:
-		return false
+		return isCloudflareOriginStatus(status)
 	}
+}
+
+func isCloudflareOriginStatus(status int) bool {
+	return status >= 520 && status <= 526
 }
 
 func isRequestRetryRoundError(err error) bool {
