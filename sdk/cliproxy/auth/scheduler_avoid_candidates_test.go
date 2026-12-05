@@ -53,6 +53,10 @@ func TestManagerPluginSchedulerAvoidCandidatesKeepsBoundSessionAndMovesNewSessio
 	if errBound != nil || bound == nil || bound.ID != "busy-high" {
 		t.Fatalf("initial pick = (%s, %v), want busy-high", pickedID(bound), errBound)
 	}
+	mixedBound, _, _, errMixedBound := manager.pickNextMixed(context.Background(), []string{"claude"}, "", sessionOpts("sess-bound-mixed"), nil)
+	if errMixedBound != nil || mixedBound == nil || mixedBound.ID != "busy-high" {
+		t.Fatalf("initial mixed pick = (%s, %v), want busy-high", pickedID(mixedBound), errMixedBound)
+	}
 
 	manager.SetPluginScheduler(avoidingScheduler("busy-high"))
 
@@ -66,7 +70,7 @@ func TestManagerPluginSchedulerAvoidCandidatesKeepsBoundSessionAndMovesNewSessio
 		t.Fatalf("new session pick = (%s, %v), want idle-low", pickedID(fresh), errFresh)
 	}
 
-	mixed, _, mixedProvider, errMixed := manager.pickNextMixed(context.Background(), []string{"claude"}, "", sessionOpts("sess-bound"), nil)
+	mixed, _, mixedProvider, errMixed := manager.pickNextMixed(context.Background(), []string{"claude"}, "", sessionOpts("sess-bound-mixed"), nil)
 	if errMixed != nil || mixed == nil || mixed.ID != "busy-high" || mixedProvider != "claude" {
 		t.Fatalf("mixed bound session pick = (%s, %q, %v), want busy-high", pickedID(mixed), mixedProvider, errMixed)
 	}
@@ -141,5 +145,31 @@ func TestManagerPluginSchedulerAvoidCandidatesIgnoredWhenNoOtherAuthAvailable(t 
 	got, _, errPick = manager.pickNext(context.Background(), "claude", "", sessionOpts("sess-other-tried"), tried)
 	if errPick != nil || got == nil || got.ID != "busy-high" {
 		t.Fatalf("pickNext() with idle-low tried = (%s, %v), want busy-high", pickedID(got), errPick)
+	}
+}
+
+// The manager reads plugin hints before the selector runs, so a concurrent request of the same
+// session can bind an avoided auth in between; the selector must keep that binding.
+func TestSessionAffinityNewSessionAuthsKeepBindingCreatedAfterHint(t *testing.T) {
+	affinity := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(affinity.Stop)
+	busy := &Auth{ID: "busy-high", Provider: "claude", Attributes: map[string]string{"priority": "100"}}
+	idle := &Auth{ID: "idle-low", Provider: "claude", Attributes: map[string]string{"priority": "50"}}
+	all := []*Auth{busy, idle}
+	hinted := withSessionAffinityNewSessionAuths(context.Background(), []*Auth{idle})
+
+	concurrent, errConcurrent := affinity.Pick(context.Background(), "claude", "", sessionOpts("sess-racing"), all)
+	if errConcurrent != nil || pickedID(concurrent) != "busy-high" {
+		t.Fatalf("concurrent pick = (%s, %v), want busy-high", pickedID(concurrent), errConcurrent)
+	}
+
+	got, errPick := affinity.Pick(hinted, "claude", "", sessionOpts("sess-racing"), all)
+	if errPick != nil || pickedID(got) != "busy-high" {
+		t.Fatalf("hinted pick of bound session = (%s, %v), want busy-high", pickedID(got), errPick)
+	}
+
+	fresh, errFresh := affinity.Pick(hinted, "claude", "", sessionOpts("sess-fresh"), all)
+	if errFresh != nil || pickedID(fresh) != "idle-low" {
+		t.Fatalf("hinted pick of new session = (%s, %v), want idle-low", pickedID(fresh), errFresh)
 	}
 }

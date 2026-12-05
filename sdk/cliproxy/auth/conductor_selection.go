@@ -1563,19 +1563,11 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	return selected, handledBuiltin, excluded, nil, errBuiltin
 }
 
-// selectorAuthsWithoutAvoided applies plugin scheduler avoid hints to a new selection. It returns
-// nil, leaving the selector candidates unchanged, when the request is already bound to an avoided
-// auth or when no other auth is available, so the hint never moves a session or fails a request.
-func (m *Manager) selectorAuthsWithoutAvoided(ctx context.Context, selector Selector, candidates []*Auth, avoided map[string]struct{}, provider string, providers []string, model string, opts cliproxyexecutor.Options, schedulerAcross bool) []*Auth {
+// selectorAuthsWithoutAvoided returns the selector candidates left after plugin scheduler avoid
+// hints, or nil when no other auth is available, so the hint never fails a request.
+func (m *Manager) selectorAuthsWithoutAvoided(ctx context.Context, selector Selector, candidates []*Auth, avoided map[string]struct{}, provider, model string, opts cliproxyexecutor.Options, schedulerAcross bool) []*Auth {
 	if len(avoided) == 0 {
 		return nil
-	}
-	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		if boundAuthID, present := affinity.peekRequestBinding(providers, model, opts); present {
-			if _, boundAvoided := avoided[boundAuthID]; boundAvoided {
-				return nil
-			}
-		}
 	}
 	preferred := filterAuthsExcluding(candidates, avoided)
 	if len(preferred) == 0 {
@@ -2747,12 +2739,16 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
 			m.mu.RUnlock()
 		}
-		if preferred := m.selectorAuthsWithoutAvoided(ctx, selector, candidates, avoided, provider, []string{provider}, model, opts, schedulerAcross); preferred != nil {
-			selectorAuths = preferred
-		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if preferred := m.selectorAuthsWithoutAvoided(ctx, selector, candidates, avoided, provider, model, opts, schedulerAcross); preferred != nil {
+			if _, sessionAffinity := selector.(*SessionAffinitySelector); sessionAffinity {
+				selectorCtx = withSessionAffinityNewSessionAuths(selectorCtx, preferred)
+			} else {
+				selectorAuths = preferred
+			}
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
@@ -3267,12 +3263,16 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
 			m.mu.RUnlock()
 		}
-		if preferred := m.selectorAuthsWithoutAvoided(ctx, selector, candidates, avoided, "mixed", providers, model, opts, schedulerAcross); preferred != nil {
-			selectorAuths = preferred
-		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if preferred := m.selectorAuthsWithoutAvoided(ctx, selector, candidates, avoided, "mixed", model, opts, schedulerAcross); preferred != nil {
+			if _, sessionAffinity := selector.(*SessionAffinitySelector); sessionAffinity {
+				selectorCtx = withSessionAffinityNewSessionAuths(selectorCtx, preferred)
+			} else {
+				selectorAuths = preferred
+			}
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
