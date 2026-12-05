@@ -131,12 +131,13 @@ func ObserveResponsesTokenEvent(reporter *UsageReporter, payload []byte) {
 	reporter.ObserveTokenEvent(IsResponsesTokenEvent(payload))
 }
 
-func classifyResponsesOutputFrame(root ojson.Result, payload []byte) outputFrame {
+func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOutput bool) outputFrame {
 	frame := outputFrame{usage: root.Get("response.usage").IsObject()}
 	event := root.Get("type").String()
 	switch event {
 	case "response.completed", "response.done":
 		frame.terminal = true
+		frame.outputDone = !hasPriorOutput && hasResponsesTerminalOutput(root.Get("response.output"))
 	case "response.incomplete", "response.failed", "error":
 		frame.terminalError = true
 	case "response.reasoning_text.delta", "response.reasoning.delta":
@@ -181,4 +182,27 @@ func classifyResponsesOutputFrame(root ojson.Result, payload []byte) outputFrame
 		}
 	}
 	return frame
+}
+
+func hasResponsesTerminalOutput(output ojson.Result) bool {
+	for _, item := range output.Array() {
+		switch item.Get("type").String() {
+		case "function_call", "custom_tool_call":
+			return true
+		case "message":
+			for _, part := range item.Get("content").Array() {
+				switch part.Get("type").String() {
+				case "output_text":
+					if hasOutputText(part, "text") {
+						return true
+					}
+				case "refusal":
+					if hasOutputText(part, "refusal") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }

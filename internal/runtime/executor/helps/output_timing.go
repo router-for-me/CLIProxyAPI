@@ -86,6 +86,7 @@ func ObserveOutputFrame(r *UsageReporter, p OutputProtocol, payload []byte) {
 		payload = bytes.TrimSpace(data)
 	}
 	root := util.ParseGJSONBytesNoCopy(payload)
+	timing := &tracker.timing
 	var frame outputFrame
 	var parseUsage func([]byte) (usage.Detail, bool)
 	switch p {
@@ -99,12 +100,11 @@ func ObserveOutputFrame(r *UsageReporter, p OutputProtocol, payload []byte) {
 			parseUsage = ParseAntigravityStreamUsage
 		}
 	case OutputProtocolResponses:
-		frame, parseUsage = classifyResponsesOutputFrame(root, payload), ParseCodexUsage
+		frame, parseUsage = classifyResponsesOutputFrame(root, payload, timing.OutputEvents != 0), ParseCodexUsage
 	default:
 		return
 	}
 
-	timing := &tracker.timing
 	if timing.FirstEventMs == nil {
 		timing.FirstEventMs = &offset
 	}

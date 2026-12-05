@@ -129,6 +129,9 @@ func TestOutputTimingStatus(t *testing.T) {
 	}{
 		{"single chunk", OutputProtocolChat, []string{timingChatText, timingChatDone}, false, usage.OutputTimingSingleChunk, 1, true},
 		{"one-shot done", OutputProtocolResponses, []string{`{"type":"response.output_text.done","text":"answer"}`, timingResponsesDone}, false, usage.OutputTimingSingleChunk, 1, true},
+		{"output only in terminal frame", OutputProtocolResponses, []string{
+			`{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello!"}]}]}}`,
+		}, false, usage.OutputTimingSingleChunk, 1, true},
 		{"two one-shot tool calls", OutputProtocolResponses, []string{
 			`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"weather","arguments":"{}"}}`,
 			`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","name":"other","arguments":"{}"}}`,
