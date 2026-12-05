@@ -1165,7 +1165,7 @@ func (c *Client) KVCompareAndSwap(ctx context.Context, key string, expected []by
 	if errCAS != nil {
 		if isHomeCommandUnsupported(errCAS) {
 			if c.casUnsupported.CompareAndSwap(false, true) {
-				log.Warnf("home kv: this Home does not implement the CAS command; Antigravity and Codex reasoning replay are disabled until Home is upgraded")
+				log.Warn("home kv: upgrade Home to enable CAS-backed state for reasoning replay and Copilot Fusion continuations")
 			}
 			return false, ErrCompareAndSwapUnsupported
 		}
