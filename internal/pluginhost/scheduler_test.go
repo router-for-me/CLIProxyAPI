@@ -334,6 +334,64 @@ func TestHostPickAuthPreservesExcludeCandidatesWhenUnhandled(t *testing.T) {
 	}
 }
 
+func TestHostPickAuthAccumulatesAvoidCandidatesWhenUnhandled(t *testing.T) {
+	var secondSeen []string
+	host := newHostWithRecords(
+		capabilityRecord{
+			id:       "first",
+			priority: 10,
+			plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{Scheduler: schedulerFunc(func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
+				return pluginapi.SchedulerPickResponse{Handled: false, AvoidCandidates: []string{" auth-1 ", ""}}, nil
+			})}},
+		},
+		capabilityRecord{
+			id:       "second",
+			priority: 5,
+			plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{Scheduler: schedulerFunc(func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
+				for _, c := range req.Candidates {
+					secondSeen = append(secondSeen, c.ID)
+				}
+				return pluginapi.SchedulerPickResponse{Handled: false, AvoidCandidates: []string{"auth-2", "auth-1"}}, nil
+			})}},
+		},
+	)
+
+	resp, handled, errPick := host.PickAuth(context.Background(), schedulerRequest("auth-1", "auth-2", "auth-3"))
+	if errPick != nil {
+		t.Fatalf("PickAuth() error = %v, want nil", errPick)
+	}
+	if handled {
+		t.Fatal("PickAuth() handled = true, want false")
+	}
+	if !slices.Equal(secondSeen, []string{"auth-1", "auth-2", "auth-3"}) {
+		t.Fatalf("second scheduler saw %v, want all candidates", secondSeen)
+	}
+	if !slices.Equal(resp.AvoidCandidates, []string{"auth-1", "auth-2"}) {
+		t.Fatalf("AvoidCandidates = %v, want [auth-1 auth-2]", resp.AvoidCandidates)
+	}
+}
+
+func TestHostPickAuthDropsAvoidCandidatesWhenHandled(t *testing.T) {
+	host := newHostWithRecords(capabilityRecord{
+		id: "scheduler",
+		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{Scheduler: schedulerFunc(func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
+			return pluginapi.SchedulerPickResponse{
+				Handled:         true,
+				DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin,
+				AvoidCandidates: []string{"auth-1"},
+			}, nil
+		})}},
+	})
+
+	resp, handled, errPick := host.PickAuth(context.Background(), schedulerRequest("auth-1", "auth-2"))
+	if errPick != nil || !handled {
+		t.Fatalf("PickAuth() = (handled %v, err %v), want handled", handled, errPick)
+	}
+	if resp.AvoidCandidates != nil {
+		t.Fatalf("AvoidCandidates = %v, want nil for a handled response", resp.AvoidCandidates)
+	}
+}
+
 func TestHostPickAuthNormalizesExcludeCandidatesWithDelegateBuiltin(t *testing.T) {
 	host := newHostWithRecords(capabilityRecord{
 		id: "scheduler",
