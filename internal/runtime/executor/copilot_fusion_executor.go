@@ -38,15 +38,15 @@ func failedCopilotRepair(ctx context.Context, err error) error {
 	return copilotPhaseError{statusErr{code: code, msg: "copilot: Fusion repair failed"}}
 }
 
-func (e *CopilotExecutor) ContinuationAuth(req x.Request, opts x.Options) string {
+func (e *CopilotExecutor) ContinuationAuth(ctx context.Context, req x.Request, opts x.Options) (string, error) {
 	// Local OAuth aliases, like Home names, are resolved after owner pinning.
 	homeMode := e.cfg != nil && e.cfg.Home.Enabled
 	localAliases := e.cfg != nil && len(e.cfg.OAuthModelAlias[copilot.Provider]) > 0
 	if req.Model == "" || (!homeMode && !localAliases && copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName) == "") {
-		return ""
+		return "", nil
 	}
 	session := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
-	return e.auto.ContinuationOwner(req.Model, session, req, opts)
+	return e.auto.ContinuationOwner(ctx, req.Model, session, req, opts, homeMode, e.now)
 }
 
 // Buffer speculative answers and tool continuations before committing any

@@ -21,7 +21,9 @@ func TestCopilotItemReferenceOwnerIsolation(t *testing.T) {
 		}
 		root := ojson.NewDocString(`{"output":[{"type":"message","role":"assistant"}]}`)
 		_ = root.Set("output.0.id", tc.id)
-		router.ObserveDelivery(plan, plan.turn, translator.FormatOpenAIResponse, ojson.ParseBytes(root.Bytes()))
+		if err := router.ObserveDelivery(t.Context(), nil, plan, plan.turn, translator.FormatOpenAIResponse, ojson.ParseBytes(root.Bytes())); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tc := range []struct {
 		name, model, caller, session, want string
@@ -49,19 +51,21 @@ func TestCopilotItemReferenceOwnerIsolation(t *testing.T) {
 				doc := ojson.NewDocString(`{}`)
 				_ = doc.Set("input", input)
 				opts := cliproxyexecutor.Options{SourceFormat: format, Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: tc.caller}}
-				owner := router.ContinuationOwner(tc.model, tc.session, cliproxyexecutor.Request{Payload: doc.Bytes()}, opts)
-				if owner != tc.want {
-					t.Fatalf("owner=%q, want %q", owner, tc.want)
+				owner, err := router.ContinuationOwner(t.Context(), tc.model, tc.session, cliproxyexecutor.Request{Payload: doc.Bytes()}, opts, false, nil)
+				if owner != tc.want || err != nil {
+					t.Fatalf("owner=%q, err=%v, want %q", owner, err, tc.want)
 				}
 			})
 		}
 	}
 	// A reused public ID from another account must never select either owner.
 	plan := &CopilotAutoPlan{owner: "account-b", ownerScope: scope, turn: CopilotTurn{scope: uuid.New(), interaction: uuid.New()}}
-	router.ObserveDelivery(plan, plan.turn, translator.FormatOpenAIResponse, ojson.Parse(`{"output":[{"id":"item-a","type":"message","role":"assistant"}]}`))
+	if err := router.ObserveDelivery(t.Context(), nil, plan, plan.turn, translator.FormatOpenAIResponse, ojson.Parse(`{"output":[{"id":"item-a","type":"message","role":"assistant"}]}`)); err != nil {
+		t.Fatal(err)
+	}
 	opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse, Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller"}}
 	req := cliproxyexecutor.Request{Payload: []byte(`{"input":[{"type":"item_reference","id":"item-a"},{"role":"user","content":"follow-up"}]}`)}
-	if owner := router.ContinuationOwner(copilot.FusionHighModel, "session", req, opts); owner != "" {
-		t.Fatalf("ambiguous item selected %q", owner)
+	if owner, err := router.ContinuationOwner(t.Context(), copilot.FusionHighModel, "session", req, opts, false, nil); owner != "" || err != nil {
+		t.Fatalf("ambiguous item selected %q, err=%v", owner, err)
 	}
 }
