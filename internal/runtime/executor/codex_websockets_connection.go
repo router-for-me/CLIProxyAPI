@@ -26,6 +26,7 @@ import (
 const (
 	codexResponsesWebsocketBetaHeaderValue = "responses_websockets=2026-02-06"
 	codexResponsesWebsocketIdleTimeout     = 5 * time.Minute
+	codexResponsesWebsocketBootstrapGuard  = 20 * time.Second
 	codexResponsesWebsocketHandshakeTO     = 30 * time.Second
 )
 
@@ -158,8 +159,22 @@ func readCodexWebsocketMessage(ctx context.Context, sess *codexWebsocketSession,
 		if conn == nil {
 			return 0, nil, fmt.Errorf("codex websockets executor: websocket conn is nil")
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+		readDeadline := time.Now().Add(codexResponsesWebsocketIdleTimeout)
+		if ctx != nil {
+			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(readDeadline) {
+				readDeadline = ctxDeadline
+			}
+		}
+		_ = conn.SetReadDeadline(readDeadline)
 		msgType, payload, errRead := conn.ReadMessage()
+		if errRead != nil && ctx != nil {
+			var netErr net.Error
+			if errors.As(errRead, &netErr) && netErr.Timeout() {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, nil, ctxErr
+				}
+			}
+		}
 		return msgType, payload, errRead
 	}
 	if conn == nil {
