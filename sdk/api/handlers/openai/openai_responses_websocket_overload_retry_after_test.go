@@ -54,33 +54,39 @@ func TestBuildResponsesWebsocketErrorPayloadDropsNestedRetryAfterWhenSiblingCred
 	}
 }
 
-func TestReconcileResponsesWebsocketErrorObjectRetryAfter(t *testing.T) {
-	errObj := []byte(`{"code":"server_is_overloaded","headers":{"retry-after":"344","retry-after-ms":"344000","x-request-id":"req-1"}}`)
-
-	suppressed, err := reconcileResponsesWebsocketErrorObjectRetryAfter(errObj, nil)
-	if err != nil {
-		t.Fatalf("suppress error = %v", err)
+func reconcileRetryAfterForTest(t *testing.T, errObj string, trusted http.Header) []byte {
+	t.Helper()
+	doc := ojson.NewDoc([]byte(`{"type":"error"}`))
+	if err := doc.SetRawBytes("error", []byte(errObj)); err != nil {
+		t.Fatalf("SetRawBytes() error = %v", err)
 	}
-	if ojson.GetBytesNoCopy(suppressed, "headers.retry-after").Exists() || ojson.GetBytesNoCopy(suppressed, "headers.retry-after-ms").Exists() {
+	if err := reconcileResponsesWebsocketErrorRetryAfterDoc(doc, []byte(errObj), trusted); err != nil {
+		t.Fatalf("reconcileResponsesWebsocketErrorRetryAfterDoc() error = %v", err)
+	}
+	return doc.Bytes()
+}
+
+func TestReconcileResponsesWebsocketErrorRetryAfterDoc(t *testing.T) {
+	const errObj = `{"code":"server_is_overloaded","headers":{"retry-after":"344","retry-after-ms":"344000","x-request-id":"req-1"}}`
+
+	suppressed := reconcileRetryAfterForTest(t, errObj, nil)
+	if ojson.GetBytesNoCopy(suppressed, "error.headers.retry-after").Exists() || ojson.GetBytesNoCopy(suppressed, "error.headers.retry-after-ms").Exists() {
 		t.Fatalf("retry-after not removed: %s", suppressed)
 	}
-	if got := ojson.GetBytesNoCopy(suppressed, "headers.x-request-id").String(); got != "req-1" {
+	if got := ojson.GetBytesNoCopy(suppressed, "error.headers.x-request-id").String(); got != "req-1" {
 		t.Fatalf("x-request-id = %q, want req-1 (%s)", got, suppressed)
 	}
 
-	clamped, err := reconcileResponsesWebsocketErrorObjectRetryAfter(errObj, http.Header{"Retry-After": {"12"}, "Retry-After-Ms": {"12000"}})
-	if err != nil {
-		t.Fatalf("clamp error = %v", err)
-	}
-	if got := ojson.GetBytesNoCopy(clamped, "headers.retry-after").String(); got != "12" {
+	clamped := reconcileRetryAfterForTest(t, errObj, http.Header{"Retry-After": {"12"}, "Retry-After-Ms": {"12000"}})
+	if got := ojson.GetBytesNoCopy(clamped, "error.headers.retry-after").String(); got != "12" {
 		t.Fatalf("retry-after = %q, want 12 (%s)", got, clamped)
 	}
-
-	onlyRetry, err := reconcileResponsesWebsocketErrorObjectRetryAfter([]byte(`{"headers":{"Retry-After":"344"}}`), nil)
-	if err != nil {
-		t.Fatalf("only-retry error = %v", err)
+	if got := ojson.GetBytesNoCopy(clamped, "error.headers.retry-after-ms").String(); got != "12000" {
+		t.Fatalf("retry-after-ms = %q, want 12000 (%s)", got, clamped)
 	}
-	if ojson.GetBytesNoCopy(onlyRetry, "headers").Exists() {
+
+	onlyRetry := reconcileRetryAfterForTest(t, `{"headers":{"Retry-After":"344"}}`, nil)
+	if ojson.GetBytesNoCopy(onlyRetry, "error.headers").Exists() {
 		t.Fatalf("empty headers object should be removed: %s", onlyRetry)
 	}
 }
