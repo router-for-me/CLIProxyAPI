@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -74,7 +75,7 @@ func (e *GeminiExecutor) Identifier() string {
 
 // RequestToFormat reports the upstream request format used after auth selection.
 func (e *GeminiExecutor) RequestToFormat(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) sdktranslator.Format {
-	if strings.EqualFold(strings.TrimSpace(e.Identifier()), "gemini-interactions") && nativeInteractionsSourceFormat(opts.SourceFormat) {
+	if (strings.EqualFold(strings.TrimSpace(e.Identifier()), "gemini-interactions") || isGoogleAIPlanIdentifier(e)) && nativeInteractionsSourceFormat(opts.SourceFormat) {
 		return sdktranslator.FormatInteractions
 	}
 	return sdktranslator.FormatGemini
@@ -83,6 +84,10 @@ func (e *GeminiExecutor) RequestToFormat(req cliproxyexecutor.Request, opts clip
 // PrepareRequest injects Gemini credentials into the outgoing HTTP request.
 func (e *GeminiExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
+		return nil
+	}
+	if isGoogleAIPlanIdentifier(e) {
+		applyGoogleAIPlanRequestAuth(req, auth)
 		return nil
 	}
 	apiKey := geminiAPIKey(auth)
@@ -740,6 +745,9 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	defer reporter.TrackFailure(ctx, &err)
 
 	isCompat := helps.APIKeyModelIsCompat(req)
+	if isGoogleAIPlanIdentifier(e) {
+		ctx = context.WithValue(ctx, translatorcommon.GoogleAIPlanThoughtReplayKey{}, true)
+	}
 	originalTranslated, body, err := translateGeminiInteractionsRequestPair(ctx, e.cfg, targetName, req.Payload, opts, false, isCompat)
 	if err != nil {
 		return resp, err
@@ -756,9 +764,18 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	fromProtocol := opts.SourceFormat.String()
 	sanitizeGeminiInteractionsUnsupportedInputIDsDoc(auth, doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
+	if isGoogleAIPlanIdentifier(e) {
+		// Plan requests are stateless: the full conversation rides on every request.
+		_ = doc.Set("store", false)
+	}
 
 	baseURL := resolveGeminiBaseURL(auth)
-	url := fmt.Sprintf("%s/%s/interactions", baseURL, glAPIVersion)
+	interactionsPath := "/" + glAPIVersion + "/interactions"
+	if isGoogleAIPlanIdentifier(e) {
+		// The plan route serves the per-user-quota endpoint.
+		interactionsPath = googleAIPlanInteractionsPath()
+	}
+	url := baseURL + interactionsPath
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, targetName, "interactions", fromProtocol, "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	body = doc.Bytes()
 	reporter.SetTranslatedRequestMetadata(body, "interactions")
@@ -767,7 +784,9 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 		return resp, errRequest
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
+	if isGoogleAIPlanIdentifier(e) {
+		applyGoogleAIPlanRequestAuth(httpReq, auth)
+	} else if apiKey != "" {
 		httpReq.Header.Set("x-goog-api-key", apiKey)
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
@@ -832,6 +851,9 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	defer reporter.TrackFailure(ctx, &err)
 
 	isCompat := helps.APIKeyModelIsCompat(req)
+	if isGoogleAIPlanIdentifier(e) {
+		ctx = context.WithValue(ctx, translatorcommon.GoogleAIPlanThoughtReplayKey{}, true)
+	}
 	originalTranslated, body, err := translateGeminiInteractionsRequestPair(ctx, e.cfg, targetName, req.Payload, opts, true, isCompat)
 	if err != nil {
 		return nil, err
@@ -848,9 +870,18 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	fromProtocol := opts.SourceFormat.String()
 	sanitizeGeminiInteractionsUnsupportedInputIDsDoc(auth, doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
+	if isGoogleAIPlanIdentifier(e) {
+		// Plan requests are stateless: the full conversation rides on every request.
+		_ = doc.Set("store", false)
+	}
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 	baseURL := resolveGeminiBaseURL(auth)
-	url := fmt.Sprintf("%s/%s/interactions", baseURL, glAPIVersion)
+	interactionsPath := "/" + glAPIVersion + "/interactions"
+	if isGoogleAIPlanIdentifier(e) {
+		// The plan route serves the per-user-quota endpoint.
+		interactionsPath = googleAIPlanInteractionsPath()
+	}
+	url := baseURL + interactionsPath
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, targetName, "interactions", fromProtocol, "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	body = doc.Bytes()
 	reporter.SetTranslatedRequestMetadata(body, "interactions")
@@ -859,7 +890,9 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 		return nil, errRequest
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
+	if isGoogleAIPlanIdentifier(e) {
+		applyGoogleAIPlanRequestAuth(httpReq, auth)
+	} else if apiKey != "" {
 		httpReq.Header.Set("x-goog-api-key", apiKey)
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
@@ -1128,6 +1161,9 @@ func (e *GeminiExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if refreshed, handled, err := helps.RefreshAuthViaHome(ctx, e.cfg, auth); handled {
 		return refreshed, err
 	}
+	if isGoogleAIPlanIdentifier(e) {
+		return GoogleAIPlanRefresh(ctx, e.cfg, auth)
+	}
 	return auth, nil
 }
 
@@ -1196,7 +1232,13 @@ func (e *GeminiExecutor) resolveGeminiConfig(auth *cliproxyauth.Auth) *config.Ge
 }
 
 func shouldExecuteNativeInteractions(auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
-	return nativeInteractionsSourceFormat(opts.SourceFormat) && isNativeInteractionsAuth(auth)
+	return nativeInteractionsSourceFormat(opts.SourceFormat) && (isNativeInteractionsAuth(auth) || isGoogleAIPlanProvider(auth))
+}
+
+// isGoogleAIPlanProvider reports whether the auth belongs to the Google AI plan
+// per-user-quota provider, whose executor runs on the Interactions path.
+func isGoogleAIPlanProvider(auth *cliproxyauth.Auth) bool {
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "google-ai-plan")
 }
 
 func nativeInteractionsSourceFormat(format sdktranslator.Format) bool {

@@ -265,6 +265,37 @@ type DevinConfig struct {
 	SensitivePatternsReplace []SensitivePatternRule `yaml:"sensitive-patterns-replace,omitempty" json:"sensitive-patterns-replace,omitempty"`
 }
 
+// GoogleAIPlanConfig configures the Google AI plan (Google AI Ultra)
+// per-user-quota provider sign-in. The OAuth client credentials belong to the
+// Google-approved app the operator registered for this proxy; Google has not
+// opened self-serve registration yet, so a sandbox base URL can stand in.
+type GoogleAIPlanConfig struct {
+	// ClientID is the OAuth client ID of the Google-approved app.
+	ClientID string `yaml:"client-id,omitempty" json:"client-id,omitempty"`
+
+	// ClientSecret is the OAuth client secret (installed-app clients embed it
+	// per Google's desktop-app convention, but treat it as operator-private).
+	ClientSecret string `yaml:"client-secret,omitempty" json:"client-secret,omitempty"`
+
+	// AuthorizeEndpoint overrides the Google accounts authorization endpoint.
+	AuthorizeEndpoint string `yaml:"authorize-endpoint,omitempty" json:"authorize-endpoint,omitempty"`
+
+	// TokenEndpoint overrides the OAuth token endpoint.
+	TokenEndpoint string `yaml:"token-endpoint,omitempty" json:"token-endpoint,omitempty"`
+
+	// BaseURL overrides the generativelanguage API base the plan executor calls.
+	BaseURL string `yaml:"base-url,omitempty" json:"base-url,omitempty"`
+
+	// RedirectPath overrides the loopback redirect path registered for the
+	// client (default /callback). Google matches the path exactly.
+	RedirectPath string `yaml:"redirect-path,omitempty" json:"redirect-path,omitempty"`
+
+	// RedirectPort pins the loopback redirect port (default: ephemeral).
+	// Loopback ports are exempt from exact matching (RFC 8252 section 7.3),
+	// but a fixed port keeps SSH tunnel instructions stable.
+	RedirectPort int `yaml:"redirect-port,omitempty" json:"redirect-port,omitempty"`
+}
+
 // ProxyConnectionPoolConfig configures upstream connection reuse for one api-key
 // credential (group level or per key).
 //

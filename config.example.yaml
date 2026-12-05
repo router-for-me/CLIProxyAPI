@@ -1553,3 +1553,13 @@ plugins:
 #     switch-project: true
 #     switch-preview-model: true
 # antigravity-credits moved to oauth.providers.antigravity.antigravity-credits.
+
+# Google AI plan (Google AI Ultra) per-user-quota provider.
+# The OAuth client credentials belong to the Google-approved app registered for
+# this proxy; endpoint overrides are for sandbox deployments.
+# google-ai-plan:
+#   client-id: ""
+#   client-secret: ""
+#   # authorize-endpoint: "https://accounts.google.com/o/oauth2/v2/auth"
+#   # token-endpoint: "https://oauth2.googleapis.com/token"
+#   # base-url: "https://generativelanguage.googleapis.com"
