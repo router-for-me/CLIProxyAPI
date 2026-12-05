@@ -167,7 +167,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	for {
 		attemptReq := httpReq
 		var errDo error
-		httpResp, errDo = helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens").Do(attemptReq)
+		httpResp, errDo = e.doAntigravityRequest(httpClient, auth, "count_tokens", attemptReq, payload)
 		if errDo != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 			return cliproxyexecutor.Response{}, errDo
