@@ -460,7 +460,7 @@ func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Reque
 	}
 	payload := openAICompatRawResolveModel(original, baseModel)
 	trimmed := bytes.TrimLeft(payload, " \t\r\n")
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
@@ -629,7 +629,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 	reporter.ObserveResponseModel(body)
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 	reporter.EnsurePublished(ctx)
-	resp = cliproxyexecutor.Response{Payload: body, Headers: httpResp.Header.Clone()}
+	resp = cliproxyexecutor.Response{Payload: body, Headers: httpResp.Header.Clone(), StatusCode: httpResp.StatusCode}
 	return resp, nil
 }
 
