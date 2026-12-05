@@ -673,6 +673,7 @@ func resolveClaudeKeyCloakConfig(cfg *config.Config, auth *cliproxyauth.Auth) *c
 					normalizedWords = append(normalizedWords, trimmed)
 				}
 			}
+			entrypoint, prefix, cacheTTL := claudeauth.ReadMetadataHomeCloakExtensions(&auth.Metadata)
 			return &config.CloakConfig{
 				Mode:                     strings.TrimSpace(mode),
 				StrictMode:               strictMode,
@@ -680,6 +681,9 @@ func resolveClaudeKeyCloakConfig(cfg *config.Config, auth *cliproxyauth.Auth) *c
 				SensitiveWordsReplace:    config.NormalizeSensitiveWordsReplace(replacements),
 				SensitivePatternsReplace: patterns,
 				CacheUserID:              cacheUserID,
+				Entrypoint:               entrypoint,
+				SystemPromptPrefix:       prefix,
+				CacheTTL:                 cacheTTL,
 			}
 		}
 	}

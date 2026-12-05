@@ -235,6 +235,9 @@ func TestGeminiStreamTerminalRequiresGeneratedOutput(t *testing.T) {
 		{"thought tokens only", `{"usageMetadata":{"thoughtsTokenCount":2}}`, true},
 		{"filtered candidate tokens only", `{"cpaUsageMetadata":{"candidatesTokenCount":1}}`, true},
 		{"grounding only", `{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"source"}}]}}]}`, true},
+		{"snake grounding only", `{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}`, true},
+		{"snake candidate tokens only", `{"usage_metadata":{"candidates_token_count":1}}`, true},
+		{"null functionCall part only", `{"candidates":[{"content":{"parts":[{"text":"","functionCall":null}]}}]}`, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var param any
@@ -248,6 +251,25 @@ func TestGeminiStreamTerminalRequiresGeneratedOutput(t *testing.T) {
 				t.Fatalf("expected a single STOP chunk, got %s", tail)
 			}
 		})
+	}
+}
+
+func TestConvertAntigravityResponseToGeminiStream_SnakeCaseFinishReasonDoesNotSynthesizeStop(t *testing.T) {
+	ctx := context.WithValue(context.Background(), "alt", "")
+	var param any
+
+	chunk := []byte(`{"response":{"candidates":[{"finish_reason":"MAX_TOKENS"}]}}`)
+	emitted := ConvertAntigravityResponseToGemini(ctx, "gemini-3.7-flash", nil, nil, chunk, &param)
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 forwarded chunk, got %d", len(emitted))
+	}
+	if got := ojson.GetBytesNoCopy(emitted[0], "candidates.0.finish_reason").String(); got != "MAX_TOKENS" {
+		t.Fatalf("forwarded finish_reason = %q, want MAX_TOKENS; payload=%s", got, emitted[0])
+	}
+
+	tail := ConvertAntigravityResponseToGemini(ctx, "gemini-3.7-flash", nil, nil, []byte("[DONE]"), &param)
+	if len(tail) != 0 {
+		t.Fatalf("stream with snake_case finish_reason MAX_TOKENS must not synthesize contradictory STOP on [DONE], got %d chunk(s): %s", len(tail), tail[0])
 	}
 }
 

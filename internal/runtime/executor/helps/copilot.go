@@ -224,7 +224,7 @@ func SetCopilotInferenceHeaders(header http.Header, route copilot.Route, root oj
 	header.Set("X-Agent-Task-Id", turn.task.String())
 	header.Set("X-Client-Session-Id", turn.session.String())
 	path := "messages"
-	if route.Format == translator.FormatOpenAIResponse {
+	if route.Format == translator.FormatOpenAIResponse || route.Format == translator.FormatOpenAIDecisions {
 		path = "input"
 	}
 	for _, item := range root.Get(path).Array() {

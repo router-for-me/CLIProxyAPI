@@ -61,6 +61,8 @@ func NormalizeThinkingLevelInt(v int64) string {
 		return "max"
 	case 7:
 		return "xhigh"
+	case 100:
+		return "xhigh"
 	default:
 		return ""
 	}

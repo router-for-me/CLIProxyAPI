@@ -665,6 +665,9 @@ func normalizeAntigravityThoughtSignatureReplayItem(itemResult ojson.Result) ([]
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		_ = doc.Set("contextHash", contextHash)
 	}
+	if compactionContextHash := strings.TrimSpace(itemResult.Get("compactionContextHash").String()); compactionContextHash != "" {
+		_ = doc.Set("compactionContextHash", compactionContextHash)
+	}
 	return doc.Bytes(), true
 }
 
@@ -717,6 +720,9 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult ojson.Result) ([]
 	}
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		_ = doc.Set("contextHash", contextHash)
+	}
+	if compactionContextHash := strings.TrimSpace(itemResult.Get("compactionContextHash").String()); compactionContextHash != "" {
+		_ = doc.Set("compactionContextHash", compactionContextHash)
 	}
 	return doc.Bytes(), true
 }

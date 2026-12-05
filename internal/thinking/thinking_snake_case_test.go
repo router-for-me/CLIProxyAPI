@@ -101,7 +101,7 @@ func TestGeminiApplyDoc_SnakeCaseContainersAndIncludeThoughts(t *testing.T) {
 			wantInclude:     false,
 			wantHasInclude:  true,
 			wantKeepTemp:    true,
-			wantDropGenConf: false,
+			wantDropGenConf: true,
 		},
 		{
 			name:            "level_from_generation_config_thinking_config_drops_empty_container",
@@ -135,7 +135,7 @@ func TestGeminiApplyDoc_SnakeCaseContainersAndIncludeThoughts(t *testing.T) {
 			wantInclude:     false,
 			wantHasInclude:  true,
 			wantKeepTemp:    true,
-			wantDropGenConf: false,
+			wantDropGenConf: true,
 		},
 		{
 			name:            "mode_none_deletes_all_snake_and_mixed_containers",
@@ -171,8 +171,8 @@ func TestGeminiApplyDoc_SnakeCaseContainersAndIncludeThoughts(t *testing.T) {
 				}
 			}
 			if tc.wantKeepTemp {
-				if temp := ojson.GetBytes(out, "generation_config.temperature"); !temp.Exists() {
-					t.Fatalf("expected generation_config.temperature to be preserved; body=%s", out)
+				if temp := ojson.GetBytes(out, "generationConfig.temperature"); !temp.Exists() {
+					t.Fatalf("expected generationConfig.temperature to be preserved; body=%s", out)
 				}
 			}
 
@@ -423,11 +423,11 @@ func TestApplyThinking_SnakeCaseAndCamelCaseEndToEnd(t *testing.T) {
 		if include := ojson.GetBytes(out, "generationConfig.thinkingConfig.includeThoughts"); !include.Exists() || !include.Bool() {
 			t.Fatalf("includeThoughts = %s, want true; body=%s", include.Raw, out)
 		}
-		if ojson.GetBytes(out, "generation_config.thinking_config").Exists() {
-			t.Fatalf("expected generation_config.thinking_config to be deleted; body=%s", out)
+		if ojson.GetBytes(out, "generation_config").Exists() {
+			t.Fatalf("expected duplicate generation_config container to be deleted; body=%s", out)
 		}
-		if !ojson.GetBytes(out, "generation_config.temperature").Exists() {
-			t.Fatalf("expected generation_config.temperature to be preserved; body=%s", out)
+		if temp := ojson.GetBytes(out, "generationConfig.temperature"); temp.Type != ojson.Number || temp.Float() != 0.5 {
+			t.Fatalf("expected generationConfig.temperature = 0.5 to be preserved; body=%s", out)
 		}
 
 		levelModel := testGeminiLevelModel()

@@ -1464,6 +1464,7 @@ const (
 	RenewalStateRetryScheduled        = "retry_scheduled"
 	RenewalStateRenewalVerified       = "renewal_verified"
 	RenewalStateAwaitingFirstRenewal  = "awaiting_first_renewal"
+	RenewalStateDisabled              = "disabled"
 
 	RecoveryStageSignInRequired    = "sign_in_required"
 	RecoveryStageCredentialSaved   = "credential_saved"
@@ -1481,6 +1482,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if hasClaudeAccountOnHoldDisabled(a) {
+		return RenewalStateDisabled
+	}
 	if a.RequiresSignIn {
 		if !a.HasValidAccessToken(now) || hasUnauthorizedAuthFailure(a) {
 			return RenewalStateExpiredSignInRequired
@@ -1488,6 +1492,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 		return RenewalStateSignInRequired
 	}
 	if a.RefreshError != nil {
+		if (a.Disabled || a.Status == StatusDisabled) && !a.RefreshError.Retryable && a.NextRefreshAfter.IsZero() {
+			return RenewalStateDisabled
+		}
 		return RenewalStateRetryScheduled
 	}
 	if a.RenewalVerified {

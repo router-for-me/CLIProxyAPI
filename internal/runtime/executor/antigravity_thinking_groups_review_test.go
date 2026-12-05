@@ -400,6 +400,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 	const quotaError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
 	const rateLimitError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
 	const capacityError = `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+	const nonCapacityError = `{"error":{"code":503,"status":"UNAVAILABLE","message":"upstream temporarily unavailable"}}`
 	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
 	for _, tc := range []struct {
 		name, model, failure, retryAfter string
@@ -415,7 +416,8 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		{name: "switched-short-generic-resource-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted"}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-long-capacity-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true},
 		{name: "credits-disabled", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests},
-		{name: "non-quota-cooldown", model: high, failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
+		{name: "switched-capacity-503", model: high, failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true, wantRetry: true},
+		{name: "non-quota-cooldown", model: high, failure: nonCapacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
 		{name: "target-disabled", model: high, failureStatus: http.StatusServiceUnavailable, credits: true, targetStatus: cliproxyauth.StatusDisabled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -725,6 +727,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 	const quotaError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
 	const rateLimitError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}`
 	const capacityError = `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+	const nonCapacityError = `{"error":{"code":503,"status":"UNAVAILABLE","message":"upstream temporarily unavailable"}}`
 	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
 
 	for _, tc := range []struct {
@@ -785,13 +788,25 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 			},
 		},
 		{
-			name: "switched-non-quota-cooldown-cached",
+			name:       "switched-capacity-503-cached",
+			wantCredit: true,
 			state: func(deadline time.Time) *cliproxyauth.ModelState {
 				return &cliproxyauth.ModelState{
 					Status:         cliproxyauth.StatusActive,
 					Unavailable:    true,
 					NextRetryAfter: deadline,
 					LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: capacityError},
+				}
+			},
+		},
+		{
+			name: "switched-non-quota-cooldown-cached",
+			state: func(deadline time.Time) *cliproxyauth.ModelState {
+				return &cliproxyauth.ModelState{
+					Status:         cliproxyauth.StatusActive,
+					Unavailable:    true,
+					NextRetryAfter: deadline,
+					LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: nonCapacityError},
 				}
 			},
 		},

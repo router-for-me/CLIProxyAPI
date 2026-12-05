@@ -353,6 +353,30 @@ func TestAntigravityAICodeExperienceDefaultAndUserTierWithSelection(t *testing.T
 	}
 }
 
+func TestAntigravityAICodeUserTierRejectsFreeTier(t *testing.T) {
+	freeMeta := &cliproxyauth.Auth{
+		Metadata: map[string]any{"paid_tier": "free-tier"},
+	}
+	if got := AntigravityAICodeUserTier(freeMeta); got != "" {
+		t.Fatalf("AntigravityAICodeUserTier(free-tier) = %q, want empty", got)
+	}
+	if got := AntigravityAICodeUserTierWithSelection(freeMeta, cliproxyauth.AntigravityModelSelection{}); got != "" {
+		t.Fatalf("AntigravityAICodeUserTierWithSelection(free-tier) = %q, want empty", got)
+	}
+
+	freeAttrWithSelection := &cliproxyauth.Auth{
+		Attributes: map[string]string{"paid_tier": " FREE-TIER "},
+		Metadata:   map[string]any{"aicode_user_tier": "free-tier"},
+	}
+	sel := cliproxyauth.AntigravityModelSelection{AICodeUserTier: "g1-ultra-tier"}
+	if got := AntigravityAICodeUserTierWithSelection(freeAttrWithSelection, sel); got != "g1-ultra-tier" {
+		t.Fatalf("AntigravityAICodeUserTierWithSelection(free attr + paid selection) = %q, want g1-ultra-tier", got)
+	}
+	if got := AntigravityAICodeUserTierWithSelection(freeMeta, cliproxyauth.AntigravityModelSelection{AICodeUserTier: "free-tier"}); got != "" {
+		t.Fatalf("AntigravityAICodeUserTierWithSelection(free selection) = %q, want empty", got)
+	}
+}
+
 func TestAntigravityAICodeCacheKeyBindingIsolation(t *testing.T) {
 	// Unbound credentials (no refresh_token, no signature grant, no access_token)
 	// must NEVER fall back to bare id:<id> / index:<idx> keys.

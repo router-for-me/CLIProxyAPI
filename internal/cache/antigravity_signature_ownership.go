@@ -70,7 +70,7 @@ func RecordAntigravityCredentialSignatureContext(ctx context.Context, scope, raw
 		antigravitySignatureOwnershipMu.Unlock()
 		return
 	}
-	entry := antigravitySignatureOwnerEntry{ownerHash: scopeHash, expiresAt: now.Add(SignatureCacheTTL), homeMode: homeMode, pending: homeMode}
+	entry := antigravitySignatureOwnerEntry{ownerHash: scopeHash, expiresAt: now.Add(ThoughtSignatureTTL()), homeMode: homeMode, pending: homeMode}
 	if exists {
 		*previous = entry
 	} else {
@@ -121,7 +121,7 @@ func publishAntigravitySignatureOwner(ctx context.Context, client signatureKVCli
 		// Even when the CAS loses to a deletion or replacement, this NX
 		// conflict must consume the pending local claim.
 		rememberAntigravitySignatureOwner(owners, sigHash, entry, owner)
-		if owner == entry.ownerHash && !renewAntigravitySignatureOwner(ctx, client, key, owner, SignatureCacheTTL) {
+		if owner == entry.ownerHash && !renewAntigravitySignatureOwner(ctx, client, key, owner, ThoughtSignatureTTL()) {
 			return ""
 		}
 	}
@@ -171,17 +171,25 @@ func lookupAntigravitySignatureOwner(ctx context.Context, rawSignature, requeste
 	antigravitySignatureOwnershipMu.Lock()
 	owners := antigravitySignatureOwners
 	local, exists := owners.Get(sigHash)
+	if !homeMode {
+		var owner string
+		if exists && !local.homeMode {
+			now := antigravitySignatureOwnershipNow()
+			if now.Before(local.expiresAt) {
+				owner = local.ownerHash
+				if requestedOwner != "" && owner == requestedOwner {
+					local.expiresAt = now.Add(ThoughtSignatureTTL())
+				}
+			}
+		}
+		antigravitySignatureOwnershipMu.Unlock()
+		return owner
+	}
 	var entry antigravitySignatureOwnerEntry
 	if exists {
 		entry = *local
 	}
 	antigravitySignatureOwnershipMu.Unlock()
-	if !homeMode {
-		if exists && !entry.homeMode && antigravitySignatureOwnershipNow().Before(entry.expiresAt) {
-			return entry.ownerHash
-		}
-		return ""
-	}
 	if errClient != nil || client == nil {
 		return ""
 	}
@@ -198,7 +206,7 @@ func lookupAntigravitySignatureOwner(ctx context.Context, rawSignature, requeste
 			}
 			rememberAntigravitySignatureOwner(owners, sigHash, entry, observed)
 		}
-		if requestedOwner != "" && owner == requestedOwner && !renewAntigravitySignatureOwner(ctx, client, key, owner, SignatureCacheTTL) {
+		if requestedOwner != "" && owner == requestedOwner && !renewAntigravitySignatureOwner(ctx, client, key, owner, ThoughtSignatureTTL()) {
 			return ""
 		}
 		return owner

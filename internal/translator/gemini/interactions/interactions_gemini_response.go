@@ -569,20 +569,14 @@ func firstExistingInteractionResult(root ojson.Result, paths ...string) ojson.Re
 }
 
 func setInteractionsGeminiFunctionResponseDoc(doc *ojson.Doc, path string, value ojson.Result) {
-	if !value.Exists() {
-		_ = doc.SetRaw(path, `{}`)
-		return
-	}
 	if value.Type == ojson.String {
 		raw := strings.TrimSpace(value.String())
-		if raw != "" && ojson.Valid(raw) {
+		if raw != "" && ojson.Valid(raw) && ojson.Parse(raw).IsObject() {
 			translatorcommon.SetGeminiFunctionResponseRawDoc(doc, path, raw)
 			return
 		}
 	}
-	if value.Raw != "" {
-		translatorcommon.SetGeminiFunctionResponseResultDoc(doc, path, value)
-	}
+	translatorcommon.SetGeminiFunctionResponseResultDoc(doc, path, value)
 }
 
 func firstNonEmptyInteractionString(values ...string) string {

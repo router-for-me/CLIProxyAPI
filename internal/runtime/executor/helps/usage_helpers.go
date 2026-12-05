@@ -4142,11 +4142,11 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 
 	root := util.ParseGJSONBytesNoCopy(jsonBytes)
 	var (
-		finishReason string
-		topUsage     ojson.Result
-		respUsage    ojson.Result
-		topUsageKey  ojson.Result
-		respUsageKey ojson.Result
+		hasTerminalFinish bool
+		topUsage          ojson.Result
+		respUsage         ojson.Result
+		topUsageKey       ojson.Result
+		respUsageKey      ojson.Result
 	)
 	root.ForEach(func(key, val ojson.Result) bool {
 		switch key.String() {
@@ -4154,8 +4154,8 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 			topUsage = val
 			topUsageKey = key
 		case "candidates":
-			if finishReason == "" && val.IsArray() {
-				finishReason = strings.TrimSpace(val.Get("0.finishReason").String())
+			if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(val) {
+				hasTerminalFinish = true
 			}
 		case "response":
 			if val.IsObject() {
@@ -4165,8 +4165,8 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 						respUsage = rv
 						respUsageKey = rk
 					case "candidates":
-						if finishReason == "" && rv.IsArray() {
-							finishReason = strings.TrimSpace(rv.Get("0.finishReason").String())
+						if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(rv) {
+							hasTerminalFinish = true
 						}
 					}
 					return true
@@ -4176,7 +4176,7 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 		return true
 	})
 
-	if (finishReason != "" && !IsNonTerminalAntigravityFinishReason(finishReason)) || (!topUsage.Exists() && !respUsage.Exists()) {
+	if hasTerminalFinish || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
 	}
 
@@ -4229,18 +4229,16 @@ func hasUsageMetadata(jsonBytes []byte) bool {
 	return false
 }
 
-var finishReasonMarker = []byte(`"finishReason"`)
+var (
+	finishReasonMarker      = []byte(`"finishReason"`)
+	finishReasonSnakeMarker = []byte(`"finish_reason"`)
+)
 
 func isStopChunkWithoutUsage(jsonBytes []byte) bool {
-	if len(jsonBytes) == 0 || !bytes.Contains(jsonBytes, finishReasonMarker) || bytes.Contains(jsonBytes, geminiUsageMetaMarker) || !ojson.ValidBytes(jsonBytes) {
+	if len(jsonBytes) == 0 || (!bytes.Contains(jsonBytes, finishReasonMarker) && !bytes.Contains(jsonBytes, finishReasonSnakeMarker)) || bytes.Contains(jsonBytes, geminiUsageMetaMarker) || !ojson.ValidBytes(jsonBytes) {
 		return false
 	}
-	finishReason := ojson.GetBytesNoCopy(jsonBytes, "candidates.0.finishReason")
-	if !finishReason.Exists() {
-		finishReason = ojson.GetBytesNoCopy(jsonBytes, "response.candidates.0.finishReason")
-	}
-	trimmed := strings.TrimSpace(finishReason.String())
-	if !finishReason.Exists() || trimmed == "" || IsNonTerminalAntigravityFinishReason(trimmed) {
+	if !HasTerminalAntigravityFinishReason(jsonBytes) {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)

@@ -79,25 +79,72 @@ var antigravityHardQuotaMessageMarkers = [...]string{
 	"https://ai.studio/projects",
 }
 
-// UnwrapGoogleRPCErrorObjectBytes unwraps single-element JSON array wrappers
-// (e.g. [{"error": {...}}]) frequently returned by Google streaming RPC
-// endpoints so callers can query "error.*" fields uniformly. If body is not a
-// JSON array whose first element is a valid JSON object, body is returned
-// unchanged.
+func hasGoogleRPCErrorField(obj ojson.Result) bool {
+	if errNode := obj.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
+		if errNode.IsObject() {
+			return antigravity.HasNonEmptyGoogleRPCErrorFields(errNode)
+		}
+		if errNode.Type == ojson.String && strings.TrimSpace(errNode.Str) != "" {
+			return true
+		}
+	}
+	if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
+		if errNode := respNode.Get("error"); errNode.Exists() && errNode.IsObject() {
+			return antigravity.HasNonEmptyGoogleRPCErrorFields(errNode)
+		}
+	}
+	return false
+}
+
+// UnwrapGoogleRPCErrorObjectBytes unwraps JSON array wrappers (e.g.
+// [{"error": {...}}] or [{"candidates": []}, {"error": {...}}]) frequently
+// returned by Google streaming RPC endpoints so callers can query "error.*"
+// or "response.error.*" fields uniformly. It scans valid object elements and
+// returns the first object containing a non-empty error or response.error
+// field. For valid JSON arrays where no element carries an error, it falls
+// back to element 0 when element 0 is a valid JSON object. For
+// invalid/truncated JSON arrays without a complete error object element, body
+// is returned unchanged so callers can still inspect truncated trailing fields.
 func UnwrapGoogleRPCErrorObjectBytes(body []byte) []byte {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return body
 	}
-	first := ojson.GetBytesNoCopy(trimmed, "0")
-	if !first.Exists() || !first.IsObject() || first.Raw == "" {
+	validArray := ojson.ValidBytes(trimmed)
+	root := ojson.ParseBytes(trimmed)
+	if !root.IsArray() {
 		return body
 	}
-	raw := []byte(first.Raw)
-	if !ojson.ValidBytes(raw) {
-		return body
+	var (
+		firstObjRaw string
+		matchedRaw  string
+		idx         int
+	)
+	root.ForEach(func(_, item ojson.Result) bool {
+		isFirst := idx == 0
+		idx++
+		if !item.IsObject() || item.Raw == "" {
+			return true
+		}
+		if !validArray && !ojson.ValidBytes([]byte(item.Raw)) {
+			return true
+		}
+		if isFirst {
+			firstObjRaw = item.Raw
+		}
+		if hasGoogleRPCErrorField(item) {
+			matchedRaw = item.Raw
+			return false
+		}
+		return true
+	})
+	if matchedRaw != "" {
+		return []byte(matchedRaw)
 	}
-	return raw
+	if validArray && firstObjRaw != "" {
+		return []byte(firstObjRaw)
+	}
+	return body
 }
 
 // AntigravityTPURetryBackoff computes the exponential backoff delay
@@ -517,7 +564,7 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 				}
 			}
 		}
-		for _, detailsPath := range []string{"error.details", "response.error.details"} {
+		for _, detailsPath := range []string{"error.details", "response.error.details", "details"} {
 			details := ojson.GetBytesNoCopy(trimmed, detailsPath)
 			if !details.Exists() || !details.IsArray() {
 				continue
@@ -526,7 +573,7 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 				detailType := strings.TrimSpace(detail.Get("@type").String())
 				switch detailType {
 				case "type.googleapis.com/google.rpc.ErrorInfo":
-					for _, field := range []string{"reason", "metadata.quota_metric", "metadata.quota_limit"} {
+					for _, field := range []string{"reason", "metadata.quota_metric", "metadata.quotaMetric", "metadata.quota_limit", "metadata.quotaLimit"} {
 						if v := detail.Get(field); v.Type == ojson.String && matchesAntigravityStructuredQuotaMarker(v.String()) {
 							return true
 						}
@@ -570,8 +617,8 @@ func IsAntigravityHardQuotaExhaustedMessage(body []byte) bool {
 }
 
 // ExtractAntigravityAIPolicyRequiredID extracts trimmed metadata["pa_id"] from
-// an object- or array-wrapped Google RPC error carrying a google.rpc.ErrorInfo
-// detail with reason == "AI_POLICY_REQUIRED".
+// an object-, array-, response-wrapped, or flat Google RPC error carrying a
+// google.rpc.ErrorInfo detail with reason == "AI_POLICY_REQUIRED".
 func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 	var paID string
 	canonical := false
@@ -579,7 +626,14 @@ func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 		if info.Reason != "AI_POLICY_REQUIRED" || canonical {
 			return
 		}
-		if value := strings.TrimSpace(info.Metadata.Get("pa_id").Str); value != "" && (paID == "" || info.IsAICodeDomain()) {
+		if !info.Metadata.IsObject() {
+			return
+		}
+		pa := info.Metadata.Get("pa_id")
+		if pa.Type != ojson.String && pa.Type != ojson.Number {
+			return
+		}
+		if value := strings.TrimSpace(pa.String()); value != "" && (paID == "" || info.IsAICodeDomain()) {
 			paID, canonical = strings.Clone(value), info.IsAICodeDomain()
 		}
 	})
@@ -588,6 +642,9 @@ func ExtractAntigravityAIPolicyRequiredID(body []byte) string {
 
 func classifyAntigravityPolicyReason(raw string) (reason string, credentialTerminal bool, requestTerminal bool) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if antigravity.IsTOSViolationReason(upper) {
+		return strings.Clone(upper), true, true
+	}
 	if IsAntigravityHardBillingReason(upper) {
 		return strings.Clone(upper), true, false
 	}
@@ -620,7 +677,7 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI":
 		return strings.Clone(upper), false, true
-	case "TOS_VIOLATION", "VALIDATION_REQUIRED":
+	case "VALIDATION_REQUIRED":
 		return strings.Clone(upper), true, true
 	default:
 		return "", false, false
