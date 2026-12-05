@@ -301,7 +301,9 @@ func (h *Host) HasDataPlaneRoute(method, path string) bool {
 }
 
 func dataPlaneRouteKey(method, path string) string {
-	return strings.ToUpper(strings.TrimSpace(method)) + " " + strings.TrimSpace(path)
+	// The path is not trimmed: a request for "/custom " decodes to a path with a
+	// trailing space, and trimming it here would match a declared "/custom".
+	return strings.ToUpper(strings.TrimSpace(method)) + " " + path
 }
 
 // dataPlaneHopByHopHeaders lists connection-specific headers that must never be
