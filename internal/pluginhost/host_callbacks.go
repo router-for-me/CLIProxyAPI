@@ -434,8 +434,12 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 	// A callback ID names a request scope owned by one plugin instance. Refuse
 	// another plugins ID so a caller cannot borrow that requests context (and
 	// with it the data-plane upstream path declared for that route).
+	// One lookup, used both for the ownership check and as the execution
+	// context: re-resolving after the check would race with a concurrent open of
+	// the same callback ID.
+	var callbackCtx context.Context
 	if req.HostCallbackID != "" {
-		if _, callbackPluginID, callbackInstance, exists := h.lookupCallbackContext(req.HostCallbackID); exists {
+		if stored, callbackPluginID, callbackInstance, exists := h.lookupCallbackContext(req.HostCallbackID); exists {
 			callerPluginID := hostCallbackPluginIDFromContext(ctx)
 			callerInstance := hostCallbackInstanceFromContext(ctx)
 			if callerPluginID != "" && callbackPluginID != "" && callerPluginID != callbackPluginID {
@@ -444,10 +448,15 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 			if callerInstance != nil && callbackInstance != nil && callerInstance != callbackInstance {
 				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin instance")
 			}
+			callbackCtx = stored
 		}
 	}
 	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
-	ctx = h.resolveCallbackContext(req.HostCallbackID, ctx)
+	if callbackCtx != nil {
+		ctx = callbackCtx
+	} else {
+		ctx = h.resolveCallbackContext(req.HostCallbackID, ctx)
+	}
 	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPluginContext(ctx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		return nil, modelExecutionError(errMsg)
