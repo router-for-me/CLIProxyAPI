@@ -366,6 +366,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	// identical to the unbuffered path instead of silently turning into a credential failover.
 	var bootstrapTerminalErr error
 	sawOutputDelta := false
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 
 	if buffering {
 		for {

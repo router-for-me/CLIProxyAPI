@@ -155,6 +155,26 @@ func ObserveOutputFrame(r *UsageReporter, p OutputProtocol, payload []byte) {
 	tracker.lastOutputTokens = tokens
 }
 
+// MarkOutputTerminalError records a terminal error the executor detected outside the
+// frame payload, such as an SSE `event: error` name. No-op unless timing has begun.
+func (r *UsageReporter) MarkOutputTerminalError() {
+	if r == nil {
+		return
+	}
+	elapsed := time.Since(r.requestedAt).Round(time.Microsecond)
+	offset := float64(elapsed) / float64(time.Millisecond)
+	tracker := &r.outputTiming
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.protocol == 0 {
+		return
+	}
+	if tracker.timing.TerminalMs == nil {
+		tracker.timing.TerminalMs = &offset
+	}
+	tracker.terminalError = true
+}
+
 func (r *UsageReporter) outputTimingForRecord(detail usage.Detail, failed bool) *usage.OutputTiming {
 	timing := usage.UnsupportedOutputTiming()
 	if r == nil || !r.stream {

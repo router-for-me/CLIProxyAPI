@@ -264,6 +264,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	sawOutputDelta := false
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	if buffering {
 		for scanner.Scan() {
 			line := scanner.Bytes()
@@ -280,6 +281,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			if transformed, ok := grokbuild.TransformKeepaliveSSELine(line, isGrokClient); ok {
 				translatedLine = transformed
 				isHandshake = true
+				if bytes.HasPrefix(line, dataTag) {
+					helps.ObserveOutputFrame(reporter, helps.OutputProtocolResponses, line)
+				}
 			} else if bytes.HasPrefix(line, dataTag) {
 				data := bytes.TrimSpace(line[5:])
 				data = helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
@@ -490,6 +494,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 			if transformed, ok := grokbuild.TransformKeepaliveSSELine(line, isGrokClient); ok {
 				translatedLine = transformed
+				if bytes.HasPrefix(line, dataTag) {
+					helps.ObserveOutputFrame(reporter, helps.OutputProtocolResponses, line)
+				}
 			} else if bytes.HasPrefix(line, dataTag) {
 				data := bytes.TrimSpace(line[5:])
 				data = helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)

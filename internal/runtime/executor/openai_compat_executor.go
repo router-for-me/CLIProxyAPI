@@ -575,6 +575,8 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			}
 			if !isDone {
 				if streamErr, isError := openAICompatStreamDataError(dataPayload, eventName); isError {
+					helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, dataPayload)
+					reporter.MarkOutputTerminalError()
 					publishStreamError(streamErr, true)
 					return true
 				}
@@ -614,6 +616,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return false
 		}
 
+		reporter.BeginOutputTiming(helps.OutputProtocolChat)
 	scanLoop:
 		for scanner.Scan() {
 			line := scanner.Bytes()
@@ -638,6 +641,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				continue
 			}
 			if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, trimmedLine)
 				publishStreamError(statusErr{code: http.StatusBadGateway, msg: string(trimmedLine)}, true)
 				break
 			}
