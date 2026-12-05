@@ -2848,6 +2848,16 @@ func cloneAntigravityModelInfo(model *ModelInfo) *ModelInfo {
 	return &cloned
 }
 
+func cloneAntigravityModelInfos(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if cloned := cloneAntigravityModelInfo(model); cloned != nil {
+			out = append(out, cloned)
+		}
+	}
+	return out
+}
+
 // addAntigravityCatalogModelInfos publishes only descriptors from the live, authorized catalog.
 func addAntigravityCatalogModelInfos(models []*ModelInfo, hints antigravityModelCapabilityHints, excluded []string, business bool) []*ModelInfo {
 	known := make(map[string]struct{}, len(models))
@@ -2987,22 +2997,36 @@ func (s *Service) antigravityModelsForHints(auth *coreauth.Auth, hints antigravi
 }
 
 func (s *Service) antigravityModelsForHintsWithConfig(auth *coreauth.Auth, hints antigravityModelCapabilityHints, cfg *config.Config) []*ModelInfo {
+	models, _ := s.antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, cfg)
+	return models
+}
+
+func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreauth.Auth, hints antigravityModelCapabilityHints, cfg *config.Config) ([]*ModelInfo, []*ModelInfo) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
 	staticModels := registry.GetAntigravityModels()
-	models := filterAntigravityModels(staticModels, hints)
+	baseModels := filterAntigravityModels(staticModels, hints)
 	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
 	mode := helps.AntigravityAuthMode(auth)
 	business := mode == helps.AntigravityAuthModeBusinessAgentPlatformPaygo || mode == helps.AntigravityAuthModeBusinessLicensedEnterprise
-	models = addAntigravityCatalogModelInfos(models, hints, excluded, business)
+
+	// Preserve eligible native models before exclusions, aliases, and prefixes for management pickers.
+	candidates := cloneAntigravityModelInfos(baseModels)
+	candidates = addAntigravityCatalogModelInfos(candidates, hints, nil, business)
+	candidates = synthesizeAntigravityDeprecatedModelInfos(candidates, staticModels, hints)
+	candidates = applyAntigravityFetchedModelCapabilities(candidates, hints)
+	candidates = appendDistinctModels(candidates, s.pluginModelsForProvider("antigravity"))
+	candidates = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), candidates)
+
+	models := addAntigravityCatalogModelInfos(baseModels, hints, excluded, business)
 	models = synthesizeAntigravityDeprecatedModelInfos(models, staticModels, hints, excluded...)
 	models = applyAntigravityFetchedModelCapabilities(models, hints)
 	models = applyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels("antigravity", models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix), candidates
 }
 
 func (s *Service) asyncProbeAntigravityCapabilities(ctx context.Context, auth *coreauth.Auth, providerKey string) {
@@ -3052,7 +3076,7 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 			return false
 		}
 		if hints.ModelIDs != nil {
-			models := s.antigravityModelsForHintsWithConfig(current, hints, s.cfg)
+			models, candidates := s.antigravityModelsAndCandidatesForHintsWithConfig(current, hints, s.cfg)
 			// Fence the cache-to-registry publication as well as the network result.
 			// A newer successful catalog must never be replaced by an older caller.
 			antigravityCapabilityMu.Lock()
@@ -3062,7 +3086,7 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 				return false
 			}
 			reg := registry.GetGlobalRegistry()
-			appliedEpoch, ok := reg.ReplaceClientModels(current.ID, providerKey, expectedRegEpoch, models)
+			appliedEpoch, ok := reg.ReplaceClientModelsWithCandidates(current.ID, providerKey, expectedRegEpoch, models, candidates)
 			if ok {
 				entry.appliedRevision = hints.revision
 				entry.appliedEpoch = appliedEpoch
