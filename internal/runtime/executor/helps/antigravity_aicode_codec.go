@@ -458,12 +458,26 @@ var aicodeGenerationConfigFieldAliases = [][2]string{
 	{"mediaResolution", "media_resolution"},
 }
 
+func pruneBlankAICodeThinkingLevelAtDoc(doc *ojson.Doc, tcPath string) {
+	if doc == nil || !doc.Get(tcPath).IsObject() {
+		return
+	}
+	for _, key := range []string{"thinkingLevel", "thinking_level"} {
+		path := tcPath + "." + key
+		if val := doc.Get(path); val.Type == ojson.String && strings.TrimSpace(val.Str) == "" {
+			_ = doc.Delete(path)
+		}
+	}
+}
+
 func canonicalizeAICodeThinkingConfigAtDoc(doc *ojson.Doc, genConfigPath string) {
 	if doc == nil || !doc.Get(genConfigPath).IsObject() {
 		return
 	}
 	tcPath := genConfigPath + ".thinkingConfig"
 	snakeTCPath := genConfigPath + ".thinking_config"
+	pruneBlankAICodeThinkingLevelAtDoc(doc, tcPath)
+	pruneBlankAICodeThinkingLevelAtDoc(doc, snakeTCPath)
 	if snakeTC := doc.Get(snakeTCPath); snakeTC.Exists() {
 		if snakeTC.IsObject() {
 			MergeAntigravityProtoObjectDoc(doc, tcPath, snakeTC)
@@ -471,6 +485,7 @@ func canonicalizeAICodeThinkingConfigAtDoc(doc *ojson.Doc, genConfigPath string)
 		_ = doc.Delete(snakeTCPath)
 	}
 	if doc.Get(tcPath).IsObject() {
+		pruneBlankAICodeThinkingLevelAtDoc(doc, tcPath)
 		canonicalizeAICodeFieldAliasesDoc(doc, tcPath+".thinkingLevel", tcPath+".thinking_level")
 		canonicalizeAICodeFieldAliasesDoc(doc, tcPath+".thinkingBudget", tcPath+".thinking_budget")
 		canonicalizeAICodeFieldAliasesDoc(doc, tcPath+".includeThoughts", tcPath+".include_thoughts")
@@ -522,11 +537,14 @@ func canonicalizeAICodeGenerationConfigDoc(doc *ojson.Doc) {
 				_ = doc.SetRawBytes(dstPath, []byte(alias.Raw))
 				canonicalizeAICodeGenerationConfigFieldsAtDoc(doc, dstPath)
 			} else {
+				pruneBlankAICodeThinkingLevelAtDoc(doc, dstPath+".thinkingConfig")
+				pruneBlankAICodeThinkingLevelAtDoc(doc, aliasPath+".thinkingConfig")
+				pruneBlankAICodeThinkingLevelAtDoc(doc, aliasPath+".thinking_config")
 				MergeAntigravityProtoObjectDoc(doc, dstPath, alias, "thinkingconfig")
-				if tc := alias.Get("thinkingConfig"); tc.IsObject() {
+				if tc := doc.Get(aliasPath + ".thinkingConfig"); tc.IsObject() {
 					MergeAntigravityProtoObjectDoc(doc, dstPath+".thinkingConfig", tc)
 				}
-				if tcSnake := alias.Get("thinking_config"); tcSnake.IsObject() {
+				if tcSnake := doc.Get(aliasPath + ".thinking_config"); tcSnake.IsObject() {
 					MergeAntigravityProtoObjectDoc(doc, dstPath+".thinkingConfig", tcSnake)
 				}
 			}
@@ -1078,7 +1096,7 @@ func resolveAICodeEffectiveCredits(v1InternalDoc *ojson.Doc, existingAICode ojso
 			}
 		}
 		if hasExistingAICode {
-			if aicodeEC := readAICodeEnabledCredits(existingAICode); isNonEmptyJSONArray(aicodeEC) {
+			if aicodeEC := resolveAICodeInitialCredits(v1InternalDoc); isNonEmptyJSONArray(aicodeEC) {
 				sources = append(sources, aicodeEC)
 			}
 		}
@@ -1438,8 +1456,7 @@ func aicodeHasNonCreditFields(aicodeObj ojson.Result) bool {
 	return found
 }
 
-func aicodeHasExplicitNonEmptyCredits(aicodeObj ojson.Result) bool {
-	res := readAICodeEnabledCredits(aicodeObj)
+func aicodeHasExplicitNonEmptyCredits(res ojson.Result) bool {
 	if !res.Exists() || res.Type == ojson.Null {
 		return false
 	}
@@ -1481,10 +1498,7 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 	}
 	hasGoogleOneCredit := AntigravityDocHasInitialPaidCredits(doc)
 	creditTypes := initialAntigravityCreditTypes(doc)
-	initialAICodeEC := ojson.Result{}
-	if hasExistingAICode {
-		initialAICodeEC = readAICodeEnabledCredits(existingAICode)
-	}
+	initialAICodeEC := resolveAICodeInitialCredits(doc)
 
 	// Canonicalize credit signaling onto request.enabledCreditTypes (and delete
 	// top-level/snake_case copies) so user Payload.Filter/Override rules targeting
@@ -1528,12 +1542,18 @@ func StageAntigravityAICodeDefaultsDoc(doc *ojson.Doc, opts AICodeFramingOptions
 			} else if (existingAICodeEC.IsArray() && !isNonEmptyJSONArray(existingAICodeEC)) || existingAICodeEC.Type == ojson.Null {
 				_ = doc.Delete("request.aicode.enabledCredits")
 			}
+		} else if validAICodeEC := filteredValidCreditsResult(initialAICodeEC); isNonEmptyJSONArray(validAICodeEC) && hasExistingAICode {
+			_ = doc.SetRawBytes("request.aicode.enabledCredits", []byte(validAICodeEC.Raw))
 		}
 		effectiveECT := doc.Get("request.enabledCreditTypes")
 		if isNonEmptyJSONArray(effectiveECT) {
 			staged.StagedEnabledCreditsRaw = effectiveECT.Raw
 		}
-		stagedCredits = mergeValidCreditArrays(effectiveECT, doc.Get("request.aicode.enabledCredits"))
+		effectiveAICodeEC := doc.Get("request.aicode.enabledCredits")
+		if !isNonEmptyJSONArray(effectiveAICodeEC) {
+			effectiveAICodeEC = filteredValidCreditsResult(initialAICodeEC)
+		}
+		stagedCredits = mergeValidCreditArrays(effectiveECT, effectiveAICodeEC)
 	}
 
 	if effectiveExp == "" && hasGoogleOneCredit && !opts.DisableCreditFallback {
@@ -1676,11 +1696,19 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 			} else {
 				effectiveExp = AntigravityAICodeFallbackCreditExperience
 			}
-		} else if !opts.CreditsFiltered && hasExistingAICode && aicodeHasExplicitNonEmptyCredits(existingAICode) {
-			// Only ignore staged enabledCredits that were disabled via enabledCreditTypes
-			// when no other user-supplied enabledCredits remain.
-			if opts.Staged == nil || !opts.Staged.StagedEnabledCredits || isNonEmptyJSONArray(effectiveCredits) {
-				return nil, nil, fmt.Errorf("aicode request requires a non-empty experience")
+		} else if !opts.CreditsFiltered && hasExistingAICode {
+			var explicitAICodeCredits ojson.Result
+			if opts.Staged == nil {
+				explicitAICodeCredits = resolveAICodeInitialCredits(v1InternalDoc)
+			} else {
+				explicitAICodeCredits = readAICodeEnabledCredits(existingAICode)
+			}
+			if aicodeHasExplicitNonEmptyCredits(explicitAICodeCredits) {
+				// Only ignore staged enabledCredits that were disabled via enabledCreditTypes
+				// when no other user-supplied enabledCredits remain.
+				if opts.Staged == nil || !opts.Staged.StagedEnabledCredits || isNonEmptyJSONArray(effectiveCredits) {
+					return nil, nil, fmt.Errorf("aicode request requires a non-empty experience")
+				}
 			}
 		}
 	}
@@ -1706,6 +1734,14 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		}
 	}
 
+	// Read-only post-finalization validation before canonical field projection:
+	// inspect finalized request.generationConfig and request.generation_config
+	// (including snake_case thinking_config) without mutating v1InternalDoc or
+	// resurrecting filtered aliases into out.
+	if errValidate := validateAICodeThinkingConfigAtPrefixDoc(v1InternalDoc, "request."); errValidate != nil {
+		return nil, nil, errValidate
+	}
+
 	// Hoist ONLY canonical request.* fields without falling back to top-level or
 	// snake_case aliases so fields deleted by FinalizePayloadDoc can never be
 	// resurrected.
@@ -1717,13 +1753,6 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		if val.Exists() && val.Type != ojson.Null && val.Raw != "" {
 			_ = out.SetRawBytes(field, []byte(val.Raw))
 		}
-	}
-
-	// Read-only post-finalization validation: never silently re-merge snake_case
-	// thinking_config or delete user-configured thinkingBudget/thinkingLevel
-	// values after FinalizePayloadDoc.
-	if errValidate := validateAICodeThinkingConfigDoc(out); errValidate != nil {
-		return nil, nil, errValidate
 	}
 	if errEnums := applyAICodeRequestEnumsDoc(out, "", false); errEnums != nil {
 		return nil, nil, errEnums
@@ -1851,20 +1880,34 @@ func hasAICodeThinkingBudget(res ojson.Result) bool {
 	return res.Exists() && res.Type != ojson.Null && res.Raw != ""
 }
 
-func validateAICodeThinkingConfigDoc(out *ojson.Doc) error {
-	if out == nil {
+func validateAICodeThinkingConfigAtPrefixDoc(doc *ojson.Doc, prefix string) error {
+	if doc == nil {
 		return nil
 	}
-	tc := out.Get("generationConfig.thinkingConfig")
-	if !tc.Exists() || !tc.IsObject() {
-		return nil
-	}
-	hasActiveLevel := isActiveAICodeThinkingLevel(tc.Get("thinkingLevel")) || isActiveAICodeThinkingLevel(tc.Get("thinking_level"))
-	hasBudget := hasAICodeThinkingBudget(tc.Get("thinkingBudget")) || hasAICodeThinkingBudget(tc.Get("thinking_budget"))
-	if hasActiveLevel && hasBudget {
-		return fmt.Errorf("aicode thinkingConfig conflict: thinkingLevel and thinkingBudget cannot both be set")
+	hasActiveLevel := false
+	hasBudget := false
+	for _, genKey := range []string{"generationConfig", "generation_config"} {
+		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+			tc := doc.Get(prefix + genKey + "." + tcKey)
+			if !tc.Exists() || !tc.IsObject() {
+				continue
+			}
+			if isActiveAICodeThinkingLevel(tc.Get("thinkingLevel")) || isActiveAICodeThinkingLevel(tc.Get("thinking_level")) {
+				hasActiveLevel = true
+			}
+			if hasAICodeThinkingBudget(tc.Get("thinkingBudget")) || hasAICodeThinkingBudget(tc.Get("thinking_budget")) {
+				hasBudget = true
+			}
+			if hasActiveLevel && hasBudget {
+				return fmt.Errorf("aicode thinkingConfig conflict: thinkingLevel and thinkingBudget cannot both be set")
+			}
+		}
 	}
 	return nil
+}
+
+func validateAICodeThinkingConfigDoc(out *ojson.Doc) error {
+	return validateAICodeThinkingConfigAtPrefixDoc(out, "")
 }
 
 func aicodeCorrelationID(value ojson.Result) string {
@@ -1886,7 +1929,7 @@ func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extr
 			switch key {
 			case "prompt_id":
 				if extraHeaders != nil {
-					if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+					if val := aicodeCorrelationID(v); val != "" {
 						extraHeaders.Set("X-Aicode-Prompt-Id", val)
 					}
 				}
@@ -1900,7 +1943,7 @@ func applyBusinessAICodeLabelsDoc(out *ojson.Doc, fallbackRequestID string, extr
 				return true
 			case "trajectory_id":
 				if extraHeaders != nil {
-					if val := strings.TrimSpace(v.String()); val != "" && !strings.ContainsAny(val, "\r\n") {
+					if val := aicodeCorrelationID(v); val != "" {
 						extraHeaders.Set("X-Aicode-Trajectory-Id", val)
 					}
 				}
@@ -2432,7 +2475,7 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 			break
 		}
 	}
-	creditMeta := root.Get("creditUsageMetadata")
+	creditMeta := antigravityFieldAlias(root, "creditUsageMetadata", "credit_usage_metadata")
 	if !hasFlatField && (!creditMeta.Exists() || !creditMeta.IsObject()) {
 		return flat
 	}
@@ -2450,17 +2493,18 @@ func FromAICodeGenerateContentPayload(flat []byte) []byte {
 	_ = outDoc.SetRawBytes("response", respDoc.Bytes())
 
 	if creditMeta.Exists() && creditMeta.IsObject() {
-		if consumed := creditMeta.Get("consumedCredits"); consumed.Exists() && consumed.Type != ojson.Null && consumed.Raw != "" {
+		if consumed := antigravityFieldAlias(creditMeta, "consumedCredits", "consumed_credits"); consumed.Exists() && consumed.Type != ojson.Null && consumed.Raw != "" {
 			_ = outDoc.SetRawBytes("consumedCredits", []byte(consumed.Raw))
 		}
-		if remaining := creditMeta.Get("remainingCredits"); remaining.Exists() && remaining.Type != ojson.Null && remaining.Raw != "" {
+		if remaining := antigravityFieldAlias(creditMeta, "remainingCredits", "remaining_credits"); remaining.Exists() && remaining.Type != ojson.Null && remaining.Raw != "" {
 			_ = outDoc.SetRawBytes("remainingCredits", []byte(remaining.Raw))
 		}
 	}
-	for _, passthrough := range []string{"traceId", "metadata"} {
-		if val := root.Get(passthrough); val.Exists() && val.Type != ojson.Null && val.Raw != "" {
-			_ = outDoc.SetRawBytes(passthrough, []byte(val.Raw))
-		}
+	if traceVal := antigravityFieldAlias(root, "traceId", "trace_id"); traceVal.Exists() && traceVal.Type != ojson.Null && traceVal.Raw != "" {
+		_ = outDoc.SetRawBytes("traceId", []byte(traceVal.Raw))
+	}
+	if metaVal := root.Get("metadata"); metaVal.Exists() && metaVal.Type != ojson.Null && metaVal.Raw != "" {
+		_ = outDoc.SetRawBytes("metadata", []byte(metaVal.Raw))
 	}
 
 	return outDoc.Bytes()

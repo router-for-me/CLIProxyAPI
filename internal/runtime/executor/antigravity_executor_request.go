@@ -1042,7 +1042,7 @@ func antigravityThinkingLevelRequiresV1InternalDoc(doc *ojson.Doc) bool {
 		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
 			for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
 				val := doc.Get(container + "." + tcKey + "." + levelKey)
-				if !val.Exists() || val.Type == ojson.Null {
+				if !val.Exists() || val.Type == ojson.Null || (val.Type == ojson.String && strings.TrimSpace(val.Str) == "") {
 					continue
 				}
 				return isAntigravityV1InternalOnlyThinkingLevel(val)
@@ -1122,7 +1122,8 @@ func disableAntigravityPublicCompactionToolExecutionDoc(doc *ojson.Doc) {
 
 // antigravityToolChoiceModeIsNoneDoc reports whether the request already sets
 // function calling mode to NONE under either camelCase or snake_case proto-JSON
-// paths, canonicalizing non-canonical casing or surrounding whitespace in place.
+// paths, canonicalizing non-canonical casing, surrounding whitespace, or numeric
+// ProtoJSON enum value 3 in place.
 func antigravityToolChoiceModeIsNoneDoc(doc *ojson.Doc) bool {
 	if doc == nil {
 		return false
@@ -1131,8 +1132,18 @@ func antigravityToolChoiceModeIsNoneDoc(doc *ojson.Doc) bool {
 		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
 			modePath := container + "." + key + ".mode"
 			mode := doc.Get(modePath)
-			if mode.Type == ojson.String && strings.EqualFold(strings.TrimSpace(mode.String()), "NONE") {
-				if mode.String() != "NONE" {
+			isNone := false
+			switch mode.Type {
+			case ojson.String:
+				trimmed := strings.TrimSpace(mode.Str)
+				isNone = strings.EqualFold(trimmed, "NONE") || trimmed == "3"
+			case ojson.Number:
+				if code, ok := antigravity.ParseExactJSONInt64(mode); ok && code == 3 {
+					isNone = true
+				}
+			}
+			if isNone {
+				if mode.Type != ojson.String || mode.Str != "NONE" {
 					_ = doc.Set(modePath, "NONE")
 				}
 				return true
@@ -1942,11 +1953,29 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
 	isImageModel := strings.Contains(strings.ToLower(modelName), "image")
-	reqTypeRes := doc.Get("requestType")
 	deleteAllRequestTypes := func() {
-		for doc.Get("requestType").Exists() {
+		for _, key := range []string{"requestType", "request_type"} {
+			for doc.Get(key).Exists() {
+				beforeLen := doc.Len()
+				if errDel := doc.Delete(key); errDel != nil || doc.Len() >= beforeLen {
+					break
+				}
+			}
+		}
+	}
+	reqTypeRes := doc.Get("requestType")
+	if snakeReqType := doc.Get("request_type"); snakeReqType.Exists() {
+		if !reqTypeRes.Exists() ||
+			(reqTypeRes.Type == ojson.String && strings.TrimSpace(reqTypeRes.Str) == "" &&
+				snakeReqType.Type == ojson.String && strings.TrimSpace(snakeReqType.Str) != "") {
+			if snakeReqType.Raw != "" {
+				_ = doc.SetRawBytes("requestType", []byte(snakeReqType.Raw))
+				reqTypeRes = doc.Get("requestType")
+			}
+		}
+		for doc.Get("request_type").Exists() {
 			beforeLen := doc.Len()
-			if errDel := doc.Delete("requestType"); errDel != nil || doc.Len() >= beforeLen {
+			if errDel := doc.Delete("request_type"); errDel != nil || doc.Len() >= beforeLen {
 				break
 			}
 		}
@@ -2051,7 +2080,7 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				}
 				contents.ForEach(func(_, turn ojson.Result) bool {
 					role := turn.Get("role")
-					if (!role.Exists() || role.String() == "user") && turn.Get("parts").IsArray() {
+					if isAntigravityUserTurnRole(role) && turn.Get("parts").IsArray() {
 						sessionID = helps.HashAntigravitySessionID([]byte(fmt.Sprintf("strict:%q/%s", authID, turn.Get("parts").Raw)))
 						return false
 					}
@@ -2144,6 +2173,17 @@ func generateStableSessionID(payload []byte) string {
 		contents = util.GetGJSONBytesNoCopy(payload, "contents")
 	}
 	return generateStableSessionIDFromContents(contents)
+}
+
+func isAntigravityUserTurnRole(role ojson.Result) bool {
+	if !role.Exists() || role.Type == ojson.Null {
+		return true
+	}
+	if role.Type != ojson.String {
+		return false
+	}
+	trimmed := strings.TrimSpace(role.Str)
+	return trimmed == "" || strings.EqualFold(trimmed, "user")
 }
 
 func generateStableSessionIDDoc(doc *ojson.Doc) string {

@@ -1154,3 +1154,148 @@ func TestAntigravityBuildRequestForModelDocRouted_DirectV1InternalThinkingLevelN
 		}
 	})
 }
+
+func TestIssue8820AntigravityRequestHelpers(t *testing.T) {
+	t.Run("antigravityThinkingLevelRequiresV1InternalDoc skips blank thinkingLevel before thinking_level XHIGH", func(t *testing.T) {
+		sameObj := ojson.NewDocString(`{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"","thinking_level":"XHIGH"}}}}`)
+		if !antigravityThinkingLevelRequiresV1InternalDoc(sameObj) {
+			t.Errorf("expected true when thinkingLevel is empty string and thinking_level is XHIGH")
+		}
+		crossObj := ojson.NewDocString(`{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"  "}},"generation_config":{"thinking_config":{"thinking_level":"XHIGH"}}}}`)
+		if !antigravityThinkingLevelRequiresV1InternalDoc(crossObj) {
+			t.Errorf("expected true when thinkingLevel is whitespace and generation_config.thinking_config.thinking_level is XHIGH")
+		}
+
+		cfg := &config.Config{
+			Antigravity: config.AntigravityConfig{
+				AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha,
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		auth := &cliproxyauth.Auth{
+			ID:       "auth-8820-blank-level",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-8820"},
+		}
+		payload := `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"","thinking_level":"XHIGH"}}}}`
+		built, errBuild := exec.buildRequestForModelDocRouted(
+			context.Background(),
+			auth,
+			"tok-8820",
+			cliproxyauth.AntigravityModelSelection{ID: "gemini-custom-unmapped"},
+			ojson.NewDocString(payload),
+			false,
+			"",
+			"https://daily-cloudcode-pa.googleapis.com",
+			false,
+		)
+		if errBuild != nil {
+			t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+		}
+		if built.usingAICode {
+			t.Errorf("expected reroute to v1internal for thinking_level XHIGH")
+		}
+		if got := ojson.GetBytesNoCopy(built.payload, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "XHIGH" {
+			t.Errorf("rerouted thinkingLevel = %q, want XHIGH (payload=%s)", got, string(built.payload))
+		}
+	})
+
+	t.Run("antigravityToolChoiceModeIsNoneDoc recognizes numeric ProtoJSON mode 3", func(t *testing.T) {
+		camelDoc := ojson.NewDocString(`{"request":{"toolConfig":{"functionCallingConfig":{"mode":3}}}}`)
+		if !antigravityToolChoiceModeIsNoneDoc(camelDoc) {
+			t.Errorf("expected numeric mode 3 to be recognized as NONE")
+		}
+		if got := camelDoc.Get("request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
+			t.Errorf("camel mode after canonicalization = %q, want NONE", got)
+		}
+
+		snakeDoc := ojson.NewDocString(`{"request":{"tool_config":{"function_calling_config":{"mode":3}}}}`)
+		if !antigravityToolChoiceModeIsNoneDoc(snakeDoc) {
+			t.Errorf("expected snake_case numeric mode 3 to be recognized as NONE")
+		}
+		if got := snakeDoc.Get("request.tool_config.function_calling_config.mode").String(); got != "NONE" {
+			t.Errorf("snake mode after canonicalization = %q, want NONE", got)
+		}
+
+		nonIntDoc := ojson.NewDocString(`{"request":{"toolConfig":{"functionCallingConfig":{"mode":3.5}}}}`)
+		if antigravityToolChoiceModeIsNoneDoc(nonIntDoc) {
+			t.Errorf("non-integer mode 3.5 must not be treated as NONE")
+		}
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := &cliproxyauth.Auth{
+			ID:       "auth-8820-mode3",
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-8820"},
+		}
+		payload := `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"ping"}]}],"toolConfig":{"functionCallingConfig":{"mode":3}}}}`
+		built, errBuild := exec.buildRequestForModelDocRouted(
+			context.Background(),
+			auth,
+			"tok-8820",
+			cliproxyauth.AntigravityModelSelection{ID: "claude-sonnet-4-5"},
+			ojson.NewDocString(payload),
+			false,
+			"",
+			"https://daily-cloudcode-pa.googleapis.com",
+			false,
+		)
+		if errBuild != nil {
+			t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+		}
+		if got := ojson.GetBytesNoCopy(built.payload, "request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
+			t.Errorf("Claude v1internal mode = %q, want NONE (payload=%s)", got, string(built.payload))
+		}
+	})
+
+	t.Run("geminiToAntigravityDocForAuthWithFailover strict session derivation accepts USER and null role", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{ID: "auth-8820-strict"}
+		sel := cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}
+
+		derive := func(raw string) string {
+			doc := ojson.NewDocString(raw)
+			geminiToAntigravityDocForAuthWithFailover(doc, sel, "proj-8820", auth, false, false, true)
+			return doc.Get("request.sessionId").String()
+		}
+
+		want := derive(`{"requestType":"chat","request":{"contents":[{"role":"user","parts":[{"text":"hello strict"}]}]}}`)
+		if gotUpper := derive(`{"requestType":"chat","request":{"contents":[{"role":"USER","parts":[{"text":"hello strict"}]}]}}`); gotUpper != want {
+			t.Errorf("strict sessionId for role USER = %q, want %q", gotUpper, want)
+		}
+		if gotNull := derive(`{"requestType":"chat","request":{"contents":[{"role":null,"parts":[{"text":"hello strict"}]}]}}`); gotNull != want {
+			t.Errorf("strict sessionId for role null = %q, want %q", gotNull, want)
+		}
+		if gotOmitted := derive(`{"requestType":"chat","request":{"contents":[{"parts":[{"text":"hello strict"}]}]}}`); gotOmitted != want {
+			t.Errorf("strict sessionId for omitted role = %q, want %q", gotOmitted, want)
+		}
+	})
+
+	t.Run("geminiToAntigravityDocForAuthWithFailover folds snake_case request_type into requestType", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{ID: "auth-8820-reqtype"}
+		sel := cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}
+
+		snakeDoc := ojson.NewDocString(`{"request_type":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		isAgent := geminiToAntigravityDocForAuthWithFailover(snakeDoc, sel, "proj-8820", auth, false, false, false)
+		if isAgent {
+			t.Errorf("expected isAgent=false for request_type web_search")
+		}
+		if got := snakeDoc.Get("requestType").String(); got != "web_search" {
+			t.Errorf("requestType = %q, want web_search (doc=%s)", got, snakeDoc.String())
+		}
+		if snakeDoc.Get("request_type").Exists() {
+			t.Errorf("request_type alias was not deleted: %s", snakeDoc.String())
+		}
+
+		bothDoc := ojson.NewDocString(`{"requestType":"agent","request_type":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		isAgentBoth := geminiToAntigravityDocForAuthWithFailover(bothDoc, sel, "proj-8820", auth, false, false, false)
+		if !isAgentBoth {
+			t.Errorf("expected canonical requestType agent to win over request_type web_search")
+		}
+		if got := bothDoc.Get("requestType").String(); got != "agent" {
+			t.Errorf("requestType = %q, want agent (doc=%s)", got, bothDoc.String())
+		}
+		if bothDoc.Get("request_type").Exists() {
+			t.Errorf("request_type alias was not deleted when requestType present: %s", bothDoc.String())
+		}
+	})
+}
