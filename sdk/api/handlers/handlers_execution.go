@@ -64,6 +64,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errMsg
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	var providers []string
@@ -137,6 +140,11 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errGrant
 	}
 	if grant != nil {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			errMsg := pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			lifecycle.completeError(ctx, errMsg)
+			return nil, nil, errMsg
+		}
 		if errMsg := validateForcedProviderRoute(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin}); errMsg != nil {
 			lifecycle.completeError(ctx, errMsg)
 			return nil, nil, errMsg

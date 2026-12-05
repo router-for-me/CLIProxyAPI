@@ -523,6 +523,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			errChan := make(chan *interfaces.ErrorMessage, 1)
+			errChan <- pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			close(errChan)
+			return nil, nil, errChan
+		}
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
@@ -614,6 +620,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	if grant != nil {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			errChan := make(chan *interfaces.ErrorMessage, 1)
+			errChan <- pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			close(errChan)
+			return nil, nil, errChan
+		}
 		grant.request, grant.options, grant.lifecycle = req, opts, lifecycle
 		execOptions.homeLocalExecutor = grant
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
