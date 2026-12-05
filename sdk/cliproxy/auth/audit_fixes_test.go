@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -58,6 +59,58 @@ func TestObserveQuotaLookupWindowsConsecutivePartialsPreserveBlocker(t *testing.
 			}
 		}
 	}
+}
+
+func TestObserveQuotaLookupWindowsPartialPreservesMergedBlocker(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	const authID = "claude-partial-merged-blocker"
+	registerCapabilityTestAuth(t, m, &Auth{ID: authID, Provider: "claude", Status: StatusActive})
+	now := time.Now().UTC()
+	lookupAt := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, time.UTC)
+	weeklyReset := lookupAt.Add(weeklyWindow)
+	weekly := []QuotaWindow{{Key: "seven_day", UsedPercent: new(float64(fullWindowPercent)), ResetsAt: weeklyReset}}
+	if recorded, err := m.ObserveQuotaLookupWindows(t.Context(), authID, weekly, lookupAt, nil); !recorded || err != nil {
+		t.Fatalf("weekly lookup recorded = %v, err = %v", recorded, err)
+	}
+	headerAt := lookupAt.Add(time.Minute)
+	headers := http.Header{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": {"0.99"},
+		"Anthropic-Ratelimit-Unified-7d-Status":      {QuotaWindowStatusRejected},
+		"Anthropic-Ratelimit-Unified-7d-Reset":       {strconv.FormatInt(weeklyReset.Unix(), 10)},
+	}
+	if !m.auths[authID].Quota.ObserveResponseHeadersForProvider("claude", headers, headerAt) {
+		t.Fatal("weekly response header observation was not recorded")
+	}
+	// A rejected 429 also records its raw headers as cooldown evidence for the same key.
+	m.auths[authID].Quota.cooldownSignals = collectQuotaSignals("claude", headers)
+
+	assertWeekly := func(source string, windows []QuotaWindow) {
+		t.Helper()
+		for _, w := range windows {
+			if w.Key != "seven_day" {
+				continue
+			}
+			if w.UsedPercent == nil {
+				t.Fatalf("%s seven_day has no usage reading", source)
+			}
+			if *w.UsedPercent != fullWindowPercent || !w.ObservedAt.Equal(lookupAt) {
+				t.Fatalf("%s seven_day = (%g%%, %v), want (%d%%, %v)", source, *w.UsedPercent, w.ObservedAt, fullWindowPercent, lookupAt)
+			}
+			return
+		}
+		t.Fatalf("%s missing seven_day", source)
+	}
+	before, _ := m.GetByID(authID)
+	assertWeekly("QuotaWindows before partial lookup", QuotaWindows(before, headerAt))
+
+	partialAt := headerAt.Add(time.Minute)
+	partial := []QuotaWindow{{Key: "five_hour", UsedPercent: new(10.0), ResetsAt: partialAt.Add(fiveHourWindow)}}
+	if recorded, err := m.ObserveQuotaLookupWindows(t.Context(), authID, partial, partialAt, nil); !recorded || err != nil {
+		t.Fatalf("partial lookup recorded = %v, err = %v", recorded, err)
+	}
+	after, _ := m.GetByID(authID)
+	assertWeekly("LookupWindows after partial lookup", after.Quota.LookupWindows)
+	assertWeekly("QuotaWindows after partial lookup", QuotaWindows(after, partialAt))
 }
 
 func TestObserveQuotaLookupWindowsUndatedCooldownBlocker(t *testing.T) {

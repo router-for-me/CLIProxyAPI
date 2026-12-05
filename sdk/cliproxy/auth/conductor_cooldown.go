@@ -1320,33 +1320,27 @@ func blockingAccountWindows(auth *Auth, now time.Time) []QuotaWindow {
 	if auth == nil {
 		return nil
 	}
-	byKey := map[string]QuotaWindow{}
-	collect := func(ws []QuotaWindow) {
-		for _, w := range ws {
+	seen := map[string]struct{}{}
+	var blockers []QuotaWindow
+	for _, windows := range [][]QuotaWindow{
+		QuotaWindows(auth, now),
+		signalWindows(auth.Provider, auth.Quota.cooldownSignals, now),
+	} {
+		for _, w := range windows {
 			if w.Scoped || w.Key == "" || !isSpentQuotaWindow(w) {
 				continue
 			}
 			if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
 				continue
 			}
-			byKey[w.Key] = w
+			if _, ok := seen[w.Key]; ok {
+				continue
+			}
+			seen[w.Key] = struct{}{}
+			blockers = append(blockers, w)
 		}
 	}
-	collect(auth.Quota.LookupWindows)
-	headerWindows := signalWindows(auth.Provider, auth.Quota.Signals, now)
-	for i := range headerWindows {
-		headerWindows[i].ObservedAt = auth.Quota.ObservedAt
-	}
-	collect(headerWindows)
-	collect(signalWindows(auth.Provider, auth.Quota.cooldownSignals, now))
-	if len(byKey) == 0 {
-		return nil
-	}
-	out := make([]QuotaWindow, 0, len(byKey))
-	for _, w := range byKey {
-		out = append(out, w)
-	}
-	return out
+	return blockers
 }
 
 func preserveUncoveredBlockers(current, prevBlockers []QuotaWindow) []QuotaWindow {
