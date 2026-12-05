@@ -271,6 +271,12 @@ type copilotPreparedRequest struct {
 	original, body      []byte
 }
 
+// Fusion Responses clients get function_call item IDs rebuilt from call_id.
+// Grok restores its own tool items, so their IDs are left as restored.
+func (p copilotPreparedRequest) rebuildsFunctionItemIDs(client sdktranslator.Format) bool {
+	return p.auto != nil && p.grok == nil && p.route.Format == sdktranslator.FormatOpenAIResponse && client == sdktranslator.FormatOpenAIResponse
+}
+
 func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, countOnly bool) (copilotPreparedRequest, error) {
 	if auth == nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusUnauthorized, msg: "copilot: missing auth record"}

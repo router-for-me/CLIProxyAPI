@@ -75,6 +75,10 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 		return cliproxyexecutor.Response{Payload: body, Headers: resp.Header.Clone()}, nil
 	}
 	format := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if prepared.rebuildsFunctionItemIDs(format) {
+		var functionIDs helps.CopilotFunctionItemIDs
+		body = functionIDs.Rewrite(body)
+	}
 	var state any
 	translatedBody := body
 	if prepared.grok != nil {
@@ -209,6 +213,8 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 	})
 	from, to := prepared.route.Format, cliproxyexecutor.ResponseFormatOrSource(opts)
 	nativeSSE := from == to && from != sdktranslator.FormatOpenAI
+	var functionIDs helps.CopilotFunctionItemIDs
+	rebuildIDs := prepared.rebuildsFunctionItemIDs(to)
 	var state any
 	var usage helps.StreamUsageBuffer
 	usage.SetRequestPayload(prepared.body)
@@ -320,6 +326,9 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 			if errEvent := copilotResponseError(data); errEvent != nil {
 				fail(errEvent)
 				return
+			}
+			if rebuildIDs {
+				data = functionIDs.Rewrite(data)
 			}
 		}
 		typ := ojson.GetBytesNoCopy(data, "type").String()
