@@ -73,8 +73,8 @@ func ObserveOutputFrameAt(r *UsageReporter, p OutputProtocol, payload []byte, at
 	if r == nil || len(payload) == 0 {
 		return
 	}
-	// A duplex follow-up reporter starts after its first frame was stamped; clamp to its origin.
-	elapsed := max(at.Sub(r.requestedAt), 0).Round(time.Microsecond)
+	// Signed: a duplex follow-up reporter can start after its first frames were stamped.
+	elapsed := at.Sub(r.requestedAt).Round(time.Microsecond)
 	offset := float64(elapsed) / float64(time.Millisecond)
 	tracker := &r.outputTiming
 	tracker.mu.Lock()
@@ -240,7 +240,7 @@ func (t *outputTimingTracker) hiddenReasoning(detail usage.Detail) string {
 		return usage.OutputTimingHiddenReasoningPresent
 	case detail.ReasoningTokensReported && (detail.ReasoningTokens == 0 || (detail.ReasoningTokens > 0 && t.rawReasoning)):
 		return usage.OutputTimingHiddenReasoningAbsent
-	case !detail.ReasoningTokensReported && !t.summaryReasoning && t.protocol == OutputProtocolClaude:
+	case !detail.ReasoningTokensReported && !t.summaryReasoning && t.protocol == OutputProtocolClaude && t.timing.OutputEvents > 0:
 		return usage.OutputTimingHiddenReasoningAbsent
 	default:
 		return usage.OutputTimingHiddenReasoningUnknown

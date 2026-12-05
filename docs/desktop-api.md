@@ -396,7 +396,7 @@ provider telemetry for direct measurement.
 | --- | --- |
 | `version` | Integer schema version, currently `1`. |
 | `status` | `unsupported` for non-stream or unwired attempts, `no_output` for a wired stream with zero output frames, `incomplete` for output without a successful terminal or after a terminal error or failed attempt, `single_chunk` for one output frame on a successful stream, and `measured` for two or more on a successful stream. |
-| `first_output_ms`, `last_output_ms` | First and last substantive output frame offsets, or `null`. |
+| `first_output_ms`, `last_output_ms` | First and last substantive output frame offsets, or `null`. Offsets can be negative on a Codex duplex automatic follow-up whose frames arrived before its attempt record started; the span stays valid. |
 | `output_events` | Number of substantive output frames, including text, refusal, tool-call content, reasoning text and supported media deltas. A substantive Responses `.done` frame counts only before any output has been seen. |
 | `first_event_ms`, `terminal_ms`, `usage_ms` | Offsets of the first frame (including metadata), first terminal frame, and last frame carrying usage, respectively. Each is `null` if unknown. A frame can carry both output and terminal or usage information. |
 | `generated_tokens` | Final generated token count, including reasoning, from `token_breakdown.output.total_tokens`, or `null` when unavailable. |
@@ -404,7 +404,7 @@ provider telemetry for direct measurement.
 | `interval_tokens` | Estimated generated tokens in `(first_output_ms, last_output_ms]`, or `null` when unavailable. |
 | `interval_token_basis` | `cumulative_usage_delta` subtracts the first output frame's count from the last output frame's count, using the final published count when the last output frame lacks usage. `unavailable` applies when the interval cannot be computed. |
 | `interval_tokens_reason` | Omitted when the interval is available. Otherwise `not_measured`, `first_output_usage_unreported`, `final_usage_unreported`, or `ambiguous_usage` when the cumulative count decreased. |
-| `hidden_reasoning` | `present` for opaque reasoning or a positive reasoning count without raw reasoning text. `absent` for a reported zero, a positive count accompanied by raw reasoning text, or a Claude or Gemini stream with neither reported reasoning usage nor summary or opaque reasoning. `unknown` otherwise. |
+| `hidden_reasoning` | `present` for opaque reasoning or a positive reasoning count without raw reasoning text. `absent` for a reported zero, a positive count accompanied by raw reasoning text, or a Claude stream with output but neither reported reasoning usage nor thinking blocks. `unknown` otherwise, including Gemini streams without a reported thought count. |
 
 - `rate_limit_headers` maps lower-case header names to raw string values from
   this attempt's upstream response. It includes `retry-after`, `x-ratelimit-*`,

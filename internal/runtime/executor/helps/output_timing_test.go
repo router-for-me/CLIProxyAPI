@@ -2,6 +2,7 @@ package helps
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -230,7 +231,8 @@ func TestOutputTimingHiddenReasoning(t *testing.T) {
 		{"redacted", OutputProtocolClaude, []string{`{"type":"content_block_start","content_block":{"type":"redacted_thinking","data":"opaque"}}`}, usage.Detail{ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningPresent, 0},
 		{"signature only", OutputProtocolClaude, []string{thinkingStart, signature, thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningPresent, 0},
 		{"summary and signature", OutputProtocolClaude, []string{thinkingStart, thinkingText, signature, thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningUnknown, 1},
-		{"no thinking blocks", OutputProtocolClaude, []string{thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningAbsent, 0},
+		{"no thinking blocks", OutputProtocolClaude, []string{`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`}, usage.Detail{}, usage.OutputTimingHiddenReasoningAbsent, 1},
+		{"Claude no output", OutputProtocolClaude, []string{thinkingStop}, usage.Detail{}, usage.OutputTimingHiddenReasoningUnknown, 0},
 		{"Gemini unreported reasoning usage", OutputProtocolGemini, []string{
 			`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}]}`, timingGeminiDone,
 		}, usage.Detail{}, usage.OutputTimingHiddenReasoningUnknown, 1},
@@ -288,6 +290,25 @@ func TestOutputTimingAdditionalModel(t *testing.T) {
 	if !ok || record.OutputTiming == nil || *record.OutputTiming != usage.UnsupportedOutputTiming() {
 		t.Fatalf("additional model timing = %+v, want unsupported", record.OutputTiming)
 	}
+}
+
+// Frames stamped before a duplex follow-up reporter started keep signed offsets and their span.
+func TestOutputTimingFramesBeforeReporterStart(t *testing.T) {
+	reporter := NewUsageReporter(usage.WithStream(context.Background(), true), "provider", "model", nil)
+	first := reporter.requestedAt.Add(-300 * time.Millisecond)
+	ObserveOutputFrameAt(reporter, OutputProtocolChat, []byte(timingChatText), first)
+	ObserveOutputFrameAt(reporter, OutputProtocolChat, []byte(timingChatText), first.Add(100*time.Millisecond))
+	got := reporter.buildRecordForModel("model", usage.Detail{}, false, usage.Failure{}).OutputTiming
+	if got.FirstOutputMs == nil || got.LastOutputMs == nil || *got.FirstOutputMs != -300 || *got.LastOutputMs-*got.FirstOutputMs != 100 {
+		t.Fatalf("output offsets = %s, want -300 and a 100 ms span", timingOffsets(got))
+	}
+}
+
+func timingOffsets(timing *usage.OutputTiming) string {
+	if timing.FirstOutputMs == nil || timing.LastOutputMs == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("%.3f..%.3f", *timing.FirstOutputMs, *timing.LastOutputMs)
 }
 
 func observeTimingFrames(protocol OutputProtocol, frames ...string) *UsageReporter {

@@ -141,6 +141,7 @@ func TestOutputTimingCalibrationRejectedBeforeStream(t *testing.T) {
 	for name, upstream := range map[string]calibrationUpstream{
 		"claude": claudeTimingUpstream(), "gemini": geminiTimingUpstream(),
 		"chat": chatTimingUpstream(), "codex_http": codexTimingUpstream(false),
+		"codex_websocket": codexTimingUpstream(true),
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
