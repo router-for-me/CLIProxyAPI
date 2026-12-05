@@ -70,22 +70,20 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	confirmedClaudeCode := isEffectiveConfirmedClaudeCode(claudeCodeDetection, wirePolicy)
 	ctx = e.pinResponsesSystemItemPlacement(ctx, auth, from, upstreamModel, wirePolicy, wireSettings)
 	claudeSessionID := ""
-	datePinSessionID := ""
-	if fp.ProfileClaudeCodeCLI {
-		datePinSessionID = helps.ClaudeDatePinSessionIDForRequest(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
-		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, auth, apiKey, opts.Metadata, req.Metadata)
+	if fp.ProfileClaudeCodeCLI || wirePolicy.Cloak {
+		datePinSession := helps.ClaudeDatePinSessionForRequest(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
+		ctx = helps.WithClaudeDatePinSession(ctx, datePinSession)
+		requestSessionID := helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, auth, apiKey, opts.Metadata, req.Metadata)
+		ctx = helps.WithClaudeSessionID(ctx, requestSessionID)
+		if fp.ProfileClaudeCodeCLI {
+			claudeSessionID = requestSessionID
+		}
 	}
 
 	continuityCtx := &helps.ClaudeContinuityContext{}
 	ctx = helps.WithClaudeContinuityContext(ctx, continuityCtx)
 	ctx = helps.WithIncomingHeaders(ctx, incomingHeaders)
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
-	if claudeSessionID != "" {
-		ctx = helps.WithClaudeSessionID(ctx, claudeSessionID)
-	}
-	if datePinSessionID != "" {
-		ctx = helps.WithClaudeDatePinSessionID(ctx, datePinSessionID)
-	}
 
 	webSearchSessionKey, webSearchTTL, webSearchLimit := e.claudeWebSearchResultCacheScope(ctx, auth, from, req, opts, originalPayload)
 	ctx = helps.WithClaudeWebSearchResultRestore(ctx, webSearchSessionKey, webSearchTTL)
