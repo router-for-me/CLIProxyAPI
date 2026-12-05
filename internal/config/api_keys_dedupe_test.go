@@ -165,3 +165,63 @@ api-keys:
 		t.Fatalf("entries = %d, want 1", len(entries))
 	}
 }
+
+func TestDedupeAPIKeyGroupsKeepsDifferentGroupPolicy(t *testing.T) {
+	root := parseDedupeDoc(t, `
+api-keys:
+  claude:
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      priority: 10
+      keys:
+        - api-key: key-one
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      priority: 20
+      keys:
+        - api-key: key-two
+`)
+
+	if removed := DedupeAPIKeyGroups(root); removed != 0 {
+		t.Fatalf("removed = %d, want 0", removed)
+	}
+	entries := sequenceEntries(t, root, "api-keys.claude")
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+}
+
+func TestDedupeAPIKeyGroupsKeepsKeyOverrides(t *testing.T) {
+	root := parseDedupeDoc(t, `
+api-keys:
+  claude:
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: shared
+          weight: 1
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: shared
+          weight: 5
+`)
+
+	if removed := DedupeAPIKeyGroups(root); removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	entries := sequenceEntries(t, root, "api-keys.claude")
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	keys := yamlPath(entries[0], "keys")
+	if keys == nil || keys.Kind != yaml.SequenceNode || len(keys.Content) != 2 {
+		t.Fatalf("keys = %#v, want two variants", keys)
+	}
+	if got := providerField(keys.Content[0], "weight"); got != "1" {
+		t.Fatalf("first weight = %q, want 1", got)
+	}
+	if got := providerField(keys.Content[1], "weight"); got != "5" {
+		t.Fatalf("second weight = %q, want 5", got)
+	}
+}

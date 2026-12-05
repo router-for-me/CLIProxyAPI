@@ -1,16 +1,17 @@
 package config
 
 import (
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
 // DedupeAPIKeyGroups collapses duplicate upstream connections inside every
-// api-keys group. Connections are duplicates when their name and base URL
-// match; keys carried only by a later copy are merged into the first copy so a
-// repeated save never drops credentials. It returns the number of removed
-// connections.
+// api-keys group. Connections are duplicates when their name, base URL, and
+// every other field except keys match; keys carried only by a later copy are
+// merged into the first copy so a repeated save never drops credentials. It
+// returns the number of removed connections.
 func DedupeAPIKeyGroups(root *yaml.Node) int {
 	groups := yamlPath(root, "api-keys")
 	if groups == nil || groups.Kind != yaml.MappingNode {
@@ -50,6 +51,10 @@ func dedupeProviderSequence(seq *yaml.Node) int {
 	return removed
 }
 
+// providerIdentity covers the name, base URL, and every group policy field
+// except keys. Connections that share a name and endpoint but differ in prefix,
+// proxy, headers, models, retry, cooling, or pool settings are never collapsed,
+// so merging cannot move keys under a different policy.
 func providerIdentity(node *yaml.Node) (string, bool) {
 	if node == nil || node.Kind != yaml.MappingNode {
 		return "", false
@@ -59,7 +64,20 @@ func providerIdentity(node *yaml.Node) (string, bool) {
 		return "", false
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(providerField(node, "base-url")), "/")
-	return name + "\x00" + baseURL, true
+	return name + "\x00" + baseURL + "\x00" + providerPolicyFingerprint(node), true
+}
+
+func providerPolicyFingerprint(node *yaml.Node) string {
+	pairs := make([]string, 0, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		if key == "keys" || key == "name" || key == "base-url" {
+			continue
+		}
+		pairs = append(pairs, key+"="+fingerprintNode(node.Content[i+1]))
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, ";")
 }
 
 func providerField(node *yaml.Node, key string) string {
@@ -103,9 +121,39 @@ func mergeProviderKeys(kept, dup *yaml.Node) {
 	}
 }
 
+// providerKeyIdentity fingerprints the whole key mapping, so one secret with
+// different per-key overrides is preserved as a distinct entry instead of
+// being discarded as a duplicate.
 func providerKeyIdentity(node *yaml.Node) string {
 	if node == nil || node.Kind != yaml.MappingNode {
 		return ""
 	}
-	return providerField(node, "api-key")
+	return fingerprintNode(node)
+}
+
+// fingerprintNode renders a node as an order-independent string. Comments are
+// excluded so cosmetic edits do not change identity.
+func fingerprintNode(node *yaml.Node) string {
+	if node == nil {
+		return "~"
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		pairs := make([]string, 0, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			pairs = append(pairs, node.Content[i].Value+"="+fingerprintNode(node.Content[i+1]))
+		}
+		sort.Strings(pairs)
+		return "{" + strings.Join(pairs, ";") + "}"
+	case yaml.SequenceNode:
+		items := make([]string, 0, len(node.Content))
+		for _, item := range node.Content {
+			items = append(items, fingerprintNode(item))
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	case yaml.AliasNode:
+		return fingerprintNode(node.Alias)
+	default:
+		return node.Tag + "=" + node.Value
+	}
 }
