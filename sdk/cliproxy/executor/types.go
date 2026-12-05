@@ -398,6 +398,9 @@ type Response struct {
 	Metadata map[string]any
 	// Headers carries upstream HTTP response headers for passthrough to clients.
 	Headers http.Header
+	// StatusCode is the upstream HTTP status when the executor must preserve it
+	// verbatim (raw plugin paths). Zero means "use the normal 200".
+	StatusCode int
 }
 
 // StreamChunk represents a single streaming payload unit emitted by provider executors.
