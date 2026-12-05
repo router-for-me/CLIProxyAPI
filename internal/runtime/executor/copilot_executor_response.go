@@ -229,12 +229,14 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 	}
 	var publicOutput helps.CopilotResponsesOutput
 	// Keep streaming text live. Hold tool frames when the client needs private
-	// replay captured at the end of the upstream tool batch.
+	// replay captured at the end of the upstream tool batch, and hold Responses
+	// terminals and subsequent chunks until continuation bindings are published.
 	holdTools := prepared.replayLinks.HasSharedReplay() && (prepared.capture != nil ||
 		prepared.responsesCapture != nil || prepared.messagesCapture != nil || prepared.grok != nil)
 	delivery := helps.CopilotDelivery{HoldBindings: holdTools}
 	var held []cliproxyexecutor.StreamChunk
 	var heldBytes int
+	var holdTerminal bool
 	forward := func(chunk cliproxyexecutor.StreamChunk) bool {
 		select {
 		case <-ctx.Done():
@@ -260,6 +262,12 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 					return
 				}
 				event := ojson.ParseBytes(data)
+				if delivery.HoldBindings {
+					switch event.Get("type").String() {
+					case "response.completed", "response.incomplete":
+						holdTerminal = true
+					}
+				}
 				if prepared.responsesInput.Exists() {
 					output := publicOutput.Observe(event)
 					switch event.Get("type").String() {
@@ -276,10 +284,10 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 				return false
 			}
 		}
-		if holdTools && delivery.ToolCalls {
+		if holdTerminal || holdTools && delivery.ToolCalls {
 			heldBytes += len(chunk.Payload) + 64
 			if heldBytes > 64<<20 {
-				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: tool stream exceeds replay buffer limit"})
+				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: stream exceeds replay buffer limit"})
 				return false
 			}
 			chunk.Payload = bytes.Clone(chunk.Payload)
