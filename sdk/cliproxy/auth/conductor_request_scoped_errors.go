@@ -1,12 +1,16 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -178,6 +182,156 @@ func wrapSchedulerRejectError(err error) error {
 		return nil
 	}
 	return schedulerRejectError{error: unwrapSchedulerRejectError(err)}
+}
+
+type schedulerRejectionError struct {
+	base               *Error
+	explicitHTTPStatus bool
+	retryAfterSeconds  int
+	body               []byte
+}
+
+func newSchedulerRejectionError(code, message string, httpStatus, retryAfterSeconds int, rawBody json.RawMessage) error {
+	if httpStatus < http.StatusBadRequest || httpStatus > 599 {
+		httpStatus = 0
+	}
+	if retryAfterSeconds < 0 {
+		retryAfterSeconds = 0
+	}
+	body := normalizeSchedulerRejectionBody(rawBody)
+	explicitHTTPStatus := httpStatus > 0
+	if !explicitHTTPStatus && retryAfterSeconds == 0 && len(body) == 0 {
+		return &Error{
+			Code:    code,
+			Message: message,
+		}
+	}
+	effectiveStatus := httpStatus
+	if !explicitHTTPStatus && (code == "auth_unavailable" || code == "auth_not_found") {
+		effectiveStatus = http.StatusServiceUnavailable
+	}
+	return &schedulerRejectionError{
+		base: &Error{
+			Code:       code,
+			Message:    message,
+			HTTPStatus: effectiveStatus,
+		},
+		explicitHTTPStatus: explicitHTTPStatus,
+		retryAfterSeconds:  retryAfterSeconds,
+		body:               body,
+	}
+}
+
+func normalizeSchedulerRejectionBody(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return nil
+	}
+	parsed := ojson.ParseBytes(trimmed)
+	if !parsed.IsObject() {
+		return nil
+	}
+	var compact bytes.Buffer
+	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
+		return compact.Bytes()
+	}
+	return bytes.Clone(trimmed)
+}
+
+func (e *schedulerRejectionError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if len(e.body) > 0 {
+		return string(e.body)
+	}
+	if e.base == nil {
+		return ""
+	}
+	return e.base.Error()
+}
+
+func (e *schedulerRejectionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.base
+}
+
+func (e *schedulerRejectionError) StatusCode() int {
+	if e == nil || e.base == nil {
+		return 0
+	}
+	return e.base.HTTPStatus
+}
+
+func (e *schedulerRejectionError) ErrorCode() string {
+	if e == nil || e.base == nil {
+		return ""
+	}
+	return e.base.Code
+}
+
+func (e *schedulerRejectionError) ResponseBody() []byte {
+	if e == nil || len(e.body) == 0 {
+		return nil
+	}
+	return bytes.Clone(e.body)
+}
+
+func (e *schedulerRejectionError) RetryAfter() *time.Duration {
+	if e == nil || e.retryAfterSeconds <= 0 {
+		return nil
+	}
+	seconds := int64(e.retryAfterSeconds)
+	maxSeconds := int64(1<<63-1) / int64(time.Second)
+	if seconds > maxSeconds {
+		seconds = maxSeconds
+	}
+	retryAfter := time.Duration(seconds) * time.Second
+	return &retryAfter
+}
+
+func (e *schedulerRejectionError) SafeResponseHeaders() http.Header {
+	retryAfter := e.RetryAfter()
+	if retryAfter == nil {
+		return nil
+	}
+	return safeRetryAfterHeader(*retryAfter)
+}
+
+func (e *schedulerRejectionError) IsExplicitSchedulerRejection() bool {
+	return e != nil
+}
+
+func (e *schedulerRejectionError) HasExplicitSchedulerHTTPStatus() bool {
+	return e != nil && e.explicitHTTPStatus
+}
+
+// IsExplicitSchedulerRejection reports whether err represents an explicit
+// scheduler rejection carrying HTTP status, Retry-After, or JSON body details.
+func IsExplicitSchedulerRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	type explicitRejectionChecker interface {
+		IsExplicitSchedulerRejection() bool
+	}
+	var checker explicitRejectionChecker
+	return errors.As(err, &checker) && checker != nil && checker.IsExplicitSchedulerRejection()
+}
+
+// HasExplicitSchedulerHTTPStatus reports whether err carries an HTTP status
+// code explicitly supplied by a scheduler plugin rejection.
+func HasExplicitSchedulerHTTPStatus(err error) bool {
+	if err == nil {
+		return false
+	}
+	type explicitStatusChecker interface {
+		HasExplicitSchedulerHTTPStatus() bool
+	}
+	var checker explicitStatusChecker
+	return errors.As(err, &checker) && checker != nil && checker.HasExplicitSchedulerHTTPStatus()
 }
 
 type roundEndedBySchedulerRejectError struct {

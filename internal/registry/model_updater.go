@@ -133,7 +133,7 @@ func modelSectionChanged(a, b []*ModelInfo) bool {
 	}
 	for i := range a {
 		if a[i] != nil && b[i] != nil {
-			if !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate {
+			if a[i].SupportsDecisions != b[i].SupportsDecisions || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate || !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) {
 				return true
 			}
 		}

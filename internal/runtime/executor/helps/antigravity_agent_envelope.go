@@ -12,7 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -339,23 +339,7 @@ func deduplicateAntigravityJSONObjectDoc(obj ojson.Result, depth int) (*ojson.Do
 // IsAntigravityAnthropicModel reports whether model identifies an Anthropic
 // model in Antigravity Hub 2.36.0 (matching model_config.InferAPIProviderFromModelName).
 func IsAntigravityAnthropicModel(model string) bool {
-	base := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(model)).ModelName))
-	if base == "" {
-		return false
-	}
-	if strings.Contains(base, "claude") ||
-		strings.HasPrefix(base, "anthropic/") ||
-		strings.Contains(base, "/anthropic/") {
-		return true
-	}
-	name := base
-	if idx := strings.LastIndex(base, "/"); idx >= 0 {
-		name = base[idx+1:]
-	}
-	return strings.HasPrefix(name, "fable-") ||
-		strings.HasPrefix(name, "opus-") ||
-		strings.HasPrefix(name, "sonnet-") ||
-		strings.HasPrefix(name, "haiku-")
+	return util.IsClaudeModel(model)
 }
 
 // getFirstWinsAntigravityObjectField returns the value of the first matching
@@ -492,18 +476,19 @@ func IsAntigravityPromptCacheKeepaliveDoc(doc *ojson.Doc) bool {
 // ApplyAntigravityAgentEnvelopeWithOptions correlates request and label IDs within the
 // active credential-scoped session, remapping foreign native cascade/trajectory IDs on
 // cross-account failover and enforcing request.sessionId == HashAntigravitySessionID(effectiveCascade).
-func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover bool) {
-	ApplyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover)
+func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover bool, strict ...bool) {
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover, len(strict) > 0 && strict[0])
 }
 
-// ApplyAntigravityAgentEnvelope correlates request and label IDs within the active
-// credential-scoped session, remapping foreign native cascade/trajectory IDs on
-// cross-account failover and enforcing request.sessionId == HashAntigravitySessionID(effectiveCascade).
+// ApplyAntigravityAgentEnvelope preserves the default cold-turn identity behavior.
 func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailoverOpt ...bool) {
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, len(forceFailoverOpt) > 0 && forceFailoverOpt[0], false)
+}
+
+func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover, strict bool) {
 	if doc == nil {
 		return
 	}
-	forceFailover := len(forceFailoverOpt) > 0 && forceFailoverOpt[0]
 	// Ensure duplicate object keys (e.g. duplicate request or duplicate
 	// cascade_id inside labels) are collapsed before reading or mutating fields.
 	DeduplicateAntigravityPayloadObjectKeysDoc(doc)
@@ -518,6 +503,23 @@ func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 				key.grantScope = antigravityAgentGrantScope(auth)
 			}
 		}
+	}
+	if strict && key.authID != "" {
+		key.grantScope = cliproxyauth.AntigravityAuthGrantFingerprint(auth)
+		if key.grantScope == "" {
+			key.grantScope = antigravityAgentGrantScope(auth)
+		}
+	}
+	newSessionID := func(kind string) string {
+		if strict && key.authID != "" && key.sessionID != "" && !forceFailover {
+			grant := key.grantScope
+			if grant == "" && key.homeScope == "" {
+				return uuid.NewString()
+			}
+			identity := fmt.Sprintf("%q/%q/%q/%q/%q", key.authID, key.homeScope, grant, key.sessionID, kind)
+			return uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
+		}
+		return uuid.NewString()
 	}
 	ownerScope := antigravityAgentOwnerScope{
 		authID:     key.authID,
@@ -607,8 +609,8 @@ func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			usedNonGemini = existingSession.usedNonGeminiModel || incomingUsedNonGemini || !strings.Contains(model, "gemini")
 			existingSession.mu.Unlock()
 		} else {
-			cascade = uuid.NewString()
-			trajectory = uuid.NewString()
+			cascade = newSessionID("cascade")
+			trajectory = newSessionID("trajectory")
 			usedClaude = incomingUsedClaude || isAnthropic
 			legacyDefault := !hasIncomingConservative && hasPriorModelTurn
 			usedClaudeConservative = incomingUsedClaudeConservative || usedClaude || legacyDefault
@@ -626,8 +628,8 @@ func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			} else {
 				session = antigravityAgentSessions.GetOrAdd(key, func() *antigravityAgentSession {
 					return &antigravityAgentSession{
-						cascade:        uuid.NewString(),
-						trajectory:     uuid.NewString(),
+						cascade:        newSessionID("cascade"),
+						trajectory:     newSessionID("trajectory"),
 						activePinCount: 1,
 						primaryKey:     key,
 					}

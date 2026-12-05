@@ -49,6 +49,10 @@ func TestResolveAccountEndpoint(t *testing.T) {
 		{"known model account overrides preference", `{"id":"claude-fable-5.1","supported_endpoints":["/responses"]}`, Responses},
 		{"local preference allowed", `{"id":"claude-fable-5.1","supported_endpoints":["/responses","/v1/messages"]}`, Messages},
 		{"known model field absent", `{"id":"claude-fable-5.1"}`, Messages},
+		{"hidden Decisions", `{"id":"gpt-6-luna-decisions","model_picker_enabled":false,"capabilities":{"type":"decisions"},"supported_endpoints":["/v1/decisions"]}`, Decisions},
+		{"Decisions missing endpoint", `{"id":"gpt-6-luna-decisions"}`, ""},
+		{"disabled Decisions", `{"id":"gpt-6-luna-decisions","policy":{"state":"disabled"},"supported_endpoints":["/v1/decisions"]}`, ""},
+		{"ordinary Luna", `{"id":"gpt-6-luna","supported_endpoints":["/responses","ws:/responses"]}`, Responses},
 		{"explicit empty", `{"id":"claude-fable-5.1","supported_endpoints":[]}`, ""},
 		{"upstream-only model", `{"id":"new","supported_endpoints":["/chat/completions","/v1/messages","/responses"]}`, ""},
 		{"unknown model without endpoints", `{"id":"new"}`, ""},
@@ -79,6 +83,43 @@ func TestResolveAccountEndpoint(t *testing.T) {
 				t.Fatal("expired catalog produced a route")
 			}
 		})
+	}
+}
+
+func TestDecisionsKeepFusionRoutesSeparate(t *testing.T) {
+	for _, id := range []string{"", "auto", "fusion-standard", "copilot/fusion-high", "fusion-max"} {
+		model := Model{ID: id, Endpoints: []string{Decisions}}
+		if model.allowsDecisions() || NewCatalog([]Model{model}, time.Now()).AdvertisesDecisions(id) {
+			t.Fatalf("reserved model %q advertised Decisions", id)
+		}
+	}
+
+	hidden := Model{ID: "gpt-6-luna-decisions", Endpoints: []string{Decisions}, Picker: new(false)}
+	hidden.Capabilities.Type = "decisions"
+	decisionOnly := Model{ID: "unlisted-decisions", Endpoints: []string{Decisions}}
+	for _, model := range []Model{hidden, decisionOnly} {
+		if route, ok := NewCatalog([]Model{model}, time.Now()).fusionRoute(model.ID); ok {
+			t.Errorf("Decisions-only model selected for Fusion: %+v", route)
+		}
+	}
+
+	mixed := Model{ID: "gpt-6-luna", Endpoints: []string{Decisions, Responses}}
+	mixedCatalog := NewCatalog([]Model{mixed}, time.Now())
+	if route, ok := mixedCatalog.fusionRoute(mixed.ID); !ok || route.Endpoint != Responses {
+		t.Errorf("Fusion route = %+v, %v; want Responses", route, ok)
+	}
+	if route, ok := mixed.AutoRoute(nil); !ok || route.Endpoint != Responses {
+		t.Errorf("Auto route = %+v, %v; want Responses", route, ok)
+	}
+	if route, ok := mixedCatalog.Route(mixed.ID); !ok || route.Endpoint != Decisions {
+		t.Errorf("Fixed model route = %+v, %v; want Decisions", route, ok)
+	}
+
+	fallback := Model{ID: "fallback-chat", Endpoints: []string{Chat}}
+	catalog := NewCatalog([]Model{hidden, fallback}, time.Now())
+	selection, err := catalog.fusionFallback(HydraFusion)
+	if err != nil || selection.Route.Info == nil || selection.Route.Info.ID != fallback.ID {
+		t.Fatalf("Fusion fallback = %+v, %v; want %s", selection.Route, err, fallback.ID)
 	}
 }
 

@@ -248,3 +248,160 @@ func TestCreditsCandidatesDoNotSwitchFromAttemptedCredential(t *testing.T) {
 		})
 	}
 }
+
+func TestFindAllAntigravityCreditsCandidateAuths_PrioritizesSessionAffinityBinding(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	const authA, authZ = "aa-affinity-credits", "zz-affinity-credits"
+
+	reg := registry.GetGlobalRegistry()
+	for _, id := range []string{authA, authZ} {
+		reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() {
+			reg.UnregisterClient(id)
+			SetAntigravityCreditsHint(id, AntigravityCreditsHint{})
+		})
+	}
+
+	newManagerWithBoundSession := func(t *testing.T, rebindOn string, sessionID string) (*Manager, cliproxyexecutor.Options) {
+		t.Helper()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			TTL:      time.Hour,
+			RebindOn: rebindOn,
+		})
+		t.Cleanup(selector.Stop)
+
+		a := &Auth{ID: authA, Provider: "antigravity", Status: StatusActive}
+		z := &Auth{ID: authZ, Provider: "antigravity", Status: StatusActive}
+		opts := cliproxyexecutor.Options{
+			Headers: http.Header{"X-Session-Id": {sessionID}},
+		}
+		picked, errPick := selector.Pick(t.Context(), "antigravity", model, opts, []*Auth{z})
+		if errPick != nil || picked == nil || picked.ID != authZ {
+			t.Fatalf("seed Pick() = (%v, %v), want %s", picked, errPick, authZ)
+		}
+
+		m := &Manager{
+			auths: map[string]*Auth{
+				authA: a,
+				authZ: z,
+			},
+			executors: map[string]ProviderExecutor{
+				"antigravity": schedulerTestExecutor{},
+			},
+			selector: selector,
+		}
+		return m, opts
+	}
+
+	candidateIDs := func(candidates []creditsCandidateEntry) []string {
+		ids := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			ids = append(ids, c.auth.ID)
+		}
+		return ids
+	}
+
+	t.Run("default_rebind_prioritizes_bound_auth_in_known_bucket", func(t *testing.T) {
+		now := time.Now()
+		SetAntigravityCreditsHint(authA, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: now})
+		SetAntigravityCreditsHint(authZ, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: now})
+
+		m, opts := newManagerWithBoundSession(t, "", "credits-affinity-known")
+		candidates, errCandidates := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+		if errCandidates != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths() error = %v", errCandidates)
+		}
+		got := candidateIDs(candidates)
+		if len(got) != 2 || got[0] != authZ || got[1] != authA {
+			t.Fatalf("known candidates = %v, want [%s %s]", got, authZ, authA)
+		}
+	})
+
+	t.Run("default_rebind_prioritizes_bound_auth_in_unknown_bucket", func(t *testing.T) {
+		SetAntigravityCreditsHint(authA, AntigravityCreditsHint{})
+		SetAntigravityCreditsHint(authZ, AntigravityCreditsHint{})
+
+		m, opts := newManagerWithBoundSession(t, "", "credits-affinity-unknown")
+		candidates, errCandidates := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+		if errCandidates != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths() error = %v", errCandidates)
+		}
+		got := candidateIDs(candidates)
+		if len(got) != 2 || got[0] != authZ || got[1] != authA {
+			t.Fatalf("unknown candidates = %v, want [%s %s]", got, authZ, authA)
+		}
+	})
+
+	t.Run("default_rebind_prioritizes_unknown_bound_auth_over_known_other", func(t *testing.T) {
+		now := time.Now()
+		SetAntigravityCreditsHint(authA, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: now})
+		SetAntigravityCreditsHint(authZ, AntigravityCreditsHint{})
+
+		m, opts := newManagerWithBoundSession(t, "", "credits-affinity-mixed")
+		candidates, errCandidates := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+		if errCandidates != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(bound mixed) error = %v", errCandidates)
+		}
+		got := candidateIDs(candidates)
+		if len(got) != 2 || got[0] != authZ || got[1] != authA {
+			t.Fatalf("bound mixed candidates = %v, want [%s %s]", got, authZ, authA)
+		}
+
+		unboundOpts := cliproxyexecutor.Options{
+			Headers: http.Header{"X-Session-Id": {"credits-affinity-unbound"}},
+		}
+		unboundCandidates, errUnbound := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, unboundOpts)
+		if errUnbound != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(unbound mixed) error = %v", errUnbound)
+		}
+		gotUnbound := candidateIDs(unboundCandidates)
+		if len(gotUnbound) != 2 || gotUnbound[0] != authA || gotUnbound[1] != authZ {
+			t.Fatalf("unbound mixed candidates = %v, want [%s %s]", gotUnbound, authA, authZ)
+		}
+	})
+
+	t.Run("default_rebind_allows_failover_when_bound_auth_lacks_credits", func(t *testing.T) {
+		now := time.Now()
+		SetAntigravityCreditsHint(authA, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: now})
+		SetAntigravityCreditsHint(authZ, AntigravityCreditsHint{Known: true, Available: false, UpdatedAt: now})
+
+		m, opts := newManagerWithBoundSession(t, "", "credits-affinity-failover")
+		candidates, errCandidates := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+		if errCandidates != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths() error = %v", errCandidates)
+		}
+		got := candidateIDs(candidates)
+		if len(got) != 1 || got[0] != authA {
+			t.Fatalf("failover candidates = %v, want [%s]", got, authA)
+		}
+	})
+
+	t.Run("rebind_never_keeps_strict_pin_and_conflict_rejection", func(t *testing.T) {
+		now := time.Now()
+		SetAntigravityCreditsHint(authA, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: now})
+		SetAntigravityCreditsHint(authZ, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: now})
+
+		m, opts := newManagerWithBoundSession(t, "never", "credits-affinity-never")
+		candidates, errCandidates := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+		if errCandidates != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(never) error = %v", errCandidates)
+		}
+		got := candidateIDs(candidates)
+		if len(got) != 1 || got[0] != authZ {
+			t.Fatalf("never candidates = %v, want [%s]", got, authZ)
+		}
+
+		conflictOpts := cliproxyexecutor.Options{
+			Headers:  opts.Headers,
+			Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: authA},
+		}
+		conflictCandidates, errConflict := m.findAllAntigravityCreditsCandidateAuths(context.Background(), model, conflictOpts)
+		if errConflict != nil {
+			t.Fatalf("findAllAntigravityCreditsCandidateAuths(never conflict) error = %v", errConflict)
+		}
+		if len(conflictCandidates) != 0 {
+			t.Fatalf("never conflict candidates = %v, want empty", candidateIDs(conflictCandidates))
+		}
+	})
+}

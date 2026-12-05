@@ -222,6 +222,14 @@ func TestSession_Cleanup_DeliversErrorFrameWhenBufferFull(t *testing.T) {
 	if len(msgs) == 0 {
 		t.Fatalf("expected messages on cleanup, got 0")
 	}
+	if len(msgs) != pendingChannelBuffer+1 {
+		t.Fatalf("expected all %d buffered chunks plus 1 error message, got %d", pendingChannelBuffer, len(msgs))
+	}
+	for i := 0; i < pendingChannelBuffer; i++ {
+		if msgs[i].Type != MessageTypeStreamChunk || msgs[i].Payload["seq"] != i {
+			t.Fatalf("chunk %d corrupted or evicted: got type=%s seq=%v", i, msgs[i].Type, msgs[i].Payload["seq"])
+		}
+	}
 	lastMsg := msgs[len(msgs)-1]
 	if lastMsg.Type != MessageTypeError {
 		t.Fatalf("expected last message to be MessageTypeError, got %s", lastMsg.Type)

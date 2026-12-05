@@ -20,6 +20,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -1424,10 +1425,10 @@ func TestServiceHeartbeatFailoverDoesNotDrainBlockingScope(t *testing.T) {
 
 	select {
 	case <-firstAck:
-	case <-time.After(time.Second):
+	case <-time.After(homeLifecycleTestTimeout):
 		t.Fatal("first subscription was not acknowledged")
 	}
-	registry := waitForServiceRegistry(t, service, time.Second)
+	registry := waitForServiceRegistry(t, service, homeLifecycleTestTimeout)
 	pending, errBegin := registry.BeginDispatch()
 	if errBegin != nil {
 		t.Fatal(errBegin)
@@ -1445,18 +1446,17 @@ func TestServiceHeartbeatFailoverDoesNotDrainBlockingScope(t *testing.T) {
 	}); errBind != nil {
 		t.Fatal(errBind)
 	}
+	t.Cleanup(func() {
+		close(release)
+		scope.End("test cleanup")
+	})
 
 	close(loseFirst)
 	select {
 	case <-started:
 		t.Fatal("heartbeat failover started draining the blocking scope")
-	case <-time.After(50 * time.Millisecond):
-	}
-	// The lost subscription reconnects after the retry backoff, up to
-	// homeSubscriberRetryInitial with jitter, on top of the heartbeat timeout.
-	select {
 	case <-secondSubscribe:
-	case <-time.After(3 * homeSubscriberRetryInitial):
+	case <-time.After(homeLifecycleTestTimeout):
 		t.Fatal("new subscription did not start while the old scope remained active")
 	}
 	service.homeMu.Lock()
@@ -1466,17 +1466,16 @@ func TestServiceHeartbeatFailoverDoesNotDrainBlockingScope(t *testing.T) {
 		t.Fatal("registry was exposed before the replacement ACK")
 	}
 	close(allowSecondAck)
-	if nextRegistry := waitForServiceRegistry(t, service, time.Second); nextRegistry != registry {
+	if nextRegistry := waitForServiceRegistry(t, service, homeLifecycleTestTimeout); nextRegistry != registry {
 		t.Fatal("heartbeat failover replaced the registry containing the active scope")
 	}
 	select {
+	case <-started:
+		t.Fatal("heartbeat failover started draining the blocking scope")
 	case <-serviceCtx.Done():
 		t.Fatal("heartbeat failover canceled the service run")
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
-
-	close(release)
-	scope.End("test cleanup")
 }
 
 func TestServiceShutdownDrainsDetachedRegistryDuringRetry(t *testing.T) {
@@ -3015,6 +3014,181 @@ func TestServiceApplyConfigRuntimeSessionAffinityRebindOnChangeRecreatesSelector
 	}
 	if manager.Selector() == neverSelector {
 		t.Fatal("changing SessionAffinityRebindOn from never to any should recreate selector")
+	}
+}
+
+type rebindModelsTestExecutor struct {
+	provider string
+	execute  func(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+}
+
+func (e rebindModelsTestExecutor) Identifier() string { return e.provider }
+func (e rebindModelsTestExecutor) Execute(ctx context.Context, auth *coreauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return e.execute(ctx, auth, req, opts)
+}
+func (e rebindModelsTestExecutor) ExecuteStream(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+func (e rebindModelsTestExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	return auth, nil
+}
+func (e rebindModelsTestExecutor) CountTokens(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e rebindModelsTestExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestServiceApplyConfigRuntimeSessionAffinityRebindOnModelsUpdatesInPlaceAndPreservesBindings(t *testing.T) {
+	ctx := context.Background()
+	provider := "svc-rebind-models-reload"
+	fableModel := "claude-fable-5-2"
+	sonnetModel := "claude-sonnet-5-5"
+	authAID := provider + "-a"
+	authBID := provider + "-b"
+
+	var failAuthA bool
+	calls := make(map[string]int)
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	testExec := rebindModelsTestExecutor{
+		provider: provider,
+		execute: func(_ context.Context, auth *coreauth.Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			calls[auth.ID]++
+			if auth.ID == authAID && failAuthA {
+				return cliproxyexecutor.Response{}, &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+			}
+			return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+		},
+	}
+	manager.RegisterExecutor(testExec)
+	for _, auth := range []*coreauth.Auth{
+		{ID: authAID, Provider: provider, Status: coreauth.StatusActive, Attributes: map[string]string{"priority": "1"}},
+		{ID: authBID, Provider: provider, Status: coreauth.StatusActive, Attributes: map[string]string{"priority": "0"}},
+	} {
+		if _, errRegister := manager.Register(coreauth.WithSkipPersist(ctx), auth); errRegister != nil {
+			t.Fatalf("Register(%s): %v", auth.ID, errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{
+			{ID: fableModel},
+			{ID: sonnetModel},
+		})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	}
+
+	service := &Service{cfg: &config.Config{}, coreManager: manager}
+	applyRuntime := func(routing internalconfig.RoutingConfig, label string) {
+		t.Helper()
+		commit := service.commitConfigUpdate(&config.Config{
+			QuotaExceeded: internalconfig.QuotaExceeded{SwitchProject: true},
+			Routing:       routing,
+		})
+		if !service.applyConfigRuntime(ctx, commit, false) {
+			t.Fatalf("%s config runtime apply failed", label)
+		}
+		manager.RegisterExecutor(testExec)
+	}
+
+	applyRuntime(internalconfig.RoutingConfig{
+		Strategy:                      "round-robin",
+		SessionAffinity:               true,
+		SessionAffinityTTL:            "1h",
+		SessionAffinityRebindOn:       "any",
+		SessionAffinityRebindOnModels: []string{fableModel},
+	}, "initial")
+	initialSelector := manager.Selector()
+
+	// Bind fable session to authA, then put authA into 429 cooldown for fable.
+	fableOpts := cliproxyexecutor.Options{Headers: http.Header{"Session-Id": []string{"reload-fable-session"}}}
+	resp, errExec := manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: fableModel}, fableOpts)
+	if errExec != nil || string(resp.Payload) != authAID {
+		t.Fatalf("cold fable Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authAID)
+	}
+	failAuthA = true
+	calls[authAID] = 0
+	calls[authBID] = 0
+	if _, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: fableModel}, fableOpts); errExec == nil {
+		t.Fatal("fable Execute on 429 succeeded, want 429 error")
+	}
+	if calls[authBID] != 0 {
+		t.Fatalf("authB calls before reload = %d, want 0", calls[authBID])
+	}
+
+	// Equivalent reload preserves selector and active binding.
+	applyRuntime(internalconfig.RoutingConfig{
+		Strategy:                      "round-robin",
+		SessionAffinity:               true,
+		SessionAffinityTTL:            "1h",
+		SessionAffinityRebindOn:       "any",
+		SessionAffinityRebindOnModels: []string{" Claude-Fable-5-2(high) ", fableModel, ""},
+	}, "equivalent")
+	if manager.Selector() != initialSelector {
+		t.Fatal("equivalent SessionAffinityRebindOnModels should preserve selector")
+	}
+
+	// Adding sonnet to the list updates the selector in-place without wiping fable's active binding.
+	applyRuntime(internalconfig.RoutingConfig{
+		Strategy:                      "round-robin",
+		SessionAffinity:               true,
+		SessionAffinityTTL:            "1h",
+		SessionAffinityRebindOn:       "any",
+		SessionAffinityRebindOnModels: []string{fableModel, sonnetModel},
+	}, "changed")
+	if manager.Selector() != initialSelector {
+		t.Fatal("updating only SessionAffinityRebindOnModels should update selector in-place and preserve bindings")
+	}
+
+	// Fable's existing binding to cooled authA must still refuse failover to authB.
+	if _, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: fableModel}, fableOpts); errExec == nil {
+		t.Fatal("fable Execute after reload succeeded, want preserved binding 429 error")
+	}
+	if calls[authBID] != 0 {
+		t.Fatalf("authB calls after reload = %d, want 0 (binding must survive list update)", calls[authBID])
+	}
+
+	// Newly added sonnet model immediately enforces never policy.
+	failAuthA = false
+	sonnetOpts := cliproxyexecutor.Options{Headers: http.Header{"Session-Id": []string{"reload-sonnet-session"}}}
+	resp, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: sonnetModel}, sonnetOpts)
+	if errExec != nil || string(resp.Payload) != authAID {
+		t.Fatalf("cold sonnet Execute = %q (err=%v), want %q", string(resp.Payload), errExec, authAID)
+	}
+	failAuthA = true
+	if _, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: sonnetModel}, sonnetOpts); errExec == nil {
+		t.Fatal("sonnet Execute on 429 after adding to list succeeded, want 429 error")
+	}
+	if calls[authBID] != 0 {
+		t.Fatalf("authB calls for newly added sonnet = %d, want 0", calls[authBID])
+	}
+
+	// Clearing the list updates policy in-place so cooled fable session now fails over to authB.
+	applyRuntime(internalconfig.RoutingConfig{
+		Strategy:                "round-robin",
+		SessionAffinity:         true,
+		SessionAffinityTTL:      "1h",
+		SessionAffinityRebindOn: "any",
+	}, "cleared")
+	if manager.Selector() != initialSelector {
+		t.Fatal("clearing SessionAffinityRebindOnModels should update selector in-place")
+	}
+	resp, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: fableModel}, fableOpts)
+	if errExec != nil || string(resp.Payload) != authBID {
+		t.Fatalf("fable Execute after clearing list = %q (err=%v), want failover to %q", string(resp.Payload), errExec, authBID)
+	}
+
+	applyRuntime(internalconfig.RoutingConfig{
+		Strategy:        "round-robin",
+		SessionAffinity: false,
+	}, "disabled initial")
+	disabledSelector := manager.Selector()
+
+	applyRuntime(internalconfig.RoutingConfig{
+		Strategy:                      "round-robin",
+		SessionAffinity:               false,
+		SessionAffinityRebindOnModels: []string{fableModel},
+	}, "disabled with models")
+	if manager.Selector() != disabledSelector {
+		t.Fatal("changing SessionAffinityRebindOnModels while SessionAffinity is false should preserve selector")
 	}
 }
 

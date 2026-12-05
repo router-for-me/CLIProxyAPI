@@ -98,6 +98,26 @@ func TestCopilotGeminiResponsesToolResults(t *testing.T) {
 	}
 }
 
+func TestCopilotGeminiResponsesServiceTierKeepsCodexUltrafastOffWire(t *testing.T) {
+	for _, tc := range []struct {
+		body, wantTier string
+		wantExists     bool
+	}{
+		{`{"service_tier":"ultrafast","contents":[]}`, "", false},
+		{`{"service_tier":"fast","contents":[]}`, "priority", true},
+		{`{"service_tier":"priority","contents":[]}`, "priority", true},
+		{`{"service_tier":"default","contents":[]}`, "", false},
+	} {
+		wire, errConvert := convertCopilotGeminiRequestToResponses("gpt-5.1-codex", []byte(tc.body), false)
+		if errConvert != nil {
+			t.Fatalf("convertCopilotGeminiRequestToResponses(%s) error = %v", tc.body, errConvert)
+		}
+		tier := ojson.GetBytesNoCopy(wire, "service_tier")
+		if tier.Exists() != tc.wantExists || tier.String() != tc.wantTier {
+			t.Errorf("%s: service_tier = %s (exists %v), want %q (exists %v); wire=%s", tc.body, tier.Raw, tier.Exists(), tc.wantTier, tc.wantExists, wire)
+		}
+	}
+}
 func TestCopilotGeminiResponsesExplicitEffort(t *testing.T) {
 	for _, tc := range []struct{ body, effort string }{
 		{`{}`, ""},

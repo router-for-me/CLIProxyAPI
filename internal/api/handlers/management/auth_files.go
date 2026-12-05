@@ -3,6 +3,7 @@ package management
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
@@ -383,6 +385,7 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 // List auth files from disk when the auth manager is unavailable.
 func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagination) {
 	observedAt := time.Now().UTC()
+	isV8 := c.GetBool(ConfigV8ContextKey)
 	nameFilter := strings.TrimSpace(c.Query("name"))
 	authIndexFilter := strings.TrimSpace(c.Query("auth_index"))
 	entries, err := os.ReadDir(h.cfg.AuthDir)
@@ -423,8 +426,8 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
-			var fieldBuf [7]ojson.Result
-			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets")
+			var fieldBuf [9]ojson.Result
+			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier")
 			typeValue := strings.Clone(fields[0].String())
 			emailValue := strings.Clone(fields[1].String())
 			fileData["type"] = typeValue
@@ -475,6 +478,19 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 			}
 			if requestRetry, okRetry := authFileRequestRetryFromJSON(data); okRetry {
 				fileData["request_retry"] = requestRetry
+			}
+			// Expose optional Claude plan metadata on the maintained v8 surface only.
+			if isV8 && strings.EqualFold(strings.TrimSpace(typeValue), "claude") {
+				if orgType := fields[7]; orgType.Exists() && orgType.Type == ojson.String {
+					if trimmed := strings.TrimSpace(orgType.String()); trimmed != "" {
+						fileData["organization_type"] = strings.Clone(trimmed)
+					}
+				}
+				if rateLimitTier := fields[8]; rateLimitTier.Exists() && rateLimitTier.Type == ojson.String {
+					if trimmed := strings.TrimSpace(rateLimitTier.String()); trimmed != "" {
+						fileData["rate_limit_tier"] = strings.Clone(trimmed)
+					}
+				}
 			}
 		}
 
@@ -815,6 +831,16 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if oauthProvider := authOAuthProvider(auth); oauthProvider != "" {
 			entry["oauth_provider"] = oauthProvider
 		}
+		// Optional Claude OAuth plan tier metadata captured from Anthropic's profile response.
+		// Only exposed on the maintained v8 surface; the deprecated v0 shape stays frozen.
+		if orgType, rateLimitTier := authClaudePlanMetadata(auth); orgType != "" || rateLimitTier != "" {
+			if orgType != "" {
+				entry["organization_type"] = orgType
+			}
+			if rateLimitTier != "" {
+				entry["rate_limit_tier"] = rateLimitTier
+			}
+		}
 		nowUTC := time.Now().UTC()
 		if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.Unix() > 0 {
 			entry["access_token_expires_at"] = exp.UTC().Format(time.RFC3339)
@@ -823,6 +849,10 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			entry["next_refresh_after"] = auth.NextRefreshAfter.UTC().Format(time.RFC3339)
 		}
 		entry["requires_sign_in"] = auth.RequiresSignIn
+		claudeAccountOnHoldDisabled := coreauth.HasClaudeAccountOnHoldDisabled(auth)
+		if statusMessage == "" && claudeAccountOnHoldDisabled {
+			statusMessage = coreauth.ClaudeAccountOnHoldErrorCode
+		}
 		if statusMessage != "" {
 			entry["status_message"] = coreauth.SanitizeRenewalMessage(statusMessage)
 		}
@@ -847,6 +877,12 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 				"code":        auth.RefreshError.Code,
 				"message":     auth.RefreshError.Message,
 				"http_status": auth.RefreshError.HTTPStatus,
+			}
+		} else if claudeAccountOnHoldDisabled {
+			entry["refresh_error"] = gin.H{
+				"code":        coreauth.ClaudeAccountOnHoldErrorCode,
+				"message":     coreauth.ClaudeAccountOnHoldErrorCode,
+				"http_status": http.StatusBadRequest,
 			}
 		}
 		if auth.RequiresSignIn {
@@ -1001,6 +1037,34 @@ func authProjectID(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+func authClaudePlanMetadata(auth *coreauth.Auth) (string, string) {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return "", ""
+	}
+	orgType := strings.TrimSpace(claude.ReadMetadataString(&auth.Metadata, "organization_type"))
+	if orgType == "" {
+		orgType = strings.TrimSpace(authAttribute(auth, "organization_type"))
+	}
+	rateLimitTier := strings.TrimSpace(claude.ReadMetadataString(&auth.Metadata, "rate_limit_tier"))
+	if rateLimitTier == "" {
+		rateLimitTier = strings.TrimSpace(authAttribute(auth, "rate_limit_tier"))
+	}
+	// Only fall back to ClaudeTokenStorage when Metadata is nil; when Metadata is
+	// present, missing keys indicate upstream omitted them and must not resurrect
+	// stale plan fields from an older storage snapshot.
+	if auth.Metadata == nil {
+		if storage, ok := auth.Storage.(*claude.ClaudeTokenStorage); ok && storage != nil {
+			if orgType == "" {
+				orgType = strings.TrimSpace(storage.OrganizationType)
+			}
+			if rateLimitTier == "" {
+				rateLimitTier = strings.TrimSpace(storage.RateLimitTier)
+			}
+		}
+	}
+	return orgType, rateLimitTier
 }
 
 func authOAuthProvider(auth *coreauth.Auth) string {

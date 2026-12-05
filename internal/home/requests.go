@@ -7,6 +7,7 @@ import (
 
 // SchedulerContext contains only transport-safe request identity, never policy overrides.
 type SchedulerContext struct {
+	EntryProtocol      string `json:"entry_protocol,omitempty"`
 	Stream             bool   `json:"stream,omitempty"`
 	RequestID          string `json:"request_id,omitempty"`
 	TraceID            string `json:"trace_id,omitempty"`
