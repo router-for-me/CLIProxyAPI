@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: router-for-me/CLIProxyAPI
+
 // Package util provides utility functions used across the CLIProxyAPI application.
 // These functions handle common tasks such as determining AI service providers
 // from model names and managing HTTP proxies.
@@ -86,6 +89,8 @@ func GetProviderName(modelName string) []string {
 //
 // Returns:
 //   - string: The resolved model name, or the original if not "auto" or resolution fails
+//
+// ResolveAutoModel is the registry-based fallback; ResolveAutoModelWithConfig delegates here when no OpenAI-compatibility alias applies.
 func ResolveAutoModel(modelName string) string {
 	if modelName != "auto" {
 		return modelName
@@ -100,6 +105,28 @@ func ResolveAutoModel(modelName string) string {
 
 	log.Infof("Resolved 'auto' model to: %s", firstModel)
 	return firstModel
+}
+
+// AuthConfigProvider exposes the runtime config snapshot needed for config-aware
+// resolution. It is declared here so internal/util does not import sdk/cliproxy/auth.
+type AuthConfigProvider interface {
+	ConfigSnapshot() *config.Config
+}
+
+// ResolveAutoModelWithConfig resolves the "auto" model name with awareness of
+// configured OpenAI-compatibility aliases. When an "auto" alias is configured the
+// alias is preserved so the decision tier receives it instead of a registry pick.
+func ResolveAutoModelWithConfig(modelName string, provider AuthConfigProvider) string {
+	if modelName != "auto" {
+		return modelName
+	}
+	if provider != nil {
+		if cfg := provider.ConfigSnapshot(); cfg != nil && IsOpenAICompatibilityAlias("auto", cfg) {
+			log.Info("Resolved 'auto' via compat-alias guard -> auto")
+			return "auto"
+		}
+	}
+	return ResolveAutoModel(modelName)
 }
 
 // IsOpenAICompatibilityAlias checks if the given model name is an alias

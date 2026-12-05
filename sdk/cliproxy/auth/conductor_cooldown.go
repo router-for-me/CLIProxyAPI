@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: router-for-me/CLIProxyAPI
+
 package auth
 
 import (
@@ -152,6 +155,12 @@ func (m *Manager) SetConfig(cfg *internalconfig.Config) {
 	if m.setConfigSnapshotLocked(cfg) {
 		m.persistCooldownStatesLocked(context.Background())
 	}
+}
+
+// ConfigSnapshot returns the current runtime config snapshot. It is nil-safe and
+// reuses the private atomic reader, so it never duplicates the atomic load.
+func (m *Manager) ConfigSnapshot() *internalconfig.Config {
+	return m.runtimeConfigSnapshot()
 }
 
 // SetConfigSnapshot updates only in-memory configuration state. It reports whether

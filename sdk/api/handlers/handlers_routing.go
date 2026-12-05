@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: router-for-me/CLIProxyAPI
+
 package handlers
 
 import (
@@ -222,7 +225,7 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 		if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
 			resolvedModelName = modelName
 		} else {
-			resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+			resolvedBase := util.ResolveAutoModelWithConfig(initialSuffix.ModelName, h.AuthConfigProvider())
 			if initialSuffix.HasSuffix {
 				resolvedModelName = fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
 			} else {
@@ -233,7 +236,7 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 		if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
 			resolvedModelName = modelName
 		} else {
-			resolvedModelName = util.ResolveAutoModel(modelName)
+			resolvedModelName = util.ResolveAutoModelWithConfig(modelName, h.AuthConfigProvider())
 		}
 	}
 
