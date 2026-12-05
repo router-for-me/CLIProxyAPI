@@ -2053,7 +2053,33 @@ type DataPlaneRoute struct {
 	// When empty, core falls back to deriving it from Path by stripping a leading "/v1".
 	UpstreamPath string `json:"upstream_path,omitempty"`
 	// Handler processes matching data-plane requests.
-	Handler DataPlaneHandler
+	Handler DataPlaneHandler `json:"-"`
+}
+
+// dataPlaneRouteWire is the JSON form of DataPlaneRoute. Both the snake_case and
+// the Go-style spelling of UpstreamPath are accepted: the registration payload
+// is hand-written by plugin authors, and a silently dropped target would make
+// the route forward to the wrong endpoint.
+type dataPlaneRouteWire struct {
+	Method         string `json:"Method"`
+	Path           string `json:"Path"`
+	UpstreamPath   string `json:"upstream_path"`
+	UpstreamPathGo string `json:"UpstreamPath"`
+}
+
+// UnmarshalJSON decodes a route declaration, accepting both UpstreamPath spellings.
+func (r *DataPlaneRoute) UnmarshalJSON(data []byte) error {
+	var wire dataPlaneRouteWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	r.Method = wire.Method
+	r.Path = wire.Path
+	r.UpstreamPath = wire.UpstreamPath
+	if r.UpstreamPath == "" {
+		r.UpstreamPath = wire.UpstreamPathGo
+	}
+	return nil
 }
 
 // DataPlaneHandler handles one plugin-owned public data-plane route.
