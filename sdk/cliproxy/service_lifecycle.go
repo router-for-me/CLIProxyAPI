@@ -244,7 +244,75 @@ func (s *Service) Run(ctx context.Context) error {
 		log.Debug("service context cancelled, shutting down...")
 		return ctx.Err()
 	case errServer := <-s.serverErr:
+		if errServer == nil && s.server != nil && s.server.Draining() {
+			// Drain closed the listeners. Keep Home and usage delivery up until the
+			// drain owner cancels the context.
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		return errServer
+	}
+}
+
+// Drain prepares the service to stop without cutting off clients. It makes /healthz report
+// 503, waits delay for load balancers to withdraw this instance, stops accepting
+// connections, and waits up to timeout for in-flight requests and streams. It then waits
+// briefly for their usage records to reach Home. Cancel the Run context afterwards.
+// A zero timeout skips draining and makes the final stop immediate, even when
+// server.shutdown-timeout is set.
+func (s *Service) Drain(ctx context.Context, delay, timeout time.Duration) {
+	if s == nil || s.server == nil {
+		return
+	}
+	if timeout <= 0 {
+		s.server.MarkDrained()
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	started := time.Now()
+	s.server.BeginDrain()
+	log.Infof("draining: /healthz reports 503; accepting requests for %s more", delay)
+	if !sleepContext(ctx, delay) {
+		return
+	}
+	if errDrain := s.server.Drain(ctx, timeout); errDrain != nil {
+		log.Warnf("draining: in-flight requests did not finish within %s: %v", timeout, errDrain)
+	}
+	waitUsageDelivered(ctx, usageDeliveryWait)
+	log.Infof("draining: finished after %s", time.Since(started).Round(time.Millisecond))
+}
+
+// usageDeliveryWait bounds how long Drain waits for queued usage to reach Home.
+const usageDeliveryWait = 10 * time.Second
+
+func waitUsageDelivered(ctx context.Context, limit time.Duration) {
+	deadline := time.Now().Add(limit)
+	for usage.DefaultManager().Pending() > 0 || redisqueue.PendingUsageDeliveries() > 0 {
+		if time.Now().After(deadline) {
+			log.Warn("draining: usage records still queued; stopping anyway")
+			return
+		}
+		if !sleepContext(ctx, 50*time.Millisecond) {
+			return
+		}
+	}
+	// A subscriber may still be writing the last payload it read.
+	sleepContext(ctx, 500*time.Millisecond)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

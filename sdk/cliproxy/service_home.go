@@ -348,7 +348,7 @@ func (s *Service) startHomeUsageForwarder(ctx context.Context, client *home.Clie
 				continue
 			}
 
-			items := redisqueue.PopOldest(64)
+			items := redisqueue.PopOldestForDelivery(64)
 			if len(items) == 0 {
 				if !sleep(500 * time.Millisecond) {
 					return
@@ -361,11 +361,13 @@ func (s *Service) startHomeUsageForwarder(ctx context.Context, client *home.Clie
 					for j := i; j < len(items); j++ {
 						redisqueue.Enqueue(items[j])
 					}
+					redisqueue.DeliveryDone(len(items) - i)
 					if !sleep(time.Second) {
 						return
 					}
 					break
 				}
+				redisqueue.DeliveryDone(1)
 			}
 		}
 	}()

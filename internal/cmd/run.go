@@ -6,7 +6,9 @@ package cmd
 import (
 	"context"
 	"errors"
+	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,10 +48,14 @@ func StartServiceWithPluginHost(cfg *config.Config, configPath string, localPass
 	ctxSignal, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	runCtx := ctxSignal
+	// The run context is cancelled only after draining, because cancelling it tears down
+	// the Home connection and usage delivery that in-flight requests still need.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	runCtx := baseCtx
 	if localPassword != "" {
 		var keepAliveCancel context.CancelFunc
-		runCtx, keepAliveCancel = context.WithCancel(ctxSignal)
+		runCtx, keepAliveCancel = context.WithCancel(baseCtx)
 		builder = builder.WithServerOptions(api.WithKeepAliveEndpoint(10*time.Second, func() {
 			log.Warn("keep-alive endpoint idle for 10s, shutting down")
 			keepAliveCancel()
@@ -61,6 +67,19 @@ func StartServiceWithPluginHost(cfg *config.Config, configPath string, localPass
 		log.Errorf("failed to build proxy service: %v", err)
 		return err
 	}
+
+	go func() {
+		select {
+		case <-ctxSignal.Done():
+		case <-baseCtx.Done():
+			return
+		}
+		// Restore default signal handling: a second SIGINT or SIGTERM exits immediately.
+		cancel()
+		delay, timeout := drainSettings(cfg)
+		service.Drain(context.Background(), delay, timeout)
+		cancelBase()
+	}()
 
 	err = service.Run(runCtx)
 	if err != nil && !errors.Is(err, context.Canceled) {
@@ -121,4 +140,35 @@ func WaitForCloudDeploy() {
 	// Block until shutdown signal is received
 	<-ctxSignal.Done()
 	log.Info("Cloud deploy mode: Shutdown signal received; exiting")
+}
+
+// drainSettings returns how long to keep serving after a stop signal before closing the
+// listener, and how long to wait for in-flight requests. CLIPROXY_DRAIN_DELAY and
+// CLIPROXY_DRAIN_TIMEOUT (Go durations such as "5s") override server.shutdown-timeout,
+// which a Home-managed worker does not read from a local file. A zero timeout keeps the
+// previous behaviour of stopping immediately.
+func drainSettings(cfg *config.Config) (delay, timeout time.Duration) {
+	if cfg != nil && cfg.ShutdownTimeoutSeconds > 0 {
+		timeout = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
+	}
+	if value, ok := durationEnv("CLIPROXY_DRAIN_TIMEOUT"); ok {
+		timeout = value
+	}
+	if value, ok := durationEnv("CLIPROXY_DRAIN_DELAY"); ok {
+		delay = value
+	}
+	return delay, timeout
+}
+
+func durationEnv(name string) (time.Duration, bool) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false
+	}
+	value, errParse := time.ParseDuration(raw)
+	if errParse != nil || value < 0 {
+		log.Warnf("ignoring %s=%q: want a non-negative duration such as 30s", name, raw)
+		return 0, false
+	}
+	return value, true
 }

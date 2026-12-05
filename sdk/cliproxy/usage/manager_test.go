@@ -256,3 +256,40 @@ func TestManagerReleasesConsumedQueueItemReferencesWhenIdle(t *testing.T) {
 		t.Fatalf("consumed record ResponseHeaders backing value is still retained while manager is idle")
 	}
 }
+
+type blockingUsagePlugin struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingUsagePlugin) HandleUsage(_ context.Context, _ Record) {
+	p.started <- struct{}{}
+	<-p.release
+}
+
+func TestManagerPendingCountsRecordBeingDispatched(t *testing.T) {
+	mgr := NewManager(10)
+	t.Cleanup(mgr.Stop)
+
+	plugin := &blockingUsagePlugin{started: make(chan struct{}, 1), release: make(chan struct{})}
+	mgr.Register(plugin)
+	mgr.Publish(context.Background(), Record{Provider: "openai", Model: "gpt-5.4"})
+
+	select {
+	case <-plugin.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for usage record dispatch")
+	}
+	// The record left the queue, but a plugin has not finished with it.
+	if pending := mgr.Pending(); pending != 1 {
+		t.Fatalf("Pending() = %d, want 1 while a plugin handles the record", pending)
+	}
+	close(plugin.release)
+	deadline := time.Now().Add(time.Second)
+	for mgr.Pending() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("Pending() = %d, want 0 after the plugin returned", mgr.Pending())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
