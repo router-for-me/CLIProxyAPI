@@ -103,12 +103,30 @@ server:
     #   exclude: []                     # Additional interface patterns to exclude
     # auth-required: true               # Advertise auth=1 (credentials required)
 
-  # Local persistent KV store settings (bbolt). Ignored when Home mode is enabled.
+  # Local persistent KV store settings (bbolt) and global cache retention defaults.
+  # Local bbolt settings (disabled/path/sync-mode/sync-interval/ttl-refresh-threshold)
+  # are ignored when Home mode is enabled.
   kv-store:
     # Disable local bbolt KV persistence and fall back to in-memory maps (default: false).
     disabled: false
     # File path for the bbolt database (default: "<auth-dir>/kv.db" when empty).
     path: ""
+    # Global TTL for cached thought signatures and Antigravity thought-signature ownership leases
+    # (Go duration string with whole-second precision, minimum "1s", e.g. "24h", "168h", "720h"; default: "168h").
+    # Applies to both persistent KV (local bbolt / Home KV) and in-memory fallback.
+    thought-signature-ttl: "168h"
+    # Disk synchronization mode for local bbolt writes (default: "sync"):
+    # - "sync": commit each write via its own fsync'd db.Update (strictest durability, highest fsync rate).
+    # - "batch": coalesce concurrent writes via fsync'd db.Batch (crash-safe durability, fewer fsyncs under concurrency).
+    # - "periodic": open bbolt with NoSync/NoFreelistSync, flush dirty writes via db.Sync every sync-interval
+    #   and on graceful shutdown (lowest fsync/CoW write amplification; abrupt host crash/power loss may require deleting kv.db).
+    sync-mode: "sync"
+    # Periodic db.Sync interval when sync-mode is "periodic" (Go duration string, minimum "100ms"; default: "5s").
+    sync-interval: "5s"
+    # Skip redundant sliding-TTL rewrites (KVExpire and same-value CAS lease renewals) in local bbolt while
+    # remaining TTL is at or above this fraction of the requested TTL.
+    # Range: 0 (default: disabled, refresh on every hit) or (0, 1) (e.g. 0.5 skips rewrites until < 50% TTL remains).
+    ttl-refresh-threshold: 0
 
 # Management API settings
 management:
@@ -232,6 +250,12 @@ routing:
   #     keep the binding and return the error (or retry the same credential) instead.
   # Ignored when routing.session-affinity is false.
   session-affinity-rebind-on: "any"
+  # Models that always use the "never" rebind policy regardless of session-affinity-rebind-on.
+  # Unlisted models keep the global session-affinity-rebind-on policy. Matching ignores case
+  # and thinking suffixes (e.g. "claude-fable-5-2(high)" matches "claude-fable-5-2").
+  # Empty by default. Ignored when routing.session-affinity is false.
+  # session-affinity-rebind-on-models:
+  #   - "claude-fable-5-2"
 
   # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
   force-model-prefix: false
@@ -576,6 +600,16 @@ upstream:
     # API-key overrides use api-keys.claude[].keys[].cloak.mode.
     disable-claude-cloak-mode: false
 
+    # Optional provider-wide defaults for cloaked Claude requests (inherited by OAuth credentials
+    # and cloaked API-key profiles; per-credential auth attributes and api-keys.claude[].keys[].cloak
+    # override these values). Defaults remain unchanged when omitted.
+    # cloak:
+    #   entrypoint: "cli"              # "cli" (default, interactive CLI) or "sdk-cli" (non-interactive claude -p / Agent SDK CLI;
+    #                                  # switches identity text, cc_entrypoint, User-Agent suffix, and cli-only betas together)
+    #   system-prompt-prefix: ""       # optional inline extra top-level system text (or JSON array of text blocks) inserted after billing & identity
+    #   system-prompt-prefix-file: ""  # optional file path loaded when system-prompt-prefix is empty
+    #   cache-ttl: ""                  # optional default prompt cache TTL for cloaked requests: "5m" or "1h" (empty keeps default: 1h on OAuth/CLI profiles)
+
     # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
     disable-cloaking-model-list: false
 
@@ -892,8 +926,9 @@ upstream:
 #                                          # "always": cloak every unconfirmed client; confirmed native Claude Code still passes through
 #                                          # "never" / "uncloak": never apply cloaking; on non-CLI API keys, also strip incoming Claude Code identity/billing attribution
 #             # This "cloak" block applies to this api-keys.claude key entry only. For Claude OAuth
-#             # credentials, set the same options in the auth/token JSON file via "cloak_mode" /
-#             # "cloak_strict_mode" / "cloak_sensitive_words" / "cloak_cache_user_id".
+#             # credentials, set shared defaults under upstream.claude.cloak (including system-prompt-prefix-file)
+#             # or per-credential options in the auth/token JSON file via "cloak_mode" / "cloak_strict_mode" /
+#             # "cloak_sensitive_words" / "cloak_cache_user_id" / "cloak_entrypoint" / "cloak_system_prompt_prefix" / "cloak_cache_ttl".
 #             # upstream.claude.disable-claude-cloak-mode is the shared default; this key can override it.
 #             strict-mode: false           # false (default): legacy-model whitelist uses a user system-reminder;
 #                                          # all other and future models use messages[].role=system
@@ -907,6 +942,10 @@ upstream:
 #               - pattern: '(?m)^You are omp[^\n]*\n?'
 #                 replacement: ""
 #             cache-user-id: true          # optional: default is false; set true to reuse cached user_id per API key instead of generating a random one each request
+#             entrypoint: "cli"            # optional: "cli" (default) or "sdk-cli" (switches identity text, cc_entrypoint, User-Agent suffix, and cli-only betas together)
+#             system-prompt-prefix: ""     # optional: extra top-level system text (or JSON array of text blocks) inserted after billing & identity
+#             system-prompt-prefix-file: "" # optional: file path loaded when system-prompt-prefix is empty
+#             cache-ttl: ""                # optional: default prompt cache TTL for cloaked requests ("5m" or "1h"; empty keeps default)
 #             # Every custom tool on a cloaked OAuth request automatically uses a caller-stable opaque mcp__<server>__<tool> alias.
 #
 #           # fingerprint-profile (optional, top-level on this api-keys.claude key entry; not a cloak sub-field):
@@ -1332,6 +1371,14 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+      # refresh-mode: proactive                 # lazy refreshes on demand instead of in the background
+      # refresh-lead: 5m                        # optional lead before token expiry
+      # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
+      # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames
+      # user-agent-platform: darwin/arm64       # host or an explicit Go OS/architecture pair
+      # strict-hub-envelope: false              # generate session-scoped Hub request IDs
+      # Set connection-pool.reuse-within-turn to true to reuse one connection across legs without cross-turn pooling.
+      # Set connection-pool.share-with-probes to true to share an enabled credential pool with discovery.
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 
@@ -1347,6 +1394,10 @@ oauth:
 
     # Devin provider behavior.
     # devin:
+    #   # When true, scope Devin daily/weekly usage quota cooldowns to the requested model rather
+    #   # than cooling down the entire credential across all sibling models (allows unmetered/free
+    #   # models to keep serving when metered quota is exhausted). Default: false.
+    #   model-level-cooling: false
     #   sensitive-words:             # optional: words to remove matching lines in system prompts
     #     - "API"
     #     - "proxy"

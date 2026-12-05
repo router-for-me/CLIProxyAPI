@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -178,7 +179,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
-	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || antigravityRefreshSettings(previousCfg) != antigravityRefreshSettings(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
@@ -287,29 +288,155 @@ func (m *Manager) cooldownDisabledForAuth(auth *Auth) bool {
 	return quotaCooldownDisabledForAuthWithConfig(auth, cfg)
 }
 
+func (m *Manager) devinModelLevelCoolingEnabled() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return cfg != nil && cfg.Devin.ModelLevelCooling
+}
+
+func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) {
+	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
+		return
+	}
+	reg := registry.GetGlobalRegistry()
+	supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
+	if len(supportedModels) == 0 {
+		return
+	}
+	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+	for _, sm := range supportedModels {
+		if sm == nil || strings.TrimSpace(sm.ID) == "" {
+			continue
+		}
+		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+	}
+	if len(projections) > 0 {
+		reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+	}
+}
+
+// rescopeDevinCredentialQuotaForModelCooling converts an active Devin
+// credential-wide quota cooldown into model-scoped cooldowns when
+// devin.model-level-cooling is enabled (issue #8682). Models whose own error
+// reported Devin daily/weekly quota exhaustion retain their model-level
+// cooldown; propagated sibling blocks reinstate any live independent shadow or
+// release immediately so unmetered models are not stuck behind a stale wrap.
+func rescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") {
+		return false
+	}
+	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
+		return false
+	}
+	if !auth.Quota.Exceeded || strings.TrimSpace(auth.Quota.Reason) != "credential_quota" || !auth.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	seedInitialForceCooldownDeadlines(auth)
+	if effectiveCredQuotaForceUntil(auth).After(now) {
+		return false
+	}
+	existing := auth.Clone()
+	applyCooldownFields(&auth.Quota, QuotaState{})
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
+		}
+		reason := strings.TrimSpace(state.Quota.Reason)
+		if state.Quota.Exceeded && (reason == "quota" || reason == "credential_quota") && state.Quota.NextRecoverAt.After(now) &&
+			isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
+			state.Quota.Reason = "quota"
+			state.credentialQuotaPropagated = false
+			if state.credentialQuotaShadow != nil && !isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+				state.credentialQuotaShadow = nil
+			}
+			state.UpdatedAt = now
+			continue
+		}
+		if !state.credentialQuotaPropagated && reason != "credential_quota" {
+			continue
+		}
+		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
+			preservedSeq := shadow.cooldownRecordedSeq
+			*state = *shadow.cloneShallow()
+			state.cooldownRecordedSeq = preservedSeq
+			state.credentialQuotaPropagated = false
+			state.credentialQuotaShadow = nil
+			state.UpdatedAt = now
+			continue
+		}
+		resetModelState(state, now)
+	}
+	independentForce := effectiveAuthForceUntil(existing)
+	auth.credQuotaForceUntil = time.Time{}
+	auth.forceCooldownSeeded = true
+	if independentForce.After(now) {
+		auth.forceCooldownUntil = independentForce
+		auth.Unavailable = true
+		auth.NextRetryAfter = independentForce
+		auth.Status = StatusError
+		if isForceCooldownError(existing.LastError) {
+			auth.LastError = cloneError(existing.LastError)
+			auth.StatusMessage = existing.StatusMessage
+		} else {
+			auth.LastError = nil
+			auth.StatusMessage = ErrorCodeForceCooldown
+		}
+	} else {
+		auth.forceCooldownUntil = time.Time{}
+		auth.Status = StatusActive
+		auth.StatusMessage = ""
+		auth.LastError = nil
+		auth.Unavailable = false
+		auth.NextRetryAfter = time.Time{}
+	}
+	if len(auth.ModelStates) > 0 {
+		updateAggregatedAvailability(auth, now)
+		if auth.Unavailable && auth.Status == StatusActive {
+			auth.Status = StatusError
+		}
+	} else if auth.credentialRetryAfter.After(now) {
+		auth.Unavailable = true
+		if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
+			auth.NextRetryAfter = auth.credentialRetryAfter
+		}
+		auth.Status = StatusError
+	}
+	auth.Generation++
+	auth.UpdatedAt = now
+	return true
+}
+
 func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 	if m == nil {
 		return false
 	}
 	now := time.Now()
 	snapshots := make([]*Auth, 0)
+	devinRescoped := make([]*Auth, 0)
 	m.mu.Lock()
 	for _, auth := range m.auths {
 		if auth == nil {
 			continue
 		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
-		if !isDisabled && !quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
-			continue
-		}
 		var cleared bool
+		var rescoped bool
 		if isDisabled {
 			cleared = clearCooldownStateForAuth(auth, now)
-		} else {
+		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
+		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
+			rescoped = rescopeDevinCredentialQuotaForModelCooling(auth, now)
+			cleared = rescoped
 		}
 		if cleared {
-			snapshots = append(snapshots, auth.Clone())
+			snap := auth.Clone()
+			snapshots = append(snapshots, snap)
+			if rescoped {
+				devinRescoped = append(devinRescoped, snap)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -318,6 +445,9 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 		for _, snapshot := range snapshots {
 			m.scheduler.upsertAuth(snapshot)
 		}
+	}
+	for _, snapshot := range devinRescoped {
+		m.applyAuthRegistryProjections(snapshot, now)
 	}
 	return len(snapshots) > 0
 }
@@ -367,10 +497,19 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			}
 		}
 	}
+	rescopedDevin := make([]*Auth, 0)
 	for authID := range snapshotsByID {
-		if auth := m.auths[authID]; auth != nil && m.cooldownDisabledForAuth(auth) {
-			if clearDisabledCooldownStateForAuth(auth, now) {
-				snapshotsByID[authID] = auth.Clone()
+		if auth := m.auths[authID]; auth != nil {
+			if m.cooldownDisabledForAuth(auth) {
+				if clearDisabledCooldownStateForAuth(auth, now) {
+					snapshotsByID[authID] = auth.Clone()
+				}
+			} else if m.devinModelLevelCoolingEnabled() {
+				if rescopeDevinCredentialQuotaForModelCooling(auth, now) {
+					snap := auth.Clone()
+					snapshotsByID[authID] = snap
+					rescopedDevin = append(rescopedDevin, snap)
+				}
 			}
 		}
 	}
@@ -380,6 +519,9 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		for _, snapshot := range snapshotsByID {
 			m.scheduler.upsertAuth(snapshot)
 		}
+	}
+	for _, snapshot := range rescopedDevin {
+		m.applyAuthRegistryProjections(snapshot, now)
 	}
 	m.persistCooldownStates(context.Background())
 	return nil
@@ -632,7 +774,7 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 		state.Unavailable = true
 		state.Status = StatusError
 	} else if isWrappedRecord {
-		state.credentialQuotaPropagated = true
+		state.credentialQuotaPropagated = record.CredentialQuotaPropagated || strings.TrimSpace(quota.Reason) == "credential_quota"
 		var restoredShadow *ModelState
 		if record.IndependentState != nil {
 			restoredShadow = record.IndependentState.cloneShallow()
@@ -1802,6 +1944,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 			if !isDisabled {
 				clearTOSViolationMetadata(auth)
+				clearClaudeAccountOnHoldMetadata(auth)
 			}
 			if isDisabled {
 				// A disabled credential (operator action or terminal TOS) stays
@@ -1851,6 +1994,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					disableCooling := m.cooldownDisabledForAuth(auth)
 					if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
 						disableCooling = false
+					}
+					if result.CredentialScope && m.devinModelLevelCoolingEnabled() &&
+						strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+						statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
+						!isForceCooldownError(result.Error) &&
+						result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
+						result.CredentialScope = false
 					}
 					state := ensureModelState(auth, modelKey)
 					modelState = state
@@ -2075,7 +2225,24 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							// report must not erase an existing independent layer: it only
 							// refreshes the propagated outer layer.
 							if !result.CredentialScope {
-								state.credentialQuotaShadow = nil
+								if !disableCooling && strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+									result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
+									if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+										// Keep the existing active independent layer beneath repeated quota reports.
+									} else if prevModelRetryAfter.After(now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(savedOuterState)) {
+										preserved := savedOuterState.cloneShallow()
+										preserved.NextRetryAfter = prevModelRetryAfter
+										preserved.Unavailable = true
+										preserved.Status = StatusError
+										preserved.credentialQuotaPropagated = false
+										preserved.credentialQuotaShadow = nil
+										state.credentialQuotaShadow = preserved
+									} else {
+										state.credentialQuotaShadow = nil
+									}
+								} else {
+									state.credentialQuotaShadow = nil
+								}
 							} else if !disableCooling && !state.credentialQuotaPropagated && savedOuterState.Quota.Reason != "credential_quota" {
 								// First wrap of the reporting model: preserve any live prior
 								// own block (including an ordinary model-scoped 429, which
@@ -3222,6 +3389,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 		}
 	}
 	clearTOSViolationMetadata(auth)
+	clearClaudeAccountOnHoldMetadata(auth)
 	auth.Unavailable = false
 	auth.Status = StatusActive
 	auth.StatusMessage = ""
@@ -3725,6 +3893,7 @@ func isKnownSafeOAuthErrorCode(code string) bool {
 		"insufficient_quota",
 		"billing_hard_limit_reached",
 		"account_deactivated",
+		claudeAccountOnHoldCode,
 		"context_length_exceeded",
 		"server_error",
 		"service_unavailable",
@@ -3791,7 +3960,96 @@ func isTerminalRefreshGrantMessage(message string) bool {
 	return false
 }
 
-const antigravityTerminalOAuthGrantCode = "antigravity_terminal_oauth_grant"
+// ClaudeAccountOnHoldErrorCode is the canonical error code for Anthropic OAuth
+// Trust & Safety account hold / restricted account responses.
+const ClaudeAccountOnHoldErrorCode = "account_on_hold"
+
+const (
+	antigravityTerminalOAuthGrantCode = "antigravity_terminal_oauth_grant"
+	claudeAccountOnHoldCode           = ClaudeAccountOnHoldErrorCode
+	claudeAccountOnHoldDisabledReason = ClaudeAccountOnHoldErrorCode
+)
+
+// IsClaudeAccountOnHoldOAuthBody reports whether an Anthropic OAuth error payload
+// carries a structured JSON invalid_grant rejection due to an account hold or restriction.
+func IsClaudeAccountOnHoldOAuthBody(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	jsonPart := trimmed
+	if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
+		jsonPart = strings.TrimSpace(trimmed[idx:])
+		if !ojson.Valid(jsonPart) {
+			if lastBrace := strings.LastIndexByte(jsonPart, '}'); lastBrace > 0 {
+				jsonPart = strings.TrimSpace(jsonPart[:lastBrace+1])
+			}
+		}
+	}
+	if !ojson.Valid(jsonPart) || !strings.HasPrefix(jsonPart, "{") {
+		return false
+	}
+	errRes := ojson.Get(jsonPart, "error")
+	if !errRes.Exists() || errRes.Type != ojson.String || !strings.EqualFold(strings.TrimSpace(errRes.String()), "invalid_grant") {
+		return false
+	}
+	descRes := ojson.Get(jsonPart, "error_description")
+	if descRes.Exists() && descRes.Type == ojson.String && strings.EqualFold(strings.TrimSpace(descRes.String()), claudeAccountOnHoldCode) {
+		return true
+	}
+	uriRes := ojson.Get(jsonPart, "error_uri")
+	if uriRes.Exists() && uriRes.Type == ojson.String {
+		return isClaudeRestrictedErrorURI(uriRes.String())
+	}
+	return false
+}
+
+func isClaudeRestrictedErrorURI(rawURI string) bool {
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return false
+	}
+	parsed, errParse := url.Parse(trimmed)
+	if errParse != nil || parsed == nil {
+		return false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") || !strings.EqualFold(parsed.Hostname(), "claude.ai") {
+		return false
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return false
+	}
+	path := strings.ToLower(parsed.Path)
+	return path == "/restricted" || strings.HasPrefix(path, "/restricted/")
+}
+
+func isClaudeAccountOnHoldRefreshError(auth *Auth, err error) bool {
+	if err == nil || codex.IsRefreshPreSendError(err) {
+		return false
+	}
+	if auth != nil && !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	status := statusCodeFromError(err)
+	if status != 0 && status != http.StatusBadRequest {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), claudeAccountOnHoldCode) {
+		return true
+	}
+	return IsClaudeAccountOnHoldOAuthBody(err.Error())
+}
+
+func isClaudeAccountOnHoldResultError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	status := statusCodeFromResult(err)
+	if status != 0 && status != http.StatusBadRequest {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(err.Code), claudeAccountOnHoldCode)
+}
 
 func isTerminalRefreshError(auth *Auth, err error) bool {
 	if err == nil || codex.IsRefreshPreSendError(err) {
@@ -3808,6 +4066,9 @@ func isTerminalRefreshError(auth *Auth, err error) bool {
 	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		_, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](err)
 		return terminal || statusCodeFromError(err) == http.StatusUnauthorized
+	}
+	if isClaudeAccountOnHoldRefreshError(auth, err) {
+		return true
 	}
 	var authErr *Error
 	if errors.As(err, &authErr) && authErr != nil && isTerminalRefreshGrantMessage(authErr.Code) {
@@ -3866,22 +4127,26 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 		}
 	}
 	raw := err.Error()
+	accountOnHold := isClaudeAccountOnHoldRefreshError(auth, err)
 	statusCode := statusCodeFromError(err)
 	if statusCode == 0 {
 		if isUnauthorizedError(err) {
 			statusCode = http.StatusUnauthorized
-		} else if isInvalidGrantError(err) || isTerminalRefreshGrantMessage(raw) {
+		} else if accountOnHold || isInvalidGrantError(err) || isTerminalRefreshGrantMessage(raw) {
 			statusCode = http.StatusBadRequest
 		}
 	}
 	terminal := isTerminalRefreshError(auth, err)
 	code := terminalRefreshErrorCode(raw, statusCode)
-	if _, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
-		code = antigravityTerminalOAuthGrantCode
-	}
 	var existingAuthErr *Error
 	if errors.As(err, &existingAuthErr) && existingAuthErr != nil && isKnownSafeOAuthErrorCode(existingAuthErr.Code) {
 		code = strings.ToLower(strings.TrimSpace(existingAuthErr.Code))
+	}
+	if accountOnHold {
+		code = claudeAccountOnHoldCode
+	}
+	if _, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
+		code = antigravityTerminalOAuthGrantCode
 	}
 	sanitized := &Error{
 		Code:       code,
@@ -4034,7 +4299,7 @@ func retryAfterFromError(err error) *time.Duration {
 	// expiry is not an invalid provider hint, so fall through to the wrapped
 	// error's own hint instead of surfacing the negative value.
 	switch rap.(type) {
-	case *poolCooldownTerminalError, *trustedRetryAfterError:
+	case *poolCooldownTerminalError, *poolRetryAfterError, *trustedRetryAfterError:
 		if inner := errors.Unwrap(err); inner != nil {
 			return retryAfterFromError(inner)
 		}
@@ -4268,6 +4533,23 @@ func isTOSViolationResultError(err *Error) bool {
 		strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation")
 }
 
+type antigravityRefreshPolicy struct{ mode, lead string }
+
+func antigravityRefreshSettings(cfg *internalconfig.Config) antigravityRefreshPolicy {
+	if cfg == nil {
+		return antigravityRefreshPolicy{}
+	}
+	return antigravityRefreshPolicy{cfg.Antigravity.RefreshMode, cfg.Antigravity.RefreshLead}
+}
+
+func (m *Manager) antigravityRefreshPolicy(auth *Auth) antigravityRefreshPolicy {
+	if m == nil || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
+		return antigravityRefreshPolicy{}
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return antigravityRefreshSettings(cfg)
+}
+
 func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {
 	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation
 }
@@ -4358,7 +4640,7 @@ func isStructuredAntigravityTOSPayload(httpStatus int, raw string) bool {
 		if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
 			return true
 		}
-		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), antigravityTOSDisabledReason) {
+		if antigravity.IsTOSViolationReason(detail.Get("reason").String()) {
 			matched = true
 			return false
 		}
@@ -4380,7 +4662,7 @@ func hasAntigravityTOSViolation(auth *Auth) bool {
 	if !isDisabled && auth.Status == StatusActive {
 		return false
 	}
-	if strings.EqualFold(authMetadataString(auth, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) ||
+	if antigravity.IsTOSViolationReason(authMetadataString(auth, antigravityTOSDisabledReasonKey)) ||
 		authMetadataBool(auth, antigravityTOSViolationMetaKey) {
 		return true
 	}
@@ -4466,7 +4748,7 @@ func clearTOSViolationMetadata(auth *Auth) bool {
 		return false
 	}
 	changed := false
-	if strings.EqualFold(authMetadataString(auth, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
+	if antigravity.IsTOSViolationReason(authMetadataString(auth, antigravityTOSDisabledReasonKey)) {
 		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
 		changed = true
 	}
@@ -4477,6 +4759,54 @@ func clearTOSViolationMetadata(auth *Auth) bool {
 		}
 	}
 	return changed
+}
+
+// HasClaudeAccountOnHoldDisabled reports whether a Claude OAuth credential is
+// disabled due to an Anthropic account_on_hold / restricted rejection.
+func HasClaudeAccountOnHoldDisabled(auth *Auth) bool {
+	return hasClaudeAccountOnHoldDisabled(auth)
+}
+
+func hasClaudeAccountOnHoldDisabled(auth *Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	if !auth.Disabled && auth.Status != StatusDisabled {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(auth, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		return true
+	}
+	if isClaudeAccountOnHoldResultError(auth.RefreshError) || isClaudeAccountOnHoldResultError(auth.LastError) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(auth.StatusMessage), claudeAccountOnHoldCode)
+}
+
+// persistClaudeAccountOnHoldMetadata records explicit disabled metadata so
+// process restarts preserve the account_on_hold disablement and skip refreshes.
+func persistClaudeAccountOnHoldMetadata(auth *Auth) {
+	if auth == nil {
+		return
+	}
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
+	}
+	auth.Metadata["disabled"] = true
+	auth.Metadata[antigravityTOSDisabledReasonKey] = claudeAccountOnHoldDisabledReason
+}
+
+// clearClaudeAccountOnHoldMetadata removes the persisted account_on_hold
+// disabled_reason marker when a credential is re-enabled or recovers.
+func clearClaudeAccountOnHoldMetadata(auth *Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(auth, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
+		return true
+	}
+	return false
 }
 
 func nextCloudflareCooldown(backoffLevel int, disableCooling bool, now time.Time) (time.Time, int) {
