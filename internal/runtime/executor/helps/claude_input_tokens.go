@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -20,7 +23,30 @@ var (
 	claudeInputTokenizerOnce  sync.Once
 	claudeInputTokenizerCodec tokenizer.Codec
 	claudeInputTokenizerErr   error
+	claudeInputTokenCounts    = &claudeInputTokenCache{
+		seed:    maphash.MakeSeed(),
+		entries: make(map[claudeInputTokenCacheKey]int),
+	}
 )
+
+const (
+	claudeInputTokenGroupMinBytes   = 512
+	claudeInputTokenCacheMaxEntries = 1 << 17
+)
+
+// claudeInputTokenCache memoizes O200kBase counts of segment groups so repeated
+// conversation history is tokenized once. It must only be used with O200kBase:
+// group boundaries rely on its split pattern.
+type claudeInputTokenCache struct {
+	seed    maphash.Seed
+	mu      sync.Mutex
+	entries map[claudeInputTokenCacheKey]int
+}
+
+type claudeInputTokenCacheKey struct {
+	hash uint64
+	size int
+}
 
 // ClaudeInputTokenState tracks the one-time input token update for a translated Claude stream.
 type ClaudeInputTokenState struct {
@@ -98,14 +124,14 @@ func CountClaudeInputTokens(payload []byte) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("initialize O200kBase tokenizer: %w", err)
 	}
-	count, err := countClaudeInputTokens(enc, payload)
+	count, err := countClaudeInputTokens(enc, claudeInputTokenCounts, payload)
 	if err != nil {
 		return 0, fmt.Errorf("count Claude input tokens: %w", err)
 	}
 	return count, nil
 }
 
-func countClaudeInputTokens(enc tokenizer.Codec, payload []byte) (int64, error) {
+func countClaudeInputTokens(enc tokenizer.Codec, cache *claudeInputTokenCache, payload []byte) (int64, error) {
 	if enc == nil {
 		return 0, fmt.Errorf("encoder is nil")
 	}
@@ -116,11 +142,72 @@ func countClaudeInputTokens(enc tokenizer.Codec, payload []byte) (int64, error) 
 	if len(segments) == 0 {
 		return 0, nil
 	}
-	count, err := enc.Count(strings.Join(segments, "\n"))
+	if cache == nil {
+		count, errCount := enc.Count(strings.Join(segments, "\n"))
+		if errCount != nil {
+			return 0, errCount
+		}
+		return int64(count), nil
+	}
+
+	// Splitting the joined text at a safe boundary yields the same O200kBase
+	// tokens, so the sum of group counts equals the joined count exactly.
+	total, start, size := 0, 0, 0
+	var group strings.Builder
+	for i := range segments {
+		size += len(segments[i]) + 1
+		last := i == len(segments)-1
+		if !last && (size < claudeInputTokenGroupMinBytes || !claudeInputTokenSafeSplit(segments[i+1])) {
+			continue
+		}
+		group.Reset()
+		group.Grow(size)
+		for _, segment := range segments[start : i+1] {
+			group.WriteString(segment)
+			group.WriteByte('\n')
+		}
+		text := group.String()
+		if last {
+			text = text[:len(text)-1]
+		}
+		count, errCount := cache.count(enc, text)
+		if errCount != nil {
+			return 0, errCount
+		}
+		total += count
+		start, size = i+1, 0
+	}
+	return int64(total), nil
+}
+
+// claudeInputTokenSafeSplit reports whether no O200kBase match can span the
+// joining newline before next. appendClaudeTokenString trims every segment, so
+// only a punctuation run absorbing "\n/" can span it; other uncommon runes are
+// rejected conservatively.
+func claudeInputTokenSafeSplit(next string) bool {
+	r, _ := utf8.DecodeRuneInString(next)
+	return r != '/' && (unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r))
+}
+
+func (cache *claudeInputTokenCache) count(enc tokenizer.Codec, text string) (int, error) {
+	key := claudeInputTokenCacheKey{hash: maphash.String(cache.seed, text), size: len(text)}
+	cache.mu.Lock()
+	count, ok := cache.entries[key]
+	cache.mu.Unlock()
+	if ok {
+		return count, nil
+	}
+	count, err := enc.Count(text)
 	if err != nil {
 		return 0, err
 	}
-	return int64(count), nil
+	cache.mu.Lock()
+	if len(cache.entries) >= claudeInputTokenCacheMaxEntries {
+		clear(cache.entries)
+	}
+	cache.entries[key] = count
+	cache.mu.Unlock()
+	return count, nil
 }
 
 func collectClaudeInputTokenSegments(payload []byte) ([]string, error) {
@@ -390,14 +477,16 @@ func (state *ClaudeInputTokenState) applyChunk(ctx context.Context, chunk []byte
 
 func (state *ClaudeInputTokenState) estimate() (int64, error) {
 	enc := state.codec
+	var cache *claudeInputTokenCache
 	if enc == nil {
 		var err error
 		enc, err = claudeInputTokenizer()
 		if err != nil {
 			return 0, fmt.Errorf("initialize O200kBase tokenizer: %w", err)
 		}
+		cache = claudeInputTokenCounts
 	}
-	count, err := countClaudeInputTokens(enc, state.originalRequest)
+	count, err := countClaudeInputTokens(enc, cache, state.originalRequest)
 	if err != nil {
 		return 0, fmt.Errorf("count Claude input tokens: %w", err)
 	}
