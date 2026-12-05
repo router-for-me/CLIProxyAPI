@@ -26,20 +26,31 @@ import (
 // deliver is attempted.
 func TestForwardResponsesWebsocketRejectsLocalInterruptAfterCompletion(t *testing.T) {
 	testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t,
-		`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`, wsEventTypeCompleted, true)
+		`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`, wsEventTypeCompleted, "", true)
 }
 
 func TestForwardResponsesWebsocketRejectsLocalInterruptAfterFailure(t *testing.T) {
-	testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t,
-		`{"type":"response.failed","response":{"id":"resp-1","status":"failed","output":[]}}`, "response.failed", false)
+	for _, tc := range []struct {
+		name      string
+		payload   string
+		createdID string
+	}{
+		{"nested_id", `{"type":"response.failed","response":{"id":"resp-1","status":"failed","output":[]}}`, ""},
+		{"top_level_id", `{"type":"response.failed","response_id":"resp-1"}`, ""},
+		{"inferred_id", `{"type":"response.failed","response":{"status":"failed"}}`, "resp-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t, tc.payload, "response.failed", tc.createdID, false)
+		})
+	}
 }
 
-func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.T, terminalPayload, terminalType string, wantCompleted bool) {
+func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.T, terminalPayload, terminalType, createdID string, wantCompleted bool) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	local := newResponsesLocalInterrupt()
-	data := make(chan []byte, 1)
+	data := make(chan []byte, 2)
 	errCh := make(chan *interfaces.ErrorMessage)
 	var streamClosed atomic.Bool
 	closeStream := func() {
@@ -50,6 +61,9 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
 	}
 	// Always end the forward turn, even on assertion failure.
 	defer closeStream()
+	if createdID != "" {
+		data <- fmt.Appendf(nil, `{"type":"response.created","response":{"id":%q}}`, createdID)
+	}
 	data <- []byte(terminalPayload)
 	serverErrCh := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +140,15 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
 		t.Fatal(errDeadline)
 	}
 
+	if createdID != "" {
+		_, created, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("read created message: %v", errRead)
+		}
+		if got := ojson.GetBytesNoCopy(created, "response.id").String(); got != createdID {
+			t.Fatalf("created response ID = %q, want %q", got, createdID)
+		}
+	}
 	_, payload, errRead := conn.ReadMessage()
 	if errRead != nil {
 		t.Fatalf("read terminal message: %v", errRead)
@@ -135,6 +158,9 @@ func testForwardResponsesWebsocketRejectsLocalInterruptAfterTerminal(t *testing.
 	}
 
 	// The terminal event was already written, so no local interrupt may be taken.
+	if local.isActive() || !local.wasTerminal("resp-1") {
+		t.Fatal("terminal response was not retired before its event was written")
+	}
 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown"}`)) {
 		t.Fatal("local interrupt accepted after terminal event was written downstream")
 	}

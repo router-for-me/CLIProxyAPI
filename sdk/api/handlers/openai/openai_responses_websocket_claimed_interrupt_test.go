@@ -11,10 +11,11 @@ import (
 func TestResponsesLocalInterruptRetainsClaimedFrameAfterEnd(t *testing.T) {
 	local := newResponsesLocalInterrupt()
 	local.begin(false)
+	local.reactivate("unknown")
 	if !local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown"}`)) {
 		t.Fatal("frame was not claimed while active")
 	}
-	local.deactivate()
+	local.finishResponse("")
 	local.end()
 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"unknown-2"}`)) {
 		t.Fatal("frame claimed after end")
@@ -41,10 +42,11 @@ func TestResponsesLocalInterruptRetainsClaimedFrameAfterEnd(t *testing.T) {
 func TestResponsesLocalInterruptRejectsWhenQueueFull(t *testing.T) {
 	local := newResponsesLocalInterrupt()
 	local.begin(false)
+	local.reactivate("first")
 	if !local.deliver([]byte(`{"type":"response.interrupt","response_id":"first"}`)) {
 		t.Fatal("first frame was not claimed")
 	}
-	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"second"}`)) {
+	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"first"}`)) {
 		t.Fatal("second frame claimed while queue was full")
 	}
 	frame := local.takeClaimed()
@@ -64,12 +66,27 @@ func TestResponsesLocalInterruptRejectsWhenQueueFull(t *testing.T) {
 func TestResponsesLocalInterruptWebsocketOwnershipIsAtomic(t *testing.T) {
 	local := newResponsesLocalInterrupt()
 	local.begin(true)
+	local.reactivate("r1")
 	if local.deliver([]byte(`{"type":"response.interrupt","response_id":"r1"}`)) {
 		t.Fatal("frame claimed for a websocket-owned turn")
 	}
 	local.endWebsocketTurn()
 	local.begin(false)
+	local.reactivate("r1")
 	if !local.deliver([]byte(`{"type":"response.interrupt","response_id":"r1"}`)) {
 		t.Fatal("frame not claimed for an HTTP turn")
+	}
+}
+
+func TestResponsesLocalInterruptRequiresActiveResponseID(t *testing.T) {
+	local := newResponsesLocalInterrupt()
+	local.begin(false)
+	frame := []byte(`{"type":"response.interrupt","response_id":"r1"}`)
+	if local.deliver(frame) {
+		t.Fatal("frame was claimed before the response ID was known")
+	}
+	local.reactivate("r2")
+	if local.deliver(frame) {
+		t.Fatal("frame for a different response was claimed")
 	}
 }
