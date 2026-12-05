@@ -414,8 +414,8 @@ func responsesWebsocketErrorStatus(errMsg *interfaces.ErrorMessage) int {
 // shouldExposeResponsesUpstreamError reports whether a terminal upstream error
 // must reach the downstream client.
 //
-// Request-shape failures, permanent auth failures, terminal 429 quota or
-// model-cooldown failures, and terminal upstream overload failures
+// Request-shape failures, permanent auth or TOS-suspension failures, terminal
+// 429 quota or model-cooldown failures, and terminal upstream overload failures
 // (service_unavailable_error / server_is_overloaded, where credential failover
 // has already exhausted all eligible candidates) are exposed so the client can
 // surface the final error and honour retry-after instead of reconnecting in a
@@ -425,7 +425,9 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
-	if coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsExplicitSchedulerRejection(errMsg.Error) {
+	if coreauth.IsTerminalAuthError(errMsg.Error) ||
+		coreauth.IsExplicitSchedulerRejection(errMsg.Error) ||
+		isResponsesWebsocketTOSViolationError(errMsg) {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
@@ -435,6 +437,47 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	return clienterror.IsRequestFault(status, errMsg.Error)
+}
+
+func isResponsesWebsocketTOSViolationError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	if coreauth.IsTOSViolationError(errMsg.Error) {
+		return true
+	}
+	if responsesWebsocketErrorStatus(errMsg) != http.StatusForbidden {
+		return false
+	}
+	type tosViolationMarker interface {
+		IsTerminalTOSViolation() bool
+	}
+	var marker tosViolationMarker
+	if errors.As(errMsg.Error, &marker) && marker != nil && marker.IsTerminalTOSViolation() {
+		return true
+	}
+	type errorCoder interface {
+		ErrorCode() string
+	}
+	var ec errorCoder
+	if errors.As(errMsg.Error, &ec) && ec != nil && strings.EqualFold(strings.TrimSpace(ec.ErrorCode()), "tos_violation") {
+		return true
+	}
+	body := responsesWebsocketErrorBody(errMsg.Error)
+	if body == "" {
+		return false
+	}
+	if matched, _, _ := coreauth.ParseStructuredTOSViolationBody([]byte(body)); matched {
+		return true
+	}
+	if ojson.Valid(body) {
+		for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+			if strings.EqualFold(strings.TrimSpace(ojson.Get(body, path).String()), "tos_violation") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func responsesWebsocketErrorBody(err error) string {
@@ -601,7 +644,7 @@ func writeResponsesWebsocketTerminalError(
 			}
 			return nil, false, errBuild
 		}
-	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketErrorPayload(payload); errNorm == nil {
+	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketTerminalErrorPayload(payload, errMsg); errNorm == nil {
 		payload = normalizedPayload
 	}
 
@@ -1021,9 +1064,15 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		}
 	}
 
+	isTOS := isResponsesWebsocketTOSViolationError(errMsg)
 	hasErrorField := false
+	var errObjBytes []byte
 	if len(body) > 0 && json.Valid(body) {
-		if errObjBytes, ok := extractResponsesWebsocketErrorObject(body); ok {
+		if extracted, ok := extractResponsesWebsocketErrorObject(body); ok {
+			errObjBytes = extracted
+			if isTOS {
+				errObjBytes = []byte(util.RedactCredentialSecrets(string(errObjBytes)))
+			}
 			if errSet := payloadDoc.SetRawBytes("error", errObjBytes); errSet != nil {
 				return nil, errSet
 			}
@@ -1043,6 +1092,12 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		}
 	}
 
+	if isTOS {
+		if errTOS := applyResponsesWebsocketTOSViolationDoc(payloadDoc, errCause, body, errObjBytes, errText); errTOS != nil {
+			return nil, errTOS
+		}
+	}
+
 	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
 	if errMsg != nil && errors.As(errMsg.Error, &turnErr) && turnErr.EventID != "" {
 		if errSet := payloadDoc.Set("error.event_id", turnErr.EventID); errSet != nil {
@@ -1052,8 +1107,65 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	return payloadDoc.Bytes(), nil
 }
 
+func applyResponsesWebsocketTOSViolationDoc(payloadDoc *ojson.Doc, errCause error, rawBody []byte, errObjRaw []byte, fallbackMsg string) error {
+	if errSet := payloadDoc.Set("error.code", "tos_violation"); errSet != nil {
+		return errSet
+	}
+	errType := ""
+	msg := ""
+	existingAppeal := ""
+	if len(errObjRaw) > 0 {
+		var fieldsBuf [3]ojson.Result
+		fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], errObjRaw, "type", "message", "appeal_url")
+		errType = strings.Clone(strings.TrimSpace(fields[0].String()))
+		msg = strings.Clone(strings.TrimSpace(fields[1].String()))
+		existingAppeal = strings.Clone(strings.TrimSpace(fields[2].String()))
+	}
+	if errType == "" || errType == "server_error" {
+		if errSet := payloadDoc.Set("error.type", "permission_error"); errSet != nil {
+			return errSet
+		}
+	}
+	if errSet := payloadDoc.Set("error.retryable", false); errSet != nil {
+		return errSet
+	}
+
+	appealURL, _ := coreauth.TOSAppealMetadata(errCause)
+	if appealURL == "" && len(rawBody) > 0 {
+		_, appealURL, _ = coreauth.ParseStructuredTOSViolationBody(rawBody)
+	}
+	if appealURL == "" && len(errObjRaw) > 0 {
+		_, appealURL, _ = coreauth.ParseStructuredTOSViolationBody(errObjRaw)
+	}
+	if appealURL == "" {
+		appealURL = existingAppeal
+	}
+	appealURL = strings.TrimSpace(util.RedactCredentialSecrets(appealURL))
+	if appealURL != "" && appealURL != existingAppeal {
+		if errSet := payloadDoc.Set("error.appeal_url", appealURL); errSet != nil {
+			return errSet
+		}
+	}
+
+	if msg == "" {
+		msg = strings.TrimSpace(fallbackMsg)
+		if msg == "" || ojson.Valid(msg) {
+			msg = "account suspended for TOS_VIOLATION"
+		}
+	}
+	msg = strings.TrimSpace(util.RedactCredentialSecrets(msg))
+	if appealURL != "" && !strings.Contains(msg, appealURL) {
+		msg = msg + " (appeal: " + appealURL + ")"
+	}
+	if errSet := payloadDoc.Set("error.message", msg); errSet != nil {
+		return errSet
+	}
+	return nil
+}
+
 // extractResponsesWebsocketErrorObject extracts an error JSON object from an
-// upstream error body, unwrapping Google-style single-element arrays when needed.
+// upstream error body, unwrapping response.error envelopes and Google-style
+// single-element arrays when needed.
 func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
 	errorNode := ojson.GetBytesNoCopy(body, "error")
 	if errorNode.Exists() {
@@ -1061,6 +1173,10 @@ func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
 			return []byte(errorNode.Raw), true
 		}
 		return nil, false
+	}
+	respErrorNode := ojson.GetBytesNoCopy(body, "response.error")
+	if respErrorNode.Exists() && respErrorNode.IsObject() {
+		return []byte(respErrorNode.Raw), true
 	}
 	root := util.ParseGJSONBytesNoCopy(body)
 	if root.IsObject() {
@@ -1070,6 +1186,10 @@ func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
 		firstError := ojson.GetBytesNoCopy(body, "0.error")
 		if firstError.Exists() && firstError.IsObject() {
 			return []byte(firstError.Raw), true
+		}
+		firstRespError := ojson.GetBytesNoCopy(body, "0.response.error")
+		if firstRespError.Exists() && firstRespError.IsObject() {
+			return []byte(firstRespError.Raw), true
 		}
 	}
 	return nil, false
@@ -1111,20 +1231,63 @@ func normalizeResponsesWebsocketErrorCodeDoc(payloadDoc *ojson.Doc, errObjRaw []
 }
 
 func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
+	return normalizeResponsesWebsocketTerminalErrorPayload(payload, nil)
+}
+
+func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *interfaces.ErrorMessage) ([]byte, error) {
 	if len(payload) == 0 || !json.Valid(payload) {
 		return payload, nil
 	}
+	isTOS := isResponsesWebsocketTOSViolationError(errMsg)
 	errorNode := ojson.GetBytesNoCopy(payload, "error")
-	if !errorNode.Exists() || !errorNode.IsObject() {
+	var rawErr []byte
+	promotedFromResponse := false
+	if errorNode.Exists() && errorNode.IsObject() {
+		rawErr = []byte(errorNode.Raw)
+	} else if respErrorNode := ojson.GetBytesNoCopy(payload, "response.error"); respErrorNode.Exists() && respErrorNode.IsObject() {
+		rawErr = []byte(respErrorNode.Raw)
+		promotedFromResponse = true
+	} else if isTOS {
+		return buildResponsesWebsocketErrorPayload(errMsg)
+	} else {
 		return payload, nil
 	}
-	rawErr := []byte(errorNode.Raw)
-	if _, needsRewrite := resolvedResponsesWebsocketErrorCode(rawErr); !needsRewrite {
+	_, needsCodeRewrite := resolvedResponsesWebsocketErrorCode(rawErr)
+	if !needsCodeRewrite && !isTOS && !promotedFromResponse {
 		return payload, nil
 	}
 	payloadDoc := ojson.NewDoc(payload)
-	if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, rawErr); errNorm != nil {
-		return nil, errNorm
+	if promotedFromResponse {
+		if errDel := payloadDoc.Delete("response"); errDel != nil {
+			return nil, errDel
+		}
+	}
+	if isTOS {
+		redactedErr := []byte(util.RedactCredentialSecrets(string(rawErr)))
+		if promotedFromResponse || !bytes.Equal(redactedErr, rawErr) {
+			rawErr = redactedErr
+			if errSet := payloadDoc.SetRawBytes("error", rawErr); errSet != nil {
+				return nil, errSet
+			}
+		}
+	} else if promotedFromResponse {
+		if errSet := payloadDoc.SetRawBytes("error", rawErr); errSet != nil {
+			return nil, errSet
+		}
+	}
+	if needsCodeRewrite {
+		if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, rawErr); errNorm != nil {
+			return nil, errNorm
+		}
+	}
+	if isTOS {
+		var errCause error
+		if errMsg != nil {
+			errCause = errMsg.Error
+		}
+		if errTOS := applyResponsesWebsocketTOSViolationDoc(payloadDoc, errCause, payload, rawErr, ""); errTOS != nil {
+			return nil, errTOS
+		}
 	}
 	return payloadDoc.Bytes(), nil
 }
