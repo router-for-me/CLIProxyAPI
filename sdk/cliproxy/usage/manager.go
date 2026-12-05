@@ -94,6 +94,8 @@ type Record struct {
 	Failed      bool
 	Fail        Failure
 	Detail      Detail
+	// OutputTiming describes observed streaming output when available.
+	OutputTiming *OutputTiming
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
 	ResponseHeaders http.Header
 }

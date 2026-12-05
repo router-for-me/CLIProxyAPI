@@ -99,9 +99,7 @@ func IsChatTokenEvent(payload []byte) bool {
 	return false
 }
 
-// ObserveChatTokenEvent inspects an OpenAI Chat Completions chunk and records TTFT if the frame
-// represents the first meaningful token event. It records first-packet arrival time as fallback
-// and returns immediately with zero allocations once effective token TTFT is set.
+// ObserveChatTokenEvent tracks the frame for enabled output timing and records TTFT.
 func ObserveChatTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter != nil && len(payload) > 0 {
 		reporter.ObserveResponseModel(payload)
@@ -109,8 +107,35 @@ func ObserveChatTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
+	if reporter.outputTimingBegun() {
+		ObserveOutputFrame(reporter, OutputProtocolChat, payload)
+	}
 	if reporter.IsTTFTSet() {
 		return
 	}
 	reporter.ObserveTokenEvent(IsChatTokenEvent(payload))
+}
+
+func classifyChatOutputFrame(root ojson.Result, done bool) outputFrame {
+	frame := outputFrame{
+		terminal:      done,
+		terminalError: root.Get("error").Type != ojson.Null || root.Get("response.error").Type != ojson.Null,
+		usage:         root.Get("usage").IsObject(),
+	}
+	switch root.Get("type").String() {
+	case "error", "response.error", "response.failed":
+		frame.terminalError = true
+	}
+	frame.terminalError = frame.terminalError || (root.Get("code").Exists() && root.Get("message").Exists())
+	for _, choice := range root.Get("choices").Array() {
+		delta := choice.Get("delta")
+		raw := hasOutputText(delta, "reasoning_content", "reasoning")
+		frame.rawReasoning = frame.rawReasoning || raw
+		frame.output = frame.output || raw || hasOutputText(delta, "content", "refusal")
+		for _, call := range delta.Get("tool_calls").Array() {
+			frame.output = frame.output || hasOutputText(call, "function.name", "function.arguments", "custom.name", "custom.input")
+		}
+		frame.terminal = frame.terminal || hasOutputText(choice, "finish_reason")
+	}
+	return frame
 }

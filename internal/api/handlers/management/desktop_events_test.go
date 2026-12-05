@@ -1,13 +1,25 @@
 package management
 
 import (
-	"encoding/json"
 	"maps"
 	"net/http"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+func TestDesktopEventOutputTiming(t *testing.T) {
+	data, err := json.Marshal(desktopEventFromRecord(coreusage.Record{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	timing := ojson.GetBytes(data, "output_timing")
+	if timing.Get("version").Int() != 1 || timing.Get("status").String() != "unsupported" {
+		t.Fatalf("output_timing = %s, want version 1 and unsupported status", timing.Raw)
+	}
+}
 
 func TestDesktopEventRateLimitHeaders(t *testing.T) {
 	headers := http.Header{

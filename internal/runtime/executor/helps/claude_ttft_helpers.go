@@ -87,9 +87,7 @@ func IsClaudeTokenEvent(payload []byte) bool {
 	}
 }
 
-// ObserveClaudeTokenEvent inspects an Anthropic Messages SSE chunk and records TTFT if the frame
-// represents the first meaningful token event. It records first-packet arrival time as fallback
-// and returns immediately with zero allocations once effective token TTFT is set.
+// ObserveClaudeTokenEvent tracks the frame for enabled output timing and records TTFT.
 func ObserveClaudeTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter != nil && len(payload) > 0 {
 		reporter.ObserveResponseModel(payload)
@@ -97,8 +95,60 @@ func ObserveClaudeTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
+	if reporter.outputTimingBegun() {
+		ObserveOutputFrame(reporter, OutputProtocolClaude, payload)
+	}
 	if reporter.IsTTFTSet() {
 		return
 	}
 	reporter.ObserveTokenEvent(IsClaudeTokenEvent(payload))
+}
+
+type claudeThinkingBlock struct {
+	text      bool
+	signature bool
+}
+
+func (t *outputTimingTracker) classifyClaudeOutputFrame(root ojson.Result) outputFrame {
+	frame := outputFrame{usage: root.Get("usage").IsObject() || root.Get("message.usage").IsObject()}
+	index := root.Get("index").Int()
+	var signature bool
+	switch root.Get("type").String() {
+	case "content_block_start":
+		block := root.Get("content_block")
+		frame.summaryReasoning = hasOutputText(block, "thinking")
+		frame.output = frame.summaryReasoning || hasOutputText(block, "text")
+		switch block.Get("type").String() {
+		case "redacted_thinking":
+			frame.opaqueReasoning = true
+		case "tool_use", "server_tool_use":
+			frame.output = hasOutputText(block, "name")
+		}
+	case "content_block_delta":
+		delta := root.Get("delta")
+		if delta.Get("type").String() == "signature_delta" {
+			signature = hasOutputText(delta, "signature")
+		} else {
+			frame.summaryReasoning = hasOutputText(delta, "thinking")
+			frame.output = frame.summaryReasoning || hasOutputText(delta, "text", "partial_json")
+		}
+	case "content_block_stop":
+		block := t.claudeThinking[index]
+		frame.opaqueReasoning = block.signature && !block.text
+		delete(t.claudeThinking, index)
+	case "message_stop":
+		frame.terminal = true
+	case "error":
+		frame.terminalError = true
+	}
+	if frame.summaryReasoning || signature {
+		if t.claudeThinking == nil {
+			t.claudeThinking = make(map[int64]claudeThinkingBlock)
+		}
+		block := t.claudeThinking[index]
+		block.text = block.text || frame.summaryReasoning
+		block.signature = block.signature || signature
+		t.claudeThinking[index] = block
+	}
+	return frame
 }

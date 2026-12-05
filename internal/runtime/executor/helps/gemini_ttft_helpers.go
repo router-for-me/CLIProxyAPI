@@ -71,9 +71,7 @@ func IsGeminiTokenEvent(payload []byte) bool {
 	return false
 }
 
-// ObserveGeminiTokenEvent inspects a Google Gemini / Antigravity streaming chunk and records TTFT
-// if the frame represents the first meaningful token event. It records first-packet arrival time
-// as fallback and returns immediately with zero allocations once effective token TTFT is set.
+// ObserveGeminiTokenEvent tracks the frame for enabled output timing and records TTFT.
 func ObserveGeminiTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter != nil && len(payload) > 0 {
 		reporter.ObserveResponseModel(payload)
@@ -81,8 +79,33 @@ func ObserveGeminiTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
+	if reporter.outputTimingBegun() {
+		ObserveOutputFrame(reporter, OutputProtocolGemini, payload)
+	}
 	if reporter.IsTTFTSet() {
 		return
 	}
 	reporter.ObserveTokenEvent(IsGeminiTokenEvent(payload))
+}
+
+func classifyGeminiOutputFrame(root ojson.Result) outputFrame {
+	frame := outputFrame{
+		terminalError: root.Get("error").Type != ojson.Null || root.Get("response.error").Type != ojson.Null,
+		usage:         root.Get("usageMetadata").IsObject() || root.Get("usage_metadata").IsObject() || root.Get("response.usageMetadata").IsObject(),
+	}
+	candidates := root.Get("candidates")
+	if !candidates.Exists() {
+		candidates = root.Get("response.candidates")
+	}
+	for _, candidate := range candidates.Array() {
+		for _, part := range candidate.Get("content.parts").Array() {
+			text := hasOutputText(part, "text")
+			summary := hasOutputText(part, "thoughtText", "thought") || (text && part.Get("thought").Type == ojson.True)
+			frame.summaryReasoning = frame.summaryReasoning || summary
+			frame.output = frame.output || text || summary || hasOutputText(part, "functionCall.name", "inlineData.data")
+			frame.output = frame.output || len(part.Get("functionCall.args").Map()) > 0
+		}
+		frame.terminal = frame.terminal || hasOutputText(candidate, "finishReason")
+	}
+	return frame
 }

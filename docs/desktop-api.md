@@ -377,8 +377,34 @@ upstream attempt, successful or failed:
 {"at":"…","request_id":"…","selection_id":"…","provider":"claude","model":"…",
  "auth_id":"…","auth_index":"3f2a9c","stream":true,"failed":false,"status_code":0,
  "latency_ms":5400,"ttft_ms":900,"input_tokens":1200,"output_tokens":300,"cached_tokens":0,
- "cache_creation_tokens":0,"session_id":"claude:ac980658-…"}
+ "cache_creation_tokens":0,"session_id":"claude:ac980658-…",
+ "output_timing":{"version":1,"status":"measured","first_output_ms":900.123,
+  "last_output_ms":5350.321,"output_events":55,"first_event_ms":750.216,
+  "terminal_ms":5390.011,"usage_ms":5380.519,"generated_tokens":300,
+  "first_output_tokens":null,"interval_tokens":null,
+  "interval_token_basis":"unavailable","interval_tokens_reason":"first_output_usage_unreported",
+  "hidden_reasoning":"absent"}}
 ```
+
+`output_timing` is present on every request event. Offsets use the same
+monotonic start as `latency_ms` and report milliseconds rounded to the nearest
+microsecond. They measure when the proxy read each frame, including upstream
+buffering and network delay. Hidden reasoning and engine timestamps require
+provider telemetry for direct measurement.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Integer schema version, currently `1`. |
+| `status` | `unsupported` for non-stream or unwired attempts, `no_output` for a wired stream with zero output frames, `incomplete` for output without a successful terminal or after a terminal error or failed attempt, `single_chunk` for one output frame on a successful stream, and `measured` for two or more on a successful stream. |
+| `first_output_ms`, `last_output_ms` | First and last substantive output frame offsets, or `null`. |
+| `output_events` | Number of substantive output frames, including text, refusal, tool-call content, reasoning text and supported media deltas. A substantive Responses `.done` frame counts only before any output has been seen. |
+| `first_event_ms`, `terminal_ms`, `usage_ms` | Offsets of the first frame (including metadata), first terminal frame, and last frame carrying usage, respectively. Each is `null` if unknown. A frame can carry both output and terminal or usage information. |
+| `generated_tokens` | Final generated token count, including reasoning, from `token_breakdown.output.total_tokens`, or `null` when unavailable. |
+| `first_output_tokens` | Cumulative generated tokens reported on the first output frame, or `null` when unavailable. |
+| `interval_tokens` | Estimated generated tokens in `(first_output_ms, last_output_ms]`, or `null` when unavailable. |
+| `interval_token_basis` | `cumulative_usage_delta` subtracts the first output frame's count from the last output frame's count, using the final published count when the last output frame lacks usage. `unavailable` applies when the interval cannot be computed. |
+| `interval_tokens_reason` | Omitted when the interval is available. Otherwise `not_measured`, `first_output_usage_unreported`, `final_usage_unreported`, or `ambiguous_usage` when the cumulative count decreased. |
+| `hidden_reasoning` | `present` for opaque reasoning or a positive reasoning count without raw reasoning text. `absent` for a reported zero, a positive count accompanied by raw reasoning text, or a Claude or Gemini stream with neither reported reasoning usage nor summary or opaque reasoning. `unknown` otherwise. |
 
 - `rate_limit_headers` maps lower-case header names to raw string values from
   this attempt's upstream response. It includes `retry-after`, `x-ratelimit-*`,

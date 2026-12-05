@@ -59,6 +59,7 @@ type desktopRequestEvent struct {
 	Error                   string                     `json:"error,omitempty"`
 	LatencyMs               int64                      `json:"latency_ms"`
 	TTFTMs                  int64                      `json:"ttft_ms,omitempty"`
+	OutputTiming            coreusage.OutputTiming     `json:"output_timing"`
 	InputTokens             int64                      `json:"input_tokens"`
 	Output                  int64                      `json:"output_tokens"`
 	// Cached counts cache reads; CacheWrite counts tokens written to the prompt cache.
@@ -230,6 +231,11 @@ func desktopEventFromRecord(record coreusage.Record) desktopRequestEvent {
 		InputTokens: record.Detail.InputTokens, Output: record.Detail.OutputTokens, Cached: record.Detail.CachedTokens,
 		CacheWrite:      record.Detail.CacheCreationTokens,
 		RequestSettings: record.RequestSettings, Purpose: record.Purpose,
+	}
+	if record.OutputTiming == nil {
+		event.OutputTiming = coreusage.UnsupportedOutputTiming()
+	} else {
+		event.OutputTiming = *record.OutputTiming
 	}
 	if record.TurnKey != "" {
 		event.TurnKey = &record.TurnKey

@@ -63,6 +63,7 @@ type UsageReporter struct {
 	generate             bool
 	stream               bool
 	requestedAt          time.Time
+	outputTiming         outputTimingTracker
 	ttftMu               sync.RWMutex
 	ttft                 time.Duration
 	firstPacketDuration  time.Duration
@@ -660,6 +661,8 @@ func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.De
 		return usage.Record{}, false
 	}
 	rec := r.buildRecordForModel(model, detail, false, usage.Failure{})
+	outputTiming := usage.UnsupportedOutputTiming()
+	rec.OutputTiming = &outputTiming
 	rec.RequestID = uuid.NewString()
 	if rec.HomeSelection != nil {
 		// Split billing details do not represent another scheduled request.
@@ -793,8 +796,9 @@ func (r *UsageReporter) buildRecord(detail usage.Detail, failed bool, failures .
 }
 
 func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, failed bool, fail usage.Failure) usage.Record {
+	outputTiming := r.outputTimingForRecord(detail, failed)
 	if r == nil {
-		return usage.Record{Model: model, Detail: detail, Failed: failed, Fail: fail, Generate: usage.GenerateFlag(true)}
+		return usage.Record{Model: model, Detail: detail, Failed: failed, Fail: fail, Generate: usage.GenerateFlag(true), OutputTiming: outputTiming}
 	}
 	// Additional-model records describe a side model (image generation tool usage) that
 	// the upstream response model never refers to, so they must stay empty.
@@ -841,6 +845,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		RequestedAt:             r.requestedAt,
 		Latency:                 r.latency(),
 		TTFT:                    r.ttftDuration(),
+		OutputTiming:            outputTiming,
 		Failed:                  failed,
 		Fail:                    fail,
 		Detail:                  detail,
