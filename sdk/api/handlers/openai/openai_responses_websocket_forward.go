@@ -1024,6 +1024,13 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	hasErrorField := false
 	if len(body) > 0 && json.Valid(body) {
 		if errObjBytes, ok := extractResponsesWebsocketErrorObject(body); ok {
+			if errMsg != nil && coreauth.HasTrustedRetryDeadline(errMsg.Error) {
+				scrubbed, errScrub := reconcileResponsesWebsocketErrorObjectRetryAfter(errObjBytes, coreauth.SafeResponseHeaders(errMsg.Error))
+				if errScrub != nil {
+					return nil, errScrub
+				}
+				errObjBytes = scrubbed
+			}
 			if errSet := payloadDoc.SetRawBytes("error", errObjBytes); errSet != nil {
 				return nil, errSet
 			}
@@ -1050,6 +1057,57 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		}
 	}
 	return payloadDoc.Bytes(), nil
+}
+
+// reconcileResponsesWebsocketErrorObjectRetryAfter keeps the copied upstream
+// error object from re-advertising a failed credential's Retry-After after the
+// pool reconciliation suppressed or clamped it. Clients such as Codex read
+// error.headers.retry-after and would otherwise sleep for the stale hint while
+// a sibling credential is ready.
+func reconcileResponsesWebsocketErrorObjectRetryAfter(errObj []byte, trusted http.Header) ([]byte, error) {
+	headersNode := ojson.GetBytesNoCopy(errObj, "headers")
+	if !headersNode.Exists() || !headersNode.IsObject() {
+		return errObj, nil
+	}
+	var stale []string
+	remaining := 0
+	headersNode.ForEach(func(key, _ ojson.Result) bool {
+		name := key.String()
+		switch http.CanonicalHeaderKey(strings.TrimSpace(name)) {
+		case "Retry-After", "Retry-After-Ms":
+			stale = append(stale, name)
+		default:
+			remaining++
+		}
+		return true
+	})
+	if len(stale) == 0 {
+		return errObj, nil
+	}
+	doc := ojson.NewDoc(bytes.Clone(errObj))
+	for _, name := range stale {
+		path := "headers." + strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), ".", `\.`)
+		if errDel := doc.Delete(path); errDel != nil {
+			return nil, errDel
+		}
+	}
+	if v := strings.TrimSpace(trusted.Get("Retry-After")); v != "" {
+		if errSet := doc.Set("headers.retry-after", v); errSet != nil {
+			return nil, errSet
+		}
+		remaining++
+		if ms := strings.TrimSpace(trusted.Get("Retry-After-Ms")); ms != "" {
+			if errSet := doc.Set("headers.retry-after-ms", ms); errSet != nil {
+				return nil, errSet
+			}
+		}
+	}
+	if remaining == 0 {
+		if errDel := doc.Delete("headers"); errDel != nil {
+			return nil, errDel
+		}
+	}
+	return doc.Bytes(), nil
 }
 
 // extractResponsesWebsocketErrorObject extracts an error JSON object from an
