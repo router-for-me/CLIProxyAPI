@@ -2,6 +2,7 @@ package helps
 
 import (
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -237,6 +238,30 @@ func SetCopilotInferenceHeaders(header http.Header, route copilot.Route, root oj
 		header.Set("Anthropic-Version", "2023-06-01")
 		if root.Get("thinking.type").String() == "adaptive" && root.Get("thinking.block_binding").IsObject() && len(route.AnthropicBetas) > 0 {
 			header.Set("Anthropic-Beta", strings.Join(route.AnthropicBetas, ","))
+		}
+	}
+}
+
+// IsCopilotBaseURL reports whether an OpenAI-compatible base URL points at GitHub Copilot.
+func IsCopilotBaseURL(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "githubcopilot.com" || strings.HasSuffix(host, ".githubcopilot.com")
+}
+
+// FlattenCopilotAssistantTextDoc gives Chat requests that reach Copilot through an
+// openai-compatibility provider the same assistant history flattening as the native
+// Copilot executor: Copilot Chat can ignore assistant text sent as content blocks.
+func FlattenCopilotAssistantTextDoc(doc *ojson.Doc) {
+	for i, message := range doc.Get("messages").Array() {
+		if message.Get("role").String() != "assistant" {
+			continue
+		}
+		if text, ok := flattenCopilotPlainTextContent(message.Get("content"), true); ok {
+			_ = doc.Set("messages."+strconv.Itoa(i)+".content", text)
 		}
 	}
 }
