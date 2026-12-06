@@ -1465,3 +1465,58 @@ func TestAntigravityNonAgentCrossAccountFailoverRotatesRequestIdentity_Issue8847
 		}
 	})
 }
+
+func TestAntigravityCompactFlatContinuationSnakeCaseEnvelope_Issue8851(t *testing.T) {
+	cfg := &config.Config{}
+	exec := NewAntigravityExecutor(cfg)
+	auth := &cliproxyauth.Auth{
+		ID:       "auth-8851",
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-8851"},
+	}
+	sel := cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}
+
+	raw := []byte(`{"continuation_token":"tok-8851","user_agent":"custom-agent/1.0","request_type":"web_search","request_id":"web_search/req-8851","enabled_credit_types":["GOOGLE_ONE_AI"]}`)
+	compact, ok := helps.BuildCompactAntigravityContinuationPayload(raw, sel.ID)
+	if !ok {
+		t.Fatalf("BuildCompactAntigravityContinuationPayload returned ok=false")
+	}
+
+	opts := cliproxyexecutor.Options{}
+	req := cliproxyexecutor.Request{Model: sel.ID, Payload: raw}
+	finalize := helps.NewPayloadFinalizer(cfg, exec.Identifier(), sel.ID, "antigravity", "request", compact, req, opts)
+	ctx := withAntigravityRequestOptions(helps.WithPayloadFinalizer(context.Background(), finalize), opts, req)
+
+	built, errBuild := exec.buildRequestForModelDocRouted(ctx, auth, "tok-auth", sel, ojson.NewDoc(compact), false, "", "https://example.com", false, "")
+	if errBuild != nil {
+		t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+	}
+
+	wire := built.payload
+	for path, want := range map[string]string{
+		"requestType":               "web_search",
+		"requestId":                 "web_search/req-8851",
+		"userAgent":                 "antigravity",
+		"enabledCreditTypes.0":      "GOOGLE_ONE_AI",
+		"request.continuationToken": "tok-8851",
+	} {
+		if got := ojson.GetBytes(wire, path).String(); got != want {
+			t.Errorf("wire %s = %q, want %q; wire=%s", path, got, want, wire)
+		}
+	}
+	for _, forbidden := range []string{
+		"user_agent",
+		"request_type",
+		"request_id",
+		"enabled_credit_types",
+		"request.user_agent",
+		"request.request_type",
+		"request.request_id",
+		"request.enabled_credit_types",
+		"request.labels",
+	} {
+		if ojson.GetBytes(wire, forbidden).Exists() {
+			t.Errorf("wire payload unexpectedly contains %q: %s", forbidden, wire)
+		}
+	}
+}
