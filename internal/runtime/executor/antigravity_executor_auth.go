@@ -835,6 +835,16 @@ func (e *AntigravityExecutor) ShouldPrepareHomePluginRequestAuth(auth *cliproxya
 	return e.ShouldPrepareRequestAuth(auth) || (e.cfg != nil && e.cfg.Home.Enabled && antigravityNeedsAccessTokenRefresh(auth, e.cfg))
 }
 
+func antigravityTokenRefreshWindow(cfgs ...*config.Config) time.Duration {
+	window := antigravityRequestTokenSafetyWindow
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		if d, errParse := time.ParseDuration(cfgs[0].Antigravity.RefreshLead); errParse == nil && d > 0 {
+			window = d
+		}
+	}
+	return window
+}
+
 func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config.Config) bool {
 	if auth == nil {
 		return false
@@ -844,13 +854,7 @@ func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config
 		return true
 	}
 	expiry, _ := auth.ExpirationTime()
-	window := antigravityRequestTokenSafetyWindow
-	if len(cfgs) > 0 && cfgs[0] != nil {
-		if d, errParse := time.ParseDuration(cfgs[0].Antigravity.RefreshLead); errParse == nil && d > 0 {
-			window = d
-		}
-	}
-	return !expiry.After(antigravityNow().Add(window))
+	return !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(cfgs...)))
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
