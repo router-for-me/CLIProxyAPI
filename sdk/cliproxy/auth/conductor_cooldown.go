@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -296,25 +297,76 @@ func (m *Manager) devinModelLevelCoolingEnabled() bool {
 	return cfg != nil && cfg.Devin.ModelLevelCooling
 }
 
-func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) {
+const maxAuthRegistryProjectionRetries = 10
+
+func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) bool {
+	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
+		return true
+	}
+	reg := registry.GetGlobalRegistry()
+	for retry := 0; retry < maxAuthRegistryProjectionRetries; retry++ {
+		// Hold m.mu.RLock across registration validation and registry commit so
+		// same-ID credential replacement (which mutates m.authEpochs/m.auths
+		// under m.mu.Lock) cannot interleave between the epoch check and
+		// ApplyClientModelProjections. Lock order is strictly m.mu -> reg.mutex.
+		m.mu.RLock()
+		current := m.auths[snapshot.ID]
+		sameRegistration := current != nil &&
+			current.RegistrationEpoch == snapshot.RegistrationEpoch &&
+			(m.authEpochs == nil || m.authEpochs[snapshot.ID] == snapshot.RegistrationEpoch)
+		if !sameRegistration {
+			m.mu.RUnlock()
+			return true
+		}
+		if current.Generation > snapshot.Generation {
+			snapshot = current.Clone()
+			now = time.Now()
+		}
+		supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
+		if len(supportedModels) == 0 {
+			m.mu.RUnlock()
+			return true
+		}
+		projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+		for _, sm := range supportedModels {
+			if sm == nil || strings.TrimSpace(sm.ID) == "" {
+				continue
+			}
+			projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+		}
+		if len(projections) == 0 {
+			m.mu.RUnlock()
+			return true
+		}
+		if m.beforeApplyRegistryProjectionsHook != nil {
+			m.beforeApplyRegistryProjectionsHook(snapshot.ID, regEpoch, retry)
+		}
+		applied := reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+		m.mu.RUnlock()
+		if applied {
+			return true
+		}
+		// If the catalog epoch is unchanged, ApplyClientModelProjections rejected
+		// a stale generation (a newer projection already won); do not retry.
+		if reg.ClientRegistrationEpoch(snapshot.ID) == regEpoch {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
 		return
 	}
-	reg := registry.GetGlobalRegistry()
-	supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
-	if len(supportedModels) == 0 {
-		return
-	}
-	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
-	for _, sm := range supportedModels {
-		if sm == nil || strings.TrimSpace(sm.ID) == "" {
-			continue
+	go func(target *Auth) {
+		for {
+			runtime.Gosched()
+			if m.applyAuthRegistryProjections(target, time.Now()) {
+				return
+			}
 		}
-		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
-	}
-	if len(projections) > 0 {
-		reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
-	}
+	}(snapshot)
 }
 
 // rescopeDevinCredentialQuotaForModelCooling converts an active Devin
@@ -414,7 +466,6 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 	}
 	now := time.Now()
 	snapshots := make([]*Auth, 0)
-	devinRescoped := make([]*Auth, 0)
 	m.mu.Lock()
 	for _, auth := range m.auths {
 		if auth == nil {
@@ -422,21 +473,15 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
 		var cleared bool
-		var rescoped bool
 		if isDisabled {
 			cleared = clearCooldownStateForAuth(auth, now)
 		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
 		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
-			rescoped = rescopeDevinCredentialQuotaForModelCooling(auth, now)
-			cleared = rescoped
+			cleared = rescopeDevinCredentialQuotaForModelCooling(auth, now)
 		}
 		if cleared {
-			snap := auth.Clone()
-			snapshots = append(snapshots, snap)
-			if rescoped {
-				devinRescoped = append(devinRescoped, snap)
-			}
+			snapshots = append(snapshots, auth.Clone())
 		}
 	}
 	m.mu.Unlock()
@@ -446,8 +491,10 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 			m.scheduler.upsertAuth(snapshot)
 		}
 	}
-	for _, snapshot := range devinRescoped {
-		m.applyAuthRegistryProjections(snapshot, now)
+	for _, snapshot := range snapshots {
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(snapshot)
+		}
 	}
 	return len(snapshots) > 0
 }
@@ -528,7 +575,6 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			}
 		}
 	}
-	rescopedDevin := make([]*Auth, 0)
 	for authID := range snapshotsByID {
 		if auth := m.auths[authID]; auth != nil {
 			if m.cooldownDisabledForAuth(auth) {
@@ -537,9 +583,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 				}
 			} else if m.devinModelLevelCoolingEnabled() {
 				if rescopeDevinCredentialQuotaForModelCooling(auth, now) {
-					snap := auth.Clone()
-					snapshotsByID[authID] = snap
-					rescopedDevin = append(rescopedDevin, snap)
+					snapshotsByID[authID] = auth.Clone()
 				}
 			}
 		}
@@ -551,10 +595,16 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			m.scheduler.upsertAuth(snapshot)
 		}
 	}
-	for _, snapshot := range rescopedDevin {
-		m.applyAuthRegistryProjections(snapshot, now)
+	var projectionErrs []error
+	for _, snapshot := range snapshotsByID {
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			projectionErrs = append(projectionErrs, fmt.Errorf("apply registry projections for auth %s: catalog epoch changed across %d attempts", snapshot.ID, maxAuthRegistryProjectionRetries))
+		}
 	}
 	m.persistCooldownStates(context.Background())
+	if len(projectionErrs) > 0 {
+		return errors.Join(projectionErrs...)
+	}
 	return nil
 }
 
