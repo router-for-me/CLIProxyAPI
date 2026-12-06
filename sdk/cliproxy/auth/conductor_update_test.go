@@ -2,11 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 func TestManager_RegisterCanonicalizesThinkingSuffixModelStates(t *testing.T) {
@@ -357,5 +361,476 @@ func TestManager_Update_FileSnapshotReadDoesNotHoldGlobalLock(t *testing.T) {
 	slowAfter, _ := m.GetByID("slow.json")
 	if slowAfter == nil || slowAfter.Prefix != "pfx-slow" {
 		t.Fatalf("slow auth prefix = %v, want pfx-slow", slowAfter)
+	}
+}
+
+type updateIsolationHookStore struct {
+	onSave func(ctx context.Context, auth *Auth) error
+}
+
+func (s *updateIsolationHookStore) List(context.Context) ([]*Auth, error) {
+	return nil, nil
+}
+
+func (s *updateIsolationHookStore) Save(ctx context.Context, auth *Auth) (string, error) {
+	if s != nil && s.onSave != nil {
+		if errSave := s.onSave(ctx, auth); errSave != nil {
+			return "", errSave
+		}
+	}
+	if auth == nil {
+		return "", nil
+	}
+	return auth.ID, nil
+}
+
+func (s *updateIsolationHookStore) Delete(context.Context, string) error {
+	return nil
+}
+
+func TestManager_Update_IsolatesExistingModelStatesBeforePersist(t *testing.T) {
+	cases := []struct {
+		name         string
+		fileSnapshot bool
+	}{
+		{name: "nil_model_states", fileSnapshot: false},
+		{name: "file_snapshot", fileSnapshot: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			var m *Manager
+			var observedLive *Auth
+			saveCalled := false
+			store := &updateIsolationHookStore{
+				onSave: func(ctx context.Context, _ *Auth) error {
+					saveCalled = true
+					live, ok := m.GetByID("auth-iso")
+					if !ok || live == nil {
+						return errors.New("live auth missing during save")
+					}
+					observedLive = live
+					return nil
+				},
+			}
+			m = NewManager(store, nil, nil)
+
+			ctx := context.Background()
+			if _, errReg := m.Register(WithSkipPersist(ctx), &Auth{
+				ID:       "auth-iso",
+				Provider: "codex",
+				Status:   StatusActive,
+				Metadata: map[string]any{"access_token": "old-token"},
+				ModelStates: map[string]*ModelState{
+					"gpt-5": {
+						Status:         StatusError,
+						StatusMessage:  "unauthorized",
+						Unavailable:    true,
+						NextRetryAfter: now.Add(time.Hour),
+						LastError: &Error{
+							Code:       "unauthorized",
+							Message:    "401 unauthorized",
+							HTTPStatus: 401,
+						},
+						UpdatedAt: now,
+					},
+				},
+			}); errReg != nil {
+				t.Fatalf("Register() error = %v", errReg)
+			}
+
+			incoming := &Auth{
+				ID:       "auth-iso",
+				Provider: "codex",
+				Status:   StatusActive,
+				Metadata: map[string]any{"access_token": "new-token"},
+			}
+			if tc.fileSnapshot {
+				snapPath := filepath.Join(t.TempDir(), "auth-iso.json")
+				snapData := []byte(`{"type":"codex","access_token":"new-token"}`)
+				if errWrite := os.WriteFile(snapPath, snapData, 0o600); errWrite != nil {
+					t.Fatalf("WriteFile() error = %v", errWrite)
+				}
+				incoming.Attributes = map[string]string{AttributePath: snapPath}
+				incoming.BindFileSnapshot(snapPath, snapData)
+			}
+
+			if _, errUpdate := m.Update(ctx, incoming); errUpdate != nil {
+				t.Fatalf("Update() error = %v", errUpdate)
+			}
+			if !saveCalled {
+				t.Fatal("expected Store.Save to be called")
+			}
+			if observedLive == nil {
+				t.Fatal("expected live auth snapshot during Store.Save")
+			}
+			if gotToken := observedLive.Metadata["access_token"]; gotToken != "old-token" {
+				t.Fatalf("live access_token during Save = %v, want old-token", gotToken)
+			}
+			liveState := observedLive.ModelStates["gpt-5"]
+			if liveState == nil {
+				t.Fatal("live ModelStates[gpt-5] missing during Save")
+			}
+			if !liveState.Unavailable || liveState.Status != StatusError || liveState.LastError == nil {
+				t.Fatalf("live ModelStates[gpt-5] was mutated before publish: %+v", liveState)
+			}
+
+			committed, ok := m.GetByID("auth-iso")
+			if !ok || committed == nil {
+				t.Fatal("committed auth missing after Update")
+			}
+			if gotToken := committed.Metadata["access_token"]; gotToken != "new-token" {
+				t.Fatalf("committed access_token = %v, want new-token", gotToken)
+			}
+			committedState := committed.ModelStates["gpt-5"]
+			if committedState == nil || committedState.Unavailable || committedState.Status != StatusActive || committedState.LastError != nil {
+				t.Fatalf("committed ModelStates[gpt-5] = %+v, want cleared active state", committedState)
+			}
+		})
+	}
+}
+
+func TestManager_Update_IsolatesExistingModelStatesDuringConcurrentSetConfig(t *testing.T) {
+	now := time.Now()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSave := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+
+	var m *Manager
+	store := &updateIsolationHookStore{
+		onSave: func(ctx context.Context, _ *Auth) error {
+			close(entered)
+			<-release
+			return nil
+		},
+	}
+	m = NewManager(store, nil, nil)
+
+	ctx := context.Background()
+	if _, errReg := m.Register(WithSkipPersist(ctx), &Auth{
+		ID:             "auth-merge",
+		Provider:       "devin",
+		Status:         StatusError,
+		Unavailable:    true,
+		NextRetryAfter: now.Add(time.Hour),
+		Metadata:       map[string]any{"access_token": "old-token"},
+		Quota: QuotaState{
+			Exceeded:      true,
+			Reason:        "credential_quota",
+			NextRecoverAt: now.Add(time.Hour),
+		},
+		ModelStates: map[string]*ModelState{
+			"model-unauth": {
+				Status:         StatusError,
+				StatusMessage:  "unauthorized",
+				Unavailable:    true,
+				NextRetryAfter: now.Add(time.Hour),
+				LastError: &Error{
+					Code:       "unauthorized",
+					Message:    "401 unauthorized",
+					HTTPStatus: 401,
+				},
+				UpdatedAt: now,
+			},
+			"model-sibling": {
+				Status:         StatusError,
+				StatusMessage:  "credential quota exceeded",
+				Unavailable:    true,
+				NextRetryAfter: now.Add(time.Hour),
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "credential_quota",
+					NextRecoverAt: now.Add(time.Hour),
+				},
+				credentialQuotaPropagated: true,
+				UpdatedAt:                 now,
+			},
+		},
+	}); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+
+	updateDone := make(chan error, 1)
+	go func() {
+		_, errUpdate := m.Update(ctx, &Auth{
+			ID:       "auth-merge",
+			Provider: "devin",
+			Status:   StatusActive,
+			Metadata: map[string]any{"access_token": "new-token"},
+		})
+		updateDone <- errUpdate
+	}()
+	t.Cleanup(func() {
+		releaseSave()
+		select {
+		case <-updateDone:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for Update goroutine cleanup")
+		}
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Store.Save")
+	}
+
+	concurrentCheckErr := make(chan error, 1)
+	go func() {
+		liveBeforeConfig, ok := m.GetByID("auth-merge")
+		if !ok || liveBeforeConfig == nil {
+			concurrentCheckErr <- errors.New("missing live auth during Store.Save")
+			return
+		}
+		if st := liveBeforeConfig.ModelStates["model-unauth"]; st == nil || !st.Unavailable {
+			concurrentCheckErr <- errors.New("live ModelStates[model-unauth] mutated before publish")
+			return
+		}
+		if st := liveBeforeConfig.ModelStates["model-sibling"]; st == nil || !st.Unavailable || !st.Quota.Exceeded {
+			concurrentCheckErr <- errors.New("live ModelStates[model-sibling] unexpectedly changed before SetConfig")
+			return
+		}
+		// Mutate live existing.ModelStates while Update is unlocked in Store.Save.
+		m.SetConfig(&internalconfig.Config{
+			Devin: internalconfig.DevinConfig{ModelLevelCooling: true},
+		})
+		concurrentCheckErr <- nil
+	}()
+
+	select {
+	case errCheck := <-concurrentCheckErr:
+		if errCheck != nil {
+			t.Fatal(errCheck)
+		}
+	case <-time.After(5 * time.Second):
+		releaseSave()
+		t.Fatal("timed out running GetByID/SetConfig while Update was paused in Store.Save")
+	}
+
+	releaseSave()
+	select {
+	case errUpdate := <-updateDone:
+		updateDone <- errUpdate
+		if errUpdate != nil {
+			t.Fatalf("Update() error = %v", errUpdate)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Update to complete")
+	}
+
+	committed, ok := m.GetByID("auth-merge")
+	if !ok || committed == nil {
+		t.Fatal("missing committed auth after Update")
+	}
+	if gotToken := committed.Metadata["access_token"]; gotToken != "new-token" {
+		t.Fatalf("committed access_token = %v, want new-token", gotToken)
+	}
+	if st := committed.ModelStates["model-unauth"]; st == nil || st.Unavailable || st.Status != StatusActive || st.LastError != nil {
+		t.Fatalf("committed ModelStates[model-unauth] = %+v, want cleared active state", st)
+	}
+	if st := committed.ModelStates["model-sibling"]; st == nil || st.Unavailable || st.Quota.Exceeded {
+		t.Fatalf("committed ModelStates[model-sibling] = %+v, want concurrent SetConfig rescope preserved", st)
+	}
+}
+
+func TestManager_Update_MetaPersistAbortLeavesExistingModelStatesUntouched(t *testing.T) {
+	now := time.Now()
+	store := &updateIsolationHookStore{
+		onSave: func(ctx context.Context, _ *Auth) error {
+			return errors.New("persist failure")
+		},
+	}
+	m := NewManager(store, nil, nil)
+
+	ctx := context.Background()
+	base, errReg := m.Register(WithSkipPersist(ctx), &Auth{
+		ID:       "meta-abort",
+		Provider: "meta",
+		Status:   StatusActive,
+		Metadata: map[string]any{"access_token": "old-token"},
+		ModelStates: map[string]*ModelState{
+			"meta-model": {
+				Status:         StatusError,
+				StatusMessage:  "unauthorized",
+				Unavailable:    true,
+				NextRetryAfter: now.Add(time.Hour),
+				LastError: &Error{
+					Code:       "unauthorized",
+					Message:    "401 unauthorized",
+					HTTPStatus: 401,
+				},
+				UpdatedAt: now,
+			},
+		},
+	})
+	if errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+
+	updated := base.Clone()
+	updated.Metadata["access_token"] = "new-token"
+	updated.ModelStates = map[string]*ModelState{}
+
+	if _, errRefresh := m.UpdateRefreshedAuth(ctx, base, updated); errRefresh == nil {
+		t.Fatal("expected UpdateRefreshedAuth to fail on meta persist error")
+	}
+
+	live, ok := m.GetByID("meta-abort")
+	if !ok || live == nil {
+		t.Fatal("missing live auth after aborted meta persist")
+	}
+	st := live.ModelStates["meta-model"]
+	if st == nil || !st.Unavailable || st.Status != StatusError || st.LastError == nil {
+		t.Fatalf("live ModelStates[meta-model] mutated despite aborted persist: %+v", st)
+	}
+}
+
+func TestManager_Update_ClonesExistingQuotaCooldownSignals(t *testing.T) {
+	now := time.Now()
+	var m *Manager
+	var incoming *Auth
+	saveCalled := false
+	var sharedCooldownSignals bool
+
+	store := &updateIsolationHookStore{
+		onSave: func(ctx context.Context, _ *Auth) error {
+			saveCalled = true
+			m.mu.RLock()
+			live := m.auths["auth-quota"]
+			if live != nil && len(live.Quota.cooldownSignals) > 0 && len(incoming.Quota.cooldownSignals) > 0 {
+				livePtr := reflect.ValueOf(live.Quota.cooldownSignals).Pointer()
+				incomingPtr := reflect.ValueOf(incoming.Quota.cooldownSignals).Pointer()
+				sharedCooldownSignals = livePtr == incomingPtr
+			}
+			m.mu.RUnlock()
+			return nil
+		},
+	}
+	m = NewManager(store, nil, nil)
+
+	ctx := context.Background()
+	if _, errReg := m.Register(WithSkipPersist(ctx), &Auth{
+		ID:             "auth-quota",
+		Provider:       "claude",
+		Status:         StatusError,
+		Unavailable:    true,
+		NextRetryAfter: now.Add(time.Hour),
+		Metadata:       map[string]any{"access_token": "tok-1"},
+		Quota: QuotaState{
+			Exceeded:      true,
+			Reason:        "credential_quota",
+			NextRecoverAt: now.Add(time.Hour),
+			cooldownSignals: map[string]string{
+				"anthropic-ratelimit-unified-5h-status": "rejected",
+			},
+			cooldownEvaluated: true,
+		},
+	}); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+
+	incoming = &Auth{
+		ID:       "auth-quota",
+		Provider: "claude",
+		Label:    "updated-label",
+		Status:   StatusActive,
+		Metadata: map[string]any{"access_token": "tok-1"},
+	}
+	if _, errUpdate := m.Update(ctx, incoming); errUpdate != nil {
+		t.Fatalf("Update() error = %v", errUpdate)
+	}
+	if !saveCalled {
+		t.Fatal("expected Store.Save to be called")
+	}
+	if sharedCooldownSignals {
+		t.Fatal("incoming auth.Quota.cooldownSignals aliased live existing.Quota.cooldownSignals")
+	}
+
+	committed, ok := m.GetByID("auth-quota")
+	if !ok || committed == nil {
+		t.Fatal("missing committed auth after Update")
+	}
+	if committed.Quota.cooldownSignals["anthropic-ratelimit-unified-5h-status"] != "rejected" {
+		t.Fatalf("committed Quota.cooldownSignals = %v, want rejected signal preserved", committed.Quota.cooldownSignals)
+	}
+}
+
+func TestManager_Update_IsolatesEmptyNonNilQuotaMaps(t *testing.T) {
+	now := time.Now()
+	m := NewManager(nil, nil, nil)
+	ctx := WithSkipPersist(context.Background())
+
+	if _, errReg := m.Register(ctx, &Auth{
+		ID:             "auth-empty-quota-maps",
+		Provider:       "claude",
+		Status:         StatusError,
+		Unavailable:    true,
+		NextRetryAfter: now.Add(time.Hour),
+		Metadata:       map[string]any{"access_token": "tok-1"},
+		Quota: QuotaState{
+			Exceeded:        true,
+			Reason:          "credential_quota",
+			NextRecoverAt:   now.Add(time.Hour),
+			ObservedAt:      now,
+			Signals:         map[string]string{},
+			cooldownSignals: map[string]string{},
+		},
+		ModelStates: map[string]*ModelState{
+			"claude-sonnet": {
+				Status: StatusActive,
+				Quota: QuotaState{
+					ObservedAt:      now,
+					Signals:         map[string]string{},
+					cooldownSignals: map[string]string{},
+				},
+				UpdatedAt: now,
+			},
+		},
+	}); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+
+	returned, errUpdate := m.Update(ctx, &Auth{
+		ID:       "auth-empty-quota-maps",
+		Provider: "claude",
+		Label:    "updated-label",
+		Status:   StatusActive,
+		Metadata: map[string]any{"access_token": "tok-1"},
+	})
+	if errUpdate != nil {
+		t.Fatalf("Update() error = %v", errUpdate)
+	}
+
+	// Writing the first key into the returned snapshot's empty maps must not leak into live manager state.
+	returned.Quota.Signals["probe"] = "mutated"
+	returned.Quota.cooldownSignals["probe"] = "mutated"
+	returned.ModelStates["claude-sonnet"].Quota.Signals["probe"] = "mutated"
+	returned.ModelStates["claude-sonnet"].Quota.cooldownSignals["probe"] = "mutated"
+
+	live, ok := m.GetByID("auth-empty-quota-maps")
+	if !ok || live == nil {
+		t.Fatal("missing live auth after Update")
+	}
+	if len(live.Quota.Signals) != 0 {
+		t.Fatalf("live Auth.Quota.Signals leaked mutation: %v", live.Quota.Signals)
+	}
+	if len(live.Quota.cooldownSignals) != 0 {
+		t.Fatalf("live Auth.Quota.cooldownSignals leaked mutation: %v", live.Quota.cooldownSignals)
+	}
+	liveModel := live.ModelStates["claude-sonnet"]
+	if liveModel == nil {
+		t.Fatal("missing live ModelStates[claude-sonnet]")
+	}
+	if len(liveModel.Quota.Signals) != 0 {
+		t.Fatalf("live ModelState.Quota.Signals leaked mutation: %v", liveModel.Quota.Signals)
+	}
+	if len(liveModel.Quota.cooldownSignals) != 0 {
+		t.Fatalf("live ModelState.Quota.cooldownSignals leaked mutation: %v", liveModel.Quota.cooldownSignals)
 	}
 }
