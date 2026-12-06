@@ -1828,6 +1828,41 @@ func (c *SessionCache) InvalidateAuthCount(authID string) int {
 	return removed
 }
 
+// InvalidateAuthUnprotectedCount removes session groups bound to authID except
+// those protected by shouldKeep. When shouldKeep is nil, it delegates to
+// InvalidateAuthCount so auth-level release protection is also recorded.
+func (c *SessionCache) InvalidateAuthUnprotectedCount(authID string, shouldKeep func(model string) bool) int {
+	if c == nil || authID == "" {
+		return 0
+	}
+	if shouldKeep == nil {
+		return c.InvalidateAuthCount(authID)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureInitializedLocked()
+	removed := 0
+	for _, group := range c.groups {
+		if group.authID != authID {
+			continue
+		}
+		keep := false
+		for _, alias := range group.aliases {
+			if model := sessionAffinityCacheKeyModel(alias); model != "" && shouldKeep(model) {
+				keep = true
+				break
+			}
+		}
+		if keep {
+			continue
+		}
+		c.recordReleasedGroupHistoryLocked(group)
+		c.removeAliasGroupLocked(group)
+		removed++
+	}
+	return removed
+}
+
 // untypedCacheKeyMatchesAnySessionID is only used for legacy entries written
 // without sessionBinding metadata (where group.binding.sessionID is empty).
 func untypedCacheKeyMatchesAnySessionID(cacheKey string, targets map[string]struct{}) bool {

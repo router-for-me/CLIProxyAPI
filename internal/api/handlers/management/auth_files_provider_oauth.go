@@ -593,7 +593,11 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	if !alwaysTrackOutcome && !isTargeted {
 		if errSave != nil {
 			log.Errorf("%s: %v", failSaveMessage, errSave)
-			FailOAuthSessionCommit(state, failSaveMessage)
+			sessionErr := failSaveMessage
+			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
+				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
+			}
+			FailOAuthSessionCommit(state, sessionErr)
 			return "", false
 		}
 		CompleteOAuthSession(state)
@@ -1001,7 +1005,8 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		SetOAuthSessionError(state, "Incomplete or expired login credential")
 		return
 	}
-	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
 		fmt.Println("Antigravity authentication successful")
 	}
 }

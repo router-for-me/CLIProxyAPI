@@ -273,7 +273,7 @@ func reconcileAggregatedAuthState(auth *Auth, now time.Time) {
 		auth.Unavailable = wasUnavailable
 		return
 	}
-	if !hasModelError(auth, now) && !hasUnauthorizedAuthFailure(auth) {
+	if !auth.Unavailable && !hasModelError(auth, now) && !hasUnauthorizedAuthFailure(auth) && !effectiveAuthForceUntil(auth).After(now) {
 		auth.LastError = nil
 		auth.StatusMessage = ""
 		auth.Status = StatusActive
@@ -876,12 +876,13 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	if m.hasPluginScheduler() {
 		return nil, "unsupported"
 	}
+	targetProvider := canonicalSchedulingProvider(provider)
 	m.mu.RLock()
 	sel := m.selector
 	authProviderMap := make(map[string]string, len(m.auths))
 	for id, a := range m.auths {
 		if a != nil {
-			authProviderMap[id] = a.Provider
+			authProviderMap[id] = canonicalSchedulingProvider(executorKeyFromAuth(a))
 		}
 	}
 	m.mu.RUnlock()
@@ -891,22 +892,22 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	}
 
 	authFilter := func(authID string) bool {
-		if provider == "mixed" {
+		if targetProvider == "mixed" {
 			return true
 		}
 		p, ok := authProviderMap[authID]
-		return ok && p == provider
+		return ok && p == targetProvider
 	}
 
 	var authID, status string
 	if observerWithFilter, ok := sel.(interface {
 		LookupAffinity(provider, model, sessionID string, authFilters ...func(authID string) bool) (string, string)
 	}); ok && observerWithFilter != nil {
-		authID, status = observerWithFilter.LookupAffinity(provider, model, sessionID, authFilter)
+		authID, status = observerWithFilter.LookupAffinity(targetProvider, model, sessionID, authFilter)
 	} else if observer, ok := sel.(interface {
 		LookupAffinity(provider, model, sessionID string) (string, string)
 	}); ok && observer != nil {
-		authID, status = observer.LookupAffinity(provider, model, sessionID)
+		authID, status = observer.LookupAffinity(targetProvider, model, sessionID)
 	} else {
 		return nil, "unsupported"
 	}
@@ -924,7 +925,7 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	snapshot := auth.Clone()
 	m.mu.RUnlock()
 
-	if provider != "mixed" && snapshot.Provider != provider {
+	if targetProvider != "mixed" && canonicalSchedulingProvider(executorKeyFromAuth(snapshot)) != targetProvider {
 		return nil, "unbound"
 	}
 	snapshot.EnsureIndex()
@@ -1576,8 +1577,12 @@ func (m *Manager) authSupportsRouteModel(registryRef *registry.ModelRegistry, au
 		route := publishedModelRouteForAuth(registryRef, auth, routeModel)
 		return strings.TrimSpace(routeModel) == "" || route.ID != ""
 	}
+	exactRouteModel := strings.TrimSpace(routeModel)
 	routeKey := canonicalModelKey(routeModel)
 	if routeKey == "" {
+		return true
+	}
+	if exactRouteModel != "" && exactRouteModel != routeKey && registryRef.ClientSupportsModel(auth.ID, exactRouteModel) {
 		return true
 	}
 	if registryRef.ClientSupportsModel(auth.ID, routeKey) {
@@ -1594,7 +1599,7 @@ func (m *Manager) normalizeProviders(providers []string) []string {
 	result := make([]string, 0, len(providers))
 	seen := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
-		p := strings.TrimSpace(strings.ToLower(provider))
+		p := canonicalSchedulingProvider(provider)
 		if p == "" {
 			continue
 		}
@@ -1625,7 +1630,7 @@ func (m *Manager) AvailableProviders() []string {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
 		}
-		provider := canonicalSchedulingProvider(auth.Provider)
+		provider := canonicalSchedulingProvider(executorKeyFromAuth(auth))
 		if provider == "" {
 			continue
 		}
@@ -1655,7 +1660,7 @@ func (m *Manager) HasProviderAuth(provider string) bool {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
 		}
-		if canonicalSchedulingProvider(auth.Provider) == targetKey {
+		if canonicalSchedulingProvider(executorKeyFromAuth(auth)) == targetKey {
 			return true
 		}
 	}
@@ -1813,7 +1818,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 	}
 	providerSet := make(map[string]struct{}, len(providers))
 	for i := range providers {
-		key := strings.TrimSpace(strings.ToLower(providers[i]))
+		key := canonicalSchedulingProvider(providers[i])
 		if key == "" {
 			continue
 		}
@@ -1839,7 +1844,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if !eligibility.allows(auth, model) {
 			continue
 		}
-		providerKey := executorKeyFromAuth(auth)
+		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(auth))
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}
@@ -1918,7 +1923,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 	}
 	providerSet := make(map[string]struct{}, len(providers))
 	for i := range providers {
-		key := strings.TrimSpace(strings.ToLower(providers[i]))
+		key := canonicalSchedulingProvider(providers[i])
 		if key == "" {
 			continue
 		}
@@ -1944,7 +1949,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if !eligibility.allows(auth, model) {
 			continue
 		}
-		providerKey := executorKeyFromAuth(auth)
+		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(auth))
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}

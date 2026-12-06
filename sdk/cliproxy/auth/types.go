@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -382,18 +383,8 @@ type QuotaState struct {
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
-	if len(q.Signals) > 0 {
-		copyQuota.Signals = make(map[string]string, len(q.Signals))
-		for key, value := range q.Signals {
-			copyQuota.Signals[key] = value
-		}
-	}
-	if len(q.cooldownSignals) > 0 {
-		copyQuota.cooldownSignals = make(map[string]string, len(q.cooldownSignals))
-		for key, value := range q.cooldownSignals {
-			copyQuota.cooldownSignals[key] = value
-		}
-	}
+	copyQuota.Signals = maps.Clone(q.Signals)
+	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota
 }
 

@@ -20,6 +20,13 @@ type executionAuthRefreshHandler func(ctx context.Context, auth *Auth, refresh f
 
 type executionAuthRefreshContextKey struct{}
 
+type executionAuthRefreshMeta struct {
+	manager   *Manager
+	ephemeral bool
+}
+
+type executionAuthRefreshMetaContextKey struct{}
+
 type rejectedAccessTokenContextKey struct{}
 
 // WithRejectedAccessToken annotates ctx with the bearer token rejected by an
@@ -80,6 +87,27 @@ type executionAuthRefreshOptions struct {
 	expectedEpoch   uint64
 	expectedVersion *uint64
 	onAuthUpdated   func(*Auth)
+}
+
+// DetachExecutionAuthRefresh returns a context whose execution-time auth refresh
+// coordinator is detached from request-scoped lock ownership, version pointers,
+// and attempt callbacks while preserving Manager-coordinated serialization and
+// persistence for asynchronous background work.
+func DetachExecutionAuthRefresh(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	handler, ok := ctx.Value(executionAuthRefreshContextKey{}).(executionAuthRefreshHandler)
+	if !ok || handler == nil {
+		return ctx
+	}
+	meta, okMeta := ctx.Value(executionAuthRefreshMetaContextKey{}).(executionAuthRefreshMeta)
+	if !okMeta || meta.manager == nil {
+		return context.WithValue(ctx, executionAuthRefreshContextKey{}, nil)
+	}
+	return meta.manager.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{
+		ephemeral: meta.ephemeral,
+	})
 }
 
 // RefreshExecutionAuth runs an executor's in-flight credential refresh through
@@ -374,6 +402,10 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		}
 		return saved.Clone(), nil
 	}
+	ctx = context.WithValue(ctx, executionAuthRefreshMetaContextKey{}, executionAuthRefreshMeta{
+		manager:   m,
+		ephemeral: opts.ephemeral,
+	})
 	return context.WithValue(ctx, executionAuthRefreshContextKey{}, executionAuthRefreshHandler(handler))
 }
 

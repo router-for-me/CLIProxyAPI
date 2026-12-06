@@ -1022,9 +1022,16 @@ func antigravityToolChoiceModeIsValidatedDoc(doc *ojson.Doc) bool {
 	for _, container := range []string{"request.toolConfig", "request.tool_config", "toolConfig", "tool_config"} {
 		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
 			mode := doc.Get(container + "." + key + ".mode")
-			if (mode.Type == ojson.String && strings.EqualFold(strings.TrimSpace(mode.String()), "VALIDATED")) ||
-				(mode.Type == ojson.Number && mode.Int() == 4) {
-				return true
+			switch mode.Type {
+			case ojson.String:
+				trimmed := strings.TrimSpace(mode.Str)
+				if strings.EqualFold(trimmed, "VALIDATED") || trimmed == "4" {
+					return true
+				}
+			case ojson.Number:
+				if code, ok := antigravity.ParseExactJSONInt64(mode); ok && code == 4 {
+					return true
+				}
 			}
 		}
 	}
@@ -1487,23 +1494,57 @@ func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw st
 
 // sanitizeAntigravityDeclaration applies the declaration-level edits that
 // used to run against the whole tools document: parametersJsonSchema is
-// renamed onto parameters first, then every object schema is cleaned in
-// place. Failed edits keep the declaration as-is and are only logged.
+// normalized onto parameters first without overwriting an existing non-null
+// canonical parameters field, then every object schema is cleaned in place.
+// Failed edits keep the declaration as-is and are only logged.
 func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw string, isParameterSchema bool) string) string {
 	declRaw := decl.Raw
-	if decl.Get("parametersJsonSchema").Exists() {
-		renamed, errRename := util.RenameKey(declRaw, "parametersJsonSchema", "parameters")
-		if errRename != nil {
-			log.Debugf("antigravity: failed to rename parametersJsonSchema: %v", errRename)
-		} else {
-			declRaw = renamed
-			decl = ojson.Parse(declRaw)
-		}
-	}
 	var declDoc *ojson.Doc
 	changed := false
+	ensureDeclDoc := func() *ojson.Doc {
+		if declDoc == nil {
+			declDoc = ojson.NewDoc([]byte(declRaw))
+		}
+		return declDoc
+	}
+	deleteParametersJSONSchema := func(d *ojson.Doc) bool {
+		if errDel := d.Delete("parametersJsonSchema"); errDel != nil {
+			log.Debugf("antigravity: failed to delete parametersJsonSchema: %v", errDel)
+			return false
+		}
+		// Fast path handles the single-key case without rebuilding. If duplicate
+		// parametersJsonSchema keys remain, strip them in one linear pass.
+		if d.Get("parametersJsonSchema").Exists() {
+			declDoc = stripAllParametersJSONSchemaMembersDoc(d)
+		}
+		return true
+	}
+
+	if pjs := decl.Get("parametersJsonSchema"); pjs.Exists() {
+		params := decl.Get("parameters")
+		switch {
+		case params.IsObject() || pjs.Type == ojson.Null || (params.Exists() && params.Type != ojson.Null && !pjs.IsObject()):
+			if deleteParametersJSONSchema(ensureDeclDoc()) {
+				changed = true
+			}
+		default:
+			d := ensureDeclDoc()
+			if errSet := d.SetRaw("parameters", pjs.Raw); errSet != nil {
+				log.Debugf("antigravity: failed to rename parametersJsonSchema: %v", errSet)
+			} else {
+				changed = true
+				deleteParametersJSONSchema(d)
+			}
+		}
+	}
+
 	for _, key := range antigravityDeclarationSchemaKeys {
-		schema := decl.Get(key)
+		var schema ojson.Result
+		if declDoc != nil {
+			schema = declDoc.Get(key)
+		} else {
+			schema = decl.Get(key)
+		}
 		if !schema.IsObject() {
 			continue
 		}
@@ -1511,10 +1552,7 @@ func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw stri
 		if cleanedSchema == schema.Raw {
 			continue
 		}
-		if declDoc == nil {
-			declDoc = ojson.NewDoc([]byte(declRaw))
-		}
-		if errSet := declDoc.SetRawBytes(key, []byte(cleanedSchema)); errSet != nil {
+		if errSet := ensureDeclDoc().SetRawBytes(key, []byte(cleanedSchema)); errSet != nil {
 			log.Debugf("antigravity: failed to write cleaned schema at %s: %v", key, errSet)
 			continue
 		}
@@ -1524,6 +1562,45 @@ func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw stri
 		return string(declDoc.Bytes())
 	}
 	return declRaw
+}
+
+// stripAllParametersJSONSchemaMembersDoc removes all remaining
+// parametersJsonSchema keys from a declaration object in a single linear pass
+// while preserving first-wins semantics for all other keys.
+func stripAllParametersJSONSchemaMembersDoc(d *ojson.Doc) *ojson.Doc {
+	if d == nil {
+		return nil
+	}
+	root := d.Get("@this")
+	if !root.IsObject() {
+		return d
+	}
+	rebuilt := ojson.NewDocString("{}")
+	seen := make(map[string]struct{}, 8)
+	malformed := false
+	root.ForEach(func(k, v ojson.Result) bool {
+		if k.Str == "parametersJsonSchema" {
+			return true
+		}
+		if _, exists := seen[k.Str]; exists {
+			return true
+		}
+		rawVal := strings.TrimSpace(v.Raw)
+		if rawVal == "" {
+			malformed = true
+			return false
+		}
+		seen[k.Str] = struct{}{}
+		if errSet := rebuilt.SetRaw(":"+ojson.Escape(k.Str), rawVal); errSet != nil {
+			malformed = true
+			return false
+		}
+		return true
+	})
+	if malformed {
+		return d
+	}
+	return rebuilt
 }
 
 // sanitizeAntigravityGenerationSchemas batches every schema edit within one
@@ -2033,8 +2110,13 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 
 	switch {
 	case isImageModel:
-		if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-			_ = doc.Set("requestId", generateImageGenRequestID())
+		newRequestID := ""
+		if crossAccountFailover || strings.TrimSpace(doc.Get("requestId").String()) == "" {
+			newRequestID = generateImageGenRequestID()
+			_ = doc.Set("requestId", newRequestID)
+		}
+		if crossAccountFailover {
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, newRequestID)
 		}
 		if incomingSessionID != "" {
 			if authID != "" {
@@ -2050,6 +2132,15 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 			} else {
 				_ = doc.Set("request.sessionId", helps.ScopeAntigravitySessionIDForAuth("", incomingSessionID))
 			}
+		}
+		if crossAccountFailover {
+			wsSessionID := strings.TrimSpace(doc.Get("request.sessionId").String())
+			rotatedReqID := ""
+			if strings.TrimSpace(doc.Get("requestId").String()) != "" || strings.TrimSpace(doc.Get("request_id").String()) != "" {
+				rotatedReqID = generateNonAgentAntigravityRequestID("web_search", wsSessionID, strict)
+				_ = doc.Set("requestId", rotatedReqID)
+			}
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, rotatedReqID)
 		}
 	default:
 		incomingCascadeID := strings.TrimSpace(doc.Get("request.labels.cascade_id").String())
@@ -2099,6 +2190,10 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
 				}
 			}
+		} else if crossAccountFailover {
+			newRequestID := generateNonAgentAntigravityRequestID(reqType, sessionID, strict)
+			_ = doc.Set("requestId", newRequestID)
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, newRequestID)
 		} else {
 			if strings.TrimSpace(doc.Get("request.labels.request_id").String()) == "" {
 				if aicodeReqID := strings.TrimSpace(doc.Get("request.labels." + ojson.Escape("X-Aicode-Request-Id")).String()); aicodeReqID != "" {
@@ -2106,15 +2201,7 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				}
 			}
 			if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-				prefix := reqType
-				if prefix == "" {
-					prefix = "agent"
-				}
-				if strict {
-					_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/1", prefix, sessionID, time.Now().UnixMilli(), uuid.NewString()))
-				} else {
-					_ = doc.Set("requestId", prefix+"/"+uuid.NewString())
-				}
+				_ = doc.Set("requestId", generateNonAgentAntigravityRequestID(reqType, sessionID, strict))
 			}
 		}
 	}
@@ -2154,6 +2241,47 @@ func scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSession
 		return derivedSessionID
 	}
 	return helps.ScopeAntigravitySessionIDForAuth(authID, incomingSessionID)
+}
+
+func generateNonAgentAntigravityRequestID(prefix, sessionID string, strict bool) string {
+	if prefix == "" {
+		prefix = "agent"
+	}
+	if strict && sessionID != "" {
+		return fmt.Sprintf("%s/%s/%d/%s/1", prefix, sessionID, time.Now().UnixMilli(), uuid.NewString())
+	}
+	return prefix + "/" + uuid.NewString()
+}
+
+func rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc *ojson.Doc, rotatedReqID string) {
+	if doc == nil {
+		return
+	}
+	for _, aliasPath := range []string{"request_id", "request.requestId", "request.request_id"} {
+		if doc.Get(aliasPath).Exists() {
+			_ = doc.Delete(aliasPath)
+		}
+	}
+	labels := doc.Get("request.labels")
+	if !labels.IsObject() {
+		return
+	}
+	const aicodeReqIDName = "X-Aicode-Request-Id"
+	escapedAICodeReqID := ojson.Escape(aicodeReqIDName)
+	hadAICodeReqID := false
+	if aicodeReqID := labels.Get(escapedAICodeReqID); aicodeReqID.Type == ojson.String {
+		if strings.TrimSpace(aicodeReqID.Str) != "" {
+			hadAICodeReqID = true
+		}
+		_ = doc.Delete("request.labels." + escapedAICodeReqID)
+	}
+	reqIDLabel := labels.Get("request_id")
+	if (reqIDLabel.Type == ojson.String && strings.TrimSpace(reqIDLabel.Str) != "") || hadAICodeReqID {
+		if rotatedReqID == "" {
+			rotatedReqID = uuid.NewString()
+		}
+		_ = doc.Set("request.labels.request_id", rotatedReqID)
+	}
 }
 
 func generateImageGenRequestID() string {
