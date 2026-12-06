@@ -1520,3 +1520,194 @@ func TestAntigravityCompactFlatContinuationSnakeCaseEnvelope_Issue8851(t *testin
 		}
 	}
 }
+
+func TestAntigravityClaude55StructuredOutputDowngradesNumericAndWhitespaceForcedModes_Issue8872(t *testing.T) {
+	exec := NewAntigravityExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		ID:       "auth-8872",
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-8872"},
+	}
+	sel := cliproxyauth.AntigravityModelSelection{ID: "claude-sonnet-5-5"}
+
+	cases := []struct {
+		name          string
+		container     string
+		callingKey    string
+		allowKey      string
+		modeRaw       string
+		wantDowngrade bool
+	}{
+		{
+			name:          "numeric_validated_4_routes_v1internal_and_downgrades",
+			container:     "toolConfig",
+			callingKey:    "functionCallingConfig",
+			allowKey:      "allowedFunctionNames",
+			modeRaw:       "4",
+			wantDowngrade: true,
+		},
+		{
+			name:          "numeric_any_2_snake_downgrades",
+			container:     "tool_config",
+			callingKey:    "function_calling_config",
+			allowKey:      "allowed_function_names",
+			modeRaw:       "2",
+			wantDowngrade: true,
+		},
+		{
+			name:          "whitespace_validated_routes_v1internal_and_downgrades",
+			container:     "toolConfig",
+			callingKey:    "functionCallingConfig",
+			allowKey:      "allowedFunctionNames",
+			modeRaw:       `" VALIDATED "`,
+			wantDowngrade: true,
+		},
+		{
+			name:          "control_numeric_none_3_preserved",
+			container:     "toolConfig",
+			callingKey:    "functionCallingConfig",
+			allowKey:      "allowedFunctionNames",
+			modeRaw:       "3",
+			wantDowngrade: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"responseSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},"responseMimeType":"application/json"},"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}]}],"` + tc.container + `":{"` + tc.callingKey + `":{"mode":` + tc.modeRaw + `,"` + tc.allowKey + `":["lookup"]}}}}`
+			built, errBuild := exec.buildRequestForModelDocRouted(
+				context.Background(),
+				auth,
+				"tok-8872",
+				sel,
+				ojson.NewDocString(payload),
+				false,
+				"",
+				"https://daily-cloudcode-pa.googleapis.com",
+				false,
+			)
+			if errBuild != nil {
+				t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+			}
+			basePath := "request." + tc.container + "." + tc.callingKey
+			modeRes := ojson.GetBytes(built.payload, basePath+".mode")
+			allowRes := ojson.GetBytes(built.payload, basePath+"."+tc.allowKey)
+			if tc.wantDowngrade {
+				if modeRes.Type != ojson.String || modeRes.Str != "AUTO" {
+					t.Fatalf("mode = %s (type %v), want string \"AUTO\"; payload=%s", modeRes.Raw, modeRes.Type, built.payload)
+				}
+				if allowRes.Exists() {
+					t.Fatalf("expected %s to be deleted after AUTO downgrade; payload=%s", tc.allowKey, built.payload)
+				}
+			} else {
+				if modeRes.Raw != tc.modeRaw {
+					t.Fatalf("mode raw = %s, want untouched %s; payload=%s", modeRes.Raw, tc.modeRaw, built.payload)
+				}
+			}
+		})
+	}
+
+	t.Run("aicode_eligible_string_4_routes_v1internal_and_downgrades", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			container  string
+			callingKey string
+			allowKey   string
+			modeRaw    string
+		}{
+			{
+				name:       "string_4_camel",
+				container:  "toolConfig",
+				callingKey: "functionCallingConfig",
+				allowKey:   "allowedFunctionNames",
+				modeRaw:    `"4"`,
+			},
+			{
+				name:       "whitespace_string_4_snake",
+				container:  "tool_config",
+				callingKey: "function_calling_config",
+				allowKey:   "allowed_function_names",
+				modeRaw:    `" 4 "`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetAntigravityAICodeCaches()
+				t.Cleanup(resetAntigravityAICodeCaches)
+				t.Setenv("USE_AICODE", "")
+
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() == "https://oauth2.googleapis.com/token" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"downscoped-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+						}, nil
+					}
+					t.Fatalf("unexpected HTTP call to %s", req.URL.String())
+					return nil, nil
+				})
+
+				aicodeExec := NewAntigravityExecutor(&config.Config{
+					Antigravity: config.AntigravityConfig{
+						AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha,
+					},
+				})
+				aicodeAuth := &cliproxyauth.Auth{
+					ID:                "auth-8872-aicode-" + tc.name,
+					Provider:          "antigravity",
+					RegistrationEpoch: 1,
+					Metadata: map[string]any{
+						"access_token":  "broad-access-tok",
+						"refresh_token": "rt-8872-" + tc.name,
+						"project_id":    "proj-8872-aicode",
+						"paid_tier":     "g1-pro-tier",
+						"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+					},
+				}
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+				payload := `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"responseSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},"responseMimeType":"application/json"},"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}]}],"` + tc.container + `":{"` + tc.callingKey + `":{"mode":` + tc.modeRaw + `,"` + tc.allowKey + `":["lookup"]}}}}`
+
+				built, errBuild := aicodeExec.buildRequestForModelDocRouted(
+					ctx,
+					aicodeAuth,
+					"tok-8872",
+					sel,
+					ojson.NewDocString(payload),
+					false,
+					"",
+					"https://daily-cloudcode-pa.googleapis.com",
+					false,
+				)
+				if errBuild != nil {
+					t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+				}
+				if built.usingAICode {
+					t.Fatalf("expected v1internal route for explicit VALIDATED mode %s, got usingAICode=true", tc.modeRaw)
+				}
+				basePath := "request." + tc.container + "." + tc.callingKey
+				modeRes := ojson.GetBytes(built.payload, basePath+".mode")
+				if modeRes.Type != ojson.String || modeRes.Str != "AUTO" {
+					t.Fatalf("mode = %s (type %v), want string \"AUTO\"; payload=%s", modeRes.Raw, modeRes.Type, built.payload)
+				}
+				if ojson.GetBytes(built.payload, basePath+"."+tc.allowKey).Exists() {
+					t.Fatalf("expected %s to be deleted after AUTO downgrade; payload=%s", tc.allowKey, built.payload)
+				}
+			})
+		}
+	})
+
+	t.Run("antigravityToolChoiceModeIsValidatedDoc_exact_int_and_string_4", func(t *testing.T) {
+		if !antigravityToolChoiceModeIsValidatedDoc(ojson.NewDocString(`{"request":{"toolConfig":{"functionCallingConfig":{"mode":"4"}}}}`)) {
+			t.Errorf("expected string \"4\" to be recognized as VALIDATED")
+		}
+		if !antigravityToolChoiceModeIsValidatedDoc(ojson.NewDocString(`{"request":{"tool_config":{"function_calling_config":{"mode":" 4 "}}}}`)) {
+			t.Errorf("expected whitespace-padded string \" 4 \" to be recognized as VALIDATED")
+		}
+		if !antigravityToolChoiceModeIsValidatedDoc(ojson.NewDocString(`{"request":{"toolConfig":{"functionCallingConfig":{"mode":4.0}}}}`)) {
+			t.Errorf("expected exact integer number 4.0 to be recognized as VALIDATED")
+		}
+		if antigravityToolChoiceModeIsValidatedDoc(ojson.NewDocString(`{"request":{"toolConfig":{"functionCallingConfig":{"mode":4.5}}}}`)) {
+			t.Errorf("non-integer mode 4.5 must not be recognized as VALIDATED")
+		}
+	})
+}
