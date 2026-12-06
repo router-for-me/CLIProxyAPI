@@ -31,6 +31,7 @@ var _ RequestLifecyclePlugin = (*compileTimePlugin)(nil)
 var _ ResponseInterceptor = (*compileTimePlugin)(nil)
 var _ StreamChunkInterceptor = (*compileTimePlugin)(nil)
 var _ WebSocketResponseObserver = (*compileTimePlugin)(nil)
+var _ CompactionProvider = (*compileTimePlugin)(nil)
 var _ ThinkingApplier = (*compileTimePlugin)(nil)
 var _ UsagePlugin = (*compileTimePlugin)(nil)
 var _ CommandLinePlugin = (*compileTimePlugin)(nil)
@@ -907,6 +908,66 @@ func (compileTimePlugin) FetchQuota(context.Context, QuotaFetchRequest) (QuotaFe
 
 func (compileTimePlugin) ResetQuota(context.Context, QuotaResetRequest) (QuotaResetResponse, error) {
 	return QuotaResetResponse{}, nil
+}
+
+func (compileTimePlugin) Compact(context.Context, CompactionRequest) (CompactionResponse, error) {
+	return CompactionResponse{}, nil
+}
+
+func (compileTimePlugin) SealCompaction(context.Context, CompactionSealRequest) (CompactionSealResponse, error) {
+	return CompactionSealResponse{}, nil
+}
+
+func (compileTimePlugin) ExpandCompaction(context.Context, CompactionExpandRequest) (CompactionExpandResponse, error) {
+	return CompactionExpandResponse{}, nil
+}
+
+func TestCompactionAndModelRouteAltTypesJSONRoundTrip(t *testing.T) {
+	routeReq := ModelRouteRequest{
+		SourceFormat:   "openai-response",
+		RequestedModel: "claude-sonnet-5",
+		Alt:            "responses/compact",
+	}
+	rawRoute, errRoute := json.Marshal(routeReq)
+	if errRoute != nil {
+		t.Fatalf("Marshal(ModelRouteRequest) error = %v", errRoute)
+	}
+	var decodedRoute ModelRouteRequest
+	if errUnmarshal := json.Unmarshal(rawRoute, &decodedRoute); errUnmarshal != nil {
+		t.Fatalf("Unmarshal(ModelRouteRequest) error = %v", errUnmarshal)
+	}
+	if decodedRoute.Alt != "responses/compact" {
+		t.Fatalf("decodedRoute.Alt = %q, want responses/compact", decodedRoute.Alt)
+	}
+
+	compactResp := CompactionResponse{
+		Handled:          true,
+		SummaryPrompt:    "Custom summary prompt",
+		SummaryBody:      []byte(`{"model":"claude-sonnet-5","input":[]}`),
+		Summary:          "Concise state summary",
+		EncryptedContent: "plugin-v1:capsule",
+		ItemID:           "cmp_plugin_1",
+		ResponseID:       "resp_plugin_1",
+		Usage: &CompactionUsage{
+			InputTokens:     100,
+			OutputTokens:    40,
+			TotalTokens:     140,
+			CachedTokens:    20,
+			ReasoningTokens: 5,
+		},
+		Headers: http.Header{"X-Compaction": []string{"plugin"}},
+	}
+	rawCompact, errCompact := json.Marshal(compactResp)
+	if errCompact != nil {
+		t.Fatalf("Marshal(CompactionResponse) error = %v", errCompact)
+	}
+	var decodedCompact CompactionResponse
+	if errUnmarshal := json.Unmarshal(rawCompact, &decodedCompact); errUnmarshal != nil {
+		t.Fatalf("Unmarshal(CompactionResponse) error = %v", errUnmarshal)
+	}
+	if !decodedCompact.Handled || decodedCompact.EncryptedContent != "plugin-v1:capsule" || decodedCompact.ItemID != "cmp_plugin_1" || decodedCompact.Usage == nil || decodedCompact.Usage.TotalTokens != 140 {
+		t.Fatalf("decodedCompact = %#v", decodedCompact)
+	}
 }
 
 func TestHostAffinityLookupTypes(t *testing.T) {

@@ -169,6 +169,9 @@ type Capabilities struct {
 	StreamChunkInterceptor StreamChunkInterceptor
 	// WebSocketResponseObserver receives upstream WebSocket response events during execution.
 	WebSocketResponseObserver WebSocketResponseObserver
+	// CompactionProvider optionally takes over local Responses compaction summary generation,
+	// capsule sealing, and replay expansion at executor compaction boundaries.
+	CompactionProvider CompactionProvider
 	// ThinkingApplier applies validated thinking configuration to provider payloads.
 	ThinkingApplier ThinkingApplier
 	// UsagePlugin receives completed usage records.
@@ -947,6 +950,8 @@ type ModelRouteRequest struct {
 	RequestedModel string
 	// Stream reports whether the request expects streaming output.
 	Stream bool
+	// Alt carries an alternate route or mode hint when present (for example "responses/compact").
+	Alt string
 	// Headers contains inbound request headers.
 	Headers http.Header
 	// Query contains inbound query parameters.
@@ -2343,4 +2348,143 @@ type QuotaResetRequest struct {
 type QuotaResetResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message,omitempty"`
+}
+
+// CompactionProvider optionally takes over local Responses compaction summary
+// generation, capsule sealing, and replay expansion at executor compaction boundaries.
+type CompactionProvider interface {
+	Compact(context.Context, CompactionRequest) (CompactionResponse, error)
+	SealCompaction(context.Context, CompactionSealRequest) (CompactionSealResponse, error)
+	ExpandCompaction(context.Context, CompactionExpandRequest) (CompactionExpandResponse, error)
+}
+
+// CompactionUsage carries token usage counters reported for a compaction summary.
+type CompactionUsage struct {
+	InputTokens     int `json:"input_tokens,omitempty"`
+	OutputTokens    int `json:"output_tokens,omitempty"`
+	TotalTokens     int `json:"total_tokens,omitempty"`
+	CachedTokens    int `json:"cached_tokens,omitempty"`
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
+}
+
+// CompactionRequest describes a local Responses compaction turn offered to a compaction plugin.
+type CompactionRequest struct {
+	// Plugin is the metadata of the plugin being executed.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// PluginID is the host-local plugin identifier for the provider being executed.
+	PluginID string `json:"plugin_id,omitempty"`
+	// RequestID uniquely identifies one model execution when available.
+	RequestID string `json:"request_id,omitempty"`
+	// TraceID identifies the parent inbound HTTP request when available.
+	TraceID string `json:"trace_id,omitempty"`
+	// Provider identifies the built-in executor handling this request.
+	Provider string `json:"provider,omitempty"`
+	// Model is the current execution model (may include thinking suffix).
+	Model string `json:"model,omitempty"`
+	// BaseModel is the normalized execution model without thinking suffix.
+	BaseModel string `json:"base_model,omitempty"`
+	// RequestedModel is the original client-requested model before alias/pool rewriting.
+	RequestedModel string `json:"requested_model,omitempty"`
+	// SourceFormat is the original client protocol format.
+	SourceFormat string `json:"source_format,omitempty"`
+	// Alt is the alternate route hint ("responses/compact" or "").
+	Alt string `json:"alt,omitempty"`
+	// Stream reports whether the downstream caller expects streaming SSE output.
+	Stream bool `json:"stream,omitempty"`
+	// Headers contains the current request headers.
+	Headers http.Header `json:"headers,omitempty"`
+	// Body contains the compaction source payload with prior recognized capsules already expanded.
+	Body []byte `json:"body,omitempty"`
+	// DefaultSummaryPrompt is the host's default single-sentence summary prompt.
+	DefaultSummaryPrompt string `json:"default_summary_prompt,omitempty"`
+	// CallerScope carries the opaque caller scope handle when available.
+	CallerScope string `json:"caller_scope,omitempty"`
+	// Metadata is a best-effort cloned context snapshot. Treat it as read-only and JSON-like.
+	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
+// CompactionResponse returns a compaction plugin decision for a local compaction turn.
+//
+// When Handled is false, the host falls through to the next plugin or built-in compaction.
+// When Handled is true:
+//   - If Reject is true, the host fails the request with RejectStatusCode (default 502).
+//   - If Summary or EncryptedContent is non-empty, the host takes the plugin's direct result
+//     (sealing Summary if EncryptedContent is empty) and wraps it into response.compaction JSON or SSE.
+//   - Otherwise, if SummaryBody or SummaryPrompt is non-empty, the selected built-in executor runs the
+//     upstream summary request with its selected auth, usage accounting, payload rules, and Home lifecycle intact.
+type CompactionResponse struct {
+	// Handled reports whether the plugin handled this compaction turn.
+	Handled bool `json:"handled"`
+	// SummaryPrompt overrides the built-in summary prompt text when the executor runs the summary turn.
+	SummaryPrompt string `json:"summary_prompt,omitempty"`
+	// SummaryBody overrides the OpenAI Responses request payload sent by the executor for the summary turn.
+	SummaryBody []byte `json:"summary_body,omitempty"`
+	// Summary is the plaintext summary text produced directly by the plugin.
+	Summary string `json:"summary,omitempty"`
+	// EncryptedContent is a pre-sealed opaque compaction capsule produced directly by the plugin.
+	EncryptedContent string `json:"encrypted_content,omitempty"`
+	// ItemID optionally sets the compaction output item ID.
+	ItemID string `json:"item_id,omitempty"`
+	// ResponseID optionally sets the compaction response ID.
+	ResponseID string `json:"response_id,omitempty"`
+	// Headers optionally supplies response headers when taking over summary generation directly.
+	Headers http.Header `json:"headers,omitempty"`
+	// Usage optionally supplies token usage counters when taking over summary generation directly.
+	Usage *CompactionUsage `json:"usage,omitempty"`
+	// Reject explicitly fails this compaction request instead of falling back to built-in compaction.
+	Reject bool `json:"reject,omitempty"`
+	// RejectStatusCode optionally sets the HTTP status code (400-599) when Reject is true.
+	RejectStatusCode int `json:"reject_status_code,omitempty"`
+	// RejectMessage optionally sets the error message when Reject is true.
+	RejectMessage string `json:"reject_message,omitempty"`
+}
+
+// CompactionSealRequest asks a compaction plugin to seal plaintext summary text into an opaque capsule.
+type CompactionSealRequest struct {
+	Plugin         Metadata       `json:"plugin,omitempty"`
+	PluginID       string         `json:"plugin_id,omitempty"`
+	RequestID      string         `json:"request_id,omitempty"`
+	TraceID        string         `json:"trace_id,omitempty"`
+	Provider       string         `json:"provider,omitempty"`
+	Model          string         `json:"model,omitempty"`
+	BaseModel      string         `json:"base_model,omitempty"`
+	RequestedModel string         `json:"requested_model,omitempty"`
+	Summary        string         `json:"summary"`
+	CallerScope    string         `json:"caller_scope,omitempty"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+}
+
+// CompactionSealResponse returns a plugin-sealed compaction capsule.
+type CompactionSealResponse struct {
+	Handled          bool   `json:"handled"`
+	EncryptedContent string `json:"encrypted_content,omitempty"`
+	ItemID           string `json:"item_id,omitempty"`
+	ResponseID       string `json:"response_id,omitempty"`
+}
+
+// CompactionExpandRequest asks a compaction plugin to recognize and expand a custom replayed compaction item.
+type CompactionExpandRequest struct {
+	Plugin           Metadata       `json:"plugin,omitempty"`
+	PluginID         string         `json:"plugin_id,omitempty"`
+	RequestID        string         `json:"request_id,omitempty"`
+	TraceID          string         `json:"trace_id,omitempty"`
+	Provider         string         `json:"provider,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	BaseModel        string         `json:"base_model,omitempty"`
+	RequestedModel   string         `json:"requested_model,omitempty"`
+	ItemID           string         `json:"item_id,omitempty"`
+	EncryptedContent string         `json:"encrypted_content,omitempty"`
+	RawItem          []byte         `json:"raw_item,omitempty"`
+	CallerScope      string         `json:"caller_scope,omitempty"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
+}
+
+// CompactionExpandResponse returns the expanded replay content for a plugin-recognized compaction item.
+type CompactionExpandResponse struct {
+	Handled          bool              `json:"handled"`
+	Summary          string            `json:"summary,omitempty"`
+	ReplacementItems []json.RawMessage `json:"replacement_items,omitempty"`
+	Reject           bool              `json:"reject,omitempty"`
+	RejectStatusCode int               `json:"reject_status_code,omitempty"`
+	RejectMessage    string            `json:"reject_message,omitempty"`
 }
