@@ -134,6 +134,10 @@ func (s *Server) setupRoutes() {
 
 	// Claude Code subscription usage, served from recorded quota snapshots.
 	s.engine.GET("/api/oauth/usage", AuthMiddleware(s.accessManager), s.handleOAuthUsage)
+	// Codex CLI rate-limit status for both chatgpt_base_url path styles,
+	// served from recorded quota snapshots.
+	s.engine.GET("/backend-api/wham/usage", AuthMiddleware(s.accessManager), s.handleCodexUsage)
+	s.engine.GET("/api/codex/usage", AuthMiddleware(s.accessManager), s.handleCodexUsage)
 
 	// Gemini compatible API routes
 	v1beta := s.engine.Group("/v1beta")

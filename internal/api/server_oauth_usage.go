@@ -44,11 +44,11 @@ func oauthUsagePayload(auths []*coreauth.Auth, now time.Time) gin.H {
 	for _, key := range oauthUsageWindowKeys {
 		payload[key] = nil
 	}
-	auth := oauthUsageAuth(auths, now)
+	auth := usageReportAuth(auths, "claude", now)
 	if auth == nil {
 		return payload
 	}
-	for _, window := range oauthUsageWindows(auth) {
+	for _, window := range usageReportWindows(auth) {
 		key := oauthUsageWindowKeys[window.Name]
 		item := gin.H{"utilization": nil, "resets_at": nil}
 		switch {
@@ -69,26 +69,27 @@ func oauthUsagePayload(auths []*coreauth.Auth, now time.Time) gin.H {
 	return payload
 }
 
-// oauthUsageAuth picks the Claude credential whose quota /api/oauth/usage
-// reports. It returns nil when no enabled Claude credential has quota data.
-func oauthUsageAuth(auths []*coreauth.Auth, now time.Time) *coreauth.Auth {
-	claude := make([]*coreauth.Auth, 0, len(auths))
+// usageReportAuth picks the credential of provider whose quota a usage
+// endpoint reports. It returns nil when no enabled credential of that provider
+// has quota data.
+func usageReportAuth(auths []*coreauth.Auth, provider string, now time.Time) *coreauth.Auth {
+	matching := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
 		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled ||
-			!strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			!strings.EqualFold(strings.TrimSpace(auth.Provider), provider) {
 			continue
 		}
-		claude = append(claude, auth)
+		matching = append(matching, auth)
 	}
 
-	ranked, preferredID := coreauth.PreviewSoonestReset(claude, "claude", "", now)
+	ranked, preferredID := coreauth.PreviewSoonestReset(matching, provider, "", now)
 	var newestAvailable, newestAny *coreauth.Auth
 	for _, candidate := range ranked {
 		auth := candidate.Auth
 		if preferredID != "" && auth.ID == preferredID {
 			return auth
 		}
-		if len(oauthUsageWindows(auth)) == 0 {
+		if len(usageReportWindows(auth)) == 0 {
 			continue
 		}
 		if candidate.Available && newerQuotaSnapshot(auth, newestAvailable) {
@@ -104,12 +105,17 @@ func oauthUsageAuth(auths []*coreauth.Auth, now time.Time) *coreauth.Auth {
 	return newestAny
 }
 
-// oauthUsageWindows returns the reported windows of auth that carry a
-// utilization or reset time; status-only windows have nothing to show.
-func oauthUsageWindows(auth *coreauth.Auth) []coreauth.QuotaWindow {
+// usageReportWindows returns the reportable windows of auth that carry a
+// utilization or reset time; status-only windows have nothing to show. Claude
+// credentials only report the windows /api/oauth/usage has keys for.
+func usageReportWindows(auth *coreauth.Auth) []coreauth.QuotaWindow {
+	claude := strings.EqualFold(strings.TrimSpace(auth.Provider), "claude")
 	var windows []coreauth.QuotaWindow
 	for _, window := range coreauth.QuotaWindowsForAuth(auth) {
-		if _, ok := oauthUsageWindowKeys[window.Name]; ok && (window.UsedPercent != nil || !window.ResetAt.IsZero()) {
+		if _, ok := oauthUsageWindowKeys[window.Name]; claude && !ok {
+			continue
+		}
+		if window.UsedPercent != nil || !window.ResetAt.IsZero() {
 			windows = append(windows, window)
 		}
 	}
