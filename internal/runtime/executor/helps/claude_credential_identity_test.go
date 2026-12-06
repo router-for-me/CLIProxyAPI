@@ -77,6 +77,94 @@ func assertClaudeSessionUUIDv4(t *testing.T, label, value string) {
 	}
 }
 
+func TestClaudeDatePinConversationPrecedence(t *testing.T) {
+	const sessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	for _, test := range []struct {
+		name      string
+		headers   http.Header
+		payload   string
+		execution string
+		want      string
+	}{
+		{name: "Pi session", want: "clientreq:pi-session"},
+		{name: "Pi outranks execution without a valid Claude UUID", headers: http.Header{"X-Claude-Code-Session-Id": {"invalid-uuid"}}, execution: "execution-session", want: "clientreq:pi-session"},
+		{name: "generic session outranks Claude", headers: http.Header{"X-Session-ID": {"explicit"}, "X-Claude-Code-Session-Id": {sessionID}}, want: "header:explicit"},
+		{name: "execution outranks Claude and Pi", headers: http.Header{"X-Claude-Code-Session-Id": {sessionID}}, execution: "execution-session", want: "execution:execution-session"},
+		{name: "execution outranks nested Claude metadata", payload: `{"request":{"metadata":{"user_id":"user_test_acc__session_` + sessionID + `"}}}`, execution: "execution-session", want: "execution:execution-session"},
+		{name: "Claude outranks Pi", headers: http.Header{"X-Claude-Code-Session-Id": {sessionID}}, want: "claude:" + sessionID},
+		{name: "Responses conversation outranks cache and Pi", payload: `{"prompt_cache_key":"shared-prefix","conversation":{"id":"body-session"}}`, want: "conv:body-session"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			headers := test.headers.Clone()
+			if headers == nil {
+				headers = make(http.Header)
+			}
+			headers.Set("X-Client-Request-Id", "pi-session")
+			metadata := map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: test.execution}
+			got := ClaudeDatePinSessionForRequest(headers, []byte(test.payload), nil, false, metadata)
+			if want := claudeDatePinUUID(test.want); got.ID != want {
+				t.Errorf("date pin session = %+v, want writable key %q (%s)", got, want, test.want)
+			}
+		})
+	}
+}
+
+func TestClaudeCompatibleSessionCanonicalizesUUIDAcrossSources(t *testing.T) {
+	const sessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	auth := &cliproxyauth.Auth{ID: "credential-one"}
+	for _, agentID := range []string{"main", "Worker:One"} {
+		t.Run(agentID, func(t *testing.T) {
+			headers := http.Header{}
+			headers.Set("X-Claude-Code-Session-Id", strings.ToUpper(sessionID))
+			headers.Set("X-Claude-Code-Agent-Id", agentID)
+			doc := ojson.NewDocString(`{"metadata":{}}`)
+			const metadataSession = `{"session_id":"` + sessionID + `","agent_id":"`
+			if errSet := doc.Set("metadata.user_id", metadataSession+agentID+`"}`); errSet != nil {
+				t.Fatal(errSet)
+			}
+			payload := doc.Bytes()
+			headerUUID := ClaudeAgentSessionUUIDForRequestWithCredential(headers, nil, nil, false, auth, "")
+			metadataUUID := ClaudeAgentSessionUUIDForRequestWithCredential(nil, payload, nil, false, auth, "")
+			assertClaudeSessionUUIDv4(t, "compatible session", headerUUID)
+			if headerUUID != metadataUUID || headerUUID == sessionID {
+				t.Errorf("proxy UUIDs from header and metadata = %q and %q, want the same derived UUID", headerUUID, metadataUUID)
+			}
+			otherUUID := ClaudeAgentSessionUUIDForRequestWithCredential(headers, nil, nil, false, &cliproxyauth.Auth{ID: "credential-two"}, "")
+			if headerUUID == otherUUID {
+				t.Errorf("proxy UUID collided across credentials: %q", headerUUID)
+			}
+			want := "claude:" + sessionID
+			if agentID != "main" {
+				want += ":agent:" + agentID
+			}
+			headerKey := ClaudeDatePinSessionForRequest(headers, nil, nil, false)
+			metadataKey := ClaudeDatePinSessionForRequest(nil, payload, nil, false)
+			if headerKey.ID != claudeDatePinUUID(want) || metadataKey != headerKey {
+				t.Errorf("date pin sessions = %+v and %+v, want key for %q", headerKey, metadataKey, want)
+			}
+		})
+	}
+}
+
+func TestClaudeCompatibleSessionCanonicalizesLegacyUUIDWithMalformedHeader(t *testing.T) {
+	const sessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	headers := http.Header{"X-Claude-Code-Session-Id": {"invalid-uuid"}}
+	legacyPayload := func(id string) []byte {
+		return []byte(`{"metadata":{"user_id":"user_test_acc__session_` + id + `"}}`)
+	}
+	lower, upper := legacyPayload(sessionID), legacyPayload(strings.ToUpper(sessionID))
+	lowerPin := ClaudeDatePinSessionForRequest(headers, lower, nil, false)
+	upperPin := ClaudeDatePinSessionForRequest(headers, upper, nil, false)
+	if lowerPin.ID != sessionID || upperPin != lowerPin {
+		t.Errorf("date pins from lowercase and uppercase metadata = %+v and %+v, want %q", lowerPin, upperPin, sessionID)
+	}
+	lowerUUID := ClaudeAgentSessionUUIDForRequest(headers, lower, nil, false)
+	upperUUID := ClaudeAgentSessionUUIDForRequest(headers, upper, nil, false)
+	if lowerUUID == "" || lowerUUID == sessionID || upperUUID != lowerUUID {
+		t.Errorf("proxy UUIDs from lowercase and uppercase metadata = %q and %q, want the same derived UUID", lowerUUID, upperUUID)
+	}
+}
+
 func TestClaudeAgentSessionUUIDUsesExecutionAndDerivedIdentity(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -174,19 +262,15 @@ func TestClaudeAgentSessionUUIDForRequestWithCredential(t *testing.T) {
 		t.Fatalf("unconfirmed turn 1 session collided across credentials: %q", sidTurn1A)
 	}
 
-	// Date-pin session key preserves legacy primary identity + SHA-1 derivation
-	// for upgrade compatibility (both explicit headers and multi-turn fullHash keys).
+	// Explicit date pin keys preserve the legacy SHA-1 derivation.
 	const headerSess = "legacy-upgrade-session"
 	wantLegacyKey := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api\x00claude\x00agent-conversation\x00header:"+headerSess)).String()
-	gotDatePinKey := ClaudeDatePinSessionIDForRequest(http.Header{"X-Session-ID": {headerSess}}, turn1, turn1, false)
-	if gotDatePinKey != wantLegacyKey {
-		t.Fatalf("ClaudeDatePinSessionIDForRequest() = %q, want legacy key %q", gotDatePinKey, wantLegacyKey)
+	gotDatePin := ClaudeDatePinSessionForRequest(http.Header{"X-Session-ID": {headerSess}}, turn1, turn1, false)
+	if gotDatePin.ID != wantLegacyKey {
+		t.Fatalf("ClaudeDatePinSessionForRequest() = %+v, want writable legacy key %q", gotDatePin, wantLegacyKey)
 	}
-	legacyTurn2Identity := cliproxyauth.ExtractSessionID(nil, turn2, nil)
-	wantLegacyTurn2Key := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api\x00claude\x00agent-conversation\x00"+legacyTurn2Identity)).String()
-	gotTurn2DatePinKey := ClaudeDatePinSessionIDForRequest(nil, turn2, turn2, false)
-	if gotTurn2DatePinKey != wantLegacyTurn2Key {
-		t.Fatalf("ClaudeDatePinSessionIDForRequest(turn2) = %q, want legacy fullHash key %q", gotTurn2DatePinKey, wantLegacyTurn2Key)
+	if got := ClaudeDatePinSessionForRequest(nil, turn2, turn2, false); got.ID != "" {
+		t.Fatalf("implicit conversation resolved an explicit date pin: %+v", got)
 	}
 }
 
