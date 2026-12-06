@@ -33,6 +33,9 @@ const ReasoningEffortMetadataKey = "reasoning_effort"
 // ServiceTierMetadataKey stores the client-requested service tier for usage logs.
 const ServiceTierMetadataKey = "service_tier"
 
+// InterceptedServiceTierMetadataKey stores the service tier after before-auth interception.
+const InterceptedServiceTierMetadataKey = "intercepted_service_tier"
+
 // GenerateMetadataKey stores whether the client requested actual generation for usage logs.
 // Missing or true means generation is enabled; only an explicit false disables generation.
 const GenerateMetadataKey = "generate"

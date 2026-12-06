@@ -120,7 +120,7 @@ func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handler
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
 	addModelExecutionSourceMetadata(reqMeta, false)
 	setReasoningEffortMetadata(reqMeta, handlerType, normalizedModel, rawJSON)
-	setServiceTierMetadata(reqMeta, rawJSON)
+	setServiceTierMetadata(reqMeta, handlerType, rawJSON)
 	setGenerateMetadata(reqMeta, rawJSON)
 	originalRequest := rawJSON
 	if ctxOriginal := originalRequestFromContext(ctx); len(ctxOriginal) > 0 {
@@ -504,7 +504,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	addAuthSelectionModelMetadata(reqMeta, execOptions.AuthSelectionModel)
 	addModelExecutionSourceMetadata(reqMeta, execOptions.InternalSource)
 	setReasoningEffortMetadata(reqMeta, entryProtocol, normalizedModel, rawJSON)
-	setServiceTierMetadata(reqMeta, rawJSON)
+	setServiceTierMetadata(reqMeta, entryProtocol, rawJSON)
 	setGenerateMetadata(reqMeta, rawJSON)
 	payload := rawJSON
 	if len(payload) == 0 {

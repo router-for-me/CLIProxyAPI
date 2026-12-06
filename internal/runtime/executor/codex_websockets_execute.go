@@ -149,8 +149,12 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if errSession != nil {
 		return resp, errSession
 	}
+	helps.NormalizeCodexServiceTierDoc(doc, auth)
 	helps.FinalizePayloadDoc(ctx, doc)
 	body = doc.Bytes()
+	if errTier := helps.ValidateCodexServiceTier(body, auth); errTier != nil {
+		return resp, errTier
+	}
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {
 		return resp, errMarker
 	}
