@@ -99,6 +99,44 @@ func GetAntigravityModels() []*ModelInfo {
 	return cloneModelInfos(getModels().Antigravity)
 }
 
+// googleAIPlanModels is the fixed model list Google publishes for the AI plan
+// (Google AI Ultra) per-user-quota route. Plan tokens cannot call models.list.
+var googleAIPlanModels = []*ModelInfo{
+	{
+		ID: "gemini-4-hydrogen", Object: "model", OwnedBy: "google-ai-plan", Type: "google-ai-plan",
+		DisplayName: "Gemini 4 Hydrogen", Name: "gemini-4-hydrogen", Created: 1762454400,
+		ContextLength: 1048576, MaxCompletionTokens: 65536,
+		SupportedInputModalities:  []string{"text", "image"},
+		SupportedOutputModalities: []string{"text"},
+	},
+	{
+		ID: "gemini-4-neon", Object: "model", OwnedBy: "google-ai-plan", Type: "google-ai-plan",
+		DisplayName: "Gemini 4 Neon", Name: "gemini-4-neon", Created: 1762454400,
+		ContextLength: 1048576, MaxCompletionTokens: 65536,
+		SupportedInputModalities:  []string{"text", "image"},
+		SupportedOutputModalities: []string{"text"},
+	},
+	{
+		ID: "gemini-4-carbon", Object: "model", OwnedBy: "google-ai-plan", Type: "google-ai-plan",
+		DisplayName: "Gemini 4 Carbon", Name: "gemini-4-carbon", Created: 1762454400,
+		ContextLength: 1048576, MaxCompletionTokens: 65536,
+		SupportedInputModalities:  []string{"text", "image"},
+		SupportedOutputModalities: []string{"text"},
+	},
+	{
+		ID: "gemini-3.5-flash-lite", Object: "model", OwnedBy: "google-ai-plan", Type: "google-ai-plan",
+		DisplayName: "Gemini 3.5 Flash-Lite", Name: "gemini-3.5-flash-lite", Created: 1762454400,
+		ContextLength: 1048576, MaxCompletionTokens: 65536,
+		SupportedInputModalities:  []string{"text", "image"},
+		SupportedOutputModalities: []string{"text"},
+	},
+}
+
+// GetGoogleAIPlanModels returns the fixed Google AI plan model definitions.
+func GetGoogleAIPlanModels() []*ModelInfo {
+	return cloneModelInfos(googleAIPlanModels)
+}
+
 // AntigravityWebSearchModelFor returns the Antigravity model that should run a
 // native web search request for modelID.
 func AntigravityWebSearchModelFor(modelID string) string {

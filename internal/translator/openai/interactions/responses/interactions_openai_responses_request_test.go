@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestConvertOpenAIResponsesRequestToInteractions(t *testing.T) {
@@ -923,7 +924,7 @@ func TestConvertOpenAIResponsesRequestDevinGeminiThoughtSignature(t *testing.T) 
 	_ = doc.Set("input.3.encrypted_content", "claude#"+sig)
 	raw := doc.Bytes()
 
-	nonDevin, errNonDevin := convertOpenAIResponsesRequestToInteractions("devin/gemini-4-neon", raw, false, false)
+	nonDevin, errNonDevin := convertOpenAIResponsesRequestToInteractions("devin/gemini-4-neon", raw, false, false, false)
 	if errNonDevin != nil {
 		t.Fatalf("convert without replayDevin: %v", errNonDevin)
 	}
@@ -931,7 +932,7 @@ func TestConvertOpenAIResponsesRequestDevinGeminiThoughtSignature(t *testing.T) 
 		t.Fatalf("without replayDevin, Gemini reasoning must be dropped; input.1.type = %q. Output: %s", got, string(nonDevin))
 	}
 
-	devinOut, errDevin := convertOpenAIResponsesRequestToInteractions("devin/gemini-4-neon", raw, false, true)
+	devinOut, errDevin := convertOpenAIResponsesRequestToInteractions("devin/gemini-4-neon", raw, false, true, false)
 	if errDevin != nil {
 		t.Fatalf("convert with replayDevin: %v", errDevin)
 	}
@@ -949,5 +950,72 @@ func TestConvertOpenAIResponsesRequestDevinGeminiThoughtSignature(t *testing.T) 
 	}
 	if got := ojson.GetBytesNoCopy(devinOut, "input.2.type").String(); got != "function_call" {
 		t.Fatalf("prefixed signatures must stay dropped, input.2.type = %q. Output: %s", got, string(devinOut))
+	}
+}
+
+// planTestGeminiThoughtSignature builds a replay-safe protobuf_field_2 Gemini
+// thought signature (outer field 2 wrapping field 1 payload), the shape the
+// Interactions route sanitizer keeps.
+func planTestGeminiThoughtSignature() string {
+	var inner []byte
+	inner = protowire.AppendTag(inner, 1, protowire.BytesType)
+	inner = protowire.AppendBytes(inner, []byte{0x01, 0x0c, 0x39, 0xd6, 0xc7, 0x34})
+	var outer []byte
+	outer = protowire.AppendTag(outer, 2, protowire.BytesType)
+	outer = protowire.AppendBytes(outer, inner)
+	return base64.StdEncoding.EncodeToString(outer)
+}
+
+func TestConvertOpenAIResponsesRequestReplaysPlanThoughtSignature(t *testing.T) {
+	sig := planTestGeminiThoughtSignature()
+
+	raw := []byte(`{
+		"model":"google-ai-plan/gemini-4-neon",
+		"input":[
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+			{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"thinking about it"}],"encrypted_content":"` + sig + `"},
+			{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{\"q\":\"x\"}"},
+			{"type":"function_call_output","call_id":"call_1","output":"{\"ok\":true}"}
+		],
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+	}`)
+	out, err := convertOpenAIResponsesRequestToInteractions("google-ai-plan/gemini-4-neon", raw, true, false, true)
+	if err != nil {
+		t.Fatalf("convertOpenAIResponsesRequestToInteractions() error = %v", err)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.type").String(); got != "thought" {
+		t.Fatalf("input.1.type = %q, want thought. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.signature").String(); got != sig {
+		t.Fatalf("input.1.signature = %q, want the replayed signature. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.signature_type").String(); got != "" {
+		t.Fatalf("input.1.signature_type = %q, want empty for the plan route. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.content.0.text").String(); got != "thinking about it" {
+		t.Fatalf("input.1.content.0.text = %q, want summary text. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.2.type").String(); got != "function_call" {
+		t.Fatalf("input.2.type = %q, want function_call. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.3.type").String(); got != "function_result" {
+		t.Fatalf("input.3.type = %q, want function_result. Output: %s", got, string(out))
+	}
+}
+
+func TestConvertOpenAIResponsesRequestDropsUnrecognizedReasoning(t *testing.T) {
+	raw := []byte(`{
+		"model":"google-ai-plan/gemini-4-neon",
+		"input":[
+			{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"hmm"}],"encrypted_content":"foreign-signature"},
+			{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{}"}
+		]
+	}`)
+	out, err := convertOpenAIResponsesRequestToInteractions("google-ai-plan/gemini-4-neon", raw, true, false, true)
+	if err != nil {
+		t.Fatalf("convertOpenAIResponsesRequestToInteractions() error = %v", err)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "function_call" {
+		t.Fatalf("input.0.type = %q, want unrecognized reasoning dropped. Output: %s", got, string(out))
 	}
 }
