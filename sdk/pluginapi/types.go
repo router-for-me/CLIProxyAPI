@@ -283,6 +283,48 @@ type ModelAlias struct {
 	Alias string
 }
 
+// AuthRefreshPolicyMode selects when the host refreshes a plugin credential.
+type AuthRefreshPolicyMode string
+
+const (
+	// AuthRefreshPolicyLazy refreshes on the first authenticated operation that
+	// needs a usable access token instead of rotating tokens while the
+	// credential is idle.
+	AuthRefreshPolicyLazy AuthRefreshPolicyMode = "lazy"
+	// DefaultAuthRefreshExpiryMarginSeconds is the lazy refresh margin used when
+	// AuthRefreshPolicy.ExpiryMarginSeconds is zero.
+	DefaultAuthRefreshExpiryMarginSeconds int64 = 60
+	// MaxAuthRefreshExpiryMarginSeconds bounds a policy's expiry margin.
+	MaxAuthRefreshExpiryMarginSeconds int64 = 86400
+)
+
+// AuthRefreshPolicy opts a plugin credential into a host-managed refresh policy.
+// A credential without a policy keeps the host's default scheduled refresh.
+type AuthRefreshPolicy struct {
+	// Mode selects the refresh policy. Only AuthRefreshPolicyLazy is supported.
+	Mode AuthRefreshPolicyMode `json:"mode"`
+	// ExpiryMarginSeconds is how many seconds before access-token expiry a lazy
+	// credential is refreshed on demand. Zero uses the default margin.
+	ExpiryMarginSeconds int64 `json:"expiry_margin_seconds,omitempty"`
+}
+
+// Valid reports whether the host can apply the policy.
+func (p AuthRefreshPolicy) Valid() bool {
+	if p.Mode != AuthRefreshPolicyLazy {
+		return false
+	}
+	return p.ExpiryMarginSeconds >= 0 && p.ExpiryMarginSeconds <= MaxAuthRefreshExpiryMarginSeconds
+}
+
+// ExpiryMargin returns the effective access-token expiry margin.
+func (p AuthRefreshPolicy) ExpiryMargin() time.Duration {
+	seconds := p.ExpiryMarginSeconds
+	if seconds <= 0 {
+		seconds = DefaultAuthRefreshExpiryMarginSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // AuthData describes a plugin provider auth record exchanged with the host.
 type AuthData struct {
 	// Provider is the provider key associated with the auth.
@@ -307,6 +349,9 @@ type AuthData struct {
 	Attributes map[string]string
 	// NextRefreshAfter is the earliest time the host should refresh this auth.
 	NextRefreshAfter time.Time
+	// RefreshPolicy opts this credential into a host-managed refresh policy.
+	// Omit it to keep the host's default scheduled refresh behavior.
+	RefreshPolicy *AuthRefreshPolicy `json:"refresh_policy,omitempty"`
 }
 
 // AuthParseRequest describes auth material offered to a plugin parser.

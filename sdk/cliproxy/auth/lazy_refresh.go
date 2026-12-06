@@ -1,0 +1,54 @@
+package auth
+
+import (
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+// RefreshPolicy is the host-managed refresh policy attached to a credential.
+// It is provided by native plugin auth providers through pluginapi.AuthData.
+type RefreshPolicy = pluginapi.AuthRefreshPolicy
+
+// UsesLazyRefresh reports whether the credential opted into host-managed lazy refresh.
+func (a *Auth) UsesLazyRefresh() bool {
+	return a != nil && a.RefreshPolicy != nil && a.RefreshPolicy.Mode == pluginapi.AuthRefreshPolicyLazy
+}
+
+// LazyRefreshEligible reports whether an expired credential may enter the managed
+// pre-execution freshness step instead of being rejected during selection.
+// Disabled, signed-out, and terminally rejected credentials stay blocked.
+func (a *Auth) LazyRefreshEligible() bool {
+	if !a.UsesLazyRefresh() || !a.RefreshPolicy.Valid() {
+		return false
+	}
+	if a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn {
+		return false
+	}
+	if hasUnauthorizedAuthFailure(a) || authHasUnchangedRejectedRefreshToken(a) {
+		return false
+	}
+	return authHasRefreshCredential(a)
+}
+
+// LazyRefreshDue reports whether the credential needs the pre-execution refresh
+// step: its access token is missing or expires within the policy margin.
+func (a *Auth) LazyRefreshDue(now time.Time) bool {
+	if !a.LazyRefreshEligible() {
+		return false
+	}
+	if authAccessToken(a) == "" {
+		return true
+	}
+	expiry, known := a.AccessTokenExpirationTime()
+	if !known || expiry.IsZero() {
+		return false
+	}
+	return !expiry.After(now.Add(a.RefreshPolicy.ExpiryMargin()))
+}
+
+// skipsScheduledRefresh reports whether proactive background rotation is
+// disabled because the credential refreshes on demand instead.
+func skipsScheduledRefresh(a *Auth) bool {
+	return a != nil && a.UsesLazyRefresh()
+}
