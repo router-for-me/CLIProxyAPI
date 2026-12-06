@@ -38,10 +38,16 @@ type antigravityAgentSession struct {
 	ownedPromptIDOrder []string
 	promptRemaps       map[string]string
 	promptRemapOrder   []string
+	scopedRemaps       map[antigravitySessionRemapKey]string
+	scopedRemapOrder   []antigravitySessionRemapKey
 	lastCascade        string
 	lastTrajectory     string
 	lastRoot           string
 	lastParent         string
+	lastRawCascade     string
+	lastRawRoot        string
+	lastRawParent      string
+	lastRawTraj        string
 	lastPromptID       string
 	lastRawPromptID    string
 	primaryKey         antigravityAgentSessionKey
@@ -53,7 +59,13 @@ type antigravityAgentIDKind uint8
 const (
 	antigravityAgentIDCascade antigravityAgentIDKind = iota
 	antigravityAgentIDPrompt
+	antigravityAgentIDTrajectory
 )
+
+type antigravitySessionRemapKey struct {
+	kind  antigravityAgentIDKind
+	rawID string
+}
 
 type antigravityAgentSessionKey struct {
 	authID, sessionID, homeScope, grantScope string
@@ -315,6 +327,70 @@ func pinAntigravitySessionPromptRemapLocked(session *antigravityAgentSession, ra
 	session.promptRemapOrder = append(session.promptRemapOrder, rawPrompt)
 }
 
+func isCurrentAntigravitySessionRawRemapLocked(session *antigravityAgentSession, key antigravitySessionRemapKey) bool {
+	if session == nil || key.rawID == "" {
+		return false
+	}
+	switch key.kind {
+	case antigravityAgentIDCascade:
+		return key.rawID == session.lastRawCascade ||
+			key.rawID == session.lastRawRoot ||
+			key.rawID == session.lastRawParent
+	case antigravityAgentIDTrajectory:
+		return key.rawID == session.lastRawTraj
+	default:
+		return false
+	}
+}
+
+func pinAntigravitySessionScopedRemapLocked(session *antigravityAgentSession, kind antigravityAgentIDKind, rawID, remappedID string) {
+	if session == nil || session.activePinCount <= 0 || rawID == "" || remappedID == "" {
+		return
+	}
+	key := antigravitySessionRemapKey{kind: kind, rawID: rawID}
+	if session.scopedRemaps != nil {
+		if _, exists := session.scopedRemaps[key]; exists {
+			session.scopedRemaps[key] = remappedID
+			return
+		}
+	}
+	if len(session.scopedRemaps) >= maxAntigravityPinnedIDsPerSession {
+		var evictKey antigravitySessionRemapKey
+		evictIdx := -1
+		for idx, candidate := range session.scopedRemapOrder {
+			if _, exists := session.scopedRemaps[candidate]; !exists {
+				continue
+			}
+			if isCurrentAntigravitySessionRawRemapLocked(session, candidate) {
+				continue
+			}
+			evictKey = candidate
+			evictIdx = idx
+			break
+		}
+		if evictKey.rawID == "" {
+			for candidate := range session.scopedRemaps {
+				if !isCurrentAntigravitySessionRawRemapLocked(session, candidate) {
+					evictKey = candidate
+					break
+				}
+			}
+		}
+		if evictKey.rawID == "" {
+			return
+		}
+		delete(session.scopedRemaps, evictKey)
+		if evictIdx >= 0 {
+			session.scopedRemapOrder = append(session.scopedRemapOrder[:evictIdx], session.scopedRemapOrder[evictIdx+1:]...)
+		}
+	}
+	if session.scopedRemaps == nil {
+		session.scopedRemaps = make(map[antigravitySessionRemapKey]string, 4)
+	}
+	session.scopedRemaps[key] = remappedID
+	session.scopedRemapOrder = append(session.scopedRemapOrder, key)
+}
+
 func releaseAntigravityActiveSessionOwnersLocked(session *antigravityAgentSession) {
 	if session == nil {
 		return
@@ -323,6 +399,8 @@ func releaseAntigravityActiveSessionOwnersLocked(session *antigravityAgentSessio
 	releaseAntigravityActiveOwnerSetLocked(antigravityActivePromptOwners, &session.ownedPromptIDs, &session.ownedPromptIDOrder)
 	session.promptRemaps = nil
 	session.promptRemapOrder = nil
+	session.scopedRemaps = nil
+	session.scopedRemapOrder = nil
 }
 
 func deriveAntigravityScopedUUID(owner antigravityAgentOwnerScope, kind antigravityAgentIDKind, rawID string, salt int) string {
@@ -734,8 +812,9 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	// session.mu). Keepalive pings remain strictly read-only.
 	antigravityAgentOwnershipMu.Lock()
 	var (
-		session       *antigravityAgentSession
-		activeSession *antigravityAgentSession
+		session            *antigravityAgentSession
+		activeSession      *antigravityAgentSession
+		hadExistingSession bool
 	)
 	if isKeepalive {
 		stamp = time.Now().UnixMilli()
@@ -745,6 +824,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		}
 		if ok && existingSession != nil {
 			activeSession = existingSession
+			hadExistingSession = true
 			existingSession.mu.Lock()
 			cascade = existingSession.cascade
 			trajectory = existingSession.trajectory
@@ -764,9 +844,12 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	} else {
 		var ok bool
 		session, ok = antigravityAgentSessions.Get(key)
-		if !ok || session == nil {
+		if ok && session != nil {
+			hadExistingSession = true
+		} else {
 			if aliased, okAlias := antigravityAgentSessionAliases.Get(key); okAlias && aliased != nil && aliased.activePinCount > 0 {
 				session = aliased
+				hadExistingSession = true
 				if primary, okPrimary := antigravityAgentSessions.Peek(session.primaryKey); okPrimary && primary == session {
 					antigravityAgentSessions.Get(session.primaryKey)
 				}
@@ -822,9 +905,21 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		}
 		return idOwners.Get(id)
 	}
-	// Read-only foreign-ownership check used before emitting any cached or
-	// deterministically derived prompt_id so keepalive stays read-only and
-	// never collides with a prompt_id claimed by another credential.
+	// Read-only foreign-ownership checks used before emitting any cached or
+	// deterministically derived ID so keepalive stays read-only and never
+	// collides with an ID claimed by another credential.
+	isForeignSessionOwnerLocked := func(candidate string) bool {
+		if !hasCredIdentity || candidate == "" {
+			return false
+		}
+		if active, okActive := antigravityActiveSessionOwners[candidate]; okActive {
+			return active.owner != ownerScope
+		}
+		if owner, okLRU := antigravityAgentIDOwners.Peek(candidate); okLRU {
+			return owner != ownerScope
+		}
+		return false
+	}
 	isForeignPromptOwnerLocked := func(candidate string) bool {
 		if !hasCredIdentity || candidate == "" {
 			return false
@@ -837,18 +932,26 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		}
 		return false
 	}
-	lookupExistingPromptRemapLocked := func(rawID string) (string, bool) {
+	lookupExistingScopedRemapLocked := func(kind antigravityAgentIDKind, rawID string) (string, bool) {
 		if rawID == "" {
 			return "", false
 		}
-		if activeSession != nil && activeSession.promptRemaps != nil {
-			if mapped, ok := activeSession.promptRemaps[rawID]; ok && mapped != "" && mapped != rawID {
-				return mapped, true
+		if activeSession != nil {
+			if kind == antigravityAgentIDPrompt {
+				if activeSession.promptRemaps != nil {
+					if mapped, ok := activeSession.promptRemaps[rawID]; ok && mapped != "" && mapped != rawID {
+						return mapped, true
+					}
+				}
+			} else if activeSession.scopedRemaps != nil {
+				if mapped, ok := activeSession.scopedRemaps[antigravitySessionRemapKey{kind: kind, rawID: rawID}]; ok && mapped != "" && mapped != rawID {
+					return mapped, true
+				}
 			}
 		}
 		remapKey := antigravityAgentCascadeRemapKey{
 			owner:      ownerScope,
-			kind:       antigravityAgentIDPrompt,
+			kind:       kind,
 			rawCascade: rawID,
 		}
 		var mapped string
@@ -864,24 +967,67 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		return "", false
 	}
 
+	var (
+		cascadeConflict  bool
+		rootConflict     bool
+		parentConflict   bool
+		trajConflict     bool
+		failoverConflict bool
+	)
 	if hasCredIdentity {
-		hasForeignOwner := false
-		ownedBySelf := false
-		for _, id := range incomingIDs {
-			if owner, ok := lookupOwnerLocked(antigravityActiveSessionOwners, antigravityAgentIDOwners, id); ok {
-				if owner != ownerScope {
-					hasForeignOwner = true
-				} else {
-					ownedBySelf = true
+		type idOwnership struct {
+			hasForeign       bool
+			ownedBySelf      bool
+			hasExistingRemap bool
+		}
+		evalSessionIDLocked := func(rawID string, kind antigravityAgentIDKind, sessionMatched bool) idOwnership {
+			if rawID == "" {
+				return idOwnership{}
+			}
+			var st idOwnership
+			if activeSession != nil && activeSession.scopedRemaps != nil {
+				if mapped, ok := activeSession.scopedRemaps[antigravitySessionRemapKey{kind: kind, rawID: rawID}]; ok && mapped != "" && mapped != rawID {
+					st.hasExistingRemap = true
 				}
 			}
+			if owner, ok := lookupOwnerLocked(antigravityActiveSessionOwners, antigravityAgentIDOwners, rawID); ok {
+				if owner != ownerScope {
+					st.hasForeign = true
+				} else {
+					st.ownedBySelf = true
+				}
+			}
+			if !st.hasForeign && sessionMatched {
+				st.ownedBySelf = true
+			}
+			if !st.hasExistingRemap && !st.hasForeign && !st.ownedBySelf {
+				if _, okRemap := lookupExistingScopedRemapLocked(kind, rawID); okRemap {
+					st.hasExistingRemap = true
+				}
+			}
+			return st
 		}
-		if !hasForeignOwner && ((incomingCascade != "" && cascade == incomingCascade) || (incomingTrajectory != "" && trajectory == incomingTrajectory)) {
-			ownedBySelf = true
-		}
-		// Preserve Account A's own cascade when returning A->B->A even if forceFailover
-		// is set; only remap foreign or unowned IDs during failover.
-		idOwnerConflict = hasForeignOwner || (forceFailover && !ownedBySelf)
+		cascadeState := evalSessionIDLocked(incomingCascade, antigravityAgentIDCascade, hadExistingSession && cascade == incomingCascade)
+		rootState := evalSessionIDLocked(incomingRoot, antigravityAgentIDCascade, hadExistingSession && isCurrentAntigravitySessionIDLocked(activeSession, incomingRoot))
+		parentState := evalSessionIDLocked(incomingParent, antigravityAgentIDCascade, hadExistingSession && isCurrentAntigravitySessionIDLocked(activeSession, incomingParent))
+		trajState := evalSessionIDLocked(incomingTrajectory, antigravityAgentIDTrajectory, hadExistingSession && trajectory == incomingTrajectory)
+
+		anyForeignOwner := cascadeState.hasForeign || rootState.hasForeign || parentState.hasForeign || trajState.hasForeign
+		allIncomingSelfOwned := len(incomingIDs) > 0 &&
+			(incomingCascade == "" || cascadeState.ownedBySelf) &&
+			(incomingRoot == "" || rootState.ownedBySelf) &&
+			(incomingParent == "" || parentState.ownedBySelf) &&
+			(incomingTrajectory == "" || trajState.ownedBySelf)
+		// Preserve an account's own IDs when returning A->B->A or when parent/root
+		// already belong to the target account; remap foreign, previously remapped,
+		// or unowned failover IDs individually per field.
+		failoverConflict = anyForeignOwner || (forceFailover && !allIncomingSelfOwned)
+
+		cascadeConflict = incomingCascade != "" && (cascadeState.hasForeign || cascadeState.hasExistingRemap || (failoverConflict && !cascadeState.ownedBySelf))
+		rootConflict = incomingRoot != "" && (rootState.hasForeign || rootState.hasExistingRemap || (failoverConflict && !rootState.ownedBySelf))
+		parentConflict = incomingParent != "" && (parentState.hasForeign || parentState.hasExistingRemap || (failoverConflict && !parentState.ownedBySelf))
+		trajConflict = incomingTrajectory != "" && (trajState.hasForeign || trajState.hasExistingRemap || (failoverConflict && !trajState.ownedBySelf))
+		idOwnerConflict = cascadeConflict || rootConflict || parentConflict || trajConflict || failoverConflict
 
 		promptHasForeignOwner := false
 		promptOwnedBySelf := false
@@ -900,12 +1046,12 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 				}
 			}
 			if !promptHasExistingRemap && !promptHasForeignOwner && !promptOwnedBySelf {
-				if _, okRemap := lookupExistingPromptRemapLocked(incomingPromptID); okRemap {
+				if _, okRemap := lookupExistingScopedRemapLocked(antigravityAgentIDPrompt, incomingPromptID); okRemap {
 					promptHasExistingRemap = true
 				}
 			}
 		}
-		promptOwnerConflict = promptHasForeignOwner || promptHasExistingRemap || (idOwnerConflict && !promptOwnedBySelf)
+		promptOwnerConflict = promptHasForeignOwner || promptHasExistingRemap || (failoverConflict && !promptOwnedBySelf)
 	}
 
 	conflictsWithAvoid := func(candidate, rawID string, avoid []string) bool {
@@ -925,130 +1071,146 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			return ""
 		}
 		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScope, kind: kind, rawCascade: rawID}
+		isForeignCandidate := isForeignSessionOwnerLocked
 		if kind == antigravityAgentIDPrompt {
-			if remapped, ok := lookupExistingPromptRemapLocked(rawID); ok &&
-				!conflictsWithAvoid(remapped, rawID, avoid) &&
-				!isForeignPromptOwnerLocked(remapped) {
-				if !isKeepalive {
-					antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
-						return remapped
-					})
-				}
-				return remapped
-			}
+			isForeignCandidate = isForeignPromptOwnerLocked
+		}
+		if remapped, ok := lookupExistingScopedRemapLocked(kind, rawID); ok &&
+			!conflictsWithAvoid(remapped, rawID, avoid) &&
+			!isForeignCandidate(remapped) {
 			if !isKeepalive {
-				antigravityAgentCascadeRemaps.Delete(remapKey)
+				antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
+					return remapped
+				})
 			}
-			for salt := 0; ; salt++ {
-				candidate := deriveAntigravityScopedUUID(ownerScope, kind, rawID, salt)
-				if !conflictsWithAvoid(candidate, rawID, avoid) && !isForeignPromptOwnerLocked(candidate) {
-					if !isKeepalive {
-						antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
-							return candidate
-						})
-					}
-					return candidate
-				}
-			}
+			return remapped
 		}
-		if isKeepalive {
-			if remapped, ok := antigravityAgentCascadeRemaps.Peek(remapKey); ok && !conflictsWithAvoid(remapped, rawID, avoid) {
-				return remapped
-			}
-			return ""
-		}
-		if remapped, ok := antigravityAgentCascadeRemaps.Get(remapKey); ok {
-			if !conflictsWithAvoid(remapped, rawID, avoid) {
-				return remapped
-			}
+		if !isKeepalive {
 			antigravityAgentCascadeRemaps.Delete(remapKey)
 		}
-		for {
-			candidate := uuid.NewString()
-			if !conflictsWithAvoid(candidate, rawID, avoid) {
-				antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
-					return candidate
-				})
+		for salt := 0; ; salt++ {
+			candidate := deriveAntigravityScopedUUID(ownerScope, kind, rawID, salt)
+			if !conflictsWithAvoid(candidate, rawID, avoid) && !isForeignCandidate(candidate) {
+				if !isKeepalive {
+					antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
+						return candidate
+					})
+				}
 				return candidate
 			}
 		}
 	}
 
-	if idOwnerConflict {
-		if incomingCascade != "" {
-			if mapped := remapScopedIDLocked(antigravityAgentIDCascade, incomingCascade); mapped != "" {
-				effectiveCascade = mapped
-			} else if effectiveCascade == incomingCascade {
-				effectiveCascade = uuid.NewString()
+	// Resolve each hierarchy ID individually: preserve self-owned or non-conflicting
+	// IDs, remap conflicted or previously remapped IDs deterministically, and keep
+	// proxy-generated cascades distinct from incoming root/parent hierarchy IDs.
+	if incomingCascade != "" {
+		if cascadeConflict {
+			var cascadeAvoid []string
+			if incomingRoot != "" && !rootConflict && incomingRoot != incomingCascade {
+				cascadeAvoid = append(cascadeAvoid, incomingRoot)
 			}
-		}
-		effectiveRoot = effectiveCascade
-		if incomingRoot != "" && incomingRoot != incomingCascade {
-			if mapped := remapScopedIDLocked(antigravityAgentIDCascade, incomingRoot, effectiveCascade); mapped != "" {
-				effectiveRoot = mapped
-			} else {
-				for {
-					candidate := uuid.NewString()
-					if candidate != incomingRoot && candidate != effectiveCascade {
-						effectiveRoot = candidate
-						break
-					}
-				}
+			if incomingParent != "" && !parentConflict && incomingParent != incomingCascade {
+				cascadeAvoid = append(cascadeAvoid, incomingParent)
 			}
-		}
-		if incomingParent != "" {
-			switch incomingParent {
-			case incomingCascade:
-				effectiveParent = effectiveCascade
-			case incomingRoot:
-				effectiveParent = effectiveRoot
-			default:
-				if mapped := remapScopedIDLocked(antigravityAgentIDCascade, incomingParent, effectiveCascade); mapped != "" {
-					effectiveParent = mapped
-				} else {
-					for {
-						candidate := uuid.NewString()
-						if candidate != incomingParent && candidate != effectiveCascade {
-							effectiveParent = candidate
-							break
-						}
-					}
-				}
-			}
-		}
-		if incomingTrajectory != "" && effectiveTrajectory == incomingTrajectory {
-			effectiveTrajectory = uuid.NewString()
-		}
-	} else {
-		// Honor non-empty incoming native IDs and keep proxy-generated cascades
-		// distinct from incoming root/parent hierarchy IDs.
-		if incomingCascade != "" {
+			effectiveCascade = remapScopedIDLocked(antigravityAgentIDCascade, incomingCascade, cascadeAvoid...)
+		} else {
 			effectiveCascade = incomingCascade
-		} else if (incomingRoot != "" && effectiveCascade == incomingRoot) ||
-			(incomingParent != "" && effectiveCascade == incomingParent) {
-			for {
-				candidate := uuid.NewString()
-				if candidate != incomingRoot && candidate != incomingParent {
+		}
+	} else if !hadExistingSession && failoverConflict && hasCredIdentity {
+		var cascadeSeed string
+		switch {
+		case key.sessionID != "":
+			cascadeSeed = "session-cascade\x00" + key.sessionID
+		case incomingRoot != "":
+			cascadeSeed = "root-cascade\x00" + incomingRoot
+		case incomingParent != "":
+			cascadeSeed = "parent-cascade\x00" + incomingParent
+		case incomingTrajectory != "":
+			cascadeSeed = "traj-cascade\x00" + incomingTrajectory
+		case incomingPromptID != "":
+			cascadeSeed = "prompt-cascade\x00" + incomingPromptID
+		}
+		if cascadeSeed != "" {
+			var cascadeAvoid []string
+			if incomingRoot != "" {
+				cascadeAvoid = append(cascadeAvoid, incomingRoot)
+			}
+			if incomingParent != "" {
+				cascadeAvoid = append(cascadeAvoid, incomingParent)
+			}
+			for salt := 0; ; salt++ {
+				candidate := deriveAntigravityScopedUUID(ownerScope, antigravityAgentIDCascade, cascadeSeed, salt)
+				if !conflictsWithAvoid(candidate, "", cascadeAvoid) && !isForeignSessionOwnerLocked(candidate) {
 					effectiveCascade = candidate
 					break
 				}
 			}
 		}
-		if incomingTrajectory != "" {
-			effectiveTrajectory = incomingTrajectory
+	} else if (incomingRoot != "" && effectiveCascade == incomingRoot) ||
+		(incomingParent != "" && effectiveCascade == incomingParent) {
+		for {
+			candidate := uuid.NewString()
+			if candidate != incomingRoot && candidate != incomingParent && !isForeignSessionOwnerLocked(candidate) {
+				effectiveCascade = candidate
+				break
+			}
+		}
+	}
+
+	if incomingRoot == "" {
+		if cascadeConflict || failoverConflict {
+			effectiveRoot = effectiveCascade
+		}
+	} else if incomingRoot == incomingCascade {
+		effectiveRoot = effectiveCascade
+	} else if rootConflict {
+		rootAvoid := []string{effectiveCascade}
+		if incomingParent != "" && !parentConflict && incomingParent != incomingRoot {
+			rootAvoid = append(rootAvoid, incomingParent)
+		}
+		effectiveRoot = remapScopedIDLocked(antigravityAgentIDCascade, incomingRoot, rootAvoid...)
+	} else {
+		effectiveRoot = incomingRoot
+	}
+
+	if incomingParent != "" {
+		switch incomingParent {
+		case incomingCascade:
+			effectiveParent = effectiveCascade
+		case incomingRoot:
+			effectiveParent = effectiveRoot
+		default:
+			if parentConflict {
+				effectiveParent = remapScopedIDLocked(antigravityAgentIDCascade, incomingParent, effectiveCascade, effectiveRoot)
+			} else {
+				effectiveParent = incomingParent
+			}
 		}
 	}
 
 	currentRoot := effectiveRoot
 	if currentRoot == "" {
-		currentRoot = incomingRoot
-	}
-	if currentRoot == "" {
 		currentRoot = effectiveCascade
 	}
 	currentParent := effectiveParent
-	if currentParent == "" && !idOwnerConflict {
-		currentParent = incomingParent
+
+	if incomingTrajectory != "" {
+		if trajConflict {
+			effectiveTrajectory = remapScopedIDLocked(antigravityAgentIDTrajectory, incomingTrajectory, effectiveCascade, currentRoot, currentParent)
+		} else {
+			effectiveTrajectory = incomingTrajectory
+		}
+	} else if !hadExistingSession && (cascadeConflict || failoverConflict) && effectiveCascade != "" {
+		trajSeed := "session-trajectory\x00" + effectiveCascade
+		trajAvoid := []string{effectiveCascade, currentRoot, currentParent}
+		for salt := 0; ; salt++ {
+			candidate := deriveAntigravityScopedUUID(ownerScope, antigravityAgentIDTrajectory, trajSeed, salt)
+			if !conflictsWithAvoid(candidate, "", trajAvoid) && !isForeignSessionOwnerLocked(candidate) {
+				effectiveTrajectory = candidate
+				break
+			}
+		}
 	}
 
 	if incomingPromptID != "" {
@@ -1069,6 +1231,30 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			session.lastRoot = currentRoot
 			session.lastParent = currentParent
 			session.lastPromptID = effectivePromptID
+			if cascadeConflict && incomingCascade != "" && effectiveCascade != "" {
+				session.lastRawCascade = incomingCascade
+			}
+			if rootConflict && incomingRoot != "" && currentRoot != "" {
+				session.lastRawRoot = incomingRoot
+			}
+			if parentConflict && incomingParent != "" && currentParent != "" {
+				session.lastRawParent = incomingParent
+			}
+			if trajConflict && incomingTrajectory != "" && effectiveTrajectory != "" {
+				session.lastRawTraj = incomingTrajectory
+			}
+			if cascadeConflict && incomingCascade != "" && effectiveCascade != "" {
+				pinAntigravitySessionScopedRemapLocked(session, antigravityAgentIDCascade, incomingCascade, effectiveCascade)
+			}
+			if rootConflict && incomingRoot != "" && currentRoot != "" {
+				pinAntigravitySessionScopedRemapLocked(session, antigravityAgentIDCascade, incomingRoot, currentRoot)
+			}
+			if parentConflict && incomingParent != "" && currentParent != "" {
+				pinAntigravitySessionScopedRemapLocked(session, antigravityAgentIDCascade, incomingParent, currentParent)
+			}
+			if trajConflict && incomingTrajectory != "" && effectiveTrajectory != "" {
+				pinAntigravitySessionScopedRemapLocked(session, antigravityAgentIDTrajectory, incomingTrajectory, effectiveTrajectory)
+			}
 			if promptOwnerConflict && incomingPromptID != "" && effectivePromptID != "" {
 				pinAntigravitySessionPromptRemapLocked(session, incomingPromptID, effectivePromptID)
 				session.lastRawPromptID = incomingPromptID
@@ -1093,14 +1279,9 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 				})
 				pinAntigravityActivePromptOwnerLocked(session, id, ownerScope)
 			}
-			// Claim both accepted incoming IDs and all final emitted IDs (including
-			// proxy-generated and remapped UUIDs) so another account can never reuse
-			// Account A's emitted cascade or trajectory IDs without remapping.
-			if !idOwnerConflict {
-				for _, id := range incomingIDs {
-					claimOwnerLocked(id)
-				}
-			}
+			// Claim all final emitted IDs (which already include accepted incoming IDs
+			// while excluding any remapped foreign IDs) so another account can never
+			// reuse this account's emitted IDs without remapping.
 			claimOwnerLocked(effectiveCascade)
 			claimOwnerLocked(effectiveTrajectory)
 			claimOwnerLocked(currentRoot)
@@ -1144,15 +1325,24 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	}
 	antigravityAgentOwnershipMu.Unlock()
 
-	if idOwnerConflict {
-		// Cross-account failover or credential-ownership conflict: remap every native
-		// cascade/trajectory/request identifier to Account B's credential-scoped UUIDs
-		// so Account A's trajectory provenance never leaks onto Account B.
+	if cascadeConflict || failoverConflict {
 		_ = doc.Set("request.labels.cascade_id", effectiveCascade)
-		_ = doc.Set("request.labels.root_cascade_id", effectiveRoot)
-		if incomingParent != "" {
-			_ = doc.Set("request.labels.parent_cascade_id", effectiveParent)
-		}
+	} else if incomingCascade != "" && rawIncomingCascade != effectiveCascade {
+		// Write back trimmed/sanitized incoming labels so derived requestId segments
+		// match request.labels identically.
+		_ = doc.Set("request.labels.cascade_id", effectiveCascade)
+	}
+	if rootConflict || cascadeConflict || failoverConflict {
+		_ = doc.Set("request.labels.root_cascade_id", currentRoot)
+	} else if incomingRoot != "" && rawIncomingRoot != currentRoot {
+		_ = doc.Set("request.labels.root_cascade_id", currentRoot)
+	}
+	if incomingParent != "" && (parentConflict || rawIncomingParent != currentParent) {
+		_ = doc.Set("request.labels.parent_cascade_id", currentParent)
+	}
+	if trajConflict || cascadeConflict || failoverConflict {
+		// Cross-account failover or cascade/trajectory remap: rewrite trajectory
+		// and request identifiers so foreign provenance never leaks onto this account.
 		_ = doc.Set("request.labels.trajectory_id", effectiveTrajectory)
 		existingReqID := strings.TrimSpace(doc.Get("request.labels.request_id").String())
 		if _, kaSuffix, hasKA := strings.Cut(existingReqID, "-keepalive-"); hasKA {
@@ -1163,11 +1353,6 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		_ = doc.Delete("request.labels." + ojson.Escape("X-Aicode-Request-Id"))
 		_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/%d", reqTypePrefix, effectiveCascade, stamp, effectiveTrajectory, lastStep+1))
 	} else {
-		// Write back trimmed/sanitized incoming labels so derived requestId segments
-		// match request.labels identically.
-		if incomingCascade != "" && rawIncomingCascade != effectiveCascade {
-			_ = doc.Set("request.labels.cascade_id", effectiveCascade)
-		}
 		if incomingTrajectory != "" && rawIncomingTrajectory != effectiveTrajectory {
 			_ = doc.Set("request.labels.trajectory_id", effectiveTrajectory)
 		}
@@ -1401,11 +1586,12 @@ func antigravityContentsHasPriorModelTurn(contents ojson.Result) bool {
 
 func antigravityAgentProgress(contents ojson.Result) (turns, results int) {
 	contents.ForEach(func(_, content ojson.Result) bool {
-		isModel := content.Get("role").Str == "model"
+		role := strings.ToLower(strings.TrimSpace(content.Get("role").String()))
+		isModel := role == "model" || role == "assistant"
 		generated := false
 		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
 			// Native tool results can carry the model role; they are steps, not additional model calls.
-			if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+			if part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject() {
 				results++
 			} else if isModel {
 				generated = true
