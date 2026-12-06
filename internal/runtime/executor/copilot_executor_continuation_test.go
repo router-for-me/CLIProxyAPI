@@ -116,12 +116,21 @@ func TestCopilotResponsesHistoryForChat(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				var streamedReasoning strings.Builder
 				for chunk := range res.Chunks {
 					if chunk.Err != nil || bytes.Contains(chunk.Payload, []byte("TEST-PRIVATE")) {
 						t.Fatal("invalid Chat SSE")
 					}
+					data := bytes.TrimSpace(bytes.TrimPrefix(chunk.Payload, []byte("data:")))
+					if ojson.GetBytesNoCopy(data, "choices.0.delta.content").Exists() {
+						t.Fatalf("commentary leaked into Chat SSE content: %s", string(data))
+					}
+					streamedReasoning.WriteString(ojson.GetBytesNoCopy(data, "choices.0.delta.reasoning_content").String())
 				}
-				_ = doc.SetRaw("messages.-1", `{"role":"assistant","content":"Checking.","tool_calls":[{"type":"function","id":"call_a","function":{"name":"sample","arguments":"{}"}}]}`)
+				if streamedReasoning.String() != "Checking." {
+					t.Fatalf("streamed reasoning_content = %q, want %q", streamedReasoning.String(), "Checking.")
+				}
+				_ = doc.SetRaw("messages.-1", `{"role":"assistant","content":null,"reasoning_content":"Checking.","tool_calls":[{"type":"function","id":"call_a","function":{"name":"sample","arguments":"{}"}}]}`)
 			} else {
 				res, err := e.Execute(ctx, a, req, opts)
 				if err != nil {
