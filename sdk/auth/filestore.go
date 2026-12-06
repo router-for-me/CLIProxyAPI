@@ -184,10 +184,21 @@ func checkAntigravityFileLoginSave(ctx context.Context, path, binding string, au
 	if proof, ok := ctx.Value(antigravityLegacyProofKey{}).(antigravityLegacyProof); ok {
 		existing, errRead := antigravity.ReadLoginCredentialFile(path)
 		existingBinding, hasBinding := existing[antigravity.LoginAccountBindingKey]
-		if errRead != nil || proof.id != auth.ID || proof.accessToken == "" ||
+		if errRead != nil || existing == nil || proof.id != auth.ID || proof.accessToken == "" ||
 			!strings.EqualFold(metadataStringValue(existing, "type"), "antigravity") ||
 			cliproxyauth.AntigravityAccessToken(&cliproxyauth.Auth{Metadata: existing}) != proof.accessToken ||
-			(hasBinding && existingBinding != "") {
+			(hasBinding && existingBinding != "") ||
+			!matchesAntigravitySnapshot(existing, proof.snapshotJSON) {
+			return errAntigravityLoginRecovery
+		}
+		return nil
+	}
+	if expected, ok := ctx.Value(antigravityExpectedSnapshotKey{}).(antigravityExpectedSnapshot); ok {
+		existing, errRead := antigravity.ReadLoginCredentialFile(path)
+		if errRead != nil || existing == nil || expected.id != auth.ID ||
+			!strings.EqualFold(metadataStringValue(existing, "type"), "antigravity") ||
+			metadataStringValue(existing, antigravity.LoginAccountBindingKey) != binding ||
+			!matchesAntigravitySnapshot(existing, expected.snapshotJSON) {
 			return errAntigravityLoginRecovery
 		}
 		return nil
@@ -206,6 +217,17 @@ func checkAntigravityFileLoginSave(ctx context.Context, path, binding string, au
 	// ordinary logins must have a matching binding or independently proven bearer.
 	managed, _ := ctx.Value(antigravityManagedSaveKey{}).(bool)
 	return antigravity.CheckLoginCredentialFile(path, auth.Metadata, !managed && !isCanonical)
+}
+
+func matchesAntigravitySnapshot(existing map[string]any, snapshotJSON []byte) bool {
+	if len(snapshotJSON) == 0 {
+		return true
+	}
+	var expected any
+	if errUnmarshal := json.Unmarshal(snapshotJSON, &expected); errUnmarshal != nil {
+		return false
+	}
+	return deepEqualJSON(existing, expected)
 }
 
 // List enumerates all auth JSON files under the configured directory.
