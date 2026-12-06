@@ -330,23 +330,33 @@ func TestApplyClaudeCredentialMetadataRejectsDuplicateIdentityContainers(t *test
 	}
 }
 
-func TestApplyClaudeCredentialMetadataRequiresAccountUUID(t *testing.T) {
+// A credential whose account profile could not be fetched has no account UUID.
+// Its requests then keep the identity the caller sent instead of being rejected.
+func TestApplyClaudeCredentialMetadataWithoutAccountUUIDPreservesPayload(t *testing.T) {
 	auth := &cliproxyauth.Auth{Metadata: map[string]any{
 		claudeauth.ClaudeDeviceIDsMetadataKey: []string{
 			"0000000000000000000000000000000000000000000000000000000000000000",
 		},
 	}}
-	_, _, errApply := ApplyClaudeCredentialMetadata(
+	payloads := [][]byte{
 		[]byte(`{"messages":[]}`),
-		auth,
-		"11111111-2222-4333-8444-555555555555",
-	)
-	if errApply == nil {
-		t.Fatal("ApplyClaudeCredentialMetadata() error = nil, want missing account UUID rejection")
+		[]byte(`{"messages":[],"metadata":{"user_id":"user_caller_account_session"}}`),
 	}
-	var requestErr cliproxyexecutor.RequestScopedError
-	if errors.As(errApply, &requestErr) && requestErr != nil && requestErr.IsRequestScoped() {
-		t.Fatalf("missing credential identity error = %T %v, want credential-scoped", errApply, errApply)
+	for _, payload := range payloads {
+		updated, deviceID, errApply := ApplyClaudeCredentialMetadata(
+			payload,
+			auth,
+			"11111111-2222-4333-8444-555555555555",
+		)
+		if errApply != nil {
+			t.Fatalf("ApplyClaudeCredentialMetadata(%s) error = %v, want the caller's identity kept", payload, errApply)
+		}
+		if !bytes.Equal(updated, payload) {
+			t.Fatalf("payload changed without account identity:\n got %s\nwant %s", updated, payload)
+		}
+		if deviceID == "" {
+			t.Fatal("selected credential device = empty, want retained device selection")
+		}
 	}
 }
 
