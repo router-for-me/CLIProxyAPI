@@ -336,7 +336,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		if len(original) == 0 {
 			original = req.Payload
 		}
-		helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
+		helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
 		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
 		}
@@ -380,11 +380,18 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	var publicInput ojson.Result
 	var fusionInput []byte
 	step := resolved.auto.Step()
+	if resolved.auto != nil && !countOnly && (from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex) {
+		// Record the client's Responses input before phase prompts or model-specific
+		// tool schema normalization so cross-model continuations replay original schemas.
+		publicInput = ojson.GetBytesNoCopy(working, "input")
+	}
 	if step.Role == "draft" && !countOnly {
 		fusionInput = working
 	}
 	if step.Role == "revision" || step.Role == "repair" {
-		publicInput = ojson.GetBytesNoCopy(working, "input")
+		if !publicInput.Exists() {
+			publicInput = ojson.GetBytesNoCopy(working, "input")
+		}
 		var err error
 		if bytes.Equal(working, translationOriginal) {
 			working, err = resolved.auto.PhaseHistory(working, from)
@@ -402,7 +409,11 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if to == sdktranslator.FormatOpenAI {
 		ctx = context.WithValue(ctx, common.InlineChatToolMediaKey{}, true)
 	}
-	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, translationOriginal, working, stream)
+	// Defer Copilot Responses integer-type normalization to the final payload
+	// barrier so model rewrites in payload rules and replayable history see the
+	// client's original schemas.
+	deferCodexIntNorm := to == sdktranslator.FormatOpenAIResponse
+	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, translationOriginal, working, stream, deferCodexIntNorm)
 	if err != nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: err.Error()}
 	}
@@ -456,7 +467,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	}
 	if to == sdktranslator.FormatOpenAIResponse {
 		helps.NormalizeCopilotSystemPrompt(doc, route, from, source)
-		if draft || route.GrokResponses && resolved.auto != nil && !publicInput.Exists() {
+		if (draft || route.GrokResponses) && resolved.auto != nil && !publicInput.Exists() {
 			// previous_response_id must expand to the public transcript on the next turn.
 			publicInput = doc.Get("input")
 		}
@@ -505,7 +516,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	var responsesInput ojson.Result
 	if resolved.auto != nil && !countOnly && (responseFormat == sdktranslator.FormatOpenAIResponse || responseFormat == sdktranslator.FormatCodex) {
 		switch {
-		case step.Role == "revision" || step.Role == "repair" || (draft || route.GrokResponses) && to == sdktranslator.FormatOpenAIResponse:
+		case publicInput.Exists() || step.Role == "revision" || step.Role == "repair" || (draft || route.GrokResponses) && to == sdktranslator.FormatOpenAIResponse:
 			responsesInput = publicInput
 		case to == sdktranslator.FormatOpenAIResponse:
 			responsesInput = doc.Get("input")
@@ -519,7 +530,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
+	helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, grok, sourceModelIDs...)
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
 	}

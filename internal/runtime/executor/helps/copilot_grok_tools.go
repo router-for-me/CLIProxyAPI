@@ -113,6 +113,22 @@ func grokDeclarations(tools ojson.Result, discovered bool) []grokDeclaration {
 	return result
 }
 
+// CanonicalToolName resolves a flattened Grok wire tool name back to its
+// original namespaced tool name for schema compatibility matching.
+func (g *CopilotGrokResponses) CanonicalToolName(wireName string) string {
+	if g == nil {
+		return wireName
+	}
+	ref, ok := g.functions[wireName]
+	if !ok || ref.name == "" {
+		return wireName
+	}
+	if ref.namespace != "" {
+		return ref.namespace + "__" + ref.name
+	}
+	return ref.name
+}
+
 func (g *CopilotGrokResponses) wireName(ref copilotGrokTool) string {
 	if ref.kind == util.ResponsesToolSearchType {
 		return copilotGrokSearch
