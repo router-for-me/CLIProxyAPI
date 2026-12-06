@@ -58,8 +58,10 @@ func codexUsagePayload(auths []*coreauth.Auth, now time.Time) gin.H {
 		if window.UsedPercent == nil {
 			continue
 		}
+		// Exhaustion is judged on the raw utilization; rounding is only for
+		// the integer field Codex decodes.
+		limitReached = limitReached || *window.UsedPercent >= 100
 		used := int64(math.Round(*window.UsedPercent))
-		limitReached = limitReached || used >= 100
 		rateLimit[window.Name+"_window"] = gin.H{
 			"used_percent":         used,
 			"limit_window_seconds": int64(window.Duration / time.Second),

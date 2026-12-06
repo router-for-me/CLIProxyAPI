@@ -176,3 +176,17 @@ func TestCodexUsagePayloadReportsReachedLimit(t *testing.T) {
 		t.Fatalf("rate_limit = %#v, want limit reached", rateLimit)
 	}
 }
+
+func TestCodexUsagePayloadNearLimitStaysAllowed(t *testing.T) {
+	now := time.Now()
+	codex := &auth.Auth{ID: "codex-a", Provider: "codex", Status: auth.StatusActive, Quota: auth.QuotaState{
+		ObservedAt: now, Signals: codexUsageSignals(now.Add(time.Hour), now.Add(48*time.Hour), "99.6", "60"),
+	}}
+	rateLimit, ok := codexUsagePayload([]*auth.Auth{codex}, now)["rate_limit"].(gin.H)
+	if !ok || rateLimit["limit_reached"] != false || rateLimit["allowed"] != true {
+		t.Fatalf("rate_limit = %#v, want allowed below 100%%", rateLimit)
+	}
+	if used := rateLimit["primary_window"].(gin.H)["used_percent"]; used != int64(100) {
+		t.Fatalf("primary used_percent = %v, want 100", used)
+	}
+}
