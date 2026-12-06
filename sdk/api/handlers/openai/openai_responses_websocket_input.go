@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,10 +21,12 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
+const responsesLocalTerminalHistorySize = 32
+
 // responsesLocalInterrupt cancels an in-flight HTTP turn. A websocket upstream
 // does not use it; that interrupt is written to the existing socket instead.
-// A claimed frame is never silently dropped: the forward loop consumes it, or
-// deliver returns false so the reader answers the interrupt itself.
+// The forward loop consumes claimed frames; the reader handles frames that
+// cannot be queued.
 //
 // wsTurnActive is the socket-scoped ownership gate: while the current turn
 // runs on an upstream websocket, no frame may claim the local path at all,
@@ -33,6 +36,9 @@ type responsesLocalInterrupt struct {
 	mu           sync.Mutex
 	active       bool
 	wsTurnActive bool
+	responseID   string
+	terminalIDs  [responsesLocalTerminalHistorySize]string
+	nextTerminal int
 	frames       chan []byte
 }
 
@@ -50,17 +56,19 @@ func (s *responsesLocalInterrupt) begin(websocketOwned bool) {
 	s.mu.Lock()
 	s.active = true
 	s.wsTurnActive = websocketOwned
+	s.responseID = ""
 	s.mu.Unlock()
 }
 
 // reactivate reopens claims for the next response on the same turn (duplex),
 // preserving the ownership recorded by begin.
-func (s *responsesLocalInterrupt) reactivate() {
+func (s *responsesLocalInterrupt) reactivate(responseID string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.active = true
+	s.responseID = responseID
 	s.mu.Unlock()
 }
 
@@ -91,9 +99,32 @@ func (s *responsesLocalInterrupt) end() {
 	s.stopClaims()
 }
 
-// deactivate stops new claims once the turn completed.
-func (s *responsesLocalInterrupt) deactivate() {
-	s.stopClaims()
+// finishResponse stops claims and records the HTTP terminal ID before the
+// client can observe the terminal event. If the event omits the ID, use
+// the response already published on this turn.
+func (s *responsesLocalInterrupt) finishResponse(responseID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active = false
+	if responseID == "" {
+		responseID = s.responseID
+	}
+	if responseID != "" && !s.wsTurnActive {
+		s.terminalIDs[s.nextTerminal] = responseID
+		s.nextTerminal = (s.nextTerminal + 1) % len(s.terminalIDs)
+	}
+}
+
+func (s *responsesLocalInterrupt) wasTerminal(responseID string) bool {
+	if s == nil || responseID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.terminalIDs[:], responseID)
 }
 
 // isActive reports whether new frames may still be claimed for the turn.
@@ -113,9 +144,11 @@ func (s *responsesLocalInterrupt) deliver(payload []byte) bool {
 	if s == nil {
 		return false
 	}
+	responseID := responseIDFromTopLevel(payload)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.active || s.wsTurnActive {
+	if !s.active || s.wsTurnActive || responseID == "" || s.responseID != responseID ||
+		slices.Contains(s.terminalIDs[:], responseID) {
 		return false
 	}
 	select {
@@ -173,6 +206,11 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 			// response_id, mode, and extension fields must reach upstream unchanged.
 			if json.Valid(payload) && ojson.GetBytesNoCopy(payload, "type").String() == "response.interrupt" {
 				appendResponsesInterruptDiagnostic(timeline, payload, "")
+				responseID := responseIDFromTopLevel(payload)
+				if local.wasTerminal(responseID) {
+					appendResponsesInterruptDiagnostic(timeline, payload, "already_terminal")
+					continue
+				}
 				errInterrupt := interrupt(payload)
 				switch {
 				case errInterrupt == nil:
@@ -180,6 +218,10 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 					continue
 				case errors.Is(errInterrupt, cliproxyexecutor.ErrNoActiveUpstreamWebsocket) && local.deliver(payload):
 					appendResponsesInterruptDiagnostic(timeline, payload, "local_http")
+					continue
+				case local.wasTerminal(responseID):
+					// The response may have finished during the attempt to route the interrupt.
+					appendResponsesInterruptDiagnostic(timeline, payload, "already_terminal")
 					continue
 				default:
 					appendResponsesInterruptDiagnostic(timeline, payload, "rejected")
@@ -230,9 +272,16 @@ func appendResponsesInterruptDiagnostic(timeline websocketTimelineAppender, payl
 	timeline.Append(event, data, time.Now())
 }
 
-func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocketInterrupt(ctx context.Context, sessionID string, payload []byte) error {
+func responseIDFromTopLevel(payload []byte) string {
 	responseID := ojson.GetBytesNoCopy(payload, "response_id")
-	if responseID.Type != ojson.String || strings.TrimSpace(responseID.String()) == "" {
+	if responseID.Type != ojson.String {
+		return ""
+	}
+	return strings.TrimSpace(responseID.String())
+}
+
+func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocketInterrupt(ctx context.Context, sessionID string, payload []byte) error {
+	if responseIDFromTopLevel(payload) == "" {
 		return fmt.Errorf("response.interrupt requires response_id")
 	}
 	if h == nil || h.AuthManager == nil {

@@ -354,6 +354,7 @@ func TestCompleteResponsesWebsocketLocalInterruptCancelsBeforeWritingIncomplete(
 		&responsesWebsocketWriter{},
 		timeline,
 		func(...any) { canceled = true },
+		nil,
 		[]byte(`{"type":"response.interrupt","response_id":"r-http"}`),
 		nil,
 		nil,
@@ -448,6 +449,94 @@ func TestResponsesInterruptStopsHTTPUpstream(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(followDone, "type").String(); got != "response.completed" {
 		t.Fatalf("expected follow-up response.completed, got %s", followDone)
 	}
+}
+
+func TestResponsesLateHTTPInterruptDoesNotAffectNextTurn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r%d\"}}\n\n", call)
+		if call == 1 {
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n")
+			return
+		}
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+	const authID = "late-http-interrupt-auth"
+	const model = "late-http-interrupt-model"
+	_, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         authID,
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"api_key": "test-key", "base_url": upstream.URL},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
+	defer registry.GetGlobalRegistry().UnregisterClient(authID)
+
+	handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
+	router := gin.New()
+	router.GET("/v1/responses", handler.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	defer downstream.Close()
+	client, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(downstream.URL, "http")+"/v1/responses", nil)
+	if errDial != nil {
+		t.Fatal(errDial)
+	}
+	defer func() { _ = client.Close() }()
+	if errDeadline := client.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
+		t.Fatal(errDeadline)
+	}
+	send := func(payload string) {
+		t.Helper()
+		if errWrite := client.WriteMessage(websocket.TextMessage, []byte(payload)); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+	}
+	expect := func(event, responseID string) {
+		t.Helper()
+		_, payload, errRead := client.ReadMessage()
+		if errRead != nil {
+			t.Fatal(errRead)
+		}
+		if ojson.GetBytesNoCopy(payload, "type").String() != event || ojson.GetBytesNoCopy(payload, "response.id").String() != responseID {
+			t.Fatalf("expected %s for %q, got %s", event, responseID, payload)
+		}
+	}
+
+	create := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[]}`, model)
+	const stale = `{"type":"response.interrupt","response_id":"r1"}`
+	send(create)
+	expect("response.created", "r1")
+	expect("response.completed", "r1")
+
+	send(stale)
+	send(create)
+	expect("response.created", "r2")
+	send(stale)
+	send(`{"type":"response.interrupt","response_id":"unknown"}`)
+	expect("error", "")
+	send(`{"type":"response.interrupt","response_id":"r2"}`)
+	expect("response.incomplete", "r2")
+
+	// A duplicate of a locally canceled response is harmless too. An unknown
+	// interrupt gives the reader an ordered event we can use to check for it.
+	send(`{"type":"response.interrupt","response_id":"r2"}`)
+	send(`{"type":"response.interrupt","response_id":"unknown"}`)
+	expect("error", "")
+	send(create)
+	expect("response.created", "r3")
 }
 
 // TestResponsesInterruptUsesHomeSessionAuth verifies that a credential staged only
