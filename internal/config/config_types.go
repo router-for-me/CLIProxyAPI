@@ -145,6 +145,14 @@ type ClaudeConfig struct {
 	// (such as entrypoint flavor and optional top-level system-prompt prefix).
 	// Per-credential auth attributes and per-key cloak blocks override these values.
 	Cloak ClaudeCloakDefaults `yaml:"cloak,omitempty" json:"cloak,omitempty"`
+	// StreamBootstrapBuffering holds back the stream events that carry no output yet
+	// (message_start, ping, an empty text or thinking block start) until the first
+	// generating event. Anthropic can answer a 200 stream with a rate_limit_error event
+	// right after message_start; while nothing has reached the client, that becomes the
+	// credential's 429 and the request fails over. The hold is bounded by a line and a
+	// byte budget, not by wall-clock time. Trade-off: the response headers wait for the
+	// first generating event. Default is false.
+	StreamBootstrapBuffering bool `yaml:"stream-bootstrap-buffering" json:"stream-bootstrap-buffering"`
 }
 
 // ClaudeCloakDefaults holds shared opt-in cloak defaults under upstream.claude.cloak.
