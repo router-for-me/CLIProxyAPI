@@ -460,6 +460,10 @@ func isPreservedPointerBoolPath(path []string) bool {
 		// Only codex-api-key[].disable-codex-cloaking is pointer-backed (*bool);
 		// global codex.disable-codex-cloaking is a plain bool whose false is the default.
 		return len(path) == 2 && path[0] == "codex-api-key"
+	case "disable-image-generation":
+		// Only codex-api-key[].disable-image-generation is pointer-backed (*DisableImageGenerationMode);
+		// global disable-image-generation is a value field whose false is the default.
+		return len(path) == 2 && path[0] == "codex-api-key"
 	default:
 		return false
 	}

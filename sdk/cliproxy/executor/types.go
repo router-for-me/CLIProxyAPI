@@ -24,6 +24,15 @@ const TraceIDMetadataKey = "trace_id"
 // DisallowFreeAuthMetadataKey instructs auth selection to skip known free-tier credentials.
 const DisallowFreeAuthMetadataKey = "disallow_free_auth"
 
+// RequireImageGenerationMetadataKey marks /v1/images/* requests so auth selection
+// enforces per-credential disable-image-generation eligibility.
+const RequireImageGenerationMetadataKey = "require_image_generation"
+
+// GlobalDisableImageGenerationAllMetadataKey indicates global disable-image-generation
+// is set to true (all), restricting /v1/images/* selection to credentials that explicitly
+// override disable-image-generation to an images-enabled mode.
+const GlobalDisableImageGenerationAllMetadataKey = "global_disable_image_generation_all"
+
 // AuthSelectionModelMetadataKey overrides the model used only for auth selection.
 const AuthSelectionModelMetadataKey = "auth_selection_model"
 

@@ -81,7 +81,18 @@ func (e *CodexExecutor) resolveGPTImage2BaseModel() string {
 	return resolveCodexGPTImage2BaseModel(e.cfg)
 }
 
+func newCodexImageGenerationDisabledError() error {
+	return &cliproxyauth.Error{
+		Code:       cliproxyauth.ErrorCodeImageGenerationDisabled,
+		Message:    "image generation is disabled for this credential",
+		HTTPStatus: http.StatusNotFound,
+	}
+}
+
 func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if mode, ok := helps.ResolveCodexCredentialDisableImageGenerationMode(e.cfg, auth); ok && mode == config.DisableImageGenerationAll {
+		return resp, newCodexImageGenerationDisabledError()
+	}
 	ctx = cliproxyauth.WithCodexClientRequest(ctx, true)
 	apiKey, baseURL := codexCredsForRequest(ctx, auth)
 	if errSIWC := ensureCodexSIWCCredentialsForRequest(ctx, auth, apiKey); errSIWC != nil {
@@ -112,7 +123,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
 	payloadOpts := opts
 	payloadOpts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), mainModel, "codex", "", prepared.Body, req, payloadOpts))
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), mainModel, "codex", "", prepared.Body, req, payloadOpts, auth))
 	httpReq, body, errCache := e.cacheHelperDoc(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, doc, auth, opts.Headers)
 	if errCache != nil {
 		return resp, errCache
@@ -192,6 +203,9 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 }
 
 func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if mode, ok := helps.ResolveCodexCredentialDisableImageGenerationMode(e.cfg, auth); ok && mode == config.DisableImageGenerationAll {
+		return nil, newCodexImageGenerationDisabledError()
+	}
 	ctx = cliproxyauth.WithCodexClientRequest(ctx, true)
 	apiKey, baseURL := codexCredsForRequest(ctx, auth)
 	if errSIWC := ensureCodexSIWCCredentialsForRequest(ctx, auth, apiKey); errSIWC != nil {
@@ -222,7 +236,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
 	payloadOpts := opts
 	payloadOpts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), mainModel, "codex", "", prepared.Body, req, payloadOpts))
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), mainModel, "codex", "", prepared.Body, req, payloadOpts, auth))
 	httpReq, body, errCache := e.cacheHelperDoc(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, doc, auth, opts.Headers)
 	if errCache != nil {
 		return nil, errCache
