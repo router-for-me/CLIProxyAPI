@@ -833,7 +833,10 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 			Body:       body,
 			StatusCode: clienterror.HTTPStatusFromError(err),
 		}
-		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
+		var coded interface{ ErrorCode() string }
+		if errors.As(err, &coded) && coded.ErrorCode() == cliproxyauth.ErrorCodeCodexDecisionsUnavailable {
+			fail.Code = usage.FailureRequestScopedCode
+		} else if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
 			fail.Code = usage.FailureStreamTruncatedCode
 		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
 			if action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionContinue {

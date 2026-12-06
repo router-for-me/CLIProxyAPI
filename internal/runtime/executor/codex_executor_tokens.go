@@ -16,6 +16,9 @@ import (
 )
 
 func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
+		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: "Decisions does not support token counting"}
+	}
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if _, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel); errExpand != nil {

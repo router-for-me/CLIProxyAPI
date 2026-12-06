@@ -16,11 +16,56 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 type homeExecutionDispatcher struct{}
+
+type codexDecisionsHomeDispatcher struct {
+	homeExecutionDispatcher
+	supported bool
+	response  homeAuthDispatchResponse
+}
+
+func (d codexDecisionsHomeDispatcher) SupportsDecisions() bool { return d.supported }
+
+func (d codexDecisionsHomeDispatcher) RPopAuth(context.Context, string, string, http.Header, int) ([]byte, error) {
+	return json.Marshal(d.response)
+}
+
+func TestHomeCodexDecisionsRequiresOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, upstream                       string
+		supported, capability, enabled, want bool
+	}{
+		{"confirmed", "gpt-6-luna", true, true, true, true},
+		{"not opted in", "gpt-6-luna", true, true, false, false},
+		{"different model", "gpt-6-astra", true, true, true, false},
+		{"no capability", "gpt-6-luna", true, false, true, false},
+		{"old Home", "gpt-6-luna", false, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+			manager.PublishHomeDispatch(codexDecisionsHomeDispatcher{supported: tc.supported, response: homeAuthDispatchResponse{
+				Model: tc.upstream, ModelInfo: &homeDispatchModelInfo{ID: tc.upstream, SupportsDecisions: &tc.capability},
+				Auth: Auth{ID: "codex-fixture", Provider: "codex", Status: StatusActive,
+					Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth}, Metadata: map[string]any{"decisions_enabled": tc.enabled}},
+			}}, executionregistry.New(), 1)
+			manager.RegisterExecutor(&homeCodexDecisionsExecutor{})
+			_, err := manager.Execute(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: "public-alias"}, cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIDecisions})
+			if (err == nil) != tc.want {
+				t.Errorf("execute error = %v; accept = %t", err, tc.want)
+			}
+		})
+	}
+}
+
+type homeCodexDecisionsExecutor struct{ homeExecutionExecutor }
+
+func (*homeCodexDecisionsExecutor) Identifier() string { return "codex" }
 
 func (homeExecutionDispatcher) HeartbeatOK() bool { return true }
 

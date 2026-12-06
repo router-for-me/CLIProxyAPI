@@ -179,6 +179,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		default:
 			models = registry.GetCodexProModels()
 		}
+		for _, model := range models {
+			if model != nil {
+				model.SupportsDecisions = a.AllowsCodexDecisions(model.ID)
+			}
+		}
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
 		models = registry.GetKimiModels()
 	case "xai":
