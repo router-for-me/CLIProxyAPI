@@ -224,7 +224,7 @@ func TestClaudeExecutor_PreserveCallerFingerprintAlignsSessionIDWithBody(t *test
 
 	// Verify unconfirmed caller's forged X-Claude-Code-Request-Class was not leaked
 	// and was replaced with the authoritative first-party default:
-	if got := seenHeaders.Get("X-Claude-Code-Request-Class"); got != "main" {
+	if got := helps.HeaderValueCaseInsensitive(seenHeaders, "X-Claude-Code-Request-Class"); got != "main" {
 		t.Fatalf("X-Claude-Code-Request-Class = %q, want authoritative %q for unconfirmed caller", got, "main")
 	}
 }

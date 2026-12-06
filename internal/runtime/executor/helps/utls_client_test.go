@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	tls "github.com/refraction-networking/utls"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -366,6 +368,134 @@ func TestClaudeCodeRequestHeaderOrderMatchesNative220Capture(t *testing.T) {
 		if name == "X-Stainless-Timeout" {
 			t.Fatal("count_tokens header order unexpectedly contains X-Stainless-Timeout")
 		}
+	}
+}
+
+func TestClaudeCodeMessagesHeaderOrder_Issue8842_LowercaseAfterXApp(t *testing.T) {
+	t.Parallel()
+
+	wantOrder := []string{
+		"Accept",
+		"Authorization",
+		"Content-Type",
+		"User-Agent",
+		"X-Claude-Code-Session-Id",
+		"X-Stainless-Arch",
+		"X-Stainless-Lang",
+		"X-Stainless-OS",
+		"X-Stainless-Package-Version",
+		"X-Stainless-Retry-Count",
+		"X-Stainless-Runtime",
+		"X-Stainless-Runtime-Version",
+		"X-Stainless-Timeout",
+		"anthropic-beta",
+		"anthropic-dangerous-direct-browser-access",
+		"anthropic-version",
+		"x-app",
+		"x-claude-code-prompt-id",
+		"x-claude-code-request-class",
+		"x-claude-code-sandy-plover",
+		"x-client-request-id",
+		"Connection",
+		"Host",
+		"Accept-Encoding",
+		"Content-Length",
+	}
+
+	if got := claudeCodeRequestHeaderOrder(http.MethodPost, "/v1/messages?beta=true"); !reflect.DeepEqual(got, wantOrder) {
+		t.Fatalf("claudeCodeRequestHeaderOrder(/v1/messages?beta=true) =\n got: %v\nwant: %v", got, wantOrder)
+	}
+
+	// Verify the httpwire ordered connection emits the exact wire names and order
+	// even if incoming header lines arrive in Go-canonical Title-Case.
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		if errClose := client.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			t.Errorf("close client pipe: %v", errClose)
+		}
+		if errClose := server.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			t.Errorf("close server pipe: %v", errClose)
+		}
+	})
+
+	orderedConn := httpwire.NewOrderedRequestConn(client, claudeCodeRequestHeaderOrder)
+	rawReq := strings.Join([]string{
+		"POST /v1/messages?beta=true HTTP/1.1",
+		"Host: api.anthropic.com",
+		"User-Agent: claude-cli/2.1.321 (external, sdk-cli)",
+		"Content-Length: 2",
+		"Accept: application/json",
+		"Authorization: Bearer test-token",
+		"Content-Type: application/json",
+		"X-Claude-Code-Prompt-Id: 11111111-2222-4333-8444-555555555555",
+		"X-Claude-Code-Request-Class: main",
+		"X-Claude-Code-Sandy-Plover: []",
+		"X-Claude-Code-Session-Id: 22222222-3333-4444-8555-666666666666",
+		"X-Stainless-Arch: arm64",
+		"X-Stainless-Lang: js",
+		"X-Stainless-Os: MacOS",
+		"X-Stainless-Package-Version: 0.128.0",
+		"X-Stainless-Retry-Count: 0",
+		"X-Stainless-Runtime: node",
+		"X-Stainless-Runtime-Version: v26.12.1",
+		"X-Stainless-Timeout: 600",
+		"Anthropic-Beta: claude-code-20250219",
+		"Anthropic-Dangerous-Direct-Browser-Access: true",
+		"Anthropic-Version: 2023-06-01",
+		"X-App: cli",
+		"X-Client-Request-Id: 33333333-4444-4555-8666-777777777777",
+		"Connection: keep-alive",
+		"Accept-Encoding: gzip, deflate, br, zstd",
+		"",
+		"{}",
+	}, "\r\n")
+
+	type readResult struct {
+		names []string
+		err   error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		reader := bufio.NewReader(server)
+		if _, errLine := reader.ReadString('\n'); errLine != nil {
+			done <- readResult{err: errLine}
+			return
+		}
+		var names []string
+		for {
+			line, errLine := reader.ReadString('\n')
+			if errLine != nil {
+				done <- readResult{err: errLine}
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			name, _, ok := strings.Cut(line, ":")
+			if !ok {
+				done <- readResult{err: fmt.Errorf("malformed header line %q", line)}
+				return
+			}
+			names = append(names, name)
+		}
+		body := make([]byte, 2)
+		if _, errBody := io.ReadFull(reader, body); errBody != nil {
+			done <- readResult{err: errBody}
+			return
+		}
+		done <- readResult{names: names}
+	}()
+
+	if _, errWrite := orderedConn.Write([]byte(rawReq)); errWrite != nil {
+		t.Fatalf("orderedConn.Write() error = %v", errWrite)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("read ordered wire headers error = %v", res.err)
+	}
+	if !reflect.DeepEqual(res.names, wantOrder) {
+		t.Fatalf("ordered wire header names =\n got: %v\nwant: %v", res.names, wantOrder)
 	}
 }
 
