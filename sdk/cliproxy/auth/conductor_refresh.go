@@ -2244,7 +2244,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if errOwnership := verifyAntigravityRequestCredential(ctx, base.Provider, base, false); errOwnership != nil {
 		return nil, errOwnership
 	}
-	updated, err := exec.Refresh(ctx, base.Clone())
+	// Attach the Manager execution refresh coordinator so background probes spawned
+	// inside Refresh can detach it and still serialize and persist follow-up refreshes.
+	refreshCtx := m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{holdRefreshLock: true})
+	updated, err := exec.Refresh(refreshCtx, base.Clone())
 	// A background refresh has no request to replay. Its existing version
 	// checks protect the store; only an in-flight request needs lineage proof.
 	if err == nil && requestAttemptedAuthsFromContext(ctx) != nil {
