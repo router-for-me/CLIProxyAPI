@@ -2160,3 +2160,597 @@ func TestApplyAntigravityAgentEnvelopeRemapsPromptIDOnCrossAccountFailover(t *te
 		}
 	})
 }
+
+func TestApplyAntigravityAgentEnvelopePerIDHierarchyOwnershipAndRemapReuse(t *testing.T) {
+	t.Run("preserves self-owned root_cascade_id and parent_cascade_id when subagent cascade fails over", func(t *testing.T) {
+		runID := uuid.NewString()
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-hier-A-" + runID},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-hier-B-" + runID},
+		}
+		rootB := uuid.NewString()
+		parentB := uuid.NewString()
+		childCascA := uuid.NewString()
+		childTrajA := uuid.NewString()
+
+		// Account B owns rootB and parentB from prior parent/mid-level turns.
+		docBRoot := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rootB + `","root_cascade_id":"` + rootB + `"},"contents":[{"role":"user","parts":[{"text":"root on B"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBRoot, authB, "sess-hier-B-root-"+runID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		docBParent := ojson.NewDocString(`{"requestType":"custom_agent","request":{"labels":{"cascade_id":"` + parentB + `","root_cascade_id":"` + rootB + `","parent_cascade_id":"` + rootB + `"},"contents":[{"role":"user","parts":[{"text":"parent on B"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBParent, authB, "sess-hier-B-parent-"+runID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Account A owns childCascA and childTrajA.
+		docAChild := ojson.NewDocString(`{"requestType":"custom_agent","request":{"labels":{"cascade_id":"` + childCascA + `","trajectory_id":"` + childTrajA + `"},"contents":[{"role":"user","parts":[{"text":"child on A"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docAChild, authA, "sess-hier-A-child-"+runID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Subagent fails over from Account A to Account B carrying Account A's child cascade/trajectory
+		// together with Account B's already self-owned root_cascade_id and parent_cascade_id.
+		docFailover := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + childCascA + `",
+					"root_cascade_id": "` + rootB + `",
+					"parent_cascade_id": "` + parentB + `",
+					"trajectory_id": "` + childTrajA + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "subagent failover"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docFailover, authB, "sess-hier-B-child-"+runID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+
+		gotCasc := docFailover.Get("request.labels.cascade_id").String()
+		gotRoot := docFailover.Get("request.labels.root_cascade_id").String()
+		gotParent := docFailover.Get("request.labels.parent_cascade_id").String()
+		gotTraj := docFailover.Get("request.labels.trajectory_id").String()
+
+		if gotCasc == "" || gotCasc == childCascA || gotCasc == rootB || gotCasc == parentB {
+			t.Fatalf("failover cascade_id = %q, want remapped away from A %q and distinct from B root/parent (%q, %q)", gotCasc, childCascA, rootB, parentB)
+		}
+		if gotTraj == "" || gotTraj == childTrajA {
+			t.Fatalf("failover trajectory_id = %q, want remapped away from A %q", gotTraj, childTrajA)
+		}
+		if gotRoot != rootB {
+			t.Fatalf("failover root_cascade_id = %q, want preserved self-owned %q", gotRoot, rootB)
+		}
+		if gotParent != parentB {
+			t.Fatalf("failover parent_cascade_id = %q, want preserved self-owned %q", gotParent, parentB)
+		}
+
+		// Cold subagent failover (forceFailover=true): unclaimed child cascade must still be remapped
+		// even when root_cascade_id is already owned by Account B.
+		coldChild := uuid.NewString()
+		docColdSub := ojson.NewDocString(`{"requestType":"custom_agent","request":{"labels":{"cascade_id":"` + coldChild + `","root_cascade_id":"` + rootB + `"},"contents":[{"role":"user","parts":[{"text":"cold subagent"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docColdSub, authB, "sess-hier-B-cold-child-"+runID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docColdSub.Get("request.labels.cascade_id").String(); got == "" || got == coldChild || got == rootB {
+			t.Fatalf("cold subagent failover cascade_id = %q, want remapped != (%q, %q)", got, coldChild, rootB)
+		}
+		if got := docColdSub.Get("request.labels.root_cascade_id").String(); got != rootB {
+			t.Fatalf("cold subagent failover root_cascade_id = %q, want preserved self-owned %q", got, rootB)
+		}
+	})
+
+	t.Run("reuses established cascade root and parent remaps on follow-up turn with forceFailover false", func(t *testing.T) {
+		runID := uuid.NewString()
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-reuse-B-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		rawRoot := uuid.NewString()
+		rawParent := uuid.NewString()
+		rawTraj := uuid.NewString()
+		sessB := "sess-reuse-B-" + runID
+
+		// Turn 1: cold failover on Account B establishes remaps without claiming raw foreign IDs in antigravityAgentIDOwners.
+		docB1 := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + rawCascade + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `",
+					"trajectory_id": "` + rawTraj + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 1"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB1, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+
+		cascB := docB1.Get("request.labels.cascade_id").String()
+		rootB := docB1.Get("request.labels.root_cascade_id").String()
+		parentB := docB1.Get("request.labels.parent_cascade_id").String()
+		trajB := docB1.Get("request.labels.trajectory_id").String()
+		if cascB == "" || cascB == rawCascade || rootB == "" || rootB == rawRoot || parentB == "" || parentB == rawParent || trajB == "" || trajB == rawTraj {
+			t.Fatalf("turn 1 did not remap cold failover IDs: casc=%q root=%q parent=%q traj=%q", cascB, rootB, parentB, trajB)
+		}
+
+		// Turn 2a (forceFailover=false): Account B's own cascadeB paired with unclaimed rawRoot and rawParent.
+		docB2a := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + cascB + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `",
+					"trajectory_id": "` + trajB + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 2a"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB2a, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docB2a.Get("request.labels.cascade_id").String(); got != cascB {
+			t.Fatalf("turn 2a cascade_id = %q, want %q", got, cascB)
+		}
+		if got := docB2a.Get("request.labels.root_cascade_id").String(); got != rootB {
+			t.Fatalf("turn 2a root_cascade_id = %q, want reused remap %q (not raw %q)", got, rootB, rawRoot)
+		}
+		if got := docB2a.Get("request.labels.parent_cascade_id").String(); got != parentB {
+			t.Fatalf("turn 2a parent_cascade_id = %q, want reused remap %q (not raw %q)", got, parentB, rawParent)
+		}
+
+		// Turn 2b (forceFailover=false): client resends original rawCascade/rawRoot/rawParent/rawTraj.
+		docB2b := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + rawCascade + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `",
+					"trajectory_id": "` + rawTraj + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 2b"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB2b, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docB2b.Get("request.labels.cascade_id").String(); got != cascB {
+			t.Fatalf("turn 2b cascade_id = %q, want reused remap %q (not raw %q)", got, cascB, rawCascade)
+		}
+		if got := docB2b.Get("request.labels.root_cascade_id").String(); got != rootB {
+			t.Fatalf("turn 2b root_cascade_id = %q, want reused remap %q (not raw %q)", got, rootB, rawRoot)
+		}
+		if got := docB2b.Get("request.labels.parent_cascade_id").String(); got != parentB {
+			t.Fatalf("turn 2b parent_cascade_id = %q, want reused remap %q (not raw %q)", got, parentB, rawParent)
+		}
+		if got := docB2b.Get("request.labels.trajectory_id").String(); got != trajB {
+			t.Fatalf("turn 2b trajectory_id = %q, want reused remap %q (not raw %q)", got, trajB, rawTraj)
+		}
+
+		// Verify none of the raw foreign IDs were claimed as owned by Account B.
+		antigravityAgentOwnershipMu.Lock()
+		for _, rawID := range []string{rawCascade, rawRoot, rawParent, rawTraj} {
+			if _, claimedLRU := antigravityAgentIDOwners.Peek(rawID); claimedLRU {
+				antigravityAgentOwnershipMu.Unlock()
+				t.Fatalf("raw foreign ID %q was erroneously claimed in antigravityAgentIDOwners", rawID)
+			}
+			if _, claimedActive := antigravityActiveSessionOwners[rawID]; claimedActive {
+				antigravityAgentOwnershipMu.Unlock()
+				t.Fatalf("raw foreign ID %q was erroneously pinned in antigravityActiveSessionOwners", rawID)
+			}
+		}
+		antigravityAgentOwnershipMu.Unlock()
+	})
+
+	t.Run("active session retains established hierarchy remaps even after global remap LRU eviction", func(t *testing.T) {
+		runID := uuid.NewString()
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-hier-lru-B-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		rawRoot := uuid.NewString()
+		rawParent := uuid.NewString()
+		rawTraj := uuid.NewString()
+		sessB := "sess-hier-lru-B-" + runID
+
+		antigravityAgentOwnershipMu.Lock()
+		prevRemaps := antigravityAgentCascadeRemaps
+		antigravityAgentCascadeRemaps = cache.NewBoundedLRU[antigravityAgentCascadeRemapKey, string](2, nil)
+		antigravityAgentOwnershipMu.Unlock()
+		defer func() {
+			antigravityAgentOwnershipMu.Lock()
+			antigravityAgentCascadeRemaps = prevRemaps
+			antigravityAgentOwnershipMu.Unlock()
+		}()
+
+		docB1 := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + rawCascade + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `",
+					"trajectory_id": "` + rawTraj + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 1"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB1, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		cascB := docB1.Get("request.labels.cascade_id").String()
+		rootB := docB1.Get("request.labels.root_cascade_id").String()
+		parentB := docB1.Get("request.labels.parent_cascade_id").String()
+		trajB := docB1.Get("request.labels.trajectory_id").String()
+
+		// Churn the small 2-entry global remap LRU so rawRoot/rawParent/rawCascade/rawTraj are evicted.
+		ownerScopeB := antigravityAgentOwnerScope{authID: authB.ID, grantScope: antigravityAgentGrantScope(authB)}
+		antigravityAgentOwnershipMu.Lock()
+		for i := 0; i < 4; i++ {
+			churnKey := antigravityAgentCascadeRemapKey{
+				owner:      antigravityAgentOwnerScope{authID: "churn-hier-" + strconv.Itoa(i)},
+				kind:       antigravityAgentIDCascade,
+				rawCascade: "churn-hier-val-" + strconv.Itoa(i),
+			}
+			antigravityAgentCascadeRemaps.GetOrAdd(churnKey, func() string { return "churn-mapped-" + strconv.Itoa(i) })
+		}
+		_, rootInGlobal := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawRoot})
+		_, parentInGlobal := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawParent})
+		antigravityAgentOwnershipMu.Unlock()
+		if rootInGlobal || parentInGlobal {
+			t.Fatalf("expected hierarchy remaps to be evicted from small global LRU: root=%v parent=%v", rootInGlobal, parentInGlobal)
+		}
+
+		// Follow-up turn on the active session (forceFailover=false) with cascadeB + rawRoot + rawParent
+		// must still reuse rootB and parentB rather than emitting or claiming rawRoot/rawParent.
+		docB2 := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + cascB + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `",
+					"trajectory_id": "` + trajB + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "turn 2 after eviction"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docB2, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+		if got := docB2.Get("request.labels.root_cascade_id").String(); got != rootB {
+			t.Fatalf("turn 2 after LRU eviction root_cascade_id = %q, want session-pinned %q (not raw %q)", got, rootB, rawRoot)
+		}
+		if got := docB2.Get("request.labels.parent_cascade_id").String(); got != parentB {
+			t.Fatalf("turn 2 after LRU eviction parent_cascade_id = %q, want session-pinned %q (not raw %q)", got, parentB, rawParent)
+		}
+		antigravityAgentOwnershipMu.Lock()
+		_, claimedRootLRU := antigravityAgentIDOwners.Peek(rawRoot)
+		_, claimedRootActive := antigravityActiveSessionOwners[rawRoot]
+		_, claimedParentLRU := antigravityAgentIDOwners.Peek(rawParent)
+		_, claimedParentActive := antigravityActiveSessionOwners[rawParent]
+		antigravityAgentOwnershipMu.Unlock()
+		if claimedRootLRU || claimedRootActive || claimedParentLRU || claimedParentActive {
+			t.Fatalf("raw foreign IDs were erroneously claimed after global LRU eviction: root=(%v,%v) parent=(%v,%v)",
+				claimedRootLRU, claimedRootActive, claimedParentLRU, claimedParentActive)
+		}
+	})
+}
+
+func TestApplyAntigravityAgentEnvelopeColdFailoverKeepaliveDeterminismAndParentAvoid(t *testing.T) {
+	t.Run("cold failover keepalives stay read-only and derive identical deterministic hierarchy IDs matching first normal turn", func(t *testing.T) {
+		runID := uuid.NewString()
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-cold-ka-casc-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		rawRoot := uuid.NewString()
+		rawParent := uuid.NewString()
+		rawTraj := uuid.NewString()
+		sessID := "sess-cold-ka-casc-" + runID
+
+		makeKA := func() *ojson.Doc {
+			return ojson.NewDocString(`{
+				"requestType": "custom_agent",
+				"request": {
+					"labels": {
+						"prompt_cache_keep_alive": "true",
+						"cascade_id": "` + rawCascade + `",
+						"root_cascade_id": "` + rawRoot + `",
+						"parent_cascade_id": "` + rawParent + `",
+						"trajectory_id": "` + rawTraj + `",
+						"request_id": "` + rawTraj + `-keepalive-1"
+					},
+					"contents": [{"role": "user", "parts": [{"text": "."}]}]
+				}
+			}`)
+		}
+
+		docKA1 := makeKA()
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA1, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		casc1 := docKA1.Get("request.labels.cascade_id").String()
+		root1 := docKA1.Get("request.labels.root_cascade_id").String()
+		parent1 := docKA1.Get("request.labels.parent_cascade_id").String()
+		traj1 := docKA1.Get("request.labels.trajectory_id").String()
+		if casc1 == "" || casc1 == rawCascade || root1 == "" || root1 == rawRoot || parent1 == "" || parent1 == rawParent || traj1 == "" || traj1 == rawTraj {
+			t.Fatalf("cold keepalive #1 did not remap IDs: casc=%q root=%q parent=%q traj=%q", casc1, root1, parent1, traj1)
+		}
+		if casc1 == root1 || casc1 == parent1 || root1 == parent1 {
+			t.Fatalf("cold keepalive #1 hierarchy IDs collided: casc=%q root=%q parent=%q", casc1, root1, parent1)
+		}
+
+		// Verify cold keepalive remained strictly read-only.
+		ownerScopeB := antigravityAgentOwnerScope{authID: authB.ID, grantScope: antigravityAgentGrantScope(authB)}
+		antigravityAgentOwnershipMu.Lock()
+		_, cachedCasc := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawCascade})
+		_, cachedRoot := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawRoot})
+		_, cachedParent := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawParent})
+		_, cachedTraj := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDTrajectory, rawCascade: rawTraj})
+		_, ownedCasc := antigravityAgentIDOwners.Peek(casc1)
+		_, activeCasc := antigravityActiveSessionOwners[casc1]
+		_, ownedTraj := antigravityAgentIDOwners.Peek(traj1)
+		_, activeTraj := antigravityActiveSessionOwners[traj1]
+		antigravityAgentOwnershipMu.Unlock()
+		if cachedCasc || cachedRoot || cachedParent || cachedTraj || ownedCasc || activeCasc || ownedTraj || activeTraj {
+			t.Fatalf("cold keepalive mutated caches: casc=%v root=%v parent=%v traj=%v ownedCasc=%v activeCasc=%v ownedTraj=%v activeTraj=%v",
+				cachedCasc, cachedRoot, cachedParent, cachedTraj, ownedCasc, activeCasc, ownedTraj, activeTraj)
+		}
+
+		// Second cold keepalive ping must produce identical deterministic IDs.
+		docKA2 := makeKA()
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA2, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if docKA2.Get("request.labels.cascade_id").String() != casc1 ||
+			docKA2.Get("request.labels.root_cascade_id").String() != root1 ||
+			docKA2.Get("request.labels.parent_cascade_id").String() != parent1 ||
+			docKA2.Get("request.labels.trajectory_id").String() != traj1 {
+			t.Fatalf("cold keepalive #2 drifted: got (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+				docKA2.Get("request.labels.cascade_id").String(),
+				docKA2.Get("request.labels.root_cascade_id").String(),
+				docKA2.Get("request.labels.parent_cascade_id").String(),
+				docKA2.Get("request.labels.trajectory_id").String(),
+				casc1, root1, parent1, traj1)
+		}
+
+		// First normal turn must match the exact deterministic IDs emitted by cold keepalives.
+		docNormal := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + rawCascade + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `",
+					"trajectory_id": "` + rawTraj + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "first normal turn"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docNormal, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if docNormal.Get("request.labels.cascade_id").String() != casc1 ||
+			docNormal.Get("request.labels.root_cascade_id").String() != root1 ||
+			docNormal.Get("request.labels.parent_cascade_id").String() != parent1 ||
+			docNormal.Get("request.labels.trajectory_id").String() != traj1 {
+			t.Fatalf("first normal turn drifted from cold keepalive: got (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+				docNormal.Get("request.labels.cascade_id").String(),
+				docNormal.Get("request.labels.root_cascade_id").String(),
+				docNormal.Get("request.labels.parent_cascade_id").String(),
+				docNormal.Get("request.labels.trajectory_id").String(),
+				casc1, root1, parent1, traj1)
+		}
+	})
+
+	t.Run("skips salt when deterministic cascade candidate is owned by foreign credential", func(t *testing.T) {
+		runID := uuid.NewString()
+		authA := &cliproxyauth.Auth{
+			ID:       t.Name() + "-A-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-salt-casc-A-" + runID},
+		}
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-salt-casc-B-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		sessA := "sess-salt-casc-A-" + runID
+		sessB := "sess-salt-casc-B-" + runID
+
+		docKA1 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","cascade_id":"` + rawCascade + `"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA1, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		candidateC0 := docKA1.Get("request.labels.cascade_id").String()
+		if candidateC0 == "" || candidateC0 == rawCascade {
+			t.Fatalf("cold keepalive C0 = %q, want remapped != %q", candidateC0, rawCascade)
+		}
+
+		// Account A natively claims C0 as its own cascade_id.
+		docA := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + candidateC0 + `"},"contents":[{"role":"user","parts":[{"text":"A claims C0"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docA, authA, sessA, "gemini-4-carbon-high", "MODEL_GEMINI_4C", false)
+
+		// Cold keepalive #2 on Account B must skip foreign-owned C0 and match the first normal turn.
+		docKA2 := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"prompt_cache_keep_alive":"true","cascade_id":"` + rawCascade + `"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA2, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		candidateC1 := docKA2.Get("request.labels.cascade_id").String()
+		if candidateC1 == "" || candidateC1 == rawCascade || candidateC1 == candidateC0 {
+			t.Fatalf("keepalive after A claimed C0 = %q, must skip foreign C0=%q and raw=%q", candidateC1, candidateC0, rawCascade)
+		}
+
+		trajKA2 := docKA2.Get("request.labels.trajectory_id").String()
+		docBNormal := ojson.NewDocString(`{"requestType":"agent","request":{"labels":{"cascade_id":"` + rawCascade + `"},"contents":[{"role":"user","parts":[{"text":"B normal"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docBNormal, authB, sessB, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if got := docBNormal.Get("request.labels.cascade_id").String(); got != candidateC1 || got == candidateC0 {
+			t.Fatalf("B normal turn cascade_id = %q, want %q (distinct from foreign C0=%q)", got, candidateC1, candidateC0)
+		}
+		if got := docBNormal.Get("request.labels.trajectory_id").String(); got == "" || got != trajKA2 {
+			t.Fatalf("B normal turn omitted-trajectory trajectory_id = %q, want deterministic %q matching cold keepalive", got, trajKA2)
+		}
+	})
+
+	t.Run("incomingParent remap avoids effectiveRoot as well as effectiveCascade", func(t *testing.T) {
+		runID := uuid.NewString()
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-parent-avoid-" + runID},
+		}
+		rawCascade := uuid.NewString()
+		rawRoot := uuid.NewString()
+		rawParent := uuid.NewString()
+		forcedRoot := uuid.NewString()
+
+		// Pre-seed remap cache so rawRoot -> forcedRoot AND stale rawParent -> forcedRoot.
+		// Since incomingParent != incomingRoot, remapping incomingParent must treat effectiveRoot
+		// (forcedRoot) as an avoided collision and pick a distinct UUID.
+		ownerScopeB := antigravityAgentOwnerScope{authID: authB.ID, grantScope: antigravityAgentGrantScope(authB)}
+		antigravityAgentOwnershipMu.Lock()
+		antigravityAgentCascadeRemaps.GetOrAdd(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawRoot}, func() string { return forcedRoot })
+		antigravityAgentCascadeRemaps.GetOrAdd(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawParent}, func() string { return forcedRoot })
+		antigravityAgentOwnershipMu.Unlock()
+
+		doc := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"cascade_id": "` + rawCascade + `",
+					"root_cascade_id": "` + rawRoot + `",
+					"parent_cascade_id": "` + rawParent + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "avoid root"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(doc, authB, "sess-parent-avoid-"+runID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+
+		gotCasc := doc.Get("request.labels.cascade_id").String()
+		gotRoot := doc.Get("request.labels.root_cascade_id").String()
+		gotParent := doc.Get("request.labels.parent_cascade_id").String()
+		if gotRoot != forcedRoot {
+			t.Fatalf("root_cascade_id = %q, want %q", gotRoot, forcedRoot)
+		}
+		if gotParent == "" || gotParent == rawParent || gotParent == gotCasc || gotParent == gotRoot {
+			t.Fatalf("parent_cascade_id = %q collided with raw=%q, cascade=%q, or root=%q", gotParent, rawParent, gotCasc, gotRoot)
+		}
+	})
+
+	t.Run("cold failover keepalives without incoming cascade_id derive identical deterministic cascade trajectory and sessionId matching first normal turn", func(t *testing.T) {
+		runID := uuid.NewString()
+		authB := &cliproxyauth.Auth{
+			ID:       t.Name() + "-B-" + runID,
+			Provider: "antigravity",
+			Metadata: map[string]any{"project_id": "proj-cold-nocasc-B-" + runID},
+		}
+		rawRoot := uuid.NewString()
+		sessID := "sess-cold-nocasc-B-" + runID
+
+		makeKA := func() *ojson.Doc {
+			return ojson.NewDocString(`{
+				"requestType": "custom_agent",
+				"request": {
+					"labels": {
+						"prompt_cache_keep_alive": "true",
+						"root_cascade_id": "` + rawRoot + `"
+					},
+					"contents": [{"role": "user", "parts": [{"text": "."}]}]
+				}
+			}`)
+		}
+
+		docKA1 := makeKA()
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA1, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		casc1 := docKA1.Get("request.labels.cascade_id").String()
+		root1 := docKA1.Get("request.labels.root_cascade_id").String()
+		traj1 := docKA1.Get("request.labels.trajectory_id").String()
+		sessHash1 := docKA1.Get("request.sessionId").String()
+		if casc1 == "" || root1 == "" || root1 == rawRoot || casc1 == root1 || casc1 == rawRoot || traj1 == "" {
+			t.Fatalf("cold keepalive #1 invalid IDs: casc=%q root=%q traj=%q rawRoot=%q", casc1, root1, traj1, rawRoot)
+		}
+		if wantSess := HashAntigravitySessionID([]byte(casc1)); sessHash1 != wantSess {
+			t.Fatalf("cold keepalive #1 request.sessionId = %q, want %q", sessHash1, wantSess)
+		}
+
+		// Cold keepalive must remain strictly read-only.
+		ownerScopeB := antigravityAgentOwnerScope{authID: authB.ID, grantScope: antigravityAgentGrantScope(authB)}
+		antigravityAgentOwnershipMu.Lock()
+		_, cachedRoot := antigravityAgentCascadeRemaps.Peek(antigravityAgentCascadeRemapKey{owner: ownerScopeB, kind: antigravityAgentIDCascade, rawCascade: rawRoot})
+		_, ownedCasc := antigravityAgentIDOwners.Peek(casc1)
+		_, activeCasc := antigravityActiveSessionOwners[casc1]
+		antigravityAgentOwnershipMu.Unlock()
+		if cachedRoot || ownedCasc || activeCasc {
+			t.Fatalf("cold keepalive without cascade_id mutated caches: cachedRoot=%v ownedCasc=%v activeCasc=%v", cachedRoot, ownedCasc, activeCasc)
+		}
+
+		// Second cold keepalive ping must produce identical cascade_id, root_cascade_id, trajectory_id, and sessionId.
+		docKA2 := makeKA()
+		ApplyAntigravityAgentEnvelopeWithOptions(docKA2, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if docKA2.Get("request.labels.cascade_id").String() != casc1 ||
+			docKA2.Get("request.labels.root_cascade_id").String() != root1 ||
+			docKA2.Get("request.labels.trajectory_id").String() != traj1 ||
+			docKA2.Get("request.sessionId").String() != sessHash1 {
+			t.Fatalf("cold keepalive #2 drifted: got (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+				docKA2.Get("request.labels.cascade_id").String(),
+				docKA2.Get("request.labels.root_cascade_id").String(),
+				docKA2.Get("request.labels.trajectory_id").String(),
+				docKA2.Get("request.sessionId").String(),
+				casc1, root1, traj1, sessHash1)
+		}
+
+		// First normal turn must match the exact IDs emitted by both cold keepalives.
+		docNormal := ojson.NewDocString(`{
+			"requestType": "custom_agent",
+			"request": {
+				"labels": {
+					"root_cascade_id": "` + rawRoot + `"
+				},
+				"contents": [{"role": "user", "parts": [{"text": "first normal turn"}]}]
+			}
+		}`)
+		ApplyAntigravityAgentEnvelopeWithOptions(docNormal, authB, sessID, "gemini-4-carbon-high", "MODEL_GEMINI_4C", true)
+		if docNormal.Get("request.labels.cascade_id").String() != casc1 ||
+			docNormal.Get("request.labels.root_cascade_id").String() != root1 ||
+			docNormal.Get("request.labels.trajectory_id").String() != traj1 ||
+			docNormal.Get("request.sessionId").String() != sessHash1 {
+			t.Fatalf("first normal turn drifted from cold keepalive: got (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+				docNormal.Get("request.labels.cascade_id").String(),
+				docNormal.Get("request.labels.root_cascade_id").String(),
+				docNormal.Get("request.labels.trajectory_id").String(),
+				docNormal.Get("request.sessionId").String(),
+				casc1, root1, traj1, sessHash1)
+		}
+	})
+}
+
+func TestAntigravityAgentProgressRoleNormalizationAndNullFunctionResponse(t *testing.T) {
+	contents := ojson.Parse(`[
+		{"role": "user", "parts": [{"text": "hello", "functionResponse": null}]},
+		{"role": "MODEL", "parts": [{"text": "reply 1", "functionResponse": null}]},
+		{"role": "user", "parts": [{"text": "next", "function_response": null}]},
+		{"role": " assistant ", "parts": [{"text": "reply 2", "function_response": null}]},
+		{"role": "model", "parts": [{"functionResponse": {"name": "search", "response": {"ok": true}}}]},
+		{"role": "user", "parts": [{"function_response": {"name": "fetch", "response": {"ok": true}}}]}
+	]`)
+	turns, results := antigravityAgentProgress(contents)
+	if turns != 2 || results != 2 {
+		t.Fatalf("antigravityAgentProgress() = (turns=%d, results=%d), want (turns=2, results=2)", turns, results)
+	}
+
+	// Verify envelope request_id, last_step_index, and requestId reflect the corrected turns/results.
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{"project_id": "proj-progress"},
+	}
+	doc := ojson.NewDocString(`{
+		"requestType": "agent",
+		"request": {
+			"contents": [
+				{"role": "user", "parts": [{"text": "q1", "functionResponse": null}]},
+				{"role": "MODEL", "parts": [{"text": "a1", "functionResponse": null}]},
+				{"role": "user", "parts": [{"text": "q2"}]}
+			]
+		}
+	}`)
+	ApplyAntigravityAgentEnvelope(doc, auth, "sess-progress-null", "gemini-4-carbon-high", "MODEL_GEMINI_4C")
+	traj := doc.Get("request.labels.trajectory_id").String()
+	if got := doc.Get("request.labels.request_id").String(); got != traj+"-1" {
+		t.Fatalf("request.labels.request_id = %q, want %q", got, traj+"-1")
+	}
+	if got := doc.Get("request.labels.last_step_index").String(); got != "1" {
+		t.Fatalf("request.labels.last_step_index = %q, want %q", got, "1")
+	}
+	if reqID := doc.Get("requestId").String(); !strings.HasSuffix(reqID, "/2") {
+		t.Fatalf("requestId = %q, want suffix /2 (lastStep+1)", reqID)
+	}
+}
