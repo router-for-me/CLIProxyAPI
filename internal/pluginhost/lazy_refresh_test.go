@@ -346,8 +346,6 @@ func TestModelsForAuthAppliesPolicyOnlyUpdate(t *testing.T) {
 				ModelProvider: modelProviderFunc{modelsForAuth: func(context.Context, pluginapi.AuthModelRequest) (pluginapi.ModelResponse, error) {
 					return pluginapi.ModelResponse{
 						AuthUpdate: pluginapi.AuthData{
-							ID:            "auth-1",
-							Provider:      lazyRefreshPluginProvider,
 							RefreshPolicy: &pluginapi.AuthRefreshPolicy{Mode: pluginapi.AuthRefreshPolicyLazy},
 						},
 					}, nil
@@ -372,5 +370,8 @@ func TestModelsForAuthAppliesPolicyOnlyUpdate(t *testing.T) {
 	}
 	if result.Auth.RefreshPolicy == nil || result.Auth.RefreshPolicy.Mode != pluginapi.AuthRefreshPolicyLazy {
 		t.Fatalf("applied RefreshPolicy = %#v, want the lazy policy", result.Auth.RefreshPolicy)
+	}
+	if result.Auth.ID != "auth-1" || result.Auth.Provider != lazyRefreshPluginProvider {
+		t.Fatalf("applied auth = (%q, %q), want identity filled from the existing credential", result.Auth.ID, result.Auth.Provider)
 	}
 }
