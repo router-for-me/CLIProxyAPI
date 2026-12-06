@@ -3,7 +3,6 @@ package executor
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -19,8 +18,8 @@ import (
 func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if _, errExpand := e.expandCodexResponsesCompaction(auth, &req, &opts, baseModel); errExpand != nil {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if _, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel); errExpand != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
 	}
 
 	from := opts.SourceFormat

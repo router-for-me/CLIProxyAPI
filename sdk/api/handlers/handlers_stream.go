@@ -84,6 +84,7 @@ func cloneExecutionPoolOptions(opts coreexecutor.Options) coreexecutor.Options {
 	cloned.RequestBeforeAuthInterceptor = nil
 	cloned.RequestAfterAuthInterceptor = nil
 	cloned.WebSocketResponseObserver = nil
+	cloned.CompactionHooks = nil
 	return cloned
 }
 
@@ -100,7 +101,7 @@ func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handler
 	}
 	routeDecision, preparedRoute := preparedModelRouteFromContext(ctx, "")
 	if !preparedRoute {
-		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, execOptions)
+		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, "", execOptions)
 	}
 	if routeDecision.ExecutorPluginID != "" {
 		return ExecutionPoolTarget{}, false
@@ -473,7 +474,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		var preparedRoute bool
 		routeDecision, preparedRoute = preparedModelRouteFromContext(ctx, execOptions.SkipRouterPluginID)
 		if !preparedRoute {
-			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, execOptions)
+			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, alt, execOptions)
 		}
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
@@ -530,6 +531,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		RequestBeforeAuthInterceptor: h.requestBeforeAuthInterceptor(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		RequestAfterAuthInterceptor:  h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		WebSocketResponseObserver:    h.webSocketResponseObserver(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
+		CompactionHooks:              h.compactionHooks(lifecycle.requestID(), originalRequestedModel, execOptions.SkipInterceptorPluginID),
 		ProxyURL:                     execOptions.ProxyURL,
 	}
 	if coreexecutor.DownstreamWebsocket(ctx) && execOptions.CallerScope == "" {
