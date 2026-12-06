@@ -524,30 +524,49 @@ func AntigravityContinuationFrameHasContent(payload []byte) bool {
 }
 
 // SynthesizeAntigravityMaxTokensPayload replaces finishReason "CONTINUATION"
-// (or missing finishReason) with "MAX_TOKENS" and removes continuationToken
-// when all 32 continuation legs exhaust without a terminal finish.
+// (or missing finishReason) with "MAX_TOKENS", normalizes missing or malformed
+// candidates containers into a single-element array, and drops secondary
+// candidates[1:] when continuation legs exhaust without a terminal finish.
 func SynthesizeAntigravityMaxTokensPayload(lastPayload []byte) []byte {
+	const fallbackPayload = `{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}]}}`
 	trimmed := bytes.TrimSpace(lastPayload)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		doc := ojson.NewDocString(`{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}]}}`)
+		doc := ojson.NewDocString(fallbackPayload)
 		return doc.Bytes()
 	}
 	doc := ojson.NewDoc(trimmed)
+	if !doc.Get("@this").IsObject() {
+		doc = ojson.NewDocString(fallbackPayload)
+		return doc.Bytes()
+	}
 	switch {
 	case doc.Get("response").IsObject():
-		_ = doc.Set("response.candidates.0.finishReason", "MAX_TOKENS")
-		_ = doc.Delete("response.candidates.0.finish_reason")
-		_ = doc.Delete("response.candidates.0.continuationToken")
-		_ = doc.Delete("response.candidates.0.continuation_token")
-	case doc.Get("candidates.0").IsObject():
-		_ = doc.Set("candidates.0.finishReason", "MAX_TOKENS")
-		_ = doc.Delete("candidates.0.finish_reason")
-		_ = doc.Delete("candidates.0.continuationToken")
-		_ = doc.Delete("candidates.0.continuation_token")
+		synthesizeAntigravityMaxTokensCandidatesDoc(doc, "response.candidates")
+	case doc.Get("candidates").IsArray() && doc.Get("candidates.0").IsObject():
+		synthesizeAntigravityMaxTokensCandidatesDoc(doc, "candidates")
 	default:
-		_ = doc.Set("response.candidates.0.finishReason", "MAX_TOKENS")
+		_ = doc.Delete("candidates")
+		_ = doc.SetRaw("response", `{"candidates":[{"finishReason":"MAX_TOKENS"}]}`)
 	}
 	return doc.Bytes()
+}
+
+func synthesizeAntigravityMaxTokensCandidatesDoc(doc *ojson.Doc, candidatesPath string) {
+	candidates := doc.Get(candidatesPath)
+	cand0Path := candidatesPath + ".0"
+	if !candidates.IsArray() || !doc.Get(cand0Path).IsObject() {
+		_ = doc.SetRaw(candidatesPath, `[{"finishReason":"MAX_TOKENS"}]`)
+		return
+	}
+	_ = doc.Set(cand0Path+".finishReason", "MAX_TOKENS")
+	_ = doc.Delete(cand0Path + ".finish_reason")
+	_ = doc.Delete(cand0Path + ".continuationToken")
+	_ = doc.Delete(cand0Path + ".continuation_token")
+	if len(candidates.Array()) > 1 {
+		if cand0 := doc.Get(cand0Path); cand0.IsObject() && cand0.Raw != "" {
+			_ = doc.SetRaw(candidatesPath, "["+cand0.Raw+"]")
+		}
+	}
 }
 
 // SynthesizeAntigravityTerminalMaxTokensFrame builds a fresh single-candidate
@@ -885,9 +904,14 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	}
 
 	outDoc := ojson.NewDocString("{}")
-	for _, field := range []string{"project", "userAgent", "requestType", "requestId"} {
-		if v := getFirstWinsAntigravityObjectField(root, field); v.Exists() && v.Type != ojson.Null {
-			_ = outDoc.SetRaw(field, v.Raw)
+	for _, field := range [][2]string{
+		{"project", ""},
+		{"userAgent", "user_agent"},
+		{"requestType", "request_type"},
+		{"requestId", "request_id"},
+	} {
+		if v := resolveCompactAntigravityEnvelopeField(root, field[0], field[1]); v.Exists() {
+			_ = outDoc.SetRaw(field[0], v.Raw)
 		}
 	}
 	if trimmedModel != "" {
@@ -895,12 +919,15 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	} else if v := getFirstWinsAntigravityObjectField(root, "model"); v.Exists() && v.Type == ojson.String {
 		_ = outDoc.Set("model", v.String())
 	}
-	if v := getFirstWinsAntigravityObjectField(root, "enabledCreditTypes"); v.Exists() && v.IsArray() {
+	if v := resolveCompactAntigravityEnvelopeField(root, "enabledCreditTypes", "enabled_credit_types"); v.Exists() && v.IsArray() {
 		_ = outDoc.SetRaw("enabledCreditTypes", v.Raw)
 	}
 	root.ForEach(func(key, value ojson.Result) bool {
 		switch key.Str {
-		case "project", "userAgent", "requestType", "requestId", "model", "enabledCreditTypes",
+		case "project", "userAgent", "user_agent",
+			"requestType", "request_type",
+			"requestId", "request_id",
+			"model", "enabledCreditTypes", "enabled_credit_types",
 			"contents", "tools", "systemInstruction", "system_instruction",
 			"generationConfig", "generation_config",
 			"continuationToken", "continuation_token":
@@ -914,4 +941,23 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	})
 	_ = outDoc.Set("request.continuationToken", token)
 	return outDoc.Bytes(), true
+}
+
+func resolveCompactAntigravityEnvelopeField(root ojson.Result, camel, snake string) ojson.Result {
+	camelVal := getFirstWinsAntigravityObjectField(root, camel)
+	var snakeVal ojson.Result
+	if snake != "" {
+		snakeVal = getFirstWinsAntigravityObjectField(root, snake)
+	}
+	if camelVal.Exists() && camelVal.Type != ojson.Null {
+		if camelVal.Type == ojson.String && strings.TrimSpace(camelVal.Str) == "" &&
+			snakeVal.Exists() && snakeVal.Type == ojson.String && strings.TrimSpace(snakeVal.Str) != "" {
+			return snakeVal
+		}
+		return camelVal
+	}
+	if snakeVal.Exists() && snakeVal.Type != ojson.Null {
+		return snakeVal
+	}
+	return ojson.Result{}
 }

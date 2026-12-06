@@ -498,3 +498,202 @@ func TestStripAntigravityIntermediateContinuationPayloadStripsPlaceholderFinishR
 		t.Fatalf("terminal STOP frame modified unexpectedly: %s", got)
 	}
 }
+
+func TestBuildCompactAntigravityContinuationPayloadHoistsSnakeCaseEnvelopeFields(t *testing.T) {
+	t.Run("hoists snake_case metadata and excludes from request", func(t *testing.T) {
+		payload := []byte(`{"continuation_token":"tok-123","user_agent":"agent/1.0","request_type":"web_search","request_id":"req-1","enabled_credit_types":["GOOGLE_ONE_AI"],"labels":{"custom":"keep"}}`)
+		compact, ok := BuildCompactAntigravityContinuationPayload(payload, "gemini-4-carbon-high")
+		if !ok {
+			t.Fatalf("BuildCompactAntigravityContinuationPayload returned ok=false")
+		}
+		for path, want := range map[string]string{
+			"model":                     "gemini-4-carbon-high",
+			"userAgent":                 "agent/1.0",
+			"requestType":               "web_search",
+			"requestId":                 "req-1",
+			"enabledCreditTypes.0":      "GOOGLE_ONE_AI",
+			"request.continuationToken": "tok-123",
+			"request.labels.custom":     "keep",
+		} {
+			if got := ojson.GetBytesNoCopy(compact, path).String(); got != want {
+				t.Errorf("%s = %q, want %q; body=%s", path, got, want, compact)
+			}
+		}
+		for _, forbidden := range []string{
+			"user_agent",
+			"request_type",
+			"request_id",
+			"enabled_credit_types",
+			"request.user_agent",
+			"request.request_type",
+			"request.request_id",
+			"request.enabled_credit_types",
+		} {
+			if ojson.GetBytesNoCopy(compact, forbidden).Exists() {
+				t.Errorf("unexpected %q survived in compact payload: %s", forbidden, compact)
+			}
+		}
+	})
+
+	t.Run("camelCase takes precedence over snake_case without leaking snake_case", func(t *testing.T) {
+		payload := []byte(`{"continuationToken":"tok-camel","userAgent":"camel-ua","user_agent":"snake-ua","requestType":"agent","request_type":"web_search","requestId":"req-camel","request_id":"req-snake","enabledCreditTypes":["GOOGLE_ONE_AI"],"enabled_credit_types":[2]}`)
+		compact, ok := BuildCompactAntigravityContinuationPayload(payload, "gemini-4-carbon-high")
+		if !ok {
+			t.Fatalf("BuildCompactAntigravityContinuationPayload returned ok=false")
+		}
+		for path, want := range map[string]string{
+			"userAgent":            "camel-ua",
+			"requestType":          "agent",
+			"requestId":            "req-camel",
+			"enabledCreditTypes.0": "GOOGLE_ONE_AI",
+		} {
+			if got := ojson.GetBytesNoCopy(compact, path).String(); got != want {
+				t.Errorf("%s = %q, want %q; body=%s", path, got, want, compact)
+			}
+		}
+		for _, forbidden := range []string{
+			"request.user_agent",
+			"request.request_type",
+			"request.request_id",
+			"request.enabled_credit_types",
+		} {
+			if ojson.GetBytesNoCopy(compact, forbidden).Exists() {
+				t.Errorf("unexpected %q leaked into request: %s", forbidden, compact)
+			}
+		}
+	})
+
+	t.Run("null or blank camelCase falls back to snake_case", func(t *testing.T) {
+		payload := []byte(`{"continuation_token":"tok-fb","userAgent":null,"user_agent":"snake-ua","requestType":"  ","request_type":"chat","requestId":"","request_id":"req-fb","enabledCreditTypes":null,"enabled_credit_types":["GOOGLE_ONE_AI"]}`)
+		compact, ok := BuildCompactAntigravityContinuationPayload(payload, "gemini-4-carbon-high")
+		if !ok {
+			t.Fatalf("BuildCompactAntigravityContinuationPayload returned ok=false")
+		}
+		for path, want := range map[string]string{
+			"userAgent":            "snake-ua",
+			"requestType":          "chat",
+			"requestId":            "req-fb",
+			"enabledCreditTypes.0": "GOOGLE_ONE_AI",
+		} {
+			if got := ojson.GetBytesNoCopy(compact, path).String(); got != want {
+				t.Errorf("%s = %q, want %q; body=%s", path, got, want, compact)
+			}
+		}
+		for _, forbidden := range []string{
+			"request.user_agent",
+			"request.request_type",
+			"request.request_id",
+			"request.enabled_credit_types",
+		} {
+			if ojson.GetBytesNoCopy(compact, forbidden).Exists() {
+				t.Errorf("unexpected %q leaked into request: %s", forbidden, compact)
+			}
+		}
+	})
+
+	t.Run("null or non-array snake_case metadata does not leak into request", func(t *testing.T) {
+		payload := []byte(`{"continuation_token":"tok-null","user_agent":null,"request_type":null,"request_id":null,"enabled_credit_types":"not-an-array"}`)
+		compact, ok := BuildCompactAntigravityContinuationPayload(payload, "gemini-4-carbon-high")
+		if !ok {
+			t.Fatalf("BuildCompactAntigravityContinuationPayload returned ok=false")
+		}
+		for _, forbidden := range []string{
+			"userAgent",
+			"requestType",
+			"requestId",
+			"enabledCreditTypes",
+			"request.user_agent",
+			"request.request_type",
+			"request.request_id",
+			"request.enabled_credit_types",
+		} {
+			if ojson.GetBytesNoCopy(compact, forbidden).Exists() {
+				t.Errorf("unexpected %q present in compact payload: %s", forbidden, compact)
+			}
+		}
+	})
+}
+
+func TestSynthesizeAntigravityMaxTokensPayloadNormalizesContainersAndExtraCandidates(t *testing.T) {
+	malformedCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "empty response object", payload: `{"response":{}}`},
+		{name: "empty candidates array", payload: `{"response":{"candidates":[]}}`},
+		{name: "null candidates", payload: `{"response":{"candidates":null}}`},
+		{name: "object candidates container", payload: `{"response":{"candidates":{}}}`},
+		{name: "nested array candidate element", payload: `{"response":{"candidates":[[]]}}`},
+		{name: "null candidate 0 with trailing continuation candidate", payload: `{"response":{"candidates":[null,{"finishReason":"CONTINUATION","continuationToken":"tok-2"}]}}`},
+		{name: "array response container", payload: `{"response":[]}`},
+		{name: "top-level array", payload: `[]`},
+		{name: "flat object candidates container", payload: `{"candidates":{"0":{"finishReason":"CONTINUATION"}}}`},
+		{name: "flat null candidate 0 with trailing continuation candidate", payload: `{"candidates":[null,{"finishReason":"CONTINUATION","continuationToken":"tok-2"}]}`},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := SynthesizeAntigravityMaxTokensPayload([]byte(tc.payload))
+			if !ojson.ValidBytes(out) {
+				t.Fatalf("invalid JSON output: %s", out)
+			}
+			cands := ojson.GetBytesNoCopy(out, "response.candidates")
+			if !cands.IsArray() {
+				t.Fatalf("response.candidates is not an array: %s", out)
+			}
+			if gotLen := len(cands.Array()); gotLen != 1 {
+				t.Fatalf("len(response.candidates) = %d, want 1; out=%s", gotLen, out)
+			}
+			if got := ojson.GetBytesNoCopy(out, "response.candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+				t.Fatalf("response.candidates.0.finishReason = %q, want MAX_TOKENS; out=%s", got, out)
+			}
+			if ojson.GetBytesNoCopy(out, "candidates").Exists() {
+				t.Fatalf("output retained stale top-level candidates: %s", out)
+			}
+			if strings.Contains(string(out), "CONTINUATION") || strings.Contains(string(out), "tok-2") {
+				t.Fatalf("output retained non-terminal continuation payload: %s", out)
+			}
+		})
+	}
+
+	t.Run("wrapped multi-candidate response drops secondary candidates", func(t *testing.T) {
+		payload := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"keep"}]},"finishReason":"CONTINUATION","finish_reason":"CONTINUATION","continuationToken":"tok-1","continuation_token":"tok-1s"},{"finishReason":"CONTINUATION","continuationToken":"tok-2"}],"modelVersion":"gemini-4-carbon-high"}}`)
+		out := SynthesizeAntigravityMaxTokensPayload(payload)
+		cands := ojson.GetBytesNoCopy(out, "response.candidates")
+		if !cands.IsArray() || len(cands.Array()) != 1 {
+			t.Fatalf("response.candidates = %s, want single-element array; out=%s", cands.Raw, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "response.candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+			t.Fatalf("finishReason = %q, want MAX_TOKENS; out=%s", got, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "response.candidates.0.content.parts.0.text").String(); got != "keep" {
+			t.Fatalf("content text = %q, want keep; out=%s", got, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "response.modelVersion").String(); got != "gemini-4-carbon-high" {
+			t.Fatalf("modelVersion = %q, want gemini-4-carbon-high; out=%s", got, out)
+		}
+		for _, forbidden := range []string{"finish_reason", "continuationToken", "continuation_token", "tok-2"} {
+			if strings.Contains(string(out), forbidden) {
+				t.Fatalf("unexpected %q survived in output: %s", forbidden, out)
+			}
+		}
+	})
+
+	t.Run("flat multi-candidate response drops secondary candidates", func(t *testing.T) {
+		payload := []byte(`{"candidates":[{"content":{"parts":[{"text":"flat-keep"}]},"finishReason":"CONTINUATION","continuationToken":"tok-f1"},{"finishReason":"CONTINUATION","continuationToken":"tok-f2"}],"modelVersion":"gemini-4-flat"}`)
+		out := SynthesizeAntigravityMaxTokensPayload(payload)
+		cands := ojson.GetBytesNoCopy(out, "candidates")
+		if !cands.IsArray() || len(cands.Array()) != 1 {
+			t.Fatalf("candidates = %s, want single-element array; out=%s", cands.Raw, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "candidates.0.finishReason").String(); got != "MAX_TOKENS" {
+			t.Fatalf("finishReason = %q, want MAX_TOKENS; out=%s", got, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "candidates.0.content.parts.0.text").String(); got != "flat-keep" {
+			t.Fatalf("content text = %q, want flat-keep; out=%s", got, out)
+		}
+		if strings.Contains(string(out), "tok-f2") || ojson.GetBytesNoCopy(out, "candidates.0.continuationToken").Exists() {
+			t.Fatalf("continuation token survived in flat output: %s", out)
+		}
+	})
+}
