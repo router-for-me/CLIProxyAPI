@@ -177,6 +177,10 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
+	// A client that saves the same connection twice must not accumulate copies.
+	if c.Request.Method != http.MethodDelete {
+		config.DedupeAPIKeyGroups(root)
+	}
 	if !yamlRequest && c.Request.Method != http.MethodDelete {
 		preserveV8TURNSecrets(root, before)
 	}
