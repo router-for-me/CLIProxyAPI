@@ -17,7 +17,10 @@ func (a *Auth) UsesLazyRefresh() bool {
 
 // LazyRefreshEligible reports whether an expired credential may enter the managed
 // pre-execution freshness step instead of being rejected during selection.
-// Disabled, signed-out, and terminally rejected credentials stay blocked.
+// The policy itself asserts that the credential can be refreshed: a plugin may
+// keep its refresh grant in provider-owned storage that the host never reads as
+// a metadata token. Disabled, signed-out, and terminally rejected credentials
+// stay blocked.
 func (a *Auth) LazyRefreshEligible() bool {
 	if !a.UsesLazyRefresh() || !a.RefreshPolicy.Valid() {
 		return false
@@ -28,7 +31,7 @@ func (a *Auth) LazyRefreshEligible() bool {
 	if hasUnauthorizedAuthFailure(a) || authHasUnchangedRejectedRefreshToken(a) {
 		return false
 	}
-	return authHasRefreshCredential(a)
+	return true
 }
 
 // LazyRefreshDue reports whether the credential needs the pre-execution refresh

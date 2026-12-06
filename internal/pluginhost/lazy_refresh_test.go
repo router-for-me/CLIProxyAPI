@@ -292,3 +292,47 @@ func TestLazyRefreshRotationIsPersistedForRestart(t *testing.T) {
 		t.Fatal("restored credential with a fresh token must not be due for lazy refresh")
 	}
 }
+
+func TestLazyRefreshSupportsProviderOwnedRefreshGrant(t *testing.T) {
+	refreshCalls := 0
+	host := lazyRefreshHost(func(context.Context, pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
+		refreshCalls++
+		return pluginapi.AuthRefreshResponse{
+			Auth: pluginapi.AuthData{
+				ID:          "auth-1",
+				Provider:    lazyRefreshPluginProvider,
+				StorageJSON: []byte(fmt.Sprintf(`{"access_token":"rotated-token","refresh_token":"refresh-2","expires_at":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))),
+				Metadata: map[string]any{
+					"access_token": "rotated-token",
+					"expires_at":   time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				},
+			},
+		}, nil
+	}, nil)
+	executor := NewPluginRefreshCompatExecutor(&stubCompatExecutor{id: lazyRefreshPluginProvider}, host, &config.Config{})
+	preparer := executor.(coreauth.RequestAuthPreparer)
+
+	auth := &coreauth.Auth{
+		ID:       "auth-1",
+		Provider: lazyRefreshPluginProvider,
+		Metadata: map[string]any{
+			"access_token": "expired-token",
+			"expires_at":   time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+		Storage:       &pluginTokenStorage{provider: lazyRefreshPluginProvider, rawJSON: []byte(`{"access_token":"expired-token","refresh_token":"refresh-1"}`)},
+		RefreshPolicy: &coreauth.RefreshPolicy{Mode: pluginapi.AuthRefreshPolicyLazy},
+	}
+	if !auth.LazyRefreshEligible() {
+		t.Fatal("policy must assert refreshability when the grant lives in plugin storage only")
+	}
+	prepared, errPrepare := preparer.PrepareRequestAuth(context.Background(), auth)
+	if errPrepare != nil {
+		t.Fatalf("PrepareRequestAuth() error = %v", errPrepare)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("plugin RefreshAuth calls = %d, want 1", refreshCalls)
+	}
+	if token, _ := prepared.Metadata["access_token"].(string); token != "rotated-token" {
+		t.Fatalf("prepared access_token = %q, want the rotated token", token)
+	}
+}

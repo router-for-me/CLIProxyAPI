@@ -45,7 +45,7 @@ func TestLazyRefreshKeepsExpiredCredentialSelectable(t *testing.T) {
 		{name: "unknown policy mode", mutate: func(a *Auth) { a.RefreshPolicy.Mode = "scheduled" }, want: false},
 		{name: "sign in required", mutate: func(a *Auth) { a.RequiresSignIn = true }, want: false},
 		{name: "disabled", mutate: func(a *Auth) { a.Disabled = true }, want: false},
-		{name: "no refresh grant", mutate: func(a *Auth) { delete(a.Metadata, "refresh_token") }, want: false},
+		{name: "plugin-owned refresh grant", mutate: func(a *Auth) { delete(a.Metadata, "refresh_token") }, want: true},
 		{name: "terminal unauthorized", mutate: func(a *Auth) {
 			a.Unavailable = true
 			a.Status = StatusError
