@@ -2064,6 +2064,9 @@ func antigravityPartHasNativeThoughtSignature(part ojson.Result) bool {
 }
 
 func antigravityPartFunctionCall(part ojson.Result) (ojson.Result, bool) {
+	if !part.IsObject() {
+		return ojson.Result{}, false
+	}
 	if fc := part.Get("functionCall"); fc.IsObject() {
 		return fc, true
 	}
@@ -2073,8 +2076,22 @@ func antigravityPartFunctionCall(part ojson.Result) (ojson.Result, bool) {
 	return ojson.Result{}, false
 }
 
+func antigravityPartFunctionResponse(part ojson.Result) (ojson.Result, string, bool) {
+	if !part.IsObject() {
+		return ojson.Result{}, "", false
+	}
+	if fr := part.Get("functionResponse"); fr.IsObject() {
+		return fr, "functionResponse", true
+	}
+	if fr := part.Get("function_response"); fr.IsObject() {
+		return fr, "function_response", true
+	}
+	return ojson.Result{}, "", false
+}
+
 func antigravityPartHasFunctionResponse(part ojson.Result) bool {
-	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
+	_, _, ok := antigravityPartFunctionResponse(part)
+	return ok
 }
 
 func antigravityReplayPartFingerprint(part ojson.Result) (kind, fingerprint string) {
