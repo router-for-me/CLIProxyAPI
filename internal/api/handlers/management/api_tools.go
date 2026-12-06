@@ -39,6 +39,7 @@ type apiCallRequest struct {
 	ProxyURL        string            `json:"proxy_url"`
 	Header          map[string]string `json:"header"`
 	Data            string            `json:"data"`
+	RefreshUsage    bool              `json:"refresh_usage"`
 }
 
 type apiCallResponse struct {
@@ -78,6 +79,8 @@ type apiCallResponse struct {
 //     Example: {"Authorization":"Bearer $TOKEN$"}.
 //     Note: if you need to override the HTTP Host header, set header["Host"].
 //   - data (optional): Raw request body as string (useful for POST/PUT/PATCH).
+//   - refresh_usage (v8 only, optional): Apply a fresh, authenticated GET to a
+//     built-in subscription usage endpoint to the matching quota cooldown.
 //
 // Proxy selection (highest priority first):
 //  1. Request proxy_url (when set, lower-priority proxy settings are ignored)
@@ -139,6 +142,12 @@ func (h *Handler) APICall(c *gin.Context) {
 	reqHeaders := body.Header
 	if reqHeaders == nil {
 		reqHeaders = map[string]string{}
+	}
+	subscriptionToken := false
+	for name, value := range reqHeaders {
+		if strings.EqualFold(name, "Authorization") && strings.TrimSpace(value) == "Bearer $TOKEN$" {
+			subscriptionToken = true
+		}
 	}
 
 	var hostOverride string
@@ -231,6 +240,15 @@ func (h *Handler) APICall(c *gin.Context) {
 	if errReadAll != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
 		return
+	}
+
+	if c.GetBool(ConfigV8ContextKey) && body.RefreshUsage && subscriptionToken && hostOverride == "" &&
+		req.Header.Get("Authorization") == "Bearer "+token && method == http.MethodGet && body.Data == "" &&
+		resp.StatusCode == http.StatusOK && resp.Request != nil && resp.Request.URL.String() == req.URL.String() && auth != nil {
+		available := subscriptionUsageAvailable(auth.Provider, req.URL.String(), respBody)
+		if errRecover := h.authManager.RecoverSubscriptionQuota(c.Request.Context(), auth, available); errRecover != nil {
+			log.WithError(errRecover).Warn("could not persist recovered subscription cooldown")
+		}
 	}
 
 	c.JSON(http.StatusOK, apiCallResponse{
