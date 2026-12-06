@@ -1804,19 +1804,14 @@ func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string,
 	var expired []*lcpGroup
 	var active []*lcpGroup
 
-	for _, ns := range m.groups {
-		if ns == nil {
+	for group := range m.sessionGroups[sessionID] {
+		if group == nil || group.sessionID != sessionID {
 			continue
 		}
-		for _, group := range ns.groups {
-			if group == nil || group.sessionID != sessionID {
-				continue
-			}
-			if now.Before(group.expiresAt) {
-				active = append(active, group)
-			} else {
-				expired = append(expired, group)
-			}
+		if now.Before(group.expiresAt) {
+			active = append(active, group)
+		} else {
+			expired = append(expired, group)
 		}
 	}
 
@@ -2500,6 +2495,7 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace 
 	}
 
 	var maxCandidates []*lcpGroup
+	var maxCandidateIDs map[string]struct{}
 	bestOverlap := 0
 	hasOverflow := false
 
@@ -2551,15 +2547,22 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace 
 				if overlap > bestOverlap {
 					bestOverlap = overlap
 					maxCandidates = []*lcpGroup{group}
+					maxCandidateIDs = nil
 				} else if overlap == bestOverlap {
-					alreadyIn := false
-					for _, existing := range maxCandidates {
-						if existing.sessionID == group.sessionID {
-							alreadyIn = true
-							break
+					if len(maxCandidates) == 1 {
+						if maxCandidates[0].sessionID == group.sessionID {
+							continue
 						}
-					}
-					if !alreadyIn {
+						maxCandidateIDs = map[string]struct{}{
+							maxCandidates[0].sessionID: {},
+							group.sessionID:            {},
+						}
+						maxCandidates = append(maxCandidates, group)
+					} else if _, alreadyIn := maxCandidateIDs[group.sessionID]; !alreadyIn {
+						if maxCandidateIDs == nil {
+							maxCandidateIDs = make(map[string]struct{})
+						}
+						maxCandidateIDs[group.sessionID] = struct{}{}
 						maxCandidates = append(maxCandidates, group)
 					}
 				}
@@ -2571,18 +2574,15 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace 
 		return MerklePrefixMatch{}, false
 	}
 
-	// Filter out any candidate that is an ancestor of another candidate in maxCandidates
-	var leaves []*lcpGroup
-	for _, c1 := range maxCandidates {
-		isAncestor := false
-		for _, c2 := range maxCandidates {
-			if c1.sessionID != c2.sessionID && isAncestorSession(ns, c1.sessionID, c2.sessionID) {
-				isAncestor = true
-				break
+	// Filter out any candidate that is an ancestor of another candidate in maxCandidates.
+	leaves := maxCandidates
+	if len(maxCandidates) > 1 {
+		ancestors := m.collectCandidateAncestorsLocked(namespace, maxCandidates)
+		leaves = make([]*lcpGroup, 0, len(maxCandidates))
+		for _, c := range maxCandidates {
+			if _, isAncestor := ancestors[c.sessionID]; !isAncestor {
+				leaves = append(leaves, c)
 			}
-		}
-		if !isAncestor {
-			leaves = append(leaves, c1)
 		}
 	}
 
@@ -2645,28 +2645,37 @@ func environmentDigest(fingerprints []string, minPrefixLength int) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-func isAncestorSession(ns *lcpNamespace, ancestorID, descendantID string) bool {
-	if ns == nil || ancestorID == "" || descendantID == "" || ancestorID == descendantID {
-		return false
+func (m *MerklePrefixMatcher) sessionParentInNamespaceLocked(namespace, sessionID string) string {
+	if sessionID == "" {
+		return ""
 	}
-	currID := descendantID
-	for depth := 0; depth < 32; depth++ {
-		parentID := ""
-		for _, g := range ns.groups {
-			if g != nil && g.sessionID == currID && g.parentSessionID != "" {
-				parentID = g.parentSessionID
+	for g := range m.sessionGroups[sessionID] {
+		if g != nil && g.namespace == namespace && g.parentSessionID != "" {
+			return g.parentSessionID
+		}
+	}
+	return ""
+}
+
+func (m *MerklePrefixMatcher) collectCandidateAncestorsLocked(namespace string, candidates []*lcpGroup) map[string]struct{} {
+	ancestors := make(map[string]struct{}, len(candidates))
+	for _, c := range candidates {
+		if c == nil || c.sessionID == "" {
+			continue
+		}
+		currID := c.sessionID
+		for depth := 0; depth < 32; depth++ {
+			parentID := m.sessionParentInNamespaceLocked(namespace, currID)
+			if parentID == "" {
 				break
 			}
+			if parentID != c.sessionID {
+				ancestors[parentID] = struct{}{}
+			}
+			currID = parentID
 		}
-		if parentID == "" {
-			break
-		}
-		if parentID == ancestorID {
-			return true
-		}
-		currID = parentID
 	}
-	return false
+	return ancestors
 }
 
 func isCompactionOverlap(fullCandLen, candTailLen, candEnd int, fullParentLen, parentTailLen, parentEnd int, overlap int, minPrefixLength int, bestLength int) bool {
