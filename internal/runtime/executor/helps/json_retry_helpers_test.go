@@ -739,3 +739,48 @@ func TestParseRetryDelay_MultiElementRPCArray(t *testing.T) {
 		t.Fatalf("MaxRetryDelayWithHeaders(complete 2s then truncated 300s) = %v, want 300s", gotMax)
 	}
 }
+
+func TestParseRetryDelay_Issue8891ResetsInAndLocalizedMessage(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name string
+		body string
+		want time.Duration
+	}{
+		{
+			name: "error.message says Resets in duration",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 1h19m6s."}}`,
+			want: time.Hour + 19*time.Minute + 6*time.Second,
+		},
+		{
+			name: "generic error.message with Resets in duration in LocalizedMessage detail",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}`,
+			want: time.Hour + 19*time.Minute + 6*time.Second,
+		},
+		{
+			name: "singular Reset in duration",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Reset in 5m30s."}}`,
+			want: 5*time.Minute + 30*time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+
+			if got, errParse := ParseRetryDelay(body); errParse != nil || got == nil || *got != tc.want {
+				t.Fatalf("ParseRetryDelay = (%v, %v), want (%v, nil)", got, errParse, tc.want)
+			}
+			if got, errParse := ParseRetryDelayWithHeaders(nil, body, now); errParse != nil || got == nil || *got != tc.want {
+				t.Fatalf("ParseRetryDelayWithHeaders = (%v, %v), want (%v, nil)", got, errParse, tc.want)
+			}
+			if got := MaxRetryDelayWithHeaders(nil, body, now); got == nil || *got != tc.want {
+				t.Fatalf("MaxRetryDelayWithHeaders = %v, want %v", got, tc.want)
+			}
+			if got := ExceedsAntigravityRetryDelayCeiling(nil, body, now); !got {
+				t.Fatalf("ExceedsAntigravityRetryDelayCeiling = false, want true")
+			}
+		})
+	}
+}

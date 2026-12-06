@@ -15,7 +15,7 @@ import (
 )
 
 var (
-	reGoogleMessageRetryDuration = regexp.MustCompile(`(?i)\b(?:after|retry\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b`)
+	reGoogleMessageRetryDuration = regexp.MustCompile(`(?i)\b(?:after|retry\s+in|resets?\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b`)
 	rePartialJSONRetryDelayField = regexp.MustCompile(`"(?:retryDelay|retry_delay|quotaResetDelay|quota_reset_delay)"\s*:\s*"([^"\\]+)"`)
 )
 
@@ -100,8 +100,9 @@ func ParseLastRetryInfoDelayWithHeaders(headers http.Header, errorBody []byte, n
 
 // MaxRetryDelayWithHeaders evaluates every applicable retry-delay signal
 // across error.*, 0.error.*, and response.error.* payloads (RetryInfo
-// retryDelay, ErrorInfo metadata.quotaResetDelay, and message durations) plus
-// the HTTP Retry-After header when headers != nil, returning the largest valid
+// retryDelay, ErrorInfo metadata.quotaResetDelay, and message durations,
+// including google.rpc.LocalizedMessage detail messages) plus the HTTP
+// Retry-After header when headers != nil, returning the largest valid
 // duration observed without short-circuiting on earlier shorter hints.
 func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Time) *time.Duration {
 	var maxDelay *time.Duration
@@ -167,6 +168,16 @@ func MaxRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Ti
 				if message == "" {
 					continue
 				}
+				for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(message, -1) {
+					if len(matches) < 2 || matches[1] == "" {
+						continue
+					}
+					if duration, errParse := time.ParseDuration(strings.ToLower(matches[1])); errParse == nil {
+						observe(duration)
+					}
+				}
+			}
+			for _, message := range localizedMessageRetryMessages(unwrapped) {
 				for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(message, -1) {
 					if len(matches) < 2 || matches[1] == "" {
 						continue
@@ -507,6 +518,30 @@ func parseRetryAfterHeaderDuration(headers http.Header, now time.Time, allowZero
 	return nil
 }
 
+// localizedMessageRetryMessages returns the message text of
+// type.googleapis.com/google.rpc.LocalizedMessage entries under
+// error.details (or response.error.details) whose unstructured text may carry
+// a retry duration hint (e.g. "Individual quota reached. Resets in 1h19m6s.")
+// while the outer error.message is generic.
+func localizedMessageRetryMessages(unwrapped []byte) []string {
+	var messages []string
+	for _, detailsPath := range []string{"error.details", "response.error.details", "0.error.details", "0.response.error.details"} {
+		details := ojson.GetBytesNoCopy(unwrapped, detailsPath)
+		if !details.Exists() || !details.IsArray() {
+			continue
+		}
+		for _, detail := range details.Array() {
+			if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.LocalizedMessage" {
+				continue
+			}
+			if message := strings.TrimSpace(detail.Get("message").String()); message != "" {
+				messages = append(messages, message)
+			}
+		}
+	}
+	return messages
+}
+
 func parseGoogleMessageRetryDelay(errorBody []byte, allowZero bool) *time.Duration {
 	if len(errorBody) == 0 {
 		return nil
@@ -522,13 +557,15 @@ func parseGoogleMessageRetryDelay(errorBody []byte, allowZero bool) *time.Durati
 	if message == "" {
 		return nil
 	}
-	for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(message, -1) {
-		if len(matches) < 2 || matches[1] == "" {
-			continue
-		}
-		duration, errParse := time.ParseDuration(strings.ToLower(matches[1]))
-		if errParse == nil && isValidRetryDuration(duration, allowZero) {
-			return &duration
+	for _, candidate := range append([]string{message}, localizedMessageRetryMessages(unwrapped)...) {
+		for _, matches := range reGoogleMessageRetryDuration.FindAllStringSubmatch(candidate, -1) {
+			if len(matches) < 2 || matches[1] == "" {
+				continue
+			}
+			duration, errParse := time.ParseDuration(strings.ToLower(matches[1]))
+			if errParse == nil && isValidRetryDuration(duration, allowZero) {
+				return &duration
+			}
 		}
 	}
 	return nil
