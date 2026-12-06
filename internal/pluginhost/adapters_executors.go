@@ -1124,7 +1124,7 @@ func executorStreamTranslationFellBack(prepared preparedExecutorCall, payload []
 }
 
 func (a *executorAdapter) emitTranslatedExecutorStreamTail(ctx context.Context, prepared preparedExecutorCall, out chan<- pluginapi.ExecutorStreamChunk, param *any) {
-	tail := executorStreamDonePayload(prepared.outputFormat)
+	tail := executorStreamDonePayload(prepared.outputFormat, prepared.requestedFormat)
 	if len(tail) == 0 {
 		return
 	}
@@ -1136,10 +1136,18 @@ func (a *executorAdapter) emitTranslatedExecutorStreamTail(ctx context.Context, 
 	}
 }
 
-func executorStreamDonePayload(format sdktranslator.Format) []byte {
+func executorStreamDonePayload(format, requested sdktranslator.Format) []byte {
 	switch format {
 	case sdktranslator.FormatOpenAI:
 		return []byte("data: [DONE]")
+	case sdktranslator.FormatGemini:
+		// Gemini 流本身没有结束标记。内置 Gemini 执行器会在流结束时向转换器补发 [DONE]，
+		// 转换器据此输出 Claude 的 message_stop 等收尾事件。插件执行器也要同样补发。
+		// 同格式的流不补发，否则 [DONE] 会被原样转发给 Gemini 客户端。
+		if requested != "" && requested != format {
+			return []byte("[DONE]")
+		}
+		return nil
 	default:
 		return nil
 	}
