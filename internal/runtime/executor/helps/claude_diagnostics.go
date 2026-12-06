@@ -47,6 +47,7 @@ const (
 	claudeDatePinSessionIDContextKey claudeContextKey = "cpa_claude_date_pin_session_id"
 	claudeContinuityContextKey       claudeContextKey = "cpa_claude_continuity_ctx"
 	claudeIncomingHeadersContextKey  claudeContextKey = "cpa_claude_incoming_headers"
+	claudeCallerScopeContextKey      claudeContextKey = "cpa_claude_caller_scope"
 )
 
 // WithIncomingHeaders attaches incoming HTTP headers to ctx.
@@ -121,6 +122,23 @@ func ClaudeDatePinSessionIDFromContext(ctx context.Context) string {
 		return val
 	}
 	return ""
+}
+
+// WithClaudeCallerScope attaches the downstream caller scope to ctx.
+func WithClaudeCallerScope(ctx context.Context, scope string) context.Context {
+	if scope == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeCallerScopeContextKey, scope)
+}
+
+// ClaudeCallerScopeFromContext retrieves the downstream caller scope from ctx, if present.
+func ClaudeCallerScopeFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	scope, _ := ctx.Value(claudeCallerScopeContextKey).(string)
+	return scope
 }
 
 // WithClaudeContinuityContext attaches a mutable ClaudeContinuityContext to ctx.

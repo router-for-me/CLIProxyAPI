@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/gin-gonic/gin"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -531,5 +533,169 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 	}
 	if !strings.Contains(callerMsg0After, "Say OK.") {
 		t.Fatalf("caller-seeded messages[0] lost user text 'Say OK.': %s", callerMsg0After)
+	}
+}
+
+const unconfirmedClaudePreamble = "<system-reminder>\nAs you answer the user's questions, you can use the following context.\n</system-reminder>\n"
+
+// unconfirmedClaudePayload builds a request from a caller that copies Claude
+// Code's attribution block without being confirmed as Claude Code. Its first
+// user message starts with a fixed preamble, like Claude Code's own.
+func unconfirmedClaudePayload(cch, firstUser string, withReply bool) []byte {
+	messages := `{"role": "user", "content": "` + strings.ReplaceAll(unconfirmedClaudePreamble, "\n", `\n`) + firstUser + `"}`
+	if withReply {
+		messages += `, {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}, {"role": "user", "content": "Next."}`
+	}
+	return []byte(`{
+		"model": "claude-opus-5",
+		"system": [
+			{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.280.abc; cc_entrypoint=cli; cch=` + cch + `;"},
+			{"type": "text", "text": "You are an expert software engineer."}
+		],
+		"messages": [` + messages + `],
+		"max_tokens": 100
+	}`)
+}
+
+// sendUnconfirmedClaude sends payload through Execute as the downstream caller
+// authenticated by callerAPIKey, with sessionUUID as X-Claude-Code-Session-Id
+// when it is not empty, and returns the upstream body.
+func sendUnconfirmedClaude(t *testing.T, exec *ClaudeExecutor, callerAPIKey, authID, sessionUUID string, payload []byte) []byte {
+	t.Helper()
+	var body []byte
+	transport := datePinRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		buf, errRead := io.ReadAll(req.Body)
+		if errRead != nil {
+			return nil, errRead
+		}
+		body = buf
+		header := http.Header{"Content-Type": []string{"application/json"}, "Request-Id": []string{"req_upstream_1"}}
+		response := `{"id":"msg_1","type":"message","model":"claude-opus-5","role":"assistant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":10,"output_tokens":2}}`
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(response)), Request: req}, nil
+	})
+	gin.SetMode(gin.TestMode)
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Set("userApiKey", callerAPIKey)
+	ctx := context.WithValue(context.WithValue(context.Background(), "gin", ginCtx), "cliproxy.roundtripper", http.RoundTripper(transport))
+
+	auth := &cliproxyauth.Auth{
+		ID:         authID,
+		Attributes: map[string]string{"api_key": "sk-ant-oat-test-" + authID, "cloak_mode": "always", "timezone": "UTC"},
+		Metadata: map[string]any{
+			"account_uuid": "11111111-2222-4333-8444-555555555555",
+			claudeauth.ClaudeDeviceIDsMetadataKey: []string{
+				"00000000000000000000000000000000000000000000000000000000000000d1",
+			},
+		},
+	}
+	headers := http.Header{"User-Agent": []string{"external-agent/1.0"}}
+	if sessionUUID != "" {
+		headers.Set(helps.ClaudeCodeSessionHeader, sessionUUID)
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Headers: headers}
+	if _, err := exec.Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-opus-5", Payload: payload}, opts); err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	return body
+}
+
+func setUnconfirmedClaudeDatePinClock(t *testing.T) *time.Time {
+	t.Helper()
+	helps.ResetClaudeDiagnosticsForTest()
+	t.Cleanup(helps.ResetClaudeDiagnosticsForTest)
+	now := new(time.Time)
+	claudeCodeCurrentTimeFunc = func(*config.Config, *cliproxyauth.Auth) time.Time { return *now }
+	t.Cleanup(func() { claudeCodeCurrentTimeFunc = nil })
+	return now
+}
+
+// TestClaudeCloakedDatePinFollowsUnconfirmedSessionHeaderAcrossCCH covers
+// issue #6963: an unconfirmed caller whose attribution block carries a new cch
+// on every request keeps one date across local midnight when it sends
+// X-Claude-Code-Session-Id, also after a switch to another credential.
+func TestClaudeCloakedDatePinFollowsUnconfirmedSessionHeaderAcrossCCH(t *testing.T) {
+	now := setUnconfirmedClaudeDatePinClock(t)
+	exec := NewClaudeExecutor(&config.Config{})
+	const session = "aaaaaaaa-1111-4111-8111-111111111111"
+
+	*now = time.Date(2026, 10, 24, 23, 59, 30, 0, time.UTC)
+	first := sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", session, unconfirmedClaudePayload("aaaa1", "Fix the bug.", false))
+	if got := extractClaudeCloakDate(t, first); got != "2026-10-24" {
+		t.Fatalf("before-midnight date = %q, want 2026-10-24", got)
+	}
+	*now = time.Date(2026, 10, 25, 0, 0, 30, 0, time.UTC)
+	second := sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-2", session, unconfirmedClaudePayload("bbbb2", "Fix the bug.", true))
+	if got := extractClaudeCloakDate(t, second); got != "2026-10-24" {
+		t.Fatalf("after-midnight date = %q, want pinned 2026-10-24", got)
+	}
+	if a, b := ojson.GetBytes(first, "messages.0").Raw, ojson.GetBytes(second, "messages.0").Raw; a != b {
+		t.Fatalf("messages[0] changed across midnight:\nfirst:  %s\nsecond: %s", a, b)
+	}
+}
+
+// TestClaudeCloakedDatePinSessionHeaderIsolatedPerDownstreamCaller makes sure
+// two downstream callers sending the same X-Claude-Code-Session-Id never share
+// a pinned date, even with identical openings.
+func TestClaudeCloakedDatePinSessionHeaderIsolatedPerDownstreamCaller(t *testing.T) {
+	now := setUnconfirmedClaudeDatePinClock(t)
+	exec := NewClaudeExecutor(&config.Config{})
+	const session = "aaaaaaaa-1111-4111-8111-111111111111"
+	payload := unconfirmedClaudePayload("aaaa1", "Fix the bug.", false)
+
+	*now = time.Date(2026, 8, 1, 4, 0, 0, 0, time.UTC)
+	if got := extractClaudeCloakDate(t, sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", session, payload)); got != "2026-08-01" {
+		t.Fatalf("caller A date = %q, want 2026-08-01", got)
+	}
+	*now = time.Date(2026, 8, 3, 4, 0, 0, 0, time.UTC)
+	if got := extractClaudeCloakDate(t, sendUnconfirmedClaude(t, exec, "downstream-key-b", "cred-2", session, payload)); got != "2026-08-03" {
+		t.Fatalf("caller B date = %q, want 2026-08-03 (inherited caller A's pin)", got)
+	}
+	if got := extractClaudeCloakDate(t, sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-2", session, unconfirmedClaudePayload("cccc3", "Fix the bug.", true))); got != "2026-08-01" {
+		t.Fatalf("caller A date after caller B = %q, want pinned 2026-08-01", got)
+	}
+}
+
+// TestClaudeCloakedDatePinNotInheritedAcrossSessionHeaders covers conversations
+// of one caller whose first user messages share a fixed preamble: a new
+// session must not inherit an older session's date, and its messages[0] must
+// not change once the first assistant text joins the history.
+func TestClaudeCloakedDatePinNotInheritedAcrossSessionHeaders(t *testing.T) {
+	now := setUnconfirmedClaudeDatePinClock(t)
+	exec := NewClaudeExecutor(&config.Config{})
+
+	*now = time.Date(2026, 10, 1, 4, 0, 0, 0, time.UTC)
+	sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", "aaaaaaaa-1111-4111-8111-111111111111", unconfirmedClaudePayload("aaaa1", "Fix the bug.", false))
+
+	*now = time.Date(2026, 10, 3, 4, 0, 0, 0, time.UTC)
+	const session = "bbbbbbbb-2222-4222-8222-222222222222"
+	first := sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", session, unconfirmedClaudePayload("aaaa1", "Write the docs.", false))
+	second := sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", session, unconfirmedClaudePayload("aaaa1", "Write the docs.", true))
+	if got := extractClaudeCloakDate(t, first); got != "2026-10-03" {
+		t.Fatalf("new session date = %q, want 2026-10-03 (inherited an older session's pin)", got)
+	}
+	if a, b := ojson.GetBytes(first, "messages.0").Raw, ojson.GetBytes(second, "messages.0").Raw; a != b {
+		t.Fatalf("messages[0] changed after the first assistant text:\nfirst:  %s\nsecond: %s", a, b)
+	}
+}
+
+// TestClaudeCloakedDatePinWithoutSessionHeaderUsesDerivedSession locks the
+// behaviour for an unconfirmed caller without X-Claude-Code-Session-Id: the pin
+// stays keyed on the derived cloaking session, so a stable opening keeps its
+// date across local midnight.
+func TestClaudeCloakedDatePinWithoutSessionHeaderUsesDerivedSession(t *testing.T) {
+	now := setUnconfirmedClaudeDatePinClock(t)
+	exec := NewClaudeExecutor(&config.Config{})
+	payload := unconfirmedClaudePayload("aaaa1", "Fix the bug.", false)
+
+	*now = time.Date(2026, 10, 24, 23, 59, 30, 0, time.UTC)
+	if got := extractClaudeCloakDate(t, sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", "", payload)); got != "2026-10-24" {
+		t.Fatalf("before-midnight date = %q, want 2026-10-24", got)
+	}
+	*now = time.Date(2026, 10, 25, 0, 0, 30, 0, time.UTC)
+	if got := extractClaudeCloakDate(t, sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", "", payload)); got != "2026-10-24" {
+		t.Fatalf("after-midnight date = %q, want pinned 2026-10-24", got)
+	}
+	if got := extractClaudeCloakDate(t, sendUnconfirmedClaude(t, exec, "downstream-key-a", "cred-1", "", unconfirmedClaudePayload("bbbb2", "Fix the bug.", false))); got != "2026-10-25" {
+		t.Fatalf("new cch without session header date = %q, want 2026-10-25 (derived session changed)", got)
 	}
 }

@@ -590,7 +590,7 @@ func resolveClaudeContinuityTags(
 	// The currentDate reminder is pinned to the session on its first request so
 	// a local-midnight flip between requests cannot rewrite it and invalidate
 	// the prompt-cache prefix in front of the whole conversation.
-	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, payload, continuityKey, datePinSessionID)
+	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, payload, continuityKey, helps.ClaudeSessionDatePinID(ctx, incomingHeaders, datePinSessionID, confirmedClaudeCode))
 	if existingPromptID != "" {
 		promptID = existingPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
@@ -665,7 +665,7 @@ func resolveClaudeContinuityTagsDoc(
 	isNewTurn := isClaudeNewPromptTurnDoc(doc)
 	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID, promptIndex, turnIndex, hasPriorCommitted := helps.BeginClaudeContinuityWithCounters(credIdentity, sessionID, isNewTurn, existingPromptID)
 
-	pinnedDate := resolveClaudeSessionPinnedDateDoc(cfg, auth, doc, continuityKey, datePinSessionID)
+	pinnedDate := resolveClaudeSessionPinnedDateDoc(cfg, auth, doc, continuityKey, helps.ClaudeSessionDatePinID(ctx, incomingHeaders, datePinSessionID, confirmedClaudeCode))
 	if existingPromptID != "" {
 		promptID = existingPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
