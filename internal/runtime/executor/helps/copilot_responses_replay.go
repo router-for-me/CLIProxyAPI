@@ -59,12 +59,25 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 			if item.Get("role").String() != "assistant" {
 				return uuid.Nil, false
 			}
+			phase := item.Get("phase").String()
 			private = private || item.Get("phase").Exists()
+			var msgText strings.Builder
 			for _, part := range item.Get("content").Array() {
 				if part.Get("type").String() != "output_text" {
 					return uuid.Nil, false
 				}
-				content.WriteString(part.Get("text").String())
+				msgText.WriteString(part.Get("text").String())
+			}
+			// Chat Completions routes commentary to reasoning_content (not echoed back)
+			// and joins distinct visible assistant message items with a blank line.
+			if !keepCallItems && phase == "commentary" {
+				continue
+			}
+			if text := msgText.String(); text != "" {
+				if !keepCallItems && content.Len() > 0 {
+					content.WriteString("\n\n")
+				}
+				content.WriteString(text)
 			}
 		case "function_call", "custom_tool_call":
 			calls = append(calls, item)
