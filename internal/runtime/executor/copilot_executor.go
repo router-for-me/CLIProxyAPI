@@ -402,7 +402,12 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if to == sdktranslator.FormatOpenAI {
 		ctx = context.WithValue(ctx, common.InlineChatToolMediaKey{}, true)
 	}
-	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, translationOriginal, working, stream)
+	// The OpenAI Responses API rejects reserved Codex tools whose schema was rewritten (#8854).
+	targetExecutor := ""
+	if to == sdktranslator.FormatOpenAIResponse && !route.GrokResponses {
+		targetExecutor = helps.CopilotResponsesTargetExecutor
+	}
+	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, targetExecutor, from, to, baseModel, translationOriginal, working, stream)
 	if err != nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: err.Error()}
 	}
@@ -519,7 +524,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
+	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, targetExecutor, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
 	}

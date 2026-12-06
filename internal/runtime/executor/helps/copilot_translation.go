@@ -44,10 +44,10 @@ func CopilotTranslationRegistry(client, upstream translator.Format) *translator.
 	return translator.Default()
 }
 
-func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, from, to translator.Format, model string, original, working []byte, stream bool) ([]byte, []byte, bool, error) {
+func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, targetExecutor string, from, to translator.Format, model string, original, working []byte, stream bool) ([]byte, []byte, bool, error) {
 	return translateRequestPair(original, working, func(body []byte) ([]byte, bool, error) {
 		if r != copilotResponses {
-			out, changed, err := TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, headers, cfg, from, to, model, body, stream, false)
+			out, changed, err := TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, headers, cfg, targetExecutor, from, to, model, body, stream, false)
 			if err == nil && to == translator.FormatClaude && (from == translator.FormatOpenAI || from == translator.FormatOpenAIResponse) {
 				// The shared Claude translators synthesize a Claude Code user ID. Copilot
 				// already identifies the session by header. Keep caller and plugin IDs.
@@ -64,7 +64,7 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 			return out, changed, err
 		}
 		// The Copilot-specific converters take client protocol input.
-		if IsCodexUserAgent(headers) {
+		if IsCodexUserAgent(headers) && !preservesCodexToolSchemas(targetExecutor) {
 			body = NormalizeCodexToolIntegerTypes(body, headers)
 		}
 		req := r.TranslateRequestEnvelope(ctx, from, to, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})

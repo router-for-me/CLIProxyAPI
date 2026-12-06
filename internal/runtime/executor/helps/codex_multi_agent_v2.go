@@ -58,7 +58,7 @@ func TranslateRequestWithCodexMultiAgentV2(ctx context.Context, headers http.Hea
 // TranslateRequestWithCodexMultiAgentV2ForExecutor applies Codex client
 // compatibility while respecting the actual target executor identity.
 func TranslateRequestWithCodexMultiAgentV2ForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream bool) []byte {
-	if IsCodexUserAgent(headers) && !isCodexTargetExecutor(targetExecutor) {
+	if IsCodexUserAgent(headers) && !preservesCodexToolSchemas(targetExecutor) {
 		payload = NormalizeCodexToolIntegerTypes(payload, headers)
 	}
 	return multiagentv2.TranslateRequestWithCodexMultiAgentV2(ctx, headers, cfg, from, to, model, payload, stream)
@@ -165,7 +165,7 @@ func TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx context.Con
 func TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat bool) ([]byte, bool, error) {
 	if !isCompat || (to == sdktranslator.FormatCodex && from != sdktranslator.FormatClaude) {
 		translated := sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: payload}
-		if IsCodexUserAgent(headers) && !isCodexTargetExecutor(targetExecutor) {
+		if IsCodexUserAgent(headers) && !preservesCodexToolSchemas(targetExecutor) {
 			translated.Body = NormalizeCodexToolIntegerTypes(translated.Body, headers)
 		}
 		translated = multiagentv2.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, headers, cfg, from, to, translated)
@@ -194,7 +194,7 @@ func TranslateRequestReturningError(ctx context.Context, headers http.Header, cf
 }
 
 func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat bool) ([]byte, error) {
-	needsIntNorm := IsCodexUserAgent(headers) && !isCodexTargetExecutor(targetExecutor)
+	needsIntNorm := IsCodexUserAgent(headers) && !preservesCodexToolSchemas(targetExecutor)
 	if !isCompat {
 		if needsIntNorm {
 			payload = NormalizeCodexToolIntegerTypes(payload, headers)

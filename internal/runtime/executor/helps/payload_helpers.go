@@ -60,13 +60,24 @@ func ApplyPayloadConfigWithRequestForExecutor(cfg *config.Config, targetExecutor
 }
 
 // ApplyPayloadConfigWithRequestForExecutorDoc applies payload config in place on doc with explicit target executor context.
-func ApplyPayloadConfigWithRequestForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header) {
-	_ = ApplyPayloadConfigWithTrackedPathsForExecutorDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers)
+// Source model IDs can also be matched alongside the upstream and requested names.
+func ApplyPayloadConfigWithRequestForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, sourceModelIDs ...string) {
+	applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
 }
+
+// CopilotResponsesTargetExecutor identifies the Copilot route that sends requests
+// to the OpenAI Responses API. Grok models use a separate Responses route.
+const CopilotResponsesTargetExecutor = "copilot-responses"
 
 func isCodexTargetExecutor(targetExecutor string) bool {
 	te := strings.ToLower(strings.TrimSpace(targetExecutor))
 	return te == "codex" || te == "codex-websockets" || te == "codex_websockets"
+}
+
+// preservesCodexToolSchemas reports whether Codex tool declarations must reach the target unchanged.
+// OpenAI Responses upstreams reject reserved tools whose schema differs from the configured one (#6244, #8854).
+func preservesCodexToolSchemas(targetExecutor string) bool {
+	return isCodexTargetExecutor(targetExecutor) || strings.EqualFold(strings.TrimSpace(targetExecutor), CopilotResponsesTargetExecutor)
 }
 
 // ApplyPayloadConfigWithTrackedPaths applies payload config and reports which
@@ -82,9 +93,9 @@ func ApplyPayloadConfigWithTrackedPathsDoc(cfg *config.Config, model, protocol, 
 }
 
 // ApplyPayloadConfigWithTrackedPathsForExecutor applies payload config with target executor awareness.
-// When headers indicate a Codex client and the target executor is not Codex or Codex WebSocket,
+// When headers indicate a Codex client and the target executor does not preserve Codex tool schemas,
 // it normalizes tool parameter integer types to satisfy client-side integer deserialization (#6237).
-// For Codex and Codex WebSocket targets, integer normalization is skipped (#6244).
+// For Codex, Codex WebSocket, and Copilot Responses targets, integer normalization is skipped (#6244, #8854).
 func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, payload, original []byte, requestedModel string, requestPath string, headers http.Header, trackedPaths ...string) ([]byte, map[string]bool) {
 	if len(payload) == 0 {
 		return payload, make(map[string]bool)
@@ -123,7 +134,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 		return touched, false
 	}
 	mutated := false
-	if IsCodexUserAgent(headers) && !isCodexTargetExecutor(targetExecutor) {
+	if IsCodexUserAgent(headers) && !preservesCodexToolSchemas(targetExecutor) {
 		if NormalizeCodexToolIntegerTypesDoc(doc, headers) {
 			mutated = true
 		}

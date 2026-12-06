@@ -20,6 +20,7 @@ func TestApplyPayloadConfigWithTrackedPathsForExecutorCodexIntegerNormalizationU
 		wantType string
 	}{
 		{name: "Codex executor with another protocol keeps number", executor: "codex", protocol: sdktranslator.FormatOpenAIResponse.String(), wantType: "number"},
+		{name: "Copilot Responses route keeps number", executor: CopilotResponsesTargetExecutor, protocol: sdktranslator.FormatOpenAIResponse.String(), wantType: "number"},
 		{name: "xAI executor with Codex protocol normalizes", executor: "xai", protocol: sdktranslator.FormatCodex.String(), wantType: "integer"},
 	}
 

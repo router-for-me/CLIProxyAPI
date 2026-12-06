@@ -336,6 +336,7 @@ func TestTranslateRequestCompatibilityForExecutorToolIntegerTypes(t *testing.T) 
 		}{
 			{name: "codex", preserve: true},
 			{name: "codex-websockets", preserve: true},
+			{name: CopilotResponsesTargetExecutor, preserve: true},
 			{name: "xai"},
 			{name: "meta"},
 			{name: ""},
