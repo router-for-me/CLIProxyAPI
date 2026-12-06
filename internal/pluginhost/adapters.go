@@ -494,6 +494,12 @@ func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModel
 		var updated *coreauth.Auth
 		if authDataHasValue(resp.AuthUpdate) {
 			updated = h.AuthDataToCoreAuth(authDataWithDefaults(resp.AuthUpdate, auth), path, auth.FileName)
+			// The plugin's answer describes its own credential fields; the CPA-owned
+			// routing keys (prefix first among them) live in the file the host already
+			// loaded, so carry them onto the record that gets published. (PR #6032)
+			if updated != nil {
+				applyHostOwnedAuthFields(updated, auth.Metadata)
+			}
 		}
 		return AuthModelResult{Provider: respProvider, Models: models, Auth: updated, Handled: true}
 	}
