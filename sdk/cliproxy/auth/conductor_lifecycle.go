@@ -603,8 +603,9 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		// A refresh that confirms quota restoration (issue #6690) releases the
 		// credential-wide cooldown early; otherwise the active credential
 		// quota below is preserved exactly as before.
-		devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, now)
-		if devinQuotaRestored {
+		quotaRestored := mode == updateModeRefresh &&
+			(applyDevinQuotaRestoration(auth, existing, now) || applyClaudeQuotaRestoration(auth, existing, now))
+		if quotaRestored {
 			cooldownStateChanged = true
 		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
 			auth.Unavailable = existing.Unavailable

@@ -159,6 +159,14 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 		refreshToken = claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
 	}
 	if refreshToken == "" {
+		accessToken := claudeauth.ReadMetadataString(&auth.Metadata, "access_token")
+		if accessToken == "" {
+			accessToken = claudeauth.ReadMetadataString(&auth.Metadata, "accessToken")
+		}
+		if isClaudeOAuthToken(accessToken) {
+			svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
+			e.observeClaudeQuotaOnRefresh(ctx, svc, auth, accessToken)
+		}
 		return auth, nil
 	}
 	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
@@ -178,5 +186,25 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
+	e.observeClaudeQuotaOnRefresh(ctx, svc, auth, td.AccessToken)
 	return auth, nil
+}
+
+func (e *ClaudeExecutor) observeClaudeQuotaOnRefresh(ctx context.Context, svc *claudeauth.ClaudeAuth, auth *cliproxyauth.Auth, accessToken string) {
+	if svc == nil || auth == nil || strings.TrimSpace(accessToken) == "" {
+		return
+	}
+	if !auth.Quota.Exceeded || auth.Quota.Reason != cliproxyauth.ErrorCodeCredentialQuota || !auth.Quota.NextRecoverAt.After(time.Now()) {
+		return
+	}
+	observedAt := time.Now()
+	body, errUsage := svc.FetchOAuthUsage(ctx, accessToken)
+	if errUsage != nil {
+		log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Debugf("claude executor: fetch usage during refresh failed: %v", errUsage)
+		return
+	}
+	if signals, ok := cliproxyauth.ParseClaudeUsageQuotaSignals(body); ok {
+		auth.Quota.Signals = signals
+		auth.Quota.ObservedAt = observedAt
+	}
 }
