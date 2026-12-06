@@ -76,6 +76,17 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			opts.onDownstreamCommit()
 		}
 	}
+	rejectClaimedInterrupt := func(payload []byte) error {
+		if opts.localInterrupt.wasTerminal(responseIDFromTopLevel(payload)) {
+			return nil
+		}
+		markDownstreamCommitted()
+		_, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadRequest,
+			Error:      errors.New("no active response to interrupt"),
+		})
+		return errWrite
+	}
 	if opts.localInterrupt != nil {
 		websocketOwned := opts.websocketOwned != nil && opts.websocketOwned()
 		opts.localInterrupt.begin(websocketOwned)
@@ -85,18 +96,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		defer func() {
 			opts.localInterrupt.end()
 			// The reader may have claimed a frame in the gap between the
-			// last loop iteration and this return. It already logged the
-			// frame as locally handled, so answer it here instead of
-			// dropping it; otherwise the client waits for a reply that
-			// never comes. Frames claimed while the socket or request is
-			// already gone need no answer.
+			// last loop iteration and this return. Reject it if its
+			// response never reached a terminal event.
 			if c.Request.Context().Err() == nil {
 				if claimed := opts.localInterrupt.takeClaimed(); claimed != nil {
-					markDownstreamCommitted()
-					_, _ = writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
-						StatusCode: http.StatusBadRequest,
-						Error:      errors.New("no active response to interrupt"),
-					})
+					_ = rejectClaimedInterrupt(claimed)
 				}
 			}
 		}()
@@ -149,21 +153,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		select {
 		case interruptPayload := <-localFrames:
 			if turnEnded {
-				// The frame was claimed before the terminal payload landed, so
-				// the reader already told the client it was handled locally.
-				// The response is over: reject instead of fabricating an
-				// incomplete event, and keep waiting for the turn to drain.
-				if _, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
-					StatusCode: http.StatusBadRequest,
-					Error:      errors.New("no active response to interrupt"),
-				}); errWrite != nil {
+				if errWrite := rejectClaimedInterrupt(interruptPayload); errWrite != nil {
 					cancel(errWrite)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 				}
 				continue
 			}
 			markDownstreamCommitted()
-			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
+			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, opts.localInterrupt, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
 		case <-c.Request.Context().Done():
 			return handleContextDone()
 		case errMsg, ok := <-errs:
@@ -221,21 +218,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			}
 
 			// A queued local interrupt belongs to an in-flight HTTP turn:
-			// consume it before forwarding more upstream payload. Once the
-			// turn ended the frame can only be stale, so reject it.
+			// consume it before forwarding more upstream payload.
 			if opts.localInterrupt != nil {
 				if interruptPayload := opts.localInterrupt.takeClaimed(); interruptPayload != nil {
 					if !turnEnded {
 						markDownstreamCommitted()
-						return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
+						return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, opts.localInterrupt, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
 					}
-					// The response is over: reject instead of fabricating an
-					// incomplete event, then keep forwarding this chunk.
-					markDownstreamCommitted()
-					if _, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, &interfaces.ErrorMessage{
-						StatusCode: http.StatusBadRequest,
-						Error:      errors.New("no active response to interrupt"),
-					}); errWrite != nil {
+					if errWrite := rejectClaimedInterrupt(interruptPayload); errWrite != nil {
 						cancel(errWrite)
 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 					}
@@ -256,7 +246,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					completed = false
 					turnEnded = false
 					if opts.localInterrupt != nil {
-						opts.localInterrupt.reactivate()
+						opts.localInterrupt.reactivate(responseCompletedIDFromPayload(payloads[i]))
 					}
 					outputItemsByIndex = make(map[int64][]byte)
 					outputItemsFallback = nil
@@ -273,6 +263,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				}
 				recordPendingToolCallIDsFromPayload(pendingToolCallIDs, payloads[i])
 				var payloadErrMsg *interfaces.ErrorMessage
+				var terminalResponseID string
 				// In Codex duplex mode the executor owns connection termination:
 				// payload errors after response.created are recoverable events;
 				// StreamChunk.Err still arrives through errs and closes the socket.
@@ -308,10 +299,15 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					}
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
+					terminalResponseID = completedResponseID
 				} else if eventType == "response.failed" {
-					// A failed response ends the turn without a completion
-					// identity; only its local-interrupt window closes.
+					// A failed response ends local interrupt handling without
+					// advancing the successful continuation state.
 					turnEnded = true
+					terminalResponseID = responseCompletedIDFromPayload(payloads[i])
+					if terminalResponseID == "" {
+						terminalResponseID = strings.Clone(responseIDFromTopLevel(payloads[i]))
+					}
 				}
 				markAPIResponseTimestamp(c)
 				if payloadErrMsg != nil {
@@ -343,13 +339,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// 	websocketPayloadPreview(payloads[i]),
 				// )
 				if turnEnded && opts.localInterrupt != nil && opts.localInterrupt.isActive() {
-					// Stop claiming local interrupts before the client can see
-					// the terminal event; a later frame is then rejected by
-					// the reader instead of being answered or dropped here.
-					// The isActive guard keeps multi-payload chunks from
-					// toggling the state back off after response.created
-					// reactivated it.
-					opts.localInterrupt.deactivate()
+					if eventType == wsEventTypeError {
+						opts.localInterrupt.stopClaims()
+					} else {
+						opts.localInterrupt.finishResponse(terminalResponseID)
+					}
 				}
 				markDownstreamCommitted()
 				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
@@ -378,12 +372,13 @@ func completeResponsesWebsocketLocalInterrupt(
 	writer *responsesWebsocketWriter,
 	wsTimelineLog websocketTimelineAppender,
 	cancel handlers.APIHandlerCancelFunc,
+	local *responsesLocalInterrupt,
 	payload []byte,
 	outputItemsByIndex map[int64][]byte,
 	outputItemsFallback [][]byte,
 	pendingToolCallIDs map[string]struct{},
 ) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
-	responseID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "response_id").String()))
+	responseID := strings.Clone(responseIDFromTopLevel(payload))
 	output := responseCompletedOutputFromPayload([]byte(`{"response":{"output":[]}}`), outputItemsByIndex, outputItemsFallback)
 	incompleteDoc := ojson.NewDoc([]byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"}}}`))
 	if errSet := incompleteDoc.Set("response.id", responseID); errSet != nil {
@@ -394,6 +389,7 @@ func completeResponsesWebsocketLocalInterrupt(
 		cancel(errSet)
 		return output, responseID, sortedStringSet(pendingToolCallIDs), nil, errSet
 	}
+	local.finishResponse(responseID)
 	cancel(context.Canceled)
 	if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, incompleteDoc.Bytes(), time.Now()); errWrite != nil {
 		return output, responseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
