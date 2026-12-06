@@ -674,6 +674,9 @@ func (h *Host) callSingleProviderParseAuths(ctx context.Context, record capabili
 	multiEntry := h.recordHasMultipleAuthProviders(record)
 	auths = make([]*coreauth.Auth, 0, len(datas))
 	for _, data := range datas {
+		if data.RefreshPolicy == nil {
+			data.RefreshPolicy = storedRefreshPolicy(req.RawJSON)
+		}
 		if strings.TrimSpace(data.Provider) == "" {
 			data.Provider = req.Provider
 		}
@@ -1088,6 +1091,7 @@ func (h *Host) RefreshAuth(ctx context.Context, auth *coreauth.Auth) (refreshed 
 	preserveAuthOAuthProviderMetadata(&data, auth, explicitPortalHint)
 	preserveFileAuthPriority(&data, auth)
 	preserveAuthDisabledState(&data, auth)
+	preserveRefreshPolicy(&data, auth)
 	if len(data.StorageJSON) == 0 {
 		data.StorageJSON = storageJSONFromAuth(auth)
 	}
@@ -1336,9 +1340,13 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 	if provider == "" {
 		return nil
 	}
+	policy := resolveRefreshPolicy(data)
 	metadata := cloneAnyMap(data.Metadata)
 	if metadata == nil {
 		metadata = make(map[string]any)
+	}
+	if policy != nil {
+		metadata[pluginRefreshPolicyMetadataKey] = refreshPolicyMetadata(policy)
 	}
 	if provider != "" {
 		metadata["type"] = provider
@@ -1391,6 +1399,7 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 		CreatedAt:        now,
 		UpdatedAt:        now,
 		NextRefreshAfter: data.NextRefreshAfter,
+		RefreshPolicy:    policy,
 	}
 	return auth
 }
