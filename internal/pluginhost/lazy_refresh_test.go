@@ -1,8 +1,10 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,5 +182,113 @@ func TestPrepareRequestAuthRejectsExpiredRefreshResult(t *testing.T) {
 	_, errPrepare := preparer.PrepareRequestAuth(context.Background(), lazyExpiredAuth(t))
 	if errPrepare == nil {
 		t.Fatal("PrepareRequestAuth() error = nil, want a rejection for an expired refresh result")
+	}
+}
+
+type recordingAuthStore struct {
+	mu    sync.Mutex
+	saved map[string]*coreauth.Auth
+}
+
+func (s *recordingAuthStore) List(context.Context) ([]*coreauth.Auth, error) { return nil, nil }
+
+func (s *recordingAuthStore) Save(_ context.Context, auth *coreauth.Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saved[auth.ID] = auth.Clone()
+	return auth.ID + ".json", nil
+}
+
+func (s *recordingAuthStore) Delete(context.Context, string) error { return nil }
+
+func (s *recordingAuthStore) savedAuth(id string) *coreauth.Auth {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saved[id]
+}
+
+func TestLazyRefreshRotationIsPersistedForRestart(t *testing.T) {
+	rotatedStorage := fmt.Sprintf(`{"access_token":"rotated-token","refresh_token":"refresh-2","expires_at":%q}`,
+		time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	host := lazyRefreshHost(func(context.Context, pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
+		return pluginapi.AuthRefreshResponse{
+			Auth: pluginapi.AuthData{
+				ID:          "auth-1",
+				Provider:    lazyRefreshPluginProvider,
+				StorageJSON: []byte(rotatedStorage),
+				Metadata: map[string]any{
+					"access_token":  "rotated-token",
+					"refresh_token": "refresh-2",
+					"expires_at":    time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				},
+			},
+		}, nil
+	}, func(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+		return pluginapi.AuthParseResponse{
+			Handled: true,
+			Auth: pluginapi.AuthData{
+				ID:          "auth-1",
+				Provider:    lazyRefreshPluginProvider,
+				StorageJSON: req.RawJSON,
+				Metadata: map[string]any{
+					"access_token":  "rotated-token",
+					"refresh_token": "refresh-2",
+					"expires_at":    time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				},
+			},
+		}, nil
+	})
+	executor := NewPluginRefreshCompatExecutor(&stubCompatExecutor{id: lazyRefreshPluginProvider}, host, &config.Config{})
+	store := &recordingAuthStore{saved: make(map[string]*coreauth.Auth)}
+	manager := coreauth.NewManager(store, nil, nil)
+	manager.RegisterExecutor(executor)
+
+	auth := lazyExpiredAuth(t)
+	auth.FileName = "auth-1.json"
+	auth.Attributes = map[string]string{
+		coreauth.AttributePath:          "/tmp/auths/auth-1.json",
+		coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
+	}
+	registered, errRegister := manager.Register(context.Background(), auth)
+	if errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+	preparer, ok := executor.(coreauth.RequestAuthPreparer)
+	if !ok {
+		t.Fatal("plugin refresh executor must implement coreauth.RequestAuthPreparer")
+	}
+	if _, errPrepare := manager.PrepareRequestAuth(context.Background(), preparer, registered); errPrepare != nil {
+		t.Fatalf("PrepareRequestAuth() error = %v", errPrepare)
+	}
+
+	saved := store.savedAuth(registered.ID)
+	if saved == nil {
+		t.Fatal("rotated credential was not persisted")
+	}
+	payload := storageJSONFromAuth(saved)
+	if !bytes.Contains(payload, []byte("rotated-token")) {
+		t.Fatalf("persisted payload = %s, want the rotated access token", payload)
+	}
+	if storedRefreshPolicy(payload) == nil {
+		t.Fatalf("persisted payload = %s, want host_refresh_policy", payload)
+	}
+
+	auths, handled, errParse := host.ParseAuths(context.Background(), pluginapi.AuthParseRequest{
+		Provider: lazyRefreshPluginProvider,
+		FileName: "auth-1.json",
+		RawJSON:  payload,
+	})
+	if errParse != nil || !handled || len(auths) != 1 {
+		t.Fatalf("ParseAuths() after restart = (%d, %t, %v)", len(auths), handled, errParse)
+	}
+	restored := auths[0]
+	if token, _ := restored.Metadata["access_token"].(string); token != "rotated-token" {
+		t.Fatalf("restored access token = %q, want the rotated token", token)
+	}
+	if restored.RefreshPolicy == nil || restored.RefreshPolicy.Mode != pluginapi.AuthRefreshPolicyLazy {
+		t.Fatalf("restored RefreshPolicy = %#v, want the lazy policy", restored.RefreshPolicy)
+	}
+	if restored.LazyRefreshDue(time.Now()) {
+		t.Fatal("restored credential with a fresh token must not be due for lazy refresh")
 	}
 }
