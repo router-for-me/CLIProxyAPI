@@ -472,6 +472,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				preparedAuth = currentAuth
 			}
 			errExecute = markUpstreamExecutionAttemptFromContext(execCtx, errExecute)
+			finalizeAntigravityRequestCredentialAttempt(ctx, selection.Provider, preparedAuth, errExecute)
 			durationHomeExec := time.Since(startHomeExec)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()

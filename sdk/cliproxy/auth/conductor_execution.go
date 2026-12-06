@@ -1147,6 +1147,8 @@ type requestAuthIDSet struct {
 	antigravityCredentials map[string]*Auth
 	boundRequestMaterial   bool
 	allowOrdinaryFailover  bool
+	antigravityKeepalive   bool
+	credentialLocked       bool
 }
 
 func (s *requestAuthIDSet) add(authID string) {
@@ -1908,6 +1910,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			errExec = markAttemptProvider(errExec, provider)
+			finalizeAntigravityRequestCredentialAttempt(ctx, provider, auth, errExec)
 			durationExec := time.Since(startExec)
 			if errExec != nil {
 				if errCtx := execCtx.Err(); errCtx != nil {
@@ -2254,6 +2257,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
+			finalizeAntigravityRequestCredentialAttempt(ctx, provider, auth, errExec)
 			durationExec := time.Since(startExec)
 			if errExec != nil {
 				if errCtx := execCtx.Err(); errCtx != nil {
