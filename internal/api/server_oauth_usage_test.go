@@ -128,9 +128,9 @@ func TestOAuthUsageAuthFallsBackToNewestSnapshot(t *testing.T) {
 	newer := &auth.Auth{ID: "claude-b", Provider: "claude", Status: auth.StatusActive, Quota: auth.QuotaState{
 		ObservedAt: now.Add(-time.Hour), Signals: claudeUsageSignals(now.Add(-time.Minute), now.Add(-time.Minute), "0.6", "0.3"),
 	}}
-	got := oauthUsageAuth([]*auth.Auth{older, newer}, now)
+	got := usageReportAuth([]*auth.Auth{older, newer}, "claude", now)
 	if got == nil || got.ID != "claude-b" {
-		t.Fatalf("oauthUsageAuth = %v, want claude-b", got)
+		t.Fatalf("usageReportAuth = %v, want claude-b", got)
 	}
 	payload := oauthUsagePayload([]*auth.Auth{older, newer}, now)
 	window, ok := payload["five_hour"].(gin.H)
@@ -152,8 +152,8 @@ func TestOAuthUsageAuthIgnoresStatusOnlySnapshot(t *testing.T) {
 	statusOnly := &auth.Auth{ID: "claude-b", Provider: "claude", Status: auth.StatusActive, Quota: auth.QuotaState{
 		ObservedAt: now, Signals: map[string]string{"Anthropic-Ratelimit-Unified-5h-Status": "allowed"},
 	}}
-	if got := oauthUsageAuth([]*auth.Auth{withData, statusOnly}, now); got == nil || got.ID != "claude-a" {
-		t.Fatalf("oauthUsageAuth = %v, want claude-a", got)
+	if got := usageReportAuth([]*auth.Auth{withData, statusOnly}, "claude", now); got == nil || got.ID != "claude-a" {
+		t.Fatalf("usageReportAuth = %v, want claude-a", got)
 	}
 	if window, ok := oauthUsagePayload([]*auth.Auth{statusOnly}, now)["five_hour"]; !ok || window != nil {
 		t.Fatalf("status-only five_hour = %#v, want nil", window)
