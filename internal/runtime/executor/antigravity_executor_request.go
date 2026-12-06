@@ -1022,9 +1022,16 @@ func antigravityToolChoiceModeIsValidatedDoc(doc *ojson.Doc) bool {
 	for _, container := range []string{"request.toolConfig", "request.tool_config", "toolConfig", "tool_config"} {
 		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
 			mode := doc.Get(container + "." + key + ".mode")
-			if (mode.Type == ojson.String && strings.EqualFold(strings.TrimSpace(mode.String()), "VALIDATED")) ||
-				(mode.Type == ojson.Number && mode.Int() == 4) {
-				return true
+			switch mode.Type {
+			case ojson.String:
+				trimmed := strings.TrimSpace(mode.Str)
+				if strings.EqualFold(trimmed, "VALIDATED") || trimmed == "4" {
+					return true
+				}
+			case ojson.Number:
+				if code, ok := antigravity.ParseExactJSONInt64(mode); ok && code == 4 {
+					return true
+				}
 			}
 		}
 	}
