@@ -106,6 +106,24 @@ func TestLazyRefreshDueHonorsExpiryMargin(t *testing.T) {
 	}
 }
 
+func TestLazyRefreshHonorsProviderEarliestRefresh(t *testing.T) {
+	now := time.Now()
+	auth := lazyRefreshTestAuth(now.Add(30 * time.Second))
+	auth.NextRefreshAfter = now.Add(20 * time.Second)
+	if auth.LazyRefreshDue(now) {
+		t.Fatal("a valid token must not rotate before the provider's NextRefreshAfter")
+	}
+	if !auth.LazyRefreshDue(now.Add(25 * time.Second)) {
+		t.Fatal("the credential must refresh once NextRefreshAfter passes and the margin applies")
+	}
+
+	expired := lazyRefreshTestAuth(now.Add(-time.Minute))
+	expired.NextRefreshAfter = now.Add(time.Hour)
+	if !expired.LazyRefreshDue(now) {
+		t.Fatal("an expired token must refresh regardless of NextRefreshAfter")
+	}
+}
+
 func TestLazyRefreshSkipsScheduledRotation(t *testing.T) {
 	now := time.Now()
 	auth := lazyRefreshTestAuth(now.Add(time.Hour))

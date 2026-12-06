@@ -336,3 +336,41 @@ func TestLazyRefreshSupportsProviderOwnedRefreshGrant(t *testing.T) {
 		t.Fatalf("prepared access_token = %q, want the rotated token", token)
 	}
 }
+
+func TestModelsForAuthAppliesPolicyOnlyUpdate(t *testing.T) {
+	host := newHostWithRecords(capabilityRecord{
+		id: "model-plugin",
+		plugin: pluginapi.Plugin{
+			Capabilities: pluginapi.Capabilities{
+				AuthProvider: fakeAuthProvider{identifier: lazyRefreshPluginProvider},
+				ModelProvider: modelProviderFunc{modelsForAuth: func(context.Context, pluginapi.AuthModelRequest) (pluginapi.ModelResponse, error) {
+					return pluginapi.ModelResponse{
+						AuthUpdate: pluginapi.AuthData{
+							ID:            "auth-1",
+							Provider:      lazyRefreshPluginProvider,
+							RefreshPolicy: &pluginapi.AuthRefreshPolicy{Mode: pluginapi.AuthRefreshPolicyLazy},
+						},
+					}, nil
+				}},
+			},
+		},
+	})
+	auth := &coreauth.Auth{
+		ID:       "auth-1",
+		Provider: lazyRefreshPluginProvider,
+		Metadata: map[string]any{
+			"access_token": "expired-token",
+			"expires_at":   time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	result := host.ModelsForAuth(context.Background(), auth)
+	if result.Err != nil || !result.Handled {
+		t.Fatalf("ModelsForAuth() = (%t, %v), want a handled result", result.Handled, result.Err)
+	}
+	if result.Auth == nil {
+		t.Fatal("a policy-only AuthUpdate must be applied, not dropped")
+	}
+	if result.Auth.RefreshPolicy == nil || result.Auth.RefreshPolicy.Mode != pluginapi.AuthRefreshPolicyLazy {
+		t.Fatalf("applied RefreshPolicy = %#v, want the lazy policy", result.Auth.RefreshPolicy)
+	}
+}

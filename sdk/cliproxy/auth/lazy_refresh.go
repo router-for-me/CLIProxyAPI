@@ -35,7 +35,9 @@ func (a *Auth) LazyRefreshEligible() bool {
 }
 
 // LazyRefreshDue reports whether the credential needs the pre-execution refresh
-// step: its access token is missing or expires within the policy margin.
+// step: its access token is missing, expired, or expires within the policy margin.
+// A provider-declared NextRefreshAfter defers an early rotation while the current
+// token is still valid; an expired token is refreshed regardless.
 func (a *Auth) LazyRefreshDue(now time.Time) bool {
 	if !a.LazyRefreshEligible() {
 		return false
@@ -45,6 +47,12 @@ func (a *Auth) LazyRefreshDue(now time.Time) bool {
 	}
 	expiry, known := a.AccessTokenExpirationTime()
 	if !known || expiry.IsZero() {
+		return false
+	}
+	if !expiry.After(now) {
+		return true
+	}
+	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
 		return false
 	}
 	return !expiry.After(now.Add(a.RefreshPolicy.ExpiryMargin()))
