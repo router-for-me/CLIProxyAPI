@@ -446,7 +446,7 @@ client:
     # When false (default), only models that natively declare freeform apply_patch advertise it.
     # When true, non-template and bridged models supported by every routing executor also advertise "freeform".
     enable-apply-patch: false
-    # When true, optimize Codex Desktop, codex-tui, and codex_cli_rs requests for multi-agent v2.
+    # When true, optimize Codex Desktop, codex-tui, codex_cli_rs, and T3 Code requests for multi-agent v2.
     # This refreshes Codex spawn_agent model details, removes message parameter encryption,
     # normalizes encrypted agent_message content for Codex, and converts agent_message input
     # into standard user messages for non-Codex upstream protocols.
