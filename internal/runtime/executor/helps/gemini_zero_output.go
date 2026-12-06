@@ -273,6 +273,12 @@ func (g *GeminiZeroOutputStreamGuard) HasAbnormalFinish() bool {
 	return g != nil && g.abnormalFinishReason != ""
 }
 
+// HasOnlyEmptyShells reports whether the guard has only observed contentless
+// candidate or usage shells without any meaningful output or finish reason.
+func (g *GeminiZeroOutputStreamGuard) HasOnlyEmptyShells() bool {
+	return g != nil && g.sawCandidateShell && !g.sawMeaningfulOutput
+}
+
 // AbnormalFrame returns the cloned abnormal finish frame retained while awaiting trailing usage.
 func (g *GeminiZeroOutputStreamGuard) AbnormalFrame() []byte {
 	if g == nil || len(g.abnormalFrame) == 0 {

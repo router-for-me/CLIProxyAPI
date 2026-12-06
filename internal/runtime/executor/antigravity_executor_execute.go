@@ -811,6 +811,16 @@ unaryLegLoop:
 		reporter.PublishFailureWithDetail(ctx, antiDetail, err)
 		return cliproxyexecutor.Response{}, err
 	}
+	if isAntigravityPublicCompaction(ctx) {
+		if errCompaction := validateAntigravityPublicCompactionSummary(converted); errCompaction != nil {
+			err = errCompaction
+			antiDetail := helps.ParseAntigravityUsage(bodyBytes)
+			helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, antiDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
+	}
 	if len(replayRequestPayload) == 0 {
 		replayRequestPayload = canonicalTranslated
 	}
@@ -889,6 +899,19 @@ func validateAntigravityCompactionSummaryOutput(payload []byte) error {
 	return nil
 }
 
+func validateAntigravityPublicCompactionSummary(payload []byte) error {
+	if errTools := validateAntigravityCompactionSummaryOutput(payload); errTools != nil {
+		return errTools
+	}
+	if errStatus := helps.ValidateResponsesCompactionSummaryStatus(payload); errStatus != nil {
+		return statusErr{code: http.StatusBadGateway, msg: errStatus.Error()}
+	}
+	if _, errExtract := helps.ExtractAntigravitySummaryText(payload); errExtract != nil {
+		return statusErr{code: http.StatusBadGateway, msg: fmt.Errorf("extract summary: %w", errExtract).Error()}
+	}
+	return nil
+}
+
 func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
@@ -917,7 +940,9 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 
 	respBytes, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
 	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+		errCompaction := statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+		helps.RecordAPIResponseError(ctx, e.cfg, errCompaction)
+		return resp, errCompaction
 	}
 	return cliproxyexecutor.Response{
 		Payload: respBytes,
@@ -1602,6 +1627,16 @@ claudeLegLoop:
 		helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
 		reporter.PublishFailureWithDetail(ctx, antiDetail, err)
 		return cliproxyexecutor.Response{}, err
+	}
+	if isAntigravityPublicCompaction(ctx) {
+		if errCompaction := validateAntigravityPublicCompactionSummary(converted); errCompaction != nil {
+			err = errCompaction
+			antiDetail := helps.ParseAntigravityUsage(resp.Payload)
+			helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, antiDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
 	}
 	if replayAccumulator != nil {
 		if isNativePassthrough && sawCont {

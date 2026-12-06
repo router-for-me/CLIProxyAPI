@@ -255,6 +255,9 @@ func TestGeminiZeroOutputStreamGuard_EarlyUsageZeroOutputEOF(t *testing.T) {
 			t.Fatalf("early usage shell observe = (%d, %v), want (0, Emit)", len(flush), action)
 		}
 		guard.MarkEmitted()
+		if !guard.HasOnlyEmptyShells() {
+			t.Fatal("expected HasOnlyEmptyShells() = true after contentless usage shell")
+		}
 		if finFlush, finAction, _ := guard.Finalize(); finAction != GeminiZeroOutputFailNow || len(finFlush) != 0 {
 			t.Fatalf("Finalize() = (%d, %v), want (0, FailNow)", len(finFlush), finAction)
 		}
