@@ -1485,14 +1485,14 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 	return filtered
 }
 
-func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, map[string]struct{}, error) {
+func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, map[string]struct{}, map[string]struct{}, error) {
 	if scheduler == nil || len(candidates) == 0 {
 		clearSchedulerSelectionID(opts.Metadata)
-		return nil, false, nil, nil
+		return nil, false, nil, nil, nil
 	}
 	if state, ok := scheduler.(pluginSchedulerState); ok && !state.HasScheduler() {
 		clearSchedulerSelectionID(opts.Metadata)
-		return nil, false, nil, nil
+		return nil, false, nil, nil, nil
 	}
 	opts.EnsureMetadata()
 	selectionID := uuid.NewString()
@@ -1519,15 +1519,15 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
 	if ctx != nil {
 		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, true, nil, errCtx
+			return nil, true, nil, nil, errCtx
 		}
 	}
 	if errPick != nil {
-		return nil, true, nil, errPick
+		return nil, true, nil, nil, errPick
 	}
 	excluded := excludedCandidateIDSet(resp.ExcludeCandidates)
 	if !handled || !resp.Handled {
-		return nil, false, excluded, nil
+		return nil, false, excluded, excludedCandidateIDSet(resp.AvoidCandidates), nil
 	}
 	if resp.Reject {
 		rejectCode := strings.TrimSpace(resp.RejectCode)
@@ -1538,7 +1538,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		if rejectMessage == "" {
 			rejectMessage = "scheduler rejected candidate selection"
 		}
-		return nil, true, nil, wrapSchedulerRejectError(newSchedulerRejectionError(
+		return nil, true, nil, nil, wrapSchedulerRejectError(newSchedulerRejectionError(
 			rejectCode,
 			rejectMessage,
 			resp.RejectHTTPStatus,
@@ -1548,19 +1548,38 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	}
 	if selected := pickSchedulerAuthByID(candidates, resp.AuthID); selected != nil {
 		keepSelectionID = true
-		return selected, true, nil, nil
+		return selected, true, nil, nil, nil
 	}
 
 	strategy, okStrategy := builtinSchedulerStrategy(resp.DelegateBuiltin)
 	if !okStrategy {
-		return nil, false, nil, nil
+		return nil, false, nil, nil, nil
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	selected, handledBuiltin, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, effectiveTried)
 	if errBuiltin == nil && handledBuiltin && selected != nil {
 		keepSelectionID = true
 	}
-	return selected, handledBuiltin, excluded, errBuiltin
+	return selected, handledBuiltin, excluded, nil, errBuiltin
+}
+
+// selectorAuthsWithoutAvoided returns the selector candidates left after plugin scheduler avoid
+// hints, or nil when no other auth is available, so the hint never fails a request.
+func (m *Manager) selectorAuthsWithoutAvoided(ctx context.Context, selector Selector, candidates []*Auth, avoided map[string]struct{}, provider, model string, opts cliproxyexecutor.Options, schedulerAcross bool) []*Auth {
+	if len(avoided) == 0 {
+		return nil
+	}
+	preferred := filterAuthsExcluding(candidates, avoided)
+	if len(preferred) == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	_, selectorAuths, errAvailable := m.availableAuthsForSelector(ctx, selector, preferred, provider, model, time.Now(), schedulerAcross, opts.Headers)
+	m.mu.RUnlock()
+	if errAvailable != nil || len(selectorAuths) == 0 {
+		return nil
+	}
+	return selectorAuths
 }
 
 func (m *Manager) authSupportsRouteModel(registryRef *registry.ModelRegistry, auth *Auth, routeModel string) bool {
@@ -2684,10 +2703,11 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		selected *Auth
 		handled  bool
 		excluded map[string]struct{}
+		avoided  map[string]struct{}
 		errPick  error
 	)
 	if !isAntigravityKeepalive {
-		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available)
+		selected, handled, excluded, avoided, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available)
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	if errPick != nil {
@@ -2726,6 +2746,13 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if preferred := m.selectorAuthsWithoutAvoided(ctx, selector, candidates, avoided, provider, model, opts, schedulerAcross); preferred != nil {
+			if _, sessionAffinity := selector.(*SessionAffinitySelector); sessionAffinity {
+				selectorCtx = withSessionAffinityNewSessionAuths(selectorCtx, preferred)
+			} else {
+				selectorAuths = preferred
+			}
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
@@ -3200,10 +3227,11 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		selected *Auth
 		handled  bool
 		excluded map[string]struct{}
+		avoided  map[string]struct{}
 		errPick  error
 	)
 	if !isAntigravityKeepalive {
-		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, available)
+		selected, handled, excluded, avoided, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, available)
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	if errPick != nil {
@@ -3242,6 +3270,13 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if preferred := m.selectorAuthsWithoutAvoided(ctx, selector, candidates, avoided, "mixed", model, opts, schedulerAcross); preferred != nil {
+			if _, sessionAffinity := selector.(*SessionAffinitySelector); sessionAffinity {
+				selectorCtx = withSessionAffinityNewSessionAuths(selectorCtx, preferred)
+			} else {
+				selectorAuths = preferred
+			}
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}

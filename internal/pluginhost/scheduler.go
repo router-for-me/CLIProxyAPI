@@ -21,8 +21,8 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 	}
 
 	remainingCandidates := req.Candidates
-	var accumulatedExcluded []string
-	var excludedSet map[string]struct{}
+	var accumulatedExcluded, accumulatedAvoided []string
+	var excludedSet, avoidedSet map[string]struct{}
 
 	for _, record := range records {
 		resp, subReq, called, errPick := h.pickFromSchedulerRecord(ctx, record, req, remainingCandidates)
@@ -33,12 +33,13 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 			continue
 		}
 		if !resp.Handled {
+			accumulatedAvoided, avoidedSet = appendExcludedCandidates(accumulatedAvoided, avoidedSet, normalizeExcludedCandidates(resp.AvoidCandidates))
 			excluded := normalizeExcludedCandidates(resp.ExcludeCandidates)
 			if len(excluded) > 0 {
 				accumulatedExcluded, excludedSet = appendExcludedCandidates(accumulatedExcluded, excludedSet, excluded)
 				remainingCandidates = filterSchedulerCandidates(remainingCandidates, excludedSet)
 				if len(remainingCandidates) == 0 {
-					return pluginapi.SchedulerPickResponse{ExcludeCandidates: accumulatedExcluded}, false, nil
+					return pluginapi.SchedulerPickResponse{ExcludeCandidates: accumulatedExcluded, AvoidCandidates: accumulatedAvoided}, false, nil
 				}
 			}
 			continue
@@ -56,10 +57,7 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 		return normalized, true, nil
 	}
 
-	if len(accumulatedExcluded) > 0 {
-		return pluginapi.SchedulerPickResponse{ExcludeCandidates: accumulatedExcluded}, false, nil
-	}
-	return pluginapi.SchedulerPickResponse{}, false, nil
+	return pluginapi.SchedulerPickResponse{ExcludeCandidates: accumulatedExcluded, AvoidCandidates: accumulatedAvoided}, false, nil
 }
 
 func (h *Host) HasScheduler() bool {
@@ -358,6 +356,7 @@ func normalizeSchedulerResponse(resp pluginapi.SchedulerPickResponse, req plugin
 	resp.RejectCode = strings.TrimSpace(resp.RejectCode)
 	resp.RejectReason = strings.TrimSpace(resp.RejectReason)
 	resp.ExcludeCandidates = normalizeExcludedCandidates(resp.ExcludeCandidates)
+	resp.AvoidCandidates = nil
 
 	if resp.Reject {
 		if resp.RejectCode == "" {
