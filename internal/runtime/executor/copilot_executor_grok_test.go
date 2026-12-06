@@ -916,3 +916,204 @@ func TestCopilotGrokSearchArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestCopilotGrokFiltersCodexAppAutomationUpdate(t *testing.T) {
+	const nestedOneOfSchema = `{"$defs":{"create":{"oneOf":[{"type":"object","properties":{"mode":{"type":"string","enum":["create"]},"kind":{"type":"string","enum":["cron"]}},"required":["mode","kind"],"additionalProperties":false},{"type":"object","properties":{"mode":{"type":"string","enum":["create"]},"kind":{"type":"string","enum":["heartbeat"]}},"required":["mode","kind"],"additionalProperties":false}]}},"type":"object","properties":{},"oneOf":[{"type":"object","properties":{"mode":{"type":"string","enum":["view"]},"id":{"type":"string"}},"required":["mode","id"],"additionalProperties":false},{"$ref":"#/$defs/create"}]}`
+
+	toolNames := func(body []byte) []string {
+		var names []string
+		for _, tool := range ojson.GetBytes(body, "tools").Array() {
+			names = append(names, tool.Get("name").String())
+		}
+		return names
+	}
+
+	t.Run("filters namespace and flat spellings on grok while preserving siblings and non-grok", func(t *testing.T) {
+		payload := fmt.Sprintf(`{
+			"input":"hi",
+			"tools":[
+				{"type":"namespace","name":"mcp__codex_app","tools":[
+					{"type":"function","name":"automation_update","parameters":%s},
+					{"type":"function","name":"read_resource","parameters":{"type":"object","properties":{"uri":{"type":"string"}}}}
+				]},
+				{"type":"namespace","name":"codex_app","children":[
+					{"type":"function","name":"automation_update","parameters":%s}
+				]},
+				{"type":"namespace","name":"mcp__codex_apps","tools":[
+					{"type":"function","name":"automation_update","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}
+				]},
+				{"type":"function","name":"mcp__codex_app__automation_update","parameters":%s},
+				{"type":"function","name":"codex_app__automation_update","parameters":%s},
+				{"type":"function","name":"codex_app-automation_update","parameters":%s},
+				{"type":"function","name":"mcp__codex_apps__automation_update","parameters":{"type":"object","properties":{"id":{"type":"string"}}}},
+				{"type":"function","name":"automation_update","parameters":{"type":"object","properties":{"id":{"type":"string"}}}},
+				{"type":"namespace","name":"calendar","tools":[
+					{"type":"function","name":"automation_update","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}
+				]},
+				{"type":"namespace","name":"mcp__codex_app","tools":[
+					{"type":"custom","name":"automation_update","format":{"type":"text"}}
+				]}
+			]
+		}`, nestedOneOfSchema, nestedOneOfSchema, nestedOneOfSchema, nestedOneOfSchema, nestedOneOfSchema)
+
+		for _, tc := range []struct {
+			model string
+			grok  bool
+		}{
+			{"grok-4.6", true},
+			{"grok-4.7", true},
+			{"gpt-5.3-codex", false},
+		} {
+			t.Run(tc.model, func(t *testing.T) {
+				exec := NewCopilotExecutor(nil)
+				auth := copilotTestAuth(t, "a", tc.model, copilot.Responses)
+				p, err := exec.prepare(t.Context(), auth, x.Request{Model: copilot.ModelPrefix + tc.model, Payload: []byte(payload)}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !tc.grok {
+					if ojson.GetBytes(p.body, "tools.0.type").String() != "namespace" || ojson.GetBytes(p.body, "tools.0.tools.0.name").String() != "automation_update" {
+						t.Fatalf("non-Grok route modified tools: %s", p.body)
+					}
+					return
+				}
+				want := []string{"codex_app-read_resource", "codex_apps-automation_update", "codex_apps-automation_update_1", "automation_update", "calendar-automation_update", "codex_app-automation_update"}
+				if got := toolNames(p.body); !slices.Equal(got, want) {
+					t.Fatalf("grok tools = %v, want %v; body=%s", got, want, p.body)
+				}
+				// The only remaining codex_app-automation_update must be the custom tool (string input schema, no $defs/oneOf).
+				last := ojson.GetBytes(p.body, "tools.5")
+				if !last.Get("parameters.properties.input").Exists() || last.Get("parameters.$defs").Exists() || last.Get("parameters.oneOf").Exists() {
+					t.Fatalf("unexpected remaining codex_app-automation_update schema: %s", last.Raw)
+				}
+			})
+		}
+	})
+
+	t.Run("filters additional_tools, tool_search_output, and chat format", func(t *testing.T) {
+		const model = "grok-4.7"
+		exec := NewCopilotExecutor(nil)
+		auth := copilotTestAuth(t, "a", model, copilot.Responses)
+
+		responsesPayload := fmt.Sprintf(`{
+			"tools":[{"type":"tool_search","execution":"client"}],
+			"additional_tools":[{"type":"function","name":"mcp__codex_app__automation_update","parameters":%s}],
+			"input":[
+				{"type":"additional_tools","tools":[{"type":"namespace","name":"mcp__codex_app","tools":[{"type":"function","name":"automation_update","parameters":%s},{"type":"function","name":"list_apps"}]}]},
+				{"type":"tool_search_call","call_id":"s1","execution":"client","arguments":{"query":"automation"}},
+				{"type":"tool_search_output","call_id":"s1","execution":"client","tools":[{"type":"namespace","name":"mcp__codex_app","tools":[{"type":"function","name":"automation_update","description":"Update automation","parameters":%s}]}]}
+			]
+		}`, nestedOneOfSchema, nestedOneOfSchema, nestedOneOfSchema)
+
+		p, err := exec.prepare(t.Context(), auth, x.Request{Model: model, Payload: []byte(responsesPayload)}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"tool_search_tool", "codex_app-list_apps"}
+		if got := toolNames(p.body); !slices.Equal(got, want) {
+			t.Fatalf("responses tools = %v, want %v; body=%s", got, want, p.body)
+		}
+		searchOut := ojson.GetBytes(p.body, "input.1.output").String()
+		if searchOut != "No tools found matching 'automation'. Try broader capability keywords." {
+			t.Fatalf("tool_search_output = %q, want no matches message; body=%s", searchOut, p.body)
+		}
+
+		chatPayload := fmt.Sprintf(`{
+			"messages":[{"role":"user","content":"hi"}],
+			"tools":[
+				{"type":"function","function":{"name":"mcp__codex_app__automation_update","parameters":%s}},
+				{"type":"function","function":{"name":"mcp__codex_app__read_resource","parameters":{"type":"object","properties":{}}}}
+			]
+		}`, nestedOneOfSchema)
+		pChat, errChat := exec.prepare(t.Context(), auth, x.Request{Model: model, Payload: []byte(chatPayload)}, x.Options{SourceFormat: tr.FormatOpenAI}, false, false)
+		if errChat != nil {
+			t.Fatal(errChat)
+		}
+		if got := toolNames(pChat.body); !slices.Equal(got, []string{"codex_app-read_resource"}) {
+			t.Fatalf("chat->grok tools = %v, want [codex_app-read_resource]; body=%s", got, pChat.body)
+		}
+	})
+
+	t.Run("tool_choice and payload barrier", func(t *testing.T) {
+		const model = "grok-4.7"
+		baseTools := fmt.Sprintf(`[
+			{"type":"namespace","name":"mcp__codex_app","tools":[
+				{"type":"function","name":"automation_update","parameters":%s},
+				{"type":"function","name":"read_resource","parameters":{"type":"object","properties":{}}}
+			]}
+		]`, nestedOneOfSchema)
+
+		auth := copilotTestAuth(t, "a", model, copilot.Responses)
+		exec := NewCopilotExecutor(nil)
+
+		// allowed_tools with mcp__codex_app namespace keeps only non-filtered siblings.
+		pNS, errNS := exec.prepare(t.Context(), auth, x.Request{
+			Model:   model,
+			Payload: fmt.Appendf(nil, `{"input":"hi","tools":%s,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"namespace","name":"mcp__codex_app"}]}}`, baseTools),
+		}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if errNS != nil {
+			t.Fatal(errNS)
+		}
+		if got := toolNames(pNS.body); !slices.Equal(got, []string{"codex_app-read_resource"}) || ojson.GetBytes(pNS.body, "tool_choice").String() != "auto" {
+			t.Fatalf("allowed namespace = %v, choice = %q; body=%s", got, ojson.GetBytes(pNS.body, "tool_choice").String(), pNS.body)
+		}
+
+		// allowed_tools (auto) selecting only automation_update falls back to none and empty tools.
+		pOnlyAuto, errOnlyAuto := exec.prepare(t.Context(), auth, x.Request{
+			Model:   model,
+			Payload: fmt.Appendf(nil, `{"input":"hi","tools":%s,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","namespace":"mcp__codex_app","name":"automation_update"}]}}`, baseTools),
+		}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if errOnlyAuto != nil {
+			t.Fatal(errOnlyAuto)
+		}
+		if got := toolNames(pOnlyAuto.body); len(got) != 0 || ojson.GetBytes(pOnlyAuto.body, "tool_choice").String() != "none" {
+			t.Fatalf("allowed only filtered tool = %v, choice = %q; body=%s", got, ojson.GetBytes(pOnlyAuto.body, "tool_choice").String(), pOnlyAuto.body)
+		}
+
+		// Explicitly forcing filtered automation_update fails as an unavailable required tool,
+		// even when an unrelated bare top-level automation_update tool is present.
+		forcedPayload := fmt.Appendf(nil, `{"input":"hi","tools":%s,"tool_choice":{"type":"function","namespace":"mcp__codex_app","name":"automation_update"}}`, baseTools)
+		_, errForced := exec.prepare(t.Context(), auth, x.Request{Model: model, Payload: forcedPayload}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if se, ok := errForced.(x.StatusError); !ok || se.StatusCode() != http.StatusBadRequest || !strings.Contains(errForced.Error(), "tool_choice") {
+			t.Fatalf("expected unavailable tool_choice 400 error, got %v", errForced)
+		}
+		withBarePayload := fmt.Appendf(nil, `{"input":"hi","tools":[{"type":"namespace","name":"mcp__codex_app","tools":[{"type":"function","name":"automation_update","parameters":%s}]},{"type":"function","name":"automation_update"}],"tool_choice":{"type":"function","namespace":"mcp__codex_app","name":"automation_update"}}`, nestedOneOfSchema)
+		_, errBare := exec.prepare(t.Context(), auth, x.Request{Model: model, Payload: withBarePayload}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if se, ok := errBare.(x.StatusError); !ok || se.StatusCode() != http.StatusBadRequest || !strings.Contains(errBare.Error(), "tool_choice") {
+			t.Fatalf("expected unavailable namespaced tool_choice 400 error with bare sibling, got %v", errBare)
+		}
+
+		// Forcing a filtered flat function must not fall through to a preserved custom tool
+		// that encodes to the same upstream wire name.
+		collidingPayload := fmt.Appendf(nil, `{"input":"hi","tools":[{"type":"function","name":"codex_app-automation_update","parameters":%s},{"type":"namespace","name":"mcp__codex_app","tools":[{"type":"custom","name":"automation_update","format":{"type":"text"}}]}],"tool_choice":{"type":"function","name":"codex_app-automation_update"}}`, nestedOneOfSchema)
+		_, errCollide := exec.prepare(t.Context(), auth, x.Request{Model: model, Payload: collidingPayload}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if se, ok := errCollide.(x.StatusError); !ok || se.StatusCode() != http.StatusBadRequest || !strings.Contains(errCollide.Error(), "tool_choice") {
+			t.Fatalf("expected unavailable flat tool_choice 400 error despite colliding custom wire name, got %v", errCollide)
+		}
+		// Explicitly selecting the preserved custom tool still succeeds.
+		customChoicePayload := fmt.Appendf(nil, `{"input":"hi","tools":[{"type":"function","name":"codex_app-automation_update","parameters":%s},{"type":"namespace","name":"mcp__codex_app","tools":[{"type":"custom","name":"automation_update","format":{"type":"text"}}]}],"tool_choice":{"type":"custom","namespace":"mcp__codex_app","name":"automation_update"}}`, nestedOneOfSchema)
+		pCustom, errCustom := exec.prepare(t.Context(), auth, x.Request{Model: model, Payload: customChoicePayload}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+		if errCustom != nil {
+			t.Fatalf("selecting preserved custom tool failed: %v", errCustom)
+		}
+		if ojson.GetBytes(pCustom.body, "tool_choice.type").String() != "function" || ojson.GetBytes(pCustom.body, "tool_choice.name").String() != "codex_app-automation_update" {
+			t.Fatalf("unexpected custom tool_choice: %s", pCustom.body)
+		}
+
+		// Payload override rule still runs after Grok normalization as final semantic barrier.
+		cfg := &config.Config{}
+		cfg.Payload.Override = []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: model}},
+			Params: map[string]any{"tool_choice": "none"},
+		}}
+		for _, payload := range [][]byte{forcedPayload, collidingPayload} {
+			pOverride, errOverride := NewCopilotExecutor(cfg).prepare(t.Context(), auth, x.Request{Model: model, Payload: payload}, x.Options{SourceFormat: tr.FormatOpenAIResponse}, false, false)
+			if errOverride != nil {
+				t.Fatalf("payload override should supersede unavailable tool_choice, got %v", errOverride)
+			}
+			if ojson.GetBytes(pOverride.body, "tool_choice").String() != "none" {
+				t.Fatalf("expected payload override tool_choice=none, got %s", pOverride.body)
+			}
+		}
+	})
+}
