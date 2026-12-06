@@ -248,6 +248,49 @@ api-keys:
 	}
 }
 
+func TestDedupeAPIKeyGroupsKeepsDuplicatesWithMissingKeys(t *testing.T) {
+	root := parseDedupeDoc(t, `
+api-keys:
+  claude:
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: key-one
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+`)
+
+	if removed := DedupeAPIKeyGroups(root); removed != 0 {
+		t.Fatalf("removed = %d, want 0", removed)
+	}
+	if entries := sequenceEntries(t, root, "api-keys.claude"); len(entries) != 2 {
+		t.Fatalf("entries = %d, want both entries kept for validation", len(entries))
+	}
+}
+
+func TestDedupeAPIKeyGroupsKeepsNonScalarBaseURL(t *testing.T) {
+	root := parseDedupeDoc(t, `
+api-keys:
+  claude:
+    - name: apikey_claude
+      base-url: https://api.apikey.fan
+      keys:
+        - api-key: key-one
+    - name: apikey_claude
+      base-url:
+        - https://api.apikey.fan
+      keys:
+        - api-key: key-two
+`)
+
+	if removed := DedupeAPIKeyGroups(root); removed != 0 {
+		t.Fatalf("removed = %d, want 0", removed)
+	}
+	if entries := sequenceEntries(t, root, "api-keys.claude"); len(entries) != 2 {
+		t.Fatalf("entries = %d, want both entries kept for validation", len(entries))
+	}
+}
+
 func TestDedupeAPIKeyGroupsFingerprintHasNoCollisions(t *testing.T) {
 	root := parseDedupeDoc(t, `
 api-keys:

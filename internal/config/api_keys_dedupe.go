@@ -71,6 +71,9 @@ func providerIdentity(node *yaml.Node) (string, bool) {
 		return "", false
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(providerField(node, "base-url")), "/")
+	if value := yamlPath(node, "base-url"); value != nil && value.Kind != yaml.ScalarNode {
+		return "", false
+	}
 	return name + "\x00" + baseURL + "\x00" + providerPolicyFingerprint(node), true
 }
 
@@ -101,18 +104,13 @@ func providerField(node *yaml.Node, key string) string {
 func mergeProviderKeys(kept, dup *yaml.Node) bool {
 	dupKeys := yamlPath(dup, "keys")
 	if dupKeys == nil {
-		return true
+		return false
 	}
 	if dupKeys.Kind != yaml.SequenceNode {
 		return false
 	}
 	keptKeys := yamlPath(kept, "keys")
-	if keptKeys == nil {
-		kept.Content = append(kept.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "keys"}, dupKeys)
-		return true
-	}
-	if keptKeys.Kind != yaml.SequenceNode {
+	if keptKeys == nil || keptKeys.Kind != yaml.SequenceNode {
 		return false
 	}
 	seen := make(map[string]struct{}, len(keptKeys.Content))
