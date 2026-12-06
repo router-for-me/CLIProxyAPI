@@ -12,6 +12,8 @@ import (
 
 type pinnedAuthContextKey struct{}
 
+type excludedAuthIDsContextKey struct{}
+
 type selectedAuthCallbackContextKey struct{}
 
 type finalizedResponseFormatCallbackContextKey struct{}
@@ -26,9 +28,41 @@ type disallowFreeAuthContextKey struct{}
 
 type nestedExecutionTrackerKey struct{}
 
+type nestedExecutionCandidateResultKey struct{}
+
+type nestedExecutionCandidateResult struct {
+	mu            sync.Mutex
+	hasPerAttempt bool
+	winningCalled bool
+}
+
+func (r *nestedExecutionCandidateResult) record(called bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hasPerAttempt = true
+	r.winningCalled = called
+	r.mu.Unlock()
+}
+
+func (r *nestedExecutionCandidateResult) nestedExecution(fallback *nestedExecutionTracker) bool {
+	if r != nil {
+		r.mu.Lock()
+		hasPerAttempt := r.hasPerAttempt
+		winningCalled := r.winningCalled
+		r.mu.Unlock()
+		if hasPerAttempt {
+			return winningCalled
+		}
+	}
+	return fallback.hasNestedExecution()
+}
+
 type nestedExecutionTracker struct {
 	mu     sync.Mutex
 	called bool
+	parent *nestedExecutionTracker
 }
 
 func (t *nestedExecutionTracker) mark() {
@@ -37,7 +71,11 @@ func (t *nestedExecutionTracker) mark() {
 	}
 	t.mu.Lock()
 	t.called = true
+	parent := t.parent
 	t.mu.Unlock()
+	if parent != nil {
+		parent.mark()
+	}
 }
 
 func (t *nestedExecutionTracker) hasNestedExecution() bool {
@@ -60,6 +98,41 @@ func withNestedExecutionTracker(ctx context.Context) (context.Context, *nestedEx
 	return context.WithValue(ctx, nestedExecutionTrackerKey{}, tracker), tracker
 }
 
+func withScopedNestedExecutionTracker(ctx context.Context) (context.Context, *nestedExecutionTracker) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parent, _ := ctx.Value(nestedExecutionTrackerKey{}).(*nestedExecutionTracker)
+	tracker := &nestedExecutionTracker{parent: parent}
+	return context.WithValue(ctx, nestedExecutionTrackerKey{}, tracker), tracker
+}
+
+func withCompactionNestedExecutionTracking(ctx context.Context) (context.Context, *nestedExecutionTracker, *nestedExecutionCandidateResult) {
+	callCtx, tracker := withScopedNestedExecutionTracker(ctx)
+	result := &nestedExecutionCandidateResult{}
+	return context.WithValue(callCtx, nestedExecutionCandidateResultKey{}, result), tracker, result
+}
+
+// BeginNestedExecutionAttempt creates a fresh child nested-execution tracker for one
+// candidate plugin call and returns its context along with a getter for whether that
+// specific candidate executed a nested model call.
+func BeginNestedExecutionAttempt(ctx context.Context) (context.Context, func() bool) {
+	attemptCtx, tracker := withScopedNestedExecutionTracker(ctx)
+	return attemptCtx, tracker.hasNestedExecution
+}
+
+// RecordNestedExecutionAttemptOutcome stores whether the winning candidate plugin call
+// executed a nested model request, preventing unhandled earlier candidates from
+// suppressing usage publication for a later winning plugin.
+func RecordNestedExecutionAttemptOutcome(ctx context.Context, nested bool) {
+	if ctx == nil {
+		return
+	}
+	if result, ok := ctx.Value(nestedExecutionCandidateResultKey{}).(*nestedExecutionCandidateResult); ok && result != nil {
+		result.record(nested)
+	}
+}
+
 func markNestedExecution(ctx context.Context) {
 	if ctx == nil {
 		return
@@ -79,6 +152,33 @@ func WithPinnedAuthID(ctx context.Context, authID string) context.Context {
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, pinnedAuthContextKey{}, authID)
+}
+
+// WithExcludedAuthIDs returns a child context that excludes specific auth IDs from selection.
+func WithExcludedAuthIDs(ctx context.Context, authIDs []string) context.Context {
+	if len(authIDs) == 0 {
+		return ctx
+	}
+	filtered := make([]string, 0, len(authIDs))
+	seen := make(map[string]struct{}, len(authIDs))
+	for _, authID := range authIDs {
+		trimmed := strings.TrimSpace(authID)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		filtered = append(filtered, trimmed)
+	}
+	if len(filtered) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, excludedAuthIDsContextKey{}, filtered)
 }
 
 // WithSelectedAuthIDCallback returns a child context that receives the selected auth ID.
@@ -120,7 +220,7 @@ func (h *BaseAPIHandler) PrepareStreamModelRoute(ctx context.Context, handlerTyp
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	decision := h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, modelExecutionOptions{})
+	decision := h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, "", modelExecutionOptions{})
 	ctx = context.WithValue(ctx, preparedModelRouteContextKey{}, decision)
 	hasOverride := strings.TrimSpace(decision.ExecutorPluginID) != "" || strings.TrimSpace(decision.Provider) != ""
 	return ctx, hasOverride
@@ -165,6 +265,26 @@ func WithExecutionSessionID(ctx context.Context, sessionID string) context.Conte
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, executionSessionContextKey{}, sessionID)
+}
+
+// withoutOuterTurnState detaches outer execution session, routing pins, and
+// turn-scoped callbacks (such as selectedAuthIDCallback) so nested model calls
+// initiated by compaction plugins cannot deadlock on outer session locks or
+// mutate outer WebSocket turn state. Caller auth, cancellation, tracing, and
+// usage context remain intact.
+func withoutOuterTurnState(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, executionSessionContextKey{}, "")
+	ctx = context.WithValue(ctx, selectedAuthCallbackContextKey{}, nil)
+	ctx = context.WithValue(ctx, finalizedResponseFormatCallbackContextKey{}, nil)
+	ctx = context.WithValue(ctx, executionPoolTargetCallbackContextKey{}, nil)
+	ctx = context.WithValue(ctx, pinnedAuthContextKey{}, "")
+	ctx = context.WithValue(ctx, excludedAuthIDsContextKey{}, nil)
+	ctx = context.WithValue(ctx, originalRequestContextKey{}, nil)
+	ctx = context.WithValue(ctx, preparedModelRouteContextKey{}, nil)
+	return ctx
 }
 
 // WithDisallowFreeAuth returns a child context that requests skipping known free-tier credentials.
@@ -215,6 +335,18 @@ func pinnedAuthIDFromContext(ctx context.Context) string {
 	default:
 		return ""
 	}
+}
+
+func excludedAuthIDsFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	raw := ctx.Value(excludedAuthIDsContextKey{})
+	ids, ok := raw.([]string)
+	if !ok || len(ids) == 0 {
+		return nil
+	}
+	return append([]string(nil), ids...)
 }
 
 func selectedAuthIDCallbackFromContext(ctx context.Context) func(string) {

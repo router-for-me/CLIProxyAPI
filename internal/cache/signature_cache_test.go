@@ -9,6 +9,7 @@ import (
 	"time"
 
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -49,6 +50,11 @@ func (c *fakeSignatureKVClient) KVSet(_ context.Context, key string, value []byt
 	c.lastSetTTL = opts.EX
 	if c.setErr != nil {
 		return false, c.setErr
+	}
+	if opts.NX {
+		if _, exists := c.values[key]; exists {
+			return false, nil
+		}
 	}
 	c.values[key] = append([]byte(nil), value...)
 	return true, nil
@@ -227,6 +233,74 @@ func TestGetCachedSignatureRequiredGeminiEmptyThinkingSentinel(t *testing.T) {
 	}
 }
 
+func TestGetCachedSignatureRequiredGeminiEmptyBoundScopeSentinel(t *testing.T) {
+	client := newFakeSignatureKVClient()
+	client.getErr = errors.New("get should not be called")
+	useFakeSignatureKVClient(t, client, true, nil)
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		text string
+	}{
+		{name: "required scope with thinking", ctx: RequireSignatureCacheScope(context.Background()), text: "reasoning"},
+		{name: "required scope without thinking", ctx: RequireSignatureCacheScope(context.Background())},
+		{name: "explicit empty scope with thinking", ctx: WithSignatureCacheScope(context.Background(), ""), text: "reasoning"},
+		{name: "explicit empty scope without thinking", ctx: WithSignatureCacheScope(context.Background(), "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errGet := GetCachedSignatureRequired(tc.ctx, "gemini-2.5-pro", tc.text)
+			if errGet != nil {
+				t.Fatalf("GetCachedSignatureRequired() error = %v", errGet)
+			}
+			if got != "skip_thought_signature_validator" {
+				t.Fatalf("GetCachedSignatureRequired() = %q, want Gemini sentinel", got)
+			}
+		})
+	}
+
+	got, errGet := GetCachedSignatureRequired(RequireSignatureCacheScope(context.Background()), testModelName, "reasoning")
+	if errGet != nil {
+		t.Fatalf("non-Gemini GetCachedSignatureRequired() error = %v", errGet)
+	}
+	if got != "" {
+		t.Fatalf("non-Gemini GetCachedSignatureRequired() = %q, want cache miss", got)
+	}
+	if client.getCount != 0 {
+		t.Fatalf("KVGet count = %d, want 0", client.getCount)
+	}
+}
+
+func TestSignatureCacheScopesEntries(t *testing.T) {
+	ClearSignatureCache("")
+	text := "same thinking"
+	signature := "signature12345678901234567890123456789012345678901234567890"
+	accountA := WithSignatureCacheScope(context.Background(), "account-a\x00project-a")
+	accountB := WithSignatureCacheScope(context.Background(), "account-b\x00project-b")
+
+	if !CacheSignatureBestEffort(accountA, testModelName, text, signature) {
+		t.Fatal("failed to cache account A signature")
+	}
+	if got, errGet := GetCachedSignatureRequired(accountA, testModelName, text); errGet != nil || got != signature {
+		t.Fatalf("account A lookup = %q, %v; want %q", got, errGet, signature)
+	}
+	if got, errGet := GetCachedSignatureRequired(accountB, testModelName, text); errGet != nil || got != "" {
+		t.Fatalf("account B lookup = %q, %v; want cache miss", got, errGet)
+	}
+	if got, errGet := GetCachedSignatureRequired(context.Background(), testModelName, text); errGet != nil || got != "" {
+		t.Fatalf("unbound lookup = %q, %v; want cache miss", got, errGet)
+	}
+}
+
+func TestSignatureCacheHomeKeysIncludeScope(t *testing.T) {
+	text := "same thinking"
+	keyA := signatureKVKeyScoped(testModelName, "account-a\x00project-a", text)
+	keyB := signatureKVKeyScoped(testModelName, "account-b\x00project-b", text)
+	if keyA == keyB || keyA == signatureKVKey(testModelName, text) {
+		t.Fatalf("signature scopes did not isolate Home keys: A=%q B=%q legacy=%q", keyA, keyB, signatureKVKey(testModelName, text))
+	}
+}
+
 func TestCacheSignature_DifferentModelGroups(t *testing.T) {
 	ClearSignatureCache("")
 
@@ -340,6 +414,36 @@ func TestHasValidSignature(t *testing.T) {
 				t.Errorf("HasValidSignature(%q) = %v, expected %v", tt.signature, result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestSignatureCacheModelGroupIsCaseInsensitive(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		group string
+	}{
+		{model: "GPT-5.1-Codex", group: "gpt"},
+		{model: "Claude-Sonnet-4-5", group: "claude"},
+		{model: "Gemini-2.5-Pro", group: "gemini"},
+	} {
+		t.Run(tc.group, func(t *testing.T) {
+			if got := GetModelGroup(tc.model); got != tc.group {
+				t.Fatalf("GetModelGroup(%q) = %q, want %q", tc.model, got, tc.group)
+			}
+			if signatureKVKey(tc.model, "thinking") != signatureKVKey(strings.ToLower(tc.model), "thinking") {
+				t.Fatalf("signature keys differ by model case for %q", tc.model)
+			}
+		})
+	}
+
+	const signature = "signature12345678901234567890123456789012345678901234567890"
+	ClearSignatureCache("")
+	CacheSignature("gemini-2.5-pro", "thinking", signature)
+	if got := GetCachedSignature("Gemini-2.5-Pro", "thinking"); got != signature {
+		t.Fatalf("GetCachedSignature() = %q, want %q", got, signature)
+	}
+	if !HasValidSignature("Gemini-2.5-Pro", "skip_thought_signature_validator") {
+		t.Fatal("Gemini sentinel is invalid for mixed-case model")
 	}
 }
 
@@ -497,5 +601,90 @@ func TestSignatureBypassStrictMode_LogsAtDebugLevel(t *testing.T) {
 	}
 	if !strings.Contains(output, "basic mode (R/E + 0x12)") {
 		t.Fatalf("expected debug output for basic bypass mode, got: %q", output)
+	}
+}
+
+func TestGetModelGroup_AnthropicAliases(t *testing.T) {
+	for _, model := range []string{
+		"claude-sonnet-5-5",
+		"fable-1-high",
+		"Fable-5-5-XHigh",
+		"models/fable-5-1",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom-model",
+	} {
+		if got := GetModelGroup(model); got != "claude" {
+			t.Errorf("GetModelGroup(%q) = %q, want claude", model, got)
+		}
+	}
+	for _, tc := range []struct {
+		model string
+		want  string
+	}{
+		{model: "gemini-4-carbon-high", want: "gemini"},
+		{model: "gpt-5", want: "gpt"},
+		{model: "my-opus-model", want: "my-opus-model"},
+		{model: "fable", want: "fable"},
+	} {
+		if got := GetModelGroup(tc.model); got != tc.want {
+			t.Errorf("GetModelGroup(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestGetModelGroup_NamespacedParityWithSignatureProvider(t *testing.T) {
+	cases := []struct {
+		model        string
+		wantGroup    string
+		wantProvider internalsignature.SignatureProvider
+	}{
+		// Routing/vendor namespace prefixes and colon qualifiers must not override the trailing model family.
+		{model: "gemini-router/opus-4-6:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/sonnet-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/haiku-4-5", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/fable-1-high", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/claude-sonnet-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "provider:opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router:opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router:opus-4-6:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "provider/gemini-3-flash:high", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "claude-router/gemini-3-flash:high", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "gpt-router/gemini-2.5-pro", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "openai-proxy/gemini-3-pro-preview", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "claude-router/gemini-2.5-flash", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "gemini-router/opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gemini-router/fable-5-1", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gemini-router/codex-mini", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "gemini-router/codex-mini:high", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "claude-router/gpt-5", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "gemini-router/gpt-5.1", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		// Non-Claude/Gemini/GPT trailing families keep their own cache key without falling back to the outer prefix.
+		{model: "openai-compatible/muse-spark-1.3", wantGroup: "openai-compatible/muse-spark-1.3", wantProvider: internalsignature.SignatureProviderMeta},
+		{model: "gemini-router/grok-4", wantGroup: "gemini-router/grok-4", wantProvider: internalsignature.SignatureProviderGrok},
+		// Full-string fallback when the trailing segment does not name an explicit family.
+		{model: "anthropic/custom-model", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "anthropic/custom-model:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "publishers/anthropic/models/custom", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/anthropic/custom-model", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/custom-model", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "gemini-router/custom-model", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "claude-sonnet-4-6:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		// Unrecognized models fall through cleanly without cross-family false positives.
+		{model: "router/my-opus-model", wantGroup: "router/my-opus-model", wantProvider: internalsignature.SignatureProviderUnknown},
+		{model: "router/fable", wantGroup: "router/fable", wantProvider: internalsignature.SignatureProviderUnknown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			if gotGroup := GetModelGroup(tc.model); gotGroup != tc.wantGroup {
+				t.Errorf("GetModelGroup(%q) = %q, want %q", tc.model, gotGroup, tc.wantGroup)
+			}
+			if gotProvider := internalsignature.SignatureProviderFromModelName(tc.model); gotProvider != tc.wantProvider {
+				t.Errorf("SignatureProviderFromModelName(%q) = %q, want %q", tc.model, gotProvider, tc.wantProvider)
+			}
+		})
 	}
 }

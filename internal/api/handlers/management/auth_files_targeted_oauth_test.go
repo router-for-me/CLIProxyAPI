@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
@@ -57,6 +57,20 @@ func (s *targetedTestAntigravityOAuthService) FetchUserInfo(_ context.Context, _
 
 func (s *targetedTestAntigravityOAuthService) FetchProjectID(_ context.Context, _ string) (string, error) {
 	return "ag-project-1", nil
+}
+
+func (s *targetedTestAntigravityOAuthService) FetchLoginIdentity(ctx context.Context, accessToken string) (string, string, error) {
+	email, errInfo := s.FetchUserInfo(ctx, accessToken)
+	subject := "10001"
+	if email == "b@x.test" {
+		subject = "10002"
+	}
+	return email, subject, errInfo
+}
+
+func (s *targetedTestAntigravityOAuthService) FetchLoginProject(ctx context.Context, accessToken string) (antigravity.LoginProject, error) {
+	id, errProject := s.FetchProjectID(ctx, accessToken)
+	return antigravity.LoginProject{ID: id}, errProject
 }
 
 type targetedTestKimiOAuthService struct {

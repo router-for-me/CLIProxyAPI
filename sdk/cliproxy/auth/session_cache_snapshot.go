@@ -11,6 +11,10 @@ type SessionBindingRecord struct {
 	SessionID string    `json:"session_id,omitempty"`
 	Provider  string    `json:"provider,omitempty"`
 	Sequence  uint64    `json:"sequence,omitempty"`
+	// CallerScope and CrossAccount mirror the upstream session binding fields
+	// so restored bindings keep their caller isolation and failover marker.
+	CallerScope  string `json:"caller_scope,omitempty"`
+	CrossAccount bool   `json:"cross_account,omitempty"`
 }
 
 // Snapshot returns the unexpired bindings in eviction order (oldest first).
@@ -37,6 +41,9 @@ func (c *SessionCache) Snapshot(now time.Time) []SessionBindingRecord {
 			SessionID: group.binding.sessionID,
 			Provider:  group.binding.provider,
 			Sequence:  group.binding.sequence,
+
+			CallerScope:  group.binding.callerScope,
+			CrossAccount: group.crossAccount,
 		})
 	}
 	return records
@@ -73,12 +80,12 @@ func (c *SessionCache) Restore(records []SessionBindingRecord, now time.Time) in
 		}
 		binding := sessionBinding{}
 		if record.SessionID != "" && record.Provider != "" && record.Sequence != 0 {
-			binding = sessionBinding{sessionID: record.SessionID, provider: record.Provider, sequence: record.Sequence}
+			binding = sessionBinding{callerScope: record.CallerScope, sessionID: record.SessionID, provider: record.Provider, sequence: record.Sequence}
 			if record.Sequence > c.bindingSequence {
 				c.bindingSequence = record.Sequence
 			}
 		}
-		c.replaceAliasGroupsLocked(record.AuthID, record.ExpiresAt, aliases, binding)
+		c.replaceAliasGroupsLocked(record.AuthID, record.ExpiresAt, aliases, binding, record.CrossAccount)
 		restored++
 	}
 	return restored

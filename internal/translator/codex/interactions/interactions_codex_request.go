@@ -1,10 +1,10 @@
 package interactions
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
@@ -25,10 +25,17 @@ func convertInteractionsRequestToCodex(modelName string, inputRawJSON []byte, st
 	if stream || root.Get("stream").Bool() {
 		_ = outDoc.Set("stream", true)
 	}
-	copyInteractionsSystemToCodexDoc(outDoc, root)
 	hasToolChoice := copyInteractionsGenerationConfigToCodexDoc(outDoc, root)
 	signatureTargetModel := translatorcommon.ResolveCodexReplayTargetModel(modelName, inputRawJSON)
-	inputItems := translatorcommon.NewRawArrayItems(root.Get("input.#").Int())
+	systemText := interactionsCodexSystemText(root)
+	inputSize := root.Get("input.#").Int()
+	if systemText != "" {
+		inputSize++
+	}
+	inputItems := translatorcommon.NewRawArrayItems(inputSize)
+	if systemText != "" {
+		appendInteractionsTextToCodex(&inputItems, "developer", systemText)
+	}
 	errInput := appendInteractionsInputToCodex(&inputItems, root.Get("input"), signatureTargetModel)
 	translatorcommon.SetRawArrayItemsDoc(outDoc, "input", inputItems)
 	copyInteractionsToolsToCodexDoc(outDoc, root, hasToolChoice)
@@ -37,21 +44,19 @@ func convertInteractionsRequestToCodex(modelName string, inputRawJSON []byte, st
 	return outDoc.Bytes(), errInput
 }
 
-func copyInteractionsSystemToCodexDoc(doc *ojson.Doc, root ojson.Result) {
+func interactionsCodexSystemText(root ojson.Result) string {
 	systemInstruction := root.Get("system_instruction")
 	if !systemInstruction.Exists() {
 		systemInstruction = root.Get("systemInstruction")
 	}
 	if !systemInstruction.Exists() {
-		return
+		return ""
 	}
 	if systemInstruction.Type == ojson.String {
-		_ = doc.Set("instructions", systemInstruction.String())
-		return
+		return systemInstruction.String()
 	}
 	if text := systemInstruction.Get("text"); text.Exists() && text.Type == ojson.String {
-		_ = doc.Set("instructions", text.String())
-		return
+		return text.String()
 	}
 	if parts := systemInstruction.Get("parts"); parts.Exists() && parts.IsArray() {
 		var builder strings.Builder
@@ -66,10 +71,9 @@ func copyInteractionsSystemToCodexDoc(doc *ojson.Doc, root ojson.Result) {
 			builder.WriteString(text)
 			return true
 		})
-		if builder.Len() > 0 {
-			_ = doc.Set("instructions", builder.String())
-		}
+		return builder.String()
 	}
+	return ""
 }
 
 func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Result) bool {
@@ -117,8 +121,12 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 		{"truncation", "truncation"},
 		{"tool_choice", "tool_choice"},
 		{"toolChoice", "tool_choice"},
-		{"service_tier", "service_tier"},
-		{"serviceTier", "service_tier"},
+	}
+	for _, sourcePath := range []string{"service_tier", "serviceTier"} {
+		if tier := translatorcommon.NormalizeCodexServiceTier(cfg.Get(sourcePath)); tier != "" {
+			_ = doc.Set("service_tier", tier)
+			break
+		}
 	}
 	hasToolChoice := false
 	for _, paths := range copyRawPaths {
@@ -423,7 +431,7 @@ func copyInteractionsCodexTopLevelDoc(doc *ojson.Doc, root ojson.Result) {
 			}
 		}
 	}
-	if serviceTier := normalizeInteractionsCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
+	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		_ = doc.Set("service_tier", serviceTier)
 	}
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
@@ -789,17 +797,6 @@ func interactionsCodexDefaultRole(role, fallback string) string {
 		return fallback
 	}
 	return "user"
-}
-
-func normalizeInteractionsCodexServiceTier(serviceTier ojson.Result) string {
-	if !serviceTier.Exists() || serviceTier.Type != ojson.String {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(serviceTier.String())) {
-	case "priority", "fast":
-		return "priority"
-	}
-	return ""
 }
 
 func codexInputAudioFormatFromMIME(mimeType string) string {

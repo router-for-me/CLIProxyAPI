@@ -2,19 +2,21 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -1102,5 +1104,692 @@ func TestListPluginsExposesOAuthProviderEntriesWithFallbackAndSanitization(t *te
 		p.OAuthProviderEntries[1].Name != "OMC ZCode OAuth" ||
 		p.OAuthProviderEntries[1].Logo != "https://default.example/logo.svg?x=1&amp;y=2" {
 		t.Fatalf("entry[1] = %#v, want fallback to Metadata.Name and Metadata.Logo", p.OAuthProviderEntries[1])
+	}
+}
+
+func TestPluginOAuthLoginWithEmptyFileNamePersistsJSONAuthFile(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authDir := t.TempDir()
+	pluginsDir := t.TempDir()
+	enabled := true
+	const bareID = "350086000118450207"
+	const wantFileName = bareID + ".json"
+
+	// Seed an existing canonical .json file with custom metadata to verify re-login
+	// merges metadata from the .json path instead of looking up an extensionless file.
+	wantPath := filepath.Join(authDir, wantFileName)
+	if errWrite := os.WriteFile(wantPath, []byte(`{"type":"xiaoyiwork","access_token":"old-tok","proxy_url":"http://127.0.0.1:8888"}`), 0o600); errWrite != nil {
+		t.Fatalf("seed existing auth file: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("xiaoyiwork-oauth", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			AuthProvider: &testAuthProvider{
+				identifier: "xiaoyiwork",
+				startLogin: func(_ context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+					state := "state-xiaoyiwork-empty-filename"
+					t.Cleanup(func() { CancelOAuthSession(state) })
+					return pluginapi.AuthLoginStartResponse{
+						Provider:  req.Provider,
+						URL:       "https://xiaoyiwork.example/login",
+						State:     state,
+						ExpiresAt: time.Now().Add(time.Hour),
+					}, nil
+				},
+				pollLogin: func(_ context.Context, _ pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+					return pluginapi.AuthLoginPollResponse{
+						Status: pluginapi.AuthLoginStatusSuccess,
+						Auth: pluginapi.AuthData{
+							Provider:    "xiaoyiwork",
+							ID:          bareID,
+							FileName:    "",
+							StorageJSON: []byte(`{"type":"xiaoyiwork","access_token":"new-tok"}`),
+							Metadata:    map[string]any{"type": "xiaoyiwork", "access_token": "new-tok"},
+						},
+					}, nil
+				},
+			},
+		},
+	})
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{
+		AuthDir: authDir,
+		Port:    8317,
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"xiaoyiwork-oauth": {Enabled: &enabled},
+			},
+		},
+	}, manager)
+	h.SetPluginHost(host)
+
+	router := gin.New()
+	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/v8/management/get-auth-status", h.GetAuthStatus)
+	router.GET("/v8/management/auth-files", h.ListAuthFiles)
+
+	startRec := httptest.NewRecorder()
+	router.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=xiaoyiwork", nil))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startBody struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startBody); errUnmarshal != nil {
+		t.Fatalf("decode start payload: %v", errUnmarshal)
+	}
+
+	pollRec := httptest.NewRecorder()
+	router.ServeHTTP(pollRec, httptest.NewRequest(http.MethodGet, "/v8/management/get-auth-status?state="+startBody.State, nil))
+	if pollRec.Code != http.StatusOK || !strings.Contains(pollRec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("GetAuthStatus status=%d body=%s, want ok", pollRec.Code, pollRec.Body.String())
+	}
+
+	if _, errStat := os.Stat(filepath.Join(authDir, bareID)); !os.IsNotExist(errStat) {
+		t.Fatalf("extensionless auth file %q must not be created, stat err=%v", bareID, errStat)
+	}
+	rawSaved, errRead := os.ReadFile(wantPath)
+	if errRead != nil {
+		t.Fatalf("read canonical json auth file %q: %v", wantPath, errRead)
+	}
+	if !strings.Contains(string(rawSaved), `"access_token":"new-tok"`) {
+		t.Fatalf("saved json file = %s, want updated access_token", string(rawSaved))
+	}
+	if !strings.Contains(string(rawSaved), `"proxy_url":"http://127.0.0.1:8888"`) {
+		t.Fatalf("saved json file = %s, want preserved proxy_url from existing .json file", string(rawSaved))
+	}
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v8/management/auth-files", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("ListAuthFiles status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Files []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if errUnmarshal := json.Unmarshal(listRec.Body.Bytes(), &listBody); errUnmarshal != nil {
+		t.Fatalf("decode auth-files list: %v", errUnmarshal)
+	}
+	if len(listBody.Files) != 1 || listBody.Files[0].Name != wantFileName || listBody.Files[0].Path != wantPath {
+		t.Fatalf("auth-files list = %#v, want 1 entry with name=%q path=%q", listBody.Files, wantFileName, wantPath)
+	}
+}
+
+func TestPluginOAuthLoginReusesPluginWrittenCanonicalFileAndCleansLegacyExtensionless(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authDir := t.TempDir()
+	pluginsDir := t.TempDir()
+	enabled := true
+	const bareID = "350086000118450207"
+	const canonicalName = "xiaoyiwork-" + bareID + ".json"
+
+	// Simulate both pre-existing states from Issue #8725:
+	// 1) The plugin itself already wrote xiaoyiwork-<uid>.json without user custom proxy_url.
+	// 2) An older host version left an extensionless <uid> file holding user custom proxy_url.
+	canonicalPath := filepath.Join(authDir, canonicalName)
+	if errWrite := os.WriteFile(canonicalPath, []byte(`{"type":"xiaoyiwork","uid":"350086000118450207","access_token":"plugin-tok","note":"canonical-note"}`), 0o600); errWrite != nil {
+		t.Fatalf("seed canonical plugin file: %v", errWrite)
+	}
+	legacyPath := filepath.Join(authDir, bareID)
+	if errWrite := os.WriteFile(legacyPath, []byte(`{"type":"xiaoyiwork","access_token":"stale-legacy","proxy_url":"http://127.0.0.1:9999","note":"legacy-note"}`), 0o600); errWrite != nil {
+		t.Fatalf("seed legacy extensionless file: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("xiaoyiwork-oauth", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			AuthProvider: &testAuthProvider{
+				identifier: "xiaoyiwork",
+				startLogin: func(_ context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+					state := "state-xiaoyiwork-canonical-reuse"
+					t.Cleanup(func() { CancelOAuthSession(state) })
+					return pluginapi.AuthLoginStartResponse{
+						Provider:  req.Provider,
+						URL:       "https://xiaoyiwork.example/login",
+						State:     state,
+						ExpiresAt: time.Now().Add(time.Hour),
+					}, nil
+				},
+				pollLogin: func(_ context.Context, _ pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+					return pluginapi.AuthLoginPollResponse{
+						Status: pluginapi.AuthLoginStatusSuccess,
+						Auth: pluginapi.AuthData{
+							Provider:    "xiaoyiwork",
+							ID:          bareID,
+							FileName:    "",
+							StorageJSON: []byte(`{"type":"xiaoyiwork","uid":"350086000118450207","access_token":"fresh-tok"}`),
+							Metadata:    map[string]any{"type": "xiaoyiwork", "uid": bareID, "access_token": "fresh-tok"},
+						},
+					}, nil
+				},
+			},
+		},
+	})
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{
+		AuthDir: authDir,
+		Port:    8317,
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"xiaoyiwork-oauth": {Enabled: &enabled},
+			},
+		},
+	}, manager)
+	h.SetPluginHost(host)
+
+	router := gin.New()
+	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/v8/management/get-auth-status", h.GetAuthStatus)
+	router.GET("/v8/management/auth-files", h.ListAuthFiles)
+
+	startRec := httptest.NewRecorder()
+	router.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=xiaoyiwork", nil))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startBody struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startBody); errUnmarshal != nil {
+		t.Fatalf("decode start payload: %v", errUnmarshal)
+	}
+
+	pollRec := httptest.NewRecorder()
+	router.ServeHTTP(pollRec, httptest.NewRequest(http.MethodGet, "/v8/management/get-auth-status?state="+startBody.State, nil))
+	if pollRec.Code != http.StatusOK || !strings.Contains(pollRec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("GetAuthStatus status=%d body=%s, want ok", pollRec.Code, pollRec.Body.String())
+	}
+
+	// Only xiaoyiwork-<uid>.json should remain on disk; no duplicate <uid>.json or stale <uid>.
+	entries, errReadDir := os.ReadDir(authDir)
+	if errReadDir != nil {
+		t.Fatalf("ReadDir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != canonicalName {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("authDir entries = %v, want only [%s]", names, canonicalName)
+	}
+	rawSaved, errRead := os.ReadFile(canonicalPath)
+	if errRead != nil {
+		t.Fatalf("read canonical file: %v", errRead)
+	}
+	if !strings.Contains(string(rawSaved), `"access_token":"fresh-tok"`) || !strings.Contains(string(rawSaved), `"proxy_url":"http://127.0.0.1:9999"`) || !strings.Contains(string(rawSaved), `"note":"canonical-note"`) {
+		t.Fatalf("canonical file = %s, want fresh token, preserved legacy proxy_url, and canonical note precedence", string(rawSaved))
+	}
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/v8/management/auth-files", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("ListAuthFiles status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Files []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if errUnmarshal := json.Unmarshal(listRec.Body.Bytes(), &listBody); errUnmarshal != nil {
+		t.Fatalf("decode auth-files list: %v", errUnmarshal)
+	}
+	if len(listBody.Files) != 1 || listBody.Files[0].Name != canonicalName || listBody.Files[0].Path != canonicalPath {
+		t.Fatalf("auth-files list = %#v, want single entry name=%q path=%q", listBody.Files, canonicalName, canonicalPath)
+	}
+}
+
+func TestRestoreOverwrittenPluginRecordReplacesAtomically(t *testing.T) {
+	authDir := t.TempDir()
+	fileName := "plugin-account.json"
+	diskPath := filepath.Join(authDir, fileName)
+	prevRaw := []byte(`{"type":"zcode","refresh_token":"prev-refresh-token","access_token":"prev-access-token"}`)
+	overwrittenRaw := []byte(`{"type":"zcode","refresh_token":"new-refresh-token","access_token":"new-access-token"}`)
+	if errWrite := os.WriteFile(diskPath, overwrittenRaw, 0o644); errWrite != nil {
+		t.Fatalf("seed overwritten plugin auth file: %v", errWrite)
+	}
+
+	var beforeInfo os.FileInfo
+	var oldFile *os.File
+	if runtime.GOOS != "windows" {
+		var errStatBefore error
+		beforeInfo, errStatBefore = os.Stat(diskPath)
+		if errStatBefore != nil {
+			t.Fatalf("stat before restore: %v", errStatBefore)
+		}
+		var errOpenOld error
+		oldFile, errOpenOld = os.Open(diskPath)
+		if errOpenOld != nil {
+			t.Fatalf("open existing plugin auth file: %v", errOpenOld)
+		}
+		defer func() {
+			if errClose := oldFile.Close(); errClose != nil {
+				t.Errorf("close old file handle: %v", errClose)
+			}
+		}()
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, nil)
+	h.restoreOverwrittenPluginRecord(context.Background(), savedPluginRecordRollback{
+		existedOnDisk: true,
+		prevDiskBytes: prevRaw,
+	}, diskPath)
+
+	afterInfo, errStatAfter := os.Stat(diskPath)
+	if errStatAfter != nil {
+		t.Fatalf("stat after restore: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("restoreOverwrittenPluginRecord() overwrote existing auth file in place instead of atomic rename")
+		}
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("restored auth file mode = %o, want 0600", gotPerm)
+		}
+		oldContent, errReadOld := io.ReadAll(oldFile)
+		if errReadOld != nil {
+			t.Fatalf("read old file handle: %v", errReadOld)
+		}
+		if string(oldContent) != string(overwrittenRaw) {
+			t.Fatalf("existing file handle saw mutated content %q, want original %q", oldContent, overwrittenRaw)
+		}
+	}
+
+	restoredData, errRead := os.ReadFile(diskPath)
+	if errRead != nil {
+		t.Fatalf("read restored auth file: %v", errRead)
+	}
+	if string(restoredData) != string(prevRaw) {
+		t.Fatalf("restored auth file content = %q, want %q", restoredData, prevRaw)
+	}
+
+	entries, errReadDir := os.ReadDir(authDir)
+	if errReadDir != nil {
+		t.Fatalf("read auth dir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Fatalf("unexpected files left in auth dir: %v", entries)
+	}
+}
+
+func TestRestoreOverwrittenPluginRecordPreservesSymlinkAndReplacesTargetAtomically(t *testing.T) {
+	sharedDir := t.TempDir()
+	authDir := t.TempDir()
+	targetName := "shared-plugin-account.json"
+	targetPath := filepath.Join(sharedDir, targetName)
+	linkName := "plugin-account-link.json"
+	linkPath := filepath.Join(authDir, linkName)
+	prevRaw := []byte(`{"type":"zcode","refresh_token":"keep-shared-refresh","access_token":"prev-shared-token"}`)
+	overwrittenRaw := []byte(`{"type":"zcode","refresh_token":"bad-shared-refresh","access_token":"new-shared-token"}`)
+	if errWrite := os.WriteFile(targetPath, overwrittenRaw, 0o644); errWrite != nil {
+		t.Fatalf("seed shared auth target: %v", errWrite)
+	}
+	if errSymlink := os.Symlink(targetPath, linkPath); errSymlink != nil {
+		t.Skipf("symlinks unavailable: %v", errSymlink)
+	}
+
+	var beforeInfo os.FileInfo
+	var oldFile *os.File
+	if runtime.GOOS != "windows" {
+		var errStatBefore error
+		beforeInfo, errStatBefore = os.Stat(targetPath)
+		if errStatBefore != nil {
+			t.Fatalf("stat target before restore: %v", errStatBefore)
+		}
+		var errOpenOld error
+		oldFile, errOpenOld = os.Open(targetPath)
+		if errOpenOld != nil {
+			t.Fatalf("open existing target file: %v", errOpenOld)
+		}
+		defer func() {
+			if errClose := oldFile.Close(); errClose != nil {
+				t.Errorf("close old target handle: %v", errClose)
+			}
+		}()
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, nil)
+	h.restoreOverwrittenPluginRecord(context.Background(), savedPluginRecordRollback{
+		existedOnDisk: true,
+		prevDiskBytes: prevRaw,
+	}, linkPath)
+
+	linkInfo, errLstat := os.Lstat(linkPath)
+	if errLstat != nil {
+		t.Fatalf("lstat link after restore: %v", errLstat)
+	}
+	if linkInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink %q was replaced with non-symlink mode %v", linkPath, linkInfo.Mode())
+	}
+	resolvedAfter, errEval := filepath.EvalSymlinks(linkPath)
+	if errEval != nil {
+		t.Fatalf("eval symlink after restore: %v", errEval)
+	}
+	wantTarget, errWantEval := filepath.EvalSymlinks(targetPath)
+	if errWantEval != nil {
+		t.Fatalf("eval expected target: %v", errWantEval)
+	}
+	if resolvedAfter != wantTarget {
+		t.Fatalf("symlink resolves to %q, want %q", resolvedAfter, wantTarget)
+	}
+
+	afterInfo, errStatAfter := os.Stat(targetPath)
+	if errStatAfter != nil {
+		t.Fatalf("stat target after restore: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("restoreOverwrittenPluginRecord() overwrote symlink target in place instead of atomic rename")
+		}
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("restored target file mode = %o, want 0600", gotPerm)
+		}
+		oldContent, errReadOld := io.ReadAll(oldFile)
+		if errReadOld != nil {
+			t.Fatalf("read old target handle: %v", errReadOld)
+		}
+		if string(oldContent) != string(overwrittenRaw) {
+			t.Fatalf("existing target handle saw mutated content %q, want original %q", oldContent, overwrittenRaw)
+		}
+	}
+
+	restoredData, errRead := os.ReadFile(targetPath)
+	if errRead != nil {
+		t.Fatalf("read restored target file: %v", errRead)
+	}
+	if string(restoredData) != string(prevRaw) {
+		t.Fatalf("restored target file content = %q, want %q", restoredData, prevRaw)
+	}
+
+	sharedEntries, errReadShared := os.ReadDir(sharedDir)
+	if errReadShared != nil {
+		t.Fatalf("read shared dir: %v", errReadShared)
+	}
+	if len(sharedEntries) != 1 || sharedEntries[0].Name() != targetName {
+		t.Fatalf("unexpected files left in shared dir: %v", sharedEntries)
+	}
+	authEntries, errReadAuth := os.ReadDir(authDir)
+	if errReadAuth != nil {
+		t.Fatalf("read auth dir: %v", errReadAuth)
+	}
+	if len(authEntries) != 1 || authEntries[0].Name() != linkName {
+		t.Fatalf("unexpected files left in auth dir: %v", authEntries)
+	}
+}
+
+func TestRestoreOverwrittenPluginRecordRecreatesMissingFileAtomically(t *testing.T) {
+	authDir := t.TempDir()
+	fileName := "missing-plugin-account.json"
+	diskPath := filepath.Join(authDir, fileName)
+	prevRaw := []byte(`{"type":"zcode","refresh_token":"recreated-refresh-token"}`)
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, nil)
+	h.restoreOverwrittenPluginRecord(context.Background(), savedPluginRecordRollback{
+		existedOnDisk: true,
+		prevDiskBytes: prevRaw,
+	}, diskPath)
+
+	afterInfo, errStat := os.Stat(diskPath)
+	if errStat != nil {
+		t.Fatalf("stat recreated auth file: %v", errStat)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("recreated auth file mode = %o, want 0600", gotPerm)
+		}
+	}
+	restoredData, errRead := os.ReadFile(diskPath)
+	if errRead != nil {
+		t.Fatalf("read recreated auth file: %v", errRead)
+	}
+	if string(restoredData) != string(prevRaw) {
+		t.Fatalf("recreated auth file content = %q, want %q", restoredData, prevRaw)
+	}
+	entries, errReadDir := os.ReadDir(authDir)
+	if errReadDir != nil {
+		t.Fatalf("read auth dir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Fatalf("unexpected files left in auth dir: %v", entries)
+	}
+}
+
+func TestRestoreOverwrittenPluginRecordSupportsMaxLengthFilename(t *testing.T) {
+	authDir := t.TempDir()
+	fileName := strings.Repeat("a", 250) + ".json"
+	diskPath := filepath.Join(authDir, fileName)
+	prevRaw := []byte(`{"type":"zcode","refresh_token":"long-name-prev-refresh"}`)
+	overwrittenRaw := []byte(`{"type":"zcode","refresh_token":"long-name-new-refresh"}`)
+	if errWrite := os.WriteFile(diskPath, overwrittenRaw, 0o600); errWrite != nil {
+		t.Skipf("filesystem does not support 255-byte filename: %v", errWrite)
+	}
+
+	var beforeInfo os.FileInfo
+	var oldFile *os.File
+	if runtime.GOOS != "windows" {
+		var errStatBefore error
+		beforeInfo, errStatBefore = os.Stat(diskPath)
+		if errStatBefore != nil {
+			t.Fatalf("stat before restore: %v", errStatBefore)
+		}
+		var errOpenOld error
+		oldFile, errOpenOld = os.Open(diskPath)
+		if errOpenOld != nil {
+			t.Fatalf("open existing long auth file: %v", errOpenOld)
+		}
+		defer func() {
+			if errClose := oldFile.Close(); errClose != nil {
+				t.Errorf("close old file handle: %v", errClose)
+			}
+		}()
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, nil)
+	h.restoreOverwrittenPluginRecord(context.Background(), savedPluginRecordRollback{
+		existedOnDisk: true,
+		prevDiskBytes: prevRaw,
+	}, diskPath)
+
+	afterInfo, errStatAfter := os.Stat(diskPath)
+	if errStatAfter != nil {
+		t.Fatalf("stat after restore: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("restoreOverwrittenPluginRecord() did not atomically replace max-length auth file")
+		}
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("restored long auth file mode = %o, want 0600", gotPerm)
+		}
+		oldContent, errReadOld := io.ReadAll(oldFile)
+		if errReadOld != nil {
+			t.Fatalf("read old file handle: %v", errReadOld)
+		}
+		if string(oldContent) != string(overwrittenRaw) {
+			t.Fatalf("existing file handle saw mutated content %q, want original %q", oldContent, overwrittenRaw)
+		}
+	}
+
+	restoredData, errRead := os.ReadFile(diskPath)
+	if errRead != nil {
+		t.Fatalf("read restored long auth file: %v", errRead)
+	}
+	if string(restoredData) != string(prevRaw) {
+		t.Fatalf("restored long auth file content = %q, want %q", restoredData, prevRaw)
+	}
+
+	entries, errReadDir := os.ReadDir(authDir)
+	if errReadDir != nil {
+		t.Fatalf("read auth dir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Fatalf("unexpected files left in auth dir: %v", entries)
+	}
+}
+
+func TestRestoreOverwrittenPluginRecordRecreatesMissingSymlinkTargetAtomically(t *testing.T) {
+	sharedDir := t.TempDir()
+	authDir := t.TempDir()
+	targetName := "missing-shared-plugin-account.json"
+	targetPath := filepath.Join(sharedDir, targetName)
+	linkName := "dangling-plugin-account-link.json"
+	linkPath := filepath.Join(authDir, linkName)
+	prevRaw := []byte(`{"type":"zcode","refresh_token":"restored-dangling-target-refresh"}`)
+
+	if errSymlink := os.Symlink(targetPath, linkPath); errSymlink != nil {
+		t.Skipf("symlinks unavailable: %v", errSymlink)
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, nil)
+	h.restoreOverwrittenPluginRecord(context.Background(), savedPluginRecordRollback{
+		existedOnDisk: true,
+		prevDiskBytes: prevRaw,
+	}, linkPath)
+
+	linkInfo, errLstat := os.Lstat(linkPath)
+	if errLstat != nil {
+		t.Fatalf("lstat link after restore: %v", errLstat)
+	}
+	if linkInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink %q was replaced with non-symlink mode %v", linkPath, linkInfo.Mode())
+	}
+	resolvedAfter, errEval := filepath.EvalSymlinks(linkPath)
+	if errEval != nil {
+		t.Fatalf("eval symlink after restore: %v", errEval)
+	}
+	wantTarget, errWantEval := filepath.EvalSymlinks(targetPath)
+	if errWantEval != nil {
+		t.Fatalf("eval expected target: %v", errWantEval)
+	}
+	if resolvedAfter != wantTarget {
+		t.Fatalf("symlink resolves to %q, want %q", resolvedAfter, wantTarget)
+	}
+
+	afterInfo, errStatAfter := os.Stat(targetPath)
+	if errStatAfter != nil {
+		t.Fatalf("stat recreated target after restore: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("recreated target file mode = %o, want 0600", gotPerm)
+		}
+	}
+	restoredData, errRead := os.ReadFile(targetPath)
+	if errRead != nil {
+		t.Fatalf("read recreated target file: %v", errRead)
+	}
+	if string(restoredData) != string(prevRaw) {
+		t.Fatalf("recreated target file content = %q, want %q", restoredData, prevRaw)
+	}
+
+	sharedEntries, errReadShared := os.ReadDir(sharedDir)
+	if errReadShared != nil {
+		t.Fatalf("read shared dir: %v", errReadShared)
+	}
+	if len(sharedEntries) != 1 || sharedEntries[0].Name() != targetName {
+		t.Fatalf("unexpected files left in shared dir: %v", sharedEntries)
+	}
+	authEntries, errReadAuth := os.ReadDir(authDir)
+	if errReadAuth != nil {
+		t.Fatalf("read auth dir: %v", errReadAuth)
+	}
+	if len(authEntries) != 1 || authEntries[0].Name() != linkName {
+		t.Fatalf("unexpected files left in auth dir: %v", authEntries)
+	}
+}
+
+func TestRestoreOverwrittenPluginRecordRecreatesMissingSymlinkTargetAcrossDirSymlinkDotDot(t *testing.T) {
+	sharedDir := t.TempDir()
+	sharedSubDir := filepath.Join(sharedDir, "sub")
+	if errMkdir := os.MkdirAll(sharedSubDir, 0o700); errMkdir != nil {
+		t.Fatalf("mkdir shared sub dir: %v", errMkdir)
+	}
+	authDir := t.TempDir()
+	aliasName := "alias"
+	aliasPath := filepath.Join(authDir, aliasName)
+	if errSymlink := os.Symlink(sharedSubDir, aliasPath); errSymlink != nil {
+		t.Skipf("symlinks unavailable: %v", errSymlink)
+	}
+	linkName := "account.json"
+	linkPath := filepath.Join(authDir, linkName)
+	sep := string(os.PathSeparator)
+	rawLinkTarget := aliasName + sep + ".." + sep + "token.json"
+	if errSymlink := os.Symlink(rawLinkTarget, linkPath); errSymlink != nil {
+		t.Skipf("symlinks unavailable: %v", errSymlink)
+	}
+
+	expectedTarget := filepath.Join(sharedDir, "token.json")
+	wrongLexicalPath := filepath.Join(authDir, "token.json")
+	prevRaw := []byte(`{"type":"zcode","refresh_token":"restored-across-dir-symlink-dotdot"}`)
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, nil)
+	h.restoreOverwrittenPluginRecord(context.Background(), savedPluginRecordRollback{
+		existedOnDisk: true,
+		prevDiskBytes: prevRaw,
+	}, linkPath)
+
+	if _, errWrong := os.Lstat(wrongLexicalPath); !os.IsNotExist(errWrong) {
+		t.Fatalf("unexpected file created at lexical path %q (err=%v)", wrongLexicalPath, errWrong)
+	}
+	linkInfo, errLstat := os.Lstat(linkPath)
+	if errLstat != nil {
+		t.Fatalf("lstat link after restore: %v", errLstat)
+	}
+	if linkInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink %q was replaced with non-symlink mode %v", linkPath, linkInfo.Mode())
+	}
+	resolvedAfter, errEval := filepath.EvalSymlinks(linkPath)
+	if errEval != nil {
+		t.Fatalf("eval symlink after restore: %v", errEval)
+	}
+	wantTarget, errWantEval := filepath.EvalSymlinks(expectedTarget)
+	if errWantEval != nil {
+		t.Fatalf("eval expected target: %v", errWantEval)
+	}
+	if resolvedAfter != wantTarget {
+		t.Fatalf("symlink resolves to %q, want %q", resolvedAfter, wantTarget)
+	}
+
+	afterInfo, errStatAfter := os.Stat(expectedTarget)
+	if errStatAfter != nil {
+		t.Fatalf("stat recreated target after restore: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("recreated target file mode = %o, want 0600", gotPerm)
+		}
+	}
+	restoredData, errRead := os.ReadFile(expectedTarget)
+	if errRead != nil {
+		t.Fatalf("read recreated target file: %v", errRead)
+	}
+	if string(restoredData) != string(prevRaw) {
+		t.Fatalf("recreated target file content = %q, want %q", restoredData, prevRaw)
+	}
+
+	sharedEntries, errReadShared := os.ReadDir(sharedDir)
+	if errReadShared != nil {
+		t.Fatalf("read shared dir: %v", errReadShared)
+	}
+	if len(sharedEntries) != 2 {
+		t.Fatalf("unexpected files left in shared dir: %v", sharedEntries)
+	}
+	authEntries, errReadAuth := os.ReadDir(authDir)
+	if errReadAuth != nil {
+		t.Fatalf("read auth dir: %v", errReadAuth)
+	}
+	if len(authEntries) != 2 {
+		t.Fatalf("unexpected files left in auth dir: %v", authEntries)
 	}
 }

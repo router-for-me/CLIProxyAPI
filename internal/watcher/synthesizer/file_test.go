@@ -2,7 +2,6 @@ package synthesizer
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -914,6 +914,42 @@ func TestFileSynthesizer_Synthesize_OAuthModelAliases(t *testing.T) {
 	want := `[{"name":"gpt-5.3-codex-spark","alias":"gpt-5.5"},{"name":"gpt-5.3-codex-spark","alias":"gpt-5.4","fork":true}]`
 	if got != want {
 		t.Fatalf("expected model_aliases %q, got %q", want, got)
+	}
+}
+
+func TestSynthesizeAuthFileKeepsPluginModelAliasesWithoutFileRules(t *testing.T) {
+	authDir := t.TempDir()
+	const pluginAliasJSON = `[{"name":"plugin-upstream","alias":"plugin-public"}]`
+	ctx := &SynthesisContext{
+		Config:  &config.Config{},
+		AuthDir: authDir,
+		Now:     time.Date(2026, time.October, 10, 12, 0, 0, 0, time.UTC),
+		PluginAuthParser: multiAuthParserFunc(func(context.Context, pluginapi.AuthParseRequest) ([]*coreauth.Auth, bool, error) {
+			return []*coreauth.Auth{{ID: "plugin.json", Provider: "acme", Attributes: map[string]string{
+				"model_aliases": pluginAliasJSON,
+			}}}, true, nil
+		}),
+	}
+	path := filepath.Join(authDir, "plugin.json")
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: `{"type":"acme"}`, want: pluginAliasJSON},
+		{raw: `{"type":"acme","model_aliases":[]}`, want: pluginAliasJSON},
+		{raw: `{"type":"acme","model_aliases":[{"name":"file-upstream","alias":"file-public","fork":true}]}`, want: `[{"name":"file-upstream","alias":"file-public","fork":true}]`},
+	} {
+		auths := mustSynthesizeAuthFile(t, ctx, path, tc.raw)
+		if len(auths) != 1 {
+			t.Fatalf("%s: len(auths) = %d, want 1", tc.raw, len(auths))
+		}
+		if got := auths[0].Attributes["model_aliases"]; got != tc.want {
+			t.Fatalf("%s: model_aliases = %q, want %q", tc.raw, got, tc.want)
+		}
+		if gotDefault := auths[0].Attributes["plugin_model_aliases"]; gotDefault != pluginAliasJSON {
+			t.Fatalf("%s: plugin_model_aliases = %q, want %q", tc.raw, gotDefault, pluginAliasJSON)
+		}
 	}
 }
 

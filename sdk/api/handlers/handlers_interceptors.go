@@ -1,17 +1,18 @@
 package handlers
 
 import (
-	"encoding/json"
 	"maps"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/net/context"
@@ -108,6 +109,46 @@ func webSocketResponseObserversEnabled(host PluginInterceptorHost) bool {
 	return true
 }
 
+type compactionProviderHost interface {
+	Compact(context.Context, pluginapi.CompactionRequest) (pluginapi.CompactionResponse, bool)
+	SealCompaction(context.Context, pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, bool)
+	ExpandCompaction(context.Context, pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, bool)
+}
+
+type compactionProviderSkipHost interface {
+	CompactExcept(context.Context, pluginapi.CompactionRequest, string) (pluginapi.CompactionResponse, bool)
+	SealCompactionExcept(context.Context, pluginapi.CompactionSealRequest, string) (pluginapi.CompactionSealResponse, bool)
+	ExpandCompactionExcept(context.Context, pluginapi.CompactionExpandRequest, string) (pluginapi.CompactionExpandResponse, bool)
+}
+
+type compactionProviderDetector interface {
+	HasCompactionProviders() bool
+}
+
+type compactionProviderSkipDetector interface {
+	HasCompactionProvidersExcept(string) bool
+}
+
+func compactionProvidersEnabled(host PluginInterceptorHost, skipPluginID string) bool {
+	if host == nil {
+		return false
+	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID != "" {
+		if _, okSkip := host.(compactionProviderSkipHost); !okSkip {
+			return false
+		}
+		if detector, ok := host.(compactionProviderSkipDetector); ok {
+			return detector.HasCompactionProvidersExcept(skipPluginID)
+		}
+	}
+	if detector, ok := host.(compactionProviderDetector); ok {
+		return detector.HasCompactionProviders()
+	}
+	_, ok := host.(compactionProviderHost)
+	return ok
+}
+
 type requestLifecycleTracker struct {
 	once         sync.Once
 	ctx          context.Context
@@ -117,8 +158,29 @@ type requestLifecycleTracker struct {
 }
 
 func (h *BaseAPIHandler) newRequestLifecycleTracker(ctx context.Context, sourceFormat, model, requestedModel string, stream bool, metadata map[string]any, skipPluginID string) *requestLifecycleTracker {
-	requestID := uuid.NewString()
+	var requestID string
+	if metadata != nil {
+		if existing, _ := metadata[coreexecutor.RequestIDMetadataKey].(string); strings.TrimSpace(existing) != "" {
+			requestID = strings.TrimSpace(existing)
+		}
+	}
+	if requestID == "" {
+		requestID = coreauth.ContinuitySessionRequestID(ctx)
+	}
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
 	traceID := logging.GetRequestID(ctx)
+	if metadata != nil {
+		if existing, _ := metadata[coreexecutor.RequestIDMetadataKey].(string); strings.TrimSpace(existing) == "" {
+			metadata[coreexecutor.RequestIDMetadataKey] = requestID
+		}
+		if traceID != "" {
+			if existing, _ := metadata[coreexecutor.TraceIDMetadataKey].(string); strings.TrimSpace(existing) == "" {
+				metadata[coreexecutor.TraceIDMetadataKey] = traceID
+			}
+		}
+	}
 	return &requestLifecycleTracker{
 		ctx:          ctx,
 		host:         h.interceptorHost(),
@@ -567,7 +629,7 @@ func (h *BaseAPIHandler) requestAfterAuthInterceptor(capture *requestAfterAuthCa
 	}
 	return func(ctx context.Context, req coreexecutor.RequestAfterAuthInterceptRequest) coreexecutor.RequestAfterAuthInterceptResponse {
 		resp := h.applyRequestInterceptorsAfterAuth(ctx, req, requestID, skipPluginID)
-		if capture != nil {
+		if capture != nil && !resp.Terminate {
 			capture.record(req, resp)
 		}
 		return resp
@@ -615,6 +677,167 @@ func (h *BaseAPIHandler) webSocketResponseObserver(requestID, skipPluginID strin
 	}
 }
 
+func (h *BaseAPIHandler) compactionHooks(requestID, requestedModel, skipPluginID string) *coreexecutor.CompactionHooks {
+	host := h.interceptorHost()
+	if !compactionProvidersEnabled(host, skipPluginID) {
+		return nil
+	}
+	providerHost, ok := host.(compactionProviderHost)
+	if !ok || providerHost == nil {
+		return nil
+	}
+	skipHost, _ := host.(compactionProviderSkipHost)
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID != "" && skipHost == nil {
+		return nil
+	}
+	return &coreexecutor.CompactionHooks{
+		Compact: func(ctx context.Context, req coreexecutor.CompactionHookRequest) coreexecutor.CompactionHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionRequest{
+				RequestID:            requestID,
+				TraceID:              logging.GetRequestID(ctx),
+				Provider:             req.Provider,
+				Model:                req.Model,
+				BaseModel:            req.BaseModel,
+				RequestedModel:       reqModel,
+				SourceFormat:         req.SourceFormat,
+				Alt:                  req.Alt,
+				Stream:               req.Stream,
+				Headers:              cloneHeader(req.Headers),
+				Body:                 cloneBytes(req.Body),
+				DefaultSummaryPrompt: req.DefaultSummaryPrompt,
+				CallerScope:          callerScopeFromMetadata(req.Metadata),
+				Metadata:             req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			callCtx, nestedTracker, candidateResult := withCompactionNestedExecutionTracking(hookCtx)
+			var (
+				resp pluginapi.CompactionResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.CompactExcept(callCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.Compact(callCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionHookResponse{}
+			}
+			out := coreexecutor.CompactionHookResponse{
+				Handled:          true,
+				SummaryPrompt:    resp.SummaryPrompt,
+				SummaryBody:      cloneBytes(resp.SummaryBody),
+				Summary:          resp.Summary,
+				EncryptedContent: resp.EncryptedContent,
+				ItemID:           resp.ItemID,
+				ResponseID:       resp.ResponseID,
+				Headers:          cloneHeader(resp.Headers),
+				Reject:           resp.Reject,
+				RejectStatusCode: resp.RejectStatusCode,
+				RejectMessage:    resp.RejectMessage,
+				NestedExecution:  candidateResult.nestedExecution(nestedTracker),
+			}
+			if resp.Usage != nil {
+				out.Usage = &coreexecutor.CompactionUsage{
+					InputTokens:     resp.Usage.InputTokens,
+					OutputTokens:    resp.Usage.OutputTokens,
+					TotalTokens:     resp.Usage.TotalTokens,
+					CachedTokens:    resp.Usage.CachedTokens,
+					ReasoningTokens: resp.Usage.ReasoningTokens,
+				}
+			}
+			return out
+		},
+		Seal: func(ctx context.Context, req coreexecutor.CompactionSealHookRequest) coreexecutor.CompactionSealHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionSealRequest{
+				RequestID:      requestID,
+				TraceID:        logging.GetRequestID(ctx),
+				Provider:       req.Provider,
+				Model:          req.Model,
+				BaseModel:      req.BaseModel,
+				RequestedModel: reqModel,
+				Summary:        req.Summary,
+				CallerScope:    callerScopeFromMetadata(req.Metadata),
+				Metadata:       req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			var (
+				resp pluginapi.CompactionSealResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.SealCompactionExcept(hookCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.SealCompaction(hookCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionSealHookResponse{}
+			}
+			return coreexecutor.CompactionSealHookResponse{
+				Handled:          true,
+				EncryptedContent: resp.EncryptedContent,
+				ItemID:           resp.ItemID,
+				ResponseID:       resp.ResponseID,
+			}
+		},
+		Expand: func(ctx context.Context, req coreexecutor.CompactionExpandHookRequest) coreexecutor.CompactionExpandHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionExpandRequest{
+				RequestID:        requestID,
+				TraceID:          logging.GetRequestID(ctx),
+				Provider:         req.Provider,
+				Model:            req.Model,
+				BaseModel:        req.BaseModel,
+				RequestedModel:   reqModel,
+				ItemID:           req.ItemID,
+				EncryptedContent: req.EncryptedContent,
+				RawItem:          cloneBytes(req.RawItem),
+				CallerScope:      callerScopeFromMetadata(req.Metadata),
+				Metadata:         req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			var (
+				resp pluginapi.CompactionExpandResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.ExpandCompactionExcept(hookCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.ExpandCompaction(hookCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionExpandHookResponse{}
+			}
+			var items [][]byte
+			if len(resp.ReplacementItems) > 0 {
+				items = make([][]byte, 0, len(resp.ReplacementItems))
+				for _, raw := range resp.ReplacementItems {
+					items = append(items, cloneBytes(raw))
+				}
+			}
+			return coreexecutor.CompactionExpandHookResponse{
+				Handled:          true,
+				Summary:          resp.Summary,
+				ReplacementItems: items,
+				Reject:           resp.Reject,
+				RejectStatusCode: resp.RejectStatusCode,
+				RejectMessage:    resp.RejectMessage,
+			}
+		},
+	}
+}
+
 func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(ctx context.Context, req coreexecutor.RequestAfterAuthInterceptRequest, requestID, skipPluginID string) coreexecutor.RequestAfterAuthInterceptResponse {
 	host := h.interceptorHost()
 	if !requestInterceptorsEnabled(host) {
@@ -639,18 +862,20 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(ctx context.Context, 
 		Body:            resp.Body,
 		ClearHeaders:    resp.ClearHeaders,
 		Terminate:       resp.Terminate,
+		TerminateScope:  resp.TerminateScope,
 		StatusCode:      normalizedTerminationStatus(resp.StatusCode),
 		ResponseHeaders: resp.ResponseHeaders,
 		ResponseBody:    resp.ResponseBody,
 	}
 }
 
-func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, requestID, handlerType, normalizedModel, requestedModel string, opts coreexecutor.Options, rawResponseHeaders, responseHeaders http.Header, originalRequest, requestBody, body []byte, statusCode int, skipPluginID string, passthrough bool) ([]byte, http.Header) {
+func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, kind, requestID, handlerType, normalizedModel, requestedModel string, opts coreexecutor.Options, rawResponseHeaders, responseHeaders http.Header, originalRequest, requestBody, body []byte, statusCode int, skipPluginID string, passthrough bool) ([]byte, http.Header) {
 	host := h.interceptorHost()
 	if host == nil {
 		return body, responseHeaders
 	}
 	resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
+		Kind:            kind,
 		RequestID:       requestID,
 		SourceFormat:    handlerType,
 		Model:           normalizedModel,
@@ -673,6 +898,48 @@ func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, requestI
 
 // ModelDetailIDContextKey requests selection from the final, plugin-filtered catalog.
 const ModelDetailIDContextKey = "cliproxy.model_detail_id"
+
+// Metadata keys carrying downstream caller identity to model-directory interceptors.
+const (
+	modelListAccessProviderMetadataKey = "access_provider"
+	modelListFrontendAuthMetadataKey   = "frontend_auth_metadata"
+)
+
+// modelListInterceptorMetadata assembles the caller identity metadata forwarded to model-list
+// response interceptors and lifecycle events, mirroring the metadata built for execution paths.
+func modelListInterceptorMetadata(c *gin.Context) map[string]any {
+	if c == nil {
+		return nil
+	}
+	var meta map[string]any
+	setMeta := func(key string, value any) {
+		if meta == nil {
+			meta = make(map[string]any)
+		}
+		meta[key] = value
+	}
+	if callerScope := requestCallerScope(c); callerScope != "" {
+		setMeta(coreexecutor.CallerScopeMetadataKey, callerScope)
+	}
+	if provider, ok := c.Get("accessProvider"); ok {
+		if providerName, isString := provider.(string); isString && strings.TrimSpace(providerName) != "" {
+			setMeta(modelListAccessProviderMetadataKey, strings.TrimSpace(providerName))
+		}
+	}
+	if rawMetadata, ok := c.Get("accessMetadata"); ok {
+		switch authMetadata := rawMetadata.(type) {
+		case map[string]string:
+			if len(authMetadata) > 0 {
+				setMeta(modelListFrontendAuthMetadataKey, maps.Clone(authMetadata))
+			}
+		case map[string]any:
+			if len(authMetadata) > 0 {
+				setMeta(modelListFrontendAuthMetadataKey, maps.Clone(authMetadata))
+			}
+		}
+	}
+	return meta
+}
 
 // WriteModelListResponse serializes the model-list payload, applies plugin response interceptors
 // if a plugin host is configured, and writes the resulting headers and body to the Gin context.
@@ -708,8 +975,10 @@ func (h *BaseAPIHandler) WriteModelListResponse(c *gin.Context, sourceFormat str
 				ctx = reqCtx
 			}
 		}
-		lifecycle = h.newRequestLifecycleTracker(ctx, sourceFormat, "", "", false, nil, "")
+		metadata := modelListInterceptorMetadata(c)
+		lifecycle = h.newRequestLifecycleTracker(ctx, sourceFormat, "", "", false, metadata, "")
 		resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
+			Kind:            pluginapi.ResponseInterceptKindModelList,
 			RequestID:       lifecycle.requestID(),
 			SourceFormat:    sourceFormat,
 			Model:           "",
@@ -721,7 +990,7 @@ func (h *BaseAPIHandler) WriteModelListResponse(c *gin.Context, sourceFormat str
 			RequestBody:     nil,
 			Body:            cloneBytes(body),
 			StatusCode:      http.StatusOK,
-			Metadata:        nil,
+			Metadata:        metadata,
 		}, "")
 		if len(resp.Body) > 0 {
 			body = cloneBytes(resp.Body)

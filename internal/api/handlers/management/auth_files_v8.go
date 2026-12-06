@@ -2,7 +2,6 @@ package management
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -408,7 +408,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "codex":
 		h.RequestCodexToken(c)
 	case "antigravity":
-		h.RequestAntigravityToken(c)
+		h.requestAntigravityToken(c, true)
 	case "kimi":
 		h.RequestKimiToken(c)
 	case "kimi-ai":
@@ -417,6 +417,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestXAIToken(c)
 	case "devin":
 		h.RequestDevinToken(c)
+	case "copilot":
+		h.requestCopilotToken(c)
 	case "meta":
 		h.RequestMetaToken(c)
 	default:

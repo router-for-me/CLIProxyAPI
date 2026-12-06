@@ -2,12 +2,12 @@ package redisqueue
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -980,5 +980,66 @@ func TestUsageQueuePluginPublishesAnthropicStructuredUsageDetails(t *testing.T) 
 		if _, ok := payload["tool_usage_details"]; !ok {
 			t.Fatal("expected tool_usage_details in payload")
 		}
+	})
+}
+
+func TestUsageQueuePluginSerializesMeasurementsAndOmitsWhenEmpty(t *testing.T) {
+	withEnabledQueue(t, func() {
+		plugin := &usageQueuePlugin{}
+		plugin.HandleUsage(context.Background(), coreusage.Record{
+			Provider: "workbuddy",
+			Model:    "wb-model",
+			Detail: coreusage.Detail{
+				InputTokens:  5,
+				OutputTokens: 3,
+				TotalTokens:  8,
+				Measurements: coreusage.MeasurementsPtr([]coreusage.Measurement{
+					{Name: "workbuddy.credits", Value: coreusage.Float64Ptr(0.01), Unit: "credits"},
+					{Name: "workbuddy.zero_check", Value: coreusage.Float64Ptr(0)},
+				}),
+			},
+		})
+
+		payload := popSinglePayload(t)
+		tokens := requireTokensPayload(t, payload)
+		requireIntField(t, tokens, "input_tokens", 5)
+		requireIntField(t, tokens, "output_tokens", 3)
+		requireIntField(t, tokens, "total_tokens", 8)
+		requireTokenBreakdown(t, payload, coreusage.TokenAccountingQualityUnclassified, 8)
+		rawField, ok := payload["measurements"]
+		if !ok {
+			t.Fatal("expected measurements field in queued payload")
+		}
+		var rawMeasurements []map[string]any
+		if errUnmarshal := json.Unmarshal(rawField, &rawMeasurements); errUnmarshal != nil {
+			t.Fatalf("unmarshal measurements: %v", errUnmarshal)
+		}
+		if len(rawMeasurements) != 2 {
+			t.Fatalf("measurements len = %d, want 2: %#v", len(rawMeasurements), rawMeasurements)
+		}
+		first := rawMeasurements[0]
+		if first["name"] != "workbuddy.credits" || first["value"] != 0.01 || first["unit"] != "credits" {
+			t.Fatalf("measurements[0] = %#v, want workbuddy.credits=0.01 credits", first)
+		}
+		second := rawMeasurements[1]
+		if second["name"] != "workbuddy.zero_check" || second["value"] != float64(0) {
+			t.Fatalf("measurements[1] = %#v, want workbuddy.zero_check=0", second)
+		}
+		if _, hasUnit := second["unit"]; hasUnit {
+			t.Fatalf("measurements[1] unexpectedly included empty unit: %#v", second)
+		}
+
+		// When no measurements are present, omit the field completely.
+		plugin.HandleUsage(context.Background(), coreusage.Record{
+			Provider: "openai",
+			Model:    "gpt-5.4",
+			Detail: coreusage.Detail{
+				InputTokens:  1,
+				OutputTokens: 2,
+				TotalTokens:  3,
+			},
+		})
+		emptyPayload := popSinglePayload(t)
+		requireMissingField(t, emptyPayload, "measurements")
 	})
 }

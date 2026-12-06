@@ -55,3 +55,28 @@ func TestBoundedLRUCreatesOneValuePerKeyConcurrently(t *testing.T) {
 		t.Fatalf("create calls = %d, want 1", got)
 	}
 }
+
+func TestBoundedLRUPeekDoesNotAffectEvictionOrder(t *testing.T) {
+	var evicted []string
+	cache := NewBoundedLRU[string, string](2, func(key, value string) {
+		evicted = append(evicted, key+"="+value)
+	})
+
+	cache.GetOrAdd("a", func() string { return "A" })
+	cache.GetOrAdd("b", func() string { return "B" })
+	if got, found := cache.Peek("a"); !found || got != "A" {
+		t.Fatalf("Peek(a) = %q/%t, want A/true", got, found)
+	}
+	// Inserting "c" must still evict "a" because Peek must not promote "a".
+	cache.GetOrAdd("c", func() string { return "C" })
+
+	if _, found := cache.Peek("a"); found {
+		t.Fatal("least recently used entry a was promoted by Peek instead of evicted")
+	}
+	if got, found := cache.Peek("b"); !found || got != "B" {
+		t.Fatalf("Peek(b) = %q/%t, want B/true", got, found)
+	}
+	if len(evicted) != 1 || evicted[0] != "a=A" {
+		t.Fatalf("evicted = %v, want [a=A]", evicted)
+	}
+}

@@ -1,11 +1,12 @@
 package interactions
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -27,14 +28,23 @@ func convertInteractionsRequestToAntigravity(modelName string, inputRawJSON []by
 	}
 	copyInteractionsSystemToAntigravityDoc(outDoc, root)
 	copyInteractionsGenerationConfigToAntigravityDoc(outDoc, root)
+	isClaude := util.IsClaudeModel(modelName)
 	contentItems := translatorcommon.NewRawArrayItems(root.Get("input.#").Int())
-	errInput := appendInteractionsInputToAntigravity(&contentItems, root.Get("input"))
+	errInput := appendInteractionsInputToAntigravity(&contentItems, root.Get("input"), isClaude)
+	contentItems = translatorcommon.MergeAdjacentGeminiUserContents(contentItems)
 	translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", contentItems)
+	if errMedia := antigravitygemini.ValidateAntigravityGeminiMedia(outDoc.Get("request")); errMedia != nil {
+		return outDoc.Bytes(), errMedia
+	}
 	copyInteractionsToolsToAntigravityDoc(outDoc, root, functionNameMap)
 	if outDoc.Get("request.toolConfig.functionCallingConfig.mode").String() == "NONE" {
 		_ = outDoc.Delete("request.tools")
 	}
+	if isClaude {
+		antigravitygemini.SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName, outDoc)
+	}
 	attachDefaultAntigravitySafetySettingsDoc(outDoc)
+	antigravitygemini.NormalizeAntigravityRequestDoc(outDoc)
 	out := rewriteInteractionsFunctionNames(outDoc.Bytes(), functionNameMap)
 	return out, errInput
 }
@@ -154,17 +164,55 @@ func rewriteInteractionsFunctionNames(out []byte, functionNameMap map[string]str
 
 func copyInteractionsSystemToAntigravityDoc(outDoc *ojson.Doc, root ojson.Result) {
 	sys := root.Get("system_instruction")
-	if !sys.Exists() {
+	if !sys.Exists() || sys.Type == ojson.Null {
 		return
 	}
 	if sys.Type == ojson.String {
-		instr, _ := ojson.SetBytes([]byte(`{"parts":[{"text":""}]}`), "parts.0.text", sys.String())
-		_ = outDoc.SetRawBytes("request.systemInstruction", instr)
+		instrDoc := ojson.NewDocString(`{"parts":[{"text":""}]}`)
+		_ = instrDoc.Set("parts.0.text", sys.String())
+		_ = outDoc.SetRawBytes("request.systemInstruction", instrDoc.Bytes())
+		return
+	}
+	if sys.IsArray() {
+		var partItems [][]byte
+		sys.ForEach(func(_, item ojson.Result) bool {
+			switch {
+			case item.Type == ojson.String:
+				if item.String() != "" {
+					partItems = append(partItems, antigravityTextPartJSON(item.String(), false))
+				}
+			case item.IsObject():
+				itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+				if itemType != "" && itemType != "text" {
+					return true
+				}
+				if text := item.Get("text"); text.Exists() && text.Type == ojson.String && text.String() != "" {
+					partItems = append(partItems, antigravityTextPartJSON(text.String(), false))
+				}
+			}
+			return true
+		})
+		if len(partItems) == 0 {
+			return
+		}
+		instrDoc := ojson.NewDocString(`{"parts":[]}`)
+		_ = instrDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(partItems))
+		_ = outDoc.SetRawBytes("request.systemInstruction", instrDoc.Bytes())
+		return
+	}
+	if !sys.IsObject() {
 		return
 	}
 	if text := sys.Get("text"); text.Exists() && !sys.Get("parts").Exists() {
-		instr, _ := ojson.SetBytes([]byte(`{"parts":[{"text":""}]}`), "parts.0.text", text.String())
-		_ = outDoc.SetRawBytes("request.systemInstruction", instr)
+		if text.Type != ojson.String {
+			return
+		}
+		instrDoc := ojson.NewDocString(`{"parts":[{"text":""}]}`)
+		_ = instrDoc.Set("parts.0.text", text.String())
+		_ = outDoc.SetRawBytes("request.systemInstruction", instrDoc.Bytes())
+		return
+	}
+	if parts := sys.Get("parts"); !parts.Exists() || !parts.IsArray() || len(parts.Array()) == 0 {
 		return
 	}
 	_ = outDoc.SetRaw("request.systemInstruction", sys.Raw)
@@ -208,20 +256,27 @@ func normalizeInteractionsGenerationConfigForAntigravityDoc(outDoc *ojson.Doc) {
 
 func copyInteractionsReasoningToAntigravityDoc(outDoc *ojson.Doc, root ojson.Result) {
 	reasoning := root.Get("reasoning")
-	if !reasoning.Exists() {
+	if !reasoning.Exists() || !reasoning.IsObject() {
 		return
 	}
-	effort := strings.ToLower(strings.TrimSpace(reasoning.Get("effort").String()))
+	effort := ""
+	if effortRes := reasoning.Get("effort"); effortRes.Exists() && effortRes.Type == ojson.String {
+		effort = strings.ToLower(strings.TrimSpace(effortRes.String()))
+	}
 	if effort == "" {
-		effort = strings.ToLower(strings.TrimSpace(reasoning.Get("thinking_level").String()))
+		if levelRes := reasoning.Get("thinking_level"); levelRes.Exists() && levelRes.Type == ojson.String {
+			effort = strings.ToLower(strings.TrimSpace(levelRes.String()))
+		}
 	}
 	if effort != "" {
 		// Thinking amount and summary visibility are independent. This OpenAI-style
 		// compatibility alias controls only the amount; includeThoughts is written
 		// below only for an explicit Interactions summary selector.
 		if effort == "auto" {
+			_ = outDoc.Delete("request.generationConfig.thinkingConfig.thinkingLevel")
 			_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingBudget", -1)
 		} else {
+			_ = outDoc.Delete("request.generationConfig.thinkingConfig.thinkingBudget")
 			_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", effort)
 		}
 	}
@@ -313,6 +368,7 @@ type antigravityInteractionsInputContext struct {
 	inModelTurn      bool
 	lastStepType     string
 	pendingSignature string
+	isClaude         bool
 	// run follows the consecutive user content so that an attachment Antigravity
 	// cannot carry is refused only when its whole user turn is left with nothing to send.
 	run translatorcommon.UserRun
@@ -340,12 +396,13 @@ func (ctx *antigravityInteractionsInputContext) appendText(role, text string) {
 	}
 }
 
-func appendInteractionsInputToAntigravity(items *[][]byte, input ojson.Result) error {
+func appendInteractionsInputToAntigravity(items *[][]byte, input ojson.Result, isClaude bool) error {
 	if !input.Exists() {
 		return nil
 	}
 	ctx := &antigravityInteractionsInputContext{
-		items: *items,
+		items:    *items,
+		isClaude: isClaude,
 	}
 	if input.Type == ojson.String {
 		appendAntigravityTextContent(&ctx.items, "user", input.String())
@@ -458,24 +515,38 @@ func appendInteractionsStepToAntigravity(ctx *antigravityInteractionsInputContex
 		ctx.lastStepType = "model_output"
 	case "thought":
 		ctx.run.End()
-		if sig := firstNonEmptyString(step.Get("signature").String(), step.Get("thought_signature").String(), step.Get("thoughtSignature").String()); sig != "" {
-			if ctx.pendingSignature != "" && ctx.pendingSignature != sig {
-				carrier := antigravityTextPartJSON("", false)
-				carrier, _ = ojson.SetBytes(carrier, "thoughtSignature", ctx.pendingSignature)
-				if ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
-					ctx.items[len(ctx.items)-1] = appendGeminiContentPart(ctx.items[len(ctx.items)-1], carrier)
-				} else {
-					ctx.items = append(ctx.items, antigravityContent("model", [][]byte{carrier}))
-				}
-			}
-			ctx.pendingSignature = sig
-		}
+		sig := firstNonEmptyString(step.Get("signature").String(), step.Get("thought_signature").String(), step.Get("thoughtSignature").String())
 		partItems := extractInteractionsThoughtPartsToAntigravity(step)
-		if len(partItems) > 0 {
-			if ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
-				ctx.items[len(ctx.items)-1] = appendGeminiContentParts(ctx.items[len(ctx.items)-1], partItems)
-			} else {
-				ctx.items = append(ctx.items, antigravityContent("model", partItems))
+		if ctx.isClaude {
+			if len(partItems) > 0 {
+				partItems = normalizeAntigravityClaudeThoughtParts(partItems, sig)
+				if ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
+					ctx.items[len(ctx.items)-1] = appendGeminiContentParts(ctx.items[len(ctx.items)-1], partItems)
+				} else {
+					ctx.items = append(ctx.items, antigravityContent("model", partItems))
+				}
+			} else if sig != "" && ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
+				ctx.items[len(ctx.items)-1] = attachAntigravityClaudeThoughtSignatureToLastPart(ctx.items[len(ctx.items)-1], sig)
+			}
+		} else {
+			if sig != "" {
+				if ctx.pendingSignature != "" && ctx.pendingSignature != sig {
+					carrier := antigravityTextPartJSON("", false)
+					carrier, _ = ojson.SetBytes(carrier, "thoughtSignature", ctx.pendingSignature)
+					if ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
+						ctx.items[len(ctx.items)-1] = appendGeminiContentPart(ctx.items[len(ctx.items)-1], carrier)
+					} else {
+						ctx.items = append(ctx.items, antigravityContent("model", [][]byte{carrier}))
+					}
+				}
+				ctx.pendingSignature = sig
+			}
+			if len(partItems) > 0 {
+				if ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
+					ctx.items[len(ctx.items)-1] = appendGeminiContentParts(ctx.items[len(ctx.items)-1], partItems)
+				} else {
+					ctx.items = append(ctx.items, antigravityContent("model", partItems))
+				}
 			}
 		}
 		ctx.inModelTurn = true
@@ -501,7 +572,7 @@ func appendInteractionsStepToAntigravity(ctx *antigravityInteractionsInputContex
 				}
 			}
 		}
-		if sig != "" {
+		if sig != "" && !ctx.isClaude {
 			part, _ = ojson.SetBytes(part, "thoughtSignature", sig)
 		}
 		if ctx.inModelTurn && len(ctx.items) > 0 && ojson.GetBytesNoCopy(ctx.items[len(ctx.items)-1], "role").String() == "model" {
@@ -550,6 +621,74 @@ func appendInteractionsStepToAntigravity(ctx *antigravityInteractionsInputContex
 		}
 		ctx.lastStepType = "default"
 	}
+}
+
+// normalizeAntigravityClaudeThoughtParts merges multi-item text thought parts
+// from a single Interactions thought step into one thought part and attaches
+// sig inline when present. Merging unconditionally ensures a subsequent
+// signature-only thought step binds to the full thinking text rather than only
+// its last fragment.
+func normalizeAntigravityClaudeThoughtParts(partItems [][]byte, sig string) [][]byte {
+	if len(partItems) == 0 {
+		return partItems
+	}
+	allTextThoughts := true
+	var combined strings.Builder
+	for _, item := range partItems {
+		parsed := util.ParseGJSONBytesNoCopy(item)
+		if !parsed.Get("thought").Bool() || parsed.Get("text").Type != ojson.String {
+			allTextThoughts = false
+			break
+		}
+		combined.WriteString(parsed.Get("text").String())
+	}
+	if allTextThoughts {
+		if len(partItems) == 1 && sig == "" {
+			return partItems
+		}
+		partDoc := ojson.NewDoc([]byte(`{"text":"","thought":true}`))
+		_ = partDoc.Set("text", combined.String())
+		if sig != "" {
+			_ = partDoc.Set("thoughtSignature", sig)
+		}
+		return [][]byte{partDoc.Bytes()}
+	}
+	if sig == "" {
+		return partItems
+	}
+	attached := make([][]byte, 0, len(partItems))
+	for _, item := range partItems {
+		parsed := util.ParseGJSONBytesNoCopy(item)
+		if parsed.Get("thought").Bool() {
+			partDoc := ojson.NewDoc(item)
+			_ = partDoc.Set("thoughtSignature", sig)
+			attached = append(attached, partDoc.Bytes())
+			continue
+		}
+		attached = append(attached, item)
+	}
+	return attached
+}
+
+// attachAntigravityClaudeThoughtSignatureToLastPart attaches a signature-only
+// thought step's signature to an immediately preceding unsigned thought part
+// within the same model turn, avoiding detached empty-text carriers.
+func attachAntigravityClaudeThoughtSignatureToLastPart(content []byte, sig string) []byte {
+	if sig == "" {
+		return content
+	}
+	parts := ojson.GetBytesNoCopy(content, "parts").Array()
+	if len(parts) == 0 {
+		return content
+	}
+	lastIdx := len(parts) - 1
+	last := parts[lastIdx]
+	if !last.Get("thought").Bool() || firstNonEmptyString(last.Get("thoughtSignature").String(), last.Get("thought_signature").String()) != "" {
+		return content
+	}
+	contentDoc := ojson.NewDoc(content)
+	_ = contentDoc.Set(fmt.Sprintf("parts.%d.thoughtSignature", lastIdx), sig)
+	return contentDoc.Bytes()
 }
 
 func flushPendingAntigravitySignature(ctx *antigravityInteractionsInputContext) {
@@ -684,9 +823,7 @@ func buildAntigravityFunctionCallPart(step ojson.Result) []byte {
 	} else if id := step.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionCall.id", id.String())
 	}
-	if args := step.Get("arguments"); args.Exists() {
-		_ = partDoc.SetRaw("functionCall.args", args.Raw)
-	}
+	translatorcommon.SetGeminiFunctionCallArgsDoc(partDoc, "functionCall.args", step.Get("arguments"))
 	return partDoc.Bytes()
 }
 
@@ -698,10 +835,217 @@ func buildAntigravityFunctionResultPart(step ojson.Result) []byte {
 	} else if id := step.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionResponse.id", id.String())
 	}
-	if result := step.Get("result"); result.Exists() {
-		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
-	}
+	setAntigravityFunctionResultContentDoc(partDoc, step.Get("result"))
 	return partDoc.Bytes()
+}
+
+func antigravityInteractionsStringField(obj ojson.Result, path string) string {
+	if value := obj.Get(path); value.Type == ojson.String {
+		return value.String()
+	}
+	return ""
+}
+
+func antigravityInteractionsHasOnlyKey(obj ojson.Result, target string) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	found := false
+	only := true
+	obj.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() != target {
+			only = false
+			return false
+		}
+		found = true
+		return true
+	})
+	return found && only
+}
+
+func isAntigravityInteractionsMediaObject(item ojson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	if antigravityInteractionsHasOnlyKey(item, "inline_data") || antigravityInteractionsHasOnlyKey(item, "inlineData") {
+		return true
+	}
+	itemType := strings.ToLower(strings.TrimSpace(antigravityInteractionsStringField(item, "type")))
+	valid := true
+	switch itemType {
+	case "image":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "audio":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "sample_rate", "sampleRate", "channels", "rate", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "video":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "fps", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "document":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "image_url", "input_audio", "file":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", itemType:
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	default:
+		return false
+	}
+}
+
+func antigravityInteractionsFunctionResultInlineMedia(item ojson.Result) []byte {
+	if !isAntigravityInteractionsMediaObject(item) {
+		return nil
+	}
+	for _, key := range [2]string{"inline_data", "inlineData"} {
+		if antigravityInteractionsHasOnlyKey(item, key) {
+			if inline := item.Get(key); inline.IsObject() {
+				if data := antigravityInteractionsStringField(inline, "data"); data != "" {
+					mimeType := firstNonEmptyString(
+						antigravityInteractionsStringField(inline, "mimeType"),
+						antigravityInteractionsStringField(inline, "mime_type"),
+					)
+					return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+				}
+			}
+			return nil
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(antigravityInteractionsStringField(item, "type"))) {
+	case "image", "audio", "video", "document":
+		mimeType := firstNonEmptyString(
+			antigravityInteractionsStringField(item, "mime_type"),
+			antigravityInteractionsStringField(item, "mimeType"),
+		)
+		if data := antigravityInteractionsStringField(item, "data"); data != "" {
+			if trimmed := strings.TrimSpace(data); len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:") {
+				parsedMime, parsedData, ok := antigravitygemini.NormalizeAntigravityOpenAIDataURL(trimmed)
+				if !ok {
+					return nil
+				}
+				if mimeType == "" {
+					mimeType = parsedMime
+				}
+				return antigravitygemini.AntigravityInlineDataPart(mimeType, parsedData)
+			}
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+		}
+		if dataURL := firstNonEmptyString(
+			antigravityInteractionsStringField(item, "url"),
+			antigravityInteractionsStringField(item, "uri"),
+		); dataURL != "" {
+			return antigravityInlineDataPartFromDataURL(dataURL)
+		}
+	case "image_url":
+		return antigravityInlineDataPartFromDataURL(antigravityInteractionsStringField(item, "image_url.url"))
+	case "input_audio":
+		if data := antigravityInteractionsStringField(item, "input_audio.data"); data != "" {
+			mimeType := antigravityInputAudioMimeType(antigravityInteractionsStringField(item, "input_audio.format"))
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+		}
+	case "file":
+		filename := antigravityInteractionsStringField(item, "file.filename")
+		fileData := antigravityInteractionsStringField(item, "file.file_data")
+		if mimeType, data, ok := antigravitygemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
+		}
+	}
+	return nil
+}
+
+func setAntigravityFunctionResultContentDoc(partDoc *ojson.Doc, result ojson.Result) {
+	if result.IsObject() {
+		if mediaPart := antigravityInteractionsFunctionResultInlineMedia(result); len(mediaPart) > 0 {
+			_ = partDoc.Set("functionResponse.response.result", "")
+			_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray([][]byte{mediaPart}))
+			return
+		}
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+	if !result.IsArray() {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	var mediaParts [][]byte
+	var textParts []string
+	var rawParts [][]byte
+	allText := true
+	result.ForEach(func(_, item ojson.Result) bool {
+		if mediaPart := antigravityInteractionsFunctionResultInlineMedia(item); len(mediaPart) > 0 {
+			mediaParts = append(mediaParts, mediaPart)
+			return true
+		}
+		if item.IsObject() && strings.EqualFold(strings.TrimSpace(antigravityInteractionsStringField(item, "type")), "text") {
+			if textRes := item.Get("text"); textRes.Type == ojson.String {
+				textParts = append(textParts, textRes.String())
+			} else {
+				allText = false
+			}
+		} else {
+			allText = false
+		}
+		rawParts = append(rawParts, []byte(item.Raw))
+		return true
+	})
+
+	if len(mediaParts) == 0 {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	switch {
+	case len(rawParts) == 0:
+		_ = partDoc.Set("functionResponse.response.result", "")
+	case allText:
+		_ = partDoc.Set("functionResponse.response.result", strings.Join(textParts, "\n"))
+	case len(rawParts) == 1:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(rawParts[0]))
+	default:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(translatorcommon.JoinRawArray(rawParts)))
+	}
+	_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray(mediaParts))
 }
 
 func appendInteractionsNativeContentToAntigravity(ctx *antigravityInteractionsInputContext, step ojson.Result, defaultRole string) {
@@ -807,36 +1151,25 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content ojson.Result, 
 			return antigravityTextPartJSON(text.String(), thought)
 		}
 	case "image", "audio", "video", "document":
-		if mime := content.Get("mime_type"); mime.Exists() || content.Get("mimeType").Exists() {
-			mimeType := mime.String()
-			if mimeType == "" {
-				mimeType = content.Get("mimeType").String()
-			}
-			if data := content.Get("data").String(); data != "" {
-				return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
-			}
+		mimeType := firstNonEmptyString(content.Get("mime_type").String(), content.Get("mimeType").String())
+		if data := content.Get("data").String(); data != "" {
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
 		}
 		// uri is the Interactions spelling of file_uri.
 		if fileURI := firstNonEmptyString(content.Get("file_uri").String(), content.Get("fileUri").String(), content.Get("uri").String()); fileURI != "" {
-			mimeType := content.Get("mime_type").String()
-			if mimeType == "" {
-				mimeType = content.Get("mimeType").String()
-			}
-			return antigravityFileDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mimeType":%q,"fileUri":%q}`, mimeType, fileURI)))
+			return antigravityFileDataPart(mimeType, fileURI)
 		}
-		if url := content.Get("url"); url.Exists() {
-			return antigravityInlineDataPartFromDataURL(url.String())
-		}
+		return antigravityInlineDataPartFromDataURL(content.Get("url").String())
 	case "image_url":
 		return antigravityInlineDataPartFromDataURL(content.Get("image_url.url").String())
 	case "input_audio":
 		mimeType := antigravityInputAudioMimeType(content.Get("input_audio.format").String())
-		return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, content.Get("input_audio.data").String())))
+		return antigravitygemini.AntigravityInlineDataPart(mimeType, content.Get("input_audio.data").String())
 	case "file":
 		filename := content.Get("file.filename").String()
 		fileData := content.Get("file.file_data").String()
-		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
-			return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
+		if mimeType, data, ok := antigravitygemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+			return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
 		}
 	}
 	return nil
@@ -990,6 +1323,10 @@ func antigravityFunctionDeclarationJSON(decl ojson.Result, functionNameMap map[s
 
 func interactionsNativeAntigravityPart(part ojson.Result) []byte {
 	switch {
+	case part.Get("functionCall").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionCallPart(part)
+	case part.Get("functionResponse").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionResponsePart(part)
 	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
 		return []byte(part.Raw)
 	case part.Get("inlineData").Exists():
@@ -1014,48 +1351,31 @@ func antigravityTextPartJSON(text string, thought bool) []byte {
 }
 
 func antigravityInlineDataPartJSON(inline ojson.Result) []byte {
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
-	}
-	data := inline.Get("data").String()
-	if mimeType == "" || data == "" {
-		return nil
-	}
-	partDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = partDoc.Set("inlineData.mimeType", mimeType)
-	_ = partDoc.Set("inlineData.data", data)
-	return partDoc.Bytes()
+	mimeType := firstNonEmptyString(inline.Get("mimeType").String(), inline.Get("mime_type").String())
+	return antigravitygemini.AntigravityInlineDataPart(mimeType, inline.Get("data").String())
 }
 
 func antigravityFileDataPartJSON(fileData ojson.Result) []byte {
-	mimeType := fileData.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = fileData.Get("mime_type").String()
-	}
-	fileURI := fileData.Get("fileUri").String()
-	if fileURI == "" {
-		fileURI = fileData.Get("file_uri").String()
-	}
+	mimeType := firstNonEmptyString(fileData.Get("mimeType").String(), fileData.Get("mime_type").String())
+	fileURI := firstNonEmptyString(fileData.Get("fileUri").String(), fileData.Get("file_uri").String())
+	return antigravityFileDataPart(mimeType, fileURI)
+}
+
+func antigravityFileDataPart(mimeType, fileURI string) []byte {
 	if mimeType == "" || fileURI == "" {
 		return nil
 	}
-	partDoc := ojson.NewDoc([]byte(`{"fileData":{"mimeType":"","fileUri":""}}`))
+	partDoc := ojson.NewDocString(`{"fileData":{"mimeType":"","fileUri":""}}`)
 	_ = partDoc.Set("fileData.mimeType", mimeType)
 	_ = partDoc.Set("fileData.fileUri", fileURI)
 	return partDoc.Bytes()
 }
 
 func antigravityInlineDataPartFromDataURL(dataURL string) []byte {
-	if !strings.HasPrefix(dataURL, "data:") {
-		return nil
+	if mimeType, data, ok := antigravitygemini.NormalizeAntigravityOpenAIDataURL(dataURL); ok {
+		return antigravitygemini.AntigravityInlineDataPart(mimeType, data)
 	}
-	payload := dataURL[5:]
-	pieces := strings.SplitN(payload, ";", 2)
-	if len(pieces) != 2 || !strings.HasPrefix(pieces[1], "base64,") {
-		return nil
-	}
-	return antigravityInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, pieces[0], pieces[1][7:])))
+	return nil
 }
 
 func appendAntigravityTextContent(items *[][]byte, role, text string) {
@@ -1119,35 +1439,7 @@ func convertSnakeCaseKeysToCamelCaseForAntigravity(raw []byte) []byte {
 	if !root.Exists() {
 		return raw
 	}
-	outDoc := ojson.NewDoc([]byte(`{}`))
-	copySnakeCaseValueToCamelCaseForAntigravityDoc(outDoc, "", root)
-	return outDoc.Bytes()
-}
-
-func copySnakeCaseValueToCamelCaseForAntigravityDoc(outDoc *ojson.Doc, path string, node ojson.Result) {
-	if node.IsObject() {
-		node.ForEach(func(key, value ojson.Result) bool {
-			childPath := joinAntigravityJSONPath(path, toAntigravityCamelCase(key.String()))
-			copySnakeCaseValueToCamelCaseForAntigravityDoc(outDoc, childPath, value)
-			return true
-		})
-		return
-	}
-	if node.IsArray() {
-		node.ForEach(func(_, value ojson.Result) bool {
-			copySnakeCaseValueToCamelCaseForAntigravityDoc(outDoc, path+".-1", value)
-			return true
-		})
-		return
-	}
-	_ = outDoc.SetRaw(path, node.Raw)
-}
-
-func joinAntigravityJSONPath(path, key string) string {
-	if path == "" {
-		return key
-	}
-	return path + "." + key
+	return translatorcommon.ConvertJSONNodeKeys(root, toAntigravityCamelCase)
 }
 
 func toAntigravityCamelCase(s string) string {

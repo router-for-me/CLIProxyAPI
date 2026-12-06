@@ -822,22 +822,45 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	newCfg := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     " ./data/kv.db ",
+			Disabled:            true,
+			Path:                " ./data/kv.db ",
+			ThoughtSignatureTTL: " 48h ",
+			SyncMode:            " Periodic ",
+			SyncInterval:        " 10s ",
+			TTLRefreshThreshold: 0.5,
 		},
 	}
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "kv-store.disabled: false -> true")
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
+	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
+	expectContains(t, changes, "kv-store.sync-mode: sync -> periodic")
+	expectContains(t, changes, "kv-store.sync-interval: 5s -> 10s")
+	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0 -> 0.5")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     "./data/kv.db",
+			Disabled:            true,
+			Path:                "./data/kv.db",
+			ThoughtSignatureTTL: "48h",
+			SyncMode:            "periodic",
+			SyncInterval:        "10s",
+			TTLRefreshThreshold: 0.5,
 		},
 	}
 	if unchanged := BuildConfigChangeDetails(newCfg, samePathTrimmed); len(unchanged) != 0 {
-		t.Fatalf("whitespace-only path difference produced changes: %v", unchanged)
+		t.Fatalf("whitespace/case-only kv-store difference produced changes: %v", unchanged)
+	}
+	defaultEquivalent := &config.Config{
+		AuthDir: "/tmp/auth-a",
+		KVStore: config.KVStoreConfig{
+			Disabled:     false,
+			SyncMode:     "sync",
+			SyncInterval: "5s",
+		},
+	}
+	if unchangedDefault := BuildConfigChangeDetails(oldCfg, defaultEquivalent); len(unchangedDefault) != 0 {
+		t.Fatalf("default-equivalent kv-store config produced changes: %v", unchangedDefault)
 	}
 }
 
@@ -906,4 +929,88 @@ func TestBuildConfigChangeDetails_SensitiveWordsReplace(t *testing.T) {
 		Cloak:  &config.CloakConfig{SensitiveWords: []string{"proxy"}, SensitiveWordsReplace: map[string]string{"a": "b"}},
 	}}}
 	expectContains(t, BuildConfigChangeDetails(addedCloakNew, sameLenWordsNew), "claude[0].cloak.sensitive-words: 1 -> 1")
+}
+
+func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
+	oldCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "a", Replacement: ""}},
+		},
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "k1",
+			Cloak:  &config.CloakConfig{SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "c", Replacement: ""}}},
+		}},
+	}
+	newCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "a", Replacement: ""}, {Pattern: "b", Replacement: "x"}},
+		},
+		Devin: config.DevinConfig{
+			SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "d", Replacement: ""}},
+		},
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "k1",
+			Cloak:  &config.CloakConfig{SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "c", Replacement: "y"}}},
+		}},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "antigravity.sensitive-patterns-replace: 1 -> 2")
+	expectContains(t, changes, "devin.sensitive-patterns-replace: 0 -> 1")
+	expectContains(t, changes, "claude[0].cloak.sensitive-patterns-replace: 1 -> 1")
+
+	emptyA := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{}}}}
+	emptyB := &config.Config{
+		Antigravity: config.AntigravityConfig{SensitivePatternsReplace: []config.SensitivePatternRule{}},
+		Devin:       config.DevinConfig{SensitivePatternsReplace: []config.SensitivePatternRule{}},
+		ClaudeKey:   []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{SensitivePatternsReplace: []config.SensitivePatternRule{}}}},
+	}
+	if noDiff := BuildConfigChangeDetails(emptyA, emptyB); len(noDiff) != 0 {
+		t.Fatalf("expected no diff between nil and empty SensitivePatternsReplace slices, got %v", noDiff)
+	}
+}
+
+func TestBuildConfigChangeDetails_DevinModelLevelCooling(t *testing.T) {
+	oldCfg := &config.Config{}
+	newCfg := &config.Config{
+		Devin: config.DevinConfig{ModelLevelCooling: true},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "devin.model-level-cooling: false -> true")
+}
+
+func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
+	ruleA := config.RequestScopedErrorRule{Status: 400, Match: []string{"err_a"}, Action: "stop"}
+	ruleB := config.RequestScopedErrorRule{Status: 500, Match: []string{"err_b"}, Action: "continue"}
+
+	oldCfg := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{ruleA}},
+		},
+	}
+	newCfg := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{ruleA, ruleB}},
+		},
+	}
+
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "vertex[0].request-scoped-errors: updated (1 -> 2 entries)")
+
+	commaOld := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{{Status: 400, Match: []string{"a,b"}, Action: "stop"}}},
+		},
+	}
+	commaNew := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{{Status: 400, Match: []string{"a", "b"}, Action: "stop"}}},
+		},
+	}
+	expectContains(t, BuildConfigChangeDetails(commaOld, commaNew), "vertex[0].request-scoped-errors: updated (1 -> 1 entries)")
+
+	emptyNil := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "v1"}}}
+	emptySlice := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{}}}}
+	if noDiff := BuildConfigChangeDetails(emptyNil, emptySlice); len(noDiff) != 0 {
+		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
+	}
 }

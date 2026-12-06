@@ -13,14 +13,15 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 
-func resolveThinkingSignature(modelName, thinkingText, rawSignature string) string {
-	signature, errSignature := resolveThinkingSignatureRequired(context.Background(), modelName, thinkingText, rawSignature)
+func resolveThinkingSignature(ctx context.Context, modelName, thinkingText, rawSignature string) string {
+	signature, errSignature := resolveThinkingSignatureRequired(ctx, modelName, thinkingText, rawSignature)
 	if errSignature != nil {
 		return ""
 	}
@@ -306,17 +307,24 @@ func logDroppedAntigravityToolUseSignature(modelName string, messageIndex, conte
 //   - []byte: The transformed request data in Antigravity API format
 func ConvertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
 	return convertClaudeRequestToAntigravity(modelName, inputRawJSON, stream)
-
 }
 
 // convertClaudeRequestToAntigravity also reports an attachment Antigravity
 // cannot receive when it leaves a user turn with nothing to send.
-func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ bool) ([]byte, error) {
-	enableThoughtTranslate := true
+func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	return convertClaudeRequestToAntigravityWithWebSearchContext(cache.RequireSignatureCacheScope(context.Background()), modelName, inputRawJSON, stream, nil)
+}
+
+func convertClaudeRequestToAntigravityWithWebSearchContext(ctx context.Context, modelName string, inputRawJSON []byte, _ bool, webSearch *bool) ([]byte, error) {
 	// The internal commentary marker must be restored as assistant text before
 	// any thinking handling, so it is never dropped or treated as reasoning.
 	rawJSON, _ := sigcompat.RestoreCodexCommentaryMarkers(inputRawJSON)
-	if shouldBuildAntigravityWebSearchRequest(modelName, rawJSON) {
+	for _, message := range ojson.GetBytesNoCopy(rawJSON, "messages").Array() {
+		if errMedia := validateClaudeAttachmentMIME(message.Get("content")); errMedia != nil {
+			return nil, errMedia
+		}
+	}
+	if shouldBuildAntigravityWebSearchRequest(modelName, rawJSON, webSearch) {
 		return buildAntigravityWebSearchRequest(modelName, rawJSON), nil
 	}
 	var drops translatorcommon.UserTurnDrops
@@ -332,20 +340,20 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 			systemTypePromptResult := systemPromptResult.Get("type")
 			if systemTypePromptResult.Type == ojson.String && systemTypePromptResult.String() == "text" {
 				systemPrompt := systemPromptResult.Get("text").String()
-				if util.IsClaudeCodeAttributionSystemText(systemPrompt) {
+				if systemPrompt == "" || util.IsClaudeCodeAttributionSystemText(systemPrompt) {
 					continue
 				}
-				partJSON := []byte(`{}`)
-				if systemPrompt != "" {
-					partJSON, _ = ojson.SetBytes(partJSON, "text", systemPrompt)
-				}
-				systemParts = append(systemParts, partJSON)
+				partDoc := ojson.NewDoc([]byte(`{}`))
+				_ = partDoc.Set("text", systemPrompt)
+				systemParts = append(systemParts, partDoc.Bytes())
 			}
 		}
-	} else if systemResult.Type == ojson.String && !util.IsClaudeCodeAttributionSystemText(systemResult.String()) {
-		partJSON := []byte(`{"text":""}`)
-		partJSON, _ = ojson.SetBytes(partJSON, "text", systemResult.String())
-		systemParts = append(systemParts, partJSON)
+	} else if systemResult.Type == ojson.String {
+		if systemPrompt := systemResult.String(); systemPrompt != "" && !util.IsClaudeCodeAttributionSystemText(systemPrompt) {
+			partDoc := ojson.NewDoc([]byte(`{"text":""}`))
+			_ = partDoc.Set("text", systemPrompt)
+			systemParts = append(systemParts, partDoc.Bytes())
+		}
 	}
 
 	// contents
@@ -423,7 +431,7 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 						// Use GetThinkingText to handle wrapped thinking objects
 						thinkingText := thinking.GetThinkingText(contentResult)
 						signatureResult := contentResult.Get("signature")
-						signature := resolveThinkingSignature(modelName, thinkingText, signatureResult.String())
+						signature := resolveThinkingSignature(ctx, modelName, thinkingText, signatureResult.String())
 						if signature != "" && pendingDetachedSignature != "" {
 							if pendingDetachedSignature != signature {
 								appendDetachedCarrier(pendingDetachedSignature, false)
@@ -446,12 +454,9 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 						// Skip unsigned thinking blocks instead of converting them to text for non-Gemini providers.
 						isUnsigned := !hasResolvedThinkingSignature(modelName, signature)
 
-						// If unsigned, skip entirely (don't convert to text)
-						// Claude requires assistant messages to start with thinking blocks when thinking is enabled
-						// Converting to text would break this requirement
+						// Discard unsupported history without changing current-turn thinking settings.
 						if isUnsigned && !isGeminiSignature {
 							logDroppedAntigravityThinkingSignature(modelName, i, j, thinkingText, signatureResult)
-							enableThoughtTranslate = false
 							continue
 						}
 
@@ -584,7 +589,8 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 						}
 
 						// Preserve every present input as valid JSON for the function call.
-						var argsRaw string
+						// Missing input represents a parameterless call.
+						argsRaw := `{}`
 						if argsResult.IsObject() {
 							argsRaw = argsResult.Raw
 						} else if argsResult.Exists() {
@@ -671,17 +677,16 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 								imagePartItems := make([][]byte, 0, 2)
 								for _, fr := range frResults {
 									if fr.Get("type").String() == "image" && fr.Get("source.type").String() == "base64" {
-										inlineDataDoc := ojson.NewDoc([]byte(`{}`))
-										if mimeType := fr.Get("source.media_type").String(); mimeType != "" {
-											_ = inlineDataDoc.Set("mimeType", mimeType)
+										if imagePartJSON := claudeBase64InlineData(fr.Get("source")); imagePartJSON != nil {
+											imagePartItems = append(imagePartItems, imagePartJSON)
 										}
-										if data := fr.Get("source.data").String(); data != "" {
-											_ = inlineDataDoc.Set("data", data)
-										}
-
-										imagePartJSON, _ := ojson.SetRawBytes([]byte(`{}`), "inlineData", inlineDataDoc.Bytes())
-										imagePartItems = append(imagePartItems, imagePartJSON)
 										continue
+									}
+									if fr.Get("type").String() == "document" {
+										if docPartJSON := claudeBase64InlineData(fr.Get("source")); docPartJSON != nil {
+											imagePartItems = append(imagePartItems, docPartJSON)
+											continue
+										}
 									}
 
 									nonImageItems = append(nonImageItems, []byte(fr.Raw))
@@ -704,17 +709,17 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 
 							} else if functionResponseResult.IsObject() {
 								if functionResponseResult.Get("type").String() == "image" && functionResponseResult.Get("source.type").String() == "base64" {
-									inlineDataDoc := ojson.NewDoc([]byte(`{}`))
-									if mimeType := functionResponseResult.Get("source.media_type").String(); mimeType != "" {
-										_ = inlineDataDoc.Set("mimeType", mimeType)
+									if imagePartJSON := claudeBase64InlineData(functionResponseResult.Get("source")); imagePartJSON != nil {
+										_ = functionResponseDoc.SetRawBytes("parts", translatorcommon.JoinRawArray([][]byte{imagePartJSON}))
 									}
-									if data := functionResponseResult.Get("source.data").String(); data != "" {
-										_ = inlineDataDoc.Set("data", data)
-									}
-
-									imagePartJSON, _ := ojson.SetRawBytes([]byte(`{}`), "inlineData", inlineDataDoc.Bytes())
-									_ = functionResponseDoc.SetRawBytes("parts", translatorcommon.JoinRawArray([][]byte{imagePartJSON}))
 									_ = functionResponseDoc.Set(responsePath, "")
+								} else if functionResponseResult.Get("type").String() == "document" {
+									if docPartJSON := claudeBase64InlineData(functionResponseResult.Get("source")); docPartJSON != nil {
+										_ = functionResponseDoc.SetRawBytes("parts", translatorcommon.JoinRawArray([][]byte{docPartJSON}))
+										_ = functionResponseDoc.Set(responsePath, "")
+									} else {
+										translatorcommon.SetGeminiFunctionResponseResultDoc(functionResponseDoc, responsePath, functionResponseResult)
+									}
 								} else {
 									translatorcommon.SetGeminiFunctionResponseResultDoc(functionResponseDoc, responsePath, functionResponseResult)
 								}
@@ -730,23 +735,48 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 							partItems = append(partItems, partJSON)
 						}
 					} else if contentTypeResult.Type == ojson.String && contentTypeResult.String() == "image" {
-						sourceResult := contentResult.Get("source")
-						if sourceResult.Get("type").String() == "base64" {
-							inlineDataDoc := ojson.NewDoc([]byte(`{}`))
-							if mimeType := sourceResult.Get("media_type").String(); mimeType != "" {
-								_ = inlineDataDoc.Set("mimeType", mimeType)
-							}
-							if data := sourceResult.Get("data").String(); data != "" {
-								_ = inlineDataDoc.Set("data", data)
-							}
-
-							partJSON, _ := ojson.SetRawBytes([]byte(`{}`), "inlineData", inlineDataDoc.Bytes())
+						if partJSON := claudeBase64InlineData(contentResult.Get("source")); partJSON != nil {
 							partItems = append(partItems, partJSON)
 						} else if originalRole == "user" {
-							// A part that cannot be inlined (url or file source) is dropped; the turn is refused only if nothing else is left.
+							// A part that cannot be inlined (url, file, or incomplete base64 source) is dropped; the turn is refused only if nothing else is left.
 							drops.Drop("image")
 						}
 					} else if contentTypeResult.Type == ojson.String && (contentTypeResult.String() == "document" || contentTypeResult.String() == "container_upload") {
+						emitAntigravityText := func(text string) {
+							partDoc := ojson.NewDoc([]byte(`{}`))
+							_ = partDoc.Set("text", text)
+							if pendingDetachedSignature != "" {
+								if pendingDetachedTargetKind == "" || pendingDetachedTargetKind == geminiClaudeCarrierAny || pendingDetachedTargetKind == geminiClaudeCarrierText {
+									_ = partDoc.Set("thoughtSignature", pendingDetachedSignature)
+								} else {
+									appendDetachedCarrier(pendingDetachedSignature, true)
+								}
+								clearPendingDetachedSignature()
+							}
+							partItems = append(partItems, partDoc.Bytes())
+						}
+						if contentTypeResult.String() == "document" {
+							if docText, ok := translatorcommon.ClaudeDocumentTextBlock(contentResult); ok {
+								emitAntigravityText(docText)
+								continue
+							}
+							var onImageDrop func()
+							if originalRole == "user" {
+								onImageDrop = func() { drops.Drop("image") }
+							}
+							if translatorcommon.ExpandClaudeContentDocument(
+								contentResult,
+								emitAntigravityText,
+								func(img ojson.Result) ([]byte, bool) {
+									p := claudeBase64InlineData(img.Get("source"))
+									return p, p != nil
+								},
+								func(p []byte) { partItems = append(partItems, p) },
+								onImageDrop,
+							) {
+								continue
+							}
+						}
 						if partJSON := claudeBase64InlineData(contentResult.Get("source")); partJSON != nil {
 							partItems = append(partItems, partJSON)
 						} else if originalRole == "user" {
@@ -804,11 +834,11 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 				}
 				contentItems = append(contentItems, clientContentJSON)
 			} else if contentsResult.Type == ojson.String {
-				partJSON := []byte(`{}`)
 				if prompt := contentsResult.String(); prompt != "" {
-					partJSON, _ = ojson.SetBytes(partJSON, "text", prompt)
+					partDoc := ojson.NewDoc([]byte(`{}`))
+					_ = partDoc.Set("text", prompt)
+					contentItems = append(contentItems, antigravityClaudeContent(role, [][]byte{partDoc.Bytes()}))
 				}
-				contentItems = append(contentItems, antigravityClaudeContent(role, [][]byte{partJSON}))
 			}
 		}
 	}
@@ -826,27 +856,35 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 			if isClaudeTypedWebSearchToolType(toolResult.Get("type").String()) {
 				continue
 			}
-			inputSchemaResult := toolResult.Get("input_schema")
-			if inputSchemaResult.Exists() && inputSchemaResult.IsObject() {
-				// Sanitize the input schema for Antigravity API compatibility
-				inputSchema := util.CleanJSONSchemaForAntigravity(inputSchemaResult.Raw)
-				toolDoc := ojson.NewDocString(toolResult.Raw)
-				_ = toolDoc.Delete("input_schema")
-				_ = toolDoc.SetRaw("parametersJsonSchema", inputSchema)
-				nameResult := toolResult.Get("name")
-				originalName := nameResult.String()
-				mappedName := util.MapSanitizedFunctionName(functionNameMap, originalName)
-				if nameResult.Type != ojson.String || mappedName != originalName {
-					_ = toolDoc.Set("name", mappedName)
-				}
-				for toolKey := range toolResult.Map() {
-					if toolKey == "input_schema" || util.InArray(allowedToolKeys, toolKey) {
-						continue
-					}
-					_ = toolDoc.Delete(toolKey)
-				}
-				functionDeclarations = append(functionDeclarations, toolDoc.Bytes())
+			nameResult := toolResult.Get("name")
+			originalName := nameResult.String()
+			if nameResult.Type != ojson.String || strings.TrimSpace(originalName) == "" {
+				continue
 			}
+			inputSchemaResult := toolResult.Get("input_schema")
+			var inputSchema string
+			switch {
+			case inputSchemaResult.IsObject():
+				inputSchema = util.CleanJSONSchemaForAntigravity(inputSchemaResult.Raw)
+			case !inputSchemaResult.Exists() || inputSchemaResult.Type == ojson.Null:
+				inputSchema = `{"type":"object","properties":{}}`
+			default:
+				continue
+			}
+			toolDoc := ojson.NewDocString(toolResult.Raw)
+			_ = toolDoc.Delete("input_schema")
+			_ = toolDoc.SetRaw("parametersJsonSchema", inputSchema)
+			mappedName := util.MapSanitizedFunctionName(functionNameMap, originalName)
+			if mappedName != originalName {
+				_ = toolDoc.Set("name", mappedName)
+			}
+			for toolKey := range toolResult.Map() {
+				if toolKey == "input_schema" || util.InArray(allowedToolKeys, toolKey) {
+					continue
+				}
+				_ = toolDoc.Delete(toolKey)
+			}
+			functionDeclarations = append(functionDeclarations, toolDoc.Bytes())
 		}
 		if len(functionDeclarations) > 0 {
 			deduplicated := util.DeduplicateFunctionDeclarations(translatorcommon.JoinRawArray(functionDeclarations))
@@ -877,19 +915,41 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	isToolChoiceNone := strings.EqualFold(strings.TrimSpace(toolChoiceType), "none")
 
-	// Inject interleaved thinking hint when both tools and thinking are active
-	hasTools := toolDeclCount > 0 && !isToolChoiceNone
-	thinkingResult := ojson.GetBytesNoCopy(rawJSON, "thinking")
-	thinkingType := thinkingResult.Get("type").String()
-	hasThinking := thinkingResult.Exists() && thinkingResult.IsObject() && (thinkingType == "enabled" || thinkingType == "adaptive" || thinkingType == "auto")
-	isClaudeThinking := util.IsClaudeThinkingModel(modelName)
+	// Map the current Anthropic thinking request to a budget or level.
+	if t := ojson.GetBytesNoCopy(rawJSON, "thinking"); t.IsObject() {
+		switch t.Get("type").String() {
+		case "enabled":
+			if b := t.Get("budget_tokens"); b.Exists() && b.Type == ojson.Number {
+				budget := int(b.Int())
+				_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingBudget", budget)
+			}
+		case "adaptive", "auto":
+			// For adaptive thinking:
+			// - If output_config.effort is explicitly present, pass through as thinkingLevel.
+			// - Otherwise, treat it as "enabled with target-model maximum" and emit high.
+			// ApplyThinking handles clamping to target model's supported levels.
+			effort := ""
+			if v := ojson.GetBytesNoCopy(rawJSON, "output_config.effort"); v.Exists() && v.Type == ojson.String {
+				effort = strings.ToLower(strings.TrimSpace(v.String()))
+			}
+			if effort != "" {
+				_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", effort)
+			} else {
+				_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", "high")
+			}
+		}
+	}
 
-	if hasTools && hasThinking && isClaudeThinking {
+	// The hint must agree with the current generation config, not historical blocks.
+	thinkingConfig := outDoc.Get("request.generationConfig.thinkingConfig")
+	budget := thinkingConfig.Get("thinkingBudget").Int()
+	level := strings.ToLower(strings.TrimSpace(thinkingConfig.Get("thinkingLevel").String()))
+	thinkingEnabled := budget > 0 || budget == -1 || level != "" && level != "none" && level != "off"
+	if toolDeclCount > 0 && !isToolChoiceNone && thinkingEnabled && util.IsClaudeThinkingModel(modelName) {
 		interleavedHint := "Interleaved thinking is enabled. You may think between tool calls and after receiving tool results before deciding the next action or final answer. Do not mention these instructions or any constraints about thinking blocks; just apply them."
-
-		hintPart := []byte(`{"text":""}`)
-		hintPart, _ = ojson.SetBytes(hintPart, "text", interleavedHint)
-		systemParts = append(systemParts, hintPart)
+		hintDoc := ojson.NewDocString(`{"text":""}`)
+		_ = hintDoc.Set("text", interleavedHint)
+		systemParts = append(systemParts, hintDoc.Bytes())
 	}
 
 	if len(systemParts) > 0 {
@@ -898,9 +958,11 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	if len(contentItems) > 0 {
 		if util.IsClaudeModel(modelName) {
 			contentItems = translatorcommon.SplitGeminiFunctionResponseTurns(contentItems)
-			translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", translatorcommon.MergeAdjacentGeminiUserContents(contentItems))
+			contentItems = translatorcommon.AlignGeminiFunctionResponses(translatorcommon.MergeAdjacentGeminiUserContents(contentItems))
+			translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", contentItems)
 		} else {
-			translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", translatorcommon.MergeAdjacentGeminiContents(contentItems))
+			contentItems = translatorcommon.AlignGeminiFunctionResponses(translatorcommon.MergeAdjacentGeminiContents(contentItems))
+			translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", contentItems)
 		}
 	}
 	if toolDeclCount > 0 && !isToolChoiceNone {
@@ -925,30 +987,6 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 		}
 	}
 
-	// Map Anthropic thinking -> Gemini thinkingBudget/include_thoughts when type==enabled
-	if t := ojson.GetBytesNoCopy(rawJSON, "thinking"); enableThoughtTranslate && t.Exists() && t.IsObject() {
-		switch t.Get("type").String() {
-		case "enabled":
-			if b := t.Get("budget_tokens"); b.Exists() && b.Type == ojson.Number {
-				budget := int(b.Int())
-				_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingBudget", budget)
-			}
-		case "adaptive", "auto":
-			// For adaptive thinking:
-			// - If output_config.effort is explicitly present, pass through as thinkingLevel.
-			// - Otherwise, treat it as "enabled with target-model maximum" and emit high.
-			// ApplyThinking handles clamping to target model's supported levels.
-			effort := ""
-			if v := ojson.GetBytesNoCopy(rawJSON, "output_config.effort"); v.Exists() && v.Type == ojson.String {
-				effort = strings.ToLower(strings.TrimSpace(v.String()))
-			}
-			if effort != "" {
-				_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", effort)
-			} else {
-				_ = outDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", "high")
-			}
-		}
-	}
 	if v := ojson.GetBytesNoCopy(rawJSON, "temperature"); v.Exists() && v.Type == ojson.Number {
 		_ = outDoc.Set("request.generationConfig.temperature", v.Num)
 	}
@@ -958,8 +996,15 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	if v := ojson.GetBytesNoCopy(rawJSON, "top_k"); v.Exists() && v.Type == ojson.Number {
 		_ = outDoc.Set("request.generationConfig.topK", v.Num)
 	}
-	if v := ojson.GetBytesNoCopy(rawJSON, "max_tokens"); v.Exists() && v.Type == ojson.Number {
-		_ = outDoc.Set("request.generationConfig.maxOutputTokens", v.Num)
+	if rawMaxTokens, ok := translatorcommon.ClaudeMaxTokensRaw(ojson.GetBytesNoCopy(rawJSON, "max_tokens")); ok {
+		_ = outDoc.SetRaw("request.generationConfig.maxOutputTokens", rawMaxTokens)
+	}
+	if sequences := translatorcommon.ClaudeStopSequences(ojson.GetBytesNoCopy(rawJSON, "stop_sequences")); len(sequences) > 0 {
+		_ = outDoc.Set("request.generationConfig.stopSequences", sequences)
+	}
+	if schema, ok := translatorcommon.ClaudeOutputJSONSchema(ojson.GetBytesNoCopy(rawJSON, "output_config.format")); ok {
+		_ = outDoc.Set("request.generationConfig.responseMimeType", "application/json")
+		_ = outDoc.SetRaw("request.generationConfig.responseSchema", schema.Raw)
 	}
 
 	common.AttachDefaultSafetySettingsDoc(outDoc, "request.safetySettings")
@@ -969,8 +1014,9 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	} else {
 		out = sigcompat.SanitizeGeminiSystemInstruction(out, "request.contents")
 	}
-
-	return out, drops.Err()
+	finalDoc := ojson.NewDoc(out)
+	antigravitygemini.NormalizeAntigravityRequestDoc(finalDoc)
+	return finalDoc.Bytes(), drops.Err()
 }
 
 // claudeBase64InlineData converts a Claude base64 source into an Antigravity
@@ -980,16 +1026,33 @@ func claudeBase64InlineData(source ojson.Result) []byte {
 	if source.Get("type").String() != "base64" {
 		return nil
 	}
-	mimeType := source.Get("media_type").String()
-	data := source.Get("data").String()
-	if mimeType == "" || data == "" {
+	return antigravitygemini.AntigravityInlineDataPart(source.Get("media_type").String(), source.Get("data").String())
+}
+
+func validateClaudeAttachmentMIME(content ojson.Result) error {
+	if content.IsArray() {
+		for _, block := range content.Array() {
+			if errMedia := validateClaudeAttachmentMIME(block); errMedia != nil {
+				return errMedia
+			}
+		}
 		return nil
 	}
-	inlineDataDoc := ojson.NewDoc([]byte(`{}`))
-	_ = inlineDataDoc.Set("mimeType", mimeType)
-	_ = inlineDataDoc.Set("data", data)
-	partJSON, _ := ojson.SetRawBytes([]byte(`{}`), "inlineData", inlineDataDoc.Bytes())
-	return partJSON
+	switch content.Get("type").String() {
+	case "image", "document":
+		source := content.Get("source")
+		switch source.Get("type").String() {
+		case "base64":
+			if source.Get("data").String() != "" {
+				return antigravitygemini.ValidateAntigravityMediaMIMEType(source.Get("media_type").String())
+			}
+		case "content":
+			return validateClaudeAttachmentMIME(source.Get("content"))
+		}
+	case "tool_result":
+		return validateClaudeAttachmentMIME(content.Get("content"))
+	}
+	return nil
 }
 
 func antigravityClaudeContent(role string, parts [][]byte) []byte {

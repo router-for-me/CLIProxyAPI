@@ -14,11 +14,13 @@ import (
 func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
 	var sources registry.CatalogSources
 	home := false
+	proxyURL := ""
 	if h != nil {
 		h.mu.Lock()
 		if h.cfg != nil {
 			sources = h.cfg.Models
 			home = h.cfg.Home.Enabled
+			proxyURL = h.cfg.ProxyURL
 		}
 		h.mu.Unlock()
 	}
@@ -31,7 +33,7 @@ func (h *Handler) RefreshModelDefinitions(c *gin.Context) {
 		return
 	}
 
-	result, errRefresh := registry.RefreshModelCatalogsWithPolicy(c.Request.Context(), sources, home)
+	result, errRefresh := registry.RefreshModelCatalogsWithPolicyAndProxy(c.Request.Context(), sources, home, proxyURL)
 	if errRefresh != nil {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"ok":                false,
@@ -70,9 +72,33 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 		return
 	}
 
-	models := registry.GetStaticModelDefinitionsByChannel(channel)
-	if len(models) == 0 {
-		models = h.pluginModelDefinitionsByChannel(channel)
+	normalizedChannel := strings.ToLower(channel)
+	models := registry.GetStaticModelDefinitionsByChannel(normalizedChannel)
+	fromStatic := len(models) > 0
+	fromPluginStatic := false
+	isV8 := c.GetBool(ConfigV8ContextKey)
+	var candidates []*registry.ModelInfo
+	if isV8 && normalizedChannel == "antigravity" {
+		candidates = registry.GetGlobalRegistry().GetModelCandidatesByProvider("antigravity")
+	}
+	if !fromStatic && len(candidates) == 0 {
+		models, fromPluginStatic = h.pluginModelDefinitionsByChannel(channel)
+	}
+	if (fromStatic || fromPluginStatic) && isV8 && (normalizedChannel == "copilot" || normalizedChannel == "devin") {
+		// Expose the same IDs used for OAuth rules before aliases and credential prefixes.
+		prefix := normalizedChannel + "/"
+		for _, model := range models {
+			if model == nil {
+				continue
+			}
+			id := strings.TrimSpace(model.ID)
+			if id != "" && !strings.HasPrefix(id, prefix) {
+				model.ID = prefix + id
+			}
+		}
+	}
+	if isV8 && len(candidates) > 0 {
+		models = mergeModelDefinitionCandidates(models, candidates)
 	}
 	if len(models) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
@@ -80,12 +106,45 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"channel": strings.ToLower(strings.TrimSpace(channel)),
+		"channel": normalizedChannel,
 		"models":  models,
 	})
 }
 
-func (h *Handler) pluginModelDefinitionsByChannel(channel string) []*registry.ModelInfo {
+func mergeModelDefinitionCandidates(base, candidates []*registry.ModelInfo) []*registry.ModelInfo {
+	if len(candidates) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base)+len(candidates))
+	for _, model := range base {
+		if model == nil {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(model.ID)); key != "" {
+			seen[key] = struct{}{}
+		}
+	}
+	merged := append([]*registry.ModelInfo(nil), base...)
+	for _, candidate := range candidates {
+		if candidate == nil {
+			continue
+		}
+		id := strings.TrimSpace(candidate.ID)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		candidate.ID = id
+		merged = append(merged, candidate)
+	}
+	return merged
+}
+
+func (h *Handler) pluginModelDefinitionsByChannel(channel string) ([]*registry.ModelInfo, bool) {
 	var host *pluginhost.Host
 	if h != nil {
 		h.mu.Lock()
@@ -94,7 +153,7 @@ func (h *Handler) pluginModelDefinitionsByChannel(channel string) []*registry.Mo
 	}
 	if host != nil {
 		if models := host.ModelsForProvider(channel); len(models) > 0 {
-			return models
+			return models, true
 		}
 	}
 	models := registry.GetGlobalRegistry().GetAvailableModelsByProvider(channel)
@@ -109,5 +168,5 @@ func (h *Handler) pluginModelDefinitionsByChannel(channel string) []*registry.Mo
 			return models[i].ID < models[j].ID
 		})
 	}
-	return models
+	return models, false
 }

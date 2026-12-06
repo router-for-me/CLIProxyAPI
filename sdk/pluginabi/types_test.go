@@ -1,9 +1,10 @@
 package pluginabi
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestEnvelopeRoundTrip(t *testing.T) {
@@ -28,11 +29,17 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 }
 
 func TestMethodNamesAreStable(t *testing.T) {
-	if SchemaVersion != 10 {
-		t.Fatalf("SchemaVersion = %d, want 10", SchemaVersion)
+	if SchemaVersion != 12 {
+		t.Fatalf("SchemaVersion = %d, want 12", SchemaVersion)
+	}
+	if SchemaVersionCompaction != 12 {
+		t.Fatalf("SchemaVersionCompaction = %d, want 12", SchemaVersionCompaction)
 	}
 	if SchemaVersionMultiAuthProviders != 10 {
 		t.Fatalf("SchemaVersionMultiAuthProviders = %d, want 10", SchemaVersionMultiAuthProviders)
+	}
+	if SchemaVersionSchedulerPickCancel != 11 {
+		t.Fatalf("SchemaVersionSchedulerPickCancel = %d, want 11", SchemaVersionSchedulerPickCancel)
 	}
 	if SchemaVersionWebSocketResponseObserver != 4 {
 		t.Fatalf("SchemaVersionWebSocketResponseObserver = %d, want 4", SchemaVersionWebSocketResponseObserver)
@@ -88,14 +95,35 @@ func TestMethodNamesAreStable(t *testing.T) {
 	if MethodWebSocketResponseEvent != "websocket.response_event" {
 		t.Fatalf("MethodWebSocketResponseEvent = %q", MethodWebSocketResponseEvent)
 	}
+	if MethodCompactionCompact != "compaction.compact" {
+		t.Fatalf("MethodCompactionCompact = %q", MethodCompactionCompact)
+	}
+	if MethodCompactionSeal != "compaction.seal" {
+		t.Fatalf("MethodCompactionSeal = %q", MethodCompactionSeal)
+	}
+	if MethodCompactionExpand != "compaction.expand" {
+		t.Fatalf("MethodCompactionExpand = %q", MethodCompactionExpand)
+	}
 	if MethodHostHTTPDo != "host.http.do" {
 		t.Fatalf("MethodHostHTTPDo = %q", MethodHostHTTPDo)
 	}
 	if MethodHostHTTPDoStream != "host.http.do_stream" {
 		t.Fatalf("MethodHostHTTPDoStream = %q", MethodHostHTTPDoStream)
 	}
+	if MethodSchedulerPick != "scheduler.pick" {
+		t.Fatalf("MethodSchedulerPick = %q", MethodSchedulerPick)
+	}
+	if MethodSchedulerPickCancel != "scheduler.pick.cancel" {
+		t.Fatalf("MethodSchedulerPickCancel = %q", MethodSchedulerPickCancel)
+	}
 	if MethodHostHTTPOperationOpen != "host.http.operation_open" {
 		t.Fatalf("MethodHostHTTPOperationOpen = %q", MethodHostHTTPOperationOpen)
+	}
+	if MethodHostContextDone != "host.context.done" {
+		t.Fatalf("MethodHostContextDone = %q", MethodHostContextDone)
+	}
+	if MethodHostContextWait != "host.context.wait" {
+		t.Fatalf("MethodHostContextWait = %q", MethodHostContextWait)
 	}
 	if MethodHostHTTPCancel != "host.http.cancel" {
 		t.Fatalf("MethodHostHTTPCancel = %q", MethodHostHTTPCancel)

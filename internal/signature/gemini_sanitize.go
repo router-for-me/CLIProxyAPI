@@ -202,7 +202,7 @@ func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 			return true
 		}
 
-		isModelTurn := content.Get("role").String() == "model"
+		isModelTurn := isGeminiModelTurnRole(content)
 		firstFunctionCallSeen := false
 		partIdx := 0
 		parts.ForEach(func(_, part ojson.Result) bool {
@@ -210,7 +210,7 @@ func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 			partIdx++
 			partPath := fmt.Sprintf("%s.%d.parts.%d", contentsPath, cIdx, pIdx)
 			rawSignature, hasSignature := geminiPartThoughtSignature(part)
-			if part.Get("functionResponse").Exists() {
+			if geminiPartHasFunctionResponse(part) {
 				if hasSignature {
 					if deleteGeminiPartThoughtSignatureFieldsDoc(doc, partPath) {
 						contentsChanged = true
@@ -228,11 +228,11 @@ func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 			if !isModelTurn {
 				return true
 			}
-			if part.Get("toolCall").Exists() || part.Get("tool_call").Exists() || part.Get("toolResponse").Exists() || part.Get("tool_response").Exists() {
+			if geminiPartHasServerSideTool(part) {
 				return true
 			}
 
-			hasFunctionCall := part.Get("functionCall").Exists()
+			hasFunctionCall := geminiPartHasFunctionCall(part)
 			isFirstFunctionCall := hasFunctionCall && !firstFunctionCallSeen
 			if hasFunctionCall || !part.Get("thought").Bool() {
 				firstFunctionCallSeen = hasFunctionCall
@@ -349,21 +349,21 @@ func geminiContentsThoughtSignaturesNeedSanitize(contents ojson.Result, opts gem
 		if !parts.IsArray() {
 			return true
 		}
-		isModelTurn := content.Get("role").String() == "model"
+		isModelTurn := isGeminiModelTurnRole(content)
 		firstFunctionCallSeen := false
 		parts.ForEach(func(_, part ojson.Result) bool {
 			rawSignature, hasSignature := geminiPartThoughtSignature(part)
-			if part.Get("functionResponse").Exists() {
+			if geminiPartHasFunctionResponse(part) {
 				needsSanitize = hasSignature
 				return !needsSanitize
 			}
 			if !isModelTurn {
 				return true
 			}
-			if part.Get("toolCall").Exists() || part.Get("tool_call").Exists() || part.Get("toolResponse").Exists() || part.Get("tool_response").Exists() {
+			if geminiPartHasServerSideTool(part) {
 				return true
 			}
-			hasFunctionCall := part.Get("functionCall").Exists()
+			hasFunctionCall := geminiPartHasFunctionCall(part)
 			isFirstFunctionCall := hasFunctionCall && !firstFunctionCallSeen
 			if hasFunctionCall || !part.Get("thought").Bool() {
 				firstFunctionCallSeen = hasFunctionCall
@@ -398,19 +398,56 @@ var geminiPartThoughtSignaturePaths = []string{
 	"thought_signature",
 	"functionCall.thoughtSignature",
 	"functionCall.thought_signature",
+	"function_call.thoughtSignature",
+	"function_call.thought_signature",
 	"functionResponse.thoughtSignature",
 	"functionResponse.thought_signature",
+	"function_response.thoughtSignature",
+	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
 }
 
+func isGeminiModelTurnRole(content ojson.Result) bool {
+	return strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model")
+}
+
+func geminiPartHasServerSideTool(part ojson.Result) bool {
+	return part.Get("toolCall").IsObject() ||
+		part.Get("tool_call").IsObject() ||
+		part.Get("toolResponse").IsObject() ||
+		part.Get("tool_response").IsObject()
+}
+
+func geminiPartHasFunctionCall(part ojson.Result) bool {
+	return part.Get("functionCall").IsObject() || part.Get("function_call").IsObject()
+}
+
+func geminiPartHasFunctionResponse(part ojson.Result) bool {
+	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
+}
+
 func geminiPartThoughtSignature(part ojson.Result) (string, bool) {
+	foundEmpty := false
 	for _, path := range geminiPartThoughtSignaturePaths {
-		result := part.Get(path)
-		if result.Exists() {
-			return result.String(), true
+		if path == "extra_content.google.thought_signature" {
+			if sig, exists := ExtraContentGoogleThoughtSignature(part); exists {
+				if sig != "" {
+					return sig, true
+				}
+				foundEmpty = true
+			}
+			continue
 		}
+		result := part.Get(path)
+		if !result.Exists() {
+			continue
+		}
+		if sig := result.String(); strings.TrimSpace(sig) != "" {
+			return sig, true
+		}
+		foundEmpty = true
 	}
-	return "", false
+	return "", foundEmpty
 }
 
 func hasNormalizedGeminiPartThoughtSignature(part ojson.Result, replaySignature string) bool {
@@ -426,6 +463,12 @@ func hasNormalizedGeminiPartThoughtSignature(part ojson.Result, replaySignature 
 		return false
 	}
 	for _, path := range geminiPartThoughtSignaturePaths[1:] {
+		if path == "extra_content.google.thought_signature" {
+			if _, exists := ExtraContentGoogleThoughtSignature(part); exists {
+				return false
+			}
+			continue
+		}
 		if part.Get(path).Exists() {
 			return false
 		}
@@ -435,11 +478,15 @@ func hasNormalizedGeminiPartThoughtSignature(part ojson.Result, replaySignature 
 
 func deleteGeminiPartThoughtSignatureFieldsDoc(doc *ojson.Doc, partPath string) bool {
 	modified := false
+	prefix := ""
+	if partPath != "" {
+		prefix = partPath + "."
+	}
 	for _, relPath := range geminiPartThoughtSignaturePaths {
-		path := relPath
-		if partPath != "" {
-			path = partPath + "." + relPath
+		if relPath == "extra_content.google.thought_signature" {
+			continue
 		}
+		path := prefix + relPath
 		for doc.Get(path).Exists() {
 			beforeLen := doc.Len()
 			if errDelete := doc.Delete(path); errDelete != nil || doc.Len() >= beforeLen {
@@ -448,5 +495,154 @@ func deleteGeminiPartThoughtSignatureFieldsDoc(doc *ojson.Doc, partPath string) 
 			modified = true
 		}
 	}
+	if StripExtraContentGoogleThoughtSignatureDoc(doc, partPath) {
+		modified = true
+	}
 	return modified
+}
+
+// ExtraContentGoogleThoughtSignature returns the first non-empty thought_signature
+// or thoughtSignature found across all extra_content.google and extraContent.google
+// object occurrences in part, and reports whether any such key exists.
+func ExtraContentGoogleThoughtSignature(part ojson.Result) (string, bool) {
+	if !part.IsObject() || (!part.Get("extra_content").Exists() && !part.Get("extraContent").Exists()) {
+		return "", false
+	}
+	foundEmpty := false
+	foundSig := ""
+	part.ForEach(func(key, val ojson.Result) bool {
+		if (key.String() != "extra_content" && key.String() != "extraContent") || !val.IsObject() {
+			return true
+		}
+		val.ForEach(func(ecKey, ecVal ojson.Result) bool {
+			if ecKey.String() != "google" || !ecVal.IsObject() {
+				return true
+			}
+			ecVal.ForEach(func(gKey, gVal ojson.Result) bool {
+				if gKey.String() != "thought_signature" && gKey.String() != "thoughtSignature" {
+					return true
+				}
+				if sig := gVal.String(); strings.TrimSpace(sig) != "" {
+					foundSig = sig
+					return false
+				}
+				foundEmpty = true
+				return true
+			})
+			return foundSig == ""
+		})
+		return foundSig == ""
+	})
+	if foundSig != "" {
+		return foundSig, true
+	}
+	return "", foundEmpty
+}
+
+// StripExtraContentGoogleThoughtSignatureDoc removes every occurrence of
+// extra_content.google.thought_signature and extraContent.google.thoughtSignature
+// from the part at partPath and prunes empty google and wrapper objects while
+// preserving non-empty siblings.
+func StripExtraContentGoogleThoughtSignatureDoc(doc *ojson.Doc, partPath string) bool {
+	if doc == nil || partPath == "" {
+		return false
+	}
+	rebuilt, changed := stripExtraContentGoogleThoughtSignaturePartRaw(doc.Get(partPath))
+	if !changed {
+		return false
+	}
+	return doc.SetRaw(partPath, rebuilt) == nil
+}
+
+// StripExtraContentGoogleThoughtSignaturePartDoc applies the same stripping and
+// empty-wrapper pruning to a standalone part document.
+func StripExtraContentGoogleThoughtSignaturePartDoc(doc *ojson.Doc) (*ojson.Doc, bool) {
+	if doc == nil {
+		return doc, false
+	}
+	rebuilt, changed := stripExtraContentGoogleThoughtSignaturePartRaw(ojson.ParseBytes(doc.Bytes()))
+	if !changed {
+		return doc, false
+	}
+	return ojson.NewDocString(rebuilt), true
+}
+
+func stripExtraContentGoogleThoughtSignaturePartRaw(part ojson.Result) (string, bool) {
+	if !part.IsObject() || (!part.Get("extra_content").Exists() && !part.Get("extraContent").Exists()) {
+		return "", false
+	}
+	var partPairs []string
+	partChanged := false
+	part.ForEach(func(key, val ojson.Result) bool {
+		if (key.String() != "extra_content" && key.String() != "extraContent") || !val.IsObject() {
+			partPairs = append(partPairs, key.Raw+":"+val.Raw)
+			return true
+		}
+		rebuiltExtra, keepExtra, extraChanged := stripExtraContentGoogleObject(val)
+		if !keepExtra {
+			partChanged = true
+			return true
+		}
+		if extraChanged {
+			partChanged = true
+			partPairs = append(partPairs, key.Raw+":"+rebuiltExtra)
+			return true
+		}
+		partPairs = append(partPairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if !partChanged {
+		return "", false
+	}
+	return "{" + strings.Join(partPairs, ",") + "}", true
+}
+
+func stripExtraContentGoogleObject(extra ojson.Result) (string, bool, bool) {
+	var extraPairs []string
+	extraChanged := false
+	extra.ForEach(func(key, val ojson.Result) bool {
+		if key.String() != "google" || !val.IsObject() {
+			extraPairs = append(extraPairs, key.Raw+":"+val.Raw)
+			return true
+		}
+		rebuiltGoogle, keepGoogle, googleChanged := stripGoogleThoughtSignatureObject(val)
+		if !keepGoogle {
+			extraChanged = true
+			return true
+		}
+		if googleChanged {
+			extraChanged = true
+			extraPairs = append(extraPairs, key.Raw+":"+rebuiltGoogle)
+			return true
+		}
+		extraPairs = append(extraPairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(extraPairs) == 0 {
+		return "", false, true
+	}
+	if !extraChanged {
+		return "", true, false
+	}
+	return "{" + strings.Join(extraPairs, ",") + "}", true, true
+}
+
+func stripGoogleThoughtSignatureObject(google ojson.Result) (string, bool, bool) {
+	var googlePairs []string
+	googleChanged := false
+	google.ForEach(func(key, val ojson.Result) bool {
+		if key.String() == "thought_signature" || key.String() == "thoughtSignature" {
+			googleChanged = true
+			return true
+		}
+		googlePairs = append(googlePairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(googlePairs) == 0 {
+		return "", false, true
+	}
+	if !googleChanged {
+		return "", true, false
+	}
+	return "{" + strings.Join(googlePairs, ",") + "}", true, true
 }

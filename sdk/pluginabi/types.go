@@ -1,8 +1,9 @@
 package pluginabi
 
 import (
-	"encoding/json"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 const (
@@ -37,7 +38,14 @@ const (
 	// Version 10 lets a plugin expose multiple OAuth/auth provider identifiers and
 	// per-entry display metadata via auth.identifier (identifiers/entries) or
 	// Capabilities.AuthProviders / MultiAuthProvider / AuthProviderEntries.
-	SchemaVersion uint32 = 10
+	// Version 11 lets scheduler plugins opt into push cancellation via
+	// scheduler.pick.cancel (capabilities.scheduler_pick_cancel), attaches
+	// host_callback_id to scheduler.pick requests, and exposes host.context.done
+	// and host.context.wait host callbacks for observing request cancellation.
+	// Version 12 adds plugin compaction takeover via capabilities.compaction_provider
+	// and compaction.compact / compaction.seal / compaction.expand, and includes
+	// Alt on model.route requests.
+	SchemaVersion uint32 = 12
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -65,6 +73,12 @@ const (
 	// SchemaVersionMultiAuthProviders is the first schema version where a plugin
 	// may register multiple auth provider identifiers.
 	SchemaVersionMultiAuthProviders uint32 = 10
+	// SchemaVersionSchedulerPickCancel is the first schema version where a scheduler
+	// plugin may opt into scheduler.pick.cancel push notifications.
+	SchemaVersionSchedulerPickCancel uint32 = 11
+	// SchemaVersionCompaction is the first schema version that supports plugin
+	// compaction summary takeover, sealing, and replay expansion.
+	SchemaVersionCompaction uint32 = 12
 )
 
 const (
@@ -88,6 +102,10 @@ const (
 
 	// MethodSchedulerPick asks a scheduler plugin to select an auth candidate.
 	MethodSchedulerPick = "scheduler.pick"
+	// MethodSchedulerPickCancel notifies a scheduler plugin that an in-flight scheduler.pick request was canceled.
+	MethodSchedulerPickCancel = "scheduler.pick.cancel"
+	// MethodSchedulerContinuity asks a scheduler plugin whether a request should proceed, wait, or disable continuity.
+	MethodSchedulerContinuity = "scheduler.continuity"
 	// MethodModelRoute asks a router plugin to select a plugin executor for a matching request.
 	MethodModelRoute = "model.route"
 
@@ -112,6 +130,13 @@ const (
 	MethodResponseInterceptStreamChunk = "response.intercept_stream_chunk"
 
 	MethodWebSocketResponseEvent = "websocket.response_event"
+
+	// MethodCompactionCompact asks a compaction plugin to take over local compaction summary generation.
+	MethodCompactionCompact = "compaction.compact"
+	// MethodCompactionSeal asks a compaction plugin to seal summary text into an opaque capsule.
+	MethodCompactionSeal = "compaction.seal"
+	// MethodCompactionExpand asks a compaction plugin to recognize and expand a custom compaction item on replay.
+	MethodCompactionExpand = "compaction.expand"
 
 	MethodThinkingIdentifier = "thinking.identifier"
 	MethodThinkingApply      = "thinking.apply"
@@ -148,6 +173,8 @@ const (
 	MethodHostAuthSave           = "host.auth.save"
 	MethodHostAuthModels         = "host.auth.models"
 	MethodHostAffinityLookup     = "host.affinity.lookup"
+	MethodHostContextDone        = "host.context.done"
+	MethodHostContextWait        = "host.context.wait"
 
 	MethodHostRoutingResetCooldown = "host.routing.reset_cooldown"
 )

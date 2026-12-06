@@ -26,11 +26,13 @@ type modelProviderRegistry interface {
 }
 
 type pluginModelRegistration struct {
-	pluginID    string
-	provider    string
-	priority    int
-	models      []*registry.ModelInfo
-	hasExecutor bool
+	pluginID           string
+	provider           string
+	priority           int
+	models             []*registry.ModelInfo
+	hasExecutor        bool
+	allowsStaticClient bool
+	hasModelProvider   bool
 }
 
 func normalizedExecutorModelScope(caps pluginapi.Capabilities) pluginapi.ExecutorModelScope {
@@ -41,6 +43,9 @@ func normalizedExecutorModelScope(caps pluginapi.Capabilities) pluginapi.Executo
 	case pluginapi.ExecutorModelScopeStatic, pluginapi.ExecutorModelScopeOAuth, pluginapi.ExecutorModelScopeBoth:
 		return caps.ExecutorModelScope
 	default:
+		if hasAuthProviderCap(caps) {
+			return pluginapi.ExecutorModelScopeOAuth
+		}
 		return pluginapi.ExecutorModelScopeBoth
 	}
 }
@@ -50,6 +55,9 @@ func executorScopeAllowsStaticModels(caps pluginapi.Capabilities) bool {
 		return true
 	}
 	scope := normalizedExecutorModelScope(caps)
+	if hasAuthProviderCap(caps) {
+		return scope == pluginapi.ExecutorModelScopeStatic
+	}
 	return scope == pluginapi.ExecutorModelScopeStatic || scope == pluginapi.ExecutorModelScopeBoth
 }
 
@@ -137,6 +145,7 @@ func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.Mod
 		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
 		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
 		Thinking:                   pluginThinkingSupportToRegistryThinkingSupport(model.Thinking),
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 	}
 }
@@ -178,6 +187,7 @@ func registryModelInfoToPluginModelInfo(model *registry.ModelInfo) pluginapi.Mod
 		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
 		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
 		Thinking:                   registryThinkingSupportToPluginThinkingSupport(model.Thinking),
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 	}
 }
@@ -237,6 +247,44 @@ func normalizeModelRegistrationResponse(resp pluginapi.ModelRegistrationResponse
 	}}
 }
 
+// StaticExecutorModels reads the registered models from the selected plugin.
+func (h *Host) StaticExecutorModels(ctx context.Context, id, version string) ([]pluginapi.ModelInfo, error) {
+	for _, record := range h.activeRecords() {
+		if record.id != id || record.version != version || h.isPluginFused(record.id) {
+			continue
+		}
+		caps := record.plugin.Capabilities
+		if caps.Executor == nil || !executorScopeAllowsStaticModels(caps) {
+			return nil, fmt.Errorf("plugin %q has no static executor", id)
+		}
+		var response pluginapi.ModelRegistrationResponse
+		switch {
+		case caps.ModelProvider != nil:
+			result, errModels := h.callModelProviderStaticModels(ctx, record, caps.ModelProvider)
+			if errModels != nil {
+				return nil, errModels
+			}
+			response = pluginapi.ModelRegistrationResponse{
+				Provider: result.Provider, Models: result.Models, Registrations: result.Registrations,
+			}
+		case caps.ModelRegistrar != nil:
+			var errModels error
+			response, errModels = h.callModelRegistrar(ctx, record, caps.ModelRegistrar)
+			if errModels != nil {
+				return nil, errModels
+			}
+		default:
+			return nil, fmt.Errorf("plugin %q has no static model catalog", id)
+		}
+		var models []pluginapi.ModelInfo
+		for _, entry := range normalizeModelRegistrationResponse(response) {
+			models = append(models, entry.Models...)
+		}
+		return models, nil
+	}
+	return nil, fmt.Errorf("plugin %q version %q is unavailable", id, version)
+}
+
 // RegisterModels collects static catalogs for executor and per-auth registration.
 // Catalog-only plugins must not advertise availability independently of credentials.
 func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) {
@@ -254,9 +302,6 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 		modelProvider := record.plugin.Capabilities.ModelProvider
 		registrar := record.plugin.Capabilities.ModelRegistrar
 		if modelProvider == nil && registrar == nil {
-			continue
-		}
-		if !executorScopeAllowsStaticModels(record.plugin.Capabilities) {
 			continue
 		}
 		var resp pluginapi.ModelRegistrationResponse
@@ -313,11 +358,13 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 			}
 			regIndexByProvider[provider] = len(regsForPlugin)
 			regsForPlugin = append(regsForPlugin, pluginModelRegistration{
-				pluginID:    record.id,
-				provider:    provider,
-				priority:    record.priority,
-				models:      cloneRegistryModels(models),
-				hasExecutor: record.plugin.Capabilities.Executor != nil,
+				pluginID:           record.id,
+				provider:           provider,
+				priority:           record.priority,
+				models:             cloneRegistryModels(models),
+				hasExecutor:        record.plugin.Capabilities.Executor != nil,
+				allowsStaticClient: record.plugin.Capabilities.Executor != nil && executorScopeAllowsStaticModels(record.plugin.Capabilities),
+				hasModelProvider:   modelProvider != nil,
 			})
 		}
 		if len(regsForPlugin) == 0 {
@@ -373,11 +420,27 @@ func (h *Host) authModelProviderMatches(record capabilityRecord, provider string
 				return true
 			}
 		}
+		for _, prov := range recordAuthProviders(record) {
+			credIDs, okCredIDs := h.callAuthProviderCredentialProviders(record.id, prov)
+			if !okCredIDs {
+				return false
+			}
+			for _, credID := range credIDs {
+				if normalizeProviderID(credID) == provider {
+					return true
+				}
+			}
+		}
 	}
 	candidates := h.modelProvidersForPlugin(record.id)
 	if len(candidates) > 0 {
 		for _, candidate := range candidates {
 			if normalizeProviderID(candidate) == provider {
+				return true
+			}
+		}
+		if caps.Executor != nil {
+			if candidate, okExec := h.executorProvider(record, caps.Executor); okExec && candidate == provider {
 				return true
 			}
 		}

@@ -6,22 +6,27 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
+	// DefaultCompactionSummaryPrompt is the built-in user prompt appended when summarizing a conversation for local compaction.
+	DefaultCompactionSummaryPrompt = "Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."
+
 	antigravityCompactionCapsulePrefix    = "cpa-ag-compact-v1:"
 	antigravityCompactionItemIDPrefix     = "cmp_ag_compact_"
+	pluginCompactionItemIDPrefix          = "cmp_plugin_compact_"
 	antigravityCompactionResponseIDPrefix = "resp_ag_compact_"
 	fixedCompactionKeySecret              = "CLIProxyAPI"
 )
@@ -229,42 +234,104 @@ func ExpandRecognizedResponsesCompactionCapsules(req *cliproxyexecutor.Request, 
 
 // PrepareAntigravityCompactionSummaryPayload prepares a payload for non-stream Antigravity summary generation.
 func PrepareAntigravityCompactionSummaryPayload(payload []byte, modelName string) []byte {
+	return PrepareAntigravityCompactionSummaryPayloadWithPrompt(payload, modelName, "")
+}
+
+// PrepareAntigravityCompactionSummaryPayloadWithPrompt prepares a payload for non-stream summary generation with an optional custom summary prompt.
+func PrepareAntigravityCompactionSummaryPayloadWithPrompt(payload []byte, modelName, summaryPrompt string) []byte {
 	if len(payload) == 0 {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	PrepareAntigravityCompactionSummaryPayloadDoc(doc, modelName)
+	PrepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, summaryPrompt)
+	return doc.Bytes()
+}
+
+// PrepareAntigravityPublicCompactionSummaryPayload excludes private reasoning
+// items from the transcript used to generate portable summary text.
+func PrepareAntigravityPublicCompactionSummaryPayload(payload []byte, modelName string) []byte {
+	return PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt(payload, modelName, "")
+}
+
+// PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt excludes private reasoning
+// items from the transcript used to generate portable summary text with an optional custom prompt.
+func PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt(payload []byte, modelName, summaryPrompt string) []byte {
+	doc := ojson.NewDoc(payload)
+	input := doc.Get("input")
+	if input.IsArray() {
+		items := input.Array()
+		retained := make([]string, 0, len(items))
+		for _, item := range items {
+			switch strings.TrimSpace(item.Get("type").String()) {
+			case "reasoning", "compaction":
+				continue
+			}
+			retained = append(retained, item.Raw)
+		}
+		if len(retained) != len(items) {
+			_ = doc.SetRaw("input", "["+strings.Join(retained, ",")+"]")
+		}
+	}
+	prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, true, summaryPrompt)
 	return doc.Bytes()
 }
 
 // PrepareAntigravityCompactionSummaryPayloadDoc prepares doc in place for non-stream Antigravity summary generation.
 func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName string) {
+	prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, false, "")
+}
+
+// PrepareAntigravityCompactionSummaryPayloadDocWithPrompt prepares doc in place for non-stream summary generation with an optional custom prompt.
+func PrepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc *ojson.Doc, modelName, summaryPrompt string) {
+	prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, false, summaryPrompt)
+}
+
+func prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc *ojson.Doc, modelName string, keepToolDeclarations bool, customPrompt string) {
 	if doc == nil || doc.Len() == 0 {
 		return
 	}
 	_ = modelName
-	summaryPrompt := `{"type":"message","role":"user","content":[{"type":"input_text","text":"Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."}]}`
+	promptText := customPrompt
+	if strings.TrimSpace(promptText) == "" {
+		promptText = DefaultCompactionSummaryPrompt
+	}
+	promptDoc := ojson.NewDocString(`{"type":"message","role":"user","content":[{"type":"input_text"}]}`)
+	_ = promptDoc.Set("content.0.text", promptText)
+	summaryPrompt := promptDoc.String()
 
 	input := doc.Get("input")
-	if input.IsArray() {
-		var filtered []string
+	var retained []string
+	switch {
+	case input.IsArray():
 		for _, item := range input.Array() {
 			switch strings.TrimSpace(item.Get("type").String()) {
-			case "compaction_trigger", "additional_tools", "configuration_update":
+			case "compaction_trigger", "configuration_update":
 				continue
+			case "additional_tools":
+				if !keepToolDeclarations {
+					continue
+				}
 			}
-			filtered = append(filtered, item.Raw)
+			retained = append(retained, item.Raw)
 		}
-		filtered = append(filtered, summaryPrompt)
-		newInput := "[" + strings.Join(filtered, ",") + "]"
-		_ = doc.SetRaw("input", newInput)
-	} else if input.Type == ojson.String && input.String() != "" {
-		text := input.String()
-		_ = doc.SetRaw("input", `[{"type":"message","role":"user","content":[{"type":"input_text"}]},`+summaryPrompt+`]`)
-		_ = doc.Set("input.0.content.0.text", text)
-	} else {
-		newInput := "[" + summaryPrompt + "]"
-		_ = doc.SetRaw("input", newInput)
+	case input.Type == ojson.String && input.Str != "":
+		message := ojson.NewDocString(`{"type":"message","role":"user","content":[{"type":"input_text"}]}`)
+		_ = message.Set("content.0.text", input.Str)
+		retained = append(retained, message.String())
+	}
+	// Responses Lite supplies declarations in input messages. Translate an
+	// equivalent top-level additional_tools array through that same path.
+	if extra := doc.Get("additional_tools"); keepToolDeclarations && extra.IsArray() && len(extra.Array()) > 0 {
+		item := ojson.NewDocString(`{"type":"additional_tools","role":"developer"}`)
+		_ = item.SetRaw("tools", extra.Raw)
+		retained = append(retained, item.String())
+	}
+	retained = append(retained, summaryPrompt)
+	_ = doc.SetRaw("input", "["+strings.Join(retained, ",")+"]")
+
+	preservedAllowedTools, hasPreservedAllowedTools := "", false
+	if keepToolDeclarations {
+		preservedAllowedTools, hasPreservedAllowedTools = preserveCompactionAllowedToolsChoice(doc.Get("tool_choice"))
 	}
 
 	// Remove fields not needed or incompatible with summary generation
@@ -272,11 +339,9 @@ func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 		"type",
 		"event_id",
 		"stream",
-		"tools",
 		"tool_choice",
 		"previous_response_id",
 		"parallel_tool_calls",
-		"additional_tools",
 		"truncation",
 		"metadata",
 		"text",
@@ -284,7 +349,43 @@ func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 		_ = util.DeleteJSONDocIfExists(doc, field)
 	}
 
+	if keepToolDeclarations {
+		_ = util.DeleteJSONDocIfExists(doc, "additional_tools")
+		if hasPreservedAllowedTools {
+			_ = doc.SetRaw("tool_choice", preservedAllowedTools)
+		} else {
+			_ = doc.SetRaw("tool_choice", `{"type":"none"}`)
+		}
+	} else {
+		_ = doc.Delete("tools")
+		_ = doc.Delete("additional_tools")
+	}
 	_ = doc.Set("stream", false)
+}
+
+func preserveCompactionAllowedToolsChoice(toolChoice ojson.Result) (string, bool) {
+	if !toolChoice.Exists() || !toolChoice.IsObject() {
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(toolChoice.Get("type").String()), "allowed_tools") {
+		return "", false
+	}
+	tcDoc := ojson.NewDocString(toolChoice.Raw)
+	if toolsArr := tcDoc.Get("tools"); toolsArr.IsArray() {
+		items := toolsArr.Array()
+		filtered := make([]string, 0, len(items))
+		for _, entry := range items {
+			switch strings.ToLower(strings.TrimSpace(entry.Get("type").String())) {
+			case "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+				continue
+			}
+			filtered = append(filtered, entry.Raw)
+		}
+		if len(filtered) != len(items) {
+			_ = tcDoc.SetRaw("tools", "["+strings.Join(filtered, ",")+"]")
+		}
+	}
+	return tcDoc.String(), true
 }
 
 // deriveAntigravityCompactionKey derives an AES-256 key from the fixed CLIProxyAPI secret.
@@ -509,7 +610,7 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 
 	// 2. Antigravity Gemini format: response.candidates.0.content.parts or candidates.0.content.parts
 	candidates := ojson.GetBytesNoCopy(respPayload, "response.candidates")
-	if !candidates.Exists() {
+	if !candidates.IsArray() {
 		candidates = ojson.GetBytesNoCopy(respPayload, "candidates")
 	}
 	if candidates.IsArray() && len(candidates.Array()) > 0 {
@@ -556,9 +657,20 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 
 // BuildAntigravityCompactionStreamChunks creates SSE frames for compaction stream response.
 func BuildAntigravityCompactionStreamChunks(modelName, capsule string, inputTokens, outputTokens, totalTokens int) [][]byte {
+	return BuildAntigravityCompactionStreamChunksWithIDs(modelName, capsule, "", "", inputTokens, outputTokens, totalTokens)
+}
+
+// BuildAntigravityCompactionStreamChunksWithIDs creates SSE frames for compaction stream response while preserving non-empty IDs.
+func BuildAntigravityCompactionStreamChunksWithIDs(modelName, capsule, responseID, itemID string, inputTokens, outputTokens, totalTokens int) [][]byte {
 	now := time.Now().Unix()
-	responseID := fmt.Sprintf("resp_ag_compact_%d", time.Now().UnixNano())
-	itemID := fmt.Sprintf("cmp_ag_compact_%d", time.Now().UnixNano())
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		responseID = antigravityCompactionResponseIDPrefix + uuid.NewString()
+	}
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		itemID = antigravityCompactionItemIDPrefix + uuid.NewString()
+	}
 
 	itemInProgressDoc := ojson.NewDocString(`{"type":"compaction","status":"in_progress"}`)
 	_ = itemInProgressDoc.Set("id", itemID)
@@ -625,9 +737,20 @@ func BuildAntigravityCompactionStreamChunks(modelName, capsule string, inputToke
 
 // BuildAntigravityCompactionResponse creates JSON response for non-stream response.compaction.
 func BuildAntigravityCompactionResponse(modelName, capsule string, inputTokens, outputTokens, totalTokens int) []byte {
+	return BuildAntigravityCompactionResponseWithIDs(modelName, capsule, "", "", inputTokens, outputTokens, totalTokens)
+}
+
+// BuildAntigravityCompactionResponseWithIDs creates JSON response for non-stream response.compaction while preserving non-empty IDs.
+func BuildAntigravityCompactionResponseWithIDs(modelName, capsule, responseID, itemID string, inputTokens, outputTokens, totalTokens int) []byte {
 	now := time.Now().Unix()
-	responseID := fmt.Sprintf("resp_ag_compact_%d", time.Now().UnixNano())
-	itemID := fmt.Sprintf("cmp_ag_compact_%d", time.Now().UnixNano())
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		responseID = antigravityCompactionResponseIDPrefix + uuid.NewString()
+	}
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		itemID = antigravityCompactionItemIDPrefix + uuid.NewString()
+	}
 
 	itemDoc := ojson.NewDocString(`{"type":"compaction","status":"completed"}`)
 	_ = itemDoc.Set("id", itemID)
@@ -747,12 +870,14 @@ func BuildResponsesCompactionStreamChunksFromResponse(modelName string, compacti
 	if item.Get("type").String() != "compaction" || capsule == "" {
 		return nil, fmt.Errorf("extract summary: compaction item missing")
 	}
+	responseID := strings.TrimSpace(ojson.GetBytesNoCopy(compactionPayload, "id").String())
+	itemID := strings.TrimSpace(item.Get("id").String())
 	inputTokens := int(ojson.GetBytesNoCopy(compactionPayload, "usage.input_tokens").Int())
 	outputTokens := int(ojson.GetBytesNoCopy(compactionPayload, "usage.output_tokens").Int())
 	totalTokens := int(ojson.GetBytesNoCopy(compactionPayload, "usage.total_tokens").Int())
 	cachedTokens := int(ojson.GetBytesNoCopy(compactionPayload, "usage.input_tokens_details.cached_tokens").Int())
 	reasoningTokens := int(ojson.GetBytesNoCopy(compactionPayload, "usage.output_tokens_details.reasoning_tokens").Int())
-	chunks := BuildAntigravityCompactionStreamChunks(modelName, capsule, inputTokens, outputTokens, totalTokens)
+	chunks := BuildAntigravityCompactionStreamChunksWithIDs(modelName, capsule, responseID, itemID, inputTokens, outputTokens, totalTokens)
 	for i := range chunks {
 		chunks[i] = PatchResponsesCompactionStreamUsage(chunks[i], inputTokens, outputTokens, totalTokens, cachedTokens, reasoningTokens)
 	}

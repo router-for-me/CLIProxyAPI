@@ -1,13 +1,14 @@
 package signature
 
 import (
-	"encoding/json"
-	"github.com/MoeForge/moego/base64"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -438,6 +439,216 @@ func TestValidateGeminiThoughtSignatures_RejectsInvalidTextPartSignature(t *test
 	}
 }
 
+func TestValidateGeminiThoughtSignatures_IgnoresNullToolFields(t *testing.T) {
+	sig := testGemini3ThoughtSignature([]byte{0x01, 0x0c, 0x39})
+
+	t.Run("accepts_real_first_function_call_after_null_function_call_thought", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{
+				"role": "model",
+				"parts": [
+					{"text": "thinking", "thought": true, "functionCall": null},
+					{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "thoughtSignature": "skip_thought_signature_validator"}
+				]
+			}]
+		}`)
+		if err := ValidateGeminiThoughtSignatures(input, GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); err != nil {
+			t.Fatalf("expected valid payload with null functionCall on leading thought, got %v", err)
+		}
+	})
+
+	t.Run("accepts_signed_function_call_with_null_function_response", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{
+				"role": "model",
+				"parts": [
+					{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "functionResponse": null, "thoughtSignature": "` + sig + `"}
+				]
+			}]
+		}`)
+		if err := ValidateGeminiThoughtSignatures(input); err != nil {
+			t.Fatalf("expected valid signed functionCall with null functionResponse, got %v", err)
+		}
+	})
+}
+
+func TestValidateGeminiFunctionCallPairing_IgnoresNullToolFields(t *testing.T) {
+	t.Run("accepts_leading_null_function_call_and_paired_response", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"text": "thinking", "thought": true, "functionCall": null, "functionResponse": null},
+						{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "functionResponse": null}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionCall": null, "functionResponse": {"id": "call-1", "name": "read_file", "response": {"ok": true}}}
+					]
+				}
+			]
+		}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("expected valid pairing with null tool fields, got %v", err)
+		}
+	})
+
+	t.Run("null_camel_case_falls_through_to_snake_case_object", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": null, "function_call": {"id": "call-1", "name": "read_file", "args": {}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionResponse": null, "function_response": {"id": "call-1", "name": "read_file", "response": {"ok": true}}}
+					]
+				}
+			]
+		}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("expected valid pairing falling through null camelCase to snake_case, got %v", err)
+		}
+	})
+}
+
+func TestValidateGeminiThoughtSignatures_NonArrayTopLevelContentsFallsThroughToRequestContents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		topValue   string
+		wantErrSub string
+	}{
+		{
+			name:       "null_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "null",
+			wantErrSub: "request.contents[0].parts[0]: missing thoughtSignature on first functionCall",
+		},
+		{
+			name:       "object_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "{}",
+			wantErrSub: "request.contents[0].parts[0]: missing thoughtSignature on first functionCall",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{
+				"contents": ` + tc.topValue + `,
+				"request": {
+					"contents": [{
+						"role": "model",
+						"parts": [
+							{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}}
+						]
+					}]
+				}
+			}`)
+			err := ValidateGeminiThoughtSignatures(input)
+			if err == nil {
+				t.Fatalf("expected validation error on request.contents when top-level contents is %s, got nil", tc.topValue)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("ValidateGeminiThoughtSignatures() err = %v, want substring %q", err, tc.wantErrSub)
+			}
+		})
+	}
+
+	t.Run("null_top_level_contents_accepts_valid_request_contents", func(t *testing.T) {
+		input := []byte(`{
+			"contents": null,
+			"request": {
+				"contents": [{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "thoughtSignature": "skip_thought_signature_validator"}
+					]
+				}]
+			}
+		}`)
+		if err := ValidateGeminiThoughtSignatures(input, GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); err != nil {
+			t.Fatalf("expected valid request.contents with top-level contents=null, got %v", err)
+		}
+	})
+
+	t.Run("top_level_array_contents_takes_precedence_over_request_contents", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [{
+				"role": "model",
+				"parts": [
+					{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}}
+				]
+			}],
+			"request": {
+				"contents": [{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call-1", "name": "read_file", "args": {}}, "thoughtSignature": "skip_thought_signature_validator"}
+					]
+				}]
+			}
+		}`)
+		err := ValidateGeminiThoughtSignatures(input, GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true})
+		if err == nil {
+			t.Fatal("expected error from top-level contents array")
+		}
+		if !strings.Contains(err.Error(), "contents[0].parts[0]: missing thoughtSignature on first functionCall") || strings.Contains(err.Error(), "request.contents") {
+			t.Fatalf("expected top-level contents path in error, got %v", err)
+		}
+	})
+}
+
+func TestValidateGeminiFunctionCallPairing_NonArrayTopLevelContentsFallsThroughToRequestContents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		topValue   string
+		wantErrSub string
+	}{
+		{
+			name:       "null_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "null",
+			wantErrSub: "request.contents[0].parts[0]: missing functionCall.name",
+		},
+		{
+			name:       "object_top_level_contents_does_not_shadow_request_contents",
+			topValue:   "{}",
+			wantErrSub: "request.contents[0].parts[0]: missing functionCall.name",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{
+				"contents": ` + tc.topValue + `,
+				"request": {
+					"contents": [{
+						"role": "model",
+						"parts": [
+							{"functionCall": {"id": "call-1", "args": {}}}
+						]
+					}]
+				}
+			}`)
+			err := ValidateGeminiFunctionCallPairing(input)
+			if err == nil {
+				t.Fatalf("expected pairing validation error on request.contents when top-level contents is %s, got nil", tc.topValue)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("ValidateGeminiFunctionCallPairing() err = %v, want substring %q", err, tc.wantErrSub)
+			}
+		})
+	}
+
+	t.Run("null_top_level_contents_without_request_contents_returns_nil", func(t *testing.T) {
+		input := []byte(`{"contents": null}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("expected nil when no array contents exists, got %v", err)
+		}
+	})
+}
+
 func TestValidateGeminiFunctionCallPairing_ValidParallelGroup(t *testing.T) {
 	input := []byte(`{
 		"contents": [
@@ -760,4 +971,162 @@ func TestInspectGeminiThoughtSignature_BareTinkRequiresVertexKeyID(t *testing.T)
 	if !IsGeminiVertexBareTinkSignature("gemini#" + testGeminiBareTinkSignature(405)) {
 		t.Fatal("provider-prefixed Vertex signature must be recognized")
 	}
+}
+
+func TestValidateGeminiFunctionCallPairing_AcceptsOutOfOrderIDMatchedParallelResponses(t *testing.T) {
+	t.Run("distinct_tools_reversed", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call-bash", "name": "Bash", "args": {"cmd": "ls"}}},
+						{"functionCall": {"id": "call-read", "name": "Read", "args": {"path": "a.go"}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionResponse": {"id": "call-read", "name": "Read", "response": {"result": "file"}}},
+						{"functionResponse": {"id": "call-bash", "name": "Bash", "response": {"result": "ok"}}}
+					]
+				}
+			]
+		}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("out-of-order ID-matched parallel responses should pass: %v", err)
+		}
+	})
+
+	t.Run("same_tool_name_permuted", func(t *testing.T) {
+		input := []byte(`{
+			"contents": [
+				{
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call-1", "name": "web_search", "args": {"q": "a"}}},
+						{"functionCall": {"id": "call-2", "name": "web_search", "args": {"q": "b"}}},
+						{"functionCall": {"id": "call-3", "name": "web_search", "args": {"q": "c"}}}
+					]
+				},
+				{
+					"role": "user",
+					"parts": [
+						{"functionResponse": {"id": "call-3", "name": "web_search", "response": {"result": "r3"}}},
+						{"functionResponse": {"id": "call-1", "name": "web_search", "response": {"result": "r1"}}},
+						{"functionResponse": {"id": "call-2", "name": "web_search", "response": {"result": "r2"}}}
+					]
+				}
+			]
+		}`)
+		if err := ValidateGeminiFunctionCallPairing(input); err != nil {
+			t.Fatalf("permuted same-name ID-matched parallel responses should pass: %v", err)
+		}
+	})
+}
+
+func TestValidateGeminiFunctionCallPairing_RejectsInvalidOutOfOrderParallelResponses(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{
+			name: "duplicate_response_id",
+			input: `{
+				"contents": [
+					{"role": "model", "parts": [
+						{"functionCall": {"id": "call-1", "name": "Bash", "args": {}}},
+						{"functionCall": {"id": "call-2", "name": "Read", "args": {}}}
+					]},
+					{"role": "user", "parts": [
+						{"functionResponse": {"id": "call-1", "name": "Bash", "response": {}}},
+						{"functionResponse": {"id": "call-1", "name": "Bash", "response": {}}}
+					]}
+				]
+			}`,
+			wantErr: "does not match functionCall.id",
+		},
+		{
+			name: "wrong_name_for_matched_id",
+			input: `{
+				"contents": [
+					{"role": "model", "parts": [
+						{"functionCall": {"id": "call-1", "name": "Bash", "args": {}}},
+						{"functionCall": {"id": "call-2", "name": "Read", "args": {}}}
+					]},
+					{"role": "user", "parts": [
+						{"functionResponse": {"id": "call-2", "name": "Bash", "response": {}}},
+						{"functionResponse": {"id": "call-1", "name": "Read", "response": {}}}
+					]}
+				]
+			}`,
+			wantErr: "does not match functionCall.name",
+		},
+		{
+			name: "missing_id_in_parallel_responses",
+			input: `{
+				"contents": [
+					{"role": "model", "parts": [
+						{"functionCall": {"id": "call-1", "name": "Bash", "args": {}}},
+						{"functionCall": {"id": "call-2", "name": "Read", "args": {}}}
+					]},
+					{"role": "user", "parts": [
+						{"functionResponse": {"id": "call-2", "name": "Read", "response": {}}},
+						{"functionResponse": {"name": "Bash", "response": {}}}
+					]}
+				]
+			}`,
+			wantErr: "missing functionResponse.id",
+		},
+		{
+			name: "idless_calls_remain_positional",
+			input: `{
+				"contents": [
+					{"role": "model", "parts": [
+						{"functionCall": {"name": "Bash", "args": {}}},
+						{"functionCall": {"name": "Read", "args": {}}}
+					]},
+					{"role": "user", "parts": [
+						{"functionResponse": {"name": "Read", "response": {}}},
+						{"functionResponse": {"name": "Bash", "response": {}}}
+					]}
+				]
+			}`,
+			wantErr: "does not match functionCall.name",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateGeminiFunctionCallPairing([]byte(tc.input))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateGeminiFunctionCallPairing() err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func BenchmarkValidateGeminiFunctionCallPairingParallel(b *testing.B) {
+	aligned := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"Bash","args":{}}},{"functionCall":{"id":"call-2","name":"Read","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"Bash","response":{"result":"ok"}}},{"functionResponse":{"id":"call-2","name":"Read","response":{"result":"file"}}}]}]}`)
+	outOfOrder := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"Bash","args":{}}},{"functionCall":{"id":"call-2","name":"Read","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"call-2","name":"Read","response":{"result":"file"}}},{"functionResponse":{"id":"call-1","name":"Bash","response":{"result":"ok"}}}]}]}`)
+
+	b.Run("aligned", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := ValidateGeminiFunctionCallPairing(aligned); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("out_of_order", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := ValidateGeminiFunctionCallPairing(outOfOrder); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

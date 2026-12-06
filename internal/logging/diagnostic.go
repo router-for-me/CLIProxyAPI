@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 const (
@@ -24,11 +26,46 @@ var (
 	diagnosticStatusPattern       = regexp.MustCompile(`(?i)\bstatus(?:\s+code)?\s*[:=]?\s*([1-5][0-9]{2})\b`)
 )
 
+func hasInlinePLTMarker(s string) bool {
+	for i := 0; i+3 < len(s); i++ {
+		if (s[i] == 'p' || s[i] == 'P') &&
+			(s[i+1] == 'l' || s[i+1] == 'L') &&
+			(s[i+2] == 't' || s[i+2] == 'T') &&
+			s[i+3] == '=' {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactCredentialSecrets replaces bare Google OAuth access/refresh tokens
+// (ya29.*, 1//*), sk-* API keys, and query or standalone plt=* values in s with
+// [REDACTED] while preserving surrounding text and JSON structure.
+func RedactCredentialSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	if !strings.Contains(s, "ya29.") && !strings.Contains(s, "1//") && !strings.Contains(s, "sk-") && !hasInlinePLTMarker(s) {
+		return s
+	}
+	return util.RedactCredentialSecrets(s)
+}
+
+// RedactInlineSecrets delegates to RedactCredentialSecrets.
+func RedactInlineSecrets(s string) string {
+	return RedactCredentialSecrets(s)
+}
+
 // SafeDiagnosticForLog returns a bounded, single-line diagnostic suitable for
 // ordinary application logs. It preserves the access-token-expired signal while
 // redacting credential values and URL userinfo.
 func SafeDiagnosticForLog(message string) string {
-	excerpt, sourceTruncated := diagnosticRunePrefix(message, diagnosticLogScanRuneLimit)
+	// Scan past diagnosticLogScanRuneLimit before inline-secret redaction so
+	// secrets straddling the truncation boundary cannot leak partial prefixes.
+	window, windowTruncated := diagnosticRunePrefix(message, diagnosticLogScanRuneLimit+256)
+	redactedWindow := RedactCredentialSecrets(window)
+	excerpt, excerptTruncated := diagnosticRunePrefix(redactedWindow, diagnosticLogScanRuneLimit)
+	sourceTruncated := windowTruncated || excerptTruncated
 	if sourceTruncated && !accessTokenExpiredLogPattern.MatchString(excerpt) {
 		if marker := accessTokenExpiredLogPattern.FindString(message); marker != "" {
 			excerpt += " ... " + marker
@@ -42,6 +79,7 @@ func SafeDiagnosticForLog(message string) string {
 	excerpt = urlUserinfoLogPattern.ReplaceAllString(excerpt, `${1}[REDACTED]@`)
 	excerpt = sensitiveLogAssignmentPattern.ReplaceAllString(excerpt, `${1}"[REDACTED]"`)
 	excerpt = authorizationLogPattern.ReplaceAllString(excerpt, `${1} [REDACTED]`)
+	excerpt = RedactCredentialSecrets(excerpt)
 
 	return truncateDiagnosticLogExcerpt(excerpt, sourceTruncated)
 }

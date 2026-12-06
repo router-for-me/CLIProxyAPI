@@ -138,6 +138,8 @@ type handlerDirectExecutorInterceptorHost struct {
 	handlerDirectExecutorRouteHost
 	afterAuthCalled bool
 	afterAuthReq    pluginapi.RequestInterceptRequest
+	responseCalled  bool
+	responseReq     pluginapi.ResponseInterceptRequest
 }
 
 func (h *handlerDirectExecutorInterceptorHost) HasRequestInterceptors() bool { return true }
@@ -160,6 +162,8 @@ func (h *handlerDirectExecutorInterceptorHost) InterceptRequestAfterAuth(ctx con
 }
 
 func (h *handlerDirectExecutorInterceptorHost) InterceptResponse(ctx context.Context, req pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
+	h.responseCalled = true
+	h.responseReq = req
 	return pluginapi.ResponseInterceptResponse{Headers: cloneHeader(req.ResponseHeaders), Body: cloneBytes(req.Body)}
 }
 
@@ -380,7 +384,7 @@ func TestApplyModelRouterSkipsHostsWithoutRouters(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 
-	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 	if got.ExecutorPluginID != "" {
 		t.Fatalf("applyModelRouter() = %#v, want no routing decision", got)
 	}
@@ -413,7 +417,7 @@ func TestApplyModelRouterSkipsHostWithoutDetector(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 
-	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 	if got.ExecutorPluginID != "" || got.Provider != "" {
 		t.Fatalf("applyModelRouter() = %#v, want no routing decision", got)
 	}
@@ -435,7 +439,7 @@ func TestApplyModelRouterRestoresQueryFromContext(t *testing.T) {
 	// execOptions.Query is intentionally empty; the inbound query must be recovered
 	// from the embedded gin context, mirroring plain HTTP requests.
 	ctx := contextWithQuery(url.Values{"session": []string{"abc"}})
-	handler.applyModelRouter(ctx, "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	handler.applyModelRouter(ctx, "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 
 	if gotQuery.Get("session") != "abc" {
 		t.Fatalf("route query = %#v, want session=abc recovered from gin context", gotQuery)
@@ -859,4 +863,60 @@ func TestQueryFromContextNilURLDoesNotPanic(t *testing.T) {
 	if got := queryFromContext(ctx); got != nil {
 		t.Fatalf("queryFromContext() = %#v, want nil when URL is nil", got)
 	}
+}
+
+func TestResponseInterceptRequest_SetsKindForPluginExecutorExecuteAndCount(t *testing.T) {
+	t.Run("plugin_executor_execution", func(t *testing.T) {
+		originalModel := "plugin-exec-kind-model"
+		host := &handlerDirectExecutorInterceptorHost{}
+		host.hasRouters = true
+		host.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+			return pluginapi.ModelRouteResponse{
+				Handled:    true,
+				TargetKind: pluginapi.ModelRouteTargetExecutor,
+				Target:     "exec-plugin",
+			}, true
+		}
+		handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+		handler.SetModelRouterHost(host)
+		handler.SetPluginHost(host)
+
+		body, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai", originalModel, []byte(fmt.Sprintf(`{"model":%q}`, originalModel)), "")
+		if errMsg != nil || string(body) != "direct-ok" {
+			t.Fatalf("ExecuteWithAuthManager() body = %q, error = %#v", body, errMsg)
+		}
+		if !host.responseCalled {
+			t.Fatal("InterceptResponse was not called for plugin executor execution")
+		}
+		if host.responseReq.Kind != pluginapi.ResponseInterceptKindExecution {
+			t.Fatalf("ResponseInterceptRequest.Kind = %q, want %q", host.responseReq.Kind, pluginapi.ResponseInterceptKindExecution)
+		}
+	})
+
+	t.Run("plugin_executor_count_tokens", func(t *testing.T) {
+		originalModel := "plugin-count-kind-model"
+		host := &handlerDirectExecutorInterceptorHost{}
+		host.hasRouters = true
+		host.route = func(_ context.Context, _ pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+			return pluginapi.ModelRouteResponse{
+				Handled:    true,
+				TargetKind: pluginapi.ModelRouteTargetExecutor,
+				Target:     "count-plugin",
+			}, true
+		}
+		handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+		handler.SetModelRouterHost(host)
+		handler.SetPluginHost(host)
+
+		body, _, errMsg := handler.ExecuteCountWithAuthManager(context.Background(), "claude", originalModel, []byte(fmt.Sprintf(`{"model":%q}`, originalModel)), "")
+		if errMsg != nil || string(body) != "7" {
+			t.Fatalf("ExecuteCountWithAuthManager() body = %q, error = %#v", body, errMsg)
+		}
+		if !host.responseCalled {
+			t.Fatal("InterceptResponse was not called for plugin executor count")
+		}
+		if host.responseReq.Kind != pluginapi.ResponseInterceptKindCountTokens {
+			t.Fatalf("ResponseInterceptRequest.Kind = %q, want %q", host.responseReq.Kind, pluginapi.ResponseInterceptKindCountTokens)
+		}
+	})
 }
