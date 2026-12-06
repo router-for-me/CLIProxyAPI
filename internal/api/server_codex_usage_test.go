@@ -146,9 +146,23 @@ func TestCodexUsagePayloadElapsedWindowsAndPlanFallback(t *testing.T) {
 	if rateLimit["limit_reached"] != false || rateLimit["allowed"] != true {
 		t.Fatalf("rate_limit flags = %#v, want allowed", rateLimit)
 	}
-	primary, ok := rateLimit["primary_window"].(gin.H)
-	if !ok || primary["used_percent"] != 0 || primary["limit_window_seconds"] != int64(300*60) {
-		t.Fatalf("elapsed primary_window = %#v, want idle 5h window", rateLimit["primary_window"])
+	// The next reset of an elapsed window is unknown, so it is left out.
+	if _, ok := rateLimit["primary_window"]; ok {
+		t.Fatalf("elapsed primary_window = %#v, want omitted", rateLimit["primary_window"])
+	}
+}
+
+func TestCodexUsagePayloadKeepsUpstreamDisallowed(t *testing.T) {
+	now := time.Now()
+	signals := codexUsageSignals(now.Add(time.Hour), now.Add(48*time.Hour), "40", "60")
+	signals["X-Codex-Allowed"] = "false"
+	signals["X-Codex-Limit-Reached"] = "false"
+	codex := &auth.Auth{ID: "codex-a", Provider: "codex", Status: auth.StatusActive, Quota: auth.QuotaState{
+		ObservedAt: now, Signals: signals,
+	}}
+	rateLimit, ok := codexUsagePayload([]*auth.Auth{codex}, now)["rate_limit"].(gin.H)
+	if !ok || rateLimit["allowed"] != false || rateLimit["limit_reached"] != false {
+		t.Fatalf("rate_limit = %#v, want allowed=false, limit_reached=false", rateLimit)
 	}
 }
 

@@ -46,43 +46,41 @@ func codexUsagePayload(auths []*coreauth.Auth, now time.Time) gin.H {
 	rateLimit := gin.H{}
 	limitReached, elapsed := false, false
 	for _, window := range usageReportWindows(auth) {
-		seconds := int64(window.Duration / time.Second)
-		var snapshot gin.H
-		switch {
-		case !window.ResetAt.IsZero() && !window.ResetAt.After(now):
-			// The window rolled over after the snapshot; report it idle, the
-			// way upstream reports a window that has not started yet.
-			elapsed = true
-			if seconds <= 0 {
-				continue
-			}
-			snapshot = gin.H{
-				"used_percent":         0,
-				"limit_window_seconds": seconds,
-				"reset_after_seconds":  seconds,
-				"reset_at":             now.Add(window.Duration).Unix(),
-			}
-		case window.UsedPercent != nil && !window.ResetAt.IsZero():
-			used := int64(math.Round(*window.UsedPercent))
-			limitReached = limitReached || used >= 100
-			snapshot = gin.H{
-				"used_percent":         used,
-				"limit_window_seconds": seconds,
-				"reset_after_seconds":  int64(math.Ceil(window.ResetAt.Sub(now).Seconds())),
-				"reset_at":             window.ResetAt.Unix(),
-			}
-		default:
+		if window.ResetAt.IsZero() {
 			continue
 		}
-		rateLimit[window.Name+"_window"] = snapshot
+		if !window.ResetAt.After(now) {
+			// The window rolled over after the snapshot; its next reset is
+			// unknown until a new snapshot arrives, so it is left out.
+			elapsed = true
+			continue
+		}
+		if window.UsedPercent == nil {
+			continue
+		}
+		used := int64(math.Round(*window.UsedPercent))
+		limitReached = limitReached || used >= 100
+		rateLimit[window.Name+"_window"] = gin.H{
+			"used_percent":         used,
+			"limit_window_seconds": int64(window.Duration / time.Second),
+			"reset_after_seconds":  int64(math.Ceil(window.ResetAt.Sub(now).Seconds())),
+			"reset_at":             window.ResetAt.Unix(),
+		}
 	}
-	// An upstream limit-reached flag is only trusted while every window of
-	// the snapshot is still current.
-	if reached, err := strconv.ParseBool(strings.TrimSpace(signals["X-Codex-Limit-Reached"])); err == nil && reached && !elapsed {
-		limitReached = true
+	allowed := !limitReached
+	// Upstream flags are only trusted while every window of the snapshot is
+	// still current.
+	if !elapsed {
+		if reached, err := strconv.ParseBool(strings.TrimSpace(signals["X-Codex-Limit-Reached"])); err == nil && reached {
+			limitReached = true
+			allowed = false
+		}
+		if ok, err := strconv.ParseBool(strings.TrimSpace(signals["X-Codex-Allowed"])); err == nil && !ok {
+			allowed = false
+		}
 	}
 	rateLimit["limit_reached"] = limitReached
-	rateLimit["allowed"] = !limitReached
+	rateLimit["allowed"] = allowed
 	payload["rate_limit"] = rateLimit
 
 	hasCredits, errHas := strconv.ParseBool(strings.TrimSpace(signals["X-Codex-Credits-Has-Credits"]))
