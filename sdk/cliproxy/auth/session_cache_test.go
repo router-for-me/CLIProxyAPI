@@ -1240,3 +1240,57 @@ func TestSessionCache_CapTrimmingPrunesEvictedAliasesFromMetadataAndParentIndex(
 		}
 	})
 }
+
+func TestSessionCache_MarkSessionCrossAccountForScopeAndAuth(t *testing.T) {
+	t.Parallel()
+
+	cache := NewSessionCache(time.Hour)
+	defer cache.Stop()
+	cache.protectModel = func(model string) bool {
+		return model == "claude-opus-4-6"
+	}
+
+	const (
+		sid     = "session:scoped-cross-acct"
+		callerA = "caller-a"
+		callerB = "caller-b"
+	)
+	keyAG := sessionAffinityCacheKey("antigravity", sid, "gemini-3-flash", callerA)
+	keyClaude := sessionAffinityCacheKey("claude", sid, "claude-sonnet-4-6", callerA)
+	keyProt := sessionAffinityCacheKey("claude", sid, "claude-opus-4-6", callerA)
+	keyOther := sessionAffinityCacheKey("claude", sid, "claude-sonnet-4-6", callerB)
+	keyGlobal := sessionAffinityCacheKey("claude", sid, "claude-sonnet-4-6", "")
+
+	cache.setSessionAliasesPreserveForeignOwners("auth-ag-2", "antigravity", sid, keyAG, false, []string{keyAG}, nil, callerA)
+	cache.setSessionAliasesPreserveForeignOwners("auth-cl-1", "claude", sid, keyClaude, false, []string{keyClaude}, nil, callerA)
+	cache.setSessionAliasesPreserveForeignOwners("auth-cl-1", "claude", sid, keyProt, false, []string{keyProt}, nil, callerA)
+	cache.setSessionAliasesPreserveForeignOwners("auth-cl-1", "claude", sid, keyOther, false, []string{keyOther}, nil, callerB)
+	cache.setSessionAliasesPreserveForeignOwners("auth-cl-1", "claude", sid, keyGlobal, false, []string{keyGlobal}, nil, "")
+
+	cache.MarkSessionCrossAccountForScopeAndAuth(callerA, "auth-ag-2", sid)
+
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyAG); !ok || !xa {
+		t.Fatalf("callerA antigravity = (xa=%v, ok=%v), want (true, true)", xa, ok)
+	}
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyClaude); !ok || !xa {
+		t.Fatalf("callerA cross-provider claude = (xa=%v, ok=%v), want (true, true)", xa, ok)
+	}
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyProt); !ok || xa {
+		t.Fatalf("callerA protected model on different auth = (xa=%v, ok=%v), want (false, true)", xa, ok)
+	}
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyOther); !ok || xa {
+		t.Fatalf("callerB isolated group = (xa=%v, ok=%v), want (false, true)", xa, ok)
+	}
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyGlobal); !ok || xa {
+		t.Fatalf("unscoped isolated group = (xa=%v, ok=%v), want (false, true)", xa, ok)
+	}
+
+	// Empty callerScope must only mark unscoped groups and never touch scoped tenants.
+	cache.MarkSessionCrossAccountForAuth("auth-ag-2", sid)
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyGlobal); !ok || !xa {
+		t.Fatalf("unscoped group after MarkSessionCrossAccountForAuth = (xa=%v, ok=%v), want (true, true)", xa, ok)
+	}
+	if _, _, _, xa, ok := cache.PeekWithBinding(keyOther); !ok || xa {
+		t.Fatalf("callerB isolated group after unscoped mark = (xa=%v, ok=%v), want (false, true)", xa, ok)
+	}
+}

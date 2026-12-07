@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -389,9 +390,9 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 
 // A provider may bind opaque tool or response IDs to their originating
 // credential. Resolve that binding before the normal availability checks.
-func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
+func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Options, error) {
 	if pinnedAuthIDFromMetadata(opts.Metadata) != "" {
-		return opts
+		return opts, nil
 	}
 	homeMode := m.HomeEnabled()
 	if homeMode && slices.Contains(providers, "home") && !slices.Contains(providers, copilot.Provider) {
@@ -399,24 +400,46 @@ func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, 
 		providers = append(slices.Clone(providers), copilot.Provider)
 	}
 	for _, provider := range providers {
-		exec, _ := m.Executor(provider)
-		router, ok := exec.(interface {
-			ContinuationAuth(cliproxyexecutor.Request, cliproxyexecutor.Options) string
-		})
+		exec, ok := m.Executor(provider)
 		if !ok {
 			continue
 		}
 		lookupOpts := opts
-		if homeMode && provider == copilot.Provider {
+		homeCopilot := homeMode && provider == copilot.Provider
+		if homeCopilot {
 			setHomeCopilotCallerScope(ctx, &lookupOpts)
 		}
-		if owner := router.ContinuationAuth(req, lookupOpts); owner != "" {
+		var owner string
+		var err error
+		switch router := exec.(type) {
+		case interface {
+			ContinuationAuth(context.Context, cliproxyexecutor.Request, cliproxyexecutor.Options) (string, error)
+		}:
+			owner, err = router.ContinuationAuth(ctx, req, lookupOpts)
+		case interface {
+			ContinuationAuth(cliproxyexecutor.Request, cliproxyexecutor.Options) string
+		}:
+			owner = router.ContinuationAuth(req, lookupOpts)
+		default:
+			continue
+		}
+		if err != nil {
+			if !homeCopilot || ctx.Err() != nil || copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName) != "" {
+				return opts, err
+			}
+			// Unknown names may be Home aliases for another provider. Only a
+			// resolved Fusion route should fail on this speculative lookup.
+			opts.Metadata = cloneRequestMetadata(opts.Metadata)
+			opts.Metadata[copilot.ContinuationErrorMetadataKey] = err
+			continue
+		}
+		if owner != "" {
 			opts.Metadata = cloneRequestMetadata(opts.Metadata)
 			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
-			return opts
+			return opts, nil
 		}
 	}
-	return opts
+	return opts, nil
 }
 
 // Execute performs a non-streaming execution using the configured selector and executor.
@@ -443,7 +466,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
-	opts = m.withContinuationAuth(ctx, normalized, req, opts)
+	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
+	if errOwner != nil {
+		return cliproxyexecutor.Response{}, errOwner
+	}
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
@@ -643,7 +669,10 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
-	opts = m.withContinuationAuth(ctx, normalized, req, opts)
+	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
+	if errOwner != nil {
+		return cliproxyexecutor.Response{}, errOwner
+	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -742,7 +771,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
-	opts = m.withContinuationAuth(ctx, normalized, req, opts)
+	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
+	if errOwner != nil {
+		return nil, errOwner
+	}
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread

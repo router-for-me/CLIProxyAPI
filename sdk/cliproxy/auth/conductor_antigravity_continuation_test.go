@@ -180,13 +180,24 @@ func (d *antigravityContHomeDispatcher) RPopAuthWithSessionHierarchy(_ context.C
 type homeCopilotLookupTestExecutor struct {
 	antigravityContPinTestExecutor
 	callerScope string
+	owner       string
 }
 
 func (*homeCopilotLookupTestExecutor) Identifier() string { return "copilot" }
 
 func (e *homeCopilotLookupTestExecutor) ContinuationAuth(_ cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
 	e.callerScope = stringMetadataValue(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
-	return ""
+	return e.owner
+}
+
+func TestLegacyContinuationAuthPinsOwner(t *testing.T) {
+	lookup := &homeCopilotLookupTestExecutor{owner: "legacy-owner"}
+	m := NewManager(nil, nil, nil)
+	m.RegisterExecutor(lookup)
+	opts, err := m.withContinuationAuth(t.Context(), []string{lookup.Identifier()}, cliproxyexecutor.Request{}, cliproxyexecutor.Options{})
+	if got := pinnedAuthIDFromMetadata(opts.Metadata); err != nil || got != lookup.owner {
+		t.Fatalf("pinned auth = %q, error = %v, want %q", got, err, lookup.owner)
+	}
 }
 
 func TestAntigravityContinuationTokenPinsViaHomeEntryPoint(t *testing.T) {

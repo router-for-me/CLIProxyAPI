@@ -146,6 +146,86 @@ func TestStripInvalidClaudeThinkingBlocks_AllowsEmptySignatureEmptyTextPlacehold
 	}
 }
 
+func TestClaudeThinkingBlockText_EmptyTextFallsThroughToThinking(t *testing.T) {
+	cases := []struct {
+		name            string
+		raw             string
+		wantText        string
+		wantPlaceholder bool
+	}{
+		{
+			name:            "empty_text_with_non_empty_thinking",
+			raw:             `{"type":"thinking","text":"","thinking":"step 1","signature":""}`,
+			wantText:        "step 1",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "whitespace_text_with_non_empty_thinking",
+			raw:             `{"type":"thinking","text":"   ","thinking":"step 1","signature":""}`,
+			wantText:        "step 1",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "nested_object_empty_text_falls_through_to_thinking",
+			raw:             `{"type":"thinking","thinking":{"text":"","thinking":"nested step"},"signature":""}`,
+			wantText:        "nested step",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "nested_object_whitespace_text_falls_through_to_thinking",
+			raw:             `{"type":"thinking","text":"","thinking":{"text":"  ","thinking":"nested step"},"signature":""}`,
+			wantText:        "nested step",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "both_empty_remains_placeholder",
+			raw:             `{"type":"thinking","text":"","thinking":"","signature":""}`,
+			wantText:        "",
+			wantPlaceholder: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			part := ojson.Parse(tc.raw)
+			if got := claudeThinkingBlockText(part); got != tc.wantText {
+				t.Fatalf("claudeThinkingBlockText(%s) = %q, want %q", tc.raw, got, tc.wantText)
+			}
+			if got := isEmptyClaudeThinkingPlaceholder(part); got != tc.wantPlaceholder {
+				t.Fatalf("isEmptyClaudeThinkingPlaceholder(%s) = %v, want %v", tc.raw, got, tc.wantPlaceholder)
+			}
+		})
+	}
+}
+
+func TestStripInvalidClaudeThinkingBlocks_EmptyTextWithNonEmptyThinkingIsStripped(t *testing.T) {
+	input := []byte(`{
+		"messages": [{"role":"assistant","content":[
+			{"type":"thinking","text":"","thinking":"step 1","signature":""},
+			{"type":"thinking","thinking":{"text":"   ","thinking":"nested step"},"signature":""},
+			{"type":"text","text":"Answer"}
+		]}]
+	}`)
+
+	out := StripInvalidClaudeThinkingBlocks(input, ClaudeSignatureValidationOptions{
+		Base64Only:                       true,
+		AllowEmptySignatureWithEmptyText: true,
+	})
+	content := ojson.GetBytes(out, "messages.0.content").Array()
+	if len(content) != 1 || content[0].Get("text").String() != "Answer" {
+		t.Fatalf("expected unsigned non-empty thinking blocks to be stripped, got: %s", string(out))
+	}
+
+	sanitized, report := SanitizeClaudeMessagesSignaturesForModel(input, "claude-sonnet-4-6")
+	if report.DroppedBlocks != 2 {
+		t.Fatalf("report.DroppedBlocks = %d, want 2: %+v", report.DroppedBlocks, report)
+	}
+	sanitizedContent := ojson.GetBytes(sanitized, "messages.0.content").Array()
+	if len(sanitizedContent) != 1 || sanitizedContent[0].Get("text").String() != "Answer" {
+		t.Fatalf("expected SanitizeClaudeMessagesSignaturesForModel to drop unsigned non-empty thinking blocks, got: %s", string(sanitized))
+	}
+}
+
 func TestStripInvalidClaudeThinkingBlocks_StrictRemovesMalformedClaudeTree(t *testing.T) {
 	sig := base64.StdEncoding.EncodeToString([]byte{0x12, 0xFF, 0xFE, 0xFD})
 	input := []byte(`{
