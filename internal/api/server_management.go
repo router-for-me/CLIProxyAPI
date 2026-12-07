@@ -260,7 +260,7 @@ func (s *Server) pluginManagementNoRoute(c *gin.Context) {
 		}
 		return
 	}
-	if s.pluginHost != nil && serveDataPlaneNoRoute(c, s.pluginHost, AuthMiddleware(s.accessManager)) {
+	if s.pluginHost != nil && serveDataPlaneNoRoute(c, s.pluginHost, AuthMiddleware(s.accessManager), s.exampleAPIKeySafeModeActive.Load()) {
 		c.Abort()
 		return
 	}

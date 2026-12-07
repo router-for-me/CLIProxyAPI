@@ -24,12 +24,23 @@ type dataPlaneRouteHost interface {
 // aborts the context and the plugin is never invoked. A request whose route
 // disappears between the match and dispatch - for example because the plugin
 // was reloaded or disabled by the authentication provider - maps to 404.
-func serveDataPlaneNoRoute(c *gin.Context, host dataPlaneRouteHost, auth gin.HandlerFunc) bool {
+func serveDataPlaneNoRoute(c *gin.Context, host dataPlaneRouteHost, auth gin.HandlerFunc, exampleKeySafeMode bool) bool {
 	if c == nil || host == nil || c.Request == nil || c.Request.URL == nil {
 		return false
 	}
 	if !host.HasDataPlaneRoute(c.Request.Method, c.Request.URL.Path) {
 		return false
+	}
+	// The route table can gain a route after the middleware ran, so the gate is
+	// repeated here, immediately before authentication and dispatch.
+	if exampleKeySafeMode {
+		closeUnconsumedRequestOnAbort(c)
+		c.Header("X-CPA-SAFE-MODE", "example-api-key")
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"error":   "unsafe_example_api_key",
+			"message": "Proxy API endpoints are disabled because api-keys contains template values. Open /management.html?safe-mode=configure, update api-keys in Management, then retry.",
+		})
+		return true
 	}
 	if auth != nil {
 		auth(c)
