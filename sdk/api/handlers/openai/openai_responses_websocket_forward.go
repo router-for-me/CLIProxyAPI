@@ -311,7 +311,22 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				} else if eventType == "response.failed" {
 					// A failed response ends the turn without a completion
 					// identity; only its local-interrupt window closes.
-					turnEnded = true
+					// Known credential quota/cooldown errors are not recoverable on
+					// the same socket and must still consult the replay guard and
+					// route through terminal error normalization.
+					errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
+					if errMsg != nil && isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+						payloadErrMsg = errMsg
+						if h != nil {
+							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
+						}
+						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
+							cancel(payloadErrMsg.Error)
+							return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
+						}
+					} else {
+						turnEnded = true
+					}
 				}
 				markAPIResponseTimestamp(c)
 				if payloadErrMsg != nil {
@@ -605,7 +620,19 @@ func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
 	}
 	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
 		switch strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String())) {
-		case "usage_limit_reached", "model_cooldown":
+		case "usage_limit_reached", "model_cooldown", "subscription_sharing_usage_limit_exceeded":
+			return true
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload []byte) bool {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(payload, path).String()), "subscription_sharing_usage_limit_exceeded") {
 			return true
 		}
 	}
@@ -1323,17 +1350,22 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 	} else if respErrorNode := ojson.GetBytesNoCopy(payload, "response.error"); respErrorNode.Exists() && respErrorNode.IsObject() {
 		rawErr = []byte(respErrorNode.Raw)
 		promotedFromResponse = true
-	} else if isTOS {
+	} else if isTOS || isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) {
 		return buildResponsesWebsocketErrorPayload(errMsg)
 	} else {
 		return payload, nil
 	}
+	needsStatus429 := isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) &&
+		int(ojson.GetBytesNoCopy(payload, "status").Int()) != http.StatusTooManyRequests
 	_, needsCodeRewrite := resolvedResponsesWebsocketErrorCode(rawErr)
-	if !needsCodeRewrite && !isTOS && !promotedFromResponse {
+	if !needsCodeRewrite && !isTOS && !promotedFromResponse && !needsStatus429 {
 		return payload, nil
 	}
 	payloadDoc := ojson.NewDoc(payload)
 	if promotedFromResponse {
+		if errSet := payloadDoc.Set("type", wsEventTypeError); errSet != nil {
+			return nil, errSet
+		}
 		if errDel := payloadDoc.Delete("response"); errDel != nil {
 			return nil, errDel
 		}
@@ -1348,6 +1380,15 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 		}
 	} else if promotedFromResponse {
 		if errSet := payloadDoc.SetRawBytes("error", rawErr); errSet != nil {
+			return nil, errSet
+		}
+	}
+	if needsStatus429 {
+		if errSet := payloadDoc.Set("status", http.StatusTooManyRequests); errSet != nil {
+			return nil, errSet
+		}
+	} else if promotedFromResponse && int(ojson.GetBytesNoCopy(payload, "status").Int()) <= 0 && errMsg != nil && errMsg.StatusCode > 0 {
+		if errSet := payloadDoc.Set("status", errMsg.StatusCode); errSet != nil {
 			return nil, errSet
 		}
 	}
