@@ -368,8 +368,9 @@ func newCodexStatusErrWithCooling(statusCode int, body []byte, modelLevelCooling
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
 	errCode := statusCode
 	isUsageLimit := isCodexUsageLimitError(body)
+	isSubscriptionSharingLimit := isCodexSubscriptionSharingUsageLimitError(body)
 	isBillingQuota := isCodexBillingQuotaError(body)
-	credentialScoped := isBillingQuota || (isUsageLimit && !modelLevelCooling)
+	credentialScoped := isBillingQuota || isSubscriptionSharingLimit || (isUsageLimit && !modelLevelCooling)
 	transientCapacity := !isUsageLimit && !isBillingQuota && isCodexTransientCapacityError(body)
 	if transientCapacity || isUsageLimit || isBillingQuota {
 		errCode = http.StatusTooManyRequests
@@ -560,9 +561,27 @@ func isCodexUsageLimitError(errorBody []byte) bool {
 		ojson.GetBytesNoCopy(errorBody, "error.type").String(),
 		ojson.GetBytesNoCopy(errorBody, "type").String(),
 		ojson.GetBytesNoCopy(errorBody, "body.error.type").String(),
+		ojson.GetBytesNoCopy(errorBody, "error.code").String(),
+		ojson.GetBytesNoCopy(errorBody, "code").String(),
+		ojson.GetBytesNoCopy(errorBody, "body.error.code").String(),
 	}
 	for _, candidate := range candidates {
 		if strings.EqualFold(strings.TrimSpace(candidate), "usage_limit_reached") {
+			return true
+		}
+	}
+	return isCodexSubscriptionSharingUsageLimitError(errorBody)
+}
+
+// isCodexSubscriptionSharingUsageLimitError reports the credential-wide ChatGPT
+// subscription-sharing quota rejection. Unlike ordinary model quota, this limit
+// belongs to the account even when model-level cooling is enabled.
+func isCodexSubscriptionSharingUsageLimitError(errorBody []byte) bool {
+	if len(errorBody) == 0 {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "body.error.code", "response.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(errorBody, path).String()), "subscription_sharing_usage_limit_exceeded") {
 			return true
 		}
 	}
@@ -596,7 +615,9 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		return nil
 	}
 	for _, quota := range []ojson.Result{ojson.GetBytesNoCopy(errorBody, "error"), util.ParseGJSONBytesNoCopy(errorBody), ojson.GetBytesNoCopy(errorBody, "body.error")} {
-		if !strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+		quotaType := strings.TrimSpace(quota.Get("type").String())
+		quotaCode := strings.TrimSpace(quota.Get("code").String())
+		if !strings.EqualFold(quotaType, "usage_limit_reached") && !strings.EqualFold(quotaCode, "usage_limit_reached") && !strings.EqualFold(quotaCode, "subscription_sharing_usage_limit_exceeded") {
 			continue
 		}
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {
