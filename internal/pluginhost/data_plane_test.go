@@ -948,12 +948,19 @@ func TestHasDataPlaneRouteKeepsExactPath(t *testing.T) {
 }
 
 func TestServeDataPlaneHTTPSkipsBodyForNoContentAndHead(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusResetContent} {
+		testServeDataPlaneSkipsBody(t, status)
+	}
+}
+
+func testServeDataPlaneSkipsBody(t *testing.T, status int) {
+	t.Helper()
 	route := pluginapi.DataPlaneRoute{
 		Method: http.MethodPost,
 		Path:   "/v1/tools",
 		Handler: dataPlaneHandlerFunc(func(context.Context, pluginapi.DataPlaneRequest) (pluginapi.DataPlaneResponse, error) {
 			return pluginapi.DataPlaneResponse{
-				StatusCode: http.StatusNoContent,
+				StatusCode: status,
 				Headers:    http.Header{"X-Kept": []string{"yes"}},
 				Body:       []byte(`should-not-be-sent`),
 			}, nil
@@ -967,8 +974,8 @@ func TestServeDataPlaneHTTPSkipsBodyForNoContentAndHead(t *testing.T) {
 	if served := host.ServeDataPlaneHTTP(rec, req); !served {
 		t.Fatal("ServeDataPlaneHTTP() = false, want true")
 	}
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want 204", rec.Code)
+	if rec.Code != status {
+		t.Fatalf("status = %d, want %d", rec.Code, status)
 	}
 	if rec.Body.Len() != 0 {
 		t.Fatalf("body = %q, want empty", rec.Body.String())
