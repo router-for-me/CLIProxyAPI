@@ -391,7 +391,7 @@ func (h *Host) ServeDataPlaneHTTP(w http.ResponseWriter, r *http.Request) bool {
 	}
 	writeDataPlaneResponseHeaders(w.Header(), resp.Headers)
 	// A body is not allowed on 204/304 and must not be sent for HEAD.
-	if r.Method == http.MethodHead || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
+	if r.Method == http.MethodHead || statusCode == http.StatusNoContent || statusCode == http.StatusResetContent || statusCode == http.StatusNotModified {
 		w.WriteHeader(statusCode)
 		return true
 	}
