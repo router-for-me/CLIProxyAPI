@@ -70,6 +70,7 @@ func TestHomeHeartbeatWaitExit(t *testing.T) {
 		{"deadline", http.StatusServiceUnavailable, 30 * time.Second},
 		{"cancel", http.StatusServiceUnavailable, 0},
 		{"subscriber stopped", http.StatusServiceUnavailable, 0},
+		{"cleared", http.StatusServiceUnavailable, 0},
 		{"never connected", http.StatusServiceUnavailable, 0},
 		{"connected", http.StatusNoContent, 0},
 	} {
@@ -95,7 +96,7 @@ func TestHomeHeartbeatWaitExit(t *testing.T) {
 					engine.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/models", nil))
 				}()
 				synctest.Wait()
-				if tc.name == "cancel" || tc.name == "subscriber stopped" {
+				if tc.name == "cancel" || tc.name == "subscriber stopped" || tc.name == "cleared" {
 					select {
 					case <-done:
 						t.Fatal("request stopped before cancellation")
@@ -103,6 +104,8 @@ func TestHomeHeartbeatWaitExit(t *testing.T) {
 					}
 					if tc.name == "cancel" {
 						cancel()
+					} else if tc.name == "cleared" {
+						home.ClearCurrent()
 					} else {
 						stopSubscriber()
 					}

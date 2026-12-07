@@ -404,7 +404,11 @@ func waitForHomeReconnect(c *gin.Context, waiting chan struct{}) bool {
 		case <-stopped:
 			return false
 		case <-published:
-			published, _ = home.ReconnectSignals()
+			published, stopped = home.ReconnectSignals()
+			if published == nil {
+				// The reconnect wait was disabled (SetCurrent/ClearCurrent): stop waiting.
+				return home.Current().HeartbeatOK() && requestCtx.Err() == nil
+			}
 		}
 	}
 	return false
