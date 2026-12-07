@@ -5,6 +5,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -293,10 +295,41 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 		return
 	}
 	if errFetch != nil {
+		if c.Request.Method == http.MethodPost && pluginID == "cliproxy-antigravity" && auth.Provider == "agy" {
+			if link := pluginQuotaVerificationURL(errFetch.Error()); link != "" {
+				c.Header("Cache-Control", "no-store")
+				c.JSON(http.StatusForbidden, gin.H{
+					"error":            "Verify your account to continue",
+					"code":             "agy_validation_required",
+					"verification_url": link,
+				})
+				return
+			}
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to fetch quota: %v", errFetch)})
 		return
 	}
 	c.JSON(http.StatusOK, quotaResp)
+}
+
+var pluginQuotaVerificationMarker = regexp.MustCompile(`(?i)\b(?:VALIDATION_REQUIRED|verify your account to continue|please verify your account in your browser to continue)\b`)
+var pluginQuotaVerificationCandidate = regexp.MustCompile(`(?i)https://[^\s<>"'\\]+`)
+
+// Only return the Google sign-in continuation for an explicit verification challenge.
+// Other quota failures remain gateway errors, even if their messages contain URLs.
+func pluginQuotaVerificationURL(message string) string {
+	if !pluginQuotaVerificationMarker.MatchString(message) {
+		return ""
+	}
+	message = strings.NewReplacer(`\/`, `/`, `\u0026`, `&`).Replace(message)
+	for _, candidate := range pluginQuotaVerificationCandidate.FindAllString(message, -1) {
+		link, err := url.Parse(candidate)
+		if err == nil && link.Scheme == "https" && strings.EqualFold(link.Host, "accounts.google.com") &&
+			link.User == nil && link.EscapedPath() == "/v3/signin/continue" && link.RawQuery != "" && link.Fragment == "" {
+			return link.String()
+		}
+	}
+	return ""
 }
 
 // ResetPluginQuota handles DELETE /v0/management/plugins/:id/quota and POST /v0/management/plugins/:id/quota/reset
