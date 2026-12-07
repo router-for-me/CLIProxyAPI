@@ -1828,3 +1828,39 @@ func TestAntigravityPolicyErrorPrefersRequestDenialAcrossDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravity429_ResetsInAndLocalizedMessageRetryAfter(t *testing.T) {
+	wantDelay := time.Hour + 19*time.Minute + 6*time.Second
+	hdrShort := http.Header{"Retry-After": []string{"8"}}
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{
+			name: "error.message Resets in overrides short Retry-After header",
+			body: []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 1h19m6s."}}`),
+		},
+		{
+			name: "LocalizedMessage Resets in overrides short Retry-After header",
+			body: []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decision := decideAntigravity429WithHeaders(tc.body, hdrShort)
+			if decision.kind != antigravity429DecisionFullQuotaExhausted {
+				t.Fatalf("decideAntigravity429WithHeaders().kind = %q, want %q", decision.kind, antigravity429DecisionFullQuotaExhausted)
+			}
+			if decision.retryAfter == nil || *decision.retryAfter != wantDelay {
+				t.Fatalf("decideAntigravity429WithHeaders().retryAfter = %v, want %v", decision.retryAfter, wantDelay)
+			}
+
+			sErr := newAntigravityStatusErrWithHeaders(http.StatusTooManyRequests, hdrShort, tc.body)
+			if sErr.RetryAfter() == nil || *sErr.RetryAfter() != wantDelay {
+				t.Fatalf("newAntigravityStatusErrWithHeaders().RetryAfter() = %v, want %v", sErr.RetryAfter(), wantDelay)
+			}
+		})
+	}
+}
