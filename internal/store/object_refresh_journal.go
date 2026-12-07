@@ -20,10 +20,13 @@ import (
 // request. A claim is never deleted or retried after an uncertain PUT response.
 func (s *ObjectTokenStore) RefreshClaim(ctx context.Context, key string) (bool, error) {
 	if s == nil || s.client == nil {
-		return false, fmt.Errorf("object refresh journal is unavailable")
+		return false, &codex.RefreshPreSendError{
+			Stage: "claim",
+			Cause: fmt.Errorf("object refresh journal is unavailable"),
+		}
 	}
 	if errProbe := s.ensureRefreshConditionalCreate(ctx); errProbe != nil {
-		return false, errProbe
+		return false, &codex.RefreshPreSendError{Stage: "claim", Cause: errProbe}
 	}
 	claimed, errClaim := s.createRefreshObject(ctx, s.refreshObjectKey(key, "claim"), []byte("pending"))
 	if errClaim == nil && claimed {
