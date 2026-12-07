@@ -70,7 +70,7 @@ func serveDataPlaneNoRouteForTest(t *testing.T, host dataPlaneRouteHost, auth gi
 	if header != nil {
 		ctx.Request.Header = header
 	}
-	return recorder, serveDataPlaneNoRoute(ctx, host, auth)
+	return recorder, serveDataPlaneNoRoute(ctx, host, auth, false)
 }
 
 func newDataPlaneTestAuthManager() *sdkaccess.Manager {
@@ -228,7 +228,7 @@ func TestServeDataPlaneNoRoutePreservesAuthenticatedContext(t *testing.T) {
 		c.Next()
 	})
 	engine.NoRoute(func(c *gin.Context) {
-		if serveDataPlaneNoRoute(c, host, AuthMiddleware(newDataPlaneTestAuthManager())) {
+		if serveDataPlaneNoRoute(c, host, AuthMiddleware(newDataPlaneTestAuthManager()), false) {
 			c.Abort()
 			return
 		}
@@ -358,5 +358,30 @@ func TestPluginManagementNoRouteRetainsNonDataPlaneFallback(t *testing.T) {
 				t.Fatalf("response status = %d, want %d", recorder.Code, http.StatusNotFound)
 			}
 		})
+	}
+}
+
+func TestServeDataPlaneNoRouteEnforcesExampleKeySafeMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	authCalls := 0
+	serveCalls := 0
+	host := newDataPlaneTestMatchedHost(func(w http.ResponseWriter, r *http.Request) bool {
+		serveCalls++
+		return true
+	})
+	ctx, recorder := newDataPlaneNoRouteTestContext(t, http.MethodPost, "/v1/kimi/tools")
+
+	if served := serveDataPlaneNoRoute(ctx, host, func(c *gin.Context) {
+		authCalls++
+		c.Next()
+	}, true); !served {
+		t.Fatal("serveDataPlaneNoRoute() = false, want true for a blocked route")
+	}
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", recorder.Code)
+	}
+	if authCalls != 0 || serveCalls != 0 {
+		t.Fatalf("auth calls = %d, serve calls = %d, want 0/0", authCalls, serveCalls)
 	}
 }
