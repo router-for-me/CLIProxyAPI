@@ -107,14 +107,15 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		return resp, statusErr{code: http.StatusNotFound, msg: "OpenAI-compatible providers do not support Decisions"}
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
-		return e.executeImages(ctx, auth, req, opts, endpointPath)
-	}
+	// A declared target is authoritative, including for the image entry protocol.
 	if endpoint, declared := openAICompatRawEndpointPath(opts); declared {
 		if endpoint == "" {
 			return resp, statusErr{code: http.StatusBadRequest, msg: "invalid declared upstream path"}
 		}
 		return e.executeRawEndpoint(ctx, auth, req, opts, endpoint)
+	}
+	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
+		return e.executeImages(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
@@ -375,9 +376,6 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 // route can never be mistaken for a raw passthrough. The endpoint must still be
 // a clean path that cannot alter the base-url host.
 func openAICompatRawEndpointPath(opts cliproxyexecutor.Options) (string, bool) {
-	if openAICompatImageEndpointPath(opts) != "" {
-		return "", false
-	}
 	if len(opts.Metadata) == 0 {
 		return "", false
 	}
@@ -447,18 +445,28 @@ func verifyOpenAICompatRawURL(baseURL, finalURL string) error {
 // payload rules run exactly once on the final body - the same ordering the
 // translated paths use. Multipart bodies cannot be described by payload rules,
 // so only their "model" form field is rewritten.
-func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel, endpoint string) []byte {
+func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel, endpoint string) ([]byte, string) {
 	original := req.Payload
-	contentType := opts.Headers.Get("Content-Type")
+	contentType := strings.TrimSpace(opts.Headers.Get("Content-Type"))
 	if openAICompatIsMultipart(contentType) {
+		body := original
 		if rewritten, ok := openAICompatResolveMultipartModel(original, contentType, baseModel); ok {
-			return rewritten
+			body = rewritten
 		}
-		return original
+		// Multipart is projected to a business JSON view by the repository's
+		// media helper, so operator payload rules run exactly once here too.
+		finalBody, finalType, errMedia := helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), baseModel, "openai", body, contentType, req, opts)
+		if errMedia != nil || len(finalBody) == 0 {
+			return body, contentType
+		}
+		if strings.TrimSpace(finalType) != "" {
+			return finalBody, finalType
+		}
+		return finalBody, contentType
 	}
 	trimmed := bytes.TrimLeft(original, " \t\r\n")
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
-		return original
+		return original, contentType
 	}
 	doc := ojson.NewDoc(original)
 	if trimmed[0] == '{' {
@@ -468,7 +476,7 @@ func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Reque
 	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai", opts.SourceFormat.String(), "", doc, original, requestedModel, endpoint, opts.Headers)
-	return doc.Bytes()
+	return doc.Bytes(), contentType
 }
 
 // openAICompatIsMultipart reports whether contentType describes a multipart body.
@@ -561,7 +569,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
-	payload := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
+	payload, rawContentType := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
 
 	url := strings.TrimSuffix(baseURL, "/") + endpoint
 	if errURL := verifyOpenAICompatRawURL(baseURL, url); errURL != nil {
@@ -575,7 +583,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 	if len(opts.Query) > 0 {
 		httpReq.URL.RawQuery = opts.Query.Encode()
 	}
-	contentType := strings.TrimSpace(opts.Headers.Get("Content-Type"))
+	contentType := strings.TrimSpace(rawContentType)
 	if contentType == "" {
 		contentType = "application/json"
 	}
@@ -658,14 +666,14 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		return nil, statusErr{code: http.StatusBadRequest, msg: "Decisions does not support streaming"}
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
-		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
-	}
 	if endpoint, declared := openAICompatRawEndpointPath(opts); declared {
 		if endpoint == "" {
 			return nil, statusErr{code: http.StatusBadRequest, msg: "invalid declared upstream path"}
 		}
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming is not supported on upstream path " + endpoint}
+	}
+	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
+		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
