@@ -31,7 +31,7 @@ func allocateFreeCallbackPort(t *testing.T) int {
 
 func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 	freePort := allocateFreeCallbackPort(t)
-	srv, port, cbChan, errServer := startAntigravityCallbackServer(freePort)
+	srv, port, cbChan, errServer := startAntigravityCallbackServer(freePort, "state-1")
 	if errServer != nil {
 		t.Fatalf("failed to start callback server: %v", errServer)
 	}
@@ -43,6 +43,17 @@ func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d/oauth-callback", port)
+
+	wrongState, errWrongState := client.Get(baseURL + "?code=unused-code&state=other-state")
+	if errWrongState != nil {
+		t.Fatal(errWrongState)
+	}
+	if errClose := wrongState.Body.Close(); errClose != nil {
+		t.Fatal(errClose)
+	}
+	if wrongState.StatusCode != http.StatusBadRequest {
+		t.Fatal("callback did not reject different state")
+	}
 
 	// First callback fills the buffered channel (capacity 1) without being drained yet.
 	resp1, errGet1 := client.Get(baseURL + "?code=code-1&state=state-1")
@@ -58,7 +69,7 @@ func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 	}
 
 	// Second duplicate callback must return promptly instead of blocking on resultCh.
-	resp2, errGet2 := client.Get(baseURL + "?code=code-2&state=state-2")
+	resp2, errGet2 := client.Get(baseURL + "?code=code-2&state=state-1")
 	if errGet2 != nil {
 		t.Fatalf("duplicate callback request blocked or failed: %v", errGet2)
 	}

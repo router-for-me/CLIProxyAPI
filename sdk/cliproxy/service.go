@@ -180,6 +180,7 @@ type Service struct {
 	antigravityPublishedSnapshots map[string]antigravityPublishedSnapshotRef
 	antigravityRemovedEpochs      map[string]antigravityRemovedEpochEntry
 	antigravitySnapshotsClosed    bool
+	antigravitySuppressionOwner   atomic.Uint64
 }
 
 // SetResultPolicy sets an execution result policy on the underlying core auth manager.

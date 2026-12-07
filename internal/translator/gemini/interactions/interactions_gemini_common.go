@@ -14,19 +14,21 @@ import (
 )
 
 type StreamState struct {
-	Started         bool
-	Finished        bool
-	Completed       bool
-	Done            bool
-	ActiveStepOpen  bool
-	PendingUsage    ojson.Result
-	HasPendingUsage bool
-	UsageAfterSeen  bool
-	ID              string
-	StepID          string
-	ActiveStepType  string
-	ActiveStepIndex int
-	StepIndex       int
+	Started          bool
+	Finished         bool
+	Completed        bool
+	Done             bool
+	ActiveStepOpen   bool
+	PendingUsage     ojson.Result
+	HasPendingUsage  bool
+	UsageAfterSeen   bool
+	ID               string
+	StepID           string
+	ActiveStepType   string
+	ActiveStepIndex  int
+	StepIndex        int
+	HasFunctionCall  bool
+	LastFinishReason string
 }
 
 func ConvertInteractionsRequestToGemini(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
@@ -560,9 +562,12 @@ func ConvertGeminiResponseToInteractionsStream(ctx context.Context, modelName st
 		}
 		return appendInteractionsDone(out, st)
 	}
-	root := util.ParseGJSONBytesNoCopy(rawJSON)
+	root := unwrapGeminiInteractionsResponse(util.ParseGJSONBytesNoCopy(rawJSON))
 	var out [][]byte
 	if !st.Started {
+		if rid := geminiInteractionsResponseID(root); rid != "" {
+			st.ID = strings.Clone(rid)
+		}
 		out = appendInteractionsCreated(out, st, modelName)
 		out = appendInteractionsStatusUpdate(out, st)
 		st.Started = true
@@ -571,8 +576,11 @@ func ConvertGeminiResponseToInteractionsStream(ctx context.Context, modelName st
 		out = appendGeminiPartToInteractionsStream(out, st, part)
 		return true
 	})
-	finishReason := root.Get("candidates.0.finishReason")
-	hasFinish := finishReason.Exists() && strings.TrimSpace(finishReason.String()) != ""
+	finishReason := geminiInteractionsFinishReason(root)
+	hasFinish := finishReason != ""
+	if hasFinish {
+		st.LastFinishReason = strings.Clone(finishReason)
+	}
 	root = restoreInteractionsGeminiUsageMetadata(root)
 	frameHasUsage := hasInteractionsGeminiStreamUsage(root)
 	if frameHasUsage {
@@ -658,10 +666,50 @@ func appendInteractionsStatusUpdate(out [][]byte, st *StreamState) [][]byte {
 	return append(out, translatorcommon.SSEEventData("interaction.status_update", statusUpdate))
 }
 
+func unwrapGeminiInteractionsResponse(root ojson.Result) ojson.Result {
+	if resp := root.Get("response"); resp.Exists() && resp.IsObject() {
+		if resp.Get("candidates").Exists() || resp.Get("responseId").Exists() || resp.Get("response_id").Exists() || resp.Get("usageMetadata").Exists() || resp.Get("usage_metadata").Exists() || resp.Get("cpaUsageMetadata").Exists() {
+			return resp
+		}
+	}
+	return root
+}
+
+func geminiInteractionsResponseID(root ojson.Result) string {
+	if id := strings.TrimSpace(root.Get("responseId").String()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(root.Get("response_id").String())
+}
+
+func geminiInteractionsFinishReason(root ojson.Result) string {
+	if fr := strings.TrimSpace(root.Get("candidates.0.finishReason").String()); fr != "" {
+		return fr
+	}
+	return strings.TrimSpace(root.Get("candidates.0.finish_reason").String())
+}
+
+func geminiInteractionsTerminalStatus(finishReason string, hasFunctionCall bool) string {
+	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
+	case "", "STOP":
+		if hasFunctionCall {
+			return "requires_action"
+		}
+		return "completed"
+	case "MAX_TOKENS":
+		return "incomplete"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+		return "failed"
+	default:
+		return "completed"
+	}
+}
+
 func appendInteractionsCompleted(out [][]byte, st *StreamState, modelName string, root ojson.Result) [][]byte {
 	now := time.Now().UTC().Format(time.RFC3339)
 	completedDoc := ojson.NewDocString(`{"interaction":{"id":"","status":"completed","usage":{},"created":"","updated":"","service_tier":"standard","object":"interaction","model":""},"event_type":"interaction.completed"}`)
 	_ = completedDoc.Set("interaction.id", st.ID)
+	_ = completedDoc.Set("interaction.status", geminiInteractionsTerminalStatus(st.LastFinishReason, st.HasFunctionCall))
 	_ = completedDoc.Set("interaction.created", now)
 	_ = completedDoc.Set("interaction.updated", now)
 	_ = completedDoc.Set("interaction.model", modelName)
@@ -685,23 +733,28 @@ func appendInteractionsDone(out [][]byte, st *StreamState) [][]byte {
 func convertGeminiResponseToInteractionsNonStreamDirect(modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte) []byte {
 	_ = originalRequestRawJSON
 	_ = requestRawJSON
-	root := util.ParseGJSONBytesNoCopy(rawJSON)
+	root := unwrapGeminiInteractionsResponse(util.ParseGJSONBytesNoCopy(rawJSON))
 	outDoc := ojson.NewDocString(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`)
-	id := root.Get("responseId").String()
+	id := geminiInteractionsResponseID(root)
 	if id == "" {
 		id = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
 	}
 	_ = outDoc.Set("id", id)
 	_ = outDoc.Set("model", modelName)
 	var steps [][]byte
+	hasFunctionCall := false
 	root.Get("candidates.0.content.parts").ForEach(func(_, part ojson.Result) bool {
 		for _, step := range geminiPartToInteractionsSteps(part) {
 			if len(step) > 0 {
+				if ojson.GetBytesNoCopy(step, "type").String() == "function_call" {
+					hasFunctionCall = true
+				}
 				steps = append(steps, step)
 			}
 		}
 		return true
 	})
+	_ = outDoc.Set("status", geminiInteractionsTerminalStatus(geminiInteractionsFinishReason(root), hasFunctionCall))
 	if len(steps) > 0 {
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "steps", steps)
 	}
@@ -1372,10 +1425,234 @@ func buildGeminiFunctionResultPart(item ojson.Result) []byte {
 	} else if id := item.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionResponse.id", id.String())
 	}
-	if result := item.Get("result"); result.Exists() {
-		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
-	}
+	setGeminiFunctionResultContentDoc(partDoc, item.Get("result"))
 	return partDoc.Bytes()
+}
+
+func geminiInteractionsStringField(obj ojson.Result, path string) string {
+	if value := obj.Get(path); value.Type == ojson.String {
+		return value.String()
+	}
+	return ""
+}
+
+func geminiInteractionsHasOnlyKey(obj ojson.Result, target string) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	found := false
+	only := true
+	obj.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() != target {
+			only = false
+			return false
+		}
+		found = true
+		return true
+	})
+	return found && only
+}
+
+func isGeminiInteractionsMediaObject(item ojson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	if geminiInteractionsHasOnlyKey(item, "inline_data") || geminiInteractionsHasOnlyKey(item, "inlineData") {
+		return true
+	}
+	itemType := strings.ToLower(strings.TrimSpace(geminiInteractionsStringField(item, "type")))
+	valid := true
+	switch itemType {
+	case "image":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "audio":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "sample_rate", "sampleRate", "channels", "rate", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "video":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "fps", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "document":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "image_url", "input_audio", "file":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", itemType:
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	default:
+		return false
+	}
+}
+
+func geminiInlineDataPartFromFields(mimeType, data string) []byte {
+	if mimeType == "" || data == "" {
+		return nil
+	}
+	partDoc := ojson.NewDocString(`{"inlineData":{"mimeType":"","data":""}}`)
+	_ = partDoc.Set("inlineData.mimeType", mimeType)
+	_ = partDoc.Set("inlineData.data", data)
+	return partDoc.Bytes()
+}
+
+func geminiInlineDataPartFromDataURLFields(dataURL string) []byte {
+	if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", dataURL); ok {
+		return geminiInlineDataPartFromFields(mimeType, data)
+	}
+	return nil
+}
+
+func geminiInteractionsFunctionResultInlineMedia(item ojson.Result) []byte {
+	if !isGeminiInteractionsMediaObject(item) {
+		return nil
+	}
+	for _, key := range [2]string{"inline_data", "inlineData"} {
+		if geminiInteractionsHasOnlyKey(item, key) {
+			if inline := item.Get(key); inline.IsObject() {
+				if data := geminiInteractionsStringField(inline, "data"); data != "" {
+					mimeType := firstNonEmptyString(
+						geminiInteractionsStringField(inline, "mimeType"),
+						geminiInteractionsStringField(inline, "mime_type"),
+					)
+					return geminiInlineDataPartFromFields(mimeType, data)
+				}
+			}
+			return nil
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(geminiInteractionsStringField(item, "type"))) {
+	case "image", "audio", "video", "document":
+		mimeType := firstNonEmptyString(
+			geminiInteractionsStringField(item, "mime_type"),
+			geminiInteractionsStringField(item, "mimeType"),
+		)
+		if data := geminiInteractionsStringField(item, "data"); data != "" {
+			if trimmed := strings.TrimSpace(data); len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:") {
+				parsedMime, parsedData, ok := translatorcommon.NormalizeOpenAIFileData("", "", trimmed)
+				if !ok {
+					return nil
+				}
+				if mimeType == "" {
+					mimeType = parsedMime
+				}
+				return geminiInlineDataPartFromFields(mimeType, parsedData)
+			}
+			return geminiInlineDataPartFromFields(mimeType, data)
+		}
+		if dataURL := firstNonEmptyString(
+			geminiInteractionsStringField(item, "url"),
+			geminiInteractionsStringField(item, "uri"),
+		); dataURL != "" {
+			return geminiInlineDataPartFromDataURLFields(dataURL)
+		}
+	case "image_url":
+		return geminiInlineDataPartFromDataURLFields(geminiInteractionsStringField(item, "image_url.url"))
+	case "input_audio":
+		if data := geminiInteractionsStringField(item, "input_audio.data"); data != "" {
+			mimeType := interactionsInputAudioMimeType(geminiInteractionsStringField(item, "input_audio.format"))
+			return geminiInlineDataPartFromFields(mimeType, data)
+		}
+	case "file":
+		filename := geminiInteractionsStringField(item, "file.filename")
+		fileData := geminiInteractionsStringField(item, "file.file_data")
+		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
+			return geminiInlineDataPartFromFields(mimeType, data)
+		}
+	}
+	return nil
+}
+
+func setGeminiFunctionResultContentDoc(partDoc *ojson.Doc, result ojson.Result) {
+	if result.IsObject() {
+		if mediaPart := geminiInteractionsFunctionResultInlineMedia(result); len(mediaPart) > 0 {
+			_ = partDoc.Set("functionResponse.response.result", "")
+			_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray([][]byte{mediaPart}))
+			return
+		}
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+	if !result.IsArray() {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	var mediaParts [][]byte
+	var textParts []string
+	var rawParts [][]byte
+	allText := true
+	result.ForEach(func(_, item ojson.Result) bool {
+		if mediaPart := geminiInteractionsFunctionResultInlineMedia(item); len(mediaPart) > 0 {
+			mediaParts = append(mediaParts, mediaPart)
+			return true
+		}
+		if item.IsObject() && strings.EqualFold(strings.TrimSpace(geminiInteractionsStringField(item, "type")), "text") {
+			if textRes := item.Get("text"); textRes.Type == ojson.String {
+				textParts = append(textParts, textRes.String())
+			} else {
+				allText = false
+			}
+		} else {
+			allText = false
+		}
+		rawParts = append(rawParts, []byte(item.Raw))
+		return true
+	})
+
+	if len(mediaParts) == 0 {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	switch {
+	case len(rawParts) == 0:
+		_ = partDoc.Set("functionResponse.response.result", "")
+	case allText:
+		_ = partDoc.Set("functionResponse.response.result", strings.Join(textParts, "\n"))
+	case len(rawParts) == 1:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(rawParts[0]))
+	default:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(translatorcommon.JoinRawArray(rawParts)))
+	}
+	_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray(mediaParts))
 }
 
 func appendInteractionsNativeContent(ctx *geminiInteractionsInputContext, item ojson.Result, defaultRole string) {
@@ -1423,6 +1700,8 @@ func interactionsNativeGeminiPart(part ojson.Result) []byte {
 	switch {
 	case part.Get("functionCall").IsObject():
 		return translatorcommon.NormalizeGeminiFunctionCallPart(part)
+	case part.Get("functionResponse").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionResponsePart(part)
 	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
 		return []byte(part.Raw)
 	case part.Get("inlineData").Exists():
@@ -1808,6 +2087,7 @@ func appendInteractionsStepStart(out [][]byte, st *StreamState, stepType string,
 	_ = stepStartDoc.Set("index", st.ActiveStepIndex)
 	_ = stepStartDoc.Set("step.type", stepType)
 	if stepType == "function_call" {
+		st.HasFunctionCall = true
 		id := interactionsFunctionPartID(part)
 		if id == "" {
 			id = st.StepID

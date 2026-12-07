@@ -114,17 +114,21 @@ func ExtractCanonicalTurns(format sdktranslator.Format, payload []byte) []Canoni
 	return normalizeCanonicalTurns(turns)
 }
 
+func isPresentJSON(value ojson.Result) bool {
+	return value.Exists() && value.Type != ojson.Null
+}
+
 func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
-	if req := root.Get("request"); req.Exists() && !root.Get("contents").Exists() {
+	if req := root.Get("request"); req.IsObject() && !isPresentJSON(root.Get("contents")) {
 		root = req
 	}
-	if root.Get("contents").IsArray() || root.Get("systemInstruction").Exists() || root.Get("system_instruction").Exists() {
+	if root.Get("contents").IsArray() || isPresentJSON(root.Get("systemInstruction")) || isPresentJSON(root.Get("system_instruction")) {
 		return sdktranslator.FormatGemini
 	}
-	if root.Get("instructions").Exists() {
+	if isPresentJSON(root.Get("instructions")) {
 		return sdktranslator.FormatOpenAIResponse
 	}
-	if input := root.Get("input"); input.Exists() {
+	if input := root.Get("input"); isPresentJSON(input) {
 		if input.Type == ojson.String {
 			return sdktranslator.FormatInteractions
 		}
@@ -136,7 +140,7 @@ func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
 		}
 		return sdktranslator.FormatOpenAIResponse
 	}
-	if root.Get("system").Exists() {
+	if isPresentJSON(root.Get("system")) {
 		return sdktranslator.FormatClaude
 	}
 	return sdktranslator.FormatOpenAI
@@ -144,8 +148,8 @@ func inferCanonicalFormat(root ojson.Result) sdktranslator.Format {
 
 func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLevelSystem bool) {
 	if includeTopLevelSystem {
-		if system := root.Get("system"); system.Exists() {
-			appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		if system := root.Get("system"); isPresentJSON(system) {
+			appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 		}
 	}
 	root.Get("messages").ForEach(func(_, message ojson.Result) bool {
@@ -156,15 +160,16 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLe
 		if role == "" {
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		content := message.Get("content")
-		parts := canonicalPartsFromJSON(content)
+		parts := canonicalPartsFromJSON(content, maskSystem)
 		for _, key := range []string{"tool_calls", "tool_call", "function_call", "tool_use"} {
-			if value := message.Get(key); value.Exists() {
-				parts = append(parts, canonicalPartsFromJSON(value)...)
+			if value := message.Get(key); isPresentJSON(value) {
+				parts = append(parts, canonicalPartsFromJSON(value, maskSystem)...)
 			}
 		}
 		if len(parts) == 0 && !content.Exists() {
-			parts = canonicalPartsFromJSON(message)
+			parts = canonicalPartsFromJSON(message, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -172,18 +177,18 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root ojson.Result, includeTopLe
 }
 
 func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
-	if instructions := root.Get("instructions"); instructions.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(instructions))
+	if instructions := root.Get("instructions"); isPresentJSON(instructions) {
+		appendTurn(turns, "system", canonicalPartsFromJSON(instructions, true))
 	}
 	if !hasCanonicalTurnCapacity(turns) {
 		return
 	}
 	input := root.Get("input")
-	if !input.Exists() {
+	if !isPresentJSON(input) {
 		return
 	}
 	if input.Type == ojson.String {
-		appendTurn(turns, "user", canonicalPartsFromJSON(input))
+		appendTurn(turns, "user", canonicalPartsFromJSON(input, false))
 		return
 	}
 	input.ForEach(func(_, item ojson.Result) bool {
@@ -206,10 +211,11 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
 		default:
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		content := item.Get("content")
-		parts := canonicalPartsFromJSON(content)
+		parts := canonicalPartsFromJSON(content, maskSystem)
 		if len(parts) == 0 && !content.Exists() {
-			parts = canonicalPartsFromJSON(item)
+			parts = canonicalPartsFromJSON(item, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -217,33 +223,38 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root ojson.Result) {
 }
 
 func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
-	if req := root.Get("request"); req.Exists() && !root.Get("contents").Exists() {
+	if req := root.Get("request"); req.IsObject() && !isPresentJSON(root.Get("contents")) {
 		root = req
 	}
 	cached := root.Get("cachedContent")
-	if !cached.Exists() {
+	if !isPresentJSON(cached) {
 		cached = root.Get("cached_content")
 	}
-	if cached.Exists() {
+	if isPresentJSON(cached) {
 		appendTurn(turns, "system", []CanonicalPart{canonicalResourcePart(cached)})
 	}
-	if system := root.Get("systemInstruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
-	} else if system := root.Get("system_instruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+	if system := root.Get("systemInstruction"); isPresentJSON(system) {
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
+	} else if system := root.Get("system_instruction"); isPresentJSON(system) {
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
-	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
+	contents := root.Get("contents")
+	if !contents.IsArray() {
+		return
+	}
+	contents.ForEach(func(_, content ojson.Result) bool {
 		if !hasCanonicalTurnCapacity(turns) {
 			return false
 		}
 		role := canonicalRole(content.Get("role").String())
 		if role == "" {
-			role = "unknown"
+			role = "user"
 		}
+		maskSystem := role == "system"
 		contentParts := content.Get("parts")
-		parts := canonicalPartsFromJSON(contentParts)
+		parts := canonicalPartsFromJSON(contentParts, maskSystem)
 		if len(parts) == 0 && !contentParts.Exists() {
-			parts = canonicalPartsFromJSON(content)
+			parts = canonicalPartsFromJSON(content, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -251,16 +262,16 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root ojson.Result) {
 }
 
 func appendInteractionTurns(turns *[]CanonicalTurn, root ojson.Result) {
-	if system := root.Get("system_instruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
-	} else if system := root.Get("systemInstruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+	if system := root.Get("system_instruction"); isPresentJSON(system) {
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
+	} else if system := root.Get("systemInstruction"); isPresentJSON(system) {
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
 	appendInteractionValue(turns, root.Get("input"), "")
 }
 
 func appendInteractionValue(turns *[]CanonicalTurn, value ojson.Result, inheritedRole string) bool {
-	if !value.Exists() {
+	if !isPresentJSON(value) {
 		return true
 	}
 	if !hasCanonicalTurnCapacity(turns) {
@@ -273,7 +284,8 @@ func appendInteractionValue(turns *[]CanonicalTurn, value ojson.Result, inherite
 		return hasCanonicalTurnCapacity(turns)
 	}
 	if value.Type != ojson.JSON {
-		appendTurn(turns, defaultInteractionRole(inheritedRole), canonicalPartsFromJSON(value))
+		role := defaultInteractionRole(inheritedRole)
+		appendTurn(turns, role, canonicalPartsFromJSON(value, role == "system"))
 		return hasCanonicalTurnCapacity(turns)
 	}
 	if steps := value.Get("steps"); steps.IsArray() {
@@ -302,10 +314,11 @@ func appendInteractionValue(turns *[]CanonicalTurn, value ojson.Result, inherite
 			role = defaultInteractionRole(inheritedRole)
 		}
 	}
+	maskSystem := role == "system"
 	content := value.Get("content")
-	parts := canonicalPartsFromJSON(content)
+	parts := canonicalPartsFromJSON(content, maskSystem)
 	if len(parts) == 0 && !content.Exists() {
-		parts = canonicalPartsFromJSON(value)
+		parts = canonicalPartsFromJSON(value, maskSystem)
 	}
 	appendTurn(turns, role, parts)
 	return hasCanonicalTurnCapacity(turns)
@@ -329,13 +342,13 @@ func hasCanonicalTurnCapacity(turns *[]CanonicalTurn) bool {
 	return turns != nil && len(*turns) < maxCanonicalTurns
 }
 
-func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
-	if !value.Exists() {
+func canonicalPartsFromJSON(value ojson.Result, maskSystemDynamics bool) []CanonicalPart {
+	if !isPresentJSON(value) {
 		return nil
 	}
 	switch value.Type {
 	case ojson.String:
-		return []CanonicalPart{canonicalTextPart(value)}
+		return []CanonicalPart{canonicalTextPart(value, maskSystemDynamics)}
 	case ojson.Number, ojson.True, ojson.False:
 		return []CanonicalPart{{Kind: "value", Value: strings.Clone(value.Raw), OriginalSize: len(value.Raw)}}
 	case ojson.JSON:
@@ -346,11 +359,14 @@ func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
 			parts := make([]CanonicalPart, 0, maxCanonicalPartsPerTurn+1)
 			var droppedCount int
 			value.ForEach(func(_, child ojson.Result) bool {
+				if !isPresentJSON(child) {
+					return true
+				}
 				if len(parts) >= maxCanonicalPartsPerTurn {
 					droppedCount++
 					return true
 				}
-				childParts := canonicalPartsFromJSON(child)
+				childParts := canonicalPartsFromJSON(child, maskSystemDynamics)
 				parts = limitCanonicalParts(parts, childParts)
 				return true
 			})
@@ -359,38 +375,63 @@ func canonicalPartsFromJSON(value ojson.Result) []CanonicalPart {
 			}
 			return parts
 		}
-		if text := value.Get("text"); text.Type == ojson.String {
-			return []CanonicalPart{canonicalTextPart(text)}
-		}
-		if content := value.Get("content"); content.Exists() {
-			return canonicalPartsFromJSON(content)
-		}
-		if parts := value.Get("parts"); parts.Exists() {
-			return canonicalPartsFromJSON(parts)
+		if kind := geminiToolPartKind(value); kind != "" {
+			parts := make([]CanonicalPart, 0, 2)
+			if text := value.Get("text"); text.Type == ojson.String {
+				if textPart := canonicalTextPart(text, maskSystemDynamics); textPart.Value != "" {
+					parts = append(parts, textPart)
+				}
+			}
+			parts = append(parts, canonicalToolJSONPart(kind, value, true))
+			return parts
 		}
 		typ := strings.ToLower(strings.TrimSpace(value.Get("type").String()))
+		if text := value.Get("text"); text.Type == ojson.String {
+			textPart := canonicalTextPart(text, maskSystemDynamics)
+			if textPart.Value != "" ||
+				(!isPresentJSON(value.Get("content")) && !isPresentJSON(value.Get("parts")) && !isToolPartType(typ) && !hasMediaField(value)) {
+				return []CanonicalPart{textPart}
+			}
+		}
+		content := value.Get("content")
+		if isPresentJSON(content) {
+			return canonicalPartsFromJSON(content, maskSystemDynamics)
+		}
+		parts := value.Get("parts")
+		if isPresentJSON(parts) {
+			return canonicalPartsFromJSON(parts, maskSystemDynamics)
+		}
 		if typ == "input_text" || typ == "output_text" || typ == "text" {
-			if text := value.Get("text"); text.Exists() {
-				return []CanonicalPart{canonicalTextPart(text)}
+			if text := value.Get("text"); isPresentJSON(text) {
+				return []CanonicalPart{canonicalTextPart(text, maskSystemDynamics)}
 			}
 		}
 		if isToolPartType(typ) {
-			return []CanonicalPart{canonicalJSONPart("tool:"+typ, value)}
+			return []CanonicalPart{canonicalToolJSONPart("tool:"+typ, value, false)}
 		}
-		if kind := geminiToolPartKind(value); kind != "" {
-			return []CanonicalPart{canonicalJSONPart(kind, value)}
+		if hasMediaField(value) {
+			return []CanonicalPart{canonicalToolJSONPart("media", value, false)}
 		}
-		if value.Get("image_url").Exists() || value.Get("inlineData").Exists() || value.Get("inline_data").Exists() || value.Get("fileData").Exists() || value.Get("file_data").Exists() || value.Get("source").Exists() {
-			return []CanonicalPart{canonicalJSONPart("media", value)}
+		if content.Exists() || parts.Exists() {
+			return nil
 		}
-		return []CanonicalPart{canonicalJSONPart("json", value)}
+		return []CanonicalPart{canonicalToolJSONPart("json", value, false)}
 	default:
 		return []CanonicalPart{canonicalJSONPart("value", value)}
 	}
 }
 
-func canonicalTextPart(value ojson.Result) CanonicalPart {
-	text := normalizeText(value.String(), false)
+func hasMediaField(value ojson.Result) bool {
+	return isPresentJSON(value.Get("image_url")) ||
+		isPresentJSON(value.Get("inlineData")) ||
+		isPresentJSON(value.Get("inline_data")) ||
+		isPresentJSON(value.Get("fileData")) ||
+		isPresentJSON(value.Get("file_data")) ||
+		isPresentJSON(value.Get("source"))
+}
+
+func canonicalTextPart(value ojson.Result, maskSystemDynamics bool) CanonicalPart {
+	text := normalizeText(value.String(), maskSystemDynamics)
 	if len(text) > largePartThreshold {
 		return CanonicalPart{
 			Kind:         "text",
@@ -404,13 +445,99 @@ func canonicalTextPart(value ojson.Result) CanonicalPart {
 }
 
 func canonicalResourcePart(value ojson.Result) CanonicalPart {
-	part := canonicalTextPart(value)
+	part := canonicalTextPart(value, false)
 	part.Kind = "resource"
 	return part
 }
 
 func canonicalJSONPart(kind string, value ojson.Result) CanonicalPart {
-	raw := value.Raw
+	return canonicalJSONPartRaw(kind, value.Raw)
+}
+
+func canonicalToolJSONPart(kind string, value ojson.Result, stripText bool) CanonicalPart {
+	return canonicalJSONPartRaw(kind, stripVolatileToolFields(value, stripText))
+}
+
+func stripVolatileToolFields(value ojson.Result, stripText bool) string {
+	if !value.IsObject() {
+		return value.Raw
+	}
+	var pairs []string
+	value.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		case "text":
+			if stripText {
+				return true
+			}
+		case "extra_content", "extraContent":
+			if val.IsObject() {
+				rebuiltExtra, keepExtra := stripVolatileExtraContentObject(val)
+				if !keepExtra {
+					return true
+				}
+				pairs = append(pairs, key.Raw+":"+rebuiltExtra)
+				return true
+			}
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	return "{" + strings.Join(pairs, ",") + "}"
+}
+
+func stripVolatileExtraContentObject(extra ojson.Result) (string, bool) {
+	var pairs []string
+	extra.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		case "google":
+			if val.IsObject() {
+				rebuiltGoogle, keepGoogle := stripVolatileGoogleObject(val)
+				if !keepGoogle {
+					return true
+				}
+				pairs = append(pairs, key.Raw+":"+rebuiltGoogle)
+				return true
+			}
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(pairs) == 0 {
+		return "", false
+	}
+	return "{" + strings.Join(pairs, ",") + "}", true
+}
+
+func stripVolatileGoogleObject(google ojson.Result) (string, bool) {
+	var pairs []string
+	google.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(pairs) == 0 {
+		return "", false
+	}
+	return "{" + strings.Join(pairs, ",") + "}", true
+}
+
+func canonicalJSONPartRaw(kind, raw string) CanonicalPart {
 	clonedKind := strings.Clone(kind)
 	if len(raw) > largePartThreshold {
 		return CanonicalPart{
@@ -505,12 +632,12 @@ func isToolPartType(value string) bool {
 
 func geminiToolPartKind(value ojson.Result) string {
 	for _, field := range []string{"functionCall", "function_call"} {
-		if value.Get(field).Exists() {
+		if isPresentJSON(value.Get(field)) {
 			return "tool:function_call"
 		}
 	}
 	for _, field := range []string{"functionResponse", "function_response"} {
-		if value.Get(field).Exists() {
+		if isPresentJSON(value.Get(field)) {
 			return "tool:function_response"
 		}
 	}
@@ -633,6 +760,7 @@ func formatEqual(left, right sdktranslator.Format) bool {
 // MerklePrefixMatch describes the best known affinity match for a request.
 type MerklePrefixMatch struct {
 	AuthID          string
+	PreviousAuthID  string
 	SessionID       string
 	BoundSessionID  string
 	ParentSessionID string
@@ -660,19 +788,258 @@ type MerklePrefixMatcherConfig struct {
 // prompt is not enough evidence that two requests belong to the same conversation.
 // It is safe for concurrent use and has no background goroutine.
 type MerklePrefixMatcher struct {
-	mu            sync.RWMutex
-	ttl           time.Duration
-	maxTurns      int
-	maxGroups     int
-	maxPrefixes   int
-	nowFunc       func() time.Time
-	groups        map[string]*lcpNamespace
-	lru           *list.List
-	lruElements   map[*lcpGroup]*list.Element
-	groupCount    int
-	prefixCount   int
-	accessCounter uint64
-	operations    uint64
+	mu                  sync.RWMutex
+	ttl                 time.Duration
+	maxTurns            int
+	maxGroups           int
+	maxPrefixes         int
+	nowFunc             func() time.Time
+	groups              map[string]*lcpNamespace
+	sessionGroups       map[string]map[*lcpGroup]struct{}
+	lru                 *list.List
+	lruElements         map[*lcpGroup]*list.Element
+	groupCount          int
+	prefixCount         int
+	accessCounter       uint64
+	operations          uint64
+	releasedSessions    *lcpReleaseTracker
+	releasedAuths       *lcpReleaseTracker
+	releasedAuthFilters *lcpFilteredReleaseTracker
+	releasedHistory     *lcpHistoryTracker
+}
+
+type lcpReleaseEntry struct {
+	key string
+	gen uint64
+}
+
+type lcpFilteredReleaseEntry struct {
+	authID       string
+	gen          uint64
+	shouldRemove func(namespace string) bool
+}
+
+type lcpFilteredReleaseTracker struct {
+	maxEntries    int
+	order         *list.List
+	byAuth        map[string][]*list.Element
+	evictedMaxGen uint64
+}
+
+func newLCPFilteredReleaseTracker(maxEntries int) *lcpFilteredReleaseTracker {
+	if maxEntries <= 0 {
+		maxEntries = defaultMatcherMaxGroups
+	}
+	return &lcpFilteredReleaseTracker{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		byAuth:     make(map[string][]*list.Element),
+	}
+}
+
+func (t *lcpFilteredReleaseTracker) record(authID string, gen uint64, shouldRemove func(namespace string) bool) {
+	if t == nil || authID == "" || gen == 0 || shouldRemove == nil {
+		return
+	}
+	elem := t.order.PushBack(lcpFilteredReleaseEntry{
+		authID:       authID,
+		gen:          gen,
+		shouldRemove: shouldRemove,
+	})
+	t.byAuth[authID] = append(t.byAuth[authID], elem)
+	for t.order.Len() > t.maxEntries {
+		oldest := t.order.Front()
+		if oldest == nil {
+			break
+		}
+		t.order.Remove(oldest)
+		if entry, ok := oldest.Value.(lcpFilteredReleaseEntry); ok {
+			t.removeElementForAuth(entry.authID, oldest)
+			if entry.gen > t.evictedMaxGen {
+				t.evictedMaxGen = entry.gen
+			}
+		}
+	}
+}
+
+func (t *lcpFilteredReleaseTracker) removeElementForAuth(authID string, target *list.Element) {
+	elems := t.byAuth[authID]
+	for i, elem := range elems {
+		if elem == target {
+			elems[i] = nil
+			elems = append(elems[:i], elems[i+1:]...)
+			if len(elems) == 0 {
+				delete(t.byAuth, authID)
+			} else {
+				t.byAuth[authID] = elems
+			}
+			return
+		}
+	}
+}
+
+func (t *lcpFilteredReleaseTracker) deleteAuth(authID string) {
+	if t == nil || authID == "" {
+		return
+	}
+	for _, elem := range t.byAuth[authID] {
+		t.order.Remove(elem)
+	}
+	delete(t.byAuth, authID)
+}
+
+func (t *lcpFilteredReleaseTracker) isReleased(authID, namespace string, minGeneration uint64) bool {
+	if t == nil || authID == "" || namespace == "" {
+		return false
+	}
+	if t.evictedMaxGen > minGeneration {
+		return true
+	}
+	elems := t.byAuth[authID]
+	for i := len(elems) - 1; i >= 0; i-- {
+		entry, ok := elems[i].Value.(lcpFilteredReleaseEntry)
+		if !ok {
+			continue
+		}
+		if entry.gen <= minGeneration {
+			break
+		}
+		if entry.shouldRemove != nil && entry.shouldRemove(namespace) {
+			return true
+		}
+	}
+	return false
+}
+
+type lcpReleaseTracker struct {
+	maxEntries    int
+	order         *list.List
+	entries       map[string]*list.Element
+	evictedMaxGen uint64
+}
+
+func newLCPReleaseTracker(maxEntries int) *lcpReleaseTracker {
+	if maxEntries <= 0 {
+		maxEntries = defaultMatcherMaxGroups
+	}
+	return &lcpReleaseTracker{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		entries:    make(map[string]*list.Element),
+	}
+}
+
+func (t *lcpReleaseTracker) record(key string, gen uint64) {
+	if t == nil || key == "" || gen == 0 {
+		return
+	}
+	if elem, ok := t.entries[key]; ok {
+		elem.Value = lcpReleaseEntry{key: key, gen: gen}
+		t.order.MoveToBack(elem)
+		return
+	}
+	elem := t.order.PushBack(lcpReleaseEntry{key: key, gen: gen})
+	t.entries[key] = elem
+	for t.order.Len() > t.maxEntries {
+		oldest := t.order.Front()
+		if oldest == nil {
+			break
+		}
+		t.order.Remove(oldest)
+		if entry, ok := oldest.Value.(lcpReleaseEntry); ok {
+			delete(t.entries, entry.key)
+			if entry.gen > t.evictedMaxGen {
+				t.evictedMaxGen = entry.gen
+			}
+		}
+	}
+}
+
+func (t *lcpReleaseTracker) generation(key string) uint64 {
+	if t == nil || key == "" {
+		return 0
+	}
+	if elem, ok := t.entries[key]; ok {
+		if entry, okEntry := elem.Value.(lcpReleaseEntry); okEntry {
+			if entry.gen > t.evictedMaxGen {
+				return entry.gen
+			}
+		}
+	}
+	return t.evictedMaxGen
+}
+
+type lcpHistoryEntry struct {
+	key          string
+	authID       string
+	crossAccount bool
+}
+
+type lcpHistoryTracker struct {
+	maxEntries int
+	order      *list.List
+	entries    map[string]*list.Element
+}
+
+func newLCPHistoryTracker(maxEntries int) *lcpHistoryTracker {
+	if maxEntries <= 0 {
+		maxEntries = defaultMatcherMaxGroups
+	}
+	return &lcpHistoryTracker{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		entries:    make(map[string]*list.Element),
+	}
+}
+
+func (t *lcpHistoryTracker) record(key, authID string, crossAccount bool) {
+	if t == nil || key == "" || authID == "" {
+		return
+	}
+	if elem, ok := t.entries[key]; ok {
+		if prev, okPrev := elem.Value.(lcpHistoryEntry); okPrev {
+			if prev.crossAccount || (prev.authID != "" && prev.authID != authID) {
+				crossAccount = true
+			}
+		}
+		elem.Value = lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount}
+		t.order.MoveToBack(elem)
+		return
+	}
+	elem := t.order.PushBack(lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount})
+	t.entries[key] = elem
+	for t.order.Len() > t.maxEntries {
+		oldest := t.order.Front()
+		if oldest == nil {
+			break
+		}
+		t.order.Remove(oldest)
+		if entry, ok := oldest.Value.(lcpHistoryEntry); ok {
+			delete(t.entries, entry.key)
+		}
+	}
+}
+
+func (t *lcpHistoryTracker) get(key string) (string, bool, bool) {
+	if t == nil || key == "" {
+		return "", false, false
+	}
+	if elem, ok := t.entries[key]; ok {
+		if entry, okEntry := elem.Value.(lcpHistoryEntry); okEntry {
+			return entry.authID, entry.crossAccount, true
+		}
+	}
+	return "", false, false
+}
+
+func (t *lcpHistoryTracker) delete(key string) {
+	if t == nil || key == "" {
+		return
+	}
+	if elem, ok := t.entries[key]; ok {
+		t.order.Remove(elem)
+		delete(t.entries, key)
+	}
 }
 
 type lcpNamespace struct {
@@ -682,22 +1049,24 @@ type lcpNamespace struct {
 }
 
 type lcpGroup struct {
-	key               string
-	namespace         string
-	authID            string
-	sessionID         string
-	parentSessionID   string
-	minPrefixLength   int
-	isFork            bool
-	isCompaction      bool
-	crossAccount      bool
-	nodeKind          string
-	environmentDigest string
-	fingerprints      []string
-	tailFingerprints  []string
-	prefixKeys        []string
-	expiresAt         time.Time
-	lastAccessNumber  uint64
+	key                 string
+	namespace           string
+	authID              string
+	lastBoundAuthID     string
+	unboundAccessNumber uint64
+	sessionID           string
+	parentSessionID     string
+	minPrefixLength     int
+	isFork              bool
+	isCompaction        bool
+	crossAccount        bool
+	nodeKind            string
+	environmentDigest   string
+	fingerprints        []string
+	tailFingerprints    []string
+	prefixKeys          []string
+	expiresAt           time.Time
+	lastAccessNumber    uint64
 }
 
 // NewMerklePrefixMatcher creates a bounded matcher with a one-hour default TTL.
@@ -727,14 +1096,15 @@ func NewMerklePrefixMatcherWithConfig(cfg MerklePrefixMatcherConfig) *MerklePref
 		nowFunc = time.Now
 	}
 	return &MerklePrefixMatcher{
-		ttl:         cfg.TTL,
-		maxTurns:    cfg.MaxTurns,
-		maxGroups:   cfg.MaxGroups,
-		maxPrefixes: cfg.MaxPrefixes,
-		nowFunc:     nowFunc,
-		groups:      make(map[string]*lcpNamespace),
-		lru:         list.New(),
-		lruElements: make(map[*lcpGroup]*list.Element),
+		ttl:           cfg.TTL,
+		maxTurns:      cfg.MaxTurns,
+		maxGroups:     cfg.MaxGroups,
+		maxPrefixes:   cfg.MaxPrefixes,
+		nowFunc:       nowFunc,
+		groups:        make(map[string]*lcpNamespace),
+		sessionGroups: make(map[string]map[*lcpGroup]struct{}),
+		lru:           list.New(),
+		lruElements:   make(map[*lcpGroup]*list.Element),
 	}
 }
 
@@ -937,13 +1307,7 @@ func (m *MerklePrefixMatcher) MarkCrossAccountFingerprints(namespace string, fin
 		return false
 	}
 	group.crossAccount = true
-	if group.sessionID != "" {
-		for _, peer := range ns.groups {
-			if peer != nil && peer.sessionID == group.sessionID {
-				peer.crossAccount = true
-			}
-		}
-	}
+	m.markSessionCrossAccountLocked(namespace, group.sessionID)
 	return true
 }
 
@@ -955,13 +1319,13 @@ func (m *MerklePrefixMatcher) MarkCrossAccountSession(namespace, sessionID strin
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ns := m.groups[namespace]
-	if ns == nil {
-		return false
-	}
+	return m.markSessionCrossAccountLocked(namespace, sessionID)
+}
+
+func (m *MerklePrefixMatcher) markSessionCrossAccountLocked(namespace, sessionID string) bool {
 	marked := false
-	for _, group := range ns.groups {
-		if group != nil && group.sessionID == sessionID {
+	for group := range m.sessionGroups[sessionID] {
+		if group.namespace == namespace {
 			group.crossAccount = true
 			marked = true
 		}
@@ -1004,8 +1368,38 @@ func (m *MerklePrefixMatcher) BindFingerprintsWithResult(namespace string, finge
 
 // BindFingerprintsWithContext records a precomputed request sequence for an auth with explicit tail and environment context.
 func (m *MerklePrefixMatcher) BindFingerprintsWithContext(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string) MerklePrefixBindResult {
-	if m == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(authID) == "" {
-		return MerklePrefixBindResult{}
+	return m.BindFingerprintsWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, "")
+}
+
+// CurrentGeneration returns the matcher's current monotonic access generation.
+func (m *MerklePrefixMatcher) CurrentGeneration() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.accessCounter
+}
+
+// BindFingerprintsWithSessionID records a precomputed request sequence for an auth,
+// preserving preferredSessionID when non-empty so mirrored namespaces share one business session ID.
+func (m *MerklePrefixMatcher) BindFingerprintsWithSessionID(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string) MerklePrefixBindResult {
+	res, _ := m.bindFingerprintsWithSessionIDGuarded(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, preferredSessionID, 0, false)
+	return res
+}
+
+// BindFingerprintsWithSessionIDIfNotReleased records a precomputed request sequence
+// unless authID or the resolved session was invalidated after minGeneration.
+func (m *MerklePrefixMatcher) BindFingerprintsWithSessionIDIfNotReleased(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64) (MerklePrefixBindResult, bool) {
+	return m.bindFingerprintsWithSessionIDGuarded(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, preferredSessionID, minGeneration, true)
+}
+
+func (m *MerklePrefixMatcher) bindFingerprintsWithSessionIDGuarded(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64, checkRelease bool) (MerklePrefixBindResult, bool) {
+	trimmedNS := strings.TrimSpace(namespace)
+	trimmedAuthID := strings.TrimSpace(authID)
+	trimmedPreferred := strings.TrimSpace(preferredSessionID)
+	if m == nil || trimmedNS == "" || trimmedAuthID == "" {
+		return MerklePrefixBindResult{}, false
 	}
 	if len(tailFingerprints) == 0 {
 		tailFingerprints = extractTailFingerprints(fingerprints)
@@ -1015,12 +1409,15 @@ func (m *MerklePrefixMatcher) BindFingerprintsWithContext(namespace string, fing
 	}
 	var ok bool
 	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
-		return MerklePrefixBindResult{}
+		return MerklePrefixBindResult{}, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prepareLocked()
-	return m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
+	if checkRelease && m.isReleasedAfterLocked(trimmedNS, fingerprints, minPrefixLength, trimmedAuthID, trimmedPreferred, minGeneration) {
+		return MerklePrefixBindResult{}, false
+	}
+	return m.bindLockedWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, trimmedAuthID, trimmedPreferred, m.now()), true
 }
 
 // Touch refreshes an existing sequence or binds it to authID when it is a new extension.
@@ -1036,7 +1433,26 @@ func (m *MerklePrefixMatcher) TouchFingerprints(namespace string, fingerprints [
 
 // TouchFingerprintsWithContext refreshes or binds a precomputed request sequence with explicit tail and environment context.
 func (m *MerklePrefixMatcher) TouchFingerprintsWithContext(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string) bool {
-	if m == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(authID) == "" {
+	return m.TouchFingerprintsWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, "")
+}
+
+// TouchFingerprintsWithSessionID refreshes or binds a precomputed request sequence,
+// preserving preferredSessionID when creating a new group so mirrored namespaces stay unified.
+func (m *MerklePrefixMatcher) TouchFingerprintsWithSessionID(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string) bool {
+	return m.touchFingerprintsWithSessionIDGuarded(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, preferredSessionID, 0, false)
+}
+
+// TouchFingerprintsWithSessionIDIfNotReleased refreshes or binds a precomputed request sequence
+// unless authID or the resolved session was invalidated after minGeneration.
+func (m *MerklePrefixMatcher) TouchFingerprintsWithSessionIDIfNotReleased(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64) bool {
+	return m.touchFingerprintsWithSessionIDGuarded(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, preferredSessionID, minGeneration, true)
+}
+
+func (m *MerklePrefixMatcher) touchFingerprintsWithSessionIDGuarded(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64, checkRelease bool) bool {
+	trimmedNS := strings.TrimSpace(namespace)
+	trimmedAuthID := strings.TrimSpace(authID)
+	trimmedPreferred := strings.TrimSpace(preferredSessionID)
+	if m == nil || trimmedNS == "" || trimmedAuthID == "" {
 		return false
 	}
 	if len(tailFingerprints) == 0 {
@@ -1052,7 +1468,10 @@ func (m *MerklePrefixMatcher) TouchFingerprintsWithContext(namespace string, fin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prepareLocked()
-	return m.touchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
+	if checkRelease && m.isReleasedAfterLocked(trimmedNS, fingerprints, minPrefixLength, trimmedAuthID, trimmedPreferred, minGeneration) {
+		return false
+	}
+	return m.touchLockedWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, trimmedAuthID, trimmedPreferred, m.now())
 }
 
 // Remove removes the exact request sequence when it is still bound to authID.
@@ -1111,40 +1530,247 @@ func (m *MerklePrefixMatcher) RemoveSessionBefore(namespace, sessionID, authID s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prepareLocked()
-	ns := m.groups[namespace]
-	if ns == nil {
-		return false
-	}
-	var toRemove []*lcpGroup
-	for _, group := range ns.groups {
-		if group == nil || group.sessionID != sessionID || group.authID != authID {
+	removed := false
+	for group := range m.sessionGroups[sessionID] {
+		if group.namespace != namespace || group.authID != authID {
 			continue
 		}
 		if maxGeneration > 0 && group.lastAccessNumber > maxGeneration {
 			continue
 		}
-		toRemove = append(toRemove, group)
-	}
-	for _, group := range toRemove {
 		m.removeGroupLocked(group)
+		removed = true
 	}
-	return len(toRemove) > 0
+	return removed
+}
+
+// UnbindSessionBefore clears the credential route binding for groups belonging to sessionID
+// bound to authID in namespace that have not been refreshed after maxGeneration, while
+// preserving the session lineage (prefix tree, sessionID, parentSessionID, compaction state)
+// so retries and failovers keep a stable session identity.
+func (m *MerklePrefixMatcher) UnbindSessionBefore(namespace, sessionID, authID string, maxGeneration uint64) bool {
+	if m == nil || namespace == "" || sessionID == "" || authID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	unbound := false
+	var unbindGen uint64
+	for group := range m.sessionGroups[sessionID] {
+		if group.namespace != namespace || group.authID != authID {
+			continue
+		}
+		if maxGeneration > 0 && group.lastAccessNumber > maxGeneration {
+			continue
+		}
+		if unbindGen == 0 {
+			unbindGen = m.nextAccessNumberLocked()
+		}
+		m.recordReleasedGroupHistoryLocked(group)
+		if group.authID != "" && group.authID != "home-pending" {
+			group.lastBoundAuthID = group.authID
+		}
+		group.authID = ""
+		group.unboundAccessNumber = unbindGen
+		unbound = true
+	}
+	return unbound
 }
 
 // InvalidateAuth removes every LCP binding owned by authID.
 func (m *MerklePrefixMatcher) InvalidateAuth(authID string) {
+	_ = m.InvalidateAuthCount(authID)
+}
+
+// InvalidateAuthCount removes every LCP binding owned by authID, records a release
+// generation so older in-flight selections cannot resurrect it, and returns the removed count.
+func (m *MerklePrefixMatcher) InvalidateAuthCount(authID string) int {
 	if m == nil || authID == "" {
-		return
+		return 0
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.prepareLocked()
+	removed := 0
 	for _, namespace := range m.groups {
 		for _, group := range namespace.groups {
 			if group.authID == authID {
+				m.recordReleasedGroupHistoryLocked(group)
 				m.removeGroupLocked(group)
+				removed++
 			}
 		}
 	}
+	gen := m.nextAccessNumberLocked()
+	m.releasedAuths.record(authID, gen)
+	m.releasedAuthFilters.deleteAuth(authID)
+	return removed
+}
+
+// InvalidateAuthWhere removes LCP bindings owned by authID in namespaces for
+// which shouldRemove returns true and records a filtered release generation so
+// older in-flight touches cannot recreate removed namespaces while preserving
+// protected namespaces. When shouldRemove is nil, it delegates to
+// InvalidateAuthCount.
+func (m *MerklePrefixMatcher) InvalidateAuthWhere(authID string, shouldRemove func(namespace string) bool) int {
+	if m == nil || authID == "" {
+		return 0
+	}
+	if shouldRemove == nil {
+		return m.InvalidateAuthCount(authID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	removed := 0
+	for ns, namespace := range m.groups {
+		if !shouldRemove(ns) {
+			continue
+		}
+		for _, group := range namespace.groups {
+			if group.authID == authID {
+				m.recordReleasedGroupHistoryLocked(group)
+				m.removeGroupLocked(group)
+				removed++
+			}
+		}
+	}
+	gen := m.nextAccessNumberLocked()
+	m.releasedAuthFilters.record(authID, gen, shouldRemove)
+	return removed
+}
+
+// InvalidateSession removes every LCP binding owned by sessionID, records a release
+// generation so older in-flight touches cannot resurrect it, and returns the removed count.
+func (m *MerklePrefixMatcher) InvalidateSession(sessionID string) int {
+	if sessionID == "" {
+		return 0
+	}
+	return m.InvalidateSessions([]string{sessionID})
+}
+
+// InvalidateSessions removes every LCP binding owned by any session ID in sessionIDs,
+// records a release generation for each candidate ID, and returns the removed group count.
+func (m *MerklePrefixMatcher) InvalidateSessions(sessionIDs []string) int {
+	if m == nil || len(sessionIDs) == 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	var gen uint64
+	seen := make(map[string]struct{}, len(sessionIDs))
+	removed := 0
+	for _, rawID := range sessionIDs {
+		sid := strings.TrimSpace(rawID)
+		if sid == "" {
+			continue
+		}
+		if _, dup := seen[sid]; dup {
+			continue
+		}
+		seen[sid] = struct{}{}
+		if gen == 0 {
+			gen = m.nextAccessNumberLocked()
+		}
+		for group := range m.sessionGroups[sid] {
+			m.recordReleasedGroupHistoryLocked(group)
+			m.removeGroupLocked(group)
+			removed++
+		}
+		m.releasedSessions.record(sid, gen)
+	}
+	return removed
+}
+
+func lcpHistoryKey(namespace, sessionID string) string {
+	if namespace == "" || sessionID == "" {
+		return ""
+	}
+	return namespace + "\x00" + sessionID
+}
+
+func (m *MerklePrefixMatcher) recordReleasedGroupHistoryLocked(group *lcpGroup) {
+	if m == nil || group == nil || group.authID == "" || group.authID == "home-pending" || m.releasedHistory == nil {
+		return
+	}
+	if group.sessionID != "" {
+		m.releasedHistory.record(lcpHistoryKey(group.namespace, group.sessionID), group.authID, group.crossAccount)
+	}
+	if len(group.prefixKeys) > 0 {
+		targetIndex := 0
+		if group.minPrefixLength > 0 && group.minPrefixLength <= len(group.prefixKeys) {
+			targetIndex = group.minPrefixLength - 1
+		}
+		derivedSessionID := newLCPSessionID(group.namespace, group.prefixKeys[targetIndex])
+		if derivedSessionID != "" && derivedSessionID != group.sessionID {
+			m.releasedHistory.record(lcpHistoryKey(group.namespace, derivedSessionID), group.authID, group.crossAccount)
+		}
+	}
+}
+
+// ReleasedHistory returns the previously bound authID and cross-account history
+// for a manually released LCP conversation sequence, if recorded.
+func (m *MerklePrefixMatcher) ReleasedHistory(namespace string, fingerprints []string, minPrefixLength int) (string, bool, bool) {
+	if m == nil || strings.TrimSpace(namespace) == "" || len(fingerprints) == 0 {
+		return "", false, false
+	}
+	var ok bool
+	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
+		return "", false, false
+	}
+	prefixKeys := rollingPrefixKeys(fingerprints)
+	if len(prefixKeys) == 0 {
+		return "", false, false
+	}
+	targetIndex := 0
+	if minPrefixLength > 0 && minPrefixLength <= len(prefixKeys) {
+		targetIndex = minPrefixLength - 1
+	}
+	derivedSessionID := newLCPSessionID(namespace, prefixKeys[targetIndex])
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.releasedHistory == nil {
+		return "", false, false
+	}
+	return m.releasedHistory.get(lcpHistoryKey(namespace, derivedSessionID))
+}
+
+func (m *MerklePrefixMatcher) isReleasedAfterLocked(namespace string, fingerprints []string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64) bool {
+	if m.releasedAuths != nil && m.releasedAuths.generation(authID) > minGeneration {
+		return true
+	}
+	if m.releasedAuthFilters != nil && m.releasedAuthFilters.isReleased(authID, namespace, minGeneration) {
+		return true
+	}
+	if m.releasedSessions == nil {
+		return false
+	}
+	if preferredSessionID != "" && m.releasedSessions.generation(preferredSessionID) > minGeneration {
+		return true
+	}
+	if ns := m.groups[namespace]; ns != nil {
+		if existing := ns.groups[sequenceKey(fingerprints)]; existing != nil && existing.sessionID != "" {
+			if m.releasedSessions.generation(existing.sessionID) > minGeneration {
+				return true
+			}
+		}
+	}
+	if preferredSessionID == "" && len(fingerprints) > 0 {
+		prefixKeys := rollingPrefixKeys(fingerprints)
+		if len(prefixKeys) > 0 {
+			targetIndex := 0
+			if minPrefixLength > 0 && minPrefixLength <= len(prefixKeys) {
+				targetIndex = minPrefixLength - 1
+			}
+			derivedSessionID := newLCPSessionID(namespace, prefixKeys[targetIndex])
+			if m.releasedSessions.generation(derivedSessionID) > minGeneration {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Clear removes all remembered prefix bindings.
@@ -1154,6 +1780,7 @@ func (m *MerklePrefixMatcher) Clear() {
 	}
 	m.mu.Lock()
 	m.groups = make(map[string]*lcpNamespace)
+	m.sessionGroups = make(map[string]map[*lcpGroup]struct{})
 	m.lru = list.New()
 	m.lruElements = make(map[*lcpGroup]*list.Element)
 	m.groupCount = 0
@@ -1203,12 +1830,28 @@ func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string,
 
 	ns := active[0].namespace
 	seen := make(map[string]struct{})
-	var result []string
+	var (
+		result              []string
+		maxBoundAccess      uint64
+		latestUnboundAccess uint64
+	)
 	for _, grp := range active {
-		if _, exists := seen[grp.authID]; !exists && grp.authID != "" {
+		if grp.authID == "" {
+			if grp.unboundAccessNumber > latestUnboundAccess {
+				latestUnboundAccess = grp.unboundAccessNumber
+			}
+			continue
+		}
+		if grp.lastAccessNumber > maxBoundAccess {
+			maxBoundAccess = grp.lastAccessNumber
+		}
+		if _, exists := seen[grp.authID]; !exists {
 			seen[grp.authID] = struct{}{}
 			result = append(result, grp.authID)
 		}
+	}
+	if latestUnboundAccess > 0 && maxBoundAccess < latestUnboundAccess {
+		return nil, "", false
 	}
 	sort.Strings(result)
 	return result, ns, len(result) > 0
@@ -1240,23 +1883,18 @@ func (m *MerklePrefixMatcher) PeekSession(sessionID string) (authIDs []string, n
 		expiresAt    time.Time
 	}
 	byAuth := make(map[string]authRecency)
-	for _, ns := range m.groups {
-		if ns == nil {
+	for group := range m.sessionGroups[sessionID] {
+		if !now.Before(group.expiresAt) || group.authID == "" {
 			continue
 		}
-		for _, group := range ns.groups {
-			if group == nil || group.sessionID != sessionID || !now.Before(group.expiresAt) || group.authID == "" {
-				continue
-			}
-			prev, exists := byAuth[group.authID]
-			if !exists || group.lastAccessNumber > prev.accessNumber ||
-				(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
-				byAuth[group.authID] = authRecency{
-					authID:       group.authID,
-					namespace:    group.namespace,
-					accessNumber: group.lastAccessNumber,
-					expiresAt:    group.expiresAt,
-				}
+		prev, exists := byAuth[group.authID]
+		if !exists || group.lastAccessNumber > prev.accessNumber ||
+			(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
+			byAuth[group.authID] = authRecency{
+				authID:       group.authID,
+				namespace:    group.namespace,
+				accessNumber: group.lastAccessNumber,
+				expiresAt:    group.expiresAt,
 			}
 		}
 	}
@@ -1290,6 +1928,20 @@ func (m *MerklePrefixMatcher) PeekSession(sessionID string) (authIDs []string, n
 // or deleting expired entries. If multiple distinct non-pending auth IDs tie on both
 // lastAccessNumber and expiresAt, Ambiguous is set and ok is false.
 func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (MerkleSessionBinding, bool) {
+	return m.peekLatestSessionBinding("", sessionID)
+}
+
+// PeekLatestSessionBindingInNamespace returns the most recently accessed non-expired,
+// non-pending credential bound to sessionID within the specified namespace without
+// mutating state.
+func (m *MerklePrefixMatcher) PeekLatestSessionBindingInNamespace(namespace, sessionID string) (MerkleSessionBinding, bool) {
+	if strings.TrimSpace(namespace) == "" {
+		return MerkleSessionBinding{}, false
+	}
+	return m.peekLatestSessionBinding(namespace, sessionID)
+}
+
+func (m *MerklePrefixMatcher) peekLatestSessionBinding(namespace, sessionID string) (MerkleSessionBinding, bool) {
 	if m == nil || sessionID == "" {
 		return MerkleSessionBinding{}, false
 	}
@@ -1304,29 +1956,34 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	}
 	byAuth := make(map[string]authRecency)
 	crossAccount := false
-	for _, ns := range m.groups {
-		if ns == nil {
+	var latestUnboundAccess uint64
+	for group := range m.sessionGroups[sessionID] {
+		if namespace != "" && group.namespace != namespace {
 			continue
 		}
-		for _, group := range ns.groups {
-			if group == nil || group.sessionID != sessionID || !now.Before(group.expiresAt) {
-				continue
+		if !now.Before(group.expiresAt) {
+			continue
+		}
+		if group.crossAccount {
+			crossAccount = true
+		}
+		authID := strings.TrimSpace(group.authID)
+		if authID == "" {
+			if group.unboundAccessNumber > latestUnboundAccess {
+				latestUnboundAccess = group.unboundAccessNumber
 			}
-			if group.crossAccount {
-				crossAccount = true
-			}
-			authID := strings.TrimSpace(group.authID)
-			if authID == "" || authID == "home-pending" {
-				continue
-			}
-			prev, exists := byAuth[authID]
-			if !exists || group.lastAccessNumber > prev.accessNumber ||
-				(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
-				byAuth[authID] = authRecency{
-					namespace:    group.namespace,
-					accessNumber: group.lastAccessNumber,
-					expiresAt:    group.expiresAt,
-				}
+			continue
+		}
+		if authID == "home-pending" {
+			continue
+		}
+		prev, exists := byAuth[authID]
+		if !exists || group.lastAccessNumber > prev.accessNumber ||
+			(group.lastAccessNumber == prev.accessNumber && group.expiresAt.After(prev.expiresAt)) {
+			byAuth[authID] = authRecency{
+				namespace:    group.namespace,
+				accessNumber: group.lastAccessNumber,
+				expiresAt:    group.expiresAt,
 			}
 		}
 	}
@@ -1360,6 +2017,9 @@ func (m *MerklePrefixMatcher) PeekLatestSessionBinding(sessionID string) (Merkle
 	if ambiguous {
 		return MerkleSessionBinding{CrossAccount: crossAccount, Ambiguous: true}, false
 	}
+	if latestUnboundAccess > 0 && best.accessNumber < latestUnboundAccess {
+		return MerkleSessionBinding{CrossAccount: crossAccount}, false
+	}
 	return MerkleSessionBinding{
 		AuthID:       bestAuthID,
 		Namespace:    best.namespace,
@@ -1386,11 +2046,26 @@ func (m *MerklePrefixMatcher) prepareLocked() {
 	if m.groups == nil {
 		m.groups = make(map[string]*lcpNamespace)
 	}
+	if m.sessionGroups == nil {
+		m.sessionGroups = make(map[string]map[*lcpGroup]struct{})
+	}
 	if m.lru == nil {
 		m.lru = list.New()
 	}
 	if m.lruElements == nil {
 		m.lruElements = make(map[*lcpGroup]*list.Element)
+	}
+	if m.releasedSessions == nil {
+		m.releasedSessions = newLCPReleaseTracker(m.maxGroups)
+	}
+	if m.releasedAuths == nil {
+		m.releasedAuths = newLCPReleaseTracker(m.maxGroups)
+	}
+	if m.releasedAuthFilters == nil {
+		m.releasedAuthFilters = newLCPFilteredReleaseTracker(m.maxGroups)
+	}
+	if m.releasedHistory == nil {
+		m.releasedHistory = newLCPHistoryTracker(m.maxGroups)
 	}
 	m.operations++
 	if m.operations%128 == 0 {
@@ -1412,23 +2087,42 @@ func (m *MerklePrefixMatcher) namespaceLocked(namespace string) *lcpNamespace {
 }
 
 func (m *MerklePrefixMatcher) touchLocked(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string, now time.Time) bool {
+	return m.touchLockedWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, "", now)
+}
+
+func (m *MerklePrefixMatcher) touchLockedWithSessionID(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, now time.Time) bool {
 	ns := m.namespaceLocked(namespace)
 	key := sequenceKey(fingerprints)
 	if existing := ns.groups[key]; existing != nil {
 		if !now.Before(existing.expiresAt) {
 			// Entry is expired; remove it and re-bind.
 			m.removeGroupLocked(existing)
-			m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
+			m.bindLockedWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, preferredSessionID, now)
 			return true
 		}
 		if existing.authID != authID {
 			if existing.authID == "home-pending" || existing.authID == "" {
+				if existing.lastBoundAuthID != "" && existing.lastBoundAuthID != "home-pending" &&
+					authID != "" && authID != "home-pending" && existing.lastBoundAuthID != authID {
+					existing.crossAccount = true
+					if existing.sessionID != "" {
+						m.markSessionCrossAccountLocked(namespace, existing.sessionID)
+					}
+				}
 				existing.authID = authID
+				existing.unboundAccessNumber = 0
+				if authID != "" && authID != "home-pending" {
+					existing.lastBoundAuthID = authID
+				}
 			} else {
 				// Sequence was already rebound to a different auth (e.g. after failover).
 				// Delayed success must not overwrite the active binding.
 				return false
 			}
+		}
+		if preferredSessionID != "" && existing.sessionID == "" {
+			existing.sessionID = preferredSessionID
+			m.indexSessionGroupLocked(existing)
 		}
 		existing.expiresAt = now.Add(m.ttl)
 		existing.lastAccessNumber = m.nextAccessNumberLocked()
@@ -1443,11 +2137,15 @@ func (m *MerklePrefixMatcher) touchLocked(namespace string, fingerprints, tailFi
 		}
 		return true
 	}
-	m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
+	m.bindLockedWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, preferredSessionID, now)
 	return true
 }
 
 func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID string, now time.Time) MerklePrefixBindResult {
+	return m.bindLockedWithSessionID(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, "", now)
+}
+
+func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, now time.Time) MerklePrefixBindResult {
 	if len(tailFingerprints) == 0 {
 		tailFingerprints = extractTailFingerprints(fingerprints)
 	}
@@ -1459,16 +2157,28 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
 	if existing := ns.groups[key]; existing != nil {
 		if now.Before(existing.expiresAt) {
 			sessionID := existing.sessionID
+			if preferredSessionID != "" {
+				sessionID = preferredSessionID
+			}
 			parentSessionID := existing.parentSessionID
 			isFork := existing.isFork
 			isCompaction := existing.isCompaction
-			crossAccount := existing.crossAccount || (existing.authID != "" && existing.authID != "home-pending" && authID != "" && authID != "home-pending" && existing.authID != authID)
+			prevAuthID := existing.authID
+			if prevAuthID == "" {
+				prevAuthID = existing.lastBoundAuthID
+			}
+			crossAccount := existing.crossAccount || (prevAuthID != "" && prevAuthID != "home-pending" && authID != "" && authID != "home-pending" && prevAuthID != authID)
+			lastBoundAuthID := existing.lastBoundAuthID
+			if authID != "" && authID != "home-pending" {
+				lastBoundAuthID = authID
+			}
 			nodeKind := existing.nodeKind
 			m.removeGroupLocked(existing)
 			reboundGroup := &lcpGroup{
 				key:               key,
 				namespace:         namespace,
 				authID:            authID,
+				lastBoundAuthID:   lastBoundAuthID,
 				sessionID:         sessionID,
 				parentSessionID:   parentSessionID,
 				minPrefixLength:   minPrefixLength,
@@ -1484,12 +2194,8 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
 				lastAccessNumber:  m.nextAccessNumberLocked(),
 			}
 			m.addGroupLocked(reboundGroup)
-			if crossAccount && sessionID != "" {
-				for _, peer := range ns.groups {
-					if peer != nil && peer.sessionID == sessionID {
-						peer.crossAccount = true
-					}
-				}
+			if crossAccount {
+				m.markSessionCrossAccountLocked(namespace, sessionID)
 			}
 			return MerklePrefixBindResult{
 				SessionID:       sessionID,
@@ -1510,18 +2216,26 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
 	isCompaction := false
 	crossAccount := false
 	nodeKind := ""
+	prevAuthID := ""
 	if match, ok := m.matchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now, true); ok {
 		sessionID = match.SessionID
 		parentSessionID = match.ParentSessionID
 		isFork = match.IsFork
 		isCompaction = match.IsCompaction
-		crossAccount = match.CrossAccount || (match.AuthID != "" && match.AuthID != "home-pending" && authID != "" && authID != "home-pending" && match.AuthID != authID)
+		prevAuthID = match.AuthID
+		if prevAuthID == "" {
+			prevAuthID = match.PreviousAuthID
+		}
+		crossAccount = match.CrossAccount || (prevAuthID != "" && prevAuthID != "home-pending" && authID != "" && authID != "home-pending" && prevAuthID != authID)
 		nodeKind = match.NodeKind
 		if isCompaction && match.AuthID != "" && authID == "" {
 			authID = match.AuthID
 		}
 	}
 	prefixKeys := rollingPrefixKeys(fingerprints)
+	if preferredSessionID != "" {
+		sessionID = preferredSessionID
+	}
 	if sessionID == "" {
 		firstKey := ""
 		if len(prefixKeys) > 0 {
@@ -1533,10 +2247,17 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
 		}
 		sessionID = newLCPSessionID(namespace, firstKey)
 	}
+	lastBoundAuthID := ""
+	if authID != "" && authID != "home-pending" {
+		lastBoundAuthID = authID
+	} else if prevAuthID != "" && prevAuthID != "home-pending" {
+		lastBoundAuthID = prevAuthID
+	}
 	createdGroup := &lcpGroup{
 		key:               key,
 		namespace:         namespace,
 		authID:            authID,
+		lastBoundAuthID:   lastBoundAuthID,
 		sessionID:         sessionID,
 		parentSessionID:   parentSessionID,
 		minPrefixLength:   minPrefixLength,
@@ -1552,12 +2273,21 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
 		lastAccessNumber:  m.nextAccessNumberLocked(),
 	}
 	m.addGroupLocked(createdGroup)
-	if crossAccount && sessionID != "" {
-		for _, peer := range ns.groups {
-			if peer != nil && peer.sessionID == sessionID {
-				peer.crossAccount = true
+	if m.releasedHistory != nil {
+		m.releasedHistory.delete(lcpHistoryKey(namespace, sessionID))
+		if len(prefixKeys) > 0 {
+			targetIndex := 0
+			if minPrefixLength > 0 && minPrefixLength <= len(prefixKeys) {
+				targetIndex = minPrefixLength - 1
+			}
+			derivedSessionID := newLCPSessionID(namespace, prefixKeys[targetIndex])
+			if derivedSessionID != "" && derivedSessionID != sessionID {
+				m.releasedHistory.delete(lcpHistoryKey(namespace, derivedSessionID))
 			}
 		}
+	}
+	if crossAccount {
+		m.markSessionCrossAccountLocked(namespace, sessionID)
 	}
 	return MerklePrefixBindResult{
 		SessionID:       sessionID,
@@ -1570,12 +2300,27 @@ func (m *MerklePrefixMatcher) bindLocked(namespace string, fingerprints, tailFin
 	}
 }
 
+// indexSessionGroupLocked indexes existing identities without adding aliases or
+// changing the namespace of a group.
+func (m *MerklePrefixMatcher) indexSessionGroupLocked(group *lcpGroup) {
+	if group.sessionID == "" {
+		return
+	}
+	bucket := m.sessionGroups[group.sessionID]
+	if bucket == nil {
+		bucket = make(map[*lcpGroup]struct{})
+		m.sessionGroups[group.sessionID] = bucket
+	}
+	bucket[group] = struct{}{}
+}
+
 func (m *MerklePrefixMatcher) addGroupLocked(group *lcpGroup) {
 	ns := m.namespaceLocked(group.namespace)
 	if len(group.prefixKeys) == 0 {
 		group.prefixKeys = rollingPrefixKeys(group.fingerprints)
 	}
 	ns.groups[group.key] = group
+	m.indexSessionGroupLocked(group)
 	for _, prefix := range group.prefixKeys {
 		bucket := ns.prefixes[prefix]
 		if bucket == nil {
@@ -1654,6 +2399,12 @@ func (m *MerklePrefixMatcher) removeGroupLocked(group *lcpGroup) {
 			delete(m.groups, group.namespace)
 		}
 	}
+	if bucket := m.sessionGroups[group.sessionID]; bucket != nil {
+		delete(bucket, group)
+		if len(bucket) == 0 {
+			delete(m.sessionGroups, group.sessionID)
+		}
+	}
 	if element := m.lruElements[group]; element != nil {
 		m.lru.Remove(element)
 		delete(m.lruElements, group)
@@ -1722,6 +2473,7 @@ func (m *MerklePrefixMatcher) matchLocked(namespace string, fingerprints, tailFi
 
 		return MerklePrefixMatch{
 			AuthID:          best.authID,
+			PreviousAuthID:  best.lastBoundAuthID,
 			SessionID:       sessionID,
 			BoundSessionID:  boundSessionID,
 			ParentSessionID: parentSessionID,
@@ -1850,11 +2602,19 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace 
 	}
 
 	parentSessionID := best.sessionID
-	seqKey := sequenceKey(fingerprints)
-	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, seqKey)
+	anchorIdx := minPrefixLength - 1
+	if bestLength >= minPrefixLength && bestLength < len(prefixKeys) {
+		anchorIdx = bestLength
+	}
+	anchorKey := sequenceKey(fingerprints)
+	if anchorIdx >= 0 && anchorIdx < len(prefixKeys) {
+		anchorKey = prefixKeys[anchorIdx]
+	}
+	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, anchorKey)
 
 	return MerklePrefixMatch{
 		AuthID:          best.authID,
+		PreviousAuthID:  best.lastBoundAuthID,
 		SessionID:       sessionID,
 		BoundSessionID:  best.sessionID,
 		ParentSessionID: parentSessionID,

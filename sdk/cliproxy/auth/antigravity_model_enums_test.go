@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -721,6 +722,9 @@ func TestPersistedAntigravityDeprecatedReroutesRejectsMissingOrMismatchedGrantFi
 				Provider: "antigravity",
 				Metadata: meta,
 			}
+			persisted := meta["antigravity_capability_hints"].(map[string]any)
+			persisted["route_fingerprint"], _ = antigravityPersistedCatalogRoute(auth, nil)
+			persisted["expires_at"] = antigravityCatalogNow().Add(time.Hour).Format(time.RFC3339)
 			sel := SelectAntigravityModel(t.Context(), auth, "claude-legacy", "", nil)
 			if sel.ID != tc.wantReroutedID {
 				t.Fatalf("SelectAntigravityModel() ID = %q, want %q (sel=%+v)", sel.ID, tc.wantReroutedID, sel)
@@ -1217,14 +1221,14 @@ func TestClearStaleRouteAntigravityModelEnumSnapshotWithStatus(t *testing.T) {
 			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 				t.Fatal(errShutdown)
 			}
-			t.Cleanup(func() {
-				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
-					t.Error(errShutdown)
-				}
-			})
-
 			if useKV {
-				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "force-clear.db")); errConfigure != nil {
+				kvPath := filepath.Join(t.TempDir(), "force-clear.db")
+				t.Cleanup(func() {
+					if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+						t.Error(errShutdown)
+					}
+				})
+				if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 					t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 				}
 			}
@@ -1325,13 +1329,14 @@ func TestClearStaleRouteAntigravityModelEnumSnapshotIfCurrent_AbortsOnProxySwitc
 			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 				t.Fatal(errShutdown)
 			}
-			t.Cleanup(func() {
-				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
-					t.Error(errShutdown)
-				}
-			})
 			if useKV {
-				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "proxy-switch-back.db")); errConfigure != nil {
+				kvPath := filepath.Join(t.TempDir(), "proxy-switch-back.db")
+				t.Cleanup(func() {
+					if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+						t.Error(errShutdown)
+					}
+				})
+				if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 					t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 				}
 			}
@@ -1595,32 +1600,31 @@ func TestAntigravityAICodeSnapshotQuotaProjectSkippingAndCleartextBaseURL(t *tes
 		}
 	}
 
-	// Invalid Attributes["base_url"] (cleartext HTTP or trailing CRLF) must be skipped so a valid
-	// HTTPS Metadata["base_url"] or base_urls candidate is selected instead of falling back to prod.
+	// Invalid administrator candidates are skipped, and credential metadata never becomes a route.
 	for _, tc := range []struct {
 		name string
 		auth *Auth
 		want string
 	}{
 		{
-			name: "http_attr_skips_to_https_metadata",
+			name: "http_attr_does_not_trust_https_metadata",
 			auth: &Auth{
 				ID:         "skip-http-to-meta",
 				Provider:   "antigravity",
 				Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 				Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 			},
-			want: "https://businessaicode.googleapis.com",
+			want: "",
 		},
 		{
-			name: "crlf_attr_rejected_and_skips_to_https_metadata",
+			name: "crlf_attr_and_metadata_both_rejected",
 			auth: &Auth{
 				ID:         "skip-crlf-to-meta",
 				Provider:   "antigravity",
 				Attributes: map[string]string{"base_url": "https://businessaicode.googleapis.com\r\n"},
 				Metadata:   map[string]any{"base_url": "https://preprod-aicode.sandbox.googleapis.com"},
 			},
-			want: "https://preprod-aicode.sandbox.googleapis.com",
+			want: "",
 		},
 		{
 			name: "base_urls_skips_http_to_https_business",
@@ -1634,11 +1638,11 @@ func TestAntigravityAICodeSnapshotQuotaProjectSkippingAndCleartextBaseURL(t *tes
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := ResolveAntigravityCustomAICodeBaseURL(tc.auth)
-			if !ok || got != tc.want {
+			if ok != (tc.want != "") || got != tc.want {
 				t.Fatalf("ResolveAntigravityCustomAICodeBaseURL() = (%q, %v), want (%q, true)", got, ok, tc.want)
 			}
 			gotExplicit, explicit := resolveAntigravityExplicitAICodeBaseURL(tc.auth)
-			if !explicit || gotExplicit != tc.want {
+			if explicit != (tc.want != "") || gotExplicit != tc.want {
 				t.Fatalf("resolveAntigravityExplicitAICodeBaseURL() = (%q, %v), want (%q, true)", gotExplicit, explicit, tc.want)
 			}
 		})
@@ -1667,5 +1671,563 @@ func TestAntigravityAICodeSnapshotQuotaProjectSkippingAndCleartextBaseURL(t *tes
 		if gotFP := AntigravitySnapshotRouteFingerprint(legacyAuth, cfgV1Alpha); gotFP != baselineFP {
 			t.Fatalf("routeFingerprint(%s) = %q, want %q", aliasKey, gotFP, baselineFP)
 		}
+	}
+}
+
+func TestSelectAntigravityModelAICodeMetadataSuppressed(t *testing.T) {
+	for _, mode := range []string{"memory", "local-kv"} {
+		t.Run(mode, func(t *testing.T) {
+			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+				t.Fatal(errShutdown)
+			}
+			if mode == "local-kv" {
+				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "suppressed-aicode.db")); errConfigure != nil {
+					t.Fatal(errConfigure)
+				}
+			}
+			t.Cleanup(func() {
+				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+					t.Error(errShutdown)
+				}
+			})
+
+			manager := NewManager(nil, nil, nil)
+			auth, errReg := manager.Register(t.Context(), &Auth{
+				ID:       "suppressed-aicode-" + mode,
+				Provider: "antigravity",
+				Metadata: map[string]any{"refresh_token": "rt-suppressed-" + mode},
+			})
+			if errReg != nil {
+				t.Fatalf("Register() error = %v", errReg)
+			}
+			t.Cleanup(func() { SetAntigravityAICodeMetadataSuppressed(auth.ID, false) })
+
+			meta := &AntigravityAICodeCatalogMetadata{
+				Experiences: map[string]string{"gemini-3-flash": "exp-r4"},
+				SurfaceConfig: &AntigravityAICodeSurfaceConfig{
+					AgentExperiences: &AntigravityAICodeExperienceGroup{
+						ExperienceNames:   []string{"exp-r4"},
+						DefaultExperience: "exp-r4",
+					},
+				},
+				UserTier:         "g1-pro-tier",
+				UserTierEndpoint: "https://daily-cloudcode-pa.sandbox.googleapis.com",
+				ExperimentFlags: map[string]bool{
+					AntigravityAICodeFlagUseJetskiEndpoint:  true,
+					AntigravityAICodeFlagUsePreprodEndpoint: true,
+				},
+				FlagsLoaded: true,
+			}
+			if !manager.StoreAntigravityModelCatalogFull(
+				t.Context(),
+				auth,
+				map[string]string{"gemini-3-flash": "MODEL_PLACEHOLDER_M18"},
+				nil,
+				nil,
+				nil,
+				nil,
+				meta,
+			) {
+				t.Fatal("StoreAntigravityModelCatalogFull() = false")
+			}
+
+			SetAntigravityAICodeMetadataSuppressed(auth.ID, true)
+			if !IsAntigravityAICodeMetadataSuppressed(auth.ID) {
+				t.Fatal("IsAntigravityAICodeMetadataSuppressed() = false, want true")
+			}
+			suppressedSel := SelectAntigravityModel(t.Context(), auth, "gemini-3-flash", "", nil)
+			if suppressedSel.Enum != "MODEL_PLACEHOLDER_M18" {
+				t.Fatalf("suppressed selection Enum = %q, want MODEL_PLACEHOLDER_M18", suppressedSel.Enum)
+			}
+			if suppressedSel.AICodeUserTier != "" ||
+				suppressedSel.AICodeJetskiEnabled ||
+				suppressedSel.AICodePreprodEnabled ||
+				suppressedSel.AICodeFlagsLoaded ||
+				len(suppressedSel.AICodeExperimentFlags) > 0 ||
+				suppressedSel.AICodeSurfaceConfig != nil ||
+				suppressedSel.AICodeExperience != "" {
+				t.Fatalf("suppressed selection leaked AICode metadata: %+v", suppressedSel)
+			}
+
+			// Clearing suppression restores normal snapshot resolution.
+			SetAntigravityAICodeMetadataSuppressed(auth.ID, false)
+			if IsAntigravityAICodeMetadataSuppressed(auth.ID) {
+				t.Fatal("IsAntigravityAICodeMetadataSuppressed() = true after clear, want false")
+			}
+			restoredSel := SelectAntigravityModel(t.Context(), auth, "gemini-3-flash", "", nil)
+			if restoredSel.Enum != "MODEL_PLACEHOLDER_M18" ||
+				restoredSel.AICodeUserTier != "g1-pro-tier" ||
+				!restoredSel.AICodeJetskiEnabled ||
+				!restoredSel.AICodePreprodEnabled ||
+				!restoredSel.AICodeFlagsLoaded ||
+				restoredSel.AICodeSurfaceConfig == nil ||
+				restoredSel.AICodeExperience != "exp-r4" {
+				t.Fatalf("restored selection = %+v, want full AICode metadata", restoredSel)
+			}
+
+			// Removing the credential must clean up any active suppression entry.
+			SetAntigravityAICodeMetadataSuppressed(auth.ID, true)
+			manager.Remove(t.Context(), auth.ID)
+			if IsAntigravityAICodeMetadataSuppressed(auth.ID) {
+				t.Fatal("Manager.Remove() did not clear AICode metadata suppression")
+			}
+		})
+	}
+}
+
+type antigravityInvalidateHookSelector struct {
+	RoundRobinSelector
+	onInvalidate func(authID string)
+}
+
+func (s *antigravityInvalidateHookSelector) InvalidateAuth(authID string) {
+	if s.onInvalidate != nil {
+		s.onInvalidate(authID)
+	}
+}
+
+func TestManagerRemoveIfDoesNotClearConcurrentReregisteredAICodeSuppression(t *testing.T) {
+	for _, mode := range []string{"memory", "local-kv"} {
+		t.Run(mode, func(t *testing.T) {
+			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+				t.Fatal(errShutdown)
+			}
+			if mode == "local-kv" {
+				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "removeif-race-aicode.db")); errConfigure != nil {
+					t.Fatal(errConfigure)
+				}
+			}
+			t.Cleanup(func() {
+				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+					t.Error(errShutdown)
+				}
+			})
+
+			authID := "removeif-rereg-race-" + mode
+			svcOwnerA := NextAntigravitySuppressionOwnerID()
+			svcOwnerB := NextAntigravitySuppressionOwnerID()
+			t.Cleanup(func() {
+				ClearAntigravityAICodeMetadataSuppressedOwner(svcOwnerA)
+				ClearAntigravityAICodeMetadataSuppressedOwner(svcOwnerB)
+			})
+
+			selector := &antigravityInvalidateHookSelector{}
+			managerA := NewManager(nil, selector, nil)
+			managerB := NewManager(nil, nil, nil)
+
+			auth1, errReg1 := managerA.Register(t.Context(), &Auth{
+				ID:       authID,
+				Provider: "antigravity",
+				Metadata: map[string]any{"refresh_token": "rt-epoch-1-" + mode},
+			})
+			if errReg1 != nil {
+				t.Fatalf("managerA.Register(auth1) error = %v", errReg1)
+			}
+			authB, errRegB := managerB.Register(t.Context(), &Auth{
+				ID:       authID,
+				Provider: "antigravity",
+				Metadata: map[string]any{"refresh_token": "rt-mgr-b-" + mode},
+			})
+			if errRegB != nil {
+				t.Fatalf("managerB.Register(authB) error = %v", errRegB)
+			}
+
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwnerA, managerA.AntigravitySuppressionOwnerID(), auth1.RegistrationEpoch, auth1.ID, true)
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwnerB, managerB.AntigravitySuppressionOwnerID(), authB.RegistrationEpoch, authB.ID, true)
+
+			staleMeta := &AntigravityAICodeCatalogMetadata{
+				Experiences: map[string]string{"gemini-3-flash": "exp-rereg"},
+				SurfaceConfig: &AntigravityAICodeSurfaceConfig{
+					AgentExperiences: &AntigravityAICodeExperienceGroup{
+						ExperienceNames:   []string{"exp-rereg"},
+						DefaultExperience: "exp-rereg",
+					},
+				},
+				UserTier:         "g1-pro-tier",
+				UserTierEndpoint: "https://daily-cloudcode-pa.sandbox.googleapis.com",
+				ExperimentFlags: map[string]bool{
+					AntigravityAICodeFlagUseJetskiEndpoint:  true,
+					AntigravityAICodeFlagUsePreprodEndpoint: true,
+				},
+				FlagsLoaded: true,
+			}
+
+			var (
+				once    sync.Once
+				hookRan bool
+				hookErr string
+				auth2   *Auth
+			)
+			// Deterministically interleave re-registration + new suppression in the
+			// post-unlock window of Manager.RemoveIf (after m.mu.Unlock and releaseMutation).
+			selector.onInvalidate = func(id string) {
+				once.Do(func() {
+					hookRan = true
+					if isAntigravityAICodeMetadataSuppressedForAuth(auth1) {
+						hookErr = "auth1 suppression was not cleared before m.mu.Unlock"
+						return
+					}
+					if !isAntigravityAICodeMetadataSuppressedForAuth(authB) {
+						hookErr = "managerA.RemoveIf cleared unrelated managerB suppression"
+						return
+					}
+					var errReg2 error
+					auth2, errReg2 = managerA.Register(t.Context(), &Auth{
+						ID:       id,
+						Provider: "antigravity",
+						Metadata: map[string]any{"refresh_token": "rt-epoch-2-" + mode},
+					})
+					if errReg2 != nil {
+						hookErr = fmt.Sprintf("re-register auth2 error = %v", errReg2)
+						return
+					}
+					if !managerA.StoreAntigravityModelCatalogFull(
+						t.Context(),
+						auth2,
+						map[string]string{"gemini-3-flash": "MODEL_PLACEHOLDER_M18"},
+						nil,
+						nil,
+						nil,
+						nil,
+						staleMeta,
+					) {
+						hookErr = "StoreAntigravityModelCatalogFull(auth2) = false"
+						return
+					}
+					SetAntigravityAICodeMetadataSuppressedForManager(svcOwnerA, managerA.AntigravitySuppressionOwnerID(), auth2.RegistrationEpoch, auth2.ID, true)
+				})
+			}
+
+			if !managerA.RemoveIf(t.Context(), auth1.ID, nil) {
+				t.Fatal("managerA.RemoveIf() = false, want true")
+			}
+			if !hookRan {
+				t.Fatal("expected invalidate hook to execute during Manager.RemoveIf")
+			}
+			if hookErr != "" {
+				t.Fatalf("interleaved hook failure: %s", hookErr)
+			}
+			if auth2 == nil || auth2.RegistrationEpoch <= auth1.RegistrationEpoch {
+				t.Fatalf("re-registered auth2 = %+v, want RegistrationEpoch > %d", auth2, auth1.RegistrationEpoch)
+			}
+			if !isAntigravityAICodeMetadataSuppressedForAuth(auth2) {
+				t.Fatal("Manager.RemoveIf cleared suppression mark belonging to newly re-registered auth2")
+			}
+			if !isAntigravityAICodeMetadataSuppressedForAuth(authB) {
+				t.Fatal("Manager.RemoveIf / re-registration cleared suppression mark belonging to managerB")
+			}
+
+			sel2 := SelectAntigravityModel(t.Context(), auth2, "gemini-3-flash", "", nil)
+			if sel2.Enum != "MODEL_PLACEHOLDER_M18" {
+				t.Fatalf("auth2 selection Enum = %q, want MODEL_PLACEHOLDER_M18", sel2.Enum)
+			}
+			if sel2.AICodeUserTier != "" ||
+				sel2.AICodeJetskiEnabled ||
+				sel2.AICodePreprodEnabled ||
+				sel2.AICodeFlagsLoaded ||
+				len(sel2.AICodeExperimentFlags) > 0 ||
+				sel2.AICodeSurfaceConfig != nil ||
+				sel2.AICodeExperience != "" {
+				t.Fatalf("auth2 SelectAntigravityModel leaked stale AICode metadata after old RemoveIf: %+v", sel2)
+			}
+
+			// Even a delayed epoch-scoped clear for the removed epoch must never wipe auth2.
+			clearAntigravityAICodeMetadataSuppressedForManagerEpoch(managerA.AntigravitySuppressionOwnerID(), auth2.ID, auth1.RegistrationEpoch)
+			if !isAntigravityAICodeMetadataSuppressedForAuth(auth2) {
+				t.Fatal("old-epoch scoped clear wiped suppression for newer registration epoch")
+			}
+
+			ClearAntigravityAICodeMetadataSuppressedOwner(svcOwnerA)
+			if isAntigravityAICodeMetadataSuppressedForAuth(auth2) {
+				t.Fatal("ClearAntigravityAICodeMetadataSuppressedOwner(svcOwnerA) did not clear auth2")
+			}
+			if !isAntigravityAICodeMetadataSuppressedForAuth(authB) {
+				t.Fatal("ClearAntigravityAICodeMetadataSuppressedOwner(svcOwnerA) cleared unrelated svcOwnerB")
+			}
+			ClearAntigravityAICodeMetadataSuppressedOwner(svcOwnerB)
+			if IsAntigravityAICodeMetadataSuppressed(authID) {
+				t.Fatal("suppression map retained entries after all owners cleared")
+			}
+		})
+	}
+}
+
+type antigravityReloadTestStore struct {
+	mu    sync.Mutex
+	items []*Auth
+}
+
+func (s *antigravityReloadTestStore) List(_ context.Context) ([]*Auth, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Auth, 0, len(s.items))
+	for _, item := range s.items {
+		if item != nil {
+			out = append(out, item.Clone())
+		}
+	}
+	return out, nil
+}
+
+func (s *antigravityReloadTestStore) Save(_ context.Context, auth *Auth) (string, error) {
+	if auth == nil {
+		return "", nil
+	}
+	return auth.ID, nil
+}
+
+func (s *antigravityReloadTestStore) Delete(_ context.Context, _ string) error {
+	return nil
+}
+
+func TestManagerLoadCarriesForwardAICodeMetadataSuppression(t *testing.T) {
+	for _, mode := range []string{"memory", "local-kv"} {
+		t.Run(mode, func(t *testing.T) {
+			if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+				t.Fatal(errShutdown)
+			}
+			if mode == "local-kv" {
+				if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "load-carry-forward.db")); errConfigure != nil {
+					t.Fatal(errConfigure)
+				}
+			}
+			t.Cleanup(func() {
+				if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+					t.Error(errShutdown)
+				}
+			})
+
+			authID := "load-carry-forward-" + mode
+			svcOwner := NextAntigravitySuppressionOwnerID()
+			t.Cleanup(func() {
+				ClearAntigravityAICodeMetadataSuppressedOwner(svcOwner)
+			})
+
+			store := &antigravityReloadTestStore{
+				items: []*Auth{
+					{
+						ID:       authID,
+						Provider: "antigravity",
+						Metadata: map[string]any{"refresh_token": "rt-load-carry-" + mode},
+					},
+				},
+			}
+			manager := NewManager(store, nil, nil)
+			if errLoad := manager.Load(t.Context()); errLoad != nil {
+				t.Fatalf("initial Manager.Load() error = %v", errLoad)
+			}
+			auth1, ok1 := manager.GetByID(authID)
+			if !ok1 || auth1 == nil || auth1.RegistrationEpoch != 1 || auth1.AntigravityEnumRegistrationID() == 0 {
+				t.Fatalf("initial loaded auth = (%+v, %v), want RegistrationEpoch=1 and non-zero AntigravityEnumRegistrationID", auth1, ok1)
+			}
+
+			staleMeta := &AntigravityAICodeCatalogMetadata{
+				Experiences: map[string]string{"gemini-3-flash": "exp-load-carry"},
+				SurfaceConfig: &AntigravityAICodeSurfaceConfig{
+					AgentExperiences: &AntigravityAICodeExperienceGroup{
+						ExperienceNames:   []string{"exp-load-carry"},
+						DefaultExperience: "exp-load-carry",
+					},
+				},
+				UserTier:         "g1-pro-tier",
+				UserTierEndpoint: "https://daily-cloudcode-pa.sandbox.googleapis.com",
+				ExperimentFlags: map[string]bool{
+					AntigravityAICodeFlagUseJetskiEndpoint:  true,
+					AntigravityAICodeFlagUsePreprodEndpoint: true,
+				},
+				FlagsLoaded: true,
+			}
+			if !manager.StoreAntigravityModelCatalogFull(
+				t.Context(),
+				auth1,
+				map[string]string{"gemini-3-flash": "MODEL_PLACEHOLDER_M18"},
+				nil,
+				nil,
+				nil,
+				nil,
+				staleMeta,
+			) {
+				t.Fatal("StoreAntigravityModelCatalogFull() = false")
+			}
+
+			baseline := SelectAntigravityModel(t.Context(), auth1, "gemini-3-flash", "", nil)
+			if baseline.Enum != "MODEL_PLACEHOLDER_M18" || baseline.AICodeUserTier != "g1-pro-tier" || !baseline.AICodeJetskiEnabled {
+				t.Fatalf("baseline selection = %+v, want MODEL_PLACEHOLDER_M18 with stale AICode metadata", baseline)
+			}
+
+			mgrID := manager.AntigravitySuppressionOwnerID()
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, auth1.RegistrationEpoch, authID, true)
+
+			// Reload the existing credential in place: RegistrationEpoch advances 1 -> 2
+			// while preserving the existing snapshot registration identity.
+			if errReload := manager.Load(t.Context()); errReload != nil {
+				t.Fatalf("reload Manager.Load() error = %v", errReload)
+			}
+			auth2, ok2 := manager.GetByID(authID)
+			if !ok2 || auth2 == nil || auth2.RegistrationEpoch != 2 {
+				t.Fatalf("reloaded auth2 = (%+v, %v), want RegistrationEpoch=2", auth2, ok2)
+			}
+			if auth2.antigravityEnumRegistration != auth1.antigravityEnumRegistration ||
+				auth2.AntigravityEnumRegistrationID() != auth1.AntigravityEnumRegistrationID() {
+				t.Fatalf("reloaded snapshot registration changed: got (%q, %d), want (%q, %d)", auth2.antigravityEnumRegistration, auth2.AntigravityEnumRegistrationID(), auth1.antigravityEnumRegistration, auth1.AntigravityEnumRegistrationID())
+			}
+
+			assertSuppressed := func(label string, target *Auth) {
+				t.Helper()
+				sel := SelectAntigravityModel(t.Context(), target, "gemini-3-flash", "", nil)
+				if sel.Enum != "MODEL_PLACEHOLDER_M18" {
+					t.Fatalf("%s: selection Enum = %q, want MODEL_PLACEHOLDER_M18", label, sel.Enum)
+				}
+				if sel.AICodeUserTier != "" ||
+					sel.AICodeJetskiEnabled ||
+					sel.AICodePreprodEnabled ||
+					sel.AICodeFlagsLoaded ||
+					len(sel.AICodeExperimentFlags) > 0 ||
+					sel.AICodeSurfaceConfig != nil ||
+					sel.AICodeExperience != "" {
+					t.Fatalf("%s: SelectAntigravityModel leaked stale AICode metadata after in-place reload: %+v", label, sel)
+				}
+			}
+
+			assertSuppressed("after reload 1->2", auth2)
+
+			// Re-asserting suppression with the original epoch must not downgrade the carried-forward epoch.
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, auth1.RegistrationEpoch, authID, true)
+			assertSuppressed("after re-asserting origin epoch", auth2)
+
+			// Clearing with the original Service epoch (prevEpoch=1) must clear cleanly without leaking.
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, auth1.RegistrationEpoch, authID, false)
+			if IsAntigravityAICodeMetadataSuppressed(authID) {
+				t.Fatal("suppression leaked after clearing with origin epoch 1")
+			}
+			restored2 := SelectAntigravityModel(t.Context(), auth2, "gemini-3-flash", "", nil)
+			if restored2.Enum != "MODEL_PLACEHOLDER_M18" || restored2.AICodeUserTier != "g1-pro-tier" || !restored2.AICodeJetskiEnabled {
+				t.Fatalf("selection after clear(epoch 1) = %+v, want restored metadata", restored2)
+			}
+
+			// Suppress at epoch 2, reload again (2 -> 3), verify suppression carries forward,
+			// then clear with the new epoch (3) and verify clean removal.
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, auth2.RegistrationEpoch, authID, true)
+			if errReload2 := manager.Load(t.Context()); errReload2 != nil {
+				t.Fatalf("second reload Manager.Load() error = %v", errReload2)
+			}
+			auth3, ok3 := manager.GetByID(authID)
+			if !ok3 || auth3 == nil || auth3.RegistrationEpoch != 3 {
+				t.Fatalf("reloaded auth3 = (%+v, %v), want RegistrationEpoch=3", auth3, ok3)
+			}
+			if auth3.antigravityEnumRegistration != auth1.antigravityEnumRegistration {
+				t.Fatalf("second reload changed snapshot registration: got %q, want %q", auth3.antigravityEnumRegistration, auth1.antigravityEnumRegistration)
+			}
+			assertSuppressed("after reload 2->3", auth3)
+
+			// A stale clear for an earlier epoch (1) must not wipe suppression armed at epoch 2.
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, auth1.RegistrationEpoch, authID, false)
+			assertSuppressed("after stale clear(epoch 1)", auth3)
+
+			// Clearing with the reloaded epoch (3) must clear cleanly without leaking.
+			SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, auth3.RegistrationEpoch, authID, false)
+			if IsAntigravityAICodeMetadataSuppressed(authID) {
+				t.Fatal("suppression leaked after clearing with reloaded epoch 3")
+			}
+			restored3 := SelectAntigravityModel(t.Context(), auth3, "gemini-3-flash", "", nil)
+			if restored3.Enum != "MODEL_PLACEHOLDER_M18" || restored3.AICodeUserTier != "g1-pro-tier" || !restored3.AICodeJetskiEnabled {
+				t.Fatalf("selection after clear(epoch 3) = %+v, want restored metadata", restored3)
+			}
+		})
+	}
+}
+
+func TestAdvanceAntigravityAICodeMetadataSuppressedForManager(t *testing.T) {
+	const authID = "advance-suppression-range-auth"
+	svcOwner := NextAntigravitySuppressionOwnerID()
+	mgrID := NextAntigravitySuppressionOwnerID()
+	t.Cleanup(func() {
+		ClearAntigravityAICodeMetadataSuppressedOwner(svcOwner)
+	})
+
+	mkAuth := func(epoch uint64) *Auth {
+		return &Auth{
+			ID:                          authID,
+			Provider:                    "antigravity",
+			RegistrationEpoch:           epoch,
+			antigravitySuppressionOwner: mgrID,
+		}
+	}
+
+	SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, 1, authID, true)
+	// Advance directly from epoch 1 to epoch 3 without adding duplicate tokens.
+	AdvanceAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, 3, authID)
+
+	antigravityAICodeSuppressedMu.RLock()
+	tokenCount := len(antigravityAICodeSuppressedKeys[authID])
+	antigravityAICodeSuppressedMu.RUnlock()
+	if tokenCount != 1 {
+		t.Fatalf("token count after advance = %d, want 1", tokenCount)
+	}
+	for _, epoch := range []uint64{1, 2, 3} {
+		if !isAntigravityAICodeMetadataSuppressedForAuth(mkAuth(epoch)) {
+			t.Fatalf("epoch %d not suppressed after advancing [1..3]", epoch)
+		}
+	}
+	if isAntigravityAICodeMetadataSuppressedForAuth(mkAuth(4)) {
+		t.Fatal("epoch 4 unexpectedly suppressed before advancing to 4")
+	}
+
+	// A delayed lower advance must not downgrade an already carried-forward upper bound.
+	carryForwardAntigravityAICodeMetadataSuppression(mgrID, authID, 3, 4)
+	AdvanceAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, 2, authID)
+	if !isAntigravityAICodeMetadataSuppressedForAuth(mkAuth(4)) {
+		t.Fatal("delayed advance(2) downgraded carried-forward epoch 4")
+	}
+
+	// Clearing at epoch 3 removes the single [1..4] token cleanly because origin epoch 1 <= 3.
+	SetAntigravityAICodeMetadataSuppressedForManager(svcOwner, mgrID, 3, authID, false)
+	if IsAntigravityAICodeMetadataSuppressed(authID) {
+		t.Fatal("suppression leaked after clearing widened token")
+	}
+}
+
+func TestAntigravityAICodeMendelCutoverFlagConstantsAndSelection(t *testing.T) {
+	wantFlags := map[string]string{
+		"jetski":            AntigravityAICodeFlagUseJetskiEndpoint,
+		"preprod":           AntigravityAICodeFlagUsePreprodEndpoint,
+		"traffic_migration": AntigravityAICodeFlagEnableInferenceTrafficMigration,
+		"sign_out":          AntigravityAICodeFlagSignOutMissingAICodeScope,
+		"mendel":            AntigravityAICodeFlagUseAICodeMendel,
+		"fetch_licenses":    AntigravityAICodeFlagUseFetchLicenses,
+		"shadow_models":     AntigravityAICodeFlagShadowCallAICodeModels,
+		"shadow_licenses":   AntigravityAICodeFlagShadowCallAICodeFetchLicenses,
+		"dark_launch_quota": AntigravityAICodeFlagDarkLaunchQuotaStatus,
+	}
+	expected := map[string]string{
+		"jetski":            "use-aicode-jetski-endpoint",
+		"preprod":           "use-aicode-preprod-endpoint",
+		"traffic_migration": "enable-inference-traffic-migration",
+		"sign_out":          "sign-out-missing-aicode-scope",
+		"mendel":            "use-aicode-mendel",
+		"fetch_licenses":    "use-aicode-fetch-licenses",
+		"shadow_models":     "shadow-call-aicode-models",
+		"shadow_licenses":   "shadow-call-aicode-fetch-licenses",
+		"dark_launch_quota": "dark-launch-aicode-quota-status",
+	}
+	for k, want := range expected {
+		if got := wantFlags[k]; got != want {
+			t.Fatalf("flag %s = %q, want %q", k, got, want)
+		}
+	}
+
+	var sel AntigravityModelSelection
+	sel.applyAICodeMetadata(AntigravityAICodeCatalogMetadata{
+		ExperimentFlags: map[string]bool{
+			AntigravityAICodeFlagEnableInferenceTrafficMigration: true,
+			AntigravityAICodeFlagSignOutMissingAICodeScope:       true,
+		},
+		FlagsLoaded: true,
+	})
+	if !sel.AICodeTrafficMigrationEnabled || !sel.AICodeFlagsLoaded {
+		t.Fatalf("applyAICodeMetadata() TrafficMigration=%v FlagsLoaded=%v, want true/true", sel.AICodeTrafficMigrationEnabled, sel.AICodeFlagsLoaded)
+	}
+	if !sel.AICodeExperimentFlags[AntigravityAICodeFlagSignOutMissingAICodeScope] {
+		t.Fatal("expected sign-out-missing-aicode-scope flag preserved in AICodeExperimentFlags")
 	}
 }

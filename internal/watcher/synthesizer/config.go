@@ -164,6 +164,9 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 		if base != "" {
 			attrs["base_url"] = base
 		}
+		if entry.AllowVertexSignatures {
+			attrs["allow_vertex_signatures"] = "true"
+		}
 		if hash := diff.ComputeGeminiModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
@@ -330,6 +333,9 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		}
 		if provider == "codex" && entry.DisableCodexCloaking != nil {
 			attrs[coreauth.AttributeCodexDisableCloaking] = strconv.FormatBool(*entry.DisableCodexCloaking)
+		}
+		if provider == "codex" && entry.DisableImageGeneration != nil {
+			attrs[coreauth.AttributeCodexDisableImageGeneration] = entry.DisableImageGeneration.String()
 		}
 		if hash := diff.ComputeCodexModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash

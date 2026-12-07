@@ -122,95 +122,20 @@ func TestParseAntigravityDeprecatedModelReroutes(t *testing.T) {
 	})
 }
 
-func TestSynthesizeAntigravityOrchestratorModels(t *testing.T) {
-	t.Run("synthesizes orchestrator and worker models when base models exist", func(t *testing.T) {
-		body := []byte(`{
-			"models": {
-				"gemini-4-carbon-high": {"model": "MODEL_PLACEHOLDER_M660"},
-				"gemini-4-hydrogen-high": {"model": "MODEL_PLACEHOLDER_M650"}
-			},
-			"webSearchModelIds": ["gemini-4-carbon-high", "gemini-4-hydrogen-high"]
-		}`)
-
-		hints, ok := ParseAntigravityModelCapabilityHints(body)
-		if !ok {
-			t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
+func TestAntigravityOrchestratorIDsComeOnlyFromUpstream(t *testing.T) {
+	body := []byte(`{"models":{"gemini-4-carbon-high":{"model":"MODEL_PLACEHOLDER_M660"},"gemini-4-hydrogen-high":{},"gemini-pro-orchestrator-g1-pro":{"model":"MODEL_CUSTOM_G1_PRO"}}}`)
+	hints, ok := ParseAntigravityModelCapabilityHints(body)
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	if got := hints.ModelEnums[AntigravityOrchestratorProG1ModelID]; got != "MODEL_CUSTOM_G1_PRO" {
+		t.Fatalf("explicit upstream enum = %q", got)
+	}
+	for _, id := range []string{AntigravityOrchestratorProModelID, AntigravityOrchestratorWorkerModelID} {
+		if _, allowed := hints.ModelIDs[id]; allowed {
+			t.Fatalf("invented model %q", id)
 		}
-
-		wantModels := map[string]string{
-			"gemini-pro-orchestrator":        "MODEL_PLACEHOLDER_M667",
-			"gemini-pro-orchestrator-g1-pro": "MODEL_PLACEHOLDER_M667",
-			"gemini-flash-worker-agy":        "MODEL_PLACEHOLDER_M669",
-		}
-		for id, wantEnum := range wantModels {
-			if _, exists := hints.ModelIDs[id]; !exists {
-				t.Fatalf("synthesized model %q missing from ModelIDs", id)
-			}
-			if gotEnum := hints.ModelEnums[id]; gotEnum != wantEnum {
-				t.Fatalf("ModelEnums[%q] = %q, want %q", id, gotEnum, wantEnum)
-			}
-			if _, ws := hints.WebSearchModelIDs[id]; !ws {
-				t.Fatalf("synthesized model %q did not inherit WebSearchModelIDs from base model", id)
-			}
-		}
-	})
-
-	t.Run("synthesizes only carbon orchestrators when hydrogen is absent", func(t *testing.T) {
-		body := []byte(`{
-			"models": {
-				"gemini-4-carbon-high": {"model": "MODEL_PLACEHOLDER_M660"}
-			}
-		}`)
-		hints, ok := ParseAntigravityModelCapabilityHints(body)
-		if !ok {
-			t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
-		}
-		if _, exists := hints.ModelIDs["gemini-pro-orchestrator"]; !exists {
-			t.Fatal("expected gemini-pro-orchestrator")
-		}
-		if _, exists := hints.ModelIDs["gemini-pro-orchestrator-g1-pro"]; !exists {
-			t.Fatal("expected gemini-pro-orchestrator-g1-pro")
-		}
-		if _, exists := hints.ModelIDs["gemini-flash-worker-agy"]; exists {
-			t.Fatal("did not expect gemini-flash-worker-agy when gemini-4-hydrogen-high is absent")
-		}
-	})
-
-	t.Run("does not synthesize when neither base model is present", func(t *testing.T) {
-		body := []byte(`{
-			"models": {
-				"gemini-3-flash": {"model": "MODEL_PLACEHOLDER_M18"}
-			}
-		}`)
-		hints, ok := ParseAntigravityModelCapabilityHints(body)
-		if !ok {
-			t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
-		}
-		for _, id := range []string{"gemini-pro-orchestrator", "gemini-pro-orchestrator-g1-pro", "gemini-flash-worker-agy"} {
-			if _, exists := hints.ModelIDs[id]; exists {
-				t.Fatalf("unexpected synthesized model %q when base models are absent", id)
-			}
-		}
-	})
-
-	t.Run("preserves explicit upstream enum for orchestrator model", func(t *testing.T) {
-		body := []byte(`{
-			"models": {
-				"gemini-4-carbon-high": {"model": "MODEL_PLACEHOLDER_M660"},
-				"gemini-pro-orchestrator-g1-pro": {"model": "MODEL_CUSTOM_G1_PRO"}
-			}
-		}`)
-		hints, ok := ParseAntigravityModelCapabilityHints(body)
-		if !ok {
-			t.Fatal("ParseAntigravityModelCapabilityHints() = false, want true")
-		}
-		if got := hints.ModelEnums["gemini-pro-orchestrator-g1-pro"]; got != "MODEL_CUSTOM_G1_PRO" {
-			t.Fatalf("explicit upstream enum overwritten: got %q, want MODEL_CUSTOM_G1_PRO", got)
-		}
-		if got := hints.ModelEnums["gemini-pro-orchestrator"]; got != "MODEL_PLACEHOLDER_M667" {
-			t.Fatalf("gemini-pro-orchestrator enum = %q, want MODEL_PLACEHOLDER_M667", got)
-		}
-	})
+	}
 }
 
 func TestAntigravityModelCapabilityHintsNewCapabilitiesCloneAndPersistence(t *testing.T) {
@@ -343,6 +268,7 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 		ModelIDs: map[string]struct{}{
 			"gemini-4-carbon-high": {},
 		},
+		TieredModelIDs: &AntigravityTieredModelConfig{Pro: []string{"gemini-4-carbon-high"}},
 		ModelEnums: map[string]string{
 			"gemini-4-carbon-high": "MODEL_V1INTERNAL_RICHER",
 		},
@@ -463,17 +389,10 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 		}
 	})
 
-	t.Run("allowAuthoritativeEmpty revokes stale cached models when cfg has zero models and experiences", func(t *testing.T) {
-		emptyCfg := &AICodeConfigResponse{}
-		merged := MergeAICodeConfigIntoCapabilityHints(base, emptyCfg, nil, true)
-		if merged.ModelIDs == nil || len(merged.ModelIDs) != 0 {
-			t.Fatalf("expected non-nil empty ModelIDs on authoritative empty, got %#v", merged.ModelIDs)
-		}
-		if len(merged.ModelEnums) != 0 || len(merged.WebSearchModelIDs) != 0 || len(merged.ThinkingGroups) != 0 || len(merged.DeprecatedModelReroutes) != 0 || len(merged.DeprecatedModelEnums) != 0 || len(merged.AICodeExperiences) != 0 {
-			t.Fatalf("authoritative empty failed to revoke stale catalog fields: %+v", merged)
-		}
-		if !merged.AICodeFlagsLoaded {
-			t.Fatal("AICodeFlagsLoaded should be true when cfg != nil")
+	t.Run("empty unverified config does not revoke the last verified catalog", func(t *testing.T) {
+		merged := MergeAICodeConfigIntoCapabilityHints(base, &AICodeConfigResponse{}, nil, true)
+		if _, retained := merged.ModelIDs["gemini-4-carbon-high"]; !retained || merged.AICodeFlagsLoaded != base.AICodeFlagsLoaded {
+			t.Fatalf("empty config replaced verified hints: %+v", merged)
 		}
 	})
 
@@ -531,7 +450,7 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 				{
 					Name:     "disabled-surface-exp",
 					Disabled: true,
-					Model:    AICodeConfigModel{ModelID: "gemini-4-carbon-high"},
+					Model:    AICodeConfigModel{ModelID: "gemini-alpha-disabled"},
 				},
 				{
 					Name:     "disabled-model-exp",
@@ -544,6 +463,10 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 		if merged.AICodeExperiences == nil || len(merged.AICodeExperiences) != 0 {
 			t.Fatalf("expected empty non-nil AICodeExperiences clearing stale mappings, got %#v", merged.AICodeExperiences)
 		}
+		if _, denied := merged.UnavailableModelIDs["gemini-alpha-disabled"]; !denied {
+			t.Fatal("explicitly disabled AICode model was not denied")
+		}
+
 		// Independent v1internal metadata must stay intact.
 		if _, exists := merged.ModelIDs["gemini-4-carbon-high"]; !exists {
 			t.Fatal("v1internal ModelIDs should remain intact when all experiences are disabled")
@@ -661,7 +584,7 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 				if merged.ModelIDs == nil || len(merged.ModelIDs) != 0 {
 					t.Fatalf("expected non-nil empty ModelIDs when all v1alpha items disabled, got %#v", merged.ModelIDs)
 				}
-				if len(merged.ModelEnums) != 0 || len(merged.ThinkingGroups) != 0 || len(merged.AICodeExperiences) != 0 {
+				if len(merged.ModelEnums) != 0 || len(merged.ThinkingGroups) != 0 || len(merged.AICodeExperiences) != 0 || merged.TieredModelIDs != nil {
 					t.Fatalf("expected stale catalog metadata cleared, got %+v", merged)
 				}
 				if merged.AICodeSurfaceConfig != nil {
@@ -674,14 +597,14 @@ func TestMergeAICodeConfigIntoCapabilityHints(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit empty licenses response clears stale AICodeUserTier", func(t *testing.T) {
+	t.Run("empty unverified licenses response does not clear the last verified tier", func(t *testing.T) {
 		baseWithTier := base.Clone()
 		baseWithTier.AICodeUserTier = "g1-pro-tier"
 		cfg := &AICodeConfigResponse{}
 		emptyLicenses := &AICodeLicensesResponse{Licenses: []AICodeLicense{}}
 		merged := MergeAICodeConfigIntoCapabilityHints(baseWithTier, cfg, emptyLicenses, false)
-		if merged.AICodeUserTier != "" {
-			t.Fatalf("AICodeUserTier = %q, want empty after explicit empty licenses response", merged.AICodeUserTier)
+		if merged.AICodeUserTier != baseWithTier.AICodeUserTier {
+			t.Fatalf("empty licenses response replaced verified AICodeUserTier: %q", merged.AICodeUserTier)
 		}
 	})
 }

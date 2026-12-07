@@ -10,18 +10,17 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/MoeForge/moego/base64"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
-
-	"github.com/MoeForge/moego/ojson"
 )
 
 // decodeSignature decodes R... (2-layer Base64) to E... (1-layer Base64, Anthropic format).
@@ -601,7 +600,10 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 	}
 
 	if finishReasonResult := ojson.GetBytesNoCopy(rawJSON, "response.candidates.0.finishReason"); finishReasonResult.Type == ojson.String {
-		if finishReason := strings.TrimSpace(finishReasonResult.String()); finishReason != "" {
+		if finishReason := strings.TrimSpace(finishReasonResult.String()); finishReason != "" &&
+			finishReason != "0" &&
+			!strings.EqualFold(finishReason, "FINISH_REASON_UNSPECIFIED") &&
+			!strings.EqualFold(finishReason, "CONTINUATION") {
 			params.HasFinishReason = true
 			params.FinishReason = strings.Clone(finishReason)
 			flushPendingToolInput()
@@ -836,31 +838,17 @@ func ConvertAntigravityResponseToClaudeNonStream(ctx context.Context, _ string, 
 	modelName := ojson.GetBytesNoCopy(requestRawJSON, "model").String()
 
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
-	promptTokens := root.Get("response.usageMetadata.promptTokenCount").Int()
-	candidateTokens := root.Get("response.usageMetadata.candidatesTokenCount").Int()
-	thoughtTokens := root.Get("response.usageMetadata.thoughtsTokenCount").Int()
-	totalTokens := root.Get("response.usageMetadata.totalTokenCount").Int()
-	cachedTokens := root.Get("response.usageMetadata.cachedContentTokenCount").Int()
-	inputTokens := promptTokens - cachedTokens
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
-	outputTokens := candidateTokens + thoughtTokens
-	if outputTokens == 0 && totalTokens > 0 {
-		outputTokens = totalTokens - promptTokens
-		if outputTokens < 0 {
-			outputTokens = 0
-		}
-	}
+	usageMetadata := antigravityResponseUsageMetadata(root)
+	usage := parseAntigravityClaudeUsage(usageMetadata)
 
 	responseDoc := ojson.NewDoc([]byte(`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`))
 	_ = responseDoc.Set("id", resolveAntigravityClaudeMessageID(root.Get("response.responseId").String()))
 	_ = responseDoc.Set("model", root.Get("response.modelVersion").String())
-	_ = responseDoc.Set("usage.input_tokens", inputTokens)
-	_ = responseDoc.Set("usage.output_tokens", outputTokens)
+	_ = responseDoc.Set("usage.input_tokens", usage.InputTokens)
+	_ = responseDoc.Set("usage.output_tokens", usage.OutputTokens)
 	// Add cache_read_input_tokens if cached tokens are present (indicates prompt caching is working)
-	if cachedTokens > 0 {
-		if errSet := responseDoc.Set("usage.cache_read_input_tokens", cachedTokens); errSet != nil {
+	if usage.CachedTokenCount > 0 {
+		if errSet := responseDoc.Set("usage.cache_read_input_tokens", usage.CachedTokenCount); errSet != nil {
 			log.Warnf("antigravity claude response: failed to set cache_read_input_tokens: %v", errSet)
 		}
 	}
@@ -1081,10 +1069,8 @@ func ConvertAntigravityResponseToClaudeNonStream(ctx context.Context, _ string, 
 	stopReason := resolveAntigravityClaudeStopReason(finishReason, hasToolCall)
 	_ = responseDoc.Set("stop_reason", stopReason)
 
-	if promptTokens == 0 && outputTokens == 0 {
-		if usageMeta := root.Get("response.usageMetadata"); !usageMeta.Exists() {
-			_ = responseDoc.Delete("usage")
-		}
+	if !usageMetadata.Exists() {
+		_ = responseDoc.Delete("usage")
 	}
 
 	return responseDoc.Bytes()

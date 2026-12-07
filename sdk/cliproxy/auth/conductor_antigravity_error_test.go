@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -636,7 +638,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 		}
 		for _, bc := range agNonErrorInfoBodies {
 			rawErr := &Error{HTTPStatus: http.StatusForbidden, Message: bc.body}
-			if isAntigravityRequestTerminalPolicyErrorForProvider("antigravity", rawErr) || isAntigravityTerminalPolicyStopError("antigravity", rawErr) || isTOSViolationErrorForProvider("antigravity", rawErr) {
+			if isAntigravityRequestTerminalPolicyErrorForProvider("antigravity", rawErr) || classifyAntigravityPolicyStopForProvider("antigravity", rawErr) != antigravityPolicyStopNone || isTOSViolationErrorForProvider("antigravity", rawErr) {
 				t.Fatalf("Antigravity non-ErrorInfo body %s unexpectedly matched policy/TOS stop", bc.name)
 			}
 			t.Run("antigravity_rejects/"+bc.name, func(t *testing.T) {
@@ -663,11 +665,11 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 					}
 				}
 
-				if _, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errRun != nil {
-					t.Fatalf("Execute(%s) error = %v, want failover to Auth B", bc.name, errRun)
+				if _, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); !errors.Is(errRun, rawErr) {
+					t.Fatalf("Execute(%s) error = %v, want original 403", bc.name, errRun)
 				}
-				if calls := exec.recordedCalls(); len(calls) != 2 || calls[0] != authAID || calls[1] != authBID {
-					t.Fatalf("Execute(%s) calls = %v, want [%s %s]", bc.name, calls, authAID, authBID)
+				if calls := exec.recordedCalls(); len(calls) != 1 || calls[0] != authAID {
+					t.Fatalf("Execute(%s) calls = %v, want [%s]", bc.name, calls, authAID)
 				}
 			})
 		}
@@ -1028,4 +1030,790 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("isAntigravityCreditsQuota429 recognizes all 7 hard-billing codes, 4 hard-quota substrings, 12 Gemini markers, and HTTP 402", func(t *testing.T) {
+		shortRetry := 30 * time.Second
+		hardBillingReasons := []string{
+			"MONETIZATION_DENIED",
+			"USER_SPEND_CAP_EXCEEDED",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+		}
+		for _, reason := range hardBillingReasons {
+			for _, wrapped := range []bool{false, true} {
+				raw := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Billing cap reached","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`
+				if wrapped {
+					raw = "[" + raw + "]"
+				}
+				err429 := &Error{HTTPStatus: http.StatusTooManyRequests, Message: raw}
+				if !isAntigravityCreditsQuota429(err429, nil) {
+					t.Fatalf("isAntigravityCreditsQuota429(%s wrapped=%v, nil) = false, want true", reason, wrapped)
+				}
+				if !isAntigravityCreditsQuota429(err429, &shortRetry) {
+					t.Fatalf("isAntigravityCreditsQuota429(%s wrapped=%v, 30s) = false, want true", reason, wrapped)
+				}
+			}
+		}
+
+		hardQuotaMsgs := []string{
+			"Quota exceeded per day",
+			"Your daily limit has been reached",
+			"Please check your billing account",
+			"Individual quota reached",
+			"Exceeded generate_content_tokens_per_model_per_user",
+			"Visit https://one.google.com/ai",
+			"See https://aistudio.google.com/docs/billing#project-spend-caps",
+			"See https://aistudio.google.com/docs/billing#tier-spend-caps",
+			"See https://aistudio.google.com/docs/billing#prepay",
+			"See https://ai.google.dev/gemini-api/docs/billing#project-spend-caps",
+			"See https://ai.google.dev/gemini-api/docs/billing#tier-spend-caps",
+			"See https://ai.google.dev/gemini-api/docs/billing#prepay",
+			"Visit https://ai.studio/spend",
+			"Visit https://ai.studio/billing",
+			"Visit https://ai.studio/projects",
+		}
+		for _, msg := range hardQuotaMsgs {
+			for _, wrapped := range []bool{false, true} {
+				raw := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"` + msg + `"}}`
+				if wrapped {
+					raw = "[" + raw + "]"
+				}
+				err429 := &Error{HTTPStatus: http.StatusTooManyRequests, Message: raw}
+				if !isAntigravityCreditsQuota429(err429, nil) {
+					t.Fatalf("isAntigravityCreditsQuota429(msg=%q wrapped=%v) = false, want true", msg, wrapped)
+				}
+			}
+		}
+
+		// HTTP 402 Payment Required is recognized as hard-quota/billing exhaustion.
+		err402 := &Error{
+			HTTPStatus: http.StatusPaymentRequired,
+			Message:    `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"Payment required"}}`,
+		}
+		if !isAntigravityCreditsQuota429(err402, nil) {
+			t.Fatal("isAntigravityCreditsQuota429(HTTP 402) = false, want true")
+		}
+
+		// Daily domain in ErrorInfo.domain must NOT false-positive on short RATE_LIMIT_EXCEEDED.
+		softDailyDomain := &Error{
+			HTTPStatus: http.StatusTooManyRequests,
+			Message:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Too fast","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"}]}}`,
+		}
+		if isAntigravityCreditsQuota429(softDailyDomain, &shortRetry) {
+			t.Fatal("isAntigravityCreditsQuota429(RATE_LIMIT_EXCEEDED with daily-cloudcode-pa domain, 30s) = true, want false")
+		}
+	})
+
+	t.Run("Finding 1 & 7: canonical EXCEEDED spellings and 1:1 executor parity for plain-text per-day, LocalizedMessage, and ErrorInfo metadata", func(t *testing.T) {
+		shortRetry := 30 * time.Second
+		for _, reason := range []string{"PROJECT_SPEND_CAP_EXCEEDED", "BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED"} {
+			err429 := &Error{
+				HTTPStatus: http.StatusTooManyRequests,
+				Message:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"spend cap","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`,
+			}
+			if !isAntigravityCreditsQuota429(err429, &shortRetry) {
+				t.Fatalf("isAntigravityCreditsQuota429(%s, 30s) = false, want true", reason)
+			}
+		}
+
+		parityCases := []struct {
+			name string
+			body string
+			want bool
+		}{
+			{
+				name: "plain text 100 requests per day beats requests-per exclusion",
+				body: "Quota exceeded: 100 requests per day",
+				want: true,
+			},
+			{
+				name: "JSON LocalizedMessage hard quota",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached"}]}}`,
+				want: true,
+			},
+			{
+				name: "JSON ErrorInfo metadata quota_metric",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_metric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}}]}}`,
+				want: true,
+			},
+			{
+				name: "JSON ErrorInfo metadata description billing account",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"description":"Please check your billing account"}}]}}`,
+				want: true,
+			},
+			{
+				name: "short-term requests per minute stays false",
+				body: "Quota exceeded: 100 requests per minute",
+				want: false,
+			},
+			{
+				name: "daily hostname in plain text stays false",
+				body: "HTTP 502 from daily-cloudcode-pa.googleapis.com",
+				want: false,
+			},
+		}
+		for _, tc := range parityCases {
+			t.Run(tc.name, func(t *testing.T) {
+				err429 := &Error{HTTPStatus: http.StatusTooManyRequests, Message: tc.body}
+				if got := isAntigravityCreditsQuota429(err429, &shortRetry); got != tc.want {
+					t.Fatalf("isAntigravityCreditsQuota429(%q, 30s) = %v, want %v", tc.body, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 8: HTTP 402 in Manager never retries or uses credits on rejected 402 auth, fails over to healthy sibling, and allows sibling credits fallback when pool exhausted", func(t *testing.T) {
+		creditsCfg := &internalconfig.Config{
+			QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+		}
+
+		// Subcase A: Account A returns 402, Account B is healthy -> A attempted once (no credits), B succeeds without credits.
+		t.Run("402_on_A_fails_over_to_healthy_B_without_retrying_or_credits_on_A", func(t *testing.T) {
+			const model = "claude-sonnet-4-6-402-healthy-b"
+			var mu sync.Mutex
+			var calls []string
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				execFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					mu.Lock()
+					calls = append(calls, auth.ID+":credits="+boolStr(AntigravityCreditsRequested(ctx)))
+					mu.Unlock()
+					if auth.ID == "ag-402-a" {
+						return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+							code:             http.StatusPaymentRequired,
+							msg:              `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"Payment required"}}`,
+							credentialScoped: true,
+						}
+					}
+					return cliproxyexecutor.Response{Payload: []byte("ok-healthy-b")}, nil
+				},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(creditsCfg)
+			manager.SetRetryConfig(2, 0, 0)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+			for _, id := range []string{"ag-402-a", "ag-402-b"} {
+				a := &Auth{ID: id, Provider: "antigravity", Status: StatusActive}
+				reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+				cid := id
+				t.Cleanup(func() { reg.UnregisterClient(cid) })
+				if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+					t.Fatalf("Register(%s) error = %v", id, errReg)
+				}
+			}
+			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if errExec != nil || string(resp.Payload) != "ok-healthy-b" {
+				t.Fatalf("Execute() = (%q, %v), want ok-healthy-b", string(resp.Payload), errExec)
+			}
+			mu.Lock()
+			gotCalls := append([]string(nil), calls...)
+			mu.Unlock()
+			if len(gotCalls) != 2 || gotCalls[0] != "ag-402-a:credits=false" || gotCalls[1] != "ag-402-b:credits=false" {
+				t.Fatalf("calls = %v, want [ag-402-a:credits=false ag-402-b:credits=false]", gotCalls)
+			}
+		})
+
+		// Subcase B: Account A returns 402 while Account B is in 429 QUOTA_EXHAUSTED cooldown ->
+		// A is never retried or attempted with credits; Manager enters credits fallback on eligible sibling B.
+		t.Run("402_on_A_with_B_in_429_quota_cooldown_uses_credits_only_on_B", func(t *testing.T) {
+			const model = "claude-sonnet-4-6-402-credits-b"
+			var mu sync.Mutex
+			var calls []string
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				execFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					mu.Lock()
+					calls = append(calls, auth.ID+":credits="+boolStr(AntigravityCreditsRequested(ctx)))
+					mu.Unlock()
+					if auth.ID == "ag-402-pool-a" {
+						return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+							code:             http.StatusPaymentRequired,
+							msg:              `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"Payment required"}}`,
+							credentialScoped: true,
+						}
+					}
+					if AntigravityCreditsRequested(ctx) {
+						return cliproxyexecutor.Response{Payload: []byte("ok-credits-b")}, nil
+					}
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`}
+				},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(creditsCfg)
+			manager.SetRetryConfig(2, 0, 0)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+
+			authA := &Auth{ID: "ag-402-pool-a", Provider: "antigravity", Status: StatusActive}
+			authB := &Auth{
+				ID:       "ag-402-pool-b",
+				Provider: "antigravity",
+				Status:   StatusActive,
+				ModelStates: map[string]*ModelState{
+					model: {
+						Status:         StatusError,
+						Unavailable:    true,
+						NextRetryAfter: time.Now().Add(time.Hour),
+						Quota:          QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: time.Now().Add(time.Hour)},
+						LastError: &Error{
+							HTTPStatus: http.StatusTooManyRequests,
+							Message:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+						},
+					},
+				},
+			}
+			for _, a := range []*Auth{authA, authB} {
+				reg.RegisterClient(a.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+				cid := a.ID
+				t.Cleanup(func() { reg.UnregisterClient(cid) })
+				if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+					t.Fatalf("Register(%s) error = %v", a.ID, errReg)
+				}
+			}
+
+			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if errExec != nil || string(resp.Payload) != "ok-credits-b" {
+				t.Fatalf("Execute() = (%q, %v), want ok-credits-b via sibling credits fallback", string(resp.Payload), errExec)
+			}
+			mu.Lock()
+			gotCalls := append([]string(nil), calls...)
+			mu.Unlock()
+			if len(gotCalls) != 2 || gotCalls[0] != "ag-402-pool-a:credits=false" || gotCalls[1] != "ag-402-pool-b:credits=true" {
+				t.Fatalf("calls = %v, want [ag-402-pool-a:credits=false ag-402-pool-b:credits=true]", gotCalls)
+			}
+		})
+
+		// Subcase C: Sole Account A returns 402 with cooling disabled -> never retried or attempted with credits!
+		t.Run("sole_402_auth_with_cooling_disabled_never_retries_or_uses_credits", func(t *testing.T) {
+			const model = "claude-sonnet-4-6-402-sole"
+			var mu sync.Mutex
+			var calls []string
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				execFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					mu.Lock()
+					calls = append(calls, auth.ID+":credits="+boolStr(AntigravityCreditsRequested(ctx)))
+					mu.Unlock()
+					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+						code:             http.StatusPaymentRequired,
+						msg:              `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"Payment required"}}`,
+						credentialScoped: true,
+					}
+				},
+			}
+			cfg := &internalconfig.Config{
+				DisableCooling: true,
+				QuotaExceeded:  internalconfig.QuotaExceeded{AntigravityCredits: true},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(cfg)
+			manager.SetRetryConfig(2, 0, 0)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+			authA := &Auth{ID: "ag-402-sole-a", Provider: "antigravity", Status: StatusActive}
+			reg.RegisterClient(authA.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient(authA.ID) })
+			if _, errReg := manager.Register(context.Background(), authA); errReg != nil {
+				t.Fatalf("Register error = %v", errReg)
+			}
+
+			_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if statusCodeFromError(errExec) != http.StatusPaymentRequired {
+				t.Fatalf("Execute(sole 402) err = %v, want 402", errExec)
+			}
+			mu.Lock()
+			gotCalls := append([]string(nil), calls...)
+			mu.Unlock()
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-402-sole-a:credits=false" {
+				t.Fatalf("calls = %v, want single [ag-402-sole-a:credits=false] (never retry or attempt credits on 402 auth)", gotCalls)
+			}
+		})
+	})
+}
+
+type antigravityPolicyStopStatusErr struct {
+	code                 int
+	msg                  string
+	credentialScoped     bool
+	retryAfter           *time.Duration
+	terminalUnauthorized bool
+}
+
+func (e antigravityPolicyStopStatusErr) Error() string                { return e.msg }
+func (e antigravityPolicyStopStatusErr) StatusCode() int              { return e.code }
+func (e antigravityPolicyStopStatusErr) IsCredentialScoped() bool     { return e.credentialScoped }
+func (e antigravityPolicyStopStatusErr) RetryAfter() *time.Duration   { return e.retryAfter }
+func (e antigravityPolicyStopStatusErr) IsTerminalUnauthorized() bool { return e.terminalUnauthorized }
+
+func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
+	t.Run("Fix 1: Manager refuses same-credential retry on >240s retryAfter across Execute, ExecuteStream, ExecuteCount while allowing failover and credits fallback", func(t *testing.T) {
+		delay300 := 300 * time.Second
+		delay3600 := 3600 * time.Second
+
+		t.Run("Execute_single_credential_DisableCooling_vetoes_retry", func(t *testing.T) {
+			const model = "ag-r2-mgr-exec-single"
+			var calls atomic.Int32
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				execFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					calls.Add(1)
+					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+						code:       http.StatusServiceUnavailable,
+						msg:        `{"error":{"code":503,"status":"UNAVAILABLE"}}`,
+						retryAfter: &delay300,
+					}
+				},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+			manager.SetRetryConfig(2, 0, 600)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient("ag-r2-single", "antigravity", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient("ag-r2-single") })
+			if _, errReg := manager.Register(context.Background(), &Auth{ID: "ag-r2-single", Provider: "antigravity", Status: StatusActive}); errReg != nil {
+				t.Fatalf("Register error = %v", errReg)
+			}
+			_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if statusCodeFromError(errExec) != http.StatusServiceUnavailable {
+				t.Fatalf("Execute() err = %v, want 503", errExec)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("calls = %d, want 1", calls.Load())
+			}
+		})
+
+		t.Run("ExecuteStream_two_credentials_failover_and_veto_refused_auth", func(t *testing.T) {
+			const model = "ag-r2-mgr-stream-failover"
+			var mu sync.Mutex
+			var calls []string
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				execFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					mu.Lock()
+					calls = append(calls, auth.ID)
+					mu.Unlock()
+					if auth.ID == "ag-r2-stream-a" {
+						return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+							code:       http.StatusServiceUnavailable,
+							msg:        `{"error":{"code":503,"status":"UNAVAILABLE"}}`,
+							retryAfter: &delay300,
+						}
+					}
+					return cliproxyexecutor.Response{Payload: []byte("ok-stream-b")}, nil
+				},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+			manager.SetRetryConfig(2, 0, 600)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+			for _, id := range []string{"ag-r2-stream-a", "ag-r2-stream-b"} {
+				reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+				cid := id
+				t.Cleanup(func() { reg.UnregisterClient(cid) })
+				if _, errReg := manager.Register(context.Background(), &Auth{ID: id, Provider: "antigravity", Status: StatusActive}); errReg != nil {
+					t.Fatalf("Register(%s) error = %v", id, errReg)
+				}
+			}
+			res, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+			if errStream != nil {
+				t.Fatalf("ExecuteStream() error = %v", errStream)
+			}
+			var got []byte
+			for ch := range res.Chunks {
+				got = append(got, ch.Payload...)
+			}
+			if string(got) != "ok-stream-b" {
+				t.Fatalf("stream payload = %q, want ok-stream-b", string(got))
+			}
+			mu.Lock()
+			gotCalls := append([]string(nil), calls...)
+			mu.Unlock()
+			if len(gotCalls) != 2 || gotCalls[0] != "ag-r2-stream-a" || gotCalls[1] != "ag-r2-stream-b" {
+				t.Fatalf("calls = %v, want [ag-r2-stream-a ag-r2-stream-b]", gotCalls)
+			}
+		})
+
+		t.Run("429_QUOTA_EXHAUSTED_3600s_refuses_normal_retry_but_still_allows_credits_lane", func(t *testing.T) {
+			const model = "claude-sonnet-4-6-r2-credits-3600"
+			var mu sync.Mutex
+			var calls []string
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				execFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					mu.Lock()
+					calls = append(calls, auth.ID+":credits="+boolStr(AntigravityCreditsRequested(ctx)))
+					mu.Unlock()
+					if !AntigravityCreditsRequested(ctx) {
+						return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+							code:       http.StatusTooManyRequests,
+							msg:        `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+							retryAfter: &delay3600,
+						}
+					}
+					return cliproxyexecutor.Response{Payload: []byte("ok-via-credits")}, nil
+				},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(&internalconfig.Config{
+				QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+			})
+			manager.SetRetryConfig(2, 0, 7200)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient("ag-r2-cred-only", "antigravity", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient("ag-r2-cred-only") })
+			if _, errReg := manager.Register(context.Background(), &Auth{ID: "ag-r2-cred-only", Provider: "antigravity", Status: StatusActive}); errReg != nil {
+				t.Fatalf("Register error = %v", errReg)
+			}
+			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if errExec != nil || string(resp.Payload) != "ok-via-credits" {
+				t.Fatalf("Execute() = (%q, %v), want ok-via-credits", string(resp.Payload), errExec)
+			}
+			mu.Lock()
+			gotCalls := append([]string(nil), calls...)
+			mu.Unlock()
+			if len(gotCalls) != 2 || gotCalls[0] != "ag-r2-cred-only:credits=false" || gotCalls[1] != "ag-r2-cred-only:credits=true" {
+				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false ag-r2-cred-only:credits=true]", gotCalls)
+			}
+		})
+
+		t.Run("ExecuteCount_single_credential_DisableCooling_vetoes_retry", func(t *testing.T) {
+			const model = "ag-r2-mgr-count-single"
+			var calls atomic.Int32
+			exec := &antigravityPolicyStopTestExecutor{
+				id: "antigravity",
+				countFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					calls.Add(1)
+					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+						code:       http.StatusServiceUnavailable,
+						msg:        `{"error":{"code":503,"status":"UNAVAILABLE"}}`,
+						retryAfter: &delay300,
+					}
+				},
+			}
+			manager := NewManager(nil, &FillFirstSelector{}, nil)
+			manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+			manager.SetRetryConfig(2, 0, 600)
+			manager.RegisterExecutor(exec)
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient("ag-r2-count-single", "antigravity", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient("ag-r2-count-single") })
+			if _, errReg := manager.Register(context.Background(), &Auth{ID: "ag-r2-count-single", Provider: "antigravity", Status: StatusActive}); errReg != nil {
+				t.Fatalf("Register error = %v", errReg)
+			}
+			_, errCount := manager.ExecuteCount(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if statusCodeFromError(errCount) != http.StatusServiceUnavailable {
+				t.Fatalf("ExecuteCount() err = %v, want 503", errCount)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("ExecuteCount calls = %d, want 1", calls.Load())
+			}
+		})
+	})
+
+	t.Run("Fix 3: ErrorCodeTerminalUnauthorized skips sync/verify/bg refresh and token condemnation while recording credential cooldown", func(t *testing.T) {
+		if isRefreshClearableCredentialError(&Error{Code: ErrorCodeTerminalUnauthorized, HTTPStatus: http.StatusUnauthorized}) {
+			t.Fatal("isRefreshClearableCredentialError(ErrorCodeTerminalUnauthorized) = true, want false")
+		}
+		const model = "ag-r2-mgr-terminal-401"
+		var refreshCount atomic.Int32
+		exec := &antigravityPolicyStopTestExecutor{
+			id: "antigravity",
+			execFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				if auth.ID == "ag-r2-term-401" {
+					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+						code:                 http.StatusUnauthorized,
+						msg:                  `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED"}]}}`,
+						credentialScoped:     true,
+						terminalUnauthorized: true,
+					}
+				}
+				return cliproxyexecutor.Response{Payload: []byte("ok-sibling")}, nil
+			},
+			refreshFn: func(_ context.Context, auth *Auth) (*Auth, error) {
+				refreshCount.Add(1)
+				return auth, nil
+			},
+		}
+		manager := NewManager(nil, &FillFirstSelector{}, nil)
+		manager.RegisterExecutor(exec)
+		reg := registry.GetGlobalRegistry()
+		for _, id := range []string{"ag-r2-term-401", "ag-r2-term-sibling"} {
+			reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+			cid := id
+			t.Cleanup(func() { reg.UnregisterClient(cid) })
+			auth := &Auth{
+				ID:       id,
+				Provider: "antigravity",
+				Status:   StatusActive,
+				Metadata: map[string]any{"access_token": "tok-" + id, "refresh_token": "ref-" + id},
+			}
+			if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+				t.Fatalf("Register(%s) error = %v", id, errReg)
+			}
+		}
+		_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if errExec == nil || statusCodeFromError(errExec) != http.StatusUnauthorized {
+			t.Fatalf("Execute() error = %v, want HTTP 401 terminal stop without sibling failover", errExec)
+		}
+		if refreshCount.Load() != 0 {
+			t.Fatalf("refreshCount = %d, want 0", refreshCount.Load())
+		}
+		got, ok := manager.GetByID("ag-r2-term-401")
+		if !ok || got == nil {
+			t.Fatal("ag-r2-term-401 missing")
+		}
+		if got.RejectedAccessToken != "" {
+			t.Fatalf("RejectedAccessToken = %q, want empty", got.RejectedAccessToken)
+		}
+		if !got.NextRefreshAfter.IsZero() {
+			t.Fatalf("NextRefreshAfter = %v, want zero", got.NextRefreshAfter)
+		}
+		if !got.Unavailable || got.LastError == nil || got.LastError.Code != ErrorCodeTerminalUnauthorized {
+			t.Fatalf("auth state = (Unavailable=%v, LastError=%+v), want Unavailable=true Code=%q", got.Unavailable, got.LastError, ErrorCodeTerminalUnauthorized)
+		}
+
+		// VerifyInference on the terminal 401 credential must also skip refresh and token condemnation.
+		_, errVerify := manager.VerifyInference(context.Background(), "ag-r2-term-401", model)
+		if errVerify == nil {
+			t.Fatal("VerifyInference() = nil, want error")
+		}
+		if refreshCount.Load() != 0 {
+			t.Fatalf("refreshCount after VerifyInference = %d, want 0", refreshCount.Load())
+		}
+		gotAfterVerify, _ := manager.GetByID("ag-r2-term-401")
+		if gotAfterVerify.RejectedAccessToken != "" || !gotAfterVerify.NextRefreshAfter.IsZero() {
+			t.Fatalf("after VerifyInference: RejectedAccessToken=%q NextRefreshAfter=%v, want empty & zero", gotAfterVerify.RejectedAccessToken, gotAfterVerify.NextRefreshAfter)
+		}
+
+		// Non-terminal 401 (ACCESS_TOKEN_EXPIRED) must still perform its 1x refresh retry and succeed.
+		const expiredModel = "ag-r2-mgr-expired-401"
+		var expiredRefreshCount atomic.Int32
+		var expiredExecCount atomic.Int32
+		expiredExec := &antigravityPolicyStopTestExecutor{
+			id: "antigravity",
+			execFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				if expiredExecCount.Add(1) == 1 {
+					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+						code:                 http.StatusUnauthorized,
+						msg:                  `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+						credentialScoped:     true,
+						terminalUnauthorized: false,
+					}
+				}
+				return cliproxyexecutor.Response{Payload: []byte("ok-after-refresh")}, nil
+			},
+			refreshFn: func(_ context.Context, auth *Auth) (*Auth, error) {
+				expiredRefreshCount.Add(1)
+				cloned := auth.Clone()
+				cloned.Metadata["access_token"] = "tok-refreshed-fresh"
+				return cloned, nil
+			},
+		}
+		expiredManager := NewManager(nil, &FillFirstSelector{}, nil)
+		expiredManager.RegisterExecutor(expiredExec)
+		reg.RegisterClient("ag-r2-expired-401", "antigravity", []*registry.ModelInfo{{ID: expiredModel}})
+		t.Cleanup(func() { reg.UnregisterClient("ag-r2-expired-401") })
+		if _, errReg := expiredManager.Register(context.Background(), &Auth{
+			ID:       "ag-r2-expired-401",
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{"access_token": "tok-expired-old", "refresh_token": "ref-expired"},
+		}); errReg != nil {
+			t.Fatalf("Register(expired) error = %v", errReg)
+		}
+		respExpired, errExpired := expiredManager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: expiredModel}, cliproxyexecutor.Options{})
+		if errExpired != nil || string(respExpired.Payload) != "ok-after-refresh" {
+			t.Fatalf("Execute(401 ACCESS_TOKEN_EXPIRED) = (%q, %v), want ok-after-refresh", string(respExpired.Payload), errExpired)
+		}
+		if expiredRefreshCount.Load() != 1 || expiredExecCount.Load() != 2 {
+			t.Fatalf("401 ACCESS_TOKEN_EXPIRED refreshCount=%d execCount=%d, want 1, 2", expiredRefreshCount.Load(), expiredExecCount.Load())
+		}
+	})
+
+	t.Run("Fix 4: isAntigravityCreditsQuota429 matches structured daily identifiers and excludes daily Google hosts", func(t *testing.T) {
+		shortRetry := 30 * time.Second
+		cases := []struct {
+			name string
+			body string
+			want bool
+		}{
+			{
+				name: "ErrorInfo metadata.quota_limit DailyRequestsPerUser",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"DailyRequestsPerUser"}}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure violations quotaId FreeTier-Daily",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier-Daily"}]}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure violations quota_id DailyQuotaLimit",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quota_id":"DailyQuotaLimit"}]}]}}`,
+				want: true,
+			},
+			{
+				name: "free-form message with CamelCase DailyRequestsPerUser",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for DailyRequestsPerUser"}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo domain daily-cloudcode-pa.googleapis.com stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"}]}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject daily-cloudcode-pa.googleapis.com stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"daily-cloudcode-pa.googleapis.com"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "dailymotion proxy error stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"dailymotion proxy error"}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject projects/dailymotion stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/dailymotion"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject projects/DAILYMOTION stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/DAILYMOTION"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit daily-limit matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"daily-limit"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit daily_limit matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"daily_limit"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit standalone daily matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"daily"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit APIDailyRequestsPerUser matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"APIDailyRequestsPerUser"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit V1DailyRequestsPerUser matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"V1DailyRequestsPerUser"}}]}}`,
+				want: true,
+			},
+			{
+				name: "free-form message with V1DailyRequestsPerUser matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for V1DailyRequestsPerUser"}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo metadata.quota_limit perDailyLimit matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"perDailyLimit"}}]}}`,
+				want: true,
+			},
+			{
+				name: "ErrorInfo reason DAILY_QUOTA_EXCEEDED matched",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"DAILY_QUOTA_EXCEEDED"}]}}`,
+				want: true,
+			},
+			{
+				name: "QuotaFailure subject projects/daily123 stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/daily123"}]}]}}`,
+				want: false,
+			},
+			{
+				name: "QuotaFailure subject projects/123daily stays false",
+				body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"projects/123daily"}]}]}}`,
+				want: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err429 := &Error{HTTPStatus: http.StatusTooManyRequests, Message: tc.body}
+				if got := isAntigravityCreditsQuota429(err429, &shortRetry); got != tc.want {
+					t.Fatalf("isAntigravityCreditsQuota429(%s, 30s) = %v, want %v", tc.body, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("containsAntigravityDailyQuotaToken handles acronym CamelCase and rejects dailymotion", func(t *testing.T) {
+		tokenCases := []struct {
+			input string
+			want  bool
+		}{
+			{input: "APIDailyRequestsPerUser", want: true},
+			{input: "V1DailyRequestsPerUser", want: true},
+			{input: "DailyRequestsPerUser", want: true},
+			{input: "DAILY_QUOTA_EXCEEDED", want: true},
+			{input: "perDailyLimit", want: true},
+			{input: "projects/dailymotion", want: false},
+			{input: "projects/DAILYMOTION", want: false},
+			{input: "projects/daily123", want: false},
+			{input: "projects/123daily", want: false},
+			{input: "projects/123DAILY", want: false},
+		}
+		for _, tc := range tokenCases {
+			if got := containsAntigravityDailyQuotaToken(tc.input); got != tc.want {
+				t.Fatalf("containsAntigravityDailyQuotaToken(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		}
+	})
+}
+
+type antigravityPolicyStopTestExecutor struct {
+	id        string
+	execFn    func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+	countFn   func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+	refreshFn func(ctx context.Context, auth *Auth) (*Auth, error)
+}
+
+func (e *antigravityPolicyStopTestExecutor) Identifier() string { return e.id }
+func (e *antigravityPolicyStopTestExecutor) Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return e.execFn(ctx, auth, req, opts)
+}
+func (e *antigravityPolicyStopTestExecutor) ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	resp, err := e.execFn(ctx, auth, req, opts)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan cliproxyexecutor.StreamChunk, 1)
+	ch <- cliproxyexecutor.StreamChunk{Payload: resp.Payload}
+	close(ch)
+	return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+}
+func (e *antigravityPolicyStopTestExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	if e.refreshFn != nil {
+		return e.refreshFn(ctx, auth)
+	}
+	return auth, nil
+}
+func (e *antigravityPolicyStopTestExecutor) CountTokens(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if e.countFn != nil {
+		return e.countFn(ctx, auth, req, opts)
+	}
+	return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusNotImplemented, Message: "not implemented"}
+}
+func (e *antigravityPolicyStopTestExecutor) HttpRequest(_ context.Context, _ *Auth, _ *http.Request) (*http.Response, error) {
+	return nil, &Error{HTTPStatus: http.StatusNotImplemented, Message: "not implemented"}
+}
+
+func boolStr(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
 }

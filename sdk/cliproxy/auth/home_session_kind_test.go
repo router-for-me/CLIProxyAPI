@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"hash/fnv"
 	"net/http"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -71,7 +73,10 @@ func TestHomeDispatchForwardsAntigravitySessionAliases(t *testing.T) {
 	manager := newHomeSelectionTestManager(t, dispatcher)
 	manager.RegisterExecutor(schedulerTestExecutor{provider: "antigravity"})
 
-	parentBody := []byte(`{"requestType":"agent","request":{"sessionId":"sess-S","labels":{"cascade_id":"casc-C","root_cascade_id":"casc-C"},"contents":[{"role":"user","parts":[{"text":"plan"}]}]}}`)
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("casc-C"))
+	sessS := strconv.FormatInt(int64(h.Sum64()), 10)
+	parentBody := []byte(`{"requestType":"agent","request":{"sessionId":"` + sessS + `","labels":{"cascade_id":"casc-C","root_cascade_id":"casc-C"},"contents":[{"role":"user","parts":[{"text":"plan"}]}]}}`)
 	opts := cliproxyexecutor.Options{OriginalRequest: parentBody}
 	opts.EnsureMetadata()
 	selection, errSelection := manager.pickHomeDispatchSelection(t.Context(), "gemini-pro-orchestrator", opts)
@@ -80,13 +85,13 @@ func TestHomeDispatchForwardsAntigravitySessionAliases(t *testing.T) {
 	}
 	selection.End("test_complete")
 
-	if dispatcher.sessionID != "session:sess-S" {
-		t.Fatalf("sessionID = %q, want %q", dispatcher.sessionID, "session:sess-S")
+	if dispatcher.sessionID != "session:casc-C" {
+		t.Fatalf("sessionID = %q, want %q", dispatcher.sessionID, "session:casc-C")
 	}
 	if dispatcher.parentSessionID != "" {
 		t.Fatalf("parentSessionID = %q, want empty", dispatcher.parentSessionID)
 	}
-	if want := []string{"session:casc-C"}; !reflect.DeepEqual(dispatcher.sessionAliases, want) {
+	if want := []string{"session:" + sessS}; !reflect.DeepEqual(dispatcher.sessionAliases, want) {
 		t.Fatalf("sessionAliases = %#v, want %#v", dispatcher.sessionAliases, want)
 	}
 

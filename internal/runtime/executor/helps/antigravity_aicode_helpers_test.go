@@ -1,7 +1,6 @@
 package helps
 
 import (
-	"net/http"
 	"strings"
 	"testing"
 
@@ -105,29 +104,27 @@ func TestAntigravityAICodeHostAndURLResolution(t *testing.T) {
 }
 
 func TestAntigravityAICodeQuotaProjectAndCacheKey(t *testing.T) {
-	hdrs := http.Header{}
-	hdrs.Set("x-goog-user-project", "hdr-proj")
-
 	authAttr := &cliproxyauth.Auth{
 		ID:                "a1",
 		RegistrationEpoch: 3,
 		Attributes:        map[string]string{"quota_project": "attr-proj"},
-		Metadata:          map[string]any{"quota_project": "meta-proj", "refresh_token": "rt-1"},
+		Metadata:          map[string]any{"quota_project": "meta-proj", "project_id": "meta-pid", "refresh_token": "rt-1"},
 	}
-	if got := AntigravityAICodeQuotaProject(authAttr, hdrs, "legacy-proj"); got != "attr-proj" {
+	if got := AntigravityAICodeQuotaProject(authAttr, "legacy-proj"); got != "attr-proj" {
 		t.Fatalf("quota project attr priority = %q, want attr-proj", got)
 	}
-	authMeta := &cliproxyauth.Auth{Metadata: map[string]any{"quota_project": "meta-proj"}}
-	if got := AntigravityAICodeQuotaProject(authMeta, hdrs, "legacy-proj"); got != "meta-proj" {
+	authMeta := &cliproxyauth.Auth{Metadata: map[string]any{"quota_project": "meta-proj", "project_id": "meta-pid"}}
+	if got := AntigravityAICodeQuotaProject(authMeta, "legacy-proj"); got != "meta-proj" {
 		t.Fatalf("quota project meta priority = %q, want meta-proj", got)
 	}
-	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, hdrs, "legacy-proj"); got != "hdr-proj" {
-		t.Fatalf("quota project header priority = %q, want hdr-proj", got)
+	authMetaProjectID := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "meta-pid", "quotaProject": "alias-qp"}}
+	if got := AntigravityAICodeQuotaProject(authMetaProjectID, "legacy-proj"); got != "meta-pid" {
+		t.Fatalf("quota project metadata project_id priority = %q, want meta-pid", got)
 	}
-	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, nil, "legacy-proj"); got != "legacy-proj" {
+	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, "legacy-proj"); got != "legacy-proj" {
 		t.Fatalf("quota project legacy fallback = %q, want legacy-proj", got)
 	}
-	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, nil, ""); got != "" {
+	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, ""); got != "" {
 		t.Fatalf("quota project empty = %q, want empty", got)
 	}
 
@@ -146,22 +143,17 @@ func TestAntigravityAICodeQuotaProjectAndCacheKey(t *testing.T) {
 	prefixedAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"quota_project": "projects/attr-prefixed"},
 	}
-	if got := AntigravityAICodeQuotaProject(prefixedAuth, nil, "projects/legacy"); got != "attr-prefixed" {
+	if got := AntigravityAICodeQuotaProject(prefixedAuth, "projects/legacy"); got != "attr-prefixed" {
 		t.Fatalf("prefixed attr quota_project = %q, want attr-prefixed", got)
 	}
 	crLFAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"quota_project": "bad\r\ninject"},
 		Metadata:   map[string]any{"quota_project": "PROJECTS/meta-clean"},
 	}
-	if got := AntigravityAICodeQuotaProject(crLFAuth, nil, "legacy"); got != "meta-clean" {
+	if got := AntigravityAICodeQuotaProject(crLFAuth, "legacy"); got != "meta-clean" {
 		t.Fatalf("CRLF attr fallback quota_project = %q, want meta-clean", got)
 	}
-	prefixedHdrs := http.Header{}
-	prefixedHdrs.Set("X-Goog-User-Project", "projects/hdr-clean")
-	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, prefixedHdrs, "projects/legacy"); got != "hdr-clean" {
-		t.Fatalf("prefixed header quota_project = %q, want hdr-clean", got)
-	}
-	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, nil, "projects/legacy-clean"); got != "legacy-clean" {
+	if got := AntigravityAICodeQuotaProject(&cliproxyauth.Auth{}, "projects/legacy-clean"); got != "legacy-clean" {
 		t.Fatalf("prefixed legacy quota_project = %q, want legacy-clean", got)
 	}
 }
@@ -241,19 +233,19 @@ func TestResolveAntigravityAICodeBaseURLWithPreprod(t *testing.T) {
 		}
 	}
 
-	// Invalid quota_project candidates are skipped consistently across attributes, metadata, headers, and raw project_id.
+	// Invalid quota_project candidates are skipped consistently across attributes, metadata, and raw project_id.
 	for _, bad := range []string{"projects/", "projects/projects/p", "projects/ proj-a", "proj-a\r\n"} {
 		auth := &cliproxyauth.Auth{
 			Attributes: map[string]string{"quota_project": bad},
 			Metadata:   map[string]any{"quota_project": bad, "project_id": "projects/clean-proj"},
 		}
-		if got := AntigravityAICodeQuotaProject(auth, http.Header{"X-Goog-User-Project": []string{bad}}, "clean-proj"); got != "clean-proj" {
+		if got := AntigravityAICodeQuotaProject(auth, "clean-proj"); got != "clean-proj" {
 			t.Fatalf("AntigravityAICodeQuotaProject(bad=%q) = %q, want clean-proj", bad, got)
 		}
 		authBadProject := &cliproxyauth.Auth{
 			Metadata: map[string]any{"project_id": bad},
 		}
-		if got := AntigravityAICodeQuotaProject(authBadProject, nil, strings.TrimSpace(bad)); got != "" {
+		if got := AntigravityAICodeQuotaProject(authBadProject, strings.TrimSpace(bad)); got != "" {
 			t.Fatalf("AntigravityAICodeQuotaProject(bad raw project_id=%q) = %q, want empty", bad, got)
 		}
 	}
@@ -263,21 +255,21 @@ func TestResolveAntigravityAICodeBaseURLWithPreprod(t *testing.T) {
 		legacyAuth := &cliproxyauth.Auth{
 			Metadata: map[string]any{aliasKey: "projects/legacy-proj-1"},
 		}
-		if got := AntigravityAICodeQuotaProject(legacyAuth, nil, ""); got != "legacy-proj-1" {
+		if got := AntigravityAICodeQuotaProject(legacyAuth, ""); got != "legacy-proj-1" {
 			t.Fatalf("AntigravityAICodeQuotaProject(%s) = %q, want legacy-proj-1", aliasKey, got)
 		}
 	}
 
-	// ResolveAntigravityAICodeBaseURLForAuth / WithPreprodForAuth scan all raw candidates and skip invalid HTTP/CRLF entries.
+	// Invalid administrator endpoints and URL metadata are not accepted.
 	skipAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 	}
-	if base, biz := ResolveAntigravityAICodeBaseURLForAuth("", skipAuth); base != "https://businessaicode.googleapis.com" || !biz {
-		t.Fatalf("ResolveAntigravityAICodeBaseURLForAuth(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, true)", base, biz)
+	if base, biz := ResolveAntigravityAICodeBaseURLForAuth("", skipAuth); base != antigravity.AICodeAPIEndpoint || biz {
+		t.Fatalf("metadata overrode the default endpoint: (%q, %v)", base, biz)
 	}
-	if base, preprod := ResolveAntigravityAICodeBaseURLWithPreprodForAuth("", skipAuth, true); base != "https://businessaicode.googleapis.com" || preprod {
-		t.Fatalf("ResolveAntigravityAICodeBaseURLWithPreprodForAuth(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, false)", base, preprod)
+	if base, preprod := ResolveAntigravityAICodeBaseURLWithPreprodForAuth("", skipAuth, true); base != antigravity.AICodePreprodAPIEndpoint || !preprod {
+		t.Fatalf("metadata overrode the preprod endpoint: (%q, %v)", base, preprod)
 	}
 	crlfAuth := &cliproxyauth.Auth{
 		Attributes: map[string]string{"base_url": "https://businessaicode.googleapis.com\r\n"},
@@ -353,6 +345,30 @@ func TestAntigravityAICodeExperienceDefaultAndUserTierWithSelection(t *testing.T
 	}
 }
 
+func TestAntigravityAICodeUserTierRejectsFreeTier(t *testing.T) {
+	freeMeta := &cliproxyauth.Auth{
+		Metadata: map[string]any{"paid_tier": "free-tier"},
+	}
+	if got := AntigravityAICodeUserTier(freeMeta); got != "" {
+		t.Fatalf("AntigravityAICodeUserTier(free-tier) = %q, want empty", got)
+	}
+	if got := AntigravityAICodeUserTierWithSelection(freeMeta, cliproxyauth.AntigravityModelSelection{}); got != "" {
+		t.Fatalf("AntigravityAICodeUserTierWithSelection(free-tier) = %q, want empty", got)
+	}
+
+	freeAttrWithSelection := &cliproxyauth.Auth{
+		Attributes: map[string]string{"paid_tier": " FREE-TIER "},
+		Metadata:   map[string]any{"aicode_user_tier": "free-tier"},
+	}
+	sel := cliproxyauth.AntigravityModelSelection{AICodeUserTier: "g1-ultra-tier"}
+	if got := AntigravityAICodeUserTierWithSelection(freeAttrWithSelection, sel); got != "g1-ultra-tier" {
+		t.Fatalf("AntigravityAICodeUserTierWithSelection(free attr + paid selection) = %q, want g1-ultra-tier", got)
+	}
+	if got := AntigravityAICodeUserTierWithSelection(freeMeta, cliproxyauth.AntigravityModelSelection{AICodeUserTier: "free-tier"}); got != "" {
+		t.Fatalf("AntigravityAICodeUserTierWithSelection(free selection) = %q, want empty", got)
+	}
+}
+
 func TestAntigravityAICodeCacheKeyBindingIsolation(t *testing.T) {
 	// Unbound credentials (no refresh_token, no signature grant, no access_token)
 	// must NEVER fall back to bare id:<id> / index:<idx> keys.
@@ -420,5 +436,35 @@ func TestAntigravityAICodeCacheKeyBindingIsolation(t *testing.T) {
 	keyRefresh := AntigravityAICodeCacheKey(refreshAuth, "grant-scope-1")
 	if !strings.Contains(keyRefresh, "|refresh:") || keyRefresh == keyGrant1 {
 		t.Fatalf("refresh_token key = %q, want refresh: binding distinct from grant key %q", keyRefresh, keyGrant1)
+	}
+}
+
+func TestShouldOmitAntigravityUserProjectHeader_PaygoAndEnterprise(t *testing.T) {
+	paygoAuth := &cliproxyauth.Auth{
+		ID:       "paygo-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"auth_mode": AntigravityAuthModeBusinessAgentPlatformPaygo},
+	}
+	for _, target := range []string{
+		"https://businessaicode.googleapis.com/v1alpha:generateContent",
+		"https://aicode.googleapis.com/v1alpha:generateContent",
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+		"https://proxy.example.com/v1alpha:generateContent",
+	} {
+		if !ShouldOmitAntigravityUserProjectHeader(paygoAuth, target) {
+			t.Fatalf("ShouldOmitAntigravityUserProjectHeader(paygo, %q) = false, want true", target)
+		}
+	}
+
+	enterpriseAuth := &cliproxyauth.Auth{
+		ID:       "enterprise-auth",
+		Provider: "antigravity",
+		Metadata: map[string]any{"auth_mode": AntigravityAuthModeBusinessLicensedEnterprise},
+	}
+	if ShouldOmitAntigravityUserProjectHeader(enterpriseAuth, "https://businessaicode.googleapis.com/v1alpha:generateContent") {
+		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, businessaicode) = true, want false")
+	}
+	if !ShouldOmitAntigravityUserProjectHeader(enterpriseAuth, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent") {
+		t.Fatal("ShouldOmitAntigravityUserProjectHeader(enterprise, cloudcode-pa) = false, want true")
 	}
 }

@@ -495,6 +495,9 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 					setter.SetMetadata(auth.Metadata)
 				}
 			}
+			if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
+				coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
+			}
 			coreauth.ApplyCustomHeadersFromMetadata(auth)
 			if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
 				preserveExistingAuthState(auth, existing)

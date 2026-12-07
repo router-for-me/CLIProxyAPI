@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
@@ -192,9 +193,16 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	case "copilot", "devin":
 		if provider == "copilot" {
-			for _, route := range a.ActiveCopilotCatalog(time.Now()).Routes() {
+			catalog := a.ActiveCopilotCatalog(time.Now())
+			for _, route := range catalog.Routes() {
 				setCopilotModelDisplayName(route.Info, route.Info.ID)
 				models = append(models, route.Info)
+			}
+			for _, tier := range copilot.FusionModels {
+				if catalog.HasTier(tier.Tier) {
+					models = append(models, &ModelInfo{ID: strings.TrimPrefix(tier.Model, copilot.ModelPrefix), Object: "model", Type: provider, OwnedBy: provider,
+						DisplayName: tier.Name + " (Copilot)", SupportedInputModalities: []string{"TEXT", "IMAGE"}})
+				}
 			}
 		} else {
 			models = registry.GetDevinModels()
@@ -793,11 +801,12 @@ func (s *Service) copilotPublicPluginModels(auth *coreauth.Auth, models []*Model
 		// Keep exact route suffixes public, but use the base as the native ID.
 		routeID := strings.TrimPrefix(strings.TrimSpace(model.ID), "copilot/")
 		nativeID := strings.TrimSpace(thinking.ParseSuffix(routeID).ModelName)
-		if nativeID == "" {
+		if nativeID == "" || nativeID == "auto" || copilot.ModelTier(copilot.ModelPrefix+nativeID) != "" {
 			continue
 		}
-		if _, available := catalog.Route(nativeID); pluginExecutes || available {
+		if route, available := catalog.Route(nativeID); pluginExecutes || available {
 			clone := *model
+			clone.SupportsDecisions = available && route.Info.SupportsDecisions
 			setCopilotModelDisplayName(&clone, nativeID)
 			applyModelNamespace(&clone, "copilot", nativeID, routeID)
 			out = append(out, &clone)
@@ -1058,7 +1067,8 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 		if resolved := modelconfig.ResolveModelInfo(name, modelType, model.GetThinking()); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
 		}
-		if staticInfo := registry.LookupStaticModelInfoByChannel(name, metadataChannel); staticInfo != nil && staticInfo.NativeCapabilities != nil {
+		if staticInfo := registry.LookupStaticModelInfoByChannel(name, metadataChannel); staticInfo != nil {
+			info.SupportsDecisions = staticInfo.SupportsDecisions
 			info.NativeCapabilities = cloneModelInfoForCatalogRoute(staticInfo).NativeCapabilities
 		}
 		out = append(out, info)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -102,6 +103,52 @@ func (h *BaseAPIHandler) getRequestDetails(modelName string) (providers []string
 	return h.getRequestDetailsWithOptions(modelName, false, false)
 }
 
+func (h *BaseAPIHandler) validateDecisionsModel(model string) *interfaces.ErrorMessage {
+	if errMsg := h.validateImageOnlyModel(model, false); errMsg != nil {
+		return errMsg
+	}
+	return h.validateSpeechOnlyModel(model, false)
+}
+
+func (h *BaseAPIHandler) decisionsModelProviders(model, forcedProvider string) ([]string, *interfaces.ErrorMessage) {
+	if errMsg := h.validateDecisionsModel(model); errMsg != nil {
+		return nil, errMsg
+	}
+	if h.AuthManager.HomeEnabled() {
+		return []string{"home"}, nil
+	}
+	if provider := strings.ToLower(strings.TrimSpace(forcedProvider)); provider != "" {
+		// Auth selection checks Decisions support within the forced provider.
+		return []string{provider}, nil
+	}
+	if providers := h.AuthManager.DecisionsProvidersForModel(model); len(providers) != 0 {
+		return providers, nil
+	}
+	return nil, &interfaces.ErrorMessage{StatusCode: http.StatusNotFound, Error: errors.New("no account supports /v1/decisions for the requested model")}
+}
+
+// ApplyDecisionsModelCapabilities marks eligible entries in the pi model list.
+// A nil Home route map uses the local account manager.
+func (h *BaseAPIHandler) ApplyDecisionsModelCapabilities(c *gin.Context, catalog map[string]any, homeRoutes map[string]bool) {
+	if c.Request.Method != http.MethodGet || c.Request.URL.Path != "/v1/models" || c.Query("client_version") != "pi" {
+		return
+	}
+	models, _ := catalog["models"].([]map[string]any)
+	for _, model := range models {
+		slug, _ := model["slug"].(string)
+		if h.validateDecisionsModel(slug) != nil {
+			continue
+		}
+		supported := homeRoutes[slug]
+		if homeRoutes == nil && h != nil {
+			supported = len(h.AuthManager.DecisionsProvidersForModel(slug)) != 0
+		}
+		if supported {
+			model["supports_decisions"] = true
+		}
+	}
+}
+
 func validateNativeInteractionsExecution(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
 	if forcedProvider == "" || entryProtocol != Interactions {
@@ -126,7 +173,7 @@ func nativeInteractionsExecutionError() *interfaces.ErrorMessage {
 // providersForExecution resolves the providers and normalized model for a request. When a model
 // router selected a built-in provider, it skips model->provider resolution and uses the router's
 // provider (with an optional target model); otherwise it falls back to the registry-based path.
-func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions) ([]string, string, *interfaces.ErrorMessage) {
+func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions, requestContexts ...context.Context) ([]string, string, *interfaces.ErrorMessage) {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
 	if forcedProvider != "" {
 		if routeDecision.ExecutorPluginID != "" {
@@ -160,30 +207,36 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 		}
 		return []string{routeDecision.Provider}, normalizedModel, nil
 	}
-	return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
+	providers, model, errMsg := h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
+	if len(requestContexts) > 0 && h != nil && h.AuthManager != nil && errMsg != nil && errMsg.StatusCode == http.StatusBadRequest && len(RegisteredModelProviders(modelName, thinking.ParseSuffix(modelName).ModelName)) == 0 {
+		h.AuthManager.EnsureLazyAntigravityCatalog(requestContexts[0], modelName)
+		return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
+	}
+	return providers, model, errMsg
+}
+
+// ResolveRequestedModelName resolves the special "auto" model name while respecting
+// Home-managed routing and any explicitly registered "auto" (or suffixed "auto(...)") route.
+func (h *BaseAPIHandler) ResolveRequestedModelName(modelName string) string {
+	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
+		return modelName
+	}
+	initialSuffix := thinking.ParseSuffix(modelName)
+	if initialSuffix.ModelName != "auto" {
+		return modelName
+	}
+	if len(RegisteredModelProviders(modelName, initialSuffix.ModelName)) > 0 {
+		return modelName
+	}
+	resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+	if initialSuffix.HasSuffix {
+		return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
+	}
+	return resolvedBase
 }
 
 func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
-	resolvedModelName := modelName
-	initialSuffix := thinking.ParseSuffix(modelName)
-	if initialSuffix.ModelName == "auto" {
-		if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-			resolvedModelName = modelName
-		} else {
-			resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
-			if initialSuffix.HasSuffix {
-				resolvedModelName = fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
-			} else {
-				resolvedModelName = resolvedBase
-			}
-		}
-	} else {
-		if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-			resolvedModelName = modelName
-		} else {
-			resolvedModelName = util.ResolveAutoModel(modelName)
-		}
-	}
+	resolvedModelName := h.ResolveRequestedModelName(modelName)
 
 	parsed := thinking.ParseSuffix(resolvedModelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)
@@ -365,7 +418,7 @@ func modelRoutersEnabled(host PluginModelRouterHost, skipPluginID string) bool {
 	return false
 }
 
-func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, execOptions modelExecutionOptions) modelRouteDecision {
+func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, alt string, execOptions modelExecutionOptions) modelRouteDecision {
 	var decision modelRouteDecision
 	host := h.modelRouterHost()
 	if host == nil || !modelRoutersEnabled(host, execOptions.SkipRouterPluginID) {
@@ -379,6 +432,7 @@ func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, mode
 		SourceFormat:   handlerType,
 		RequestedModel: modelName,
 		Stream:         stream,
+		Alt:            alt,
 		Headers:        modelExecutionHeaders(ctx, execOptions.Headers),
 		Query:          modelExecutionQuery(ctx, execOptions.Query),
 		Body:           cloneBytes(rawJSON),

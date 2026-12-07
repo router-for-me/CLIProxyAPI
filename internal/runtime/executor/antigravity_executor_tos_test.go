@@ -4,19 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -88,6 +85,123 @@ func TestAntigravityTOSStatusErrTerminal(t *testing.T) {
 	if !err.credentialScoped {
 		t.Fatal("newAntigravityStatusErr(TOS).credentialScoped = false, want true (terminal credential state)")
 	}
+}
+
+func TestNewAntigravityStatusErrWithHeaders403TOSEnvelopes(t *testing.T) {
+	cases := []struct {
+		name           string
+		statusCode     int
+		body           string
+		wantTOS        bool
+		wantAppealURL  string
+		wantAppealText string
+	}{
+		{
+			name:           "response_error_wrapped_403_tos",
+			statusCode:     http.StatusForbidden,
+			body:           `{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/resp-wrap","appeal_url_link_text":"Appeal Wrapped"}}]}}}`,
+			wantTOS:        true,
+			wantAppealURL:  "https://forms.gle/resp-wrap",
+			wantAppealText: "Appeal Wrapped",
+		},
+		{
+			name:           "omitted_inner_code_and_status_403_tos",
+			statusCode:     http.StatusForbidden,
+			body:           `{"error":{"message":"Violation of Terms of Service","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/no-code","appeal_url_link_text":"Appeal No Code"}}]}}`,
+			wantTOS:        true,
+			wantAppealURL:  "https://forms.gle/no-code",
+			wantAppealText: "Appeal No Code",
+		},
+		{
+			name:           "response_error_omitted_code_and_status_403_tos",
+			statusCode:     http.StatusForbidden,
+			body:           `{"response":{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/resp-no-code","appeal_url_link_text":"Appeal Resp"}}]}}}`,
+			wantTOS:        true,
+			wantAppealURL:  "https://forms.gle/resp-no-code",
+			wantAppealText: "Appeal Resp",
+		},
+		{
+			name:           "top_level_details_403_tos",
+			statusCode:     http.StatusForbidden,
+			body:           `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/flat-details","appeal_url_link_text":"Appeal Flat"}}]}`,
+			wantTOS:        true,
+			wantAppealURL:  "https://forms.gle/flat-details",
+			wantAppealText: "Appeal Flat",
+		},
+		{
+			name:       "non_403_status_does_not_set_tos_violation",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/non-403","appeal_url_link_text":"Appeal Non-403"}}]}}}`,
+			wantTOS:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sErr := newAntigravityStatusErrWithHeaders(tc.statusCode, nil, []byte(tc.body))
+			if sErr.IsTerminalTOSViolation() != tc.wantTOS {
+				t.Fatalf("IsTerminalTOSViolation() = %v, want %v", sErr.IsTerminalTOSViolation(), tc.wantTOS)
+			}
+			if !tc.wantTOS {
+				if sErr.ErrorCode() == "tos_violation" {
+					t.Fatalf("ErrorCode() = %q on status %d, must not be tos_violation", sErr.ErrorCode(), tc.statusCode)
+				}
+				if meta := sErr.TOSAppealMetadata(); len(meta) != 0 {
+					t.Fatalf("TOSAppealMetadata() = %+v on status %d, want empty", meta, tc.statusCode)
+				}
+				return
+			}
+			if !sErr.IsCredentialScoped() || !sErr.IsRequestStop() {
+				t.Fatalf("statusErr flags = (cred=%v stop=%v), want (true, true)", sErr.IsCredentialScoped(), sErr.IsRequestStop())
+			}
+			if sErr.ErrorCode() != "tos_violation" {
+				t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), "tos_violation")
+			}
+			meta := sErr.TOSAppealMetadata()
+			if meta["tos_appeal_url"] != tc.wantAppealURL || meta["tos_appeal_url_text"] != tc.wantAppealText {
+				t.Fatalf("TOSAppealMetadata() = %+v, want url=%q text=%q", meta, tc.wantAppealURL, tc.wantAppealText)
+			}
+
+			resetAntigravityCreditsRetryState()
+			t.Cleanup(resetAntigravityCreditsRetryState)
+			cfg := &config.Config{}
+			cfg.Antigravity.TOSPauseWindow = "1h"
+			exec := NewAntigravityExecutor(cfg)
+			auth := &cliproxyauth.Auth{ID: "tos-envelope-" + tc.name, Provider: "antigravity"}
+			exec.applyAntigravityForbiddenState(cfg, auth, []byte(tc.body))
+			if !antigravityInTOSPause(cfg, auth) {
+				t.Fatalf("applyAntigravityForbiddenState(%s) did not arm TOS pause", tc.name)
+			}
+		})
+	}
+
+	t.Run("untyped_403_tos_stops_request_without_credential_or_pool_quarantine", func(t *testing.T) {
+		body := []byte(`{"error":{"details":[{"reason":"TOS_VIOLATION"}]}}`)
+		sErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, body)
+		if !sErr.IsRequestStop() {
+			t.Fatal("IsRequestStop() = false, want true for untyped legacy denial")
+		}
+		if sErr.IsTerminalTOSViolation() || sErr.IsCredentialScoped() {
+			t.Fatalf("untyped 403 TOS statusErr = (tos=%v cred=%v), want (false, false)", sErr.IsTerminalTOSViolation(), sErr.IsCredentialScoped())
+		}
+		if sErr.ErrorCode() == "tos_violation" {
+			t.Fatalf("ErrorCode() = %q, must not be tos_violation for untyped detail", sErr.ErrorCode())
+		}
+		if meta := sErr.TOSAppealMetadata(); len(meta) != 0 {
+			t.Fatalf("TOSAppealMetadata() = %+v, want empty", meta)
+		}
+
+		resetAntigravityCreditsRetryState()
+		t.Cleanup(resetAntigravityCreditsRetryState)
+		cfg := &config.Config{}
+		cfg.Antigravity.TOSPauseWindow = "1h"
+		exec := NewAntigravityExecutor(cfg)
+		auth := &cliproxyauth.Auth{ID: "tos-untyped-403", Provider: "antigravity"}
+		exec.applyAntigravityForbiddenState(cfg, auth, body)
+		if antigravityInTOSPause(cfg, auth) {
+			t.Fatal("applyAntigravityForbiddenState(untyped TOS) unexpectedly armed pool-wide TOS pause")
+		}
+	})
 }
 
 func TestAntigravityTOSPoolPause(t *testing.T) {
@@ -598,133 +712,171 @@ func TestAntigravityManagerTOSPauseStopsImmediatelyWithoutCoolingCredentials(t *
 	}
 }
 
-func TestAntigravityExecutorHTTP500Embedded403TOSPayloadEndToEndFileTokenStore(t *testing.T) {
-	resetAntigravityCreditsRetryState()
-	t.Cleanup(resetAntigravityCreditsRetryState)
-
-	// 1. Executor statusErr classifier must require HTTP 403 for terminal TOS_VIOLATION.
-	status500Err := newAntigravityStatusErrWithHeaders(http.StatusInternalServerError, nil, []byte(antigravityTOSBody))
-	if status500Err.IsTerminalTOSViolation() {
-		t.Fatal("newAntigravityStatusErrWithHeaders(500, embedded 403 TOS) IsTerminalTOSViolation() = true, want false")
-	}
-	if status500Err.ErrorCode() == "tos_violation" {
-		t.Fatalf("newAntigravityStatusErrWithHeaders(500, embedded 403 TOS) ErrorCode() = %q, must not be tos_violation", status500Err.ErrorCode())
-	}
-	if status500Err.IsCredentialScoped() || status500Err.IsRequestStop() {
-		t.Fatalf("HTTP 500 embedded 403 TOS should not mark credentialScoped=%v or requestStop=%v", status500Err.IsCredentialScoped(), status500Err.IsRequestStop())
+func TestAntigravityContactSupportTOSViolationHandling(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
 	}
 
-	// 2. End-to-end: upstream HTTP 500 + embedded 403 TOS JSON -> AntigravityExecutor -> Manager.Execute -> MarkResult -> FileTokenStore.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(antigravityTOSBody))
-	}))
-	defer server.Close()
+	for _, reason := range contactSupportReasons {
+		t.Run(reason, func(t *testing.T) {
+			appealURL := "https://support.google.com/appeal/" + strings.ToLower(reason)
+			appealText := "Contact Support"
 
-	authDir := t.TempDir()
-	authFile := filepath.Join(authDir, "antigravity-http500-tos.json")
-	doc := ojson.NewDoc([]byte("{}"))
-	_ = doc.Set("type", "antigravity")
-	_ = doc.Set("email", "http500-e2e@example.com")
-	_ = doc.Set("access_token", "valid-access-token")
-	_ = doc.Set("refresh_token", "valid-refresh-token")
-	_ = doc.Set("project_id", "proj-http500-e2e")
-	_ = doc.Set("expired", time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
-	if errWrite := os.WriteFile(authFile, doc.Bytes(), 0o600); errWrite != nil {
-		t.Fatalf("write auth file: %v", errWrite)
+			full403 := `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Terms violation","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}}`
+			grpc7 := `{"error":{"code":7,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}}`
+			respWrap := `{"response":{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}}}`
+			flatDetails := `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}`
+			untyped := `{"error":{"details":[{"reason":"` + reason + `"}]}}`
+
+			for _, raw := range []string{full403, grpc7} {
+				v := parseAntigravityTOSViolation([]byte(raw))
+				if v == nil || v.AppealURL != appealURL || v.AppealURLText != appealText {
+					t.Fatalf("parseAntigravityTOSViolation(%s) = %+v, want url=%q text=%q", raw, v, appealURL, appealText)
+				}
+			}
+
+			for _, raw := range []string{full403, grpc7, respWrap, flatDetails} {
+				sErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, []byte(raw))
+				if !sErr.IsTerminalTOSViolation() || !sErr.IsCredentialScoped() || !sErr.IsRequestStop() || sErr.ErrorCode() != "tos_violation" {
+					t.Fatalf("newAntigravityStatusErrWithHeaders(403, %s) = (tos=%v cred=%v stop=%v code=%q), want (true,true,true,tos_violation)", raw, sErr.IsTerminalTOSViolation(), sErr.IsCredentialScoped(), sErr.IsRequestStop(), sErr.ErrorCode())
+				}
+				meta := sErr.TOSAppealMetadata()
+				if meta["tos_appeal_url"] != appealURL || meta["tos_appeal_url_text"] != appealText {
+					t.Fatalf("TOSAppealMetadata(%s) = %+v, want url=%q text=%q", raw, meta, appealURL, appealText)
+				}
+			}
+
+			// OAuth 403 error path must also preserve TOS classification and appeal metadata.
+			oauthErr := newAntigravityOAuthStatusErr(http.StatusForbidden, nil, []byte(full403), "forbidden")
+			if !oauthErr.IsTerminalTOSViolation() || !oauthErr.IsCredentialScoped() || !oauthErr.IsRequestStop() || oauthErr.ErrorCode() != "tos_violation" {
+				t.Fatalf("newAntigravityOAuthStatusErr(403) = (tos=%v cred=%v stop=%v code=%q), want (true,true,true,tos_violation)", oauthErr.IsTerminalTOSViolation(), oauthErr.IsCredentialScoped(), oauthErr.IsRequestStop(), oauthErr.ErrorCode())
+			}
+			if meta := oauthErr.TOSAppealMetadata(); meta["tos_appeal_url"] != appealURL || meta["tos_appeal_url_text"] != appealText {
+				t.Fatalf("OAuth TOSAppealMetadata() = %+v, want url=%q text=%q", meta, appealURL, appealText)
+			}
+
+			// Non-403 and untyped details must never set terminal TOS state.
+			non403Err := newAntigravityStatusErrWithHeaders(http.StatusInternalServerError, nil, []byte(full403))
+			if non403Err.IsTerminalTOSViolation() || non403Err.ErrorCode() == "tos_violation" {
+				t.Fatalf("non-403 error unexpectedly set tosViolation: tos=%v code=%q", non403Err.IsTerminalTOSViolation(), non403Err.ErrorCode())
+			}
+			untypedErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, []byte(untyped))
+			if !untypedErr.IsRequestStop() || untypedErr.IsTerminalTOSViolation() || untypedErr.IsCredentialScoped() {
+				t.Fatalf("untyped 403 = (stop=%v tos=%v cred=%v), want (true,false,false)", untypedErr.IsRequestStop(), untypedErr.IsTerminalTOSViolation(), untypedErr.IsCredentialScoped())
+			}
+
+			// Pool-wide TOS pause must arm via applyAntigravityForbiddenState.
+			resetAntigravityCreditsRetryState()
+			t.Cleanup(resetAntigravityCreditsRetryState)
+			cfg := &config.Config{}
+			cfg.Antigravity.TOSPauseWindow = "1h"
+			exec := NewAntigravityExecutor(cfg)
+			auth := &cliproxyauth.Auth{ID: "contact-support-" + reason, Provider: "antigravity"}
+			exec.applyAntigravityForbiddenState(cfg, auth, []byte(full403))
+			if !antigravityInTOSPause(cfg, auth) {
+				t.Fatalf("applyAntigravityForbiddenState(%s) did not arm pool TOS pause", reason)
+			}
+		})
 	}
+}
 
-	store := sdkauth.NewFileTokenStore()
-	store.SetBaseDir(authDir)
-
-	cfg := &config.Config{}
-	cfg.Antigravity.TOSPauseWindow = "6h"
-	cfg.Antigravity.SkipRefreshOnTOSViolation = true
-
-	exec := NewAntigravityExecutor(cfg)
-	manager := cliproxyauth.NewManager(store, &cliproxyauth.FillFirstSelector{}, nil)
-	manager.SetConfigSnapshot(cfg)
-	manager.RegisterExecutor(exec)
-
-	ctx := context.Background()
-	if errLoad := manager.Load(ctx); errLoad != nil {
-		t.Fatalf("manager.Load() error = %v", errLoad)
-	}
-
-	loaded, okLoaded := manager.GetByID("antigravity-http500-tos.json")
-	if !okLoaded || loaded == nil {
-		t.Fatal("loaded auth missing")
-	}
-	loadedClone := loaded.Clone()
-	if loadedClone.Attributes == nil {
-		loadedClone.Attributes = make(map[string]string)
-	}
-	loadedClone.Attributes["base_url"] = server.URL
-	if _, errUpdate := manager.Update(ctx, loadedClone); errUpdate != nil {
-		t.Fatalf("manager.Update() error = %v", errUpdate)
-	}
-	t.Cleanup(func() { closeAntigravityAuthIdleTransports(loadedClone) })
-
-	const model = "gemini-4-argon-http500-tos-e2e"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(loaded.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { reg.UnregisterClient(loaded.ID) })
-
-	_, errExec := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
-		Model:   model,
-		Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
-	}, cliproxyexecutor.Options{
-		SourceFormat:   sdktranslator.FormatAntigravity,
-		ResponseFormat: sdktranslator.FormatAntigravity,
-	})
-	if errExec == nil {
-		t.Fatal("Execute() error = nil, want HTTP 500 error")
-	}
-	var statusErrVal cliproxyexecutor.StatusError
-	if !errors.As(errExec, &statusErrVal) || statusErrVal.StatusCode() != http.StatusInternalServerError {
-		t.Fatalf("Execute() error = %v, want HTTP 500", errExec)
-	}
-	if antigravityInTOSPause(cfg, loadedClone) {
-		t.Fatal("HTTP 500 with embedded 403 TOS body must NOT arm pool-wide TOS pause")
+func TestAntigravityProjectDiscoveryOmittedStatus403ContactSupportTOS(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
 	}
 
-	after, okAfter := manager.GetByID(loaded.ID)
-	if !okAfter || after == nil {
-		t.Fatal("auth missing after Execute")
-	}
-	if after.Disabled || after.Status == cliproxyauth.StatusDisabled {
-		t.Fatalf("HTTP 500 disabled credential: disabled=%v status=%q", after.Disabled, after.Status)
-	}
-	if after.StatusMessage == "tos_violation" {
-		t.Fatal("HTTP 500 set StatusMessage=tos_violation")
-	}
+	for _, reason := range contactSupportReasons {
+		t.Run(reason, func(t *testing.T) {
+			resetAntigravityCreditsRetryState()
+			t.Cleanup(resetAntigravityCreditsRetryState)
 
-	rawDisk, errRead := os.ReadFile(authFile)
-	if errRead != nil {
-		t.Fatalf("read persisted auth file: %v", errRead)
-	}
-	if ojson.GetBytes(rawDisk, "disabled").Bool() {
-		t.Fatalf("persisted JSON unexpectedly set disabled=true: %s", string(rawDisk))
-	}
-	for _, key := range []string{"disabled_reason", "tos_violation", "tos_appeal_url", "tos_appeal_url_text"} {
-		if ojson.GetBytes(rawDisk, key).Exists() {
-			t.Fatalf("persisted JSON unexpectedly contains %q: %s", key, string(rawDisk))
-		}
-	}
+			appealURL := "https://support.google.com/appeal/" + strings.ToLower(reason)
+			appealText := "Contact Support"
+			omittedStatus403 := `{"error":{"message":"Terms violation","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}}`
 
-	// Reload from FileTokenStore -> credential remains active.
-	storeReload := sdkauth.NewFileTokenStore()
-	storeReload.SetBaseDir(authDir)
-	managerReload := cliproxyauth.NewManager(storeReload, nil, nil)
-	if errLoad := managerReload.Load(ctx); errLoad != nil {
-		t.Fatalf("managerReload.Load() error = %v", errLoad)
+			cfg := &config.Config{}
+			cfg.Antigravity.TOSPauseWindow = "1h"
+			exec := NewAntigravityExecutor(cfg)
+
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, ":loadCodeAssist") {
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(omittedStatus403)),
+					}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			})
+
+			future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			directCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", transport)
+			auth := &cliproxyauth.Auth{
+				ID:       "discovery-omitted-status-" + reason,
+				Provider: "antigravity",
+				Metadata: map[string]any{
+					"access_token": "tos-discovery-token",
+					"expired":      future,
+				},
+			}
+
+			_, errPrepare := exec.PrepareRequestAuth(directCtx, auth)
+			if errPrepare == nil {
+				t.Fatalf("PrepareRequestAuth(%s) = nil, want 403 TOS error", reason)
+			}
+			sErr, ok := errPrepare.(statusErr)
+			if !ok {
+				t.Fatalf("errPrepare type = %T, want statusErr", errPrepare)
+			}
+			if !sErr.IsTerminalTOSViolation() || !sErr.IsCredentialScoped() || !sErr.IsRequestStop() || sErr.ErrorCode() != "tos_violation" {
+				t.Fatalf("PrepareRequestAuth(%s) statusErr = (tos=%v cred=%v stop=%v code=%q), want (true,true,true,tos_violation)", reason, sErr.IsTerminalTOSViolation(), sErr.IsCredentialScoped(), sErr.IsRequestStop(), sErr.ErrorCode())
+			}
+			meta := sErr.TOSAppealMetadata()
+			if meta["tos_appeal_url"] != appealURL || meta["tos_appeal_url_text"] != appealText {
+				t.Fatalf("PrepareRequestAuth(%s) TOSAppealMetadata() = %+v, want url=%q text=%q", reason, meta, appealURL, appealText)
+			}
+			if !antigravityInTOSPause(cfg, auth) {
+				t.Fatalf("PrepareRequestAuth(%s) did not arm pool-wide TOS pause", reason)
+			}
+		})
 	}
-	reloaded, okReload := managerReload.GetByID("antigravity-http500-tos.json")
-	if !okReload || reloaded == nil {
-		t.Fatal("reloaded auth missing")
+}
+
+func TestAntigravityMultipleTOSDetailsPreserveAppealMetadata(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
 	}
-	if reloaded.Disabled || reloaded.Status != cliproxyauth.StatusActive {
-		t.Fatalf("reloaded auth disabled=%v status=%q, want false / %q", reloaded.Disabled, reloaded.Status, cliproxyauth.StatusActive)
+	const appealURL = "https://forms.gle/secondDetailAppeal"
+	const appealText = "Submit Appeal"
+
+	for _, firstReason := range contactSupportReasons {
+		t.Run(firstReason+"_before_TOS_VIOLATION_with_appeal", func(t *testing.T) {
+			full403 := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + firstReason + `"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}}`
+			omittedStatus403 := `{"error":{"message":"Terms violation","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + firstReason + `"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}}]}}`
+			firstHasAppeal := `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + firstReason + `","metadata":{"appeal_url":"` + appealURL + `","appeal_url_link_text":"` + appealText + `"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`
+
+			v := parseAntigravityTOSViolation([]byte(full403))
+			if v == nil || v.AppealURL != appealURL || v.AppealURLText != appealText {
+				t.Fatalf("parseAntigravityTOSViolation(full403) = %+v, want url=%q text=%q", v, appealURL, appealText)
+			}
+
+			for _, raw := range []string{full403, omittedStatus403, firstHasAppeal} {
+				vs := parseAntigravityTOSViolationForStatus(http.StatusForbidden, []byte(raw))
+				if vs == nil || vs.AppealURL != appealURL || vs.AppealURLText != appealText {
+					t.Fatalf("parseAntigravityTOSViolationForStatus(403, %s) = %+v, want url=%q text=%q", raw, vs, appealURL, appealText)
+				}
+				sErr := newAntigravityStatusErrWithHeaders(http.StatusForbidden, nil, []byte(raw))
+				if !sErr.IsTerminalTOSViolation() || sErr.ErrorCode() != "tos_violation" {
+					t.Fatalf("newAntigravityStatusErrWithHeaders(403, %s) = (tos=%v code=%q), want (true, tos_violation)", raw, sErr.IsTerminalTOSViolation(), sErr.ErrorCode())
+				}
+				meta := sErr.TOSAppealMetadata()
+				if meta["tos_appeal_url"] != appealURL || meta["tos_appeal_url_text"] != appealText {
+					t.Fatalf("TOSAppealMetadata(%s) = %+v, want url=%q text=%q", raw, meta, appealURL, appealText)
+				}
+			}
+		})
 	}
 }

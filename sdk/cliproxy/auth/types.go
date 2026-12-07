@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -137,8 +138,11 @@ type Auth struct {
 	AdoptedAt time.Time `json:"-"`
 	// AdoptedGrantHash records the fingerprint of the credential grant when it was adopted into runtime state,
 	// preserved across upstream automatic refresh rotations and reset when the credential grant is externally replaced.
-	AdoptedGrantHash            string `json:"-"`
-	antigravityEnumRegistration string
+	AdoptedGrantHash              string `json:"-"`
+	antigravityOAuthLineage       antigravityOAuthLineage
+	antigravityEnumRegistration   string
+	antigravityEnumRegistrationID uint64
+	antigravitySuppressionOwner   uint64
 	// InferenceVerified reports whether the current credential version completed a real inference response.
 	InferenceVerified bool `json:"-"`
 	// LastInferenceVerifiedAt records when the current credential version last completed an inference response.
@@ -156,15 +160,17 @@ type Auth struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq         uint64    `json:"-"`
-	forceCooldownUntil          time.Time `json:"-"`
-	quotaForceCooldownUntil     time.Time `json:"-"`
-	credQuotaForceUntil         time.Time `json:"-"`
-	credentialRetryAfter        time.Time `json:"-"`
-	nonAuthCredentialRetryAfter time.Time `json:"-"`
-	nonAuthCredentialLastError  *Error    `json:"-"`
-	nonQuotaCooldownUntil       time.Time `json:"-"`
-	forceCooldownSeeded         bool      `json:"-"`
+	cooldownRecordedSeq          uint64    `json:"-"`
+	forceCooldownUntil           time.Time `json:"-"`
+	quotaForceCooldownUntil      time.Time `json:"-"`
+	credQuotaForceUntil          time.Time `json:"-"`
+	credentialRetryAfter         time.Time `json:"-"`
+	authCredentialRebindUntil    time.Time `json:"-"`
+	nonAuthCredentialRetryAfter  time.Time `json:"-"`
+	nonAuthCredentialLastError   *Error    `json:"-"`
+	nonAuthCredentialRebindUntil time.Time `json:"-"`
+	nonQuotaCooldownUntil        time.Time `json:"-"`
+	forceCooldownSeeded          bool      `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
@@ -377,18 +383,8 @@ type QuotaState struct {
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
-	if len(q.Signals) > 0 {
-		copyQuota.Signals = make(map[string]string, len(q.Signals))
-		for key, value := range q.Signals {
-			copyQuota.Signals[key] = value
-		}
-	}
-	if len(q.cooldownSignals) > 0 {
-		copyQuota.cooldownSignals = make(map[string]string, len(q.cooldownSignals))
-		for key, value := range q.cooldownSignals {
-			copyQuota.cooldownSignals[key] = value
-		}
-	}
+	copyQuota.Signals = maps.Clone(q.Signals)
+	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota
 }
 
@@ -413,12 +409,14 @@ type ModelState struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq      uint64    `json:"-"`
-	forceCooldownUntil       time.Time `json:"-"`
-	quotaForceCooldownUntil  time.Time `json:"-"`
-	nonQuotaCooldownUntil    time.Time `json:"-"`
-	nonCapacityCooldownUntil time.Time `json:"-"`
-	forceCooldownSeeded      bool      `json:"-"`
+	cooldownRecordedSeq             uint64    `json:"-"`
+	forceCooldownUntil              time.Time `json:"-"`
+	quotaForceCooldownUntil         time.Time `json:"-"`
+	nonQuotaCooldownUntil           time.Time `json:"-"`
+	nonCapacityCooldownUntil        time.Time `json:"-"`
+	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`
+	nonAuthNonCapacityCooldownUntil time.Time `json:"-"`
+	forceCooldownSeeded             bool      `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop
@@ -1461,6 +1459,7 @@ const (
 	RenewalStateRetryScheduled        = "retry_scheduled"
 	RenewalStateRenewalVerified       = "renewal_verified"
 	RenewalStateAwaitingFirstRenewal  = "awaiting_first_renewal"
+	RenewalStateDisabled              = "disabled"
 
 	RecoveryStageSignInRequired    = "sign_in_required"
 	RecoveryStageCredentialSaved   = "credential_saved"
@@ -1478,6 +1477,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if hasClaudeAccountOnHoldDisabled(a) {
+		return RenewalStateDisabled
+	}
 	if a.RequiresSignIn {
 		if !a.HasValidAccessToken(now) || hasUnauthorizedAuthFailure(a) {
 			return RenewalStateExpiredSignInRequired
@@ -1485,6 +1487,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 		return RenewalStateSignInRequired
 	}
 	if a.RefreshError != nil {
+		if (a.Disabled || a.Status == StatusDisabled) && !a.RefreshError.Retryable && a.NextRefreshAfter.IsZero() {
+			return RenewalStateDisabled
+		}
 		return RenewalStateRetryScheduled
 	}
 	if a.RenewalVerified {

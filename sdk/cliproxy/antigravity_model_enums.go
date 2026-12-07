@@ -18,6 +18,27 @@ func (s *Service) antigravityManager() *coreauth.Manager {
 	return s.coreManager
 }
 
+func (s *Service) antigravitySuppressionOwnerID() uint64 {
+	if s == nil {
+		return 0
+	}
+	if id := s.antigravitySuppressionOwner.Load(); id != 0 {
+		return id
+	}
+	candidate := coreauth.NextAntigravitySuppressionOwnerID()
+	if s.antigravitySuppressionOwner.CompareAndSwap(0, candidate) {
+		return candidate
+	}
+	return s.antigravitySuppressionOwner.Load()
+}
+
+func (s *Service) antigravityManagerSuppressionID() uint64 {
+	if s == nil || s.coreManager == nil {
+		return 0
+	}
+	return s.coreManager.AntigravitySuppressionOwnerID()
+}
+
 func (s *Service) antigravityPublishedSnapshotLocked(authID string) (antigravityPublishedSnapshotRef, bool) {
 	if s == nil || s.antigravitySnapshotsClosed || s.antigravityPublishedSnapshots == nil {
 		return antigravityPublishedSnapshotRef{}, false
@@ -38,14 +59,31 @@ func (s *Service) setAntigravityPublishedSnapshotLocked(authID string, pub antig
 	if authID == "" {
 		return
 	}
+	prev := s.antigravityPublishedSnapshots[authID]
+	wasSuppressed := prev.pendingKVClear && prev.pendingKVClearAICodeForce
+	prevEpoch := prev.pendingKVClearRegistration
+	prevRegID := prev.pendingKVClearRegistrationID
+	nowSuppressed := pub.pendingKVClear && pub.pendingKVClearAICodeForce
+	nowEpoch := pub.pendingKVClearRegistration
+	nowRegID := pub.pendingKVClearRegistrationID
 	if pub.isEmpty() {
 		delete(s.antigravityPublishedSnapshots, authID)
+	} else {
+		if s.antigravityPublishedSnapshots == nil {
+			s.antigravityPublishedSnapshots = make(map[string]antigravityPublishedSnapshotRef)
+		}
+		s.antigravityPublishedSnapshots[authID] = pub
+	}
+	if wasSuppressed && nowSuppressed && prevRegID != 0 && prevRegID == nowRegID && prevEpoch != 0 && nowEpoch >= prevEpoch {
+		coreauth.AdvanceAntigravityAICodeMetadataSuppressedForManager(s.antigravitySuppressionOwnerID(), s.antigravityManagerSuppressionID(), nowEpoch, authID)
 		return
 	}
-	if s.antigravityPublishedSnapshots == nil {
-		s.antigravityPublishedSnapshots = make(map[string]antigravityPublishedSnapshotRef)
+	if nowSuppressed {
+		coreauth.SetAntigravityAICodeMetadataSuppressedForManager(s.antigravitySuppressionOwnerID(), s.antigravityManagerSuppressionID(), nowEpoch, authID, true)
 	}
-	s.antigravityPublishedSnapshots[authID] = pub
+	if wasSuppressed && (!nowSuppressed || prevEpoch != nowEpoch) {
+		coreauth.SetAntigravityAICodeMetadataSuppressedForManager(s.antigravitySuppressionOwnerID(), s.antigravityManagerSuppressionID(), prevEpoch, authID, false)
+	}
 }
 
 type antigravityRemovedEpochEntry struct {
@@ -56,15 +94,16 @@ type antigravityRemovedEpochEntry struct {
 }
 
 type antigravityPublishedSnapshotStaleState struct {
-	staleRegistry  bool
-	staleKV        bool
-	forceKVClear   bool
-	pendingRevoke  bool
-	pendingKVClear bool
+	staleRegistry      bool
+	staleKV            bool
+	forceKVClear       bool
+	forceAICodeKVClear bool
+	pendingRevoke      bool
+	pendingKVClear     bool
 }
 
 func (st antigravityPublishedSnapshotStaleState) anyStale() bool {
-	return st.staleRegistry || st.staleKV
+	return st.staleRegistry || st.staleKV || st.forceAICodeKVClear
 }
 
 type antigravityPublishedSnapshotRef struct {
@@ -95,12 +134,14 @@ type antigravityPublishedSnapshotRef struct {
 	// Durable pending stale-route KV snapshot clear state, independent of
 	// GlobalModelRegistry revocation, until KV deletion succeeds, a newer valid
 	// KV snapshot is published, or the auth is unregistered/removed.
-	pendingKVClear             bool
-	pendingKVClearForce        bool
-	pendingKVClearCacheKey     string
-	pendingKVClearRouteFP      string
-	pendingKVClearRegistration uint64
-	pendingKVClearGeneration   uint64
+	pendingKVClear               bool
+	pendingKVClearForce          bool
+	pendingKVClearAICodeForce    bool
+	pendingKVClearCacheKey       string
+	pendingKVClearRouteFP        string
+	pendingKVClearRegistration   uint64
+	pendingKVClearRegistrationID uint64
+	pendingKVClearGeneration     uint64
 }
 
 func (r antigravityPublishedSnapshotRef) isEmpty() bool {
@@ -174,9 +215,11 @@ func (r *antigravityPublishedSnapshotRef) clearPendingRevoke() {
 func (r *antigravityPublishedSnapshotRef) clearPendingKVClear() {
 	r.pendingKVClear = false
 	r.pendingKVClearForce = false
+	r.pendingKVClearAICodeForce = false
 	r.pendingKVClearCacheKey = ""
 	r.pendingKVClearRouteFP = ""
 	r.pendingKVClearRegistration = 0
+	r.pendingKVClearRegistrationID = 0
 	r.pendingKVClearGeneration = 0
 }
 
@@ -362,6 +405,7 @@ func (s *Service) clearAntigravityPublishedSnapshotForAuth(authID string, expect
 			fenceEpoch = pubMaxReg
 		}
 		if fenceEpoch > 0 {
+			evictAntigravityCapabilityEntriesLocked(authID, fenceEpoch)
 			s.recordAntigravityRemovedEpochLocked(authID, fenceEpoch, antigravityNowFunc())
 		}
 	}
@@ -417,6 +461,9 @@ func (s *Service) shutdownAntigravitySnapshotTracking() {
 	}
 	antigravityCapabilityMu.Lock()
 	defer antigravityCapabilityMu.Unlock()
+	if ownerID := s.antigravitySuppressionOwner.Load(); ownerID != 0 {
+		coreauth.ClearAntigravityAICodeMetadataSuppressedOwner(ownerID)
+	}
 	s.antigravitySnapshotsClosed = true
 	s.antigravityPublishedSnapshots = nil
 	s.antigravityRemovedEpochs = nil
@@ -436,6 +483,9 @@ func antigravityPublishedSnapshotStaleStateForRef(pub antigravityPublishedSnapsh
 		st.staleKV = true
 		if pub.pendingKVClearForce || (pub.pendingKVClearCacheKey != "" && cacheKey != "" && pub.pendingKVClearCacheKey != cacheKey) {
 			st.forceKVClear = true
+		}
+		if pub.pendingKVClearAICodeForce {
+			st.forceAICodeKVClear = true
 		}
 	}
 	if pub.registered {
@@ -474,16 +524,38 @@ func (s *Service) antigravityPublishedSnapshotStaleForRouteLocked(authID, cacheK
 	return s.antigravityPublishedSnapshotStaleStateLocked(authID, cacheKey, snapshotRouteFP).anyStale()
 }
 
-func antigravityProbeRefreshGrant(auth *coreauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
+func (s *Service) hasPendingAICodeKVClearLocked(auth *coreauth.Auth) bool {
+	if s == nil || auth == nil {
+		return false
 	}
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if grant, _ := auth.Metadata[key].(string); strings.TrimSpace(grant) != "" {
-			return strings.TrimSpace(grant)
+	authID := strings.TrimSpace(auth.ID)
+	if authID == "" {
+		return false
+	}
+	pub, ok := s.antigravityPublishedSnapshotLocked(authID)
+	if !ok || !pub.pendingKVClear || !pub.pendingKVClearAICodeForce {
+		return false
+	}
+	if auth.RegistrationEpoch != 0 && pub.pendingKVClearRegistration != 0 && pub.pendingKVClearRegistration != auth.RegistrationEpoch {
+		liveRegID := auth.AntigravityEnumRegistrationID()
+		if pub.pendingKVClearRegistrationID == 0 || liveRegID == 0 || liveRegID != pub.pendingKVClearRegistrationID {
+			return false
 		}
 	}
-	return ""
+	return true
+}
+
+func (s *Service) hasPendingAICodeKVClear(auth *coreauth.Auth) bool {
+	if s == nil || auth == nil || strings.TrimSpace(auth.ID) == "" {
+		return false
+	}
+	antigravityCapabilityMu.RLock()
+	defer antigravityCapabilityMu.RUnlock()
+	return s.hasPendingAICodeKVClearLocked(auth)
+}
+
+func antigravityProbeRefreshGrant(auth *coreauth.Auth) string {
+	return coreauth.AntigravityRefreshGrant(auth)
 }
 
 func antigravityModelEnumGrant(auth *coreauth.Auth) [sha256.Size]byte {
@@ -551,10 +623,14 @@ func (s *Service) checkSeededAntigravityModelEnums(ctx context.Context, auth *co
 	if errCheck != nil {
 		return
 	}
+	var snapCaps coreauth.AntigravityModelCatalogCapabilities
+	var okCaps bool
 	if !missing {
 		if snapMeta, okSnap := s.lookupExistingAICodeMetadata(ctx, auth); okSnap &&
 			snapMeta.RouteFingerprint != "" && snapMeta.RouteFingerprint != expectedRouteFP {
 			missing = true
+		} else {
+			snapCaps, okCaps = s.lookupExistingModelCapabilities(ctx, auth)
 		}
 	}
 	antigravityCapabilityMu.Lock()
@@ -562,6 +638,10 @@ func (s *Service) checkSeededAntigravityModelEnums(ctx context.Context, auth *co
 	current := antigravityCapabilityCache[key]
 	if current.hints.revision == entry.hints.revision {
 		current.checkSeededEnums = false
+		if !missing && okCaps && !snapCaps.IsEmpty() {
+			mergeAntigravityCatalogCapabilitiesIntoHints(&current.hints, snapCaps)
+			current.snapshotCapabilities = buildCoreModelCatalogCapabilities(current.hints)
+		}
 		authID := strings.TrimSpace(auth.ID)
 		if missing {
 			current.expiresAt = antigravityNowFunc()
@@ -592,14 +672,20 @@ func (s *Service) checkSeededAntigravityModelEnums(ctx context.Context, auth *co
 }
 
 func (s *Service) publishAntigravityModelEnums(ctx context.Context, auth *coreauth.Auth, key string, revision uint64) {
+	s.publishAntigravityModelEnumsWithResult(ctx, auth, key, revision)
+}
+
+// publishAntigravityModelEnumsWithResult persists the current snapshot to KV
+// and reports true only when a KV write attempt failed.
+func (s *Service) publishAntigravityModelEnumsWithResult(ctx context.Context, auth *coreauth.Auth, key string, revision uint64) bool {
 	if auth == nil {
-		return
+		return false
 	}
 	mgr := s.antigravityManager()
 	if mgr != nil {
 		current, exists := mgr.GetByID(auth.ID)
 		if !exists || isAntigravityAuthDisabled(current) || s.antigravityCapabilityKey(current) != key {
-			return
+			return false
 		}
 		auth = current
 	}
@@ -607,21 +693,60 @@ func (s *Service) publishAntigravityModelEnums(ctx context.Context, auth *coreau
 	antigravityCapabilityMu.RLock()
 	entry := antigravityCapabilityCache[key]
 	needsPublish := entry.hints.revision == revision && s.antigravitySnapshotNeedsPublishLocked(auth, key, entry, expectedRouteFP)
+	pendingAICodeKVClear := s.hasPendingAICodeKVClearLocked(auth)
+	snapshotAICodeMeta := entry.snapshotAICodeMeta
+	snapshotAICodeFresh := entry.snapshotAICodeFresh
+	snapshotCapabilities := entry.snapshotCapabilities
+	strippedForPendingClear := false
+	if pendingAICodeKVClear && snapshotAICodeMeta != nil && !snapshotAICodeMeta.IsEmpty() && !snapshotAICodeFresh {
+		// Never write inherited/unvalidated AICode metadata to KV while a forced
+		// AICode KV clear is still pending.
+		snapshotAICodeMeta = buildCoreAICodeCatalogMetadata(antigravityModelCapabilityHints{}, expectedRouteFP)
+		strippedForPendingClear = true
+	}
 	antigravityCapabilityMu.RUnlock()
 	if !needsPublish {
-		return
+		return false
 	}
 	// Account refresh workers serialize publication per auth without holding
 	// the shared capability lock during KV I/O. The regular scan retries misses.
 	grant := antigravityModelEnumGrant(auth)
 	grantChanged := grant != entry.snapshotEnumGrant
 	if !grantChanged {
-		store := coreauth.StoreAntigravityModelCatalogFull
+		store := coreauth.StoreAntigravityModelCatalogWithCapabilities
 		if mgr != nil {
-			store = mgr.StoreAntigravityModelCatalogFull
+			store = mgr.StoreAntigravityModelCatalogWithCapabilities
 		}
-		if !store(ctx, auth, entry.snapshotEnums, entry.snapshotGroups, entry.snapshotThinkingWebSearch, entry.snapshotDeprecatedReroutes, entry.snapshotDeprecatedEnums, entry.snapshotAICodeMeta) {
-			return
+		if !store(ctx, auth, entry.snapshotEnums, entry.snapshotGroups, entry.snapshotThinkingWebSearch, entry.snapshotDeprecatedReroutes, entry.snapshotDeprecatedEnums, snapshotAICodeMeta, snapshotCapabilities) {
+			antigravityCapabilityMu.Lock()
+			current := antigravityCapabilityCache[key]
+			if current.hints.revision == revision {
+				if strippedForPendingClear {
+					stripAntigravityAICodeMetadata(&current.hints)
+					current.hints.aicodeFreshlyValidated = false
+					current.hints.suppressAICodeMetadata = true
+					current.snapshotAICodeMeta = snapshotAICodeMeta
+					current.snapshotAICodeFresh = false
+					antigravityCapabilityCache[key] = current
+				}
+				if current.hints.suppressAICodeMetadata {
+					authID := strings.TrimSpace(auth.ID)
+					if authID != "" && !s.antigravityRegistrationFencedLocked(authID, auth.RegistrationEpoch, auth.Generation) {
+						pub, _ := s.antigravityPublishedSnapshotLocked(authID)
+						pub.pendingKVClear = true
+						pub.pendingKVClearForce = true
+						pub.pendingKVClearAICodeForce = true
+						pub.pendingKVClearCacheKey = key
+						pub.pendingKVClearRouteFP = expectedRouteFP
+						pub.pendingKVClearRegistration = auth.RegistrationEpoch
+						pub.pendingKVClearRegistrationID = auth.AntigravityEnumRegistrationID()
+						pub.pendingKVClearGeneration = auth.Generation
+						s.setAntigravityPublishedSnapshotLocked(authID, pub)
+					}
+				}
+			}
+			antigravityCapabilityMu.Unlock()
+			return true
 		}
 	}
 	antigravityCapabilityMu.Lock()
@@ -634,11 +759,20 @@ func (s *Service) publishAntigravityModelEnums(ctx context.Context, auth *coreau
 			current.snapshotThinkingWebSearch = nil
 			current.snapshotDeprecatedReroutes = nil
 			current.snapshotDeprecatedEnums = nil
+			current.snapshotCapabilities = nil
 			current.snapshotAICodeMeta = nil
+			current.snapshotAICodeFresh = false
 			current.snapshotRouteFingerprint = ""
 			current.snapshotPublished = false
 			current.expiresAt = antigravityNowFunc()
 		} else {
+			if strippedForPendingClear {
+				stripAntigravityAICodeMetadata(&current.hints)
+				current.hints.aicodeFreshlyValidated = false
+				current.hints.suppressAICodeMetadata = true
+				current.snapshotAICodeMeta = snapshotAICodeMeta
+				current.snapshotAICodeFresh = false
+			}
 			current.snapshotPublished = true
 			authID := strings.TrimSpace(auth.ID)
 			if authID != "" && !s.antigravityRegistrationFencedLocked(authID, auth.RegistrationEpoch, auth.Generation) {
@@ -650,10 +784,15 @@ func (s *Service) publishAntigravityModelEnums(ctx context.Context, auth *coreau
 				pub.grant = grant
 				pub.registration = auth.RegistrationEpoch
 				pub.generation = auth.Generation
-				pub.clearPendingKVClear()
+				snapshotAICodeEmpty := snapshotAICodeMeta == nil || snapshotAICodeMeta.IsEmpty()
+				freshForPendingKey := snapshotAICodeFresh && (pub.pendingKVClearCacheKey == "" || pub.pendingKVClearCacheKey == key)
+				if !pub.pendingKVClearAICodeForce || snapshotAICodeEmpty || freshForPendingKey {
+					pub.clearPendingKVClear()
+				}
 				s.setAntigravityPublishedSnapshotLocked(authID, pub)
 			}
 		}
 		antigravityCapabilityCache[key] = current
 	}
+	return false
 }

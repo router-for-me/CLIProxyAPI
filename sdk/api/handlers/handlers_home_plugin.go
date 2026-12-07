@@ -12,6 +12,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"golang.org/x/net/context"
 )
 
@@ -36,7 +37,7 @@ func (h *BaseAPIHandler) isHomeLocalExecutorModel(model string) bool {
 }
 
 func (h *BaseAPIHandler) authorizeHomeLocalExecution(ctx context.Context, model string, opts coreexecutor.Options, skipRouterPluginID string) (*homeLocalExecution, *interfaces.ErrorMessage) {
-	if !h.isHomeLocalExecutorModel(model) {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || !h.isHomeLocalExecutorModel(model) {
 		return nil, nil
 	}
 	parsed := thinking.ParseSuffix(strings.TrimSpace(model))

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"unicode"
@@ -49,9 +48,24 @@ func IsAntigravityAICodeHost(rawURL string) bool {
 		strings.HasSuffix(host, ".businessaicode.googleapis.com")
 }
 
-// AntigravityAICodeFlagDarkLaunchQuotaStatus is the Mendel experiment flag
-// enabling dark-launch GET /v1alpha:fetchQuotaStatus refreshes in auto mode.
-const AntigravityAICodeFlagDarkLaunchQuotaStatus = "dark-launch-aicode-quota-status"
+const (
+	// AntigravityAICodeFlagDarkLaunchQuotaStatus is the Mendel experiment flag
+	// enabling dark-launch GET /v1alpha:fetchQuotaStatus refreshes in auto mode.
+	AntigravityAICodeFlagDarkLaunchQuotaStatus = cliproxyauth.AntigravityAICodeFlagDarkLaunchQuotaStatus
+	// AntigravityAuthModeBusinessAgentPlatformPaygo is the Hub 2.36.0 PayGo auth_mode
+	// that always omits X-Goog-User-Project on all outbound hosts.
+	AntigravityAuthModeBusinessAgentPlatformPaygo = "business_agent_platform_paygo"
+	// AntigravityAuthModeBusinessLicensedEnterprise is the Hub 2.36.0 enterprise auth_mode
+	// that keeps X-Goog-User-Project on businessaicode hosts and omits it on cloudcode-pa.
+	AntigravityAuthModeBusinessLicensedEnterprise = "business_licensed_enterprise"
+)
+
+// ShouldOmitAntigravityUserProjectHeader reports whether X-Goog-User-Project
+// must be omitted for auth and targetURL per Hub 2.36.0 rules (always omitted
+// for business_agent_platform_paygo and non-AICode Google hosts).
+func ShouldOmitAntigravityUserProjectHeader(auth *cliproxyauth.Auth, targetURL string) bool {
+	return antigravity.ShouldOmitAntigravityUserProjectHeader(AntigravityAuthMode(auth), targetURL)
+}
 
 // IsAntigravityBusinessAICodeHost reports whether rawURL targets a Business
 // AICode host where request metadata labels move into X-Aicode-* headers and
@@ -89,7 +103,7 @@ func FormatAntigravityBusinessParent(projectID string) string {
 // and whether Business AICode framing applies. Credential-supplied customBaseURL
 // is only accepted when it validates as an HTTPS-only trusted Google AICode URL.
 func ResolveAntigravityAICodeBaseURL(envURL, customBaseURL string) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityBusinessAICodeHost(trimmedEnv)
 	}
 	if validated, ok := antigravity.ValidateAntigravityCustomAICodeBaseURL(customBaseURL); ok {
@@ -102,7 +116,7 @@ func ResolveAntigravityAICodeBaseURL(envURL, customBaseURL string) (string, bool
 // endpoint and whether Business AICode framing applies by scanning all raw
 // credential base_url/base_urls candidates in priority order.
 func ResolveAntigravityAICodeBaseURLForAuth(envURL string, auth *cliproxyauth.Auth) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityBusinessAICodeHost(trimmedEnv)
 	}
 	if validated, ok := cliproxyauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok {
@@ -115,7 +129,7 @@ func ResolveAntigravityAICodeBaseURLForAuth(envURL string, auth *cliproxyauth.Au
 // endpoint honoring envURL > validated HTTPS customBaseURL > Mendel preprod >
 // default production endpoint, returning (baseURL, isPreprod).
 func ResolveAntigravityAICodeBaseURLWithPreprod(envURL, customBaseURL string, usePreprod bool) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityPreprodAICodeHost(trimmedEnv)
 	}
 	if validated, ok := antigravity.ValidateAntigravityCustomAICodeBaseURL(customBaseURL); ok {
@@ -131,7 +145,7 @@ func ResolveAntigravityAICodeBaseURLWithPreprod(envURL, customBaseURL string, us
 // AICode endpoint honoring envURL > first valid HTTPS credential base_url/base_urls
 // candidate > Mendel preprod > default production endpoint.
 func ResolveAntigravityAICodeBaseURLWithPreprodForAuth(envURL string, auth *cliproxyauth.Auth, usePreprod bool) (string, bool) {
-	if trimmedEnv := strings.TrimRight(strings.TrimSpace(envURL), "/"); trimmedEnv != "" {
+	if trimmedEnv := cliproxyauth.NormalizeAntigravityAdminEndpoint(envURL); trimmedEnv != "" {
 		return trimmedEnv, IsAntigravityPreprodAICodeHost(trimmedEnv)
 	}
 	if validated, ok := cliproxyauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok {
@@ -183,83 +197,47 @@ func FormatAntigravityRequestURL(base, path string, stream bool, alt string) str
 	return requestURL.String()
 }
 
-func antigravityHeaderQuotaProject(headers http.Header, name string) string {
-	if len(headers) == 0 {
-		return ""
+// AntigravityAICodeQuotaProject selects the credential-bound X-Goog-User-Project
+// value for v1alpha AICode requests from credential attributes, metadata (aligned
+// with ResolveAntigravityAICodeQuotaProject), or the resolved projectID fallback
+// in strict priority order, normalizing each raw candidate strictly and skipping
+// invalid or empty entries. Inbound client request headers are deliberately
+// excluded to prevent cross-account project injection.
+func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, projectID string) string {
+	if qp := cliproxyauth.ResolveAntigravityAICodeQuotaProject(auth); qp != "" {
+		return qp
 	}
-	for _, raw := range headers.Values(name) {
-		if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-			return qp
-		}
-	}
-	for key, values := range headers {
-		if !strings.EqualFold(key, name) {
-			continue
-		}
-		for _, raw := range values {
-			if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-				return qp
-			}
-		}
-	}
-	return ""
-}
-
-// AntigravityAICodeQuotaProject selects the X-Goog-User-Project value for
-// v1alpha AICode requests from credential attributes, metadata, inbound request
-// headers, or legacy project_id in priority order, normalizing each raw
-// candidate strictly and skipping invalid or empty entries.
-func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, reqHeaders http.Header, projectID string) string {
 	if auth != nil {
-		if auth.Attributes != nil {
-			if qp := antigravity.NormalizeQuotaProjectID(auth.Attributes["quota_project"]); qp != "" {
-				return qp
+		if trimmedParam := strings.TrimSpace(projectID); trimmedParam != "" {
+			if auth.Attributes != nil {
+				if raw := auth.Attributes["quota_project"]; strings.TrimSpace(raw) == trimmedParam {
+					return ""
+				}
 			}
-		}
-		if auth.Metadata != nil {
-			if raw, ok := auth.Metadata["quota_project"].(string); ok {
-				if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-					return qp
+			if auth.Metadata != nil {
+				for _, key := range []string{"quota_project", "project_id", "quotaProject", "projectId", "project"} {
+					if raw, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(raw) == trimmedParam {
+						return ""
+					}
 				}
 			}
 		}
 	}
-	if qp := antigravityHeaderQuotaProject(reqHeaders, "X-Goog-User-Project"); qp != "" {
-		return qp
-	}
-	sawInvalidMatchingParam := false
-	if auth != nil && auth.Metadata != nil {
-		for _, key := range []string{"project_id", "quotaProject", "projectId", "project"} {
-			raw, ok := auth.Metadata[key].(string)
-			if !ok {
-				continue
-			}
-			if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-				return qp
-			}
-			if strings.TrimSpace(raw) != "" && strings.TrimSpace(raw) == strings.TrimSpace(projectID) {
-				sawInvalidMatchingParam = true
-			}
-		}
-	}
-	if sawInvalidMatchingParam {
-		return ""
-	}
 	return antigravity.NormalizeQuotaProjectID(projectID)
 }
 
-// AntigravityAICodeUserTier selects an optional entitlement.userTier value from
-// credential attributes or metadata.
-func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
+// AntigravityAuthMode returns the optional auth_mode / authMode attribute or
+// metadata value (e.g. business_agent_platform_paygo, business_licensed_enterprise).
+func AntigravityAuthMode(auth *cliproxyauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	for _, key := range []string{"aicode_user_tier", "user_tier"} {
+	for _, key := range []string{"auth_mode", "authMode"} {
 		if v := antigravityAuthAttrString(auth, key); v != "" {
 			return v
 		}
 	}
-	for _, key := range []string{"aicode_user_tier", "user_tier", "paid_tier", "current_tier"} {
+	for _, key := range []string{"auth_mode", "authMode"} {
 		if v := antigravityAuthMetaString(auth, key); v != "" {
 			return v
 		}
@@ -267,21 +245,49 @@ func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
 	return ""
 }
 
-// AntigravityAICodeUserTierWithSelection resolves entitlement.userTier with
-// priority: explicit auth attributes / aicode_user_tier metadata > live
-// FetchLicenses/FetchConfig selection.AICodeUserTier > legacy metadata tiers.
-func AntigravityAICodeUserTierWithSelection(auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) string {
-	if auth != nil {
-		for _, key := range []string{"aicode_user_tier", "user_tier"} {
-			if v := antigravityAuthAttrString(auth, key); v != "" {
-				return v
-			}
-		}
-		if v := antigravityAuthMetaString(auth, "aicode_user_tier"); v != "" {
+func isVerifiedAntigravityPaidTier(tier string) bool {
+	t := strings.TrimSpace(tier)
+	return t != "" && !strings.EqualFold(t, "free-tier")
+}
+
+// AntigravityAICodeUserTier selects a verified paid entitlement.userTier value
+// strictly from aicode_user_tier or paid_tier credential attributes/metadata.
+// Per Hub 2.36.0's paidTier.id hard gate, neither generic user_tier nor
+// current_tier (free-tier) is accepted.
+func AntigravityAICodeUserTier(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	for _, key := range []string{"aicode_user_tier", "paid_tier"} {
+		if v := antigravityAuthAttrString(auth, key); isVerifiedAntigravityPaidTier(v) {
 			return v
 		}
 	}
-	if tier := strings.TrimSpace(selection.AICodeUserTier); tier != "" {
+	for _, key := range []string{"aicode_user_tier", "paid_tier"} {
+		if v := antigravityAuthMetaString(auth, key); isVerifiedAntigravityPaidTier(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+// AntigravityAICodeUserTierWithSelection resolves verified paid
+// entitlement.userTier with priority: explicit aicode_user_tier/paid_tier auth
+// attributes > aicode_user_tier metadata > live verified FetchLicenses
+// selection.AICodeUserTier > paid_tier metadata. Neither generic user_tier nor
+// current_tier is accepted.
+func AntigravityAICodeUserTierWithSelection(auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) string {
+	if auth != nil {
+		for _, key := range []string{"aicode_user_tier", "paid_tier"} {
+			if v := antigravityAuthAttrString(auth, key); isVerifiedAntigravityPaidTier(v) {
+				return v
+			}
+		}
+		if v := antigravityAuthMetaString(auth, "aicode_user_tier"); isVerifiedAntigravityPaidTier(v) {
+			return v
+		}
+	}
+	if tier := strings.TrimSpace(selection.AICodeUserTier); isVerifiedAntigravityPaidTier(tier) {
 		return tier
 	}
 	return AntigravityAICodeUserTier(auth)
@@ -346,20 +352,6 @@ func AntigravityCredentialScopeDigest(prefix, secret string) string {
 	return prefix + hex.EncodeToString(digest[:8])
 }
 
-func antigravityMetaStringOrBytes(auth *cliproxyauth.Auth, key string) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-	switch value := auth.Metadata[key].(type) {
-	case string:
-		return strings.TrimSpace(value)
-	case []byte:
-		return strings.TrimSpace(string(value))
-	default:
-		return ""
-	}
-}
-
 // AntigravityAICodeCacheKey derives a credential-isolated cache key incorporating
 // auth identity, a mandatory verified credential binding (refresh_token digest,
 // signature grant scope, or full access-token SHA-256 including nested
@@ -371,7 +363,8 @@ func AntigravityAICodeCacheKey(auth *cliproxyauth.Auth, sigGrantIdentity string)
 		return ""
 	}
 	bindingScope := ""
-	if refresh := antigravityMetaStringOrBytes(auth, "refresh_token"); refresh != "" {
+	refresh := cliproxyauth.AntigravityRefreshGrant(auth)
+	if refresh != "" {
 		bindingScope = AntigravityCredentialScopeDigest("refresh:", refresh)
 	} else if sigGrant := strings.TrimSpace(sigGrantIdentity); sigGrant != "" {
 		bindingScope = "grant:" + sigGrant

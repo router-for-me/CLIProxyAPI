@@ -57,7 +57,7 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 		return nil
 	}
 
-	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+	isClaude := isAntigravityAnthropicModel(modelInfo.ID)
 	if config.Mode == thinking.ModeAuto || config.Mode == thinking.ModeBudget {
 		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 	}
@@ -74,7 +74,7 @@ func (a *Applier) applyCompatibleDoc(doc *ojson.Doc, config thinking.ThinkingCon
 	}
 	isClaude := false
 	if modelInfo != nil {
-		isClaude = strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+		isClaude = isAntigravityAnthropicModel(modelInfo.ID)
 	}
 	if config.Mode == thinking.ModeAuto {
 		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
@@ -136,6 +136,26 @@ func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingCo
 	return nil
 }
 
+func isAntigravityAnthropicModel(modelID string) bool {
+	base := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(modelID)).ModelName))
+	if base == "" {
+		return false
+	}
+	if strings.Contains(base, "claude") ||
+		strings.HasPrefix(base, "anthropic/") ||
+		strings.Contains(base, "/anthropic/") {
+		return true
+	}
+	name := base
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		name = base[idx+1:]
+	}
+	return strings.HasPrefix(name, "fable-") ||
+		strings.HasPrefix(name, "opus-") ||
+		strings.HasPrefix(name, "sonnet-") ||
+		strings.HasPrefix(name, "haiku-")
+}
+
 func formatAntigravityThinkingLevel(level thinking.ThinkingLevel) string {
 	return strings.ToUpper(strings.TrimSpace(string(level)))
 }
@@ -176,20 +196,85 @@ func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingC
 
 func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
-	deletedSnakeGenConfig := false
-	for _, path := range []string{
-		"request.generation_config.thinkingConfig",
-		"request.generation_config.thinking_config",
-	} {
-		if doc.Get(path).Exists() && util.DeleteJSONDocIfExists(doc, path) == nil {
-			deletedSnakeGenConfig = true
-		}
+	const canonical = "request.generationConfig"
+	const alias = "request.generation_config"
+	if current := doc.Get(canonical); current.Exists() && !current.IsObject() {
+		_ = doc.SetRaw(canonical, "{}")
 	}
-	if deletedSnakeGenConfig {
-		if gc := doc.Get("request.generation_config"); gc.Exists() && gc.IsObject() && len(gc.Map()) == 0 {
-			_ = util.DeleteJSONDocIfExists(doc, "request.generation_config")
+	const maxOutputTokens = canonical + ".maxOutputTokens"
+	const snakeMaxOutputTokens = canonical + ".max_output_tokens"
+	if current, alternate := doc.Get(maxOutputTokens), doc.Get(snakeMaxOutputTokens); current.Exists() && alternate.Exists() {
+		if stricterAntigravityMaxTokens(alternate, current) {
+			_ = doc.SetRaw(maxOutputTokens, alternate.Raw)
 		}
+		_ = util.DeleteJSONDocIfExists(doc, snakeMaxOutputTokens)
 	}
+	snake := doc.Get(alias)
+	if !snake.Exists() {
+		return
+	}
+	mergeFailed := false
+	if snake.IsObject() {
+		// Keep non-thinking siblings and prefer the canonical container when
+		// both spellings supply the same proto field.
+		protoKey := func(key string) string {
+			return strings.ReplaceAll(strings.ToLower(key), "_", "")
+		}
+		seen := make(map[string]string)
+		canonicalReady := false
+		if current := doc.Get(canonical); current.IsObject() {
+			canonicalReady = true
+			current.ForEach(func(key, _ ojson.Result) bool {
+				seen[protoKey(key.String())] = key.String()
+				return true
+			})
+		}
+		ensureCanonicalObject := func() bool {
+			if canonicalReady {
+				return true
+			}
+			if errSet := doc.SetRaw(canonical, "{}"); errSet != nil {
+				return false
+			}
+			canonicalReady = true
+			return true
+		}
+		snake.ForEach(func(key, value ojson.Result) bool {
+			normalized := protoKey(key.String())
+			if normalized == "thinkingconfig" {
+				return true
+			}
+			existing, duplicate := seen[normalized]
+			if !duplicate {
+				if !ensureCanonicalObject() {
+					mergeFailed = true
+					return true
+				}
+				if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+					mergeFailed = true
+					return true
+				}
+				seen[normalized] = key.String()
+			} else if normalized == "maxoutputtokens" {
+				path := canonical + "." + ojson.Escape(existing)
+				if stricterAntigravityMaxTokens(value, doc.Get(path)) {
+					if errSet := doc.SetRaw(path, value.Raw); errSet != nil {
+						mergeFailed = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !mergeFailed {
+		_ = util.DeleteJSONDocIfExists(doc, alias)
+	}
+}
+
+// stricterAntigravityMaxTokens prefers the lower positive caller limit.
+func stricterAntigravityMaxTokens(candidate, current ojson.Result) bool {
+	return candidate.Type == ojson.Number && candidate.Int() > 0 &&
+		(current.Type != ojson.Number || current.Int() <= 0 || candidate.Int() < current.Int())
 }
 
 func extractAntigravityIncludeThoughtsDoc(doc *ojson.Doc) (bool, bool) {

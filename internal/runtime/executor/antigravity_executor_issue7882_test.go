@@ -78,7 +78,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 				auth := newIssue7882Auth("issue7882-exec-200-tos-"+tc.name, server.URL)
 				t.Cleanup(func() {
 					closeAntigravityAuthIdleTransports(auth)
-					cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+					cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 				})
 
 				markAntigravityCreditsPermanentlyDisabled(auth)
@@ -105,7 +105,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 				if !antigravityInTOSPause(cfg, auth) {
 					t.Fatal("expected pool-wide TOS pause to be armed on HTTP 200 in-band 403 TOS_VIOLATION")
 				}
-				if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+				if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 					t.Fatal("HTTP 200 in-band 403 TOS_VIOLATION must not clear prior credits failure state")
 				}
 				if antigravityTransports.Contains(issue7753TransportKey(cfg, auth)) {
@@ -167,7 +167,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		auth := newIssue7882Auth("issue7882-exec-200-429-short", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 
 		markAntigravityCreditsPermanentlyDisabled(auth)
@@ -193,7 +193,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		if errCooldown != nil || !inCooldown || remaining <= 0 || remaining > 45*time.Second {
 			t.Fatalf("antigravityIsInShortCooldownRequired() = (%v, %v, %v), want (true, (0, 45s], nil)", inCooldown, remaining, errCooldown)
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 			t.Fatal("HTTP 200 in-band 429 must not clear prior credits failure state")
 		}
 		if antigravityTransports.Contains(issue7753TransportKey(cfg, auth)) {
@@ -219,7 +219,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		auth := newIssue7882Auth("issue7882-exec-200-429-credits", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 
 		ctx := cliproxyauth.WithAntigravityCredits(context.Background())
@@ -235,7 +235,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests {
 			t.Fatalf("Execute() err = %#v, want 429 statusErr", errExec)
 		}
-		rawState, loaded := antigravityCreditsFailureByAuth.Load(auth.ID)
+		rawState, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth))
 		if !loaded {
 			t.Fatal("expected auth to be marked permanently disabled in antigravityCreditsFailureByAuth")
 		}
@@ -313,7 +313,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 			Payload: payload,
 		}, cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
-			ResponseFormat: sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatOpenAI,
 		})
 
 		var sErr statusErr
@@ -344,7 +344,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		auth := newIssue7882Auth("issue7882-exec-200-badcode", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 
 		markAntigravityCreditsPermanentlyDisabled(auth)
@@ -362,7 +362,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusBadGateway {
 			t.Fatalf("Execute() err = %#v, want 502 statusErr", errExec)
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 			t.Fatal("HTTP 200 in-band error must not clear prior credits failure state")
 		}
 	})
@@ -384,7 +384,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		auth := newIssue7882Auth("issue7882-exec-200-null-err", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 
 		markAntigravityCreditsPermanentlyDisabled(auth)
@@ -403,7 +403,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		if len(resp.Payload) == 0 {
 			t.Fatal("Execute() returned empty payload")
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); loaded {
 			t.Fatal("confirmed successful credits request should clear prior credits failure state")
 		}
 	})
@@ -425,7 +425,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		auth := newIssue7882Auth("issue7882-exec-200-zero-output", server.URL)
 		t.Cleanup(func() {
 			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 		})
 
 		markAntigravityCreditsPermanentlyDisabled(auth)
@@ -442,7 +442,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 		if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusBadGateway {
 			t.Fatalf("Execute() err = %#v, want 502 zero-output statusErr", errExec)
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 			t.Fatal("zero-output failure must not clear prior credits failure state")
 		}
 	})

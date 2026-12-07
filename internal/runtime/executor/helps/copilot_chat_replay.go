@@ -2,10 +2,8 @@ package helps
 
 import (
 	"bytes"
-	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -16,19 +14,11 @@ import (
 
 // Copilot Chat has replay-only fields with no equivalent in Messages or
 // Responses. Never export opaque state as visible reasoning or as a foreign
-// signature. Keep it in bounded process memory and bind it to the actual
+// signature. Keep it in bounded private storage and bind it to the actual
 // assistant call batch AND the prefix at which the upstream issued it.
 const copilotReplayLimit = 128 << 10
 
 var chatReasoningKeys = [...]string{"reasoning_text", "reasoning_content", "reasoning_opaque"}
-
-type copilotReplayEntry struct {
-	reasoning          [3]string
-	signatures         []string
-	arguments          []string
-	ambiguous          atomic.Bool
-	argumentsAmbiguous atomic.Bool
-}
 
 func copilotReplaySeed(authID string, opts cliproxyexecutor.Options, model string) uuid.UUID {
 	scope, stable := copilotSessionScope(authID, opts)
@@ -67,27 +57,30 @@ func copilotJSONDigest(prefix uuid.UUID, raw string) uuid.UUID {
 	return uuid.NewSHA1(prefix, canonical)
 }
 
-func (entry *copilotReplayEntry) restore(doc *ojson.Doc, i int, fromClaude bool) {
+func (entry *copilotChatReplayData) restore(doc *ojson.Doc, i int, restoreArguments bool) {
 	p := "messages." + strconv.Itoa(i) + "."
+	if entry.DraftText != "" {
+		_ = doc.Set(p+"content", entry.DraftText)
+	}
 	// A cross-protocol translator may have copied our visible reasoning_text
 	// into reasoning_content. Restore the original representation, but do not
 	// replace independently supplied, different reasoning text.
-	if text := entry.reasoning[0]; text != "" && doc.Get(p+"reasoning_content").String() == text {
+	if text := entry.Reasoning[0]; text != "" && doc.Get(p+"reasoning_content").String() == text {
 		_ = doc.Delete(p + "reasoning_content")
 	}
 	for j, k := range chatReasoningKeys {
-		if entry.reasoning[j] != "" && !doc.Get(p+k).Exists() {
-			_ = doc.Set(p+k, entry.reasoning[j])
+		if entry.Reasoning[j] != "" && !doc.Get(p+k).Exists() {
+			_ = doc.Set(p+k, entry.Reasoning[j])
 		}
 	}
 	// The digest already verified these arguments semantically. Restore the
 	// model's spelling, which can be lost in a Claude tool_use.input object.
-	if fromClaude && !entry.argumentsAmbiguous.Load() {
-		for j, args := range entry.arguments {
+	if restoreArguments {
+		for j, args := range entry.Arguments {
 			_ = doc.Set(p+"tool_calls."+strconv.Itoa(j)+".function.arguments", args)
 		}
 	}
-	for j, sig := range entry.signatures {
+	for j, sig := range entry.Signatures {
 		dest := p + "tool_calls." + strconv.Itoa(j) + ".extra_content.google.thought_signature"
 		if sig != "" && !doc.Get(dest).Exists() {
 			_ = doc.Set(dest, sig)
@@ -113,8 +106,8 @@ func (c *CopilotTurnLinks) chatPrefix(seed uuid.UUID, messages ojson.Result, res
 			value = ""
 		}
 		calls := msg.Get("tool_calls").Array()
-		prefix = uuid.NewSHA1(prefix, []byte(role))
-		prefix = uuid.NewSHA1(prefix, []byte(value))
+		rolePrefix := uuid.NewSHA1(prefix, []byte(role))
+		prefix = uuid.NewSHA1(rolePrefix, []byte(value))
 		if role == "assistant" && (len(calls) > 0 || value != "") {
 			key, wireKey := prefix, prefix
 			for _, call := range calls {
@@ -135,8 +128,16 @@ func (c *CopilotTurnLinks) chatPrefix(seed uuid.UUID, messages ojson.Result, res
 				}
 			}
 			if restore != nil {
-				if rec, ok := c.replay.Get(key); ok && !rec.ambiguous.Load() && len(calls) == len(rec.signatures) {
-					rec.restore(restore, i, fromClaude)
+				entry := c.lookupReplay(chatReplay, key)
+				if data := entry.Chat; data != nil && len(calls) == len(data.Signatures) {
+					data.restore(restore, i, fromClaude && !entry.ArgumentsAmbiguous)
+					if data.DraftText != "" {
+						// Subsequent batches were captured against the restored wire transcript.
+						wireKey = uuid.NewSHA1(rolePrefix, []byte(data.DraftText))
+						for _, call := range calls {
+							wireKey = copilotCallDigest(wireKey, call.Get("id").String(), call.Get("function.name").String(), call.Get("function.arguments").String())
+						}
+					}
 					restored = true
 				}
 			}
@@ -157,10 +158,11 @@ func (c *CopilotTurnLinks) RestoreChatReplay(doc *ojson.Doc, authID string, opts
 // CopilotChatCapture belongs to one response. Tool index is only meaningful
 // within its choice; signatures can arrive after the ID in a separate delta.
 type CopilotChatCapture struct {
-	cache   *CopilotTurnLinks
-	prefix  uuid.UUID
-	choices map[int]*copilotReplayChoice
-	bytes   int
+	DraftTools bool // The client receives only the first choice's tool calls.
+	cache      *CopilotTurnLinks
+	prefix     uuid.UUID
+	choices    map[int]*copilotReplayChoice
+	bytes      int
 }
 
 type copilotReplayChoice struct {
@@ -185,7 +187,7 @@ func (c *CopilotChatCapture) Observe(root ojson.Result) {
 	}
 	for _, choice := range root.Get("choices").Array() {
 		idx := int(choice.Get("index").Int())
-		if idx < 0 || idx >= 16 {
+		if idx < 0 || idx >= 16 || (c.DraftTools && idx != 0) {
 			continue
 		}
 		state := c.choices[idx]
@@ -253,12 +255,16 @@ func (c *CopilotChatCapture) commit(s *copilotReplayChoice) {
 	if len(s.calls) == 0 && s.content.Len() == 0 {
 		return
 	}
-	entry := &copilotReplayEntry{signatures: make([]string, len(s.calls)), arguments: make([]string, len(s.calls))}
+	data := copilotChatReplayData{Signatures: make([]string, len(s.calls)), Arguments: make([]string, len(s.calls))}
 	for i := range s.reasoning {
-		entry.reasoning[i] = s.reasoning[i].String()
+		data.Reasoning[i] = s.reasoning[i].String()
 	}
 	key := uuid.NewSHA1(c.prefix, []byte("assistant"))
-	key = uuid.NewSHA1(key, []byte(s.content.String()))
+	text := s.content.String()
+	if c.DraftTools {
+		data.DraftText, text = text, ""
+	}
+	key = uuid.NewSHA1(key, []byte(text))
 	seen := make(map[string]bool, len(s.calls))
 	for i := range len(s.calls) {
 		p := s.calls[i]
@@ -270,16 +276,10 @@ func (c *CopilotChatCapture) commit(s *copilotReplayChoice) {
 		if key == uuid.Nil {
 			return
 		}
-		entry.signatures[i] = p.sig.String()
-		entry.arguments[i] = p.args.String()
+		data.Signatures[i] = p.sig.String()
+		data.Arguments[i] = p.args.String()
 	}
-	old := c.cache.replay.GetOrAdd(key, func() *copilotReplayEntry { return entry })
-	if old.reasoning != entry.reasoning || !slices.Equal(old.signatures, entry.signatures) {
-		old.ambiguous.Store(true)
-	}
-	if !slices.Equal(old.arguments, entry.arguments) {
-		old.argumentsAmbiguous.Store(true)
-	}
+	c.cache.rememberReplay(chatReplay, copilotReplayEntry{Chat: &data}, key)
 }
 
 // Expose only the human-readable alias to cross-protocol translators. Keep

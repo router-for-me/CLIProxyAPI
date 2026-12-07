@@ -191,23 +191,17 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 			}
 			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-stop-"+modeName, model, 3, cfg, 0, nil)
 			exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"}
 			}
 			exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				return nil, &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"}
 			}
 
 			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			}
 			if errRun == nil || !strings.Contains(errRun.Error(), "VALIDATION_REQUIRED") {
 				t.Fatalf("err = %v, want VALIDATION_REQUIRED", errRun)
@@ -239,19 +233,7 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 					},
 				},
 			}
-			cooldownUntil := time.Now().Add(15 * time.Minute)
-			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-stop0-"+modeName, model, 3, cfg, 0, func(_ int, auth *Auth) {
-				auth.ModelStates = map[string]*ModelState{
-					model: {
-						Unavailable:    true,
-						NextRetryAfter: cooldownUntil,
-						Quota: QuotaState{
-							Exceeded:      true,
-							NextRecoverAt: cooldownUntil,
-						},
-					},
-				}
-			})
+			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-stop0-"+modeName, model, 3, cfg, 0, nil)
 			exec.executeFn = func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"}
 			}
@@ -261,9 +243,9 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 
 			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			}
 			if errRun == nil || !strings.Contains(errRun.Error(), "VALIDATION_REQUIRED") {
 				t.Fatalf("err = %v, want VALIDATION_REQUIRED", errRun)
@@ -289,19 +271,7 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 					},
 				},
 			}
-			cooldownUntil := time.Now().Add(15 * time.Minute)
-			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-stopcd-"+modeName, model, 3, cfg, 0, func(_ int, auth *Auth) {
-				auth.ModelStates = map[string]*ModelState{
-					model: {
-						Unavailable:    true,
-						NextRetryAfter: cooldownUntil,
-						Quota: QuotaState{
-							Exceeded:      true,
-							NextRecoverAt: cooldownUntil,
-						},
-					},
-				}
-			})
+			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-stopcd-"+modeName, model, 3, cfg, 0, nil)
 			exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"}
 			}
@@ -317,9 +287,9 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 
 			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			}
 			if errRun == nil || !strings.Contains(errRun.Error(), "VALIDATION_REQUIRED") {
 				t.Fatalf("err = %v, want VALIDATION_REQUIRED", errRun)
@@ -345,19 +315,7 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 					},
 				},
 			}
-			cooldownUntil := time.Now().Add(15 * time.Minute)
-			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-cont-"+modeName, model, 3, cfg, 0, func(_ int, auth *Auth) {
-				auth.ModelStates = map[string]*ModelState{
-					model: {
-						Unavailable:    true,
-						NextRetryAfter: cooldownUntil,
-						Quota: QuotaState{
-							Exceeded:      true,
-							NextRecoverAt: cooldownUntil,
-						},
-					},
-				}
-			})
+			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-cont-"+modeName, model, 3, cfg, 0, nil)
 			exec.executeFn = func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 				if auth.ID == authIDs[0] {
 					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusBadRequest, Message: "transient_invalid_prompt"}
@@ -375,7 +333,7 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 			}
 
 			if stream {
-				res, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				res, errRun := manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				if errRun != nil {
 					t.Fatalf("ExecuteStream() error = %v", errRun)
 				}
@@ -390,7 +348,7 @@ func TestAntigravityCreditsExecute_StopsOnRequestScopedErrorRules(t *testing.T) 
 					t.Fatalf("payload = %q, want %q", string(payload), "recovered-"+authIDs[1])
 				}
 			} else {
-				resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				resp, errRun := manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				if errRun != nil {
 					t.Fatalf("Execute() error = %v", errRun)
 				}
@@ -469,19 +427,7 @@ func TestAntigravityCreditsExecute_StopsOnTerminalAndRequestInvalidErrors(t *tes
 		}
 		for _, tc := range cases {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				cooldownUntil := time.Now().Add(15 * time.Minute)
-				manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-term-"+mode+"-"+tc.name, model, 3, nil, 0, func(_ int, auth *Auth) {
-					auth.ModelStates = map[string]*ModelState{
-						model: {
-							Unavailable:    true,
-							NextRetryAfter: cooldownUntil,
-							Quota: QuotaState{
-								Exceeded:      true,
-								NextRecoverAt: cooldownUntil,
-							},
-						},
-					}
-				})
+				manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-term-"+mode+"-"+tc.name, model, 3, nil, 0, nil)
 
 				prepareCount := 0
 				if tc.inPrepare {
@@ -518,9 +464,9 @@ func TestAntigravityCreditsExecute_StopsOnTerminalAndRequestInvalidErrors(t *tes
 
 				var errRun error
 				if stream {
-					_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, opts)
+					_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, opts)
 				} else {
-					_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, opts)
+					_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, opts)
 				}
 				if errRun == nil {
 					t.Fatalf("expected error, got nil")
@@ -566,23 +512,23 @@ func TestAntigravityCreditsExecute_RespectsMaxRetryCredentials(t *testing.T) {
 		t.Run(mode+"/capped_at_2", func(t *testing.T) {
 			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-cap-"+mode, model, 5, nil, 2, nil)
 			exec.executeFn = func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+				return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusBadGateway, Message: "temporary upstream failure"}
 			}
 			exec.streamFn = func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+				return nil, &Error{HTTPStatus: http.StatusBadGateway, Message: "temporary upstream failure"}
 			}
 
 			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			}
 			if errRun == nil {
 				t.Fatal("expected error, got nil")
 			}
-			if normal := exec.NormalCalls(); len(normal) != 2 {
-				t.Fatalf("normalCalls = %v (len %d), want 2", normal, len(normal))
+			if normal := exec.NormalCalls(); len(normal) != 0 {
+				t.Fatalf("normalCalls = %v (len %d), want 0", normal, len(normal))
 			}
 			if credits := exec.CreditsCalls(); len(credits) != 2 || credits[0] != authIDs[0] || credits[1] != authIDs[1] {
 				t.Fatalf("creditsCalls = %v, want [%s %s] (must obey max-retry-credentials=2)", credits, authIDs[0], authIDs[1])
@@ -590,28 +536,16 @@ func TestAntigravityCreditsExecute_RespectsMaxRetryCredentials(t *testing.T) {
 		})
 
 		t.Run(mode+"/unlimited_when_zero", func(t *testing.T) {
-			cooldownUntil := time.Now().Add(15 * time.Minute)
-			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-uncap-"+mode, model, 4, nil, 0, func(_ int, auth *Auth) {
-				auth.ModelStates = map[string]*ModelState{
-					model: {
-						Unavailable:    true,
-						NextRetryAfter: cooldownUntil,
-						Quota: QuotaState{
-							Exceeded:      true,
-							NextRecoverAt: cooldownUntil,
-						},
-					},
-				}
-			})
+			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-uncap-"+mode, model, 4, nil, 0, nil)
 			exec.executeFn = func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 				if auth.ID != authIDs[3] {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusBadGateway, Message: "temporary upstream failure"}
 				}
 				return cliproxyexecutor.Response{Payload: []byte("ok-" + auth.ID)}, nil
 			}
 			exec.streamFn = func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 				if auth.ID != authIDs[3] {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+					return nil, &Error{HTTPStatus: http.StatusBadGateway, Message: "temporary upstream failure"}
 				}
 				ch := make(chan cliproxyexecutor.StreamChunk, 1)
 				ch <- cliproxyexecutor.StreamChunk{Payload: []byte("ok-" + auth.ID)}
@@ -620,7 +554,7 @@ func TestAntigravityCreditsExecute_RespectsMaxRetryCredentials(t *testing.T) {
 			}
 
 			if stream {
-				res, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				res, errRun := manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				if errRun != nil {
 					t.Fatalf("ExecuteStream() error = %v", errRun)
 				}
@@ -635,7 +569,7 @@ func TestAntigravityCreditsExecute_RespectsMaxRetryCredentials(t *testing.T) {
 					t.Fatalf("payload = %q, want %q", string(payload), "ok-"+authIDs[3])
 				}
 			} else {
-				resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				resp, errRun := manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				if errRun != nil {
 					t.Fatalf("Execute() error = %v", errRun)
 				}
@@ -821,12 +755,12 @@ func TestShouldAttemptAntigravityCreditsFallback_GatesNonQuotaErrors(t *testing.
 			want: true,
 		},
 		{
-			name: "allow_google_insufficient_g1_credits_429",
+			name: "reject_google_insufficient_g1_credits_429",
 			err: issue7658StatusErr{
 				status: http.StatusTooManyRequests,
 				msg:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}]}}`,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "allow_long_rate_limit_exceeded_429",
@@ -957,7 +891,7 @@ func TestAntigravityCreditsExecuteStream_FirstChunkTOSReturnsDirectError(t *test
 			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-fc-"+tc.name, model, 2, nil, 1, nil)
 			exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+					return nil, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 				}
 				ch := make(chan cliproxyexecutor.StreamChunk, 1)
 				ch <- cliproxyexecutor.StreamChunk{Err: tc.chunkErr}
@@ -1019,15 +953,9 @@ func TestAntigravityCreditsExecute_TOSViolationPreservedUnderRequestScopedRule(t
 						Metadata:   map[string]string{"tos_appeal_url": "https://forms.gle/test-appeal"},
 					}
 					exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-						if !AntigravityCreditsRequested(ctx) {
-							return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-						}
 						return cliproxyexecutor.Response{}, tosErr
 					}
 					exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-						if !AntigravityCreditsRequested(ctx) {
-							return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-						}
 						if viaFirstChunk {
 							ch := make(chan cliproxyexecutor.StreamChunk, 1)
 							ch <- cliproxyexecutor.StreamChunk{Err: tosErr}
@@ -1039,9 +967,9 @@ func TestAntigravityCreditsExecute_TOSViolationPreservedUnderRequestScopedRule(t
 
 					var errRun error
 					if stream {
-						_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+						_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 					} else {
-						_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+						_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 					}
 					if errRun == nil || !strings.Contains(errRun.Error(), "TOS_VIOLATION") {
 						t.Fatalf("err = %v, want TOS_VIOLATION", errRun)
@@ -1089,23 +1017,17 @@ func TestAntigravityCreditsExecute_ExplicitRequestStopBeatsContinueRule(t *testi
 				manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-hardstop-"+mode+"-"+action, model, 3, cfg, 3, nil)
 				stopErr := issue7658ExplicitStopError{status: http.StatusForbidden, msg: "HARD_STOP_MARKER"}
 				exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-					if !AntigravityCreditsRequested(ctx) {
-						return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-					}
 					return cliproxyexecutor.Response{}, stopErr
 				}
 				exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-					if !AntigravityCreditsRequested(ctx) {
-						return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-					}
 					return nil, stopErr
 				}
 
 				var errRun error
 				if stream {
-					_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+					_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 				} else {
-					_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+					_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				}
 				if errRun == nil || !strings.Contains(errRun.Error(), "HARD_STOP_MARKER") {
 					t.Fatalf("err = %v, want HARD_STOP_MARKER", errRun)
@@ -1146,26 +1068,20 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-bareval-"+mode+"-"+tc.name, model, 3, nil, 3, nil)
 				exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-					if !AntigravityCreditsRequested(ctx) {
-						return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-					}
 					return cliproxyexecutor.Response{}, tc.err
 				}
 				exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-					if !AntigravityCreditsRequested(ctx) {
-						return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-					}
 					return nil, tc.err
 				}
 
 				var errRun error
 				if stream {
-					_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+					_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 				} else {
-					_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+					_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				}
-				if errRun == nil {
-					t.Fatal("expected error, got nil")
+				if !errors.Is(errRun, tc.err) {
+					t.Fatalf("error = %v, want original challenge %v", errRun, tc.err)
 				}
 				if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
 					t.Fatalf("creditsCalls = %v, want [%s] (bare VALIDATION_REQUIRED must stop without rules)", calls, authIDs[0])
@@ -1173,25 +1089,19 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			})
 		}
 
-		t.Run(mode+"/json_insufficient_scope_with_false_validation_metadata_still_rotates", func(t *testing.T) {
+		t.Run(mode+"/json_insufficient_scope_with_false_validation_metadata_stops", func(t *testing.T) {
 			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-inscope-"+mode, model, 2, nil, 2, nil)
 			errInsufficientScope := &Error{
 				HTTPStatus: http.StatusForbidden,
 				Message:    `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"insufficient scope","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_SCOPE","metadata":{"validation_required":false}}]}}`,
 			}
 			exec.executeFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if auth.ID == authIDs[0] {
 					return cliproxyexecutor.Response{}, errInsufficientScope
 				}
 				return cliproxyexecutor.Response{Payload: []byte("ok-" + auth.ID)}, nil
 			}
 			exec.streamFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if auth.ID == authIDs[0] {
 					return nil, errInsufficientScope
 				}
@@ -1201,42 +1111,37 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 				return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
 			}
 
+			ctx := WithAntigravityCredits(context.Background())
+			req := cliproxyexecutor.Request{Model: model}
+			var errRun error
 			if stream {
-				res, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
-				if errRun != nil {
-					t.Fatalf("ExecuteStream() unexpected error: %v", errRun)
-				}
-				for chunk := range res.Chunks {
-					if chunk.Err != nil {
-						t.Fatalf("unexpected chunk error: %v", chunk.Err)
-					}
-				}
+				_, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
 			} else {
-				resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-				if errRun != nil || string(resp.Payload) != "ok-"+authIDs[1] {
-					t.Fatalf("Execute() = (%q, %v), want ok-%s", string(resp.Payload), errRun, authIDs[1])
-				}
+				_, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
 			}
-			if calls := exec.CreditsCalls(); len(calls) != 2 {
-				t.Fatalf("creditsCalls = %v, want 2 calls (INSUFFICIENT_SCOPE with validation_required=false metadata must still rotate)", calls)
+			if statusCodeFromError(errRun) != http.StatusForbidden || errRun.Error() != errInsufficientScope.Error() {
+				t.Errorf("error = %v, want original forbidden response", errRun)
+			}
+			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
+				t.Errorf("credits calls = %v, want [%s]", calls, authIDs[0])
+			}
+			if calls := exec.NormalCalls(); len(calls) != 0 {
+				t.Errorf("calls without billing authorization = %v, want none", calls)
+			}
+			if isAntigravityValidationRequiredError(errRun) {
+				t.Errorf("unrelated refusal classified as a verification challenge: %v", errRun)
 			}
 		})
 
-		t.Run(mode+"/plain_403_permission_denied_still_rotates", func(t *testing.T) {
+		t.Run(mode+"/plain_403_permission_denied_stops", func(t *testing.T) {
 			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-plain403-"+mode, model, 2, nil, 2, nil)
 			exec.executeFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if auth.ID == authIDs[0] {
 					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusForbidden, Message: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}`}
 				}
 				return cliproxyexecutor.Response{Payload: []byte("ok-" + auth.ID)}, nil
 			}
 			exec.streamFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if auth.ID == authIDs[0] {
 					return nil, &Error{HTTPStatus: http.StatusForbidden, Message: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}`}
 				}
@@ -1246,28 +1151,29 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 				return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
 			}
 
+			ctx := WithAntigravityCredits(context.Background())
+			req := cliproxyexecutor.Request{Model: model}
+			var errRun error
 			if stream {
-				res, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
-				if errRun != nil {
-					t.Fatalf("ExecuteStream() unexpected error: %v", errRun)
-				}
-				for chunk := range res.Chunks {
-					if chunk.Err != nil {
-						t.Fatalf("unexpected chunk error: %v", chunk.Err)
-					}
-				}
+				_, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
 			} else {
-				resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-				if errRun != nil || string(resp.Payload) != "ok-"+authIDs[1] {
-					t.Fatalf("Execute() = (%q, %v), want ok-%s", string(resp.Payload), errRun, authIDs[1])
-				}
+				_, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
 			}
-			if calls := exec.CreditsCalls(); len(calls) != 2 {
-				t.Fatalf("creditsCalls = %v, want 2 calls (generic 403 must still rotate)", calls)
+			if statusCodeFromError(errRun) != http.StatusForbidden || errRun.Error() != `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}` {
+				t.Errorf("error = %v, want original forbidden response", errRun)
+			}
+			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
+				t.Errorf("credits calls = %v, want [%s]", calls, authIDs[0])
+			}
+			if calls := exec.NormalCalls(); len(calls) != 0 {
+				t.Errorf("calls without billing authorization = %v, want none", calls)
+			}
+			if isAntigravityValidationRequiredError(errRun) {
+				t.Errorf("unrelated refusal classified as a verification challenge: %v", errRun)
 			}
 		})
 
-		t.Run(mode+"/validation_required_continue_rule_overrides", func(t *testing.T) {
+		t.Run(mode+"/validation_required_beats_continue_rule", func(t *testing.T) {
 			cfg := &internalconfig.Config{
 				OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
 					"antigravity": {
@@ -1281,18 +1187,12 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			}
 			manager, exec, authIDs := setupIssue7658CreditsManager(t, "ag-7658-valoverride-"+mode, model, 2, cfg, 2, nil)
 			exec.executeFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if auth.ID == authIDs[0] {
 					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"}
 				}
 				return cliproxyexecutor.Response{Payload: []byte("ok-" + auth.ID)}, nil
 			}
 			exec.streamFn = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if auth.ID == authIDs[0] {
 					return nil, &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"}
 				}
@@ -1302,21 +1202,22 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 				return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
 			}
 
+			ctx := WithAntigravityCredits(context.Background())
+			req := cliproxyexecutor.Request{Model: model}
+			var errRun error
 			if stream {
-				res, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
-				if errRun != nil {
-					t.Fatalf("ExecuteStream() unexpected error: %v", errRun)
-				}
-				for chunk := range res.Chunks {
-					if chunk.Err != nil {
-						t.Fatalf("unexpected chunk error: %v", chunk.Err)
-					}
-				}
+				_, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
 			} else {
-				resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-				if errRun != nil || string(resp.Payload) != "ok-"+authIDs[1] {
-					t.Fatalf("Execute() = (%q, %v), want ok-%s", string(resp.Payload), errRun, authIDs[1])
-				}
+				_, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
+			}
+			if statusCodeFromError(errRun) != http.StatusForbidden || errRun.Error() != "VALIDATION_REQUIRED" {
+				t.Errorf("error = %v, want original forbidden response", errRun)
+			}
+			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
+				t.Errorf("credits calls = %v, want [%s]", calls, authIDs[0])
+			}
+			if calls := exec.NormalCalls(); len(calls) != 0 {
+				t.Errorf("calls without billing authorization = %v, want none", calls)
 			}
 		})
 	}
@@ -1493,15 +1394,9 @@ func TestAntigravityCreditsExecute_401ExplicitRequestStopDoesNotRefreshAndRetry(
 
 			stop401 := issue7658ExplicitStopError{status: http.StatusUnauthorized, msg: "HARD_STOP_401"}
 			exec.executeFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				return cliproxyexecutor.Response{}, stop401
 			}
 			exec.streamFn = func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-				if !AntigravityCreditsRequested(ctx) {
-					return nil, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
-				}
 				if tc.firstChunk {
 					ch := make(chan cliproxyexecutor.StreamChunk, 1)
 					ch <- cliproxyexecutor.StreamChunk{Err: stop401}
@@ -1513,9 +1408,9 @@ func TestAntigravityCreditsExecute_401ExplicitRequestStopDoesNotRefreshAndRetry(
 
 			var errRun error
 			if tc.stream {
-				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+				_, errRun = manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 			} else {
-				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				_, errRun = manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 			}
 			if errRun == nil || !strings.Contains(errRun.Error(), "HARD_STOP_401") {
 				t.Fatalf("err = %v, want HARD_STOP_401", errRun)

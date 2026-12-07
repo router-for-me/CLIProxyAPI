@@ -158,9 +158,14 @@ type HomeDispatchSelection struct {
 	CanonicalSessionID         string
 	ParentSessionID            string
 	sessionAffinityProvider    string
+	sessionAffinityCallerScope string
 	sessionAffinityModel       string
 	lcpAffinitySessionID       string
 	lcpAccessGeneration        uint64
+	lcpRouteVersion            uint64
+	lcpRouteGrant              string
+	lcpSkipOnResultTouch       bool
+	lcpPreserveCrossAccountPin bool
 	isLCPFork                  bool
 	isLCPCompaction            bool
 	lcpNodeKind                string
@@ -191,7 +196,7 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 	if selection.CanonicalSessionID == "" && selection.lcpAffinitySessionID == "" && !selection.crossAccount && !hasDispatchedCanonical {
 		return base
 	}
-	meta := make(map[string]any, len(base)+11)
+	meta := make(map[string]any, len(base)+15)
 	for k, v := range base {
 		meta[k] = v
 	}
@@ -208,6 +213,9 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 	}
 	if selection.lcpAffinitySessionID != "" {
 		meta[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = selection.lcpAffinitySessionID
+		if selection.sessionAffinityCallerScope != "" {
+			meta[cliproxyexecutor.CallerScopeMetadataKey] = selection.sessionAffinityCallerScope
+		}
 		if selection.sessionAffinityProvider != "" {
 			meta[cliproxyexecutor.SessionAffinityProviderMetadataKey] = selection.sessionAffinityProvider
 		}
@@ -218,6 +226,26 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 			meta[cliproxyexecutor.LCPAccessGenerationMetadataKey] = selection.lcpAccessGeneration
 		} else {
 			delete(meta, cliproxyexecutor.LCPAccessGenerationMetadataKey)
+		}
+		if selection.lcpRouteVersion > 0 {
+			meta[homeLCPRouteVersionMetadataKey] = selection.lcpRouteVersion
+		} else {
+			delete(meta, homeLCPRouteVersionMetadataKey)
+		}
+		if selection.lcpRouteGrant != "" {
+			meta[homeLCPRouteGrantMetadataKey] = selection.lcpRouteGrant
+		} else {
+			delete(meta, homeLCPRouteGrantMetadataKey)
+		}
+		if selection.lcpSkipOnResultTouch {
+			meta[lcpSkipOnResultTouchMetadataKey] = true
+		} else {
+			delete(meta, lcpSkipOnResultTouchMetadataKey)
+		}
+		if selection.lcpPreserveCrossAccountPin {
+			meta[homeLCPPreserveCrossAccountPinMetadataKey] = true
+		} else {
+			delete(meta, homeLCPPreserveCrossAccountPinMetadataKey)
 		}
 		if selection.isLCPFork {
 			meta[cliproxyexecutor.IsForkMetadataKey] = true

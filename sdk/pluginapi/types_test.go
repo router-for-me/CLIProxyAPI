@@ -31,6 +31,7 @@ var _ RequestLifecyclePlugin = (*compileTimePlugin)(nil)
 var _ ResponseInterceptor = (*compileTimePlugin)(nil)
 var _ StreamChunkInterceptor = (*compileTimePlugin)(nil)
 var _ WebSocketResponseObserver = (*compileTimePlugin)(nil)
+var _ CompactionProvider = (*compileTimePlugin)(nil)
 var _ ThinkingApplier = (*compileTimePlugin)(nil)
 var _ UsagePlugin = (*compileTimePlugin)(nil)
 var _ CommandLinePlugin = (*compileTimePlugin)(nil)
@@ -603,6 +604,129 @@ func TestSchedulerPickResponseUnmarshalJSONOverwritesExistingFields(t *testing.T
 	}
 }
 
+func TestSchedulerPickResponseRejectDetailsJSON(t *testing.T) {
+	const wantBody = `{"error":{"code":"usage_limit_reached","type":"usage_limit_reached","message":"Plan quota exhausted","resets_at":1893456000,"resets_in_seconds":3600}}`
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "snake_case",
+			payload: `{
+				"handled": true,
+				"reject": true,
+				"reject_code": "usage_limit_reached",
+				"reject_reason": "Plan quota exhausted",
+				"reject_http_status": 429,
+				"reject_retry_after_seconds": 3600,
+				"reject_body": { "error": { "code": "usage_limit_reached", "type": "usage_limit_reached", "message": "Plan quota exhausted", "resets_at": 1893456000, "resets_in_seconds": 3600 } }
+			}`,
+		},
+		{
+			name: "pascal_case",
+			payload: `{
+				"Handled": true,
+				"Reject": true,
+				"RejectCode": "usage_limit_reached",
+				"RejectReason": "Plan quota exhausted",
+				"RejectHTTPStatus": 429,
+				"RejectRetryAfterSeconds": 3600,
+				"RejectBody": { "error": { "code": "usage_limit_reached", "type": "usage_limit_reached", "message": "Plan quota exhausted", "resets_at": 1893456000, "resets_in_seconds": 3600 } }
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp SchedulerPickResponse
+			if errUnmarshal := json.Unmarshal([]byte(tc.payload), &resp); errUnmarshal != nil {
+				t.Fatalf("json.Unmarshal() error = %v", errUnmarshal)
+			}
+			if !resp.Handled || !resp.Reject {
+				t.Fatalf("Handled/Reject = (%v, %v), want (true, true)", resp.Handled, resp.Reject)
+			}
+			if resp.RejectHTTPStatus != http.StatusTooManyRequests {
+				t.Fatalf("RejectHTTPStatus = %d, want 429", resp.RejectHTTPStatus)
+			}
+			if resp.RejectRetryAfterSeconds != 3600 {
+				t.Fatalf("RejectRetryAfterSeconds = %d, want 3600", resp.RejectRetryAfterSeconds)
+			}
+			if string(resp.RejectBody) != wantBody {
+				t.Fatalf("RejectBody = %s, want %s", string(resp.RejectBody), wantBody)
+			}
+
+			// Round-trip via json.Marshal -> json.Unmarshal preserves all fields.
+			raw, errMarshal := json.Marshal(resp)
+			if errMarshal != nil {
+				t.Fatalf("json.Marshal() error = %v", errMarshal)
+			}
+			var roundTripped SchedulerPickResponse
+			if errRoundTrip := json.Unmarshal(raw, &roundTripped); errRoundTrip != nil {
+				t.Fatalf("round-trip json.Unmarshal() error = %v", errRoundTrip)
+			}
+			if roundTripped.RejectHTTPStatus != 429 || roundTripped.RejectRetryAfterSeconds != 3600 || string(roundTripped.RejectBody) != wantBody {
+				t.Fatalf("round-tripped = %#v", roundTripped)
+			}
+		})
+	}
+
+	// Round-trip when RejectBody is nil (marshals as null) must succeed.
+	nilBodyRaw, errMarshal := json.Marshal(SchedulerPickResponse{Handled: true, AuthID: "auth-1"})
+	if errMarshal != nil {
+		t.Fatalf("json.Marshal(nil RejectBody) error = %v", errMarshal)
+	}
+	var nilBodyResp SchedulerPickResponse
+	if errUnmarshal := json.Unmarshal(nilBodyRaw, &nilBodyResp); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(nil RejectBody) error = %v", errUnmarshal)
+	}
+	if nilBodyResp.RejectBody != nil {
+		t.Fatalf("RejectBody = %s, want nil", string(nilBodyResp.RejectBody))
+	}
+
+	// Overwriting with explicit zero/null clears existing values; omitting preserves them.
+	existing := SchedulerPickResponse{
+		RejectHTTPStatus:        http.StatusTooManyRequests,
+		RejectRetryAfterSeconds: 60,
+		RejectBody:              json.RawMessage(`{"error":{"type":"old"}}`),
+	}
+	if errUnmarshal := json.Unmarshal([]byte(`{"reject":true}`), &existing); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(omitted) error = %v", errUnmarshal)
+	}
+	if existing.RejectHTTPStatus != 429 || existing.RejectRetryAfterSeconds != 60 || len(existing.RejectBody) == 0 {
+		t.Fatalf("omitted fields were not preserved: %#v", existing)
+	}
+	if errUnmarshal := json.Unmarshal([]byte(`{"reject_http_status":0,"reject_retry_after_seconds":0,"reject_body":null}`), &existing); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(clear) error = %v", errUnmarshal)
+	}
+	if existing.RejectHTTPStatus != 0 || existing.RejectRetryAfterSeconds != 0 || existing.RejectBody != nil {
+		t.Fatalf("cleared fields = %#v, want zero/nil", existing)
+	}
+
+	// Non-object reject_body payloads are dropped without invalidating the scheduling decision.
+	for _, payload := range []string{
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":"plain-string"}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":[1,2,3]}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":123}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_body":true}`,
+	} {
+		resp := SchedulerPickResponse{RejectBody: json.RawMessage(`{"error":{"type":"stale"}}`)}
+		if errUnmarshal := json.Unmarshal([]byte(payload), &resp); errUnmarshal != nil {
+			t.Fatalf("json.Unmarshal(%s) error = %v, want nil", payload, errUnmarshal)
+		}
+		if !resp.Handled || !resp.Reject || resp.RejectHTTPStatus != http.StatusTooManyRequests || resp.RejectBody != nil {
+			t.Fatalf("json.Unmarshal(%s) = %#v, want Handled=true Reject=true Status=429 Body=nil", payload, resp)
+		}
+	}
+
+	// Irrelevant non-object reject_body on a normal auth selection must not break picking.
+	var selectedResp SchedulerPickResponse
+	if errUnmarshal := json.Unmarshal([]byte(`{"handled":true,"auth_id":"auth-1","reject_body":[]}`), &selectedResp); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(auth pick with invalid reject_body) error = %v", errUnmarshal)
+	}
+	if !selectedResp.Handled || selectedResp.Reject || selectedResp.AuthID != "auth-1" || selectedResp.RejectBody != nil {
+		t.Fatalf("selectedResp = %#v, want Handled=true AuthID=auth-1 RejectBody=nil", selectedResp)
+	}
+}
+
 func TestModelRouteTypesExposeRoutingFields(t *testing.T) {
 	request := ModelRouteRequest{
 		Plugin:         Metadata{Name: "router-plugin"},
@@ -784,6 +908,66 @@ func (compileTimePlugin) FetchQuota(context.Context, QuotaFetchRequest) (QuotaFe
 
 func (compileTimePlugin) ResetQuota(context.Context, QuotaResetRequest) (QuotaResetResponse, error) {
 	return QuotaResetResponse{}, nil
+}
+
+func (compileTimePlugin) Compact(context.Context, CompactionRequest) (CompactionResponse, error) {
+	return CompactionResponse{}, nil
+}
+
+func (compileTimePlugin) SealCompaction(context.Context, CompactionSealRequest) (CompactionSealResponse, error) {
+	return CompactionSealResponse{}, nil
+}
+
+func (compileTimePlugin) ExpandCompaction(context.Context, CompactionExpandRequest) (CompactionExpandResponse, error) {
+	return CompactionExpandResponse{}, nil
+}
+
+func TestCompactionAndModelRouteAltTypesJSONRoundTrip(t *testing.T) {
+	routeReq := ModelRouteRequest{
+		SourceFormat:   "openai-response",
+		RequestedModel: "claude-sonnet-5",
+		Alt:            "responses/compact",
+	}
+	rawRoute, errRoute := json.Marshal(routeReq)
+	if errRoute != nil {
+		t.Fatalf("Marshal(ModelRouteRequest) error = %v", errRoute)
+	}
+	var decodedRoute ModelRouteRequest
+	if errUnmarshal := json.Unmarshal(rawRoute, &decodedRoute); errUnmarshal != nil {
+		t.Fatalf("Unmarshal(ModelRouteRequest) error = %v", errUnmarshal)
+	}
+	if decodedRoute.Alt != "responses/compact" {
+		t.Fatalf("decodedRoute.Alt = %q, want responses/compact", decodedRoute.Alt)
+	}
+
+	compactResp := CompactionResponse{
+		Handled:          true,
+		SummaryPrompt:    "Custom summary prompt",
+		SummaryBody:      []byte(`{"model":"claude-sonnet-5","input":[]}`),
+		Summary:          "Concise state summary",
+		EncryptedContent: "plugin-v1:capsule",
+		ItemID:           "cmp_plugin_1",
+		ResponseID:       "resp_plugin_1",
+		Usage: &CompactionUsage{
+			InputTokens:     100,
+			OutputTokens:    40,
+			TotalTokens:     140,
+			CachedTokens:    20,
+			ReasoningTokens: 5,
+		},
+		Headers: http.Header{"X-Compaction": []string{"plugin"}},
+	}
+	rawCompact, errCompact := json.Marshal(compactResp)
+	if errCompact != nil {
+		t.Fatalf("Marshal(CompactionResponse) error = %v", errCompact)
+	}
+	var decodedCompact CompactionResponse
+	if errUnmarshal := json.Unmarshal(rawCompact, &decodedCompact); errUnmarshal != nil {
+		t.Fatalf("Unmarshal(CompactionResponse) error = %v", errUnmarshal)
+	}
+	if !decodedCompact.Handled || decodedCompact.EncryptedContent != "plugin-v1:capsule" || decodedCompact.ItemID != "cmp_plugin_1" || decodedCompact.Usage == nil || decodedCompact.Usage.TotalTokens != 140 {
+		t.Fatalf("decodedCompact = %#v", decodedCompact)
+	}
 }
 
 func TestHostAffinityLookupTypes(t *testing.T) {
@@ -1284,5 +1468,95 @@ func TestResponseInterceptRequestKindFieldOrderAndJSON(t *testing.T) {
 	}
 	if decoded.Kind != ResponseInterceptKindModelList || decoded.RequestID != "req-1" {
 		t.Fatalf("decoded = %+v, want Kind=%q RequestID=%q", decoded, ResponseInterceptKindModelList, "req-1")
+	}
+}
+
+func TestUsageMeasurementJSONRoundTripAndExplicitZero(t *testing.T) {
+	credit := 0.01
+	zero := 0.0
+	resp := ExecutorResponse{
+		Payload: []byte(`{"id":"resp-1"}`),
+		UsageMeasurements: []UsageMeasurement{
+			{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+			{Name: "workbuddy.zero_check", Value: &zero},
+		},
+	}
+
+	raw, errMarshal := json.Marshal(resp)
+	if errMarshal != nil {
+		t.Fatalf("marshal ExecutorResponse: %v", errMarshal)
+	}
+	if !strings.Contains(string(raw), `"usage_measurements":[{"name":"workbuddy.credits","value":0.01,"unit":"credits"},{"name":"workbuddy.zero_check","value":0}]`) {
+		t.Fatalf("marshaled ExecutorResponse = %s, want fractional and explicit zero measurements", raw)
+	}
+
+	var decoded ExecutorResponse
+	if errUnmarshal := json.Unmarshal(raw, &decoded); errUnmarshal != nil {
+		t.Fatalf("unmarshal ExecutorResponse: %v", errUnmarshal)
+	}
+	if len(decoded.UsageMeasurements) != 2 {
+		t.Fatalf("decoded.UsageMeasurements len = %d, want 2", len(decoded.UsageMeasurements))
+	}
+	if decoded.UsageMeasurements[0].Value == nil || *decoded.UsageMeasurements[0].Value != 0.01 || decoded.UsageMeasurements[0].Unit != "credits" {
+		t.Fatalf("measurement[0] = %+v, want value=0.01 unit=credits", decoded.UsageMeasurements[0])
+	}
+	if decoded.UsageMeasurements[1].Value == nil || *decoded.UsageMeasurements[1].Value != 0 {
+		t.Fatalf("measurement[1] = %+v, want explicit non-nil zero", decoded.UsageMeasurements[1])
+	}
+
+	// Compile-time and runtime comparability checks for public UsageDetail.
+	comparableUsageDetailMap := map[UsageDetail]struct{}{
+		{InputTokens: 12}: {},
+	}
+	if _, ok := comparableUsageDetailMap[UsageDetail{InputTokens: 12}]; !ok {
+		t.Fatal("UsageDetail map lookup failed")
+	}
+	if (UsageDetail{InputTokens: 12}) != (UsageDetail{InputTokens: 12}) {
+		t.Fatal("UsageDetail equality comparison failed")
+	}
+
+	emptyDetailRaw, errMarshalEmpty := json.Marshal(UsageDetail{InputTokens: 12})
+	if errMarshalEmpty != nil {
+		t.Fatalf("marshal empty UsageDetail: %v", errMarshalEmpty)
+	}
+	if strings.Contains(string(emptyDetailRaw), "measurements") {
+		t.Fatalf("empty UsageDetail JSON = %s, want measurements omitted", emptyDetailRaw)
+	}
+
+	detailWithMeasurements := UsageDetail{
+		InputTokens: 12,
+		Measurements: UsageMeasurementsPtr([]UsageMeasurement{
+			{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+			{Name: "workbuddy.zero_check", Value: &zero},
+		}),
+	}
+	detailRaw, errMarshalDetail := json.Marshal(detailWithMeasurements)
+	if errMarshalDetail != nil {
+		t.Fatalf("marshal UsageDetail with measurements: %v", errMarshalDetail)
+	}
+	if !strings.Contains(string(detailRaw), `"measurements":[{"name":"workbuddy.credits","value":0.01,"unit":"credits"},{"name":"workbuddy.zero_check","value":0}]`) {
+		t.Fatalf("marshaled UsageDetail = %s, want measurements JSON array", detailRaw)
+	}
+	var decodedDetail UsageDetail
+	if errUnmarshalDetail := json.Unmarshal(detailRaw, &decodedDetail); errUnmarshalDetail != nil {
+		t.Fatalf("unmarshal UsageDetail: %v", errUnmarshalDetail)
+	}
+	decodedSlice := decodedDetail.MeasurementSlice()
+	if len(decodedSlice) != 2 || decodedSlice[0].Value == nil || *decodedSlice[0].Value != 0.01 || decodedSlice[1].Value == nil || *decodedSlice[1].Value != 0 {
+		t.Fatalf("decoded UsageDetail measurements = %+v", decodedSlice)
+	}
+
+	chunkRaw, errMarshalChunk := json.Marshal(ExecutorStreamChunk{
+		UsageMeasurements: []UsageMeasurement{{Name: "workbuddy.credits", Value: &credit, Unit: "credits"}},
+	})
+	if errMarshalChunk != nil {
+		t.Fatalf("marshal ExecutorStreamChunk: %v", errMarshalChunk)
+	}
+	var decodedChunk ExecutorStreamChunk
+	if errUnmarshalChunk := json.Unmarshal(chunkRaw, &decodedChunk); errUnmarshalChunk != nil {
+		t.Fatalf("unmarshal ExecutorStreamChunk: %v", errUnmarshalChunk)
+	}
+	if len(decodedChunk.UsageMeasurements) != 1 || decodedChunk.UsageMeasurements[0].Value == nil || *decodedChunk.UsageMeasurements[0].Value != 0.01 {
+		t.Fatalf("decodedChunk.UsageMeasurements = %+v, want workbuddy.credits=0.01", decodedChunk.UsageMeasurements)
 	}
 }

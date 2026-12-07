@@ -2,11 +2,15 @@ package handlers
 
 import (
 	"bytes"
+	stdctx "context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"net/url"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -17,6 +21,9 @@ import (
 	"golang.org/x/net/context"
 )
 
+// WebsocketCallerScopeKey holds the frontend-authenticated scope of a WebSocket turn.
+const WebsocketCallerScopeKey = "cliproxy.websocket_caller_scope"
+
 // ExecuteStreamWithAuthManager executes a streaming request via the core auth manager.
 // This path is the only supported execution route.
 // The returned http.Header carries upstream response headers captured before streaming begins.
@@ -24,11 +31,69 @@ func (h *BaseAPIHandler) ExecuteStreamWithAuthManager(ctx context.Context, handl
 	return h.executeStreamWithAuthManager(ctx, handlerType, modelName, rawJSON, alt, false)
 }
 
-// HasAlternativeExecutionTarget reports whether an alternative credential other
-// than excludedAuthID can serve a replayed request for modelName.
-func (h *BaseAPIHandler) HasAlternativeExecutionTarget(ctx context.Context, handlerType, modelName string, rawJSON []byte, excludedAuthID string) bool {
+// ExecutionPoolTarget holds the resolved execution route and candidate
+// eligibility inputs so concurrent handlers can inspect pool availability
+// against the exact execution target without re-reading gin.Context.
+type ExecutionPoolTarget struct {
+	Ctx       context.Context
+	Providers []string
+	Model     string
+	Options   coreexecutor.Options
+}
+
+type executionPoolTargetCallbackContextKey struct{}
+
+// WithExecutionPoolTargetCallback registers a callback invoked once stream
+// execution has completed model routing and before-auth request interception,
+// immediately before calling AuthManager.ExecuteStream.
+func WithExecutionPoolTargetCallback(ctx context.Context, cb func(ExecutionPoolTarget)) context.Context {
+	if ctx == nil || cb == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, executionPoolTargetCallbackContextKey{}, cb)
+}
+
+func notifyExecutionPoolTarget(ctx context.Context, target ExecutionPoolTarget) {
+	if ctx == nil {
+		return
+	}
+	if cb, _ := ctx.Value(executionPoolTargetCallbackContextKey{}).(func(ExecutionPoolTarget)); cb != nil {
+		cb(target)
+	}
+}
+
+func cloneExecutionPoolOptions(opts coreexecutor.Options) coreexecutor.Options {
+	cloned := opts
+	cloned.Headers = cloneHeader(opts.Headers)
+	if opts.Query != nil {
+		queryCopy := make(url.Values, len(opts.Query))
+		for k, vals := range opts.Query {
+			queryCopy[k] = append([]string(nil), vals...)
+		}
+		cloned.Query = queryCopy
+	}
+	if opts.Metadata != nil {
+		metaCopy := maps.Clone(opts.Metadata)
+		delete(metaCopy, coreexecutor.PinnedAuthMetadataKey)
+		delete(metaCopy, coreexecutor.ExcludedAuthIDsMetadataKey)
+		delete(metaCopy, coreexecutor.ExecutionSessionMetadataKey)
+		delete(metaCopy, coreexecutor.SelectedAuthCallbackMetadataKey)
+		delete(metaCopy, coreexecutor.FinalizedResponseFormatCallbackMetadataKey)
+		cloned.Metadata = metaCopy
+	}
+	cloned.RequestBeforeAuthInterceptor = nil
+	cloned.RequestAfterAuthInterceptor = nil
+	cloned.WebSocketResponseObserver = nil
+	cloned.CompactionHooks = nil
+	return cloned
+}
+
+// ResolveExecutionPoolTarget resolves the execution providers, normalized model,
+// and candidate-eligibility options for modelName using the same route logic as
+// stream execution.
+func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handlerType, modelName string, rawJSON []byte) (ExecutionPoolTarget, bool) {
 	if h == nil || h.AuthManager == nil {
-		return false
+		return ExecutionPoolTarget{}, false
 	}
 	originalRequestedModel := modelName
 	execOptions := modelExecutionOptions{
@@ -36,14 +101,14 @@ func (h *BaseAPIHandler) HasAlternativeExecutionTarget(ctx context.Context, hand
 	}
 	routeDecision, preparedRoute := preparedModelRouteFromContext(ctx, "")
 	if !preparedRoute {
-		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, execOptions)
+		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, "", execOptions)
 	}
 	if routeDecision.ExecutorPluginID != "" {
-		return false
+		return ExecutionPoolTarget{}, false
 	}
-	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions)
+	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions, ctx)
 	if errMsg != nil {
-		return false
+		return ExecutionPoolTarget{}, false
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(handlerType, providers)
 	reqMeta := requestExecutionMetadata(ctx)
@@ -72,7 +137,22 @@ func (h *BaseAPIHandler) HasAlternativeExecutionTarget(ctx context.Context, hand
 		Metadata:        reqMeta,
 	}
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, rawJSON, opts.Metadata)
-	return h.AuthManager.HasAlternativeTargetForModel(ctx, providers, normalizedModel, opts, excludedAuthID)
+	return ExecutionPoolTarget{
+		Ctx:       ctx,
+		Providers: providers,
+		Model:     normalizedModel,
+		Options:   opts,
+	}, true
+}
+
+// HasAlternativeExecutionTarget reports whether an alternative credential other
+// than excludedAuthID can serve a replayed request for modelName.
+func (h *BaseAPIHandler) HasAlternativeExecutionTarget(ctx context.Context, handlerType, modelName string, rawJSON []byte, excludedAuthID string) bool {
+	target, ok := h.ResolveExecutionPoolTarget(ctx, handlerType, modelName, rawJSON)
+	if !ok {
+		return false
+	}
+	return h.AuthManager.HasAlternativeTargetForModel(target.Ctx, target.Providers, target.Model, target.Options, excludedAuthID)
 }
 
 // ExecuteImageStreamWithAuthManager executes a streaming OpenAI-compatible image endpoint request.
@@ -99,6 +179,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, true))
+	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, true, execOptions)
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
@@ -137,8 +218,13 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		streamResult, errStream = host.ExecutePluginExecutorStream(execCtx, executorPluginID, req, opts)
 	}
 	if errStream != nil {
+		finalMeasurements := measurementCollector.Finalize()
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
-			reporter.PublishFailure(execCtx, errStream)
+			if len(finalMeasurements) > 0 {
+				reporter.PublishFailureWithDetail(execCtx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(finalMeasurements)}, errStream)
+			} else {
+				reporter.PublishFailure(execCtx, errStream)
+			}
 		}
 		errMsg := executionErrorMessage(errStream)
 		lifecycle.completeError(execCtx, errMsg)
@@ -148,9 +234,14 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		return nil, nil, errChan
 	}
 	if streamResult == nil {
+		finalMeasurements := measurementCollector.Finalize()
 		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("plugin executor returned nil stream")}
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
-			reporter.PublishFailure(execCtx, errMsg.Error)
+			if len(finalMeasurements) > 0 {
+				reporter.PublishFailureWithDetail(execCtx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(finalMeasurements)}, errMsg.Error)
+			} else {
+				reporter.PublishFailure(execCtx, errMsg.Error)
+			}
 		}
 		lifecycle.completeError(execCtx, errMsg)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
@@ -215,15 +306,28 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	if responseProtocol == "openai-response" {
 		responseSSEValidator = &sseJSONValidationState{}
 	}
+	stopDeliverySupport := coreusage.SupportStreamDelivery(execCtx)
 	go func() {
 		completionOutcome := pluginapi.RequestCompletionSucceeded
 		completionStatus := http.StatusOK
 		var completionErr error
 		var streamUsage helps.StreamUsageBuffer
+		var terminalDelivered bool
+		var terminalBuf []byte
 		defer func() {
+			defer stopDeliverySupport()
 			completionOutcome, completionStatus, completionErr = streamDeliveryCompletion(ctx, completionOutcome, completionStatus, completionErr)
+			if terminalDelivered && errors.Is(completionErr, context.Canceled) {
+				completionOutcome = pluginapi.RequestCompletionSucceeded
+				completionStatus = http.StatusOK
+				completionErr = nil
+			}
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
+			finalMeasurements := measurementCollector.Finalize()
 			if reporter != nil && !nestedTracker.hasNestedExecution() {
+				if len(finalMeasurements) > 0 {
+					streamUsage.ObserveMeasurements(finalMeasurements)
+				}
 				if completionOutcome != pluginapi.RequestCompletionSucceeded && completionErr != nil {
 					if !streamUsage.PublishFailure(execCtx, reporter, completionErr) {
 						reporter.PublishFailure(execCtx, completionErr)
@@ -330,10 +434,19 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 					continue
 				}
 			}
+			chunkIsTerminal := !terminalDelivered && helps.ObservePluginExecutorTerminalChunk(payload, &terminalBuf)
+			var historyPayload []byte
+			if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
+				historyPayload = cloneBytes(payload)
+			}
 			select {
 			case dataChan <- payload:
-				if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
-					historyChunks = appendStreamInterceptorHistory(historyChunks, payload)
+				if chunkIsTerminal {
+					terminalDelivered = true
+					terminalBuf = nil
+				}
+				if len(historyPayload) > 0 {
+					historyChunks = appendStreamInterceptorHistory(historyChunks, historyPayload)
 				}
 			case <-done:
 				completionOutcome = pluginapi.RequestCompletionCanceled
@@ -361,7 +474,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		var preparedRoute bool
 		routeDecision, preparedRoute = preparedModelRouteFromContext(ctx, execOptions.SkipRouterPluginID)
 		if !preparedRoute {
-			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, execOptions)
+			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, alt, execOptions)
 		}
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
@@ -374,7 +487,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if routeDecision.ExecutorPluginID != "" {
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
-	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
+	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
 	if errMsg != nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
@@ -418,7 +531,16 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		RequestBeforeAuthInterceptor: h.requestBeforeAuthInterceptor(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		RequestAfterAuthInterceptor:  h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		WebSocketResponseObserver:    h.webSocketResponseObserver(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
+		CompactionHooks:              h.compactionHooks(lifecycle.requestID(), originalRequestedModel, execOptions.SkipInterceptorPluginID),
 		ProxyURL:                     execOptions.ProxyURL,
+	}
+	if coreexecutor.DownstreamWebsocket(ctx) && execOptions.CallerScope == "" {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil {
+			value, _ := ginCtx.Get(WebsocketCallerScopeKey)
+			if scope, captured := value.(string); captured {
+				opts.WebsocketCallerScope = &scope
+			}
+		}
 	}
 	opts.Metadata = reqMeta
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
@@ -448,6 +570,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
 	ctx = coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
+	notifyExecutionPoolTarget(ctx, ExecutionPoolTarget{
+		Ctx:       stdctx.WithoutCancel(ctx),
+		Providers: append([]string(nil), providers...),
+		Model:     normalizedModel,
+		Options:   cloneExecutionPoolOptions(opts),
+	})
 	streamResult, err := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
@@ -618,7 +746,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	bootstrapEligible := func(err error) bool {
 		if coreauth.IsContinuityTerminatedError(err) ||
 			coreauth.IsRequestStopError(err) ||
-			coreauth.IsTOSViolationError(err) {
+			coreauth.IsTOSViolationError(err) ||
+			coreauth.IsTerminalAuthError(err) ||
+			coreauth.IsStreamTruncatedError(err) ||
+			coreauth.IsAntigravityTOSPoolPauseError(err) ||
+			coreauth.IsUnclassifiedUnauthorizedError(err) {
 			return false
 		}
 		if coreauth.IsAntigravityValidationRequiredError(err) && !coreauth.IsRequestScopedContinueError(err) {
