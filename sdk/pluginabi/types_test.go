@@ -34,9 +34,9 @@ func TestMethodNamesAreStable(t *testing.T) {
 	}
 	if SchemaVersionSessionBindingAdvisor != 14 {
 		t.Fatalf("SchemaVersionSessionBindingAdvisor = %d, want 14", SchemaVersionSessionBindingAdvisor)
-		if SchemaVersionDataPlaneAPI != 15 {
-			t.Fatalf("SchemaVersionDataPlaneAPI = %d, want 15", SchemaVersionDataPlaneAPI)
-		}
+	}
+	if SchemaVersionDataPlaneAPI != 15 {
+		t.Fatalf("SchemaVersionDataPlaneAPI = %d, want 15", SchemaVersionDataPlaneAPI)
 	}
 	if SchemaVersionCompaction != 12 {
 		t.Fatalf("SchemaVersionCompaction = %d, want 12", SchemaVersionCompaction)
