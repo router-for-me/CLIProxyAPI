@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -335,7 +336,13 @@ func (s *Server) maxRequestBodyBytesMiddleware() gin.HandlerFunc {
 	}
 }
 
+const (
+	homeReconnectTimeout = 30 * time.Second
+	homeReconnectSlots   = 256
+)
+
 func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
+	waiting := make(chan struct{}, homeReconnectSlots)
 	return func(c *gin.Context) {
 		cfg := s.getConfig()
 		if s == nil || cfg == nil || !cfg.Home.Enabled {
@@ -349,14 +356,58 @@ func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
 				return
 			}
 		}
-		client := home.Current()
-		if client == nil || !client.HeartbeatOK() {
+		if !home.Current().HeartbeatOK() && !waitForHomeReconnect(c, waiting) {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 			return
 		}
 		c.Next()
 	}
+}
+
+func waitForHomeReconnect(c *gin.Context, waiting chan struct{}) bool {
+	if c.Request == nil {
+		return false
+	}
+	requestCtx := c.Request.Context()
+	published, stopped := home.ReconnectSignals()
+	if home.Current().HeartbeatOK() {
+		return requestCtx.Err() == nil
+	}
+	if published == nil {
+		return false
+	}
+	select {
+	case <-stopped:
+		return false
+	default:
+	}
+	select {
+	case waiting <- struct{}{}:
+		defer func() { <-waiting }()
+	default:
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(requestCtx, homeReconnectTimeout)
+	defer cancel()
+	for ctx.Err() == nil {
+		if home.Current().HeartbeatOK() {
+			return ctx.Err() == nil && requestCtx.Err() == nil
+		}
+		// Leave the body unread so large requests need no buffering here.
+		// An HTTP/1 peer close may not free its slot before the bound or reconnect.
+		// A fully uploaded request can resume before Go notices the peer closed.
+		select {
+		case <-ctx.Done():
+			return false
+		case <-stopped:
+			return false
+		case <-published:
+			published, _ = home.ReconnectSignals()
+		}
+	}
+	return false
 }
 
 func (s *Server) exampleAPIKeySafeModeRequired(cfg *config.Config) bool {
