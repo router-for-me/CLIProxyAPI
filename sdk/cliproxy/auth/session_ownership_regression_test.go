@@ -589,3 +589,240 @@ func TestAntigravityRequestCredentialScopeSetAndMetadataBackfill(t *testing.T) {
 		assertRejected503(t, verify(t, anonymousBefore, anonymousAfter))
 	})
 }
+
+func TestHasAntigravityBoundRequestMaterialRejectsNonStrings(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "thoughtSignature_false", payload: `{"contents":[{"parts":[{"thoughtSignature":false}]}]}`},
+		{name: "thoughtSignature_true", payload: `{"contents":[{"parts":[{"thoughtSignature":true}]}]}`},
+		{name: "thought_signature_number", payload: `{"contents":[{"parts":[{"thought_signature":0}]}]}`},
+		{name: "signature_object", payload: `{"messages":[{"content":[{"signature":{}}]}]}`},
+		{name: "encrypted_content_array", payload: `{"input":[{"reasoning":{"encrypted_content":[]}}]}`},
+		{name: "continuationToken_number", payload: `{"request":{"continuationToken":0}}`},
+		{name: "continuation_token_bool", payload: `{"continuation_token":false}`},
+		{name: "signature_null", payload: `{"contents":[{"parts":[{"thoughtSignature":null}]}]}`},
+	}
+
+	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
+	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); err != nil {
+				t.Fatalf("non-string field unexpectedly blocked ordinary failover: %v", err)
+			}
+		})
+	}
+
+	mixedPayload := []byte(`{"contents":[{"parts":[{"thoughtSignature":false,"signature":"real-bound-sig"}]}]}`)
+	if !hasAntigravityBoundRequestMaterial(mixedPayload) {
+		t.Fatal("expected valid string signature beside non-string thoughtSignature to remain bound")
+	}
+}
+
+func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testing.T) {
+	boundCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "aicode_direct_thoughtSignature", payload: `{"aicode":{"thoughtSignature":"bound-aicode-sig"}}`},
+		{name: "aicode_nested_contents_sig", payload: `{"aicode":{"contents":[{"parts":[{"thoughtSignature":"bound-aicode-content-sig"}]}]}}`},
+		{name: "request_aicode_continuation", payload: `{"request":{"aicode":{"continuationToken":"aicode-cont-tok"}}}`},
+		{name: "toolCall_thoughtSignature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","thoughtSignature":"bound-toolcall-sig"}}]}]}`},
+		{name: "tool_call_thought_signature", payload: `{"contents":[{"role":"model","parts":[{"tool_call":{"thought_signature":"bound-tool-call-sig"}}]}]}`},
+		{name: "toolResponse_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","signature":"bound-toolresp-sig"}}]}]}`},
+		{name: "tool_response_extra_content_sig", payload: `{"contents":[{"role":"model","parts":[{"tool_response":{"extra_content":{"google":{"thought_signature":"bound-tool-resp-ec-sig"}}}}]}]}`},
+	}
+
+	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
+	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+
+	for _, tc := range boundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = false, want true", tc.payload)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
+				t.Fatalf("bound container did not block cross-account failover: %v", err)
+			}
+		})
+	}
+
+	unboundCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "aicode_ordinary_metadata", payload: `{"aicode":{"experience":"antigravity","enabledCredits":["GOOGLE_ONE_AI"],"files":[{"signature":"source-code"}]}}`},
+		{name: "toolCall_args_signature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"signature":"ordinary tool arg"}}}]}]}`},
+		{name: "toolResponse_response_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"signature":"ordinary tool output"}}}]}]}`},
+		{name: "toolCall_bypass_sentinel", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"thoughtSignature":"skip_thought_signature_validator"}}]}]}`},
+	}
+
+	for _, tc := range unboundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityOnResultMarksCrossAccountForNonEmptyCallerScope(t *testing.T) {
+	t.Run("marks cross-provider peer group in same callerScope without crossing tenants", func(t *testing.T) {
+		selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+		defer selector.Stop()
+
+		const (
+			callerA     = "caller-auth-key-a"
+			callerB     = "caller-auth-key-b"
+			modelClaude = "claude-sonnet-4-6"
+			modelAG     = "gemini-3-flash"
+		)
+		headers := http.Header{"X-Session-Id": {"scope-xa-cross-provider"}}
+		primaryID, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+		if primaryID == "" {
+			t.Fatal("expected non-empty bound primary session ID")
+		}
+
+		// Seed callerA's session across two providers (claude + antigravity).
+		keyAClaude := sessionAffinityCacheKey("claude", primaryID, modelClaude, callerA)
+		keyAAG := sessionAffinityCacheKey("antigravity", primaryID, modelAG, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyAClaude, false, []string{keyAClaude}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, keyAAG, false, []string{keyAAG}, nil, callerA)
+
+		// Seed identical session ID for callerB and unscoped "" to verify tenant isolation.
+		keyBClaude := sessionAffinityCacheKey("claude", primaryID, modelClaude, callerB)
+		keyUnscopedClaude := sessionAffinityCacheKey("claude", primaryID, modelClaude, "")
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyBClaude, false, []string{keyBClaude}, nil, callerB)
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyUnscopedClaude, false, []string{keyUnscopedClaude}, nil, "")
+
+		selector.OnResult(Result{
+			AuthID:   "ag-auth-2",
+			Provider: "antigravity",
+			Model:    modelAG,
+			Success:  true,
+			Options: cliproxyexecutor.Options{
+				Headers: headers,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey:          callerA,
+					cliproxyexecutor.CrossAccountFailoverMetadataKey: true,
+				},
+			},
+		})
+
+		if _, _, _, xaAClaude, ok := selector.cache.PeekWithBinding(keyAClaude); !ok || !xaAClaude {
+			t.Fatalf("callerA cross-provider peer = (xa=%v, ok=%v), want (true, true)", xaAClaude, ok)
+		}
+		if _, _, _, xaAAG, ok := selector.cache.PeekWithBinding(keyAAG); !ok || !xaAAG {
+			t.Fatalf("callerA antigravity binding = (xa=%v, ok=%v), want (true, true)", xaAAG, ok)
+		}
+		if _, _, _, xaB, ok := selector.cache.PeekWithBinding(keyBClaude); !ok || xaB {
+			t.Fatalf("callerB isolated binding = (xa=%v, ok=%v), want (false, true)", xaB, ok)
+		}
+		if _, _, _, xaUnscoped, ok := selector.cache.PeekWithBinding(keyUnscopedClaude); !ok || xaUnscoped {
+			t.Fatalf("unscoped isolated binding = (xa=%v, ok=%v), want (false, true)", xaUnscoped, ok)
+		}
+	})
+
+	t.Run("marks primary session peer when fallbackKey is touched in non-empty callerScope", func(t *testing.T) {
+		selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+		defer selector.Stop()
+
+		const (
+			callerA = "caller-auth-key-fallback"
+			callerB = "caller-auth-key-other"
+			model1  = "gemini-3-flash"
+			model2  = "claude-sonnet-4-6"
+		)
+		payload := []byte(`{"prompt_cache_key":"pck-scope-rot-2","conversation":"conv-scope-1"}`)
+		primaryID, fallbackID, _ := extractExplicitSessionIDsWithAliases(nil, payload, nil)
+		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+		if primaryID == "" || fallbackID == "" {
+			t.Fatalf("expected non-empty primary=%q and fallback=%q", primaryID, fallbackID)
+		}
+
+		// Model 1 has only the fallback conversation binding; Model 2 has primaryID bound independently.
+		fallbackKeyM1 := sessionAffinityCacheKey("antigravity", fallbackID, model1, callerA)
+		primaryKeyM2 := sessionAffinityCacheKey("antigravity", primaryID, model2, callerA)
+		otherCallerKey := sessionAffinityCacheKey("antigravity", primaryID, model2, callerB)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", fallbackID, fallbackKeyM1, false, []string{fallbackKeyM1}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, primaryKeyM2, false, []string{primaryKeyM2}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, otherCallerKey, false, []string{otherCallerKey}, nil, callerB)
+
+		selector.OnResult(Result{
+			AuthID:   "ag-auth-2",
+			Provider: "antigravity",
+			Model:    model1,
+			Success:  true,
+			Options: cliproxyexecutor.Options{
+				OriginalRequest: payload,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey:          callerA,
+					cliproxyexecutor.CrossAccountFailoverMetadataKey: true,
+				},
+			},
+		})
+
+		if _, _, _, xaPrimaryM2, ok := selector.cache.PeekWithBinding(primaryKeyM2); !ok || !xaPrimaryM2 {
+			t.Fatalf("callerA primary sibling binding = (xa=%v, ok=%v), want (true, true)", xaPrimaryM2, ok)
+		}
+		if _, _, _, xaOther, ok := selector.cache.PeekWithBinding(otherCallerKey); !ok || xaOther {
+			t.Fatalf("callerB isolated binding = (xa=%v, ok=%v), want (false, true)", xaOther, ok)
+		}
+	})
+
+	t.Run("preserves protected per-model rebind-never peer on different credential in non-empty callerScope", func(t *testing.T) {
+		const protectedModel = "claude-opus-4-6"
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback:       &RoundRobinSelector{},
+			RebindOnModels: []string{protectedModel},
+		})
+		defer selector.Stop()
+
+		const (
+			callerA = "caller-protected-scope"
+			modelAG = "gemini-3-flash"
+		)
+		headers := http.Header{"X-Session-Id": {"scope-xa-protected"}}
+		primaryID, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+
+		keyProtected := sessionAffinityCacheKey("claude", primaryID, protectedModel, callerA)
+		keyAG := sessionAffinityCacheKey("antigravity", primaryID, modelAG, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyProtected, false, []string{keyProtected}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, keyAG, false, []string{keyAG}, nil, callerA)
+
+		selector.OnResult(Result{
+			AuthID:   "ag-auth-2",
+			Provider: "antigravity",
+			Model:    modelAG,
+			Success:  true,
+			Options: cliproxyexecutor.Options{
+				Headers: headers,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey:          callerA,
+					cliproxyexecutor.CrossAccountFailoverMetadataKey: true,
+				},
+			},
+		})
+
+		if _, _, _, xaProtected, ok := selector.cache.PeekWithBinding(keyProtected); !ok || xaProtected {
+			t.Fatalf("protected per-model binding = (xa=%v, ok=%v), want (false, true)", xaProtected, ok)
+		}
+	})
+}

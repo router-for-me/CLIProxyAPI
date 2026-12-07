@@ -54,7 +54,7 @@ func RecordAntigravityCredentialSignature(scope, rawSignature string) {
 func RecordAntigravityCredentialSignatureContext(ctx context.Context, scope, rawSignature string) {
 	scope = strings.TrimSpace(scope)
 	sig := normalizeAntigravityOwnershipSignature(rawSignature)
-	if scope == "" || sig == "" || ctx == nil || ctx.Err() != nil {
+	if scope == "" || sig == "" {
 		return
 	}
 	sigHash := sha256.Sum256([]byte(sig))
@@ -79,7 +79,7 @@ func RecordAntigravityCredentialSignatureContext(ctx context.Context, scope, raw
 		})
 	}
 	antigravitySignatureOwnershipMu.Unlock()
-	if !homeMode || errClient != nil || client == nil {
+	if !homeMode || errClient != nil || client == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
 	publishAntigravitySignatureOwner(ctx, client, owners, sigHash, entry)
@@ -99,7 +99,7 @@ func readAntigravitySignatureOwner(ctx context.Context, client signatureKVClient
 
 func publishAntigravitySignatureOwner(ctx context.Context, client signatureKVClient, owners *BoundedLRU[[32]byte, *antigravitySignatureOwnerEntry], sigHash [32]byte, entry antigravitySignatureOwnerEntry) string {
 	remaining := entry.expiresAt.Sub(antigravitySignatureOwnershipNow()).Truncate(time.Millisecond)
-	if remaining <= 0 || ctx.Err() != nil {
+	if remaining <= 0 || ctx == nil || ctx.Err() != nil {
 		return ""
 	}
 	key := antigravitySignatureOwnerKVKey(hex.EncodeToString(sigHash[:]))

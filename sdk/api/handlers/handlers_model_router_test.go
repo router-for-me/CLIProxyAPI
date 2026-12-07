@@ -384,7 +384,7 @@ func TestApplyModelRouterSkipsHostsWithoutRouters(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 
-	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 	if got.ExecutorPluginID != "" {
 		t.Fatalf("applyModelRouter() = %#v, want no routing decision", got)
 	}
@@ -417,7 +417,7 @@ func TestApplyModelRouterSkipsHostWithoutDetector(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 
-	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 	if got.ExecutorPluginID != "" || got.Provider != "" {
 		t.Fatalf("applyModelRouter() = %#v, want no routing decision", got)
 	}
@@ -439,7 +439,7 @@ func TestApplyModelRouterRestoresQueryFromContext(t *testing.T) {
 	// execOptions.Query is intentionally empty; the inbound query must be recovered
 	// from the embedded gin context, mirroring plain HTTP requests.
 	ctx := contextWithQuery(url.Values{"session": []string{"abc"}})
-	handler.applyModelRouter(ctx, "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	handler.applyModelRouter(ctx, "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 
 	if gotQuery.Get("session") != "abc" {
 		t.Fatalf("route query = %#v, want session=abc recovered from gin context", gotQuery)

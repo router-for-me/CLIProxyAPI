@@ -416,7 +416,7 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 	if auth == nil {
 		return time.Time{}, false
 	}
-	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) {
 		return time.Time{}, false
 	}
 

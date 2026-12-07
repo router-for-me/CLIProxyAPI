@@ -1347,17 +1347,25 @@ func (c *SessionCache) MarkSessionCrossAccount(sessionIDs ...string) {
 	c.MarkSessionCrossAccountForAuth("", sessionIDs...)
 }
 
-// MarkSessionCrossAccountForAuth marks live binding groups indexed under any of
-// sessionIDs as having crossed distinct credentials while preserving protected
-// per-model bindings still pinned to a different credential.
+// MarkSessionCrossAccountForAuth marks live unscoped binding groups indexed
+// under any of sessionIDs as having crossed distinct credentials while
+// preserving protected per-model bindings still pinned to a different credential.
 func (c *SessionCache) MarkSessionCrossAccountForAuth(sourceAuthID string, sessionIDs ...string) {
+	c.MarkSessionCrossAccountForScopeAndAuth("", sourceAuthID, sessionIDs...)
+}
+
+// MarkSessionCrossAccountForScopeAndAuth marks live binding groups in
+// callerScope indexed under any of sessionIDs as having crossed distinct
+// credentials while preserving protected per-model bindings still pinned to a
+// different credential.
+func (c *SessionCache) MarkSessionCrossAccountForScopeAndAuth(callerScope, sourceAuthID string, sessionIDs ...string) {
 	if c == nil || len(sessionIDs) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	c.markSessionIDsCrossAccountForProviderLocked("", "", sourceAuthID, c.now(), sessionIDs...)
+	c.markSessionIDsCrossAccountForProviderLocked("", callerScope, sourceAuthID, c.now(), sessionIDs...)
 }
 
 func (c *SessionCache) replaceAliasGroupsLocked(authID string, expiresAt time.Time, aliases []string, binding sessionBinding, crossAccount bool, previousGroups ...sessionEntry) {
@@ -1852,6 +1860,41 @@ func (c *SessionCache) InvalidateAuthCount(authID string) int {
 	}
 	c.invalidationEpoch++
 	c.releasedAuths.record(authID, c.invalidationEpoch)
+	return removed
+}
+
+// InvalidateAuthUnprotectedCount removes session groups bound to authID except
+// those protected by shouldKeep. When shouldKeep is nil, it delegates to
+// InvalidateAuthCount so auth-level release protection is also recorded.
+func (c *SessionCache) InvalidateAuthUnprotectedCount(authID string, shouldKeep func(model string) bool) int {
+	if c == nil || authID == "" {
+		return 0
+	}
+	if shouldKeep == nil {
+		return c.InvalidateAuthCount(authID)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureInitializedLocked()
+	removed := 0
+	for _, group := range c.groups {
+		if group.authID != authID {
+			continue
+		}
+		keep := false
+		for _, alias := range group.aliases {
+			if model := sessionAffinityCacheKeyModel(alias); model != "" && shouldKeep(model) {
+				keep = true
+				break
+			}
+		}
+		if keep {
+			continue
+		}
+		c.recordReleasedGroupHistoryLocked(group)
+		c.removeAliasGroupLocked(group)
+		removed++
+	}
 	return removed
 }
 
