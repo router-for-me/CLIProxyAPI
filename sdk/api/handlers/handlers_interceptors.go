@@ -109,6 +109,46 @@ func webSocketResponseObserversEnabled(host PluginInterceptorHost) bool {
 	return true
 }
 
+type compactionProviderHost interface {
+	Compact(context.Context, pluginapi.CompactionRequest) (pluginapi.CompactionResponse, bool)
+	SealCompaction(context.Context, pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, bool)
+	ExpandCompaction(context.Context, pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, bool)
+}
+
+type compactionProviderSkipHost interface {
+	CompactExcept(context.Context, pluginapi.CompactionRequest, string) (pluginapi.CompactionResponse, bool)
+	SealCompactionExcept(context.Context, pluginapi.CompactionSealRequest, string) (pluginapi.CompactionSealResponse, bool)
+	ExpandCompactionExcept(context.Context, pluginapi.CompactionExpandRequest, string) (pluginapi.CompactionExpandResponse, bool)
+}
+
+type compactionProviderDetector interface {
+	HasCompactionProviders() bool
+}
+
+type compactionProviderSkipDetector interface {
+	HasCompactionProvidersExcept(string) bool
+}
+
+func compactionProvidersEnabled(host PluginInterceptorHost, skipPluginID string) bool {
+	if host == nil {
+		return false
+	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID != "" {
+		if _, okSkip := host.(compactionProviderSkipHost); !okSkip {
+			return false
+		}
+		if detector, ok := host.(compactionProviderSkipDetector); ok {
+			return detector.HasCompactionProvidersExcept(skipPluginID)
+		}
+	}
+	if detector, ok := host.(compactionProviderDetector); ok {
+		return detector.HasCompactionProviders()
+	}
+	_, ok := host.(compactionProviderHost)
+	return ok
+}
+
 type requestLifecycleTracker struct {
 	once         sync.Once
 	ctx          context.Context
@@ -634,6 +674,167 @@ func (h *BaseAPIHandler) webSocketResponseObserver(requestID, skipPluginID strin
 			return
 		}
 		observerHost.ObserveWebSocketResponseEvent(ctx, pluginEvent)
+	}
+}
+
+func (h *BaseAPIHandler) compactionHooks(requestID, requestedModel, skipPluginID string) *coreexecutor.CompactionHooks {
+	host := h.interceptorHost()
+	if !compactionProvidersEnabled(host, skipPluginID) {
+		return nil
+	}
+	providerHost, ok := host.(compactionProviderHost)
+	if !ok || providerHost == nil {
+		return nil
+	}
+	skipHost, _ := host.(compactionProviderSkipHost)
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID != "" && skipHost == nil {
+		return nil
+	}
+	return &coreexecutor.CompactionHooks{
+		Compact: func(ctx context.Context, req coreexecutor.CompactionHookRequest) coreexecutor.CompactionHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionRequest{
+				RequestID:            requestID,
+				TraceID:              logging.GetRequestID(ctx),
+				Provider:             req.Provider,
+				Model:                req.Model,
+				BaseModel:            req.BaseModel,
+				RequestedModel:       reqModel,
+				SourceFormat:         req.SourceFormat,
+				Alt:                  req.Alt,
+				Stream:               req.Stream,
+				Headers:              cloneHeader(req.Headers),
+				Body:                 cloneBytes(req.Body),
+				DefaultSummaryPrompt: req.DefaultSummaryPrompt,
+				CallerScope:          callerScopeFromMetadata(req.Metadata),
+				Metadata:             req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			callCtx, nestedTracker, candidateResult := withCompactionNestedExecutionTracking(hookCtx)
+			var (
+				resp pluginapi.CompactionResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.CompactExcept(callCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.Compact(callCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionHookResponse{}
+			}
+			out := coreexecutor.CompactionHookResponse{
+				Handled:          true,
+				SummaryPrompt:    resp.SummaryPrompt,
+				SummaryBody:      cloneBytes(resp.SummaryBody),
+				Summary:          resp.Summary,
+				EncryptedContent: resp.EncryptedContent,
+				ItemID:           resp.ItemID,
+				ResponseID:       resp.ResponseID,
+				Headers:          cloneHeader(resp.Headers),
+				Reject:           resp.Reject,
+				RejectStatusCode: resp.RejectStatusCode,
+				RejectMessage:    resp.RejectMessage,
+				NestedExecution:  candidateResult.nestedExecution(nestedTracker),
+			}
+			if resp.Usage != nil {
+				out.Usage = &coreexecutor.CompactionUsage{
+					InputTokens:     resp.Usage.InputTokens,
+					OutputTokens:    resp.Usage.OutputTokens,
+					TotalTokens:     resp.Usage.TotalTokens,
+					CachedTokens:    resp.Usage.CachedTokens,
+					ReasoningTokens: resp.Usage.ReasoningTokens,
+				}
+			}
+			return out
+		},
+		Seal: func(ctx context.Context, req coreexecutor.CompactionSealHookRequest) coreexecutor.CompactionSealHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionSealRequest{
+				RequestID:      requestID,
+				TraceID:        logging.GetRequestID(ctx),
+				Provider:       req.Provider,
+				Model:          req.Model,
+				BaseModel:      req.BaseModel,
+				RequestedModel: reqModel,
+				Summary:        req.Summary,
+				CallerScope:    callerScopeFromMetadata(req.Metadata),
+				Metadata:       req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			var (
+				resp pluginapi.CompactionSealResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.SealCompactionExcept(hookCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.SealCompaction(hookCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionSealHookResponse{}
+			}
+			return coreexecutor.CompactionSealHookResponse{
+				Handled:          true,
+				EncryptedContent: resp.EncryptedContent,
+				ItemID:           resp.ItemID,
+				ResponseID:       resp.ResponseID,
+			}
+		},
+		Expand: func(ctx context.Context, req coreexecutor.CompactionExpandHookRequest) coreexecutor.CompactionExpandHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionExpandRequest{
+				RequestID:        requestID,
+				TraceID:          logging.GetRequestID(ctx),
+				Provider:         req.Provider,
+				Model:            req.Model,
+				BaseModel:        req.BaseModel,
+				RequestedModel:   reqModel,
+				ItemID:           req.ItemID,
+				EncryptedContent: req.EncryptedContent,
+				RawItem:          cloneBytes(req.RawItem),
+				CallerScope:      callerScopeFromMetadata(req.Metadata),
+				Metadata:         req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			var (
+				resp pluginapi.CompactionExpandResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.ExpandCompactionExcept(hookCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.ExpandCompaction(hookCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionExpandHookResponse{}
+			}
+			var items [][]byte
+			if len(resp.ReplacementItems) > 0 {
+				items = make([][]byte, 0, len(resp.ReplacementItems))
+				for _, raw := range resp.ReplacementItems {
+					items = append(items, cloneBytes(raw))
+				}
+			}
+			return coreexecutor.CompactionExpandHookResponse{
+				Handled:          true,
+				Summary:          resp.Summary,
+				ReplacementItems: items,
+				Reject:           resp.Reject,
+				RejectStatusCode: resp.RejectStatusCode,
+				RejectMessage:    resp.RejectMessage,
+			}
+		},
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"unicode"
@@ -198,67 +197,31 @@ func FormatAntigravityRequestURL(base, path string, stream bool, alt string) str
 	return requestURL.String()
 }
 
-func antigravityHeaderQuotaProject(headers http.Header, name string) string {
-	if len(headers) == 0 {
-		return ""
+// AntigravityAICodeQuotaProject selects the credential-bound X-Goog-User-Project
+// value for v1alpha AICode requests from credential attributes, metadata (aligned
+// with ResolveAntigravityAICodeQuotaProject), or the resolved projectID fallback
+// in strict priority order, normalizing each raw candidate strictly and skipping
+// invalid or empty entries. Inbound client request headers are deliberately
+// excluded to prevent cross-account project injection.
+func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, projectID string) string {
+	if qp := cliproxyauth.ResolveAntigravityAICodeQuotaProject(auth); qp != "" {
+		return qp
 	}
-	for _, raw := range headers.Values(name) {
-		if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-			return qp
-		}
-	}
-	for key, values := range headers {
-		if !strings.EqualFold(key, name) {
-			continue
-		}
-		for _, raw := range values {
-			if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-				return qp
-			}
-		}
-	}
-	return ""
-}
-
-// AntigravityAICodeQuotaProject selects the X-Goog-User-Project value for
-// v1alpha AICode requests from credential attributes, metadata, inbound request
-// headers, or legacy project_id in priority order, normalizing each raw
-// candidate strictly and skipping invalid or empty entries.
-func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, reqHeaders http.Header, projectID string) string {
 	if auth != nil {
-		if auth.Attributes != nil {
-			if qp := antigravity.NormalizeQuotaProjectID(auth.Attributes["quota_project"]); qp != "" {
-				return qp
+		if trimmedParam := strings.TrimSpace(projectID); trimmedParam != "" {
+			if auth.Attributes != nil {
+				if raw := auth.Attributes["quota_project"]; strings.TrimSpace(raw) == trimmedParam {
+					return ""
+				}
 			}
-		}
-		if auth.Metadata != nil {
-			if raw, ok := auth.Metadata["quota_project"].(string); ok {
-				if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-					return qp
+			if auth.Metadata != nil {
+				for _, key := range []string{"quota_project", "project_id", "quotaProject", "projectId", "project"} {
+					if raw, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(raw) == trimmedParam {
+						return ""
+					}
 				}
 			}
 		}
-	}
-	if qp := antigravityHeaderQuotaProject(reqHeaders, "X-Goog-User-Project"); qp != "" {
-		return qp
-	}
-	sawInvalidMatchingParam := false
-	if auth != nil && auth.Metadata != nil {
-		for _, key := range []string{"project_id", "quotaProject", "projectId", "project"} {
-			raw, ok := auth.Metadata[key].(string)
-			if !ok {
-				continue
-			}
-			if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
-				return qp
-			}
-			if strings.TrimSpace(raw) != "" && strings.TrimSpace(raw) == strings.TrimSpace(projectID) {
-				sawInvalidMatchingParam = true
-			}
-		}
-	}
-	if sawInvalidMatchingParam {
-		return ""
 	}
 	return antigravity.NormalizeQuotaProjectID(projectID)
 }
