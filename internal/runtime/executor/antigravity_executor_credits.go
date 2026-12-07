@@ -1371,7 +1371,12 @@ func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
 				continue
 			}
 			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
-			if reason == "INSUFFICIENT_G1_CREDITS_BALANCE" || reason == "PREPAID_BALANCE_EXHAUSTED" {
+			switch reason {
+			case "INSUFFICIENT_G1_CREDITS_BALANCE",
+				"PREPAID_BALANCE_EXHAUSTED",
+				"PREPAID_BALANCE_EXCEEDED",
+				"INSUFFICIENT_CREDITS",
+				"CREDITS_EXHAUSTED":
 				return true
 			}
 		}
