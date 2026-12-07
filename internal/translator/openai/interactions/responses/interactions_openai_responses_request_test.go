@@ -951,3 +951,198 @@ func TestConvertOpenAIResponsesRequestDevinGeminiThoughtSignature(t *testing.T) 
 		t.Fatalf("prefixed signatures must stay dropped, input.2.type = %q. Output: %s", got, string(devinOut))
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_HoistsLeadingSystemAndDeveloperItems(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		wantSys   string
+		wantLen   int64
+		wantFirst string
+	}{
+		{
+			name: "typed system message",
+			payload: `{
+				"model": "devin/swe-2",
+				"input": [
+					{"type": "message", "role": "system", "content": "Be terse."},
+					{"type": "message", "role": "user", "content": "hi"}
+				]
+			}`,
+			wantSys:   "Be terse.",
+			wantLen:   1,
+			wantFirst: "hi",
+		},
+		{
+			name: "shorthand system message",
+			payload: `{
+				"model": "devin/swe-2",
+				"input": [
+					{"role": "system", "content": "Be terse."},
+					{"role": "user", "content": "hi"}
+				]
+			}`,
+			wantSys:   "Be terse.",
+			wantLen:   1,
+			wantFirst: "hi",
+		},
+		{
+			name: "shorthand developer message",
+			payload: `{
+				"model": "devin/swe-2",
+				"input": [
+					{"role": "developer", "content": "Follow rules."},
+					{"role": "user", "content": "hi"}
+				]
+			}`,
+			wantSys:   "Follow rules.",
+			wantLen:   1,
+			wantFirst: "hi",
+		},
+		{
+			name: "multi-part text system content",
+			payload: `{
+				"model": "devin/swe-2",
+				"input": [
+					{"type": "message", "role": "developer", "content": [
+						{"type": "input_text", "text": "Part one."},
+						{"type": "input_text", "text": "Part two."}
+					]},
+					{"type": "message", "role": "user", "content": "hi"}
+				]
+			}`,
+			wantSys:   "Part one.\nPart two.",
+			wantLen:   1,
+			wantFirst: "hi",
+		},
+		{
+			name: "single object system input",
+			payload: `{
+				"model": "devin/swe-2",
+				"input": {"role": "system", "content": "Only system."}
+			}`,
+			wantSys: "Only system.",
+			wantLen: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errConvert := ConvertOpenAIResponsesRequestToInteractions("devin/swe-2", []byte(tc.payload), false)
+			if errConvert != nil {
+				t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+			}
+			sys := ojson.GetBytesNoCopy(out, "system_instruction")
+			if !sys.Exists() || sys.String() != tc.wantSys {
+				t.Fatalf("system_instruction = %q (exists=%v), want %q. Output: %s", sys.String(), sys.Exists(), tc.wantSys, string(out))
+			}
+			if gotLen := ojson.GetBytesNoCopy(out, "input.#").Int(); gotLen != tc.wantLen {
+				t.Fatalf("input len = %d, want %d. Output: %s", gotLen, tc.wantLen, string(out))
+			}
+			if tc.wantLen > 0 {
+				if gotType := ojson.GetBytesNoCopy(out, "input.0.type").String(); gotType != "user_input" {
+					t.Fatalf("input.0.type = %q, want user_input. Output: %s", gotType, string(out))
+				}
+				if gotText := ojson.GetBytesNoCopy(out, "input.0.content.0.text").String(); gotText != tc.wantFirst {
+					t.Fatalf("input.0.content.0.text = %q, want %q. Output: %s", gotText, tc.wantFirst, string(out))
+				}
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToInteractions_MergesInstructionsAndLeadingSystemItems(t *testing.T) {
+	raw := []byte(`{
+		"model": "devin/swe-2",
+		"instructions": "Top instructions.",
+		"input": [
+			{"role": "system", "content": "Leading system."},
+			{"type": "message", "role": "developer", "content": "Leading developer."},
+			{"role": "user", "content": "hello"}
+		]
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("devin/swe-2", raw, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+	}
+	wantSys := "Top instructions.\n\nLeading system.\n\nLeading developer."
+	if got := ojson.GetBytesNoCopy(out, "system_instruction").String(); got != wantSys {
+		t.Fatalf("system_instruction = %q, want %q. Output: %s", got, wantSys, string(out))
+	}
+	if gotLen := ojson.GetBytesNoCopy(out, "input.#").Int(); gotLen != 1 {
+		t.Fatalf("input len = %d, want 1. Output: %s", gotLen, string(out))
+	}
+	if gotText := ojson.GetBytesNoCopy(out, "input.0.content.0.text").String(); gotText != "hello" {
+		t.Fatalf("input.0.content.0.text = %q, want hello. Output: %s", gotText, string(out))
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToInteractions_KeepsMidConversationDeveloperAndNormalizesShorthandAssistant(t *testing.T) {
+	raw := []byte(`{
+		"model": "devin/swe-2",
+		"input": [
+			{"role": "user", "content": "first"},
+			{"role": "developer", "content": "mid note"},
+			{"role": "assistant", "content": "reply"},
+			{"role": "user", "content": "second"}
+		]
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("devin/swe-2", raw, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+	}
+	if ojson.GetBytesNoCopy(out, "system_instruction").Exists() {
+		t.Fatalf("system_instruction must stay absent when no leading system/developer item exists. Output: %s", string(out))
+	}
+	if gotLen := ojson.GetBytesNoCopy(out, "input.#").Int(); gotLen != 4 {
+		t.Fatalf("input len = %d, want 4. Output: %s", gotLen, string(out))
+	}
+	wantTypes := []string{"user_input", "user_input", "model_output", "user_input"}
+	wantTexts := []string{"first", "mid note", "reply", "second"}
+	for i := range wantTypes {
+		idx := string(rune('0' + i))
+		if gotType := ojson.GetBytesNoCopy(out, "input."+idx+".type").String(); gotType != wantTypes[i] {
+			t.Fatalf("input.%d.type = %q, want %q. Output: %s", i, gotType, wantTypes[i], string(out))
+		}
+		if gotText := ojson.GetBytesNoCopy(out, "input."+idx+".content.0.text").String(); gotText != wantTexts[i] {
+			t.Fatalf("input.%d.content.0.text = %q, want %q. Output: %s", i, gotText, wantTexts[i], string(out))
+		}
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToInteractions_PreservesForwardableAttachmentsFromLeadingDeveloperItem(t *testing.T) {
+	raw := []byte(`{
+		"model": "devin/swe-2",
+		"input": [
+			{"type": "message", "role": "developer", "content": [
+				{"type": "input_text", "text": "Part one."},
+				{"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+				{"type": "input_text", "text": "Part two."}
+			]},
+			{"type": "message", "role": "user", "content": "hi"}
+		]
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("devin/swe-2", raw, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+	}
+	wantSys := "Part one.\nPart two."
+	if got := ojson.GetBytesNoCopy(out, "system_instruction").String(); got != wantSys {
+		t.Fatalf("system_instruction = %q, want %q. Output: %s", got, wantSys, string(out))
+	}
+	if gotLen := ojson.GetBytesNoCopy(out, "input.#").Int(); gotLen != 2 {
+		t.Fatalf("input len = %d, want 2. Output: %s", gotLen, string(out))
+	}
+	if gotType := ojson.GetBytesNoCopy(out, "input.0.type").String(); gotType != "user_input" {
+		t.Fatalf("input.0.type = %q, want user_input. Output: %s", gotType, string(out))
+	}
+	if gotPartType := ojson.GetBytesNoCopy(out, "input.0.content.0.type").String(); gotPartType != "image" {
+		t.Fatalf("input.0.content.0.type = %q, want image. Output: %s", gotPartType, string(out))
+	}
+	if gotData := ojson.GetBytesNoCopy(out, "input.0.content.0.data").String(); gotData != "aGVsbG8=" {
+		t.Fatalf("input.0.content.0.data = %q, want aGVsbG8=. Output: %s", gotData, string(out))
+	}
+	if gotText := ojson.GetBytesNoCopy(out, "input.1.content.0.text").String(); gotText != "hi" {
+		t.Fatalf("input.1.content.0.text = %q, want hi. Output: %s", gotText, string(out))
+	}
+}

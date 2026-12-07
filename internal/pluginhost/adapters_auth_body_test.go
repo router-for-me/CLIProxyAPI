@@ -15,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -198,6 +199,86 @@ func TestAccessAdapterSkipsDisabledImageRoutes(t *testing.T) {
 			t.Fatalf("%s: decoded %q err %v", path, seen.DecodedBody, authErr)
 		}
 	}
+}
+
+func TestAccessAdapterImageRouteDecodingMatchesActiveAuthManagerOverrides(t *testing.T) {
+	plain := []byte(`{"model":"gpt-image-1.5","prompt":"x"}`)
+	compressed := zstdCompress(t, plain)
+	offMode := config.DisableImageGenerationOff
+
+	t.Run("disabled_auth_skips_decode_even_when_config_has_key_override", func(t *testing.T) {
+		host := New()
+		host.runtimeConfig = &config.Config{
+			SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll},
+			CodexKey: []config.CodexKey{
+				{APIKey: "sk-disabled", DisableImageGeneration: &offMode},
+			},
+		}
+		mgr := coreauth.NewManager(nil, nil, nil)
+		if _, errReg := mgr.Register(context.Background(), &coreauth.Auth{
+			ID:       "codex-disabled-5874",
+			Provider: "codex",
+			Status:   coreauth.StatusDisabled,
+			Disabled: true,
+			Attributes: map[string]string{
+				coreauth.AttributeAPIKey:                      "sk-disabled",
+				coreauth.AttributeCodexDisableImageGeneration: "false",
+			},
+		}); errReg != nil {
+			t.Fatalf("Register(): %v", errReg)
+		}
+		host.SetAuthManager(mgr)
+
+		var seen pluginapi.FrontendAuthRequest
+		adapter := newAccessAdapterForTest(host, "auth-plugin", frontendAuthProviderFunc{
+			identifier: "quota",
+			authenticate: func(_ context.Context, req pluginapi.FrontendAuthRequest) (pluginapi.FrontendAuthResponse, error) {
+				seen = req
+				return pluginapi.FrontendAuthResponse{Authenticated: true, Principal: "k"}, nil
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(compressed))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "zstd")
+		if _, authErr := adapter.Authenticate(context.Background(), req); authErr != nil || seen.DecodedBody != nil {
+			t.Fatalf("expected skipped decode when only override auth is disabled; decoded=%q err=%v", seen.DecodedBody, authErr)
+		}
+	})
+
+	t.Run("active_runtime_override_enables_decode_even_without_static_config_entry", func(t *testing.T) {
+		host := New()
+		host.runtimeConfig = &config.Config{
+			SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll},
+		}
+		mgr := coreauth.NewManager(nil, nil, nil)
+		if _, errReg := mgr.Register(context.Background(), &coreauth.Auth{
+			ID:       "codex-runtime-override-5874",
+			Provider: "codex",
+			Status:   coreauth.StatusActive,
+			Attributes: map[string]string{
+				coreauth.AttributeAPIKey:                      "sk-runtime",
+				coreauth.AttributeCodexDisableImageGeneration: "false",
+			},
+		}); errReg != nil {
+			t.Fatalf("Register(): %v", errReg)
+		}
+		host.SetAuthManager(mgr)
+
+		var seen pluginapi.FrontendAuthRequest
+		adapter := newAccessAdapterForTest(host, "auth-plugin", frontendAuthProviderFunc{
+			identifier: "quota",
+			authenticate: func(_ context.Context, req pluginapi.FrontendAuthRequest) (pluginapi.FrontendAuthResponse, error) {
+				seen = req
+				return pluginapi.FrontendAuthResponse{Authenticated: true, Principal: "k"}, nil
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(compressed))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "zstd")
+		if _, authErr := adapter.Authenticate(context.Background(), req); authErr != nil || !bytes.Equal(seen.DecodedBody, plain) {
+			t.Fatalf("expected decoded body when active runtime auth overrides disable-image-generation; decoded=%q err=%v", seen.DecodedBody, authErr)
+		}
+	})
 }
 
 // At most two content codings are decoded before authentication; a longer list costs no decoding

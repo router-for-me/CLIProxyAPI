@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 )
@@ -31,6 +32,11 @@ func TestResolveAntigravityGroundingURLsResolvesVertexRedirects(t *testing.T) {
 
 	const redirectURL = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/example-token"
 	const resolvedURL = "https://example.com/weather"
+	cacheKey := antigravityGroundingURLCacheKey{baseURL: antigravityGroundingHeadCacheKey, originalURI: redirectURL}
+	antigravityGroundingURLCache.Delete(cacheKey)
+	t.Cleanup(func() {
+		antigravityGroundingURLCache.Delete(cacheKey)
+	})
 
 	var sawRedirectRequest bool
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -507,5 +513,290 @@ func TestResolveAntigravityGroundingURLsPooledConcurrencyDrainAndCache(t *testin
 		originalURI: fmt.Sprintf("%scap-%d", redirectPrefix, antigravityGroundingURLCacheCapacity),
 	}); !ok || got != fmt.Sprintf("https://resolved.example/cap-%d", antigravityGroundingURLCacheCapacity) {
 		t.Fatalf("newest grounding LRU entry = (%q, %v), want cached", got, ok)
+	}
+}
+
+func TestResolveAntigravityGroundingURLsWithTokenSkipsRewriteURIForAICodeHosts(t *testing.T) {
+	resetAntigravityGroundingURLCache()
+	t.Cleanup(resetAntigravityGroundingURLCache)
+
+	const accessToken = "ya29.test-aicode-grounding-token"
+	cfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			UserAgentPlatform: "linux/amd64",
+		},
+	}
+	wantUA := antigravityGroundingUserAgent(nil, cfg)
+
+	aicodeHosts := []string{
+		"https://aicode.googleapis.com",
+		"https://businessaicode.googleapis.com",
+		"https://preprod-aicode.sandbox.googleapis.com",
+		"https://AICODE.GOOGLEAPIS.COM.:443/",
+	}
+	for idx, baseURL := range aicodeHosts {
+		redirectURL := fmt.Sprintf("https://vertexaisearch.cloud.google.com/grounding-api-redirect/aicode-skip-%d", idx)
+		resolvedURL := fmt.Sprintf("https://resolved.example/aicode-head-%d", idx)
+
+		var sawRewriteURI atomic.Bool
+		var headCalls atomic.Int32
+		var sawUA, sawAuth string
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == AntigravityRewriteURIPath || req.Method == http.MethodPost {
+				sawRewriteURI.Store(true)
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			if req.Method != http.MethodHead || req.URL.String() != redirectURL {
+				t.Fatalf("unexpected request for %s: %s %s", baseURL, req.Method, req.URL.String())
+			}
+			headCalls.Add(1)
+			sawUA = req.Header.Get("User-Agent")
+			sawAuth = req.Header.Get("Authorization")
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{resolvedURL}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}))
+
+		doc := ojson.NewDocString(fmt.Sprintf(
+			`{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":%q}}]}}]}`,
+			redirectURL,
+		))
+		if !ResolveAntigravityGroundingURLsWithTokenDoc(ctx, cfg, nil, baseURL, accessToken, doc) {
+			t.Fatalf("ResolveAntigravityGroundingURLsWithTokenDoc(%s) = false, want true", baseURL)
+		}
+		if sawRewriteURI.Load() {
+			t.Fatalf("unexpected POST %s sent to AICode host %s", AntigravityRewriteURIPath, baseURL)
+		}
+		if got := headCalls.Load(); got != 1 {
+			t.Fatalf("HEAD calls for %s = %d, want 1", baseURL, got)
+		}
+		if sawAuth != "" {
+			t.Fatalf("HEAD request for %s leaked Authorization header %q", baseURL, sawAuth)
+		}
+		if sawUA != wantUA || strings.Contains(sawUA, "Go-http-client") {
+			t.Fatalf("HEAD User-Agent for %s = %q, want %q", baseURL, sawUA, wantUA)
+		}
+		if got := doc.Get("candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != resolvedURL {
+			t.Fatalf("resolved uri for %s = %q, want %q", baseURL, got, resolvedURL)
+		}
+	}
+
+	// Direct rewriteUri helper must also refuse AICode hosts without issuing HTTP calls.
+	var directCalls atomic.Int32
+	directCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+		directCalls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"redirectUri":"https://should-not-resolve.example"}`)),
+		}, nil
+	}))
+	const directRedirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/direct-aicode"
+	if got := resolveAntigravityGroundingURLViaRewriteURI(directCtx, cfg, nil, "https://aicode.googleapis.com", accessToken, directRedirect); got != directRedirect {
+		t.Fatalf("resolveAntigravityGroundingURLViaRewriteURI(aicode) = %q, want unchanged %q", got, directRedirect)
+	}
+	directClient := NewProxyAwareHTTPClient(directCtx, cfg, nil, 0)
+	if got := resolveAntigravityGroundingURLViaRewriteURIWithClient(directCtx, directClient, "https://businessaicode.googleapis.com", accessToken, wantUA, directRedirect); got != directRedirect {
+		t.Fatalf("resolveAntigravityGroundingURLViaRewriteURIWithClient(businessaicode) = %q, want unchanged %q", got, directRedirect)
+	}
+	if got := directCalls.Load(); got != 0 {
+		t.Fatalf("direct rewriteUri helpers on AICode hosts HTTP calls = %d, want 0", got)
+	}
+
+	// Contrast: daily-cloudcode-pa.googleapis.com is a CCPA v1internal host and must still use :rewriteUri.
+	const ccpaRedirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ccpa-rewrite"
+	const ccpaResolved = "https://resolved.example/ccpa-rewrite"
+	var sawCCPARewrite atomic.Bool
+	ccpaCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost || req.URL.String() != "https://daily-cloudcode-pa.googleapis.com"+AntigravityRewriteURIPath {
+			t.Fatalf("unexpected CCPA request: %s %s", req.Method, req.URL.String())
+		}
+		sawCCPARewrite.Store(true)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"redirectUri":"` + ccpaResolved + `"}`)),
+		}, nil
+	}))
+	ccpaDoc := ojson.NewDocString(fmt.Sprintf(
+		`{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":%q}}]}}]}`,
+		ccpaRedirect,
+	))
+	if !ResolveAntigravityGroundingURLsWithTokenDoc(ccpaCtx, cfg, nil, "https://daily-cloudcode-pa.googleapis.com", accessToken, ccpaDoc) {
+		t.Fatal("ResolveAntigravityGroundingURLsWithTokenDoc(daily-cloudcode-pa) = false, want true")
+	}
+	if !sawCCPARewrite.Load() {
+		t.Fatal("expected daily-cloudcode-pa.googleapis.com to use authenticated :rewriteUri")
+	}
+	if got := ccpaDoc.Get("candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != ccpaResolved {
+		t.Fatalf("ccpa resolved uri = %q, want %q", got, ccpaResolved)
+	}
+}
+
+func TestResolveAntigravityGroundingURLsHeadFallbackSetsUserAgentAndUsesCache(t *testing.T) {
+	resetAntigravityGroundingURLCache()
+	t.Cleanup(resetAntigravityGroundingURLCache)
+
+	const (
+		redirectOK   = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/head-cache-ok"
+		resolvedOK   = "https://resolved.example/head-cache-ok"
+		redirectFail = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/head-cache-fail"
+		resolvedFail = "https://resolved.example/head-cache-recovered"
+		redirectOne  = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/head-single-ok"
+		resolvedOne  = "https://resolved.example/head-single-ok"
+	)
+
+	auth := &cliproxyauth.Auth{
+		ID:         "head-ua-auth",
+		Provider:   "antigravity",
+		Attributes: map[string]string{"user_agent": "antigravity/2.36.0 linux/amd64"},
+	}
+	wantUA := antigravityGroundingUserAgent(auth, nil)
+
+	var (
+		headCalls atomic.Int32
+		failOnce  atomic.Bool
+		mu        sync.Mutex
+		seenUAs   []string
+		rtErrs    []string
+	)
+	failOnce.Store(true)
+	recordRTErr := func(msg string) (*http.Response, error) {
+		mu.Lock()
+		rtErrs = append(rtErrs, msg)
+		mu.Unlock()
+		return nil, fmt.Errorf("%s", msg)
+	}
+
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodHead {
+			return recordRTErr(fmt.Sprintf("method = %s, want HEAD", req.Method))
+		}
+		if _, hasDeadline := req.Context().Deadline(); hasDeadline {
+			return recordRTErr("HEAD fallback unexpectedly attached a request deadline; timeout must remain 0 per AGENTS.md")
+		}
+		headCalls.Add(1)
+		mu.Lock()
+		seenUAs = append(seenUAs, req.Header.Get("User-Agent"))
+		mu.Unlock()
+
+		switch req.URL.String() {
+		case redirectOK:
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{resolvedOK}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		case redirectFail:
+			if failOnce.Load() {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("try later")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{resolvedFail}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		case redirectOne:
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{resolvedOne}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		default:
+			return recordRTErr(fmt.Sprintf("unexpected HEAD URL: %s", req.URL.String()))
+		}
+	}))
+
+	// First batch call: resolves redirectOK and fails redirectFail.
+	doc1 := ojson.NewDocString(fmt.Sprintf(
+		`{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":%q}},{"web":{"uri":%q}}]}}]}`,
+		redirectOK, redirectFail,
+	))
+	if !ResolveAntigravityGroundingURLsDoc(ctx, nil, auth, doc1) {
+		t.Fatal("first ResolveAntigravityGroundingURLsDoc() = false, want true")
+	}
+	if got := headCalls.Load(); got != 2 {
+		t.Fatalf("HEAD calls after first batch = %d, want 2", got)
+	}
+	if got := doc1.Get("candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != resolvedOK {
+		t.Fatalf("doc1 chunk[0] uri = %q, want %q", got, resolvedOK)
+	}
+	if got := doc1.Get("candidates.0.groundingMetadata.groundingChunks.1.web.uri").String(); got != redirectFail {
+		t.Fatalf("doc1 failed chunk[1] uri = %q, want original %q", got, redirectFail)
+	}
+	if cached, ok := antigravityGroundingURLCache.Get(antigravityGroundingURLCacheKey{baseURL: "head", originalURI: redirectOK}); !ok || cached != resolvedOK {
+		t.Fatalf("head cache entry for redirectOK = (%q, %v), want (%q, true)", cached, ok, resolvedOK)
+	}
+	if _, ok := antigravityGroundingURLCache.Get(antigravityGroundingURLCacheKey{baseURL: "head", originalURI: redirectFail}); ok {
+		t.Fatal("failed HEAD resolution must not be cached")
+	}
+
+	// Second call for redirectOK must hit cache with 0 additional HEAD requests.
+	doc2 := ojson.NewDocString(fmt.Sprintf(
+		`{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":%q}}]}}]}`,
+		redirectOK,
+	))
+	if !ResolveAntigravityGroundingURLsDoc(ctx, nil, auth, doc2) {
+		t.Fatal("cached ResolveAntigravityGroundingURLsDoc() = false, want true")
+	}
+	if got := headCalls.Load(); got != 2 {
+		t.Fatalf("HEAD calls after cache hit = %d, want 2 (0 new requests)", got)
+	}
+	if got := doc2.Get("candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != resolvedOK {
+		t.Fatalf("doc2 chunk[0] uri = %q, want cached %q", got, resolvedOK)
+	}
+
+	// Third call for previously failed redirectFail recovers and caches.
+	failOnce.Store(false)
+	doc3 := ojson.NewDocString(fmt.Sprintf(
+		`{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":%q}}]}}]}`,
+		redirectFail,
+	))
+	if !ResolveAntigravityGroundingURLsDoc(ctx, nil, auth, doc3) {
+		t.Fatal("recovery ResolveAntigravityGroundingURLsDoc() = false, want true")
+	}
+	if got := headCalls.Load(); got != 3 {
+		t.Fatalf("HEAD calls after 503 recovery = %d, want 3", got)
+	}
+	if got := doc3.Get("candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != resolvedFail {
+		t.Fatalf("doc3 chunk[0] uri = %q, want %q", got, resolvedFail)
+	}
+
+	// Direct single-URL helper resolveAntigravityGroundingURL also sets UA and uses cache.
+	if got := resolveAntigravityGroundingURL(ctx, nil, auth, redirectOne); got != resolvedOne {
+		t.Fatalf("first resolveAntigravityGroundingURL() = %q, want %q", got, resolvedOne)
+	}
+	if got := headCalls.Load(); got != 4 {
+		t.Fatalf("HEAD calls after direct resolve = %d, want 4", got)
+	}
+	if got := resolveAntigravityGroundingURL(ctx, nil, auth, redirectOne); got != resolvedOne {
+		t.Fatalf("cached resolveAntigravityGroundingURL() = %q, want %q", got, resolvedOne)
+	}
+	if got := headCalls.Load(); got != 4 {
+		t.Fatalf("HEAD calls after direct cache hit = %d, want 4 (0 new requests)", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rtErrs) > 0 {
+		t.Fatalf("roundtripper errors: %s", strings.Join(rtErrs, "; "))
+	}
+	if len(seenUAs) != 4 {
+		t.Fatalf("recorded User-Agent count = %d, want 4", len(seenUAs))
+	}
+	for i, ua := range seenUAs {
+		if ua != wantUA || strings.Contains(ua, "Go-http-client") {
+			t.Fatalf("HEAD request %d User-Agent = %q, want %q", i, ua, wantUA)
+		}
 	}
 }
