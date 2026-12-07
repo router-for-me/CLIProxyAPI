@@ -648,6 +648,57 @@ func TestCodexTerminalStreamErrHandlesUsageLimitResponseFailed(t *testing.T) {
 	}
 }
 
+func TestCodexTerminalStreamErrHandlesSubscriptionSharingUsageLimit(t *testing.T) {
+	event := `{"type":"error","error":{"message":"The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.","type":"invalid_request_error","param":null,"code":"subscription_sharing_usage_limit_exceeded"},"sequence_number":3}`
+	streamErr, _, ok := codexTerminalStreamErr([]byte(event))
+	if !ok {
+		t.Fatal("expected subscription sharing usage limit terminal error to be handled")
+	}
+	if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
+	}
+	if !streamErr.IsCredentialScoped() {
+		t.Fatal("subscription sharing usage limit must be credential-scoped")
+	}
+}
+
+func TestCodexSubscriptionSharingUsageLimitStaysCredentialScopedWithModelCooling(t *testing.T) {
+	body := []byte(`{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"subscription sharing limit"}}`)
+	streamErr := newCodexStatusErrWithCooling(http.StatusBadRequest, body, true)
+	if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
+	}
+	if !streamErr.IsCredentialScoped() {
+		t.Fatal("subscription sharing usage limit must remain credential-scoped when model-level cooling is enabled")
+	}
+}
+
+func TestCodexSubscriptionSharingUsageLimitParsesResetHint(t *testing.T) {
+	body := []byte(`{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":300}}`)
+	streamErr := newCodexStatusErrWithCooling(http.StatusBadRequest, body, false)
+	retryAfter := streamErr.RetryAfter()
+	if retryAfter == nil {
+		t.Fatal("expected retryAfter from subscription sharing usage limit reset hint")
+	}
+	if *retryAfter != 300*time.Second {
+		t.Fatalf("retryAfter = %v, want %v", *retryAfter, 300*time.Second)
+	}
+}
+
+func TestCodexWebsocketSubscriptionSharingUsageLimitStaysCredentialScoped(t *testing.T) {
+	payload := `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"subscription sharing limit"},"headers":{"x-request-id":"req-test"}}`
+	err, ok := parseCodexWebsocketErrorWithCooling([]byte(payload), true)
+	if !ok {
+		t.Fatal("expected subscription sharing usage limit websocket error to be handled")
+	}
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
+	}
+	if !err.(interface{ IsCredentialScoped() bool }).IsCredentialScoped() {
+		t.Fatal("websocket subscription sharing usage limit must remain credential-scoped when model-level cooling is enabled")
+	}
+}
+
 func statusCodeFromTestError(t *testing.T, err error) int {
 	t.Helper()
 
