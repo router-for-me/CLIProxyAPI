@@ -84,6 +84,9 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 	if tier == "" {
 		return e.resolveRoute(auth, req, time.Now()), nil
 	}
+	if err, ok := opts.Metadata[copilot.ContinuationErrorMetadataKey].(error); ok {
+		return copilotAttemptRoute{}, err
+	}
 	if opts.Alt == "responses/compact" {
 		return copilotAttemptRoute{}, statusErr{code: http.StatusBadRequest, msg: "copilot: unsupported Fusion request protocol"}
 	}
@@ -98,9 +101,10 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 		ctx = context.Background()
 	}
 	sessionID := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
+	homeMode := e.cfg != nil && e.cfg.Home.Enabled
 	preview, _ := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	var resolved copilotAttemptRoute
-	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest, lookup *copilot.PlanLookup) (copilot.AutoSelection, error) {
+	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, homeMode, e.now, func(input copilot.AutoRequest, lookup *copilot.PlanLookup) (copilot.AutoSelection, error) {
 		client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 		finalize := func(doc *ojson.Doc) {
 			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, opts.SourceFormat.String(), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
@@ -250,7 +254,7 @@ func (e *CopilotExecutor) doHTTPRequest(ctx context.Context, auth *cliproxyauth.
 type copilotPreparedRequest struct {
 	grok                *helps.CopilotGrokResponses
 	cachedToolReply     *helps.CopilotToolReply
-	finishToolRetry     func(*helps.CopilotToolReply)
+	finishToolRetry     helps.CopilotToolFinish
 	responseTranslators *sdktranslator.Registry
 	route               copilot.Route
 	turn                helps.CopilotTurn
@@ -261,9 +265,16 @@ type copilotPreparedRequest struct {
 	responsesInput      ojson.Result
 	fusionInput         []byte // The publicly replayable input used for this draft.
 	auto                *helps.CopilotAutoPlan
+	replayLinks         *helps.CopilotTurnLinks
 	replayAuth          string
 	replayOpts          cliproxyexecutor.Options
 	original, body      []byte
+}
+
+// Fusion Responses clients get function_call item IDs rebuilt from call_id.
+// Grok restores its own tool items, so their IDs are left as restored.
+func (p copilotPreparedRequest) rebuildsFunctionItemIDs(client sdktranslator.Format) bool {
+	return p.auto != nil && p.grok == nil && p.route.Format == sdktranslator.FormatOpenAIResponse && client == sdktranslator.FormatOpenAIResponse
 }
 
 func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, countOnly bool) (copilotPreparedRequest, error) {
@@ -274,7 +285,7 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 		var prepared copilotPreparedRequest
 		_, errPlan := e.planRoute(ctx, auth, req, opts, countOnly, func(resolved copilotAttemptRoute) error {
 			var err error
-			var finish func(*helps.CopilotToolReply)
+			var finish helps.CopilotToolFinish
 			if resolved.toolResult {
 				prepared.cachedToolReply, finish, err = e.auto.BeginToolRetry(ctx, resolved.auto, req, opts, stream)
 				if prepared.cachedToolReply != nil || err != nil {
@@ -283,7 +294,7 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 			}
 			prepared, err = e.prepareRoute(ctx, auth, req, opts, stream, countOnly, resolved)
 			if err != nil && finish != nil {
-				finish(nil)
+				_ = finish(nil, false)
 			} else {
 				prepared.finishToolRetry = finish
 			}
@@ -325,7 +336,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		if len(original) == 0 {
 			original = req.Payload
 		}
-		helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
+		helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
 		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
 		}
@@ -354,13 +365,13 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if resolved.auto != nil {
 		replayAuth, replayOpts = resolved.auto.ReplayOptions(opts)
 		var err error
-		working, err = e.auto.PrepareHistory(resolved.auto, req.Payload, from)
+		working, err = e.auto.PrepareHistory(ctx, resolved.auto, req.Payload, from)
 		if err != nil {
 			return copilotPreparedRequest{}, err
 		}
 		if bytes.Equal(original, req.Payload) {
 			translationOriginal = working
-		} else if translationOriginal, err = e.auto.PrepareHistory(resolved.auto, original, from); err != nil {
+		} else if translationOriginal, err = e.auto.PrepareHistory(ctx, resolved.auto, original, from); err != nil {
 			return copilotPreparedRequest{}, err
 		}
 	} else if (from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex) && to != sdktranslator.FormatOpenAIResponse && ojson.GetBytesNoCopy(working, "previous_response_id").String() != "" {
@@ -369,11 +380,18 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	var publicInput ojson.Result
 	var fusionInput []byte
 	step := resolved.auto.Step()
+	if resolved.auto != nil && !countOnly && (from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatCodex) {
+		// Record the client's Responses input before phase prompts or model-specific
+		// tool schema normalization so cross-model continuations replay original schemas.
+		publicInput = ojson.GetBytesNoCopy(working, "input")
+	}
 	if step.Role == "draft" && !countOnly {
 		fusionInput = working
 	}
 	if step.Role == "revision" || step.Role == "repair" {
-		publicInput = ojson.GetBytesNoCopy(working, "input")
+		if !publicInput.Exists() {
+			publicInput = ojson.GetBytesNoCopy(working, "input")
+		}
 		var err error
 		if bytes.Equal(working, translationOriginal) {
 			working, err = resolved.auto.PhaseHistory(working, from)
@@ -391,7 +409,11 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if to == sdktranslator.FormatOpenAI {
 		ctx = context.WithValue(ctx, common.InlineChatToolMediaKey{}, true)
 	}
-	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, translationOriginal, working, stream)
+	// Defer Copilot Responses integer-type normalization to the final payload
+	// barrier so model rewrites in payload rules and replayable history see the
+	// client's original schemas.
+	deferCodexIntNorm := to == sdktranslator.FormatOpenAIResponse
+	originalTo, body, updatesChanged, err := helps.TranslateCopilotRequestPair(ctx, requestTranslators, opts.Headers, e.cfg, from, to, baseModel, translationOriginal, working, stream, deferCodexIntNorm)
 	if err != nil {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: err.Error()}
 	}
@@ -423,6 +445,16 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	canReplay := draft || to == sdktranslator.FormatOpenAI && from != to || to == sdktranslator.FormatOpenAIResponse && from == sdktranslator.FormatOpenAI
 	modelMayChange := (canReplay || route.GrokResponses) && helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model")
 	canReplay = canReplay && !modelMayChange
+	replayLinks := e.turns
+	if resolved.auto != nil && (canReplay || route.GrokResponses && !modelMayChange ||
+		to == sdktranslator.FormatOpenAIResponse && from == sdktranslator.FormatClaude ||
+		to == sdktranslator.FormatClaude && (from == sdktranslator.FormatOpenAI || draft)) {
+		var errReplay error
+		replayLinks, errReplay = e.turns.ReplayForPlan(ctx, resolved.auto, replayAuth)
+		if errReplay != nil {
+			return copilotPreparedRequest{}, errReplay
+		}
+	}
 	var restored bool
 	var grok *helps.CopilotGrokResponses
 	var responsesCapture *helps.CopilotResponsesCapture
@@ -430,12 +462,12 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		input.RelayChatToolMedia(doc)
 		input.UniqueChatToolIDs(doc, from == sdktranslator.FormatClaude && baseModel == "kimi-k3")
 		if canReplay {
-			restored = e.turns.RestoreChatReplay(doc, replayAuth, replayOpts, input)
+			restored = replayLinks.RestoreChatReplay(doc, replayAuth, replayOpts, input)
 		}
 	}
 	if to == sdktranslator.FormatOpenAIResponse {
 		helps.NormalizeCopilotSystemPrompt(doc, route, from, source)
-		if draft || route.GrokResponses && resolved.auto != nil && !publicInput.Exists() {
+		if (draft || route.GrokResponses) && resolved.auto != nil && !publicInput.Exists() {
 			// previous_response_id must expand to the public transcript on the next turn.
 			publicInput = doc.Get("input")
 		}
@@ -445,14 +477,14 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 				authScope = ""
 			}
 			// Private replay matches the same function names that appeared on the wire.
-			grok = e.turns.PrepareGrokResponses(doc, authScope, replayOpts)
+			grok = replayLinks.PrepareGrokResponses(doc, authScope, replayOpts)
 		}
 		if canReplay && from != sdktranslator.FormatClaude {
-			_, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, ojson.Result{})
+			_, restored = replayLinks.RestoreResponsesReplay(doc, replayAuth, replayOpts, ojson.Result{})
 		} else if from == sdktranslator.FormatClaude && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "input", "instructions", "conversation", "previous_response_id") {
 			// No later payload rule can retarget this history. Bind the capture
 			// to both the client transcript and the restored upstream input.
-			responsesCapture, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, source)
+			responsesCapture, restored = replayLinks.RestoreResponsesReplay(doc, replayAuth, replayOpts, source)
 			if countOnly || responseFormat != sdktranslator.FormatClaude {
 				responsesCapture = nil
 			}
@@ -466,7 +498,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 			if from == sdktranslator.FormatOpenAI {
 				chat = source
 			}
-			messagesCapture, restored = e.turns.PrepareMessagesReplay(doc, chat, replayAuth, replayOpts, draft)
+			messagesCapture, restored = replayLinks.PrepareMessagesReplay(doc, chat, replayAuth, replayOpts, draft)
 			if countOnly || (!draft && responseFormat != sdktranslator.FormatOpenAI) {
 				messagesCapture = nil
 			}
@@ -484,7 +516,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	var responsesInput ojson.Result
 	if resolved.auto != nil && !countOnly && (responseFormat == sdktranslator.FormatOpenAIResponse || responseFormat == sdktranslator.FormatCodex) {
 		switch {
-		case step.Role == "revision" || step.Role == "repair" || (draft || route.GrokResponses) && to == sdktranslator.FormatOpenAIResponse:
+		case publicInput.Exists() || step.Role == "revision" || step.Role == "repair" || (draft || route.GrokResponses) && to == sdktranslator.FormatOpenAIResponse:
 			responsesInput = publicInput
 		case to == sdktranslator.FormatOpenAIResponse:
 			responsesInput = doc.Get("input")
@@ -498,7 +530,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
+	helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, grok, sourceModelIDs...)
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
 	}
@@ -517,7 +549,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	if !countOnly && !stream && to == sdktranslator.FormatClaude && route.NonStreamingOutput > 0 && doc.Get("max_tokens").Int() > int64(route.NonStreamingOutput) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: fmt.Sprintf("copilot: max_tokens exceeds this model's non-streaming limit of %d; lower max_tokens or enable streaming", route.NonStreamingOutput)}
 	}
-	return copilotPreparedRequest{grok: grok, responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture, responsesInput: responsesInput, fusionInput: fusionInput, auto: resolved.auto, replayAuth: replayAuth, replayOpts: replayOpts}, nil
+	return copilotPreparedRequest{grok: grok, responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture, responsesInput: responsesInput, fusionInput: fusionInput, auto: resolved.auto, replayLinks: replayLinks, replayAuth: replayAuth, replayOpts: replayOpts}, nil
 }
 
 func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options, prepared *copilotPreparedRequest, reporter *helps.UsageReporter) (*http.Response, error) {
@@ -536,10 +568,10 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	draft := prepared.auto.Step().Role == "draft"
 	if prepared.route.Format == sdktranslator.FormatOpenAI && (draft || responseFormat != sdktranslator.FormatOpenAI) {
-		prepared.capture = e.turns.NewChatCapture(prepared.replayAuth, prepared.replayOpts, wire)
+		prepared.capture = prepared.replayLinks.NewChatCapture(prepared.replayAuth, prepared.replayOpts, wire)
 	}
 	if prepared.route.Format == sdktranslator.FormatOpenAIResponse && (responseFormat == sdktranslator.FormatOpenAI || draft && responseFormat != sdktranslator.FormatClaude) {
-		prepared.responsesCapture = e.turns.NewResponsesCapture(prepared.replayAuth, prepared.replayOpts, wire)
+		prepared.responsesCapture = prepared.replayLinks.NewResponsesCapture(prepared.replayAuth, prepared.replayOpts, wire)
 	}
 	if prepared.auto != nil {
 		if !prepared.auto.ValidAt(e.now()) {

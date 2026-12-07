@@ -825,6 +825,7 @@ upstream:
 #     - name: codex-1
 #       prefix: "test" # optional: require calls like "test/gpt-5-codex" to target this credential
 #       disable-cooling: false # optional override: true disables cooling, false enables it; omit to inherit global
+#       disable-image-generation: "chat" # optional override (false, true, "chat", "passthrough"); omit to inherit global multimedia.disable-image-generation (also supported per key)
 #       request-retry: 3 # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
 #       request-scoped-errors: # optional: custom rules to classify upstream errors by status and body patterns
 #         - status: 400

@@ -35,14 +35,16 @@ type grokDeclaration struct {
 // CopilotGrokResponses maps a single request's client identities to the flat
 // functions accepted by Copilot's Grok route, and back on the reply.
 type CopilotGrokResponses struct {
-	hostedWebSearch bool
-	names           map[copilotGrokTool]string
-	functions       map[string]copilotGrokTool
-	calls           map[string]*grokStreamCall
-	sequenceOffset  int64
-	scope           uuid.UUID
-	turns           *CopilotTurnLinks
-	early           map[string]uuid.UUID
+	hostedWebSearch      bool
+	names                map[copilotGrokTool]string
+	functions            map[string]copilotGrokTool
+	calls                map[string]*grokStreamCall
+	sequenceOffset       int64
+	scope                uuid.UUID
+	turns                *CopilotTurnLinks
+	early                map[string]uuid.UUID
+	unresolvedChoice     string
+	unresolvedChoiceTool string
 }
 
 func grokToolRef(tool ojson.Result, namespace string) copilotGrokTool {
@@ -52,13 +54,30 @@ func grokToolRef(tool ojson.Result, namespace string) copilotGrokTool {
 	}
 }
 
+// Copilot's Grok /responses route rejects Codex Desktop's codex_app
+// automation_update schema ($defs/$ref and nested oneOf) with HTTP 400.
+func isCopilotGrokFilteredTool(ref copilotGrokTool) bool {
+	if ref.kind != "function" {
+		return false
+	}
+	if common.IsDevinCodexAppAutomationUpdate(ref.namespace, ref.name) {
+		return true
+	}
+	ns := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ref.namespace)), "mcp__"), "__")
+	name := strings.ToLower(strings.TrimSpace(ref.name))
+	if ns != "" {
+		return ns == "codex_app" && name == "automation_update"
+	}
+	return name == "codex_app__automation_update" || name == "codex_app-automation_update"
+}
+
 func grokDeclarations(tools ojson.Result, discovered bool) []grokDeclaration {
 	var result []grokDeclaration
 	add := func(tool ojson.Result, namespace string, deferred bool) {
 		ref := grokToolRef(tool, namespace)
 		switch ref.kind {
 		case "function", "custom":
-			if ref.name == "" {
+			if ref.name == "" || isCopilotGrokFilteredTool(ref) {
 				return
 			}
 		case util.ResponsesToolSearchType:
@@ -92,6 +111,22 @@ func grokDeclarations(tools ojson.Result, discovered bool) []grokDeclaration {
 		}
 	}
 	return result
+}
+
+// CanonicalToolName resolves a flattened Grok wire tool name back to its
+// original namespaced tool name for schema compatibility matching.
+func (g *CopilotGrokResponses) CanonicalToolName(wireName string) string {
+	if g == nil {
+		return wireName
+	}
+	ref, ok := g.functions[wireName]
+	if !ok || ref.name == "" {
+		return wireName
+	}
+	if ref.namespace != "" {
+		return ref.namespace + "__" + ref.name
+	}
+	return ref.name
 }
 
 func (g *CopilotGrokResponses) wireName(ref copilotGrokTool) string {
@@ -419,6 +454,15 @@ func (g *CopilotGrokResponses) prepareChoice(doc *ojson.Doc) {
 		if name := resolve(choice); name != "" {
 			_ = doc.SetRaw("tool_choice", `{"type":"function"}`)
 			_ = doc.Set("tool_choice.name", name)
+		} else {
+			g.unresolvedChoice = choice.Raw
+			kind, wireName := choice.Get("type").String(), choice.Get("name").String()
+			for _, tool := range doc.Get("tools").Array() {
+				if tool.Get("type").String() == kind && tool.Get("name").String() == wireName {
+					g.unresolvedChoiceTool = tool.Raw
+					break
+				}
+			}
 		}
 		return
 	}
@@ -468,8 +512,15 @@ func (g *CopilotGrokResponses) MissingRequiredTool(doc *ojson.Doc) bool {
 	if kind == "allowed_tools" {
 		return false // A payload rule supplied its own allowed_tools selection.
 	}
+	if choice.Get("namespace").String() != "" {
+		return true
+	}
+	unchangedUnresolved := g.unresolvedChoice != "" && choice.Raw == g.unresolvedChoice
 	for _, tool := range tools.Array() {
 		if tool.Get("type").String() == kind && tool.Get("name").String() == name {
+			if unchangedUnresolved && g.unresolvedChoiceTool != "" && tool.Raw == g.unresolvedChoiceTool {
+				continue
+			}
 			return false
 		}
 	}
