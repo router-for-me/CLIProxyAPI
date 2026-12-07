@@ -16,9 +16,24 @@ import (
 // is generated with the same model through the normal Execute path and sealed
 // into a CPA compaction capsule, mirroring the Kimi/Meta/OpenAI-compat routes.
 func (e *DevinExecutor) executeDevinResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+	return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+}
+
+func (e *DevinExecutor) executeDevinResponsesCompactionWithDecision(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) (cliproxyexecutor.Response, error) {
 	var resp cliproxyexecutor.Response
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "devin", req, opts, baseModel, decision)
+	}
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,
 		Payload:  summaryPayload,
@@ -30,18 +45,19 @@ func (e *DevinExecutor) executeDevinResponsesCompaction(ctx context.Context, aut
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
 	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
+	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "devin", req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
 		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
 	}
 	return cliproxyexecutor.Response{
 		Payload: respPayload,
-		Headers: summaryResp.Headers,
+		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
 }
 

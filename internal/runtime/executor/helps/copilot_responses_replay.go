@@ -2,20 +2,12 @@ package helps
 
 import (
 	"strings"
-	"sync/atomic"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
-
-// Keep Responses item boundaries and opaque history server-side across lossy conversions.
-type copilotResponsesEntry struct {
-	output    string
-	wireKey   uuid.UUID // Independently verify call IDs/arguments on the translated Claude request.
-	ambiguous atomic.Bool
-}
 
 type CopilotResponsesCapture struct {
 	DraftOutput ojson.Result // Unfiltered output bound to the tool-only public projection.
@@ -67,12 +59,25 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 			if item.Get("role").String() != "assistant" {
 				return uuid.Nil, false
 			}
+			phase := item.Get("phase").String()
 			private = private || item.Get("phase").Exists()
+			var msgText strings.Builder
 			for _, part := range item.Get("content").Array() {
 				if part.Get("type").String() != "output_text" {
 					return uuid.Nil, false
 				}
-				content.WriteString(part.Get("text").String())
+				msgText.WriteString(part.Get("text").String())
+			}
+			// Chat Completions routes commentary to reasoning_content (not echoed back)
+			// and joins distinct visible assistant message items with a blank line.
+			if !keepCallItems && phase == "commentary" {
+				continue
+			}
+			if text := msgText.String(); text != "" {
+				if !keepCallItems && content.Len() > 0 {
+					content.WriteString("\n\n")
+				}
+				content.WriteString(text)
 			}
 		case "function_call", "custom_tool_call":
 			calls = append(calls, item)
@@ -169,7 +174,7 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 	if c.DraftOutput.Exists() {
 		output, keepOutput = c.DraftOutput, true
 	}
-	entry := &copilotResponsesEntry{}
+	var entry copilotReplayEntry
 	if c.claude {
 		// Bind the original output to what this client actually received, including
 		// the order of summary/text/tool blocks. A partial stream is not an anchor.
@@ -178,9 +183,9 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 		}
 		// Two different upstream IDs can sanitize to the same visible ID. Index
 		// by the visible reply, not the original call: both siblings must collide.
-		entry.wireKey = key
+		entry.WireKey = key
 		key = copilotJSONDigest(c.prefix, visibleClaudeBlocks.Raw)
-		if entry.wireKey == uuid.Nil || event.Get("type").String() == "response.incomplete" || event.Get("status").String() == "incomplete" || event.Get("response.status").String() == "incomplete" {
+		if entry.WireKey == uuid.Nil || event.Get("type").String() == "response.incomplete" || event.Get("status").String() == "incomplete" || event.Get("response.status").String() == "incomplete" {
 			keepOutput = false
 		}
 	}
@@ -188,12 +193,9 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 		return
 	}
 	if keepOutput {
-		entry.output = strings.Clone(output.Raw)
+		entry.Output = strings.Clone(output.Raw)
 	}
-	old := c.cache.responses.GetOrAdd(key, func() *copilotResponsesEntry { return entry })
-	if old.output != entry.output || old.wireKey != entry.wireKey {
-		old.ambiguous.Store(true)
-	}
+	c.cache.rememberReplay(responsesReplay, entry, key)
 }
 
 // For Messages, bind both the translated wire prefix and the inbound transcript.
@@ -241,14 +243,14 @@ func (c *CopilotTurnLinks) RestoreResponsesReplay(doc *ojson.Doc, authID string,
 				}
 			}
 			if key != uuid.Nil {
-				if entry, ok := c.responses.Get(key); ok && !entry.ambiguous.Load() && entry.output != "" && entry.wireKey == wireKey {
+				if entry := c.lookupReplay(responsesReplay, key); entry.Output != "" && entry.WireKey == wireKey {
 					if rebuilt == nil {
 						rebuilt = make([][]byte, 0, len(items))
 						for _, prior := range items[:i] {
 							rebuilt = append(rebuilt, []byte(prior.Raw))
 						}
 					}
-					group = ojson.Parse(entry.output).Array()
+					group = ojson.Parse(entry.Output).Array()
 				}
 			}
 		}

@@ -674,3 +674,89 @@ func TestAntigravityReasoningReplayDeleteWithSnapshotPreservesConcurrentWrites(t
 		})
 	}
 }
+
+func TestAntigravityReasoningReplayRejectsMixedInvalidChainAllOrNothing(t *testing.T) {
+	ClearAntigravityReasoningReplayCache()
+	t.Cleanup(ClearAntigravityReasoningReplayCache)
+
+	const model, session = "gemini-3.6-flash-high", "mixed-invalid-chain"
+	validItem := antigravityReplayTestItem("valid-chain-signature-123456")
+	invalidItem := []byte(`{"type":"unknown"}`)
+
+	if CacheAntigravityReasoningReplayItems(model, session, [][]byte{validItem, invalidItem}) {
+		t.Fatal("CacheAntigravityReasoningReplayItems() = true on mixed invalid chain, want false")
+	}
+	if items, ok := GetAntigravityReasoningReplayItems(model, session); ok || len(items) != 0 {
+		t.Fatalf("mixed invalid chain persisted partial items: found=%v items=%q", ok, items)
+	}
+
+	_, snapshot, found, errGet := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+	if errGet != nil || found {
+		t.Fatalf("initial snapshot = found %v err %v, want false nil", found, errGet)
+	}
+	if swapped, errReplace := ReplaceAntigravityReasoningReplayItemsIfUnchanged(context.Background(), model, session, snapshot, [][]byte{validItem, invalidItem}); errReplace == nil || swapped {
+		t.Fatalf("ReplaceAntigravityReasoningReplayItemsIfUnchanged() = (%v, %v), want (false, non-nil error)", swapped, errReplace)
+	}
+}
+
+func TestAntigravityReasoningReplayRejectsContextEngineeringBypassSentinel(t *testing.T) {
+	ClearAntigravityReasoningReplayCache()
+	t.Cleanup(ClearAntigravityReasoningReplayCache)
+
+	const model = "gemini-3.6-flash-high"
+	for _, sig := range []string{
+		"context_engineering_is_the_way_to_go",
+		"google#context_engineering_is_the_way_to_go",
+	} {
+		item := antigravityReplayTestItem(sig)
+		if CacheAntigravityReasoningReplayItems(model, "bypass-"+sig, [][]byte{item}) {
+			t.Fatalf("CacheAntigravityReasoningReplayItems() accepted bypass sentinel %q", sig)
+		}
+	}
+
+	fcItem := []byte(`{"type":"function_call_part","name":"run","args":{"a":1},"thoughtSignature":"context_engineering_is_the_way_to_go"}`)
+	if !CacheAntigravityReasoningReplayItems(model, "bypass-fc", [][]byte{fcItem}) {
+		t.Fatal("expected valid function_call_part without native signature to cache")
+	}
+	items, ok := GetAntigravityReasoningReplayItems(model, "bypass-fc")
+	if !ok || len(items) != 1 {
+		t.Fatalf("GetAntigravityReasoningReplayItems() = (%q, %v), want 1 item", items, ok)
+	}
+	if ojson.GetBytes(items[0], "thoughtSignature").Exists() {
+		t.Fatalf("function_call_part persisted bypass sentinel as thoughtSignature: %s", items[0])
+	}
+}
+
+func TestAntigravityReasoningReplayDeletedTombstoneDoesNotRefreshTimestamp(t *testing.T) {
+	ClearAntigravityReasoningReplayCache()
+	t.Cleanup(ClearAntigravityReasoningReplayCache)
+
+	const model, session = "gemini-3.6-flash-high", "tombstone-no-refresh"
+	if errDel := DeleteAntigravityReasoningReplayItemRequired(context.Background(), model, session); errDel != nil {
+		t.Fatalf("DeleteAntigravityReasoningReplayItemRequired() error = %v", errDel)
+	}
+
+	key := antigravityReasoningReplayCacheKey(model, session)
+	originalTS := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	antigravityReasoningReplayMu.Lock()
+	entry := antigravityReasoningReplayEntries[key]
+	entry.Timestamp = originalTS
+	antigravityReasoningReplayEntries[key] = entry
+	antigravityReasoningReplayMu.Unlock()
+
+	_, peekSnap, peekFound, errPeek := PeekAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+	if errPeek != nil || peekFound || !peekSnap.found {
+		t.Fatalf("Peek on tombstone = (found=%v, snapFound=%v, err=%v), want (false, true, nil)", peekFound, peekSnap.found, errPeek)
+	}
+	_, getSnap, getFound, errGet := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+	if errGet != nil || getFound || !getSnap.found {
+		t.Fatalf("Get on tombstone = (found=%v, snapFound=%v, err=%v), want (false, true, nil)", getFound, getSnap.found, errGet)
+	}
+
+	antigravityReasoningReplayMu.Lock()
+	afterTS := antigravityReasoningReplayEntries[key].Timestamp
+	antigravityReasoningReplayMu.Unlock()
+	if !afterTS.Equal(originalTS) {
+		t.Fatalf("tombstone timestamp refreshed from %v to %v", originalTS, afterTS)
+	}
+}

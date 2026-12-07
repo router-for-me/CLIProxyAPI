@@ -496,15 +496,11 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 	// The refresh token is preferred over the access token because it stays stable
 	// across access-token rotation. Refresh requests also run before any access token
 	// exists, so this keeps their connection in the same credential pool.
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, key)); refresh != "" {
-			return antigravityCredentialScope("refresh:", refresh)
-		}
+	if refresh := helps.AuthMetadataRefreshToken(auth.Metadata); refresh != "" {
+		return antigravityCredentialScope("refresh:", refresh)
 	}
-	for _, key := range []string{"access_token", "accessToken"} {
-		if access := strings.TrimSpace(metaStringValue(auth.Metadata, key)); access != "" {
-			return antigravityCredentialScope("token:", access)
-		}
+	if access := helps.AuthMetadataAccessToken(auth.Metadata); access != "" {
+		return antigravityCredentialScope("token:", access)
 	}
 	return ""
 }
@@ -639,7 +635,11 @@ func recordAntigravityResponseThoughtSignatures(ctx context.Context, auth *clipr
 }
 
 func validateAntigravityRequestSignatureOwnership(ctx context.Context, doc *ojson.Doc) error {
-	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+	return validateAntigravityRequestSignatureOwnershipForModel(ctx, doc, "")
+}
+
+func validateAntigravityRequestSignatureOwnershipForModel(ctx context.Context, doc *ojson.Doc, modelName string) error {
+	if scope, bound := cache.SignatureCacheScope(ctx); bound && !helps.AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, modelName) {
 		if errContext := ctx.Err(); errContext != nil {
 			return errContext
 		}
@@ -782,13 +782,16 @@ func normalizeAntigravityGeminiFunctionResponseRoles(rawJSON []byte) []byte {
 		hasOtherPart := false
 		parts.ForEach(func(_, part ojson.Result) bool {
 			partCount++
-			switch {
-			case part.Get("functionCall").Exists():
-				calls = append(calls, functionRef{id: part.Get("functionCall.id").String(), name: part.Get("functionCall.name").String()})
-			case part.Get("functionResponse").Exists():
-				responses = append(responses, functionRef{id: part.Get("functionResponse.id").String(), name: part.Get("functionResponse.name").String()})
+			fc, hasFC := antigravityPartFunctionCall(part)
+			fr, _, hasFR := antigravityPartFunctionResponse(part)
+			if hasFC {
+				calls = append(calls, functionRef{id: fc.Get("id").String(), name: fc.Get("name").String()})
+			}
+			if hasFR {
+				responses = append(responses, functionRef{id: fr.Get("id").String(), name: fr.Get("name").String()})
 				responseParts = append(responseParts, json.RawMessage(part.Raw))
-			default:
+			}
+			if !hasFC && !hasFR {
 				hasOtherPart = true
 				otherParts = append(otherParts, json.RawMessage(part.Raw))
 			}
@@ -944,8 +947,7 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			return true
 		}
 		parts.ForEach(func(_, part ojson.Result) bool {
-			fc := part.Get("functionCall")
-			if fc.Exists() {
+			if fc, hasFC := antigravityPartFunctionCall(part); hasFC {
 				id := strings.TrimSpace(fc.Get("id").String())
 				name := strings.TrimSpace(fc.Get("name").String())
 				if id != "" && name != "" && name != "unknown" {
@@ -968,8 +970,8 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			return true
 		}
 		parts.ForEach(func(partIdx, part ojson.Result) bool {
-			fr := part.Get("functionResponse")
-			if !fr.Exists() {
+			fr, frKey, hasFR := antigravityPartFunctionResponse(part)
+			if !hasFR {
 				return true
 			}
 			id := strings.TrimSpace(fr.Get("id").String())
@@ -981,10 +983,11 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			if !ok {
 				return true
 			}
-			updatedPart, errSet := ojson.SetBytes([]byte(part.Raw), "functionResponse.name", realName)
-			if errSet != nil {
+			partDoc := ojson.NewDoc([]byte(part.Raw))
+			if errSet := partDoc.Set(frKey+".name", realName); errSet != nil {
 				return true
 			}
+			updatedPart := partDoc.Bytes()
 			start := part.Index
 			end := start + len(part.Raw)
 			if start < 0 || end < start || end > len(rawJSON) || !bytes.Equal(rawJSON[start:end], []byte(part.Raw)) {

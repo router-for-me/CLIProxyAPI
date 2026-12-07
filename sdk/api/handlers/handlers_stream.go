@@ -84,6 +84,7 @@ func cloneExecutionPoolOptions(opts coreexecutor.Options) coreexecutor.Options {
 	cloned.RequestBeforeAuthInterceptor = nil
 	cloned.RequestAfterAuthInterceptor = nil
 	cloned.WebSocketResponseObserver = nil
+	cloned.CompactionHooks = nil
 	return cloned
 }
 
@@ -100,7 +101,7 @@ func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handler
 	}
 	routeDecision, preparedRoute := preparedModelRouteFromContext(ctx, "")
 	if !preparedRoute {
-		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, execOptions)
+		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, "", execOptions)
 	}
 	if routeDecision.ExecutorPluginID != "" {
 		return ExecutionPoolTarget{}, false
@@ -178,6 +179,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, true))
+	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, true, execOptions)
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
@@ -216,8 +218,13 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		streamResult, errStream = host.ExecutePluginExecutorStream(execCtx, executorPluginID, req, opts)
 	}
 	if errStream != nil {
+		finalMeasurements := measurementCollector.Finalize()
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
-			reporter.PublishFailure(execCtx, errStream)
+			if len(finalMeasurements) > 0 {
+				reporter.PublishFailureWithDetail(execCtx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(finalMeasurements)}, errStream)
+			} else {
+				reporter.PublishFailure(execCtx, errStream)
+			}
 		}
 		errMsg := executionErrorMessage(errStream)
 		lifecycle.completeError(execCtx, errMsg)
@@ -227,9 +234,14 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		return nil, nil, errChan
 	}
 	if streamResult == nil {
+		finalMeasurements := measurementCollector.Finalize()
 		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("plugin executor returned nil stream")}
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
-			reporter.PublishFailure(execCtx, errMsg.Error)
+			if len(finalMeasurements) > 0 {
+				reporter.PublishFailureWithDetail(execCtx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(finalMeasurements)}, errMsg.Error)
+			} else {
+				reporter.PublishFailure(execCtx, errMsg.Error)
+			}
 		}
 		lifecycle.completeError(execCtx, errMsg)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
@@ -311,7 +323,11 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				completionErr = nil
 			}
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
+			finalMeasurements := measurementCollector.Finalize()
 			if reporter != nil && !nestedTracker.hasNestedExecution() {
+				if len(finalMeasurements) > 0 {
+					streamUsage.ObserveMeasurements(finalMeasurements)
+				}
 				if completionOutcome != pluginapi.RequestCompletionSucceeded && completionErr != nil {
 					if !streamUsage.PublishFailure(execCtx, reporter, completionErr) {
 						reporter.PublishFailure(execCtx, completionErr)
@@ -458,7 +474,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		var preparedRoute bool
 		routeDecision, preparedRoute = preparedModelRouteFromContext(ctx, execOptions.SkipRouterPluginID)
 		if !preparedRoute {
-			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, execOptions)
+			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, alt, execOptions)
 		}
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
@@ -515,6 +531,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		RequestBeforeAuthInterceptor: h.requestBeforeAuthInterceptor(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		RequestAfterAuthInterceptor:  h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		WebSocketResponseObserver:    h.webSocketResponseObserver(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
+		CompactionHooks:              h.compactionHooks(lifecycle.requestID(), originalRequestedModel, execOptions.SkipInterceptorPluginID),
 		ProxyURL:                     execOptions.ProxyURL,
 	}
 	if coreexecutor.DownstreamWebsocket(ctx) && execOptions.CallerScope == "" {
@@ -729,7 +746,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	bootstrapEligible := func(err error) bool {
 		if coreauth.IsContinuityTerminatedError(err) ||
 			coreauth.IsRequestStopError(err) ||
-			coreauth.IsTOSViolationError(err) {
+			coreauth.IsTOSViolationError(err) ||
+			coreauth.IsTerminalAuthError(err) ||
+			coreauth.IsStreamTruncatedError(err) ||
+			coreauth.IsAntigravityTOSPoolPauseError(err) ||
+			coreauth.IsUnclassifiedUnauthorizedError(err) {
 			return false
 		}
 		if coreauth.IsAntigravityValidationRequiredError(err) && !coreauth.IsRequestScopedContinueError(err) {

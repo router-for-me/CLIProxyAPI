@@ -94,6 +94,53 @@ func (m *MediaCounts) Clone() *MediaCounts {
 	}
 }
 
+// Measurement holds an optional upstream-metered usage value reported alongside
+// standard token accounting (for example, plugin-reported subscription credits,
+// billable requests, or billed media duration).
+type Measurement struct {
+	Name  string   `json:"name"`
+	Value *float64 `json:"value"`
+	Unit  string   `json:"unit,omitempty"`
+}
+
+// Clone returns a deep copy of Measurement.
+func (m Measurement) Clone() Measurement {
+	return Measurement{
+		Name:  m.Name,
+		Value: cloneFloat64Ptr(m.Value),
+		Unit:  m.Unit,
+	}
+}
+
+// CloneMeasurements returns a deep copy of a slice of Measurement values.
+func CloneMeasurements(items []Measurement) []Measurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]Measurement, len(items))
+	for i := range items {
+		out[i] = items[i].Clone()
+	}
+	return out
+}
+
+// MeasurementsPtr returns a pointer to a cloned non-empty Measurement slice, or nil when empty.
+func MeasurementsPtr(items []Measurement) *[]Measurement {
+	cloned := CloneMeasurements(items)
+	if len(cloned) == 0 {
+		return nil
+	}
+	return &cloned
+}
+
+// MeasurementSlice returns a deep copy of Detail.Measurements when present.
+func (d Detail) MeasurementSlice() []Measurement {
+	if d.Measurements == nil {
+		return nil
+	}
+	return CloneMeasurements(*d.Measurements)
+}
+
 // CostDetails holds optional upstream-reported cost information (e.g. OpenRouter).
 type CostDetails struct {
 	Cost                             *float64 `json:"cost,omitempty"`
