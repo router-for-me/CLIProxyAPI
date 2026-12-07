@@ -106,7 +106,8 @@ func (s antigravityReasoningReplayScope) valid() bool {
 func antigravityFormatCarriesNativeThoughtSignatures(format sdktranslator.Format) bool {
 	switch strings.ToLower(strings.TrimSpace(format.String())) {
 	case sdktranslator.FormatGemini.String(),
-		sdktranslator.FormatInteractions.String():
+		sdktranslator.FormatInteractions.String(),
+		sdktranslator.FormatAntigravity.String():
 		return true
 	default:
 		return false
@@ -1323,12 +1324,7 @@ func (b *antigravityReplayBatch) applyThoughtSignature(itemResult ojson.Result) 
 		return true
 	}
 	partDoc := ojson.NewDoc([]byte(part.Raw))
-	for partDoc.Get("thought_signature").Exists() {
-		beforeLen := partDoc.Len()
-		if errDelete := partDoc.Delete("thought_signature"); errDelete != nil || partDoc.Len() >= beforeLen {
-			break
-		}
-	}
+	partDoc = deleteAntigravityPartThoughtSignatureFieldsPartDoc(partDoc)
 	if errSet := partDoc.Set("thoughtSignature", signature); errSet != nil {
 		return false
 	}
@@ -2059,7 +2055,7 @@ func antigravityRemoveThoughtSignatureFromOtherParts(payload []byte, contentInde
 
 func antigravityHasNativeThoughtSignature(signature string) bool {
 	signature = strings.TrimSpace(signature)
-	return signature != "" && signature != "skip_thought_signature_validator"
+	return signature != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(signature))
 }
 
 func antigravityPartHasNativeThoughtSignature(part ojson.Result) bool {
@@ -2068,6 +2064,9 @@ func antigravityPartHasNativeThoughtSignature(part ojson.Result) bool {
 }
 
 func antigravityPartFunctionCall(part ojson.Result) (ojson.Result, bool) {
+	if !part.IsObject() {
+		return ojson.Result{}, false
+	}
 	if fc := part.Get("functionCall"); fc.IsObject() {
 		return fc, true
 	}
@@ -2077,8 +2076,22 @@ func antigravityPartFunctionCall(part ojson.Result) (ojson.Result, bool) {
 	return ojson.Result{}, false
 }
 
+func antigravityPartFunctionResponse(part ojson.Result) (ojson.Result, string, bool) {
+	if !part.IsObject() {
+		return ojson.Result{}, "", false
+	}
+	if fr := part.Get("functionResponse"); fr.IsObject() {
+		return fr, "functionResponse", true
+	}
+	if fr := part.Get("function_response"); fr.IsObject() {
+		return fr, "function_response", true
+	}
+	return ojson.Result{}, "", false
+}
+
 func antigravityPartHasFunctionResponse(part ojson.Result) bool {
-	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
+	_, _, ok := antigravityPartFunctionResponse(part)
+	return ok
 }
 
 func antigravityReplayPartFingerprint(part ojson.Result) (kind, fingerprint string) {
@@ -2956,16 +2969,10 @@ func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRe
 				continue
 			}
 			path := partPath + ".thoughtSignature"
-			snakePath := partPath + ".thought_signature"
 			ci := int(itemResult.Get("contentIndex").Int())
 			out = antigravityRemoveThoughtSignatureFromOtherParts(out, ci, sig, partPath)
 			doc := ojson.NewDoc(out)
-			for doc.Get(snakePath).Exists() {
-				beforeLen := doc.Len()
-				if errDelete := doc.Delete(snakePath); errDelete != nil || doc.Len() >= beforeLen {
-					break
-				}
-			}
+			deleteAntigravityPartThoughtSignatureFieldsDoc(doc, partPath)
 			if errSet := doc.Set(path, sig); errSet != nil {
 				// antigravityRemoveThoughtSignatureFromOtherParts may already have
 				// rewritten out, so the index has to be refreshed regardless.
@@ -3065,8 +3072,12 @@ func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, pa
 			return payload, false
 		}
 		payload = antigravityRemoveThoughtSignatureFromOtherParts(payload, contentIndex, signature, partPath)
-		updated, errSet := ojson.SetBytes(payload, partPath+".thoughtSignature", signature)
-		return updated, errSet == nil
+		doc := ojson.NewDoc(payload)
+		deleteAntigravityPartThoughtSignatureFieldsDoc(doc, partPath)
+		if errSet := doc.Set(partPath+".thoughtSignature", signature); errSet != nil {
+			return payload, false
+		}
+		return doc.Bytes(), true
 	}
 	if currentID != nativeID && !antigravityFunctionResponsesCanRestoreID(payload, currentID, nativeName) {
 		return payload, false
@@ -3214,6 +3225,7 @@ func mergeAntigravityFunctionCallPartReplayWithSchemas(index *antigravityReplayR
 				deleteAntigravityPartThoughtSignatureFieldsDoc(doc, otherPath)
 			}
 		}
+		deleteAntigravityPartThoughtSignatureFieldsDoc(doc, partPath)
 		if errSet := doc.Set(pathSig, sig); errSet == nil {
 			changed = true
 		}

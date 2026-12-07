@@ -63,6 +63,17 @@ const ErrorCodeHomeExecutorPluginUnavailable = "home_executor_plugin_unavailable
 // emitted while the Antigravity credential pool is paused after a TOS_VIOLATION.
 const ErrorCodeAntigravityTOSPoolPaused = "antigravity_tos_pool_paused"
 
+// ErrorCodeImageGenerationDisabled marks a local pre-send 404 refusal when a
+// credential disables /v1/images/* generation so the pool can fail over to
+// another eligible credential without cooling down the refusing credential.
+const ErrorCodeImageGenerationDisabled = "image_generation_disabled"
+
+// ErrorCodeAntigravityAICodeScopeMissing marks a local pre-send 403 refusal
+// when a credential explicitly lacks the auth/aicode scope
+// (aicode_scope_granted=false) so the pool can fail over to another eligible
+// credential without falling back to v1internal on the same credential.
+const ErrorCodeAntigravityAICodeScopeMissing = "antigravity_aicode_scope_missing"
+
 // ErrorCodeAlternateTokenUnauthorized identifies a 401 produced by a
 // downscoped/alternate bearer token (such as an Antigravity v1alpha aicode
 // token) rather than the primary OAuth access_token. MarkResult must not

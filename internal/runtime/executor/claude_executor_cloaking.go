@@ -3421,6 +3421,11 @@ func applyCloakingInternalDoc(
 		prefixBlocks,
 		isExplicit,
 	)
+	if strings.EqualFold(effectiveEntrypoint, config.ClaudeCloakEntrypointSDKCLI) {
+		if _, errTools := ensureClaudeSDKCLIEmptyToolsDoc(doc); errTools != nil {
+			return false, false, errTools
+		}
+	}
 
 	// Inject cross-model server-side refusal fallbacks only when explicitly
 	// enabled via upstream.claude.server-side-fallback.
@@ -3460,6 +3465,100 @@ func applyCloakingInternalDoc(
 	}
 
 	return true, true, nil
+}
+
+type claudeTopLevelMember struct {
+	key string
+	raw string
+}
+
+// ensureClaudeSDKCLIEmptyToolsDoc emits `"tools": []` on cloaked sdk-cli
+// Messages requests when the caller omitted `tools`, positioning it right
+// after `system` and before `metadata` to match native Claude Code.
+func ensureClaudeSDKCLIEmptyToolsDoc(doc *ojson.Doc) (bool, error) {
+	if doc == nil || doc.Get("tools").Exists() {
+		return false, nil
+	}
+	root := doc.Get("@this")
+	if !root.IsObject() {
+		return false, nil
+	}
+
+	var members []claudeTopLevelMember
+	seen := make(map[string]struct{}, 12)
+	systemIdx := -1
+	metadataIdx := -1
+	canReorder := true
+	root.ForEach(func(key, val ojson.Result) bool {
+		k := strings.Clone(key.String())
+		if k == "" {
+			canReorder = false
+		} else if _, dup := seen[k]; dup {
+			canReorder = false
+		} else {
+			seen[k] = struct{}{}
+		}
+		idx := len(members)
+		if k == "system" && systemIdx < 0 {
+			systemIdx = idx
+		}
+		if k == "metadata" && metadataIdx < 0 {
+			metadataIdx = idx
+		}
+		members = append(members, claudeTopLevelMember{
+			key: k,
+			raw: val.Raw,
+		})
+		return true
+	})
+
+	// Fast path: system is already last and no metadata precedes it, or the
+	// object has duplicate/empty keys where deleting members could alter
+	// downstream validation (e.g. duplicate metadata rejection).
+	if !canReorder || systemIdx < 0 || (systemIdx == len(members)-1 && metadataIdx < 0) {
+		if errSetTools := doc.SetRawBytes("tools", []byte("[]")); errSetTools != nil {
+			return false, fmt.Errorf("inject empty tools for sdk-cli cloak: %w", errSetTools)
+		}
+		return true, nil
+	}
+
+	type reappendMember struct {
+		key  string
+		path string
+		raw  []byte
+	}
+	reappend := make([]reappendMember, 0, len(members)-systemIdx)
+	if metadataIdx >= 0 && metadataIdx < systemIdx {
+		m := members[metadataIdx]
+		reappend = append(reappend, reappendMember{
+			key:  m.key,
+			path: ":" + ojson.Escape(m.key),
+			raw:  append([]byte(nil), m.raw...),
+		})
+	}
+	for idx := systemIdx + 1; idx < len(members); idx++ {
+		m := members[idx]
+		reappend = append(reappend, reappendMember{
+			key:  m.key,
+			path: ":" + ojson.Escape(m.key),
+			raw:  append([]byte(nil), m.raw...),
+		})
+	}
+
+	for _, m := range reappend {
+		if errDelete := doc.Delete(m.path); errDelete != nil {
+			return false, fmt.Errorf("reorder %q for sdk-cli empty tools: %w", m.key, errDelete)
+		}
+	}
+	if errSetTools := doc.SetRawBytes("tools", []byte("[]")); errSetTools != nil {
+		return false, fmt.Errorf("inject empty tools for sdk-cli cloak: %w", errSetTools)
+	}
+	for _, m := range reappend {
+		if errSetMember := doc.SetRawBytes(m.path, m.raw); errSetMember != nil {
+			return false, fmt.Errorf("restore %q after sdk-cli empty tools: %w", m.key, errSetMember)
+		}
+	}
+	return true, nil
 }
 
 type claudeCacheControl struct {

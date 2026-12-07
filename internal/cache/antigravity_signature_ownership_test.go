@@ -550,3 +550,67 @@ func TestAntigravityOwnershipRespectsConfiguredThoughtSignatureTTL(t *testing.T)
 		t.Fatalf("ThoughtSignatureTTL() after reset = %v, want %v", got, SignatureCacheTTL)
 	}
 }
+
+func TestAntigravityOwnershipStandaloneRecordsOnCanceledContext(t *testing.T) {
+	kv := newClockedSignatureKVClient(time.Unix(3000, 0))
+	installOwnershipTestClock(t, kv, false)
+
+	liveCtx := t.Context()
+	canceledCtx, cancel := context.WithCancel(liveCtx)
+	cancel()
+
+	sig := signaturetest.AntigravityCAQSWithChannel(37)
+	RecordAntigravityCredentialSignatureContext(canceledCtx, "account-a", sig)
+
+	if !HasAntigravityCredentialSignatureContext(liveCtx, "account-a", sig) {
+		t.Fatal("Standalone LRU did not record signature ownership when request ctx was already canceled")
+	}
+	if HasAntigravityCredentialSignatureContext(liveCtx, "account-b", sig) {
+		t.Fatal("non-owner account-b must not own sig recorded under account-a")
+	}
+	if !IsForeignAntigravityThoughtSignature(liveCtx, sig, "account-b") {
+		t.Fatal("sig recorded under canceled ctx must be reported foreign for account-b")
+	}
+
+	sigNilCtx := signaturetest.AntigravityCAQSWithChannel(38)
+	RecordAntigravityCredentialSignatureContext(nil, "account-a", sigNilCtx)
+	if !HasAntigravityCredentialSignatureContext(liveCtx, "account-a", sigNilCtx) {
+		t.Fatal("Standalone LRU did not record signature ownership when ctx was nil")
+	}
+}
+
+func TestAntigravityOwnershipHomeSkipsPublishOnCanceledContextAndBackfillsOnLiveHit(t *testing.T) {
+	kv := newClockedSignatureKVClient(time.Unix(4000, 0))
+	installOwnershipTestClock(t, kv, true)
+
+	liveCtx := t.Context()
+	canceledCtx, cancel := context.WithCancel(liveCtx)
+	cancel()
+
+	setCalls := 0
+	kv.onSet = func(context.Context, string) {
+		setCalls++
+	}
+
+	sig := signaturetest.AntigravityCAQSWithChannel(39)
+	RecordAntigravityCredentialSignatureContext(canceledCtx, "account-a", sig)
+
+	if setCalls != 0 {
+		t.Fatalf("Home KVSet calls on canceled ctx = %d, want 0", setCalls)
+	}
+	if _, exists := kv.entries[ownershipTestKey(sig)]; exists {
+		t.Fatal("canceled ownership record must not publish to Home KV")
+	}
+	if HasAntigravityCredentialSignatureContext(liveCtx, "account-b", sig) {
+		t.Fatal("non-owner must not be authorized or trigger backfill from pending local evidence")
+	}
+	if setCalls != 0 {
+		t.Fatalf("non-owner lookup triggered %d Home KVSet calls, want 0", setCalls)
+	}
+	if !HasAntigravityCredentialSignatureContext(liveCtx, "account-a", sig) {
+		t.Fatal("owner live lookup did not backfill pending evidence recorded under canceled ctx")
+	}
+	if setCalls != 1 {
+		t.Fatalf("Home KVSet calls after live owner backfill = %d, want 1", setCalls)
+	}
+}

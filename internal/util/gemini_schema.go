@@ -165,6 +165,68 @@ func DedupeJSONSchemaRequired(raw string) string {
 	return doc.String()
 }
 
+// sanitizeJSONSchemaRequired drops non-string entries and stably deduplicates repeated
+// names in required arrays across schema nodes before any pass stringifies or skips
+// required cleanup (e.g. conjunction-preserving allOf schemas), without modifying literal
+// instance data or dropping names defined in sibling conjunction branches.
+func sanitizeJSONSchemaRequired(raw string) string {
+	root := ojson.Parse(raw)
+	if !root.IsObject() {
+		return raw
+	}
+	walkNode := root
+	walkPrefix := ""
+	keyCount := 0
+	var onlyKey string
+	var onlyVal ojson.Result
+	root.ForEach(func(k, v ojson.Result) bool {
+		keyCount++
+		onlyKey = k.String()
+		onlyVal = v
+		return keyCount < 2
+	})
+	if keyCount == 1 && onlyKey == "schema" && onlyVal.IsObject() {
+		walkNode = onlyVal
+		walkPrefix = "schema"
+	}
+
+	var doc *ojson.Doc
+	walkJSONSchemaFields(walkNode, walkPrefix, func(key string, val ojson.Result, path string) {
+		if key != "required" || !val.IsArray() {
+			return
+		}
+		items := val.Array()
+		if len(items) == 0 {
+			return
+		}
+		seen := make(map[string]struct{}, len(items))
+		unique := make([]string, 0, len(items))
+		for _, item := range items {
+			if item.Type != ojson.String {
+				continue
+			}
+			if _, exists := seen[item.Str]; !exists {
+				seen[item.Str] = struct{}{}
+				unique = append(unique, item.Str)
+			}
+		}
+		if len(unique) != len(items) {
+			if doc == nil {
+				doc = ojson.NewDocString(raw)
+			}
+			if len(unique) == 0 {
+				_ = doc.Delete(path)
+			} else {
+				_ = doc.Set(path, unique)
+			}
+		}
+	})
+	if doc == nil {
+		return raw
+	}
+	return doc.String()
+}
+
 // cleanJSONSchema performs the core cleaning operations on the JSON schema.
 func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	// Phase 0: Normalize malformed schemas (e.g. bare property maps and boolean required from MCP tools).
@@ -172,12 +234,14 @@ func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	// local references are inlined and allOf/union structures are resolved, so synthetic placeholders
 	// do not clobber items supplied by $ref targets or allOf branches.
 	jsonStr = normalizeMalformedSchemaObjects(jsonStr)
-	jsonStr = DedupeJSONSchemaRequired(jsonStr)
+	jsonStr = sanitizeJSONSchemaRequired(jsonStr)
 	jsonStr = NormalizeJSONSchemaNumericConstraints(jsonStr)
 
 	// Phase 1: Convert and add hints. Every cleaner removes $defs/definitions later, so local
 	// references must be expanded here for every route; otherwise nested fields are lost.
-	jsonStr = inlineLocalRefsForClean(jsonStr)
+	if inlined := inlineLocalRefsForClean(jsonStr); inlined != jsonStr {
+		jsonStr = sanitizeJSONSchemaRequired(inlined)
+	}
 	jsonStr = convertRefsToHints(jsonStr, options.antigravitySemantics)
 	jsonStr = convertConstToEnum(jsonStr)
 	var strippedEnumHints []strippedEnumHint
@@ -279,12 +343,16 @@ func sanitizeArrayItems(jsonStr string, options jsonSchemaCleanOptions) string {
 			continue
 		}
 		typePath := joinPath(parentPath, "type")
-		t := doc.Get(typePath).String()
-		if t == "" {
+		typeVal := doc.Get(typePath)
+		if !typeVal.Exists() || typeVal.Type == ojson.Null || (typeVal.Type == ojson.String && typeVal.String() == "") {
 			if doc.Set(typePath, "array") == nil {
 				modified = true
 			}
-		} else if !strings.EqualFold(t, "array") {
+		} else if isArr, isNumeric := isArraySchemaTypeResult(typeVal); isArr {
+			if isNumeric && doc.Set(typePath, "array") == nil {
+				modified = true
+			}
+		} else {
 			if doc.Delete(p) == nil {
 				modified = true
 			}
@@ -314,8 +382,15 @@ func sanitizeArrayItems(jsonStr string, options jsonSchemaCleanOptions) string {
 	modified = false
 	for _, p := range typePaths {
 		parentPath := trimSuffix(p, ".type")
-		if isPropertyDefinition(parentPath) || !isArrayDeclaredType(doc.Get(p).Value()) {
+		if isPropertyDefinition(parentPath) {
 			continue
+		}
+		isArr, isNumeric := isArraySchemaTypeResult(doc.Get(p))
+		if !isArr {
+			continue
+		}
+		if isNumeric && doc.Set(p, "array") == nil {
+			modified = true
 		}
 		if doc.Get(joinPath(parentPath, "items")).Exists() || doc.Get(joinPath(parentPath, "$ref")).Exists() {
 			continue
@@ -679,21 +754,28 @@ func isNonObjectDeclaredType(t any) bool {
 	return false
 }
 
-func isArrayDeclaredType(t any) bool {
-	switch typeValue := t.(type) {
-	case string:
-		return strings.EqualFold(typeValue, "array")
-	case json.Number:
-		typeName, ok := declaredProtoSchemaTypeName(typeValue)
-		return ok && typeName == "array"
-	case []any:
-		for _, item := range typeValue {
-			if itemType, ok := item.(string); ok && strings.EqualFold(itemType, "array") {
-				return true
+func isArraySchemaTypeResult(val ojson.Result) (isArray, isNumericProto bool) {
+	switch val.Type {
+	case ojson.String:
+		return strings.EqualFold(val.String(), "array"), false
+	case ojson.Number:
+		n, ok := parseSchemaNonNegativeInt(val.Raw)
+		if !ok {
+			return false, false
+		}
+		typeName, okType := protoSchemaTypeName(n)
+		return okType && typeName == "array", okType && typeName == "array"
+	case ojson.JSON:
+		if !val.IsArray() {
+			return false, false
+		}
+		for _, elem := range val.Array() {
+			if arr, _ := isArraySchemaTypeResult(elem); arr {
+				return true, false
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 func isAPIRequestDocument(m map[string]any) bool {
@@ -2457,7 +2539,7 @@ func flattenAnyOfOneOf(jsonStr string, preserveOneOf, flattenMultiBranch bool) s
 			}
 		}
 
-		if len(allTypes) > 1 {
+		if len(candidateItems) > 1 && len(allTypes) > 1 {
 			hint := "Accepts: " + strings.Join(allTypes, " | ")
 			appendHintDoc(selectedDoc, "", hint)
 			selectedModified = true
@@ -2481,24 +2563,88 @@ func flattenAnyOfOneOf(jsonStr string, preserveOneOf, flattenMultiBranch bool) s
 func selectBest(items []ojson.Result) (bestIdx int, types []string) {
 	bestScore := -1
 	for i, item := range items {
-		t := item.Get("type").String()
+		typeVal := item.Get("type")
 		score := 0
+		var branchTypes []string
 
-		switch {
-		case t == "object" || item.Get("properties").Exists():
-			score, t = 3, orDefault(t, "object")
-		case t == "array" || item.Get("items").Exists():
-			score, t = 2, orDefault(t, "array")
-		case t != "" && t != "null":
-			score = 1
-		case t == "null":
-			score, t = 0, "null"
-		default:
-			score, t = 0, ""
+		if typeVal.IsArray() {
+			hasNull := false
+			var nonNullTypes []string
+			for _, elem := range typeVal.Array() {
+				if elem.Type != ojson.String {
+					continue
+				}
+				et := elem.String()
+				if et == "" {
+					continue
+				}
+				branchTypes = append(branchTypes, et)
+				if et == "null" {
+					hasNull = true
+				} else {
+					nonNullTypes = append(nonNullTypes, et)
+				}
+			}
+
+			// Score using the same single-type projection flattenTypeArrays will apply so
+			// a branch that flattens to a scalar does not outrank an object/array branch.
+			projectedType := ""
+			if len(nonNullTypes) > 0 {
+				if item.Get("items").Exists() && contains(nonNullTypes, "array") {
+					projectedType = "array"
+				} else if item.Get("properties").Exists() && contains(nonNullTypes, "object") {
+					projectedType = "object"
+				} else {
+					projectedType = nonNullTypes[0]
+				}
+			} else if hasNull {
+				projectedType = "null"
+			}
+
+			effectiveType := projectedType
+			if effectiveType == "" {
+				switch {
+				case item.Get("properties").Exists():
+					effectiveType = "object"
+					branchTypes = append(branchTypes, "object")
+				case item.Get("items").Exists():
+					effectiveType = "array"
+					branchTypes = append(branchTypes, "array")
+				}
+			}
+			switch {
+			case effectiveType == "object":
+				score = 3
+			case effectiveType == "array":
+				score = 2
+			case effectiveType != "" && effectiveType != "null":
+				score = 1
+			default:
+				score = 0
+			}
+		} else {
+			t := typeVal.String()
+			switch {
+			case t == "object" || item.Get("properties").Exists():
+				score, t = 3, orDefault(t, "object")
+			case t == "array" || item.Get("items").Exists():
+				score, t = 2, orDefault(t, "array")
+			case t != "" && t != "null":
+				score = 1
+			case t == "null":
+				score, t = 0, "null"
+			default:
+				score, t = 0, ""
+			}
+			if t != "" {
+				branchTypes = append(branchTypes, t)
+			}
 		}
 
-		if t != "" {
-			types = append(types, t)
+		for _, t := range branchTypes {
+			if !contains(types, t) {
+				types = append(types, t)
+			}
 		}
 		if score > bestScore {
 			bestScore, bestIdx = score, i
@@ -2546,6 +2692,8 @@ func flattenTypeArrays(jsonStr string, preserveNativeNullable bool) string {
 			} else {
 				firstType = nonNullTypes[0]
 			}
+		} else if hasNull {
+			firstType = "null"
 		}
 
 		_ = doc.Set(p, firstType)
@@ -2586,8 +2734,11 @@ func flattenTypeArrays(jsonStr string, preserveNativeNullable bool) string {
 
 		var filtered []string
 		for _, required := range req.Array() {
-			if !contains(fields, required.String()) {
-				filtered = append(filtered, required.String())
+			if required.Type != ojson.String {
+				continue
+			}
+			if !contains(fields, required.Str) {
+				filtered = append(filtered, required.Str)
 			}
 		}
 		if len(filtered) == 0 {
@@ -2729,15 +2880,24 @@ func cleanupRequiredFields(jsonStr string) string {
 			continue
 		}
 
-		var valid []string
-		for _, r := range req.Array() {
-			key := r.String()
+		reqItems := req.Array()
+		seen := make(map[string]struct{}, len(reqItems))
+		valid := make([]string, 0, len(reqItems))
+		for _, r := range reqItems {
+			if r.Type != ojson.String {
+				continue
+			}
+			key := r.Str
+			if _, exists := seen[key]; exists {
+				continue
+			}
 			if props.Get(escapeGJSONPathKey(key)).Exists() {
+				seen[key] = struct{}{}
 				valid = append(valid, key)
 			}
 		}
 
-		if len(valid) != len(req.Array()) {
+		if len(valid) != len(reqItems) {
 			if len(valid) == 0 {
 				_ = doc.Delete(p)
 			} else {

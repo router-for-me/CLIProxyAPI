@@ -44,6 +44,22 @@ func DownstreamWebsocket(ctx context.Context) bool {
 	return ok && enabled
 }
 
+// WithoutWebsocketTransport returns a child context detached from outer downstream
+// websocket transport state and per-turn attempt/local-turn trackers while preserving
+// cancellation, auth, tracing, and usage values.
+func WithoutWebsocketTransport(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, downstreamWebsocketContextKey{}, false)
+	ctx = context.WithValue(ctx, requireUpstreamWebsocketContextKey{}, false)
+	ctx = context.WithValue(ctx, websocketInputKey{}, nil)
+	ctx = context.WithValue(ctx, localWebsocketTurnTrackerContextKey{}, nil)
+	ctx = context.WithValue(ctx, upstreamAttemptTrackerContextKey{}, nil)
+	ctx = context.WithValue(ctx, continuityWaitObserverContextKey{}, nil)
+	return ctx
+}
+
 // WithRequiredUpstreamWebsocket marks a request whose incremental context is valid only on the current upstream websocket.
 func WithRequiredUpstreamWebsocket(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -94,7 +110,7 @@ func UpstreamAttempted(ctx context.Context) bool {
 // SetUpstreamAttemptModel records a provider-selected model for this attempt.
 func SetUpstreamAttemptModel(ctx context.Context, model string) {
 	if ctx != nil {
-		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok {
+		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok && tracker != nil {
 			tracker.model.Store(&model)
 		}
 	}
@@ -103,7 +119,7 @@ func SetUpstreamAttemptModel(ctx context.Context, model string) {
 // UpstreamAttemptModel reports the provider-selected model, if any.
 func UpstreamAttemptModel(ctx context.Context) string {
 	if ctx != nil {
-		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok {
+		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok && tracker != nil {
 			if model := tracker.model.Load(); model != nil {
 				return *model
 			}

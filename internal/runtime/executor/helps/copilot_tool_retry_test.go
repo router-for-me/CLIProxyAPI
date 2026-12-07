@@ -21,7 +21,7 @@ func TestCopilotToolRetryConcurrent(t *testing.T) {
 		plan := &CopilotAutoPlan{tools: &copilotToolHistory{}, turn: CopilotTurn{interaction: uuid.New()}}
 		req := cliproxyexecutor.Request{Payload: []byte(`{"result":"blue"}`)}
 		opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAI}
-		begin := func(ctx context.Context) (*CopilotToolReply, func(*CopilotToolReply), error) {
+		begin := func(ctx context.Context) (*CopilotToolReply, CopilotToolFinish, error) {
 			return router.BeginToolRetry(ctx, plan, req, opts, false)
 		}
 		_, finish, err := begin(t.Context())
@@ -48,7 +48,9 @@ func TestCopilotToolRetryConcurrent(t *testing.T) {
 					t.Errorf("waiting on a failed attempt: %v", errBegin)
 				case publish != nil:
 					owners.Add(1)
-					publish(want)
+					if errPublish := publish(want, true); errPublish != nil {
+						t.Error(errPublish)
+					}
 				case reply != want:
 					t.Error("waiter received a different tool reply")
 				default:
@@ -60,7 +62,9 @@ func TestCopilotToolRetryConcurrent(t *testing.T) {
 		if owners.Load() != 0 || replays.Load() != 0 {
 			t.Fatal("a waiter bypassed the in-flight request")
 		}
-		finish(nil)
+		if errFinish := finish(nil, false); errFinish != nil {
+			t.Fatal(errFinish)
+		}
 		synctest.Wait()
 		if owners.Load() != 1 || replays.Load() != 3 {
 			t.Fatalf("after the failed attempt: owners=%d, replays=%d", owners.Load(), replays.Load())
@@ -71,7 +75,7 @@ func TestCopilotToolRetryConcurrent(t *testing.T) {
 func TestCopilotToolRetryEviction(t *testing.T) {
 	var router CopilotAutoRouter
 	plan := &CopilotAutoPlan{tools: &copilotToolHistory{}, turn: CopilotTurn{interaction: uuid.New()}}
-	begin := func(n int) (*CopilotToolReply, func(*CopilotToolReply), error) {
+	begin := func(n int) (*CopilotToolReply, CopilotToolFinish, error) {
 		req := cliproxyexecutor.Request{Payload: fmt.Appendf(nil, `{"result":%d}`, n)}
 		return router.BeginToolRetry(t.Context(), plan, req, cliproxyexecutor.Options{}, false)
 	}
@@ -80,7 +84,9 @@ func TestCopilotToolRetryEviction(t *testing.T) {
 		if err != nil || finish == nil {
 			t.Fatalf("request %d did not acquire a new entry: %v", i, err)
 		}
-		finish(&CopilotToolReply{Response: cliproxyexecutor.Response{Payload: []byte("ok")}})
+		if errFinish := finish(&CopilotToolReply{Response: cliproxyexecutor.Response{Payload: []byte("ok")}}, true); errFinish != nil {
+			t.Fatal(errFinish)
+		}
 	}
 	_, owner, err := begin(0)
 	var status copilot.AutoSelectionError

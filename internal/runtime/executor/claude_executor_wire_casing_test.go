@@ -24,9 +24,6 @@ var claudeCode2_1_220WireHeaderOrder = []string{
 	"Accept",
 	"Authorization",
 	"Content-Type",
-	"X-Claude-Code-Prompt-Id",
-	"X-Claude-Code-Request-Class",
-	"X-Claude-Code-Sandy-Plover",
 	"X-Claude-Code-Session-Id",
 	"X-Stainless-Arch",
 	"X-Stainless-Lang",
@@ -40,6 +37,9 @@ var claudeCode2_1_220WireHeaderOrder = []string{
 	"anthropic-dangerous-direct-browser-access",
 	"anthropic-version",
 	"x-app",
+	"x-claude-code-prompt-id",
+	"x-claude-code-request-class",
+	"x-claude-code-sandy-plover",
 	"x-client-request-id",
 }
 

@@ -159,9 +159,9 @@ func isManagedClaudeBeta(beta string) bool {
 //	11 mid-conversation-tool-changes-2026-07-01  models accepting a role=system turn, except Sonnet 5
 //	12 inline-tools-2026-09-15            inline tool_addition blocks, or requested
 //	13 advisor-tool-2026-03-01            requests declaring advisor tools or requesting advisor beta
+//	13b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	14 thinking-token-count-2026-05-13    every request except quota probes
 //	15 advanced-tool-use-2025-11-20       requests using tool search or another advanced tool-use feature
-//	15b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	16 mid-conversation-system-clear-at-2026-08-21  progress-display models, messages with clear_at, or requested
 //	17 effort-2025-11-24                  effort-supporting models with active thinking
 //	18 dangerous-tool-use-2026-09-03      safeguards body, or requested
@@ -238,14 +238,14 @@ func claudeCodeCLIBetasForEntrypoint(body []byte, requested map[string]bool, oau
 	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body) {
 		betas = append(betas, claudeAdvisorToolBeta)
 	}
+	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
+		betas = append(betas, claudeToolProvenanceBeta)
+	}
 	if !isQuotaProbe || requested[claudeThinkingTokenCountBeta] {
 		betas = append(betas, claudeThinkingTokenCountBeta)
 	}
 	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(body) {
 		betas = append(betas, claudeAdvancedToolUseBeta)
-	}
-	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
-		betas = append(betas, claudeToolProvenanceBeta)
 	}
 	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
@@ -840,9 +840,9 @@ var claudeFirstPartyBetaCanonicalOrder = []string{
 	claudeMidConvToolChangesBeta,
 	claudeInlineToolsBeta,
 	claudeAdvisorToolBeta,
+	claudeToolProvenanceBeta,
 	claudeThinkingTokenCountBeta,
 	claudeAdvancedToolUseBeta,
-	claudeToolProvenanceBeta,
 	claudeMidConvSystemClearAtBeta,
 	claudeEffortBeta,
 	claudeDangerousToolUseBeta,
@@ -2050,14 +2050,17 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Resp
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing
-// Claude Code 2.1.220 puts on the wire. Only the names that differ are listed;
-// the other twelve already survive canonicalisation unchanged.
+// Claude Code puts on the wire. Only the names that differ are listed;
+// the remaining headers already survive canonicalisation unchanged.
 var claudeWireHeaderCasing = map[string]string{
-	"X-Stainless-Os":      "X-Stainless-OS",
-	"Anthropic-Beta":      "anthropic-beta",
-	"Anthropic-Version":   "anthropic-version",
-	"X-App":               "x-app",
-	"X-Client-Request-Id": "x-client-request-id",
+	"X-Stainless-Os":              "X-Stainless-OS",
+	"Anthropic-Beta":              "anthropic-beta",
+	"Anthropic-Version":           "anthropic-version",
+	"X-App":                       "x-app",
+	"X-Claude-Code-Prompt-Id":     "x-claude-code-prompt-id",
+	"X-Claude-Code-Request-Class": "x-claude-code-request-class",
+	"X-Claude-Code-Sandy-Plover":  "x-claude-code-sandy-plover",
+	"X-Client-Request-Id":         "x-client-request-id",
 
 	"Anthropic-Dangerous-Direct-Browser-Access": "anthropic-dangerous-direct-browser-access",
 }
