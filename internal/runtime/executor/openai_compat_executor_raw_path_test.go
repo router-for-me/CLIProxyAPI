@@ -446,7 +446,7 @@ func TestOpenAICompatRawPath_EndpointPath(t *testing.T) {
 		{"keeps v1 verbatim", "openai", "/v1/embeddings", "/v1/embeddings"},
 		{"native-looking name is still honoured", "openai", "/chat/completions", "/chat/completions"},
 		{"trimmed", "openai", "  /embeddings  ", "/embeddings"},
-		{"image format ignores key", "openai-image", "/embeddings", ""},
+		{"image format honours the declared target", "openai-image", "/embeddings", "/embeddings"},
 		{"missing leading slash", "openai", "embeddings", ""},
 		{"host injection", "openai", "@evil.com/x", ""},
 		{"host injection after slash", "openai", "/@evil.com/x", ""},
@@ -629,6 +629,9 @@ func TestOpenAICompatRawPath_ArrayBodyWithPayloadRules(t *testing.T) {
 	respond := `{"ok":true}`
 	server, capture := newRawPathServer(t, &status, &respond)
 	exec, auth := newRawPathExecutor(server.URL)
+	// Payload rules address object paths; an array root has no such paths, so the
+	// contract here is only that the array is accepted and left byte-identical
+	// (the object-only guard used to skip the finalizer entirely).
 	exec.cfg.Payload.Default = []config.PayloadRule{{
 		Models: []config.PayloadModelRule{{Name: "upstream-model"}},
 		Params: map[string]any{"metadata.user_id": "configured"},
