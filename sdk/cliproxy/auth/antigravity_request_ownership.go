@@ -12,6 +12,15 @@ import (
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+type antigravityQuotaFailover uint8
+
+const (
+	antigravityQuotaFailoverDisabled antigravityQuotaFailover = iota
+	antigravityQuotaFailoverEligible
+	antigravityQuotaFailoverActive
 )
 
 // antigravityOAuthLineage is runtime evidence, never deserialized from auth data.
@@ -257,38 +266,126 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 	attempts := requestAttemptedAuthsFromContext(ctx)
 	attempts.boundRequestMaterial = bound
 	attempts.allowOrdinaryFailover = !bound
+	if bound && (opts.SourceFormat == sdktranslator.FormatGemini || opts.SourceFormat == sdktranslator.FormatAntigravity) &&
+		!antigravityRequestRequiresSameCredential(req.Payload, true) &&
+		!antigravityRequestRequiresSameCredential(opts.OriginalRequest, true) {
+		attempts.quotaFailover = antigravityQuotaFailoverEligible
+	}
 	return ctx
 }
 
 func hasAntigravityBoundRequestMaterial(payload []byte) bool {
+	return antigravityRequestRequiresSameCredential(payload, false)
+}
+
+func antigravityRequestRequiresSameCredential(payload []byte, allowThoughtSignatures bool) bool {
 	if cliproxysession.IsAntigravityPromptCacheKeepalivePayload(payload) {
 		return true
 	}
-	var scan func(ojson.Result) bool
-	scan = func(node ojson.Result) bool {
+	type location uint8
+	const (
+		root location = iota
+		request
+		contents
+		parts
+		other
+	)
+	var scan func(ojson.Result, location) bool
+	scan = func(node ojson.Result, scope location) bool {
 		if !node.IsObject() && !node.IsArray() {
 			return false
 		}
 		found := false
 		node.ForEach(func(key, value ojson.Result) bool {
 			if node.IsArray() {
-				found = scan(value)
+				found = scan(value, scope)
 				return !found
 			}
 			switch key.Str {
-			case "thoughtSignature", "thought_signature", "signature", "encrypted_content", "continuationToken", "continuation_token":
+			case "thoughtSignature", "thought_signature":
+				// The cross-account scrubber handles signatures in Gemini content parts.
+				if allowThoughtSignatures && scope == parts {
+					return true
+				}
+				fallthrough
+			case "signature", "encrypted_content", "continuationToken", "continuation_token":
 				if value.Type == ojson.String {
 					s := strings.TrimSpace(value.String())
 					found = s != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(s))
 				}
-			case "request", "aicode", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "toolCall", "tool_call", "toolResponse", "tool_response", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
-				found = scan(value)
+			case "request":
+				childScope := other
+				if scope == root {
+					childScope = request
+				}
+				found = scan(value, childScope)
+			case "contents":
+				childScope := other
+				if scope == root || scope == request {
+					childScope = contents
+				}
+				found = scan(value, childScope)
+			case "parts":
+				childScope := other
+				if scope == contents {
+					childScope = parts
+				}
+				found = scan(value, childScope)
+			case "aicode", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "toolCall", "tool_call", "toolResponse", "tool_response", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
+				found = scan(value, other)
 			}
 			return !found
 		})
 		return found
 	}
-	return scan(ojson.ParseBytes(payload))
+	return scan(ojson.ParseBytes(payload), root)
+}
+
+// Allow the executor's cross-account signature cleanup after quota rejection.
+// The request must have returned before any response was handed to the caller.
+func allowAntigravitySignatureQuotaFailover(ctx context.Context, provider string, auth *Auth, err error) {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil || auth == nil || !isAntigravityProvider(provider) ||
+		statusCodeFromError(err) != http.StatusTooManyRequests || isRequestStopError(err) ||
+		isRequestTerminatedError(err) || isCredentialTerminatedError(err) ||
+		!isAntigravityCreditsQuota429(err, retryAfterFromError(err)) {
+		return
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if attempts.quotaFailover == antigravityQuotaFailoverDisabled ||
+		attempts.provider != "antigravity" || attempts.credential == nil || attempts.credential.ID != auth.ID {
+		return
+	}
+	attempts.quotaFailover = antigravityQuotaFailoverActive
+	recordRequestRefusedAuth(ctx, auth.ID)
+}
+
+func antigravitySignatureQuotaFailoverActive(ctx context.Context) bool {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return false
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	return attempts.quotaFailover == antigravityQuotaFailoverActive
+}
+
+func protectAntigravityQuotaFailoverAfterRewrite(ctx context.Context, body []byte) error {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return nil
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if attempts.quotaFailover == antigravityQuotaFailoverDisabled || !antigravityRequestRequiresSameCredential(body, true) {
+		return nil
+	}
+	if attempts.quotaFailover == antigravityQuotaFailoverActive {
+		return antigravityCredentialReplayError()
+	}
+	attempts.quotaFailover = antigravityQuotaFailoverDisabled
+	return nil
 }
 
 func isAntigravityRevokedGrantError(err error) bool {
@@ -324,6 +421,7 @@ func LockAntigravityRequestCredential(ctx context.Context) {
 	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
 		attempts.mu.Lock()
 		attempts.allowOrdinaryFailover = false
+		attempts.quotaFailover = antigravityQuotaFailoverDisabled
 		attempts.mu.Unlock()
 	}
 }

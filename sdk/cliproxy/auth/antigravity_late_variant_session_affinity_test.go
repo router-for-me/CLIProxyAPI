@@ -23,6 +23,134 @@ func (e *lateVariantStatusError) Error() string              { return e.msg }
 func (e *lateVariantStatusError) StatusCode() int            { return e.code }
 func (e *lateVariantStatusError) RetryAfter() *time.Duration { return e.retryAfter }
 
+func TestAntigravitySignedStreamQuotaFailover(t *testing.T) {
+	const (
+		provider   = "antigravity"
+		routeModel = "gemini-4-hydrogen-xhigh"
+		targetHigh = "gemini-4-hydrogen-high"
+	)
+	testCases := []struct {
+		name           string
+		policy         string
+		modelFields    string
+		upstream429    bool
+		useLCP         bool
+		rewriteContext bool
+		wantFailover   bool
+	}{
+		{name: "local cooldown with LCP", policy: SessionAffinityRebindOnAny, useLCP: true, wantFailover: true},
+		{name: "upstream quota", policy: SessionAffinityRebindOnQuota, upstream429: true, wantFailover: true},
+		{name: "never rebind", policy: SessionAffinityRebindOnNever},
+		{name: "encrypted context stays bound", policy: SessionAffinityRebindOnAny, modelFields: `,"encrypted_content":"bound-state"`},
+		{name: "rewritten encrypted context stays bound", policy: SessionAffinityRebindOnAny, rewriteContext: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, affinity, first, second := setupAntigravityLateVariantAffinityFixture(t, tc.policy)
+			ctx := t.Context()
+			retryAfter := 141 * time.Hour
+			exhausted := false
+			failovers := 0
+			manager.RegisterExecutor(scriptedFailoverExecutor{
+				provider: provider,
+				stream: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+					target := SelectAntigravityModel(ctx, auth, req.Model, "high", nil).ID
+					if err := CheckAntigravityTargetModel(ctx, auth, target, time.Now(), false); err != nil {
+						return nil, RejectAntigravityTarget(err)
+					}
+					cliproxyexecutor.SetUpstreamAttemptModel(ctx, target)
+					if auth.ID == first.ID && exhausted {
+						return nil, &lateVariantStatusError{
+							code:       http.StatusTooManyRequests,
+							msg:        `{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+							retryAfter: &retryAfter,
+						}
+					}
+					if auth.ID == second.ID {
+						failovers++
+						if opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] != true {
+							t.Error("alternate credential must use cross-account signature cleanup")
+						}
+					}
+					chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(auth.ID)}
+					close(chunks)
+					return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+				},
+			})
+
+			req := cliproxyexecutor.Request{Model: routeModel, Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)}
+			opts := cliproxyexecutor.Options{
+				Headers:         http.Header{"Session-Id": []string{"signed-quota-session"}},
+				SourceFormat:    sdktranslator.FormatGemini,
+				OriginalRequest: req.Payload,
+				Stream:          true,
+			}
+			if tc.useLCP {
+				opts.Headers = nil
+				opts.Metadata = map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "signed-quota-caller"}
+			}
+			read := func(result *cliproxyexecutor.StreamResult, want string) {
+				t.Helper()
+				var output string
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					output += string(chunk.Payload)
+				}
+				if output != want {
+					t.Fatalf("stream credential = %q, want %q", output, want)
+				}
+			}
+			initial, err := manager.ExecuteStream(ctx, []string{provider}, req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read(initial, first.ID)
+
+			if tc.upstream429 {
+				exhausted = true
+			} else {
+				attemptCtx := manager.newUpstreamAttemptContext(ctx)
+				cliproxyexecutor.SetUpstreamAttemptModel(attemptCtx, targetHigh)
+				manager.MarkResult(attemptCtx, Result{
+					AuthID: first.ID, Provider: provider, Model: routeModel, RouteModel: routeModel,
+					RetryAfter: &retryAfter,
+					Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED"},
+				})
+			}
+
+			req.Payload = []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"answer","thoughtSignature":"signed-history"` + tc.modelFields + `}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+			opts.OriginalRequest = req.Payload
+			if tc.rewriteContext {
+				opts.RequestAfterAuthInterceptor = func(context.Context, cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+					return cliproxyexecutor.RequestAfterAuthInterceptResponse{
+						Body: []byte(`{"contents":[{"role":"model","parts":[{"text":"answer","encrypted_content":"bound-state"}]}]}`),
+					}
+				}
+			}
+			next, err := manager.ExecuteStream(ctx, []string{provider}, req, opts)
+			wantBinding := first.ID
+			if tc.wantFailover {
+				if err != nil {
+					t.Fatal(err)
+				}
+				read(next, second.ID)
+				wantBinding = second.ID
+				if failovers != 1 {
+					t.Fatalf("alternate attempts = %d, want 1", failovers)
+				}
+			} else if statusCodeFromError(err) != http.StatusTooManyRequests || failovers != 0 {
+				t.Fatalf("expected 429 without failover, got err=%v alternate attempts=%d", err, failovers)
+			}
+			if bound, ok := affinity.boundAuthForRequest([]string{provider}, routeModel, opts); !ok || bound != wantBinding {
+				t.Fatalf("session bound to %q, want %q", bound, wantBinding)
+			}
+		})
+	}
+}
+
 func setupAntigravityLateVariantAffinityFixture(t *testing.T, rebindOn string) (*Manager, *SessionAffinitySelector, *Auth, *Auth) {
 	t.Helper()
 	withQuotaCooldownEnabled(t)

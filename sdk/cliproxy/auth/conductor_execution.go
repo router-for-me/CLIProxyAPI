@@ -1147,6 +1147,7 @@ type requestAuthIDSet struct {
 	antigravityCredentials map[string]*Auth
 	boundRequestMaterial   bool
 	allowOrdinaryFailover  bool
+	quotaFailover          antigravityQuotaFailover
 }
 
 func (s *requestAuthIDSet) add(authID string) {
@@ -1192,7 +1193,8 @@ func committedAntigravityCredentialID(ctx context.Context) string {
 	}
 	attempts.mu.Lock()
 	defer attempts.mu.Unlock()
-	if attempts.allowOrdinaryFailover || attempts.credential == nil || canonicalSchedulingProvider(attempts.provider) != "antigravity" {
+	if attempts.allowOrdinaryFailover || attempts.quotaFailover == antigravityQuotaFailoverActive ||
+		attempts.credential == nil || canonicalSchedulingProvider(attempts.provider) != "antigravity" {
 		return ""
 	}
 	return strings.TrimSpace(attempts.credential.ID)
@@ -1306,8 +1308,10 @@ func verifyAntigravityRequestCredential(ctx context.Context, provider string, au
 	provider = canonicalSchedulingProvider(provider)
 	attempts.mu.Lock()
 	defer attempts.mu.Unlock()
+	quotaFailover := attempts.quotaFailover == antigravityQuotaFailoverActive &&
+		provider == "antigravity" && attempts.provider == "antigravity"
 	if previous := attempts.credential; previous != nil && (provider == "antigravity" || attempts.provider == "antigravity") &&
-		(attempts.provider != provider || previous.ID != auth.ID) && !attempts.allowOrdinaryFailover {
+		(attempts.provider != provider || previous.ID != auth.ID) && !attempts.allowOrdinaryFailover && !quotaFailover {
 		return antigravityCredentialReplayError()
 	}
 	if provider == "antigravity" {
@@ -1382,6 +1386,11 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 	prevHeaders := opts.Headers
 	opts.Headers = mergeRequestHeaders(opts.Headers, resp.Headers, resp.ClearHeaders)
 	if len(resp.Body) > 0 {
+		if isAntigravityProvider(provider) {
+			if err := protectAntigravityQuotaFailoverAfterRewrite(ctx, resp.Body); err != nil {
+				return req, opts, err
+			}
+		}
 		req.Payload = resp.Body
 		opts.OriginalRequest = resp.Body
 	}
@@ -1660,6 +1669,9 @@ func unwrapBootstrapSyncError(err error) error {
 }
 
 func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if antigravitySignatureQuotaFailoverActive(ctx) {
+		providers = []string{"antigravity"}
+	}
 	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
 		if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != committedID {
 			return nil, nil, "", antigravityCredentialReplayError()
@@ -2011,6 +2023,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			return resp, nil
 		}
 		if authErr != nil {
+			if !homeMode {
+				allowAntigravitySignatureQuotaFailover(ctx, provider, auth, authErr)
+			}
 			if isCredentialTerminatedError(authErr) {
 				lastErr = authErr
 				if homeMode {
@@ -2851,6 +2866,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
 			errStream = markAttemptProvider(errStream, provider)
+			if !homeMode {
+				allowAntigravitySignatureQuotaFailover(ctx, provider, auth, errStream)
+			}
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
 				recordRequestRefusedAuth(ctx, auth.ID)
 			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, retryAfterFromError(errStream)) {
