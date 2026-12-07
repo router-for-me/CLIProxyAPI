@@ -424,6 +424,12 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
 	}
+	if requireImageGen, globalDisabledAll := imageGenerationEligibilityFromContext(ctx); requireImageGen {
+		meta[coreexecutor.RequireImageGenerationMetadataKey] = true
+		if globalDisabledAll {
+			meta[coreexecutor.GlobalDisableImageGenerationAllMetadataKey] = true
+		}
+	}
 	return meta
 }
 

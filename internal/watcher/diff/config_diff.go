@@ -450,6 +450,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			}
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-cooling", i), o.DisableCooling, n.DisableCooling)
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-codex-cloaking", i), o.DisableCodexCloaking, n.DisableCodexCloaking)
+			changes = appendOptionalDisableImageGenerationChange(changes, fmt.Sprintf("codex[%d].disable-image-generation", i), o.DisableImageGeneration, n.DisableImageGeneration)
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("codex[%d].api-key: updated", i))
 			}
@@ -766,6 +767,30 @@ func formatOptionalBool(value *bool) string {
 		return "inherit"
 	}
 	return fmt.Sprintf("%t", *value)
+}
+
+func appendOptionalDisableImageGenerationChange(changes []string, field string, oldVal, newVal *config.DisableImageGenerationMode) []string {
+	if optionalDisableImageGenerationEqual(oldVal, newVal) {
+		return changes
+	}
+	return append(changes, fmt.Sprintf("%s: %s -> %s", field, formatOptionalDisableImageGeneration(oldVal), formatOptionalDisableImageGeneration(newVal)))
+}
+
+func optionalDisableImageGenerationEqual(a, b *config.DisableImageGenerationMode) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func formatOptionalDisableImageGeneration(value *config.DisableImageGenerationMode) string {
+	if value == nil {
+		return "inherit"
+	}
+	return value.String()
 }
 
 func optionalIntEqual(a, b *int) bool {
