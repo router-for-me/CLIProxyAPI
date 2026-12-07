@@ -1238,8 +1238,13 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 		reporter.RecordFirstPacket()
 		detail := helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
+			detail.Measurements = usage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
+		}
 		reporter.Publish(ctx, detail)
 		reporter.EnsurePublished(ctx)
+	} else {
+		helps.ObservePluginUsageMeasurements(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
 
 	return coreexecutor.Response{
@@ -1263,6 +1268,25 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	}
 
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
+	streamCtx := ctx
+	var streamCollector *helps.PluginUsageMeasurementCollector
+	if reporter != nil {
+		// Isolate per-stream measurements so async streamBridge callbacks record
+		// accepted emit/close measurements before any failure or post-terminal abort.
+		streamCtx, streamCollector = helps.WithPluginUsageMeasurementCollector(ctx)
+	}
+
+	publishStreamSetupFailure := func(failureErr error) {
+		measurements := streamCollector.Finalize()
+		if reporter == nil {
+			return
+		}
+		if len(measurements) > 0 {
+			reporter.PublishFailureWithDetail(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)}, failureErr)
+			return
+		}
+		reporter.PublishFailure(ctx, failureErr)
+	}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1274,17 +1298,15 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 				return
 			}
 			err = fmt.Errorf("plugin executor %s stream panic: %v", a.Identifier(), recovered)
-			if reporter != nil {
-				reporter.PublishFailure(ctx, err)
-			}
+			publishStreamSetupFailure(err)
 			return
 		}
 		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
 			err = errLifecycle
 			return
 		}
-		if err != nil && reporter != nil {
-			reporter.PublishFailure(ctx, err)
+		if err != nil {
+			publishStreamSetupFailure(err)
 		}
 	}()
 
@@ -1310,22 +1332,27 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			return nil, nil, errAvailable
 		}
 	}
-	pluginResp, errExecuteStream := a.executor.ExecuteStream(ctx, pluginReq)
+	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
 	if errExecuteStream != nil {
 		return nil, nil, a.homeLocalExecutorError(ctx, errExecuteStream)
 	}
 
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
+		// Apply start-of-stream response measurements as defaults so any async
+		// emit/close callbacks that already ran before ExecuteStream returned win.
+		streamCollector.ObserveDefaults(a.pluginID, pluginResp.UsageMeasurements)
+	} else {
+		helps.ObservePluginUsageMeasurementDefaults(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
-	chunks := a.observeAndTranslateExecutorStream(ctx, prepared, pluginResp.Chunks, reporter)
+	chunks := a.observeAndTranslateExecutorStream(streamCtx, prepared, pluginResp.Chunks, reporter, streamCollector)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		Chunks:  chunks,
 	}, pluginResp.Attribution, nil
 }
 
-func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter) <-chan coreexecutor.StreamChunk {
+func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter, streamCollector *helps.PluginUsageMeasurementCollector) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1333,12 +1360,16 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 		out := make(chan coreexecutor.StreamChunk)
 		close(out)
 		if reporter != nil {
+			if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+				reporter.Publish(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)})
+			}
 			reporter.EnsurePublished(ctx)
 		}
 		return out
 	}
 	if reporter == nil {
-		return a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, in))
+		tappedIn := a.tapExecutorStreamMeasurements(ctx, in)
+		return a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, tappedIn))
 	}
 
 	observedIn := make(chan pluginapi.ExecutorStreamChunk)
@@ -1351,6 +1382,12 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 		publishOnce sync.Once
 	)
 
+	attachCollectedMeasurements := func() {
+		if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+			streamUsage.ObserveMeasurements(measurements)
+		}
+	}
+
 	publishFailure := func(err error) {
 		publishOnce.Do(func() {
 			mu.Lock()
@@ -1358,6 +1395,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
 				lineBuffer = nil
 			}
+			attachCollectedMeasurements()
 			published := streamUsage.PublishFailure(ctx, reporter, err)
 			mu.Unlock()
 			if !published {
@@ -1388,6 +1426,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 			if finalErr != nil {
 				if terminalDelivered && errors.Is(finalErr, context.Canceled) {
 					mu.Lock()
+					attachCollectedMeasurements()
 					published := streamUsage.Publish(ctx, reporter)
 					mu.Unlock()
 					if !published {
@@ -1396,6 +1435,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					return
 				}
 				mu.Lock()
+				attachCollectedMeasurements()
 				published := streamUsage.PublishFailure(ctx, reporter, finalErr)
 				mu.Unlock()
 				if !published {
@@ -1405,6 +1445,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				return
 			}
 			mu.Lock()
+			attachCollectedMeasurements()
 			published := streamUsage.Publish(ctx, reporter)
 			mu.Unlock()
 			if !published {
@@ -1425,6 +1466,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				if !ok {
 					return
 				}
+				if len(chunk.UsageMeasurements) > 0 {
+					streamCollector.Observe(a.pluginID, chunk.UsageMeasurements)
+				}
 				if chunk.Err != nil {
 					mu.Lock()
 					if streamErr == nil {
@@ -1438,6 +1482,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					case <-ctx.Done():
 						return
 					}
+					continue
+				}
+				if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
 					continue
 				}
 
@@ -1475,11 +1522,19 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 
 	translatedOut := a.translateExecutorStreamChunks(ctx, prepared, observedIn)
 	out := make(chan coreexecutor.StreamChunk)
+	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	go func() {
 		var terminalDelivered bool
 		var terminalBuf []byte
 		defer func() {
+			defer stopDeliverySupport()
 			exitCtxErr := ctx.Err()
+			if !terminalDelivered {
+				// Release delivery support before closing out so a subsequent
+				// AuthManager retry onto an executor without early cancellation
+				// does not inherit StreamDeliverySupported from an abandoned attempt.
+				stopDeliverySupport()
+			}
 			// Close out before WaitStreamDelivery so downstream consumers observe EOF
 			// and can acknowledge delivery without deadlocking.
 			close(out)
@@ -1500,76 +1555,26 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
+			if mapped.Err != nil {
+				// Release delivery support before sending the error chunk so an immediate
+				// AuthManager retry onto an executor without early cancellation cannot
+				// transiently observe StreamDeliverySupported == true.
+				stopDeliverySupport()
+			}
+			chunkIsTerminal := mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered &&
+				helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
 			select {
 			case <-ctx.Done():
 				return
 			case out <- mapped:
-				if mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered {
-					if observePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf) {
-						terminalDelivered = true
-						terminalBuf = nil
-					}
+				if chunkIsTerminal {
+					terminalDelivered = true
+					terminalBuf = nil
 				}
 			}
 		}
 	}()
 	return out
-}
-
-func observePluginExecutorTerminalChunk(payload []byte, lineBuf *[]byte) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	if lineBuf == nil || (len(*lineBuf) == 0 && payload[len(payload)-1] == '\n') {
-		return isPluginExecutorTerminalChunk(payload)
-	}
-	*lineBuf = append(*lineBuf, payload...)
-	for {
-		idx := bytes.IndexByte(*lineBuf, '\n')
-		if idx < 0 {
-			break
-		}
-		line := (*lineBuf)[:idx+1]
-		*lineBuf = (*lineBuf)[idx+1:]
-		if isPluginExecutorTerminalChunk(line) {
-			return true
-		}
-	}
-	if len(*lineBuf) > 0 {
-		if jsonBytes := helps.ExtractStreamJSONPayload(*lineBuf); len(jsonBytes) > 0 && ojson.ValidBytes(jsonBytes) {
-			matched := isPluginExecutorTerminalChunk(*lineBuf)
-			*lineBuf = nil
-			return matched
-		}
-		const maxTerminalLineBuf = 1 << 20
-		if len(*lineBuf) > maxTerminalLineBuf {
-			*lineBuf = nil
-		}
-	}
-	return false
-}
-
-func isPluginExecutorTerminalChunk(chunk []byte) bool {
-	if helps.IsGeminiTerminalStreamChunk(chunk) {
-		return true
-	}
-	for _, line := range bytes.Split(chunk, []byte("\n")) {
-		payload := helps.JSONPayload(line)
-		if len(payload) == 0 {
-			continue
-		}
-		for _, field := range []string{"type", "event_type"} {
-			switch ojson.GetBytesNoCopy(payload, field).String() {
-			case "interaction.complete", "interaction.completed", "interaction.done":
-				return true
-			}
-		}
-		switch ojson.GetBytesNoCopy(payload, "interaction.status").String() {
-		case "completed", "incomplete":
-			return true
-		}
-	}
-	return false
 }
 
 func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (refreshed *coreauth.Auth, err error) {
@@ -1862,6 +1867,38 @@ func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]
 		merged[key] = value
 	}
 	return merged
+}
+
+func (a *executorAdapter) tapExecutorStreamMeasurements(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan pluginapi.ExecutorStreamChunk {
+	if in == nil {
+		return nil
+	}
+	out := make(chan pluginapi.ExecutorStreamChunk)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-in:
+				if !ok {
+					return
+				}
+				if len(chunk.UsageMeasurements) > 0 {
+					helps.ObservePluginUsageMeasurements(ctx, a.pluginID, chunk.UsageMeasurements)
+				}
+				if chunk.Err == nil && len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
+				}
+				select {
+				case out <- chunk:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out
 }
 
 func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {

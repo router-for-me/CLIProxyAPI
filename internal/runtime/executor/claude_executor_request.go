@@ -159,9 +159,9 @@ func isManagedClaudeBeta(beta string) bool {
 //	11 mid-conversation-tool-changes-2026-07-01  models accepting a role=system turn, except Sonnet 5
 //	12 inline-tools-2026-09-15            inline tool_addition blocks, or requested
 //	13 advisor-tool-2026-03-01            requests declaring advisor tools or requesting advisor beta
+//	13b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	14 thinking-token-count-2026-05-13    every request except quota probes
 //	15 advanced-tool-use-2025-11-20       requests using tool search or another advanced tool-use feature
-//	15b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	16 mid-conversation-system-clear-at-2026-08-21  progress-display models, messages with clear_at, or requested
 //	17 effort-2025-11-24                  effort-supporting models with active thinking
 //	18 dangerous-tool-use-2026-09-03      safeguards body, or requested
@@ -238,14 +238,14 @@ func claudeCodeCLIBetasForEntrypoint(body []byte, requested map[string]bool, oau
 	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body) {
 		betas = append(betas, claudeAdvisorToolBeta)
 	}
+	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
+		betas = append(betas, claudeToolProvenanceBeta)
+	}
 	if !isQuotaProbe || requested[claudeThinkingTokenCountBeta] {
 		betas = append(betas, claudeThinkingTokenCountBeta)
 	}
 	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(body) {
 		betas = append(betas, claudeAdvancedToolUseBeta)
-	}
-	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
-		betas = append(betas, claudeToolProvenanceBeta)
 	}
 	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
@@ -807,12 +807,14 @@ func claudePassthroughEntrypoint(body []byte, incomingHeaders http.Header) strin
 	if ep := extractClaudeBillingTagValue(billingText, "cc_entrypoint"); ep != "" {
 		return ep
 	}
-	if ua := helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"); ua != "" {
-		if start := strings.Index(ua, "(external,"); start >= 0 {
-			rest := ua[start+len("(external,"):]
-			if end := strings.IndexByte(rest, ')'); end >= 0 {
-				if ep := strings.TrimSpace(rest[:end]); ep != "" {
-					return ep
+	if ua := strings.TrimSpace(helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent")); ua != "" {
+		if _, comment, ok := strings.Cut(ua, "("); ok {
+			if inner, _, okClose := strings.Cut(comment, ")"); okClose {
+				fields := strings.Split(inner, ",")
+				if len(fields) >= 2 && strings.EqualFold(strings.TrimSpace(fields[0]), "external") {
+					if ep := strings.TrimSpace(fields[1]); ep != "" {
+						return ep
+					}
 				}
 			}
 		}
@@ -838,9 +840,9 @@ var claudeFirstPartyBetaCanonicalOrder = []string{
 	claudeMidConvToolChangesBeta,
 	claudeInlineToolsBeta,
 	claudeAdvisorToolBeta,
+	claudeToolProvenanceBeta,
 	claudeThinkingTokenCountBeta,
 	claudeAdvancedToolUseBeta,
-	claudeToolProvenanceBeta,
 	claudeMidConvSystemClearAtBeta,
 	claudeEffortBeta,
 	claudeDangerousToolUseBeta,
@@ -1079,14 +1081,49 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 type claudeRateLimitError struct {
 	statusErr
 	credentialScoped bool
+	headers          http.Header
 }
 
-func (e claudeRateLimitError) IsCredentialScoped() bool {
+// Headers returns a copy of the upstream anthropic-ratelimit-* response headers
+// so header passthrough can forward them on a 429. Other upstream headers are
+// omitted; Retry-After remains governed by the trusted-deadline pipeline.
+func (e *claudeRateLimitError) Headers() http.Header {
+	if e == nil || len(e.headers) == 0 {
+		return nil
+	}
+	return e.headers.Clone()
+}
+
+func (e *claudeRateLimitError) IsCredentialScoped() bool {
+	if e == nil {
+		return false
+	}
 	return e.credentialScoped
 }
 
-func (e claudeRateLimitError) IsRequestScoped() bool {
+func (e *claudeRateLimitError) IsRequestScoped() bool {
 	return false
+}
+
+// extractClaudeRateLimitHeaders copies only headers whose name starts
+// case-insensitively with "anthropic-ratelimit-" and carry at least one value.
+// It returns nil when no matching headers are present.
+func extractClaudeRateLimitHeaders(headers http.Header) http.Header {
+	var out http.Header
+	for name, values := range headers {
+		trimmed := strings.TrimSpace(name)
+		if len(values) == 0 || !strings.HasPrefix(strings.ToLower(trimmed), "anthropic-ratelimit-") {
+			continue
+		}
+		if out == nil {
+			out = make(http.Header)
+		}
+		canonical := http.CanonicalHeaderKey(trimmed)
+		for _, value := range values {
+			out.Add(canonical, value)
+		}
+	}
+	return out
 }
 
 // classifyClaudeUpstreamError promotes upstream refusals that no other credential
@@ -1111,13 +1148,21 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
-			return claudeRateLimitError{statusErr: err, credentialScoped: true}
+			return &claudeRateLimitError{
+				statusErr:        err,
+				credentialScoped: true,
+				headers:          extractClaudeRateLimitHeaders(headers),
+			}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
 			return claudeEntitlementError{err}
 		}
 		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
-		return claudeRateLimitError{statusErr: err, credentialScoped: false}
+		return &claudeRateLimitError{
+			statusErr:        err,
+			credentialScoped: false,
+			headers:          extractClaudeRateLimitHeaders(headers),
+		}
 	}
 	return err
 }
@@ -1627,6 +1672,13 @@ func applyClaudeHeadersWithDeviceProfile(
 			}
 		}
 	}
+	omitProxyExtendedCacheTTL := wirePolicy.Cloak && !confirmedClaudeCode && !helps.ClaudePayloadHas1hTTL(body) &&
+		(cloakSettings.cacheTTL == config.ClaudeCloakCacheTTL5m ||
+			isExplicitPromptCacheModeContext(r.Context()) ||
+			countCacheControls(body) > 0 ||
+			isClaudeBodyCacheFinalizedContext(r.Context()))
+	isNewThread := strings.TrimSpace(ojson.GetBytesNoCopy(body, "thread.previous_message_id").String()) == ""
+	omitNewThreadProxyExtendedCacheTTL := preserveThreadCapabilities && isNewThread && omitProxyExtendedCacheTTL && !requestedMap[claudeExtendedCacheTTLBeta]
 	// A Thread declares capabilities for all turns, not just its first body.
 	// Preserve them before binding the final emitted profile to its response ID.
 	if preserveThreadCapabilities {
@@ -1647,13 +1699,16 @@ func applyClaudeHeadersWithDeviceProfile(
 		} else {
 			threadCapabilities = incomingBetas
 			if useOAuthBetas {
-				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak)
+				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak && !omitNewThreadProxyExtendedCacheTTL)
 			}
 			for _, beta := range extraBetas {
 				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
 			}
 			// Keep required protocol additions after the client-declared capabilities.
 			for _, beta := range strings.Split(baseBetas, ",") {
+				if omitNewThreadProxyExtendedCacheTTL && strings.TrimSpace(beta) == claudeExtendedCacheTTLBeta {
+					continue
+				}
 				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
 			}
 			if advisorNeeded {
@@ -1693,6 +1748,9 @@ func applyClaudeHeadersWithDeviceProfile(
 				baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 			}
 			if helps.IsClaudeSubagentRequest(incomingHeaders, body) && !helps.ClaudeSubagentRequests1h(incomingHeaders, body) {
+				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
+			}
+			if omitProxyExtendedCacheTTL {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 			}
 			reqModel := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "model").String()))
@@ -1992,14 +2050,17 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Resp
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing
-// Claude Code 2.1.220 puts on the wire. Only the names that differ are listed;
-// the other twelve already survive canonicalisation unchanged.
+// Claude Code puts on the wire. Only the names that differ are listed;
+// the remaining headers already survive canonicalisation unchanged.
 var claudeWireHeaderCasing = map[string]string{
-	"X-Stainless-Os":      "X-Stainless-OS",
-	"Anthropic-Beta":      "anthropic-beta",
-	"Anthropic-Version":   "anthropic-version",
-	"X-App":               "x-app",
-	"X-Client-Request-Id": "x-client-request-id",
+	"X-Stainless-Os":              "X-Stainless-OS",
+	"Anthropic-Beta":              "anthropic-beta",
+	"Anthropic-Version":           "anthropic-version",
+	"X-App":                       "x-app",
+	"X-Claude-Code-Prompt-Id":     "x-claude-code-prompt-id",
+	"X-Claude-Code-Request-Class": "x-claude-code-request-class",
+	"X-Claude-Code-Sandy-Plover":  "x-claude-code-sandy-plover",
+	"X-Client-Request-Id":         "x-client-request-id",
 
 	"Anthropic-Dangerous-Direct-Browser-Access": "anthropic-dangerous-direct-browser-access",
 }

@@ -1243,8 +1243,14 @@ func TestAntigravityContinuationNativePassthroughResumesAndCommitsReplayOnFinalL
 	auth := newIssue7882Auth(t.Name(), srv.URL)
 	auth.ID = "ag-native-replay-cont-auth"
 
-	leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"explain"}]}]}}`)
-	reqOpts := cliproxyexecutor.Options{
+	leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"explain"}]}`)
+	leg1Opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+		Stream:         true,
+		Headers:        http.Header{"Session-Id": {sessionID}},
+	}
+	leg2Opts := cliproxyexecutor.Options{
 		SourceFormat:   sdktranslator.FormatAntigravity,
 		ResponseFormat: sdktranslator.FormatAntigravity,
 		Stream:         true,
@@ -1252,9 +1258,9 @@ func TestAntigravityContinuationNativePassthroughResumesAndCommitsReplayOnFinalL
 
 	// Compute expected replay scope key used by AntigravityExecutor.
 	scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-	replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+	replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 	if !replayScope.valid() {
-		t.Fatalf("expected valid replayScope for native FormatAntigravity request")
+		t.Fatalf("expected valid replayScope for asymmetric request with native FormatAntigravity response")
 	}
 	internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
@@ -1262,7 +1268,7 @@ func TestAntigravityContinuationNativePassthroughResumesAndCommitsReplayOnFinalL
 	res1, err1 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   model,
 		Payload: leg1Payload,
-	}, reqOpts)
+	}, leg1Opts)
 	if err1 != nil {
 		t.Fatalf("Leg 1 ExecuteStream() error = %v", err1)
 	}
@@ -1280,7 +1286,7 @@ func TestAntigravityContinuationNativePassthroughResumesAndCommitsReplayOnFinalL
 	res2, err2 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   model,
 		Payload: leg2Payload,
-	}, reqOpts)
+	}, leg2Opts)
 	if err2 != nil {
 		t.Fatalf("Leg 2 ExecuteStream() error = %v", err2)
 	}
@@ -1516,20 +1522,26 @@ func TestAntigravityContinuationNativeStreamReplayHandoffTimingAndRetry(t *testi
 		auth.ID = "ag-before-eof-auth"
 		sigScope := antigravitySignatureOwnershipScope(auth)
 
-		leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"explain"}]}]}}`)
-		reqOpts := cliproxyexecutor.Options{
+		leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"explain"}]}`)
+		leg1Opts := cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+			Stream:         true,
+			Headers:        http.Header{"Session-Id": {sessionID}},
+		}
+		leg2Opts := cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 			Stream:         true,
 		}
 		scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 		if !replayScope.valid() {
 			t.Fatal("expected valid replayScope")
 		}
 		internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
-		res1, err1 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts)
+		res1, err1 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts)
 		if err1 != nil {
 			t.Fatalf("Leg 1 ExecuteStream() error = %v", err1)
 		}
@@ -1544,7 +1556,7 @@ func TestAntigravityContinuationNativeStreamReplayHandoffTimingAndRetry(t *testi
 
 		// Immediately fire Leg 2 while Leg 1 has NOT reached EOF yet.
 		leg2Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + token + `"}}`)
-		res2, err2 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+		res2, err2 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts)
 		if err2 != nil {
 			close(releaseLeg1EOF)
 			t.Fatalf("Leg 2 ExecuteStream() error = %v", err2)
@@ -1620,20 +1632,26 @@ func TestAntigravityContinuationNativeStreamReplayHandoffTimingAndRetry(t *testi
 		auth.ID = "ag-retry-replay-auth"
 		sigScope := antigravitySignatureOwnershipScope(auth)
 
-		leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"explain"}]}]}}`)
-		reqOpts := cliproxyexecutor.Options{
+		leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"explain"}]}`)
+		leg1Opts := cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+			Stream:         true,
+			Headers:        http.Header{"Session-Id": {sessionID}},
+		}
+		leg2Opts := cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 			Stream:         true,
 		}
 		scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 		if !replayScope.valid() {
 			t.Fatal("expected valid replayScope")
 		}
 		internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
-		res1, err1 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts)
+		res1, err1 := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts)
 		if err1 != nil {
 			t.Fatalf("Leg 1 ExecuteStream() error = %v", err1)
 		}
@@ -1645,7 +1663,7 @@ func TestAntigravityContinuationNativeStreamReplayHandoffTimingAndRetry(t *testi
 
 		// Leg 2 attempt 1 fails mid-stream AFTER peeking the pending replay state.
 		leg2Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + token + `"}}`)
-		res2Fail, err2Fail := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+		res2Fail, err2Fail := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts)
 		if err2Fail != nil {
 			t.Fatalf("Leg 2 attempt 1 ExecuteStream() dial error = %v", err2Fail)
 		}
@@ -1668,7 +1686,7 @@ func TestAntigravityContinuationNativeStreamReplayHandoffTimingAndRetry(t *testi
 
 		// Client retries Leg 2 with the exact same continuationToken and succeeds.
 		close(allowLeg2Retry)
-		res2Retry, err2Retry := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+		res2Retry, err2Retry := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts)
 		if err2Retry != nil {
 			t.Fatalf("Leg 2 retry ExecuteStream() error = %v", err2Retry)
 		}
@@ -1719,20 +1737,25 @@ func TestAntigravityContinuationNativeUnaryExecuteReplayHandoff(t *testing.T) {
 	auth.ID = "ag-native-unary-replay-auth"
 	sigScope := antigravitySignatureOwnershipScope(auth)
 
-	leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"explain unary"}]}]}}`)
-	reqOpts := cliproxyexecutor.Options{
+	leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"explain unary"}]}`)
+	leg1Opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+		Headers:        http.Header{"Session-Id": {sessionID}},
+	}
+	leg2Opts := cliproxyexecutor.Options{
 		SourceFormat:   sdktranslator.FormatAntigravity,
 		ResponseFormat: sdktranslator.FormatAntigravity,
 	}
 	scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-	replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+	replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 	if !replayScope.valid() {
-		t.Fatal("expected valid replayScope for native unary FormatAntigravity request")
+		t.Fatal("expected valid replayScope for asymmetric unary request with native FormatAntigravity response")
 	}
 	internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
 	// Leg 1: CONTINUATION saves pending replay state and does NOT commit prematurely.
-	resp1, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts)
+	resp1, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts)
 	if err1 != nil {
 		t.Fatalf("Leg 1 Execute() error = %v", err1)
 	}
@@ -1748,7 +1771,7 @@ func TestAntigravityContinuationNativeUnaryExecuteReplayHandoff(t *testing.T) {
 
 	// Leg 2 attempt 1 fails: pending replay must remain intact.
 	leg2Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + token + `"}}`)
-	if _, errFail := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts); errFail == nil {
+	if _, errFail := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts); errFail == nil {
 		t.Fatal("expected Leg 2 attempt 1 Execute() error, got nil")
 	}
 	if pending := peekAntigravityPendingContinuationReplay(sigScope, token); pending == nil {
@@ -1756,7 +1779,7 @@ func TestAntigravityContinuationNativeUnaryExecuteReplayHandoff(t *testing.T) {
 	}
 
 	// Leg 2 retry succeeds with STOP: resumes and commits accumulated replay, then cleans up pending token.
-	resp2, err2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+	resp2, err2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts)
 	if err2 != nil {
 		t.Fatalf("Leg 2 retry Execute() error = %v", err2)
 	}
@@ -3740,6 +3763,110 @@ func TestAntigravityUnaryExecuteContinuation(t *testing.T) {
 		}
 	})
 
+	t.Run("validateAntigravityUnaryContinuationLegPayload_excludes_non_meaningful_finish_reasons", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+			wantErr bool
+		}{
+			{name: "camel_unspecified", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`, wantErr: true},
+			{name: "camel_unspecified_lower", payload: `{"response":{"candidates":[{"finishReason":"  finish_reason_unspecified  "}]}}`, wantErr: true},
+			{name: "snake_unspecified", payload: `{"response":{"candidates":[{"finish_reason":"FINISH_REASON_UNSPECIFIED"}]}}`, wantErr: true},
+			{name: "camel_zero_string", payload: `{"response":{"candidates":[{"finishReason":"0"}]}}`, wantErr: true},
+			{name: "snake_zero_string", payload: `{"response":{"candidates":[{"finish_reason":" 0 "}]}}`, wantErr: true},
+			{name: "camel_continuation", payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION"}]}}`, wantErr: true},
+			{name: "snake_continuation", payload: `{"response":{"candidates":[{"finish_reason":"continuation"}]}}`, wantErr: true},
+			{name: "unspecified_with_parts", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","content":{"parts":[{"text":"ok"}]}}]}}`, wantErr: false},
+			{name: "continuation_with_parts", payload: `{"response":{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"tok-next","content":{"parts":[{"text":"chunk"}]}}]}}`, wantErr: false},
+			{name: "unspecified_camel_with_terminal_snake", payload: `{"response":{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","finish_reason":"STOP"}]}}`, wantErr: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				errValidate := validateAntigravityUnaryContinuationLegPayload([]byte(tc.payload))
+				if tc.wantErr {
+					if errValidate == nil {
+						t.Fatalf("expected 502 error for payload %s, got nil", tc.payload)
+					}
+					var se statusErr
+					if !errors.As(errValidate, &se) || se.code != http.StatusBadGateway {
+						t.Fatalf("error = %#v, want 502 statusErr", errValidate)
+					}
+					return
+				}
+				if errValidate != nil {
+					t.Fatalf("unexpected error for payload %s: %v", tc.payload, errValidate)
+				}
+			})
+		}
+	})
+
+	t.Run("validateAntigravityUnaryContinuationLegPayload_falls_back_when_response_candidates_is_null", func(t *testing.T) {
+		if errNullFallback := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":null},"candidates":[{"finishReason":"STOP"}]}`)); errNullFallback != nil {
+			t.Fatalf("expected fallback to top-level candidates when response.candidates is null, got %v", errNullFallback)
+		}
+		if errObjFallback := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":{}},"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`)); errObjFallback != nil {
+			t.Fatalf("expected fallback to top-level candidates when response.candidates is not an array, got %v", errObjFallback)
+		}
+		if errEmptyArray := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":[]},"candidates":[{"finishReason":"STOP"}]}`)); errEmptyArray == nil {
+			t.Fatal("expected 502 error when response.candidates is an empty array, got nil")
+		} else {
+			var se statusErr
+			if !errors.As(errEmptyArray, &se) || se.code != http.StatusBadGateway {
+				t.Fatalf("empty response.candidates error = %#v, want 502 statusErr", errEmptyArray)
+			}
+		}
+		if errNullNoTop := validateAntigravityUnaryContinuationLegPayload([]byte(`{"response":{"candidates":null}}`)); errNullNoTop == nil {
+			t.Fatal("expected 502 error when response.candidates is null and top-level candidates is missing, got nil")
+		} else {
+			var se statusErr
+			if !errors.As(errNullNoTop, &se) || se.code != http.StatusBadGateway {
+				t.Fatalf("null response.candidates without fallback error = %#v, want 502 statusErr", errNullNoTop)
+			}
+		}
+	})
+
+	t.Run("non_native_leg2_null_response_candidates_falls_back_and_merges_top_level_candidates", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"response":{"responseId":"resp-null-fallback","modelVersion":"gemini-3-flash","candidates":[{"content":{"role":"model","parts":[{"text":"A"}]},"finishReason":"CONTINUATION","continuationToken":"tok-null-fallback-2"}]},"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"response":{"candidates":null},"candidates":[{"content":{"role":"model","parts":[{"text":"B"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`)
+		}))
+		defer srv.Close()
+
+		auth := newIssue7882Auth("issue8757-unary-null-fallback", srv.URL)
+		t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+		exec := NewAntigravityExecutor(&config.Config{})
+
+		resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"say AB"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         false,
+		})
+		if errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+		if got := reqCount.Load(); got != 2 {
+			t.Fatalf("upstream requests = %d, want 2", got)
+		}
+		if content := ojson.GetBytesNoCopy(resp.Payload, "choices.0.message.content").String(); content != "AB" {
+			t.Fatalf("choices[0].message.content = %q, want %q (payload=%s)", content, "AB", resp.Payload)
+		}
+		if finishReason := ojson.GetBytesNoCopy(resp.Payload, "choices.0.finish_reason").String(); finishReason != "stop" {
+			t.Fatalf("choices[0].finish_reason = %q, want %q (payload=%s)", finishReason, "stop", resp.Payload)
+		}
+		if compToks := ojson.GetBytesNoCopy(resp.Payload, "usage.completion_tokens").Int(); compToks != 3 {
+			t.Fatalf("usage.completion_tokens = %d, want 3 (1+2 aggregated across legs)", compToks)
+		}
+	})
+
 	t.Run("convertStreamChunksToNonStream_merges_citationMetadata_arrays_across_legs", func(t *testing.T) {
 		exec := &AntigravityExecutor{}
 		chunks := [][]byte{
@@ -3909,21 +4036,27 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		auth.ID = "ag-issue8701-g3p-replay-auth"
 		sigScope := antigravitySignatureOwnershipScope(auth)
 
-		leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"explain gemini 3 pro"}]}]}}`)
-		reqOpts := cliproxyexecutor.Options{
+		leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"explain gemini 3 pro"}]}`)
+		leg1Opts := cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+			Stream:         false,
+			Headers:        http.Header{"Session-Id": {sessionID}},
+		}
+		leg2Opts := cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 			Stream:         false,
 		}
 		scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 		if !replayScope.valid() {
-			t.Fatal("expected valid replayScope for native unary gemini-3-pro request")
+			t.Fatal("expected valid replayScope for asymmetric unary gemini-3-pro request")
 		}
 		internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
 		// Leg 1: CONTINUATION preserves token, pins auth, saves pending replay, and does NOT commit prematurely.
-		resp1, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts)
+		resp1, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts)
 		if err1 != nil {
 			t.Fatalf("Leg 1 Execute() error = %v", err1)
 		}
@@ -3943,7 +4076,7 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 
 		// Leg 2 attempt 1 fails: pending replay state must survive.
 		leg2Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + token + `"}}`)
-		if _, errFail := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts); errFail == nil {
+		if _, errFail := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts); errFail == nil {
 			t.Fatal("expected Leg 2 attempt 1 Execute() error, got nil")
 		}
 		if pending := peekAntigravityPendingContinuationReplay(sigScope, token); pending == nil {
@@ -3951,7 +4084,7 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		}
 
 		// Leg 2 retry succeeds with STOP: resumes and commits accumulated replay, then clears pending token.
-		resp2, err2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+		resp2, err2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts)
 		if err2 != nil {
 			t.Fatalf("Leg 2 retry Execute() error = %v", err2)
 		}
@@ -3998,20 +4131,26 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		auth.ID = "ag-issue8701-g3p-3leg-auth"
 		sigScope := antigravitySignatureOwnershipScope(auth)
 
-		leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"three legs"}]}]}}`)
-		reqOpts := cliproxyexecutor.Options{
+		leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"three legs"}]}`)
+		leg1Opts := cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+			Stream:         false,
+			Headers:        http.Header{"Session-Id": {sessionID}},
+		}
+		legNextOpts := cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 			Stream:         false,
 		}
 		scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 		if !replayScope.valid() {
 			t.Fatal("expected valid replayScope")
 		}
 		internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
-		if _, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts); err1 != nil {
+		if _, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts); err1 != nil {
 			t.Fatalf("Leg 1 Execute() error = %v", err1)
 		}
 		if peekAntigravityPendingContinuationReplay(sigScope, tok1) == nil {
@@ -4019,7 +4158,7 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		}
 
 		leg2Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + tok1 + `"}}`)
-		resp2, err2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+		resp2, err2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, legNextOpts)
 		if err2 != nil {
 			t.Fatalf("Leg 2 Execute() error = %v", err2)
 		}
@@ -4031,7 +4170,7 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		}
 
 		leg3Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + tok2 + `"}}`)
-		if _, err3 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg3Payload}, reqOpts); err3 != nil {
+		if _, err3 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg3Payload}, legNextOpts); err3 != nil {
 			t.Fatalf("Leg 3 Execute() error = %v", err3)
 		}
 		items, found := internalcache.GetAntigravityReasoningReplayItems(replayScope.modelName, replayScope.sessionKey)
@@ -4074,20 +4213,26 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		auth.ID = "ag-issue8701-g3p-usage-only-auth"
 		sigScope := antigravitySignatureOwnershipScope(auth)
 
-		leg1Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"usage only leg 2"}]}]}}`)
-		reqOpts := cliproxyexecutor.Options{
+		leg1Payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"usage only leg 2"}]}`)
+		leg1Opts := cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatAntigravity,
+			Stream:         false,
+			Headers:        http.Header{"Session-Id": {sessionID}},
+		}
+		leg2Opts := cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 			Stream:         false,
 		}
 		scopeCtx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
-		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts, leg1Payload)
+		replayScope := antigravityReasoningReplayScopeFromRequest(scopeCtx, model, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts, leg1Payload)
 		if !replayScope.valid() {
 			t.Fatal("expected valid replayScope")
 		}
 		internalcache.DeleteAntigravityReasoningReplayItem(replayScope.modelName, replayScope.sessionKey)
 
-		if _, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, reqOpts); err1 != nil {
+		if _, err1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg1Payload}, leg1Opts); err1 != nil {
 			t.Fatalf("Leg 1 Execute() error = %v", err1)
 		}
 		if peekAntigravityPendingContinuationReplay(sigScope, token) == nil {
@@ -4097,7 +4242,7 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		// Leg 2 attempt 1 returns usageMetadata only (no candidate output, no finishReason):
 		// must NOT prematurely commit or evict the pending continuation replay state.
 		leg2Payload := []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","continuationToken":"` + token + `"}}`)
-		if _, err2a := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts); err2a != nil {
+		if _, err2a := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts); err2a != nil {
 			t.Fatalf("Leg 2 usage-only Execute() error = %v", err2a)
 		}
 		if items, found := internalcache.GetAntigravityReasoningReplayItems(replayScope.modelName, replayScope.sessionKey); found && len(items) > 0 {
@@ -4108,7 +4253,7 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 		}
 
 		// Leg 2 retry succeeds with STOP: resumes leg 1 signature, commits, and cleans up pending token.
-		resp2b, err2b := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, reqOpts)
+		resp2b, err2b := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: leg2Payload}, leg2Opts)
 		if err2b != nil {
 			t.Fatalf("Leg 2 retry Execute() error = %v", err2b)
 		}
@@ -4150,11 +4295,12 @@ func TestAntigravityExecuteClaudeNonStreamNativeContinuationPassthrough(t *testi
 
 		resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 			Model:   model,
-			Payload: []byte(`{"model":"` + model + `","request":{"sessionId":"` + sessionID + `","contents":[{"role":"user","parts":[{"text":"dual alias"}]}]}}`),
+			Payload: []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"dual alias"}]}`),
 		}, cliproxyexecutor.Options{
-			SourceFormat:   sdktranslator.FormatAntigravity,
+			SourceFormat:   sdktranslator.FormatOpenAI,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 			Stream:         false,
+			Headers:        http.Header{"Session-Id": {sessionID}},
 		})
 		if errExec != nil {
 			t.Fatalf("Execute() error = %v", errExec)
@@ -4640,6 +4786,223 @@ func TestAntigravityContinuationV1InternalSuppressedInitialPaidCredits(t *testin
 		}
 		if got := ojson.GetBytesNoCopy(upstreamBodies[1], "enabledCreditTypes").Raw; got != `["GOOGLE_ONE_AI"]` {
 			t.Fatalf("leg 2 v1internal enabledCreditTypes = %s, want [\"GOOGLE_ONE_AI\"] (body=%s)", got, upstreamBodies[1])
+		}
+	})
+}
+
+func TestAntigravityStreamNonNativeStripsPlaceholderFinishReason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reasonJSON string
+	}{
+		{name: "FINISH_REASON_UNSPECIFIED", reasonJSON: `"FINISH_REASON_UNSPECIFIED"`},
+		{name: "string zero", reasonJSON: `"0"`},
+		{name: "numeric zero", reasonJSON: `0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sseBody := strings.Join([]string{
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello "}]},"finishReason":` + tc.reasonJSON + `}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}}`,
+				``,
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"world"}]}}]}}`,
+				``,
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}}}`,
+				``,
+				``,
+			}, "\n")
+
+			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sseBody)),
+				}, nil
+			})
+
+			cfg := &config.Config{
+				Antigravity: config.AntigravityConfig{
+					PreserveStreamUsageMetadata: true,
+				},
+			}
+			exec := NewAntigravityExecutor(cfg)
+			auth := &cliproxyauth.Auth{
+				ID:                "stream-placeholder-finish-" + tc.name,
+				Provider:          "antigravity",
+				RegistrationEpoch: 1,
+				Metadata: map[string]any{
+					"access_token":  "tok-placeholder-stream",
+					"refresh_token": "rt-placeholder-stream",
+					"project_id":    "proj-placeholder-stream",
+					"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+				},
+			}
+
+			origReq := []byte(`{"model":"gemini-2.5-pro","input":"hi","stream":true}`)
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+			res, errStream := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+				Model:   "gemini-2.5-pro",
+				Payload: origReq,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatInteractions,
+				ResponseFormat:  sdktranslator.FormatInteractions,
+				OriginalRequest: origReq,
+				Stream:          true,
+			})
+			if errStream != nil {
+				t.Fatalf("ExecuteStream() error = %v", errStream)
+			}
+
+			var out strings.Builder
+			for chunk := range res.Chunks {
+				if chunk.Err != nil {
+					t.Fatalf("stream chunk error = %v", chunk.Err)
+				}
+				out.Write(chunk.Payload)
+				out.WriteByte('\n')
+			}
+			joined := out.String()
+
+			for _, wantText := range []string{`"hello "`, `"world"`, `"!"`} {
+				if !strings.Contains(joined, wantText) {
+					t.Fatalf("stream output missing text %s; output:\n%s", wantText, joined)
+				}
+			}
+			completedIdx := strings.Index(joined, "interaction.completed")
+			worldIdx := strings.Index(joined, `"world"`)
+			bangIdx := strings.Index(joined, `"!"`)
+			if completedIdx < 0 {
+				t.Fatalf("stream output missing interaction.completed; output:\n%s", joined)
+			}
+			if completedIdx < worldIdx || completedIdx < bangIdx {
+				t.Fatalf("interaction.completed emitted prematurely before subsequent content chunks (completed=%d, world=%d, bang=%d); output:\n%s", completedIdx, worldIdx, bangIdx, joined)
+			}
+			if gotCount := strings.Count(joined, "event: interaction.completed"); gotCount != 1 {
+				t.Fatalf("event: interaction.completed count = %d, want 1; output:\n%s", gotCount, joined)
+			}
+			if gotDone := strings.Count(joined, "data: [DONE]"); gotDone != 1 {
+				t.Fatalf("data: [DONE] count = %d, want 1; output:\n%s", gotDone, joined)
+			}
+		})
+	}
+}
+
+func TestAntigravityUnaryReplayDoesNotCommitNonTerminalPlaceholderFinishReason(t *testing.T) {
+	const model = "gemini-4-carbon-high"
+	existingSig := issue4959GeminiThoughtSignature()
+	incompleteSig := existingSig[:len(existingSig)-4] + "AAAA"
+	if incompleteSig == existingSig {
+		incompleteSig = existingSig[:len(existingSig)-4] + "BBBB"
+	}
+
+	cases := []struct {
+		name      string
+		useSettle bool
+		body      string
+	}{
+		{
+			name:      "settle with FINISH_REASON_UNSPECIFIED",
+			useSettle: true,
+			body:      `{"response":{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:      "settle with string zero",
+			useSettle: true,
+			body:      `{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"0"}]}`,
+		},
+		{
+			name:      "settle with numeric zero",
+			useSettle: true,
+			body:      `{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":0}]}`,
+		},
+		{
+			name:      "settle with snake_case finish_reason unspecified",
+			useSettle: true,
+			body:      `{"response":{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finish_reason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:      "cacheFromResponse with FINISH_REASON_UNSPECIFIED",
+			useSettle: false,
+			body:      `{"response":{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}`,
+		},
+		{
+			name:      "cacheFromResponse with string zero",
+			useSettle: false,
+			body:      `{"candidates":[{"content":{"parts":[{"text":"partial","thoughtSignature":"` + incompleteSig + `"}]},"finishReason":"0"}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionID := "sess-p2-nonterminal-" + strings.ReplaceAll(tc.name, " ", "-")
+			ctx := internalcache.WithSignatureCacheScope(context.Background(), "auth-p2-"+sessionID)
+			opts := cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAI,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey: "caller-p2-" + sessionID,
+				},
+			}
+			turn1Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]}]}}`)
+			turn2Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]},{"role":"model","parts":[{"text":"answer one"}]},{"role":"user","parts":[{"text":"turn two"}]}]}}`)
+
+			// Seed existing committed replay record with existingSig.
+			turn1Doc := ojson.NewDoc(turn1Payload)
+			scope, _, errPrep := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, turn1Doc)
+			if errPrep != nil {
+				t.Fatalf("turn 1 prepare error = %v", errPrep)
+			}
+			seedBody := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"answer one","thoughtSignature":"` + existingSig + `"}]},"finishReason":"STOP"}]}}`)
+			cacheAntigravityReasoningReplayFromResponse(ctx, scope, turn1Doc.Bytes(), seedBody)
+
+			// Prepare a fresh scope against the seeded cache (fresh cacheSnapshot),
+			// then attempt to settle/cache an incomplete response with a non-terminal placeholder finishReason.
+			retryDoc := ojson.NewDoc(turn1Payload)
+			scope2, _, errPrep2 := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, retryDoc)
+			if errPrep2 != nil {
+				t.Fatalf("retry prepare error = %v", errPrep2)
+			}
+			if tc.useSettle {
+				settleAntigravityUnaryContinuationReplay(ctx, "auth-p2-"+sessionID, "", false, false, "", scope2, retryDoc.Bytes(), []byte(tc.body))
+			} else {
+				cacheAntigravityReasoningReplayFromResponse(ctx, scope2, retryDoc.Bytes(), []byte(tc.body))
+			}
+
+			// Verify the existing committed replay signature was NOT overwritten by the incomplete turn.
+			verifyDoc := ojson.NewDoc(turn2Payload)
+			if _, _, errVerify := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, verifyDoc); errVerify != nil {
+				t.Fatalf("verify prepare error = %v", errVerify)
+			}
+			if got := verifyDoc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != existingSig {
+				t.Fatalf("existing replay signature overwritten: got %q, want %q", got, existingSig)
+			}
+		})
+	}
+
+	// Verify an omitted finishReason still commits via fallback.
+	t.Run("omitted finishReason still commits", func(t *testing.T) {
+		sessionID := "sess-p2-omitted-finish"
+		ctx := internalcache.WithSignatureCacheScope(context.Background(), "auth-p2-"+sessionID)
+		opts := cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FormatOpenAI,
+			Metadata: map[string]any{
+				cliproxyexecutor.CallerScopeMetadataKey: "caller-p2-" + sessionID,
+			},
+		}
+		turn1Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]}]}}`)
+		turn2Payload := []byte(`{"sessionId":"` + sessionID + `","request":{"contents":[{"role":"user","parts":[{"text":"turn one"}]},{"role":"model","parts":[{"text":"answer omitted"}]},{"role":"user","parts":[{"text":"turn two"}]}]}}`)
+
+		turn1Doc := ojson.NewDoc(turn1Payload)
+		scope, _, errPrep := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, turn1Doc)
+		if errPrep != nil {
+			t.Fatalf("turn 1 prepare error = %v", errPrep)
+		}
+		omittedBody := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"answer omitted","thoughtSignature":"` + existingSig + `"}]}}]}}`)
+		settleAntigravityUnaryContinuationReplay(ctx, "auth-p2-"+sessionID, "", false, false, "", scope, turn1Doc.Bytes(), omittedBody)
+
+		turn2Doc := ojson.NewDoc(turn2Payload)
+		if _, _, errPrep2 := prepareAntigravityGeminiReasoningReplayPayloadDoc(ctx, model, cliproxyexecutor.Request{}, opts, turn2Doc); errPrep2 != nil {
+			t.Fatalf("turn 2 prepare error = %v", errPrep2)
+		}
+		if got := turn2Doc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != existingSig {
+			t.Fatalf("omitted finishReason replay signature = %q, want %q", got, existingSig)
 		}
 	})
 }

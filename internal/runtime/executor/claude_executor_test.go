@@ -4598,7 +4598,7 @@ func TestInjectClaudeCodeCurrentDateIsIdempotentAndAlignsFirstUserCache(t *testi
 	if content[0].Get("cache_control").Exists() {
 		t.Fatalf("currentDate block must not contain cache_control: %s", content[0].Raw)
 	}
-	assertEphemeralUserTextBlock(t, content[1], "hello", "")
+	assertEphemeralUserTextBlock(t, content[1], "hello", "1h")
 }
 
 func TestClaudeCallerCurrentDateSeedsOnlyFirstAnchor(t *testing.T) {
@@ -4745,7 +4745,7 @@ func TestInjectClaudeCodeCurrentDatePrecedesExistingReminder(t *testing.T) {
 	if got := content[1].Get("text").String(); got != reminder {
 		t.Fatalf("content[1].text = %q, want standalone reminder", got)
 	}
-	assertEphemeralUserTextBlock(t, content[2], "continue", "")
+	assertEphemeralUserTextBlock(t, content[2], "continue", "1h")
 }
 
 func TestInjectClaudeCodeCurrentDateFollowsLeadingToolResults(t *testing.T) {
@@ -4918,7 +4918,11 @@ func TestCheckSystemInstructionsWithMode_LegacyModelKeepsSystemBlocksSeparate(t 
 		if got := block.Get("text").String(); got != claudeCallerSystemReminder(want) {
 			t.Fatalf("content[%d].text = %q, want separate caller reminder %q", idx+1, got, want)
 		}
-		if block.Get("cache_control").Exists() {
+		if idx == 0 {
+			if got := block.Get("cache_control.ttl").String(); got != "1h" {
+				t.Fatalf("content[1] caller reminder cache_control.ttl = %q, want explicit 1h preserved: %s", got, block.Raw)
+			}
+		} else if block.Get("cache_control").Exists() {
 			t.Fatalf("content[%d] caller reminder unexpectedly has cache_control: %s", idx+1, block.Raw)
 		}
 	}
@@ -4996,7 +5000,7 @@ func TestCheckSystemInstructionsWithMode_ArraySystemKeepsBlocksAsSeparateMessage
 	}
 	assertClaudeCodeCurrentDateBlock(t, content[0])
 	assertEphemeralUserTextBlock(t, content[1], "hi", "")
-	assertClaudeMidConversationSystemMessage(t, out, 1, "first guidance", "")
+	assertClaudeMidConversationSystemMessage(t, out, 1, "first guidance", "1h")
 	assertClaudeMidConversationSystemMessage(t, out, 2, "second guidance", "")
 }
 
@@ -9342,7 +9346,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 		{
 			name: "legacy model without tools omits both conditional betas",
 			body: `{"model":"claude-opus-4-6"}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name:      "context 1m sits right after claude-code, not at the end",
@@ -9351,7 +9355,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,context-1m-2025-08-07," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "opus-5 1m variant reproduces the full observed order",
@@ -9364,60 +9368,60 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,context-1m-2025-08-07," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24," +
+				"mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24," +
 				"server-side-fallback-2026-06-01,fallback-credit-2026-06-01",
 		},
 		{
 			name:      "structured outputs trails effort",
 			body:      `{"model":"claude-opus-4-6"}`,
 			requested: map[string]bool{claudeStructuredOutputsBeta: true},
-			want:      constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24,structured-outputs-2025-12-15",
+			want:      constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15",
 		},
 		{
 			name:      "unknown caller beta is not smuggled into the baseline",
 			body:      `{"model":"claude-opus-4-6"}`,
 			requested: map[string]bool{"totally-made-up-2030-01-01": true},
-			want:      constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want:      constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "claude-sonnet-5 accepts role=system",
 			body: `{"model":"claude-sonnet-5"}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
 		},
 		{
 			name: "claude-sonnet-5-5 carries tool changes beta unlike sonnet-5",
 			body: `{"model":"claude-sonnet-5-5"}`,
-			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
+			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
 		},
 		{
 			name: "claude-opus-4-8 accepts role=system",
 			body: `{"model":"claude-opus-4-8"}`,
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "claude-fable-5 accepts role=system",
 			body: `{"model":"claude-fable-5"}`,
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "opus-5-5 carries capability betas without optional body fields",
 			body: `{"model":"claude-opus-5-5","thinking":{"type":"adaptive"}}`,
-			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
+			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
 		},
 		{
 			name: "opus-5-5 without thinking still carries clear-at and thinking-binding capability",
 			body: `{"model":"claude-opus-5-5"}`,
-			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
+			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
 		},
 		{
 			name: "fable-5-1 carries per-turn-control but not timing unless the body asks",
 			body: `{"model":"claude-fable-5-1"}`,
-			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
+			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01",
 		},
 		{
 			name: "opus-5-5 timing and the other 2.1.280 gated betas keep wire order",
@@ -9426,14 +9430,14 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 				claudeThinkingResumptionBeta: true,
 			},
 			want: constants + ",per-turn-control-2026-07-01,timing-2026-09-09,mid-conversation-tool-changes-2026-07-01," +
-				"inline-tools-2026-09-15,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"inline-tools-2026-09-15,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01," +
 				"thinking-resumption-2026-07-17,prompt-caching-evict-2026-05-12",
 		},
 		{
 			name: "claude-opus-4-7 stays on the reminder path",
 			body: `{"model":"claude-opus-4-7"}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name:  "oauth uses tool search and the current cache TTL trailer",
@@ -9442,8 +9446,8 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20," +
-				"tool-provenance-2026-10-26,effort-2025-11-24,extended-cache-ttl-2025-04-11",
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13," +
+				"advanced-tool-use-2025-11-20,effort-2025-11-24,extended-cache-ttl-2025-04-11",
 		},
 		{
 			name:  "oauth precedes context-1m",
@@ -9458,107 +9462,107 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 				"context-1m-2025-08-07,interleaved-thinking-2025-05-14," +
 				"redact-thinking-2026-02-12,context-management-2025-06-27," +
 				"prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01," +
-				"thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20," +
-				"tool-provenance-2026-10-26,effort-2025-11-24,server-side-fallback-2026-06-01," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13," +
+				"advanced-tool-use-2025-11-20,effort-2025-11-24,server-side-fallback-2026-06-01," +
 				"fallback-credit-2026-06-01,extended-cache-ttl-2025-04-11",
 		},
 		{
 			name: "api key path sends neither oauth beta",
 			body: `{"model":"claude-opus-4-6"}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "claude-haiku-4-5-20251001 stays on the reminder path and omits effort",
 			body: `{"model":"claude-haiku-4-5-20251001"}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13",
 		},
 		{
 			name: "legacy model with inline tools no longer adds advanced tool use",
 			body: `{"model":"claude-sonnet-4-6","tools":[{"name":"Read"}]}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "deferred tool adds advanced tool use",
 			body: `{"model":"claude-sonnet-4-6","tools":[{"name":"Read","defer_loading":true}]}`,
-			want: constants + ",thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name: "tool search server tool adds advanced tool use",
 			body: `{"model":"claude-sonnet-4-6","tools":[{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"},{"name":"Read"}]}`,
-			want: constants + ",thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name: "tool use examples add advanced tool use",
 			body: `{"model":"claude-sonnet-4-6","tools":[{"name":"Read","input_examples":[{"path":"a.go"}]}]}`,
-			want: constants + ",thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name: "programmatic tool calling adds advanced tool use",
 			body: `{"model":"claude-sonnet-4-6","tools":[{"name":"Read","allowed_callers":["code_execution_20250825"]}]}`,
-			want: constants + ",thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name:      "requested advanced tool use is honored for inline tools",
 			body:      `{"model":"claude-sonnet-4-6","tools":[{"name":"Read"}]}`,
 			requested: map[string]bool{claudeAdvancedToolUseBeta: true},
-			want:      constants + ",thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want:      constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name: "role=system model without tools adds mid conversation system only",
 			body: `{"model":"claude-opus-5"}`,
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "role=system model with tool search adds both in wire order",
 			body: `{"model":"claude-opus-5","tools":[{"name":"Read","defer_loading":true}]}`,
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name: "empty tools array does not add advanced tool use",
 			body: `{"model":"claude-opus-4-6","tools":[]}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "unknown future model keeps the optimistic role=system default",
 			body: `{"model":"claude-future-9"}`,
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "thinking display summarized drops redact-thinking",
 			body: `{"model":"claude-opus-5","thinking":{"type":"adaptive","display":"summarized"}}`,
 			want: "claude-code-20250219,interleaved-thinking-2025-05-14," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,effort-2025-11-24",
+				"mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "thinking display omitted drops redact-thinking as well",
 			body: `{"model":"claude-opus-4-6","thinking":{"type":"enabled","budget_tokens":2048,"display":"omitted"}}`,
 			want: "claude-code-20250219,interleaved-thinking-2025-05-14," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "thinking without display keeps redact-thinking",
 			body: `{"model":"claude-opus-4-6","thinking":{"type":"adaptive"}}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name: "blank display value keeps redact-thinking",
 			body: `{"model":"claude-opus-4-6","thinking":{"type":"adaptive","display":"  "}}`,
-			want: constants + ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			name:      "advisor tool beta requested placed before advanced-tool-use",
 			body:      `{"model":"claude-opus-5","tools":[{"name":"Read","defer_loading":true}]}`,
 			requested: map[string]bool{"advisor-tool-2026-03-01": true},
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,thinking-token-count-2026-05-13," +
-				"advanced-tool-use-2025-11-20,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 		},
 		{
 			name: "body with advisor server tool automatically adds advisor-tool beta",
 			body: `{"model":"claude-opus-5","tools":[{"type":"advisor_20260301","name":"advisor"}]}`,
-			want: constants + ",mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,tool-provenance-2026-10-26,effort-2025-11-24",
+			want: constants + ",mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24",
 		},
 		{
 			// Captured 2026-09-02 from Claude Code 2.1.258 (cli entrypoint, OAuth,
@@ -9575,8 +9579,8 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
 				"per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01," +
-				"advisor-tool-2026-03-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24," +
+				"advisor-tool-2026-03-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24," +
 				"thinking-binding-controls-2026-08-01,afk-mode-2026-01-31," +
 				"extended-cache-ttl-2025-04-11",
 		},
@@ -9588,8 +9592,8 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,effort-2025-11-24,fast-mode-2026-02-01," +
+				"mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,effort-2025-11-24,fast-mode-2026-02-01," +
 				"afk-mode-2026-01-31,extended-cache-ttl-2025-04-11",
 		},
 		{
@@ -9599,8 +9603,8 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,effort-2025-11-24,extended-cache-ttl-2025-04-11",
+				"mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11",
 		},
 		{
 			name: "thinking display updates emits thinking-display-updates beta and drops redact-thinking",
@@ -9608,15 +9612,15 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,interleaved-thinking-2025-05-14," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
 				"per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"effort-2025-11-24,thinking-binding-controls-2026-08-01," +
 				"thinking-display-updates-2026-08-18",
 		},
 		{
 			name: "body with fallbacks automatically adds server-side-fallback beta",
 			body: `{"model":"claude-fable-5-1","fallbacks":[{"model":"claude-opus-5"}]}`,
-			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13," +
-				"tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-06-01,thinking-binding-controls-2026-08-01",
+			want: constants + ",per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26," +
+				"thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-06-01,thinking-binding-controls-2026-08-01",
 		},
 		{
 			name:  "subagent request omits extended-cache-ttl beta",
@@ -9625,7 +9629,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"effort-2025-11-24,thinking-binding-controls-2026-08-01",
 		},
 		{
@@ -9644,7 +9648,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,extended-cache-ttl-2025-04-11",
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,extended-cache-ttl-2025-04-11",
 		},
 		{
 			name:      "disabled thinking omits effort beta even if requested",
@@ -9654,7 +9658,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"extended-cache-ttl-2025-04-11",
 		},
 		{
@@ -9664,7 +9668,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"effort-2025-11-24,fallback-credit-2026-06-01,thinking-binding-controls-2026-08-01," +
 				"extended-cache-ttl-2025-04-11",
 		},
@@ -9676,7 +9680,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
 				"per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"effort-2025-11-24,server-side-fallback-2026-06-01," +
 				"fallback-credit-2026-06-01,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
 		},
@@ -9688,7 +9692,7 @@ func TestClaudeCodeCLIBetas_MatchesObservedClientMatrix(t *testing.T) {
 			want: "claude-code-20250219,oauth-2025-04-20," +
 				"interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
 				"context-management-2025-06-27,prompt-caching-scope-2026-01-05," +
-				"thinking-token-count-2026-05-13,tool-provenance-2026-10-26,mid-conversation-system-clear-at-2026-08-21," +
+				"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21," +
 				"effort-2025-11-24,fallback-credit-2026-06-01,thinking-binding-controls-2026-08-01," +
 				"extended-cache-ttl-2025-04-11",
 		},

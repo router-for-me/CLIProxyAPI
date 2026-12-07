@@ -398,3 +398,431 @@ func TestReleasePreventsLateMixedLCPResultFromRecreatingUntouchedMirror(t *testi
 		}
 	}
 }
+
+func TestAntigravityRequestCredentialScopeSetAndMetadataBackfill(t *testing.T) {
+	const (
+		scopeCloud  = "https://www.googleapis.com/auth/cloud-platform"
+		scopeAICode = "https://www.googleapis.com/auth/aicode"
+	)
+
+	baseCredential := func() *Auth {
+		return &Auth{
+			ID:       "ag-same-account",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"refresh_token": "grant-stable",
+				"access_token":  "access-v1",
+				"account_id":    "acct-1",
+				"project_id":    "proj-1",
+				"scope":         scopeCloud + " " + scopeAICode,
+			},
+		}
+	}
+
+	verify := func(t *testing.T, before, after *Auth) error {
+		t.Helper()
+		ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{}, cliproxyexecutor.Options{})
+		if errCommit := verifyAntigravityRequestCredential(ctx, before.Provider, before, true); errCommit != nil {
+			t.Fatalf("commit before credential: %v", errCommit)
+		}
+		return verifyPreparedAntigravityCredential(ctx, before.Provider, before, after)
+	}
+
+	assertRejected503 := func(t *testing.T, err error) {
+		t.Helper()
+		if !isRequestStopError(err) || !isAntigravityCredentialReplayError(err) || statusCodeFromError(err) != http.StatusServiceUnavailable {
+			t.Fatalf("err = %v (status=%d, stop=%t, replay=%t), want HTTP 503 replay stop error", err, statusCodeFromError(err), isRequestStopError(err), isAntigravityCredentialReplayError(err))
+		}
+	}
+
+	t.Run("allows reordered and whitespace-normalized OAuth scope set", func(t *testing.T) {
+		before := baseCredential()
+		after := before.Clone()
+		after.Metadata["access_token"] = "access-v2"
+		after.Metadata["scope"] = "  " + scopeAICode + "   " + scopeCloud + "  " + scopeAICode
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("reordered scope was rejected: %v", err)
+		}
+	})
+
+	t.Run("allows empty-to-non-empty email and aicode_scope_granted backfill on matching identity", func(t *testing.T) {
+		before := baseCredential()
+		after := before.Clone()
+		after.Metadata["access_token"] = "access-v2"
+		after.Metadata["email"] = "User@Example.com"
+		after.Attributes = map[string]string{"email": "user@example.com"}
+		after.Metadata["aicode_scope_granted"] = true
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("same-account metadata backfill was rejected: %v", err)
+		}
+	})
+
+	t.Run("allows lazy aicode_scope_granted backfill when scope is absent", func(t *testing.T) {
+		for _, granted := range []bool{true, false} {
+			before := baseCredential()
+			delete(before.Metadata, "scope")
+			after := before.Clone()
+			after.Metadata["aicode_scope_granted"] = granted
+			if err := verify(t, before, after); err != nil {
+				t.Fatalf("lazy aicode_scope_granted=%t backfill was rejected: %v", granted, err)
+			}
+		}
+	})
+
+	t.Run("allows rotated refresh_token with verified lineage plus scope reorder and backfill", func(t *testing.T) {
+		before := baseCredential()
+		after := before.Clone()
+		after.Metadata["refresh_token"] = "grant-rotated"
+		after.Metadata["access_token"] = "access-v2"
+		after.Metadata["scope"] = scopeAICode + " " + scopeCloud
+		after.Metadata["email"] = "user@example.com"
+		after.Metadata["aicode_scope_granted"] = true
+		RecordAntigravityOAuthRefresh(before, after)
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("verified refresh with scope reorder and backfill was rejected: %v", err)
+		}
+	})
+
+	t.Run("allows case-normalized email sync into attributes", func(t *testing.T) {
+		before := baseCredential()
+		before.Metadata["email"] = "User@Example.com"
+		after := before.Clone()
+		after.Metadata["email"] = "user@example.com"
+		after.Attributes = map[string]string{"email": "user@example.com"}
+		if err := verify(t, before, after); err != nil {
+			t.Fatalf("case-normalized email sync was rejected: %v", err)
+		}
+	})
+
+	t.Run("rejects added or removed scope tokens", func(t *testing.T) {
+		before := baseCredential()
+		removed := before.Clone()
+		removed.Metadata["scope"] = scopeCloud
+		assertRejected503(t, verify(t, before, removed))
+
+		added := before.Clone()
+		added.Metadata["scope"] = scopeCloud + " " + scopeAICode + " openid"
+		assertRejected503(t, verify(t, before, added))
+
+		emptyBefore := baseCredential()
+		delete(emptyBefore.Metadata, "scope")
+		populatedAfter := emptyBefore.Clone()
+		populatedAfter.Metadata["scope"] = scopeAICode
+		assertRejected503(t, verify(t, emptyBefore, populatedAfter))
+	})
+
+	t.Run("rejects email change, removal, or conflicting metadata and attributes", func(t *testing.T) {
+		before := baseCredential()
+		before.Metadata["email"] = "alice@example.com"
+
+		changed := before.Clone()
+		changed.Metadata["email"] = "bob@example.com"
+		assertRejected503(t, verify(t, before, changed))
+
+		cleared := before.Clone()
+		delete(cleared.Metadata, "email")
+		assertRejected503(t, verify(t, before, cleared))
+
+		beforeEmpty := baseCredential()
+		conflicting := beforeEmpty.Clone()
+		conflicting.Metadata["email"] = "alice@example.com"
+		conflicting.Attributes = map[string]string{"email": "bob@example.com"}
+		assertRejected503(t, verify(t, beforeEmpty, conflicting))
+	})
+
+	t.Run("rejects aicode_scope_granted flip, removal, or contradiction with known scope", func(t *testing.T) {
+		beforeTrue := baseCredential()
+		beforeTrue.Metadata["aicode_scope_granted"] = true
+		flipped := beforeTrue.Clone()
+		flipped.Metadata["aicode_scope_granted"] = false
+		assertRejected503(t, verify(t, beforeTrue, flipped))
+
+		cleared := beforeTrue.Clone()
+		delete(cleared.Metadata, "aicode_scope_granted")
+		assertRejected503(t, verify(t, beforeTrue, cleared))
+
+		beforeNoAICodeScope := baseCredential()
+		beforeNoAICodeScope.Metadata["scope"] = scopeCloud
+		contradictory := beforeNoAICodeScope.Clone()
+		contradictory.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, beforeNoAICodeScope, contradictory))
+
+		beforeAttrOnlyContradiction := baseCredential()
+		beforeAttrOnlyContradiction.Metadata["scope"] = scopeCloud
+		beforeAttrOnlyContradiction.Attributes = map[string]string{"aicode_scope_granted": "true"}
+		afterSyncContradiction := beforeAttrOnlyContradiction.Clone()
+		afterSyncContradiction.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, beforeAttrOnlyContradiction, afterSyncContradiction))
+	})
+
+	t.Run("rejects backfill when underlying identity mismatches or is absent", func(t *testing.T) {
+		before := baseCredential()
+
+		diffGrant := before.Clone()
+		diffGrant.Metadata["refresh_token"] = "other-grant"
+		diffGrant.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, before, diffGrant))
+
+		diffAccount := before.Clone()
+		diffAccount.Metadata["account_id"] = "acct-2"
+		diffAccount.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, before, diffAccount))
+
+		diffProject := before.Clone()
+		diffProject.Metadata["project_id"] = "proj-2"
+		diffProject.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, before, diffProject))
+
+		projectOnlyBefore := &Auth{ID: "ag-shared-proj", Provider: "antigravity", Metadata: map[string]any{"project_id": "shared-proj"}}
+		projectOnlyAfterEmail := projectOnlyBefore.Clone()
+		projectOnlyAfterEmail.Metadata["email"] = "user@example.com"
+		assertRejected503(t, verify(t, projectOnlyBefore, projectOnlyAfterEmail))
+
+		projectOnlyAfterFlag := projectOnlyBefore.Clone()
+		projectOnlyAfterFlag.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, projectOnlyBefore, projectOnlyAfterFlag))
+
+		anonymousBefore := &Auth{ID: "ag-anon", Provider: "antigravity", Metadata: map[string]any{}}
+		anonymousAfter := anonymousBefore.Clone()
+		anonymousAfter.Metadata["email"] = "user@example.com"
+		anonymousAfter.Metadata["aicode_scope_granted"] = true
+		assertRejected503(t, verify(t, anonymousBefore, anonymousAfter))
+	})
+}
+
+func TestHasAntigravityBoundRequestMaterialRejectsNonStrings(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "thoughtSignature_false", payload: `{"contents":[{"parts":[{"thoughtSignature":false}]}]}`},
+		{name: "thoughtSignature_true", payload: `{"contents":[{"parts":[{"thoughtSignature":true}]}]}`},
+		{name: "thought_signature_number", payload: `{"contents":[{"parts":[{"thought_signature":0}]}]}`},
+		{name: "signature_object", payload: `{"messages":[{"content":[{"signature":{}}]}]}`},
+		{name: "encrypted_content_array", payload: `{"input":[{"reasoning":{"encrypted_content":[]}}]}`},
+		{name: "continuationToken_number", payload: `{"request":{"continuationToken":0}}`},
+		{name: "continuation_token_bool", payload: `{"continuation_token":false}`},
+		{name: "signature_null", payload: `{"contents":[{"parts":[{"thoughtSignature":null}]}]}`},
+	}
+
+	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
+	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); err != nil {
+				t.Fatalf("non-string field unexpectedly blocked ordinary failover: %v", err)
+			}
+		})
+	}
+
+	mixedPayload := []byte(`{"contents":[{"parts":[{"thoughtSignature":false,"signature":"real-bound-sig"}]}]}`)
+	if !hasAntigravityBoundRequestMaterial(mixedPayload) {
+		t.Fatal("expected valid string signature beside non-string thoughtSignature to remain bound")
+	}
+}
+
+func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testing.T) {
+	boundCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "aicode_direct_thoughtSignature", payload: `{"aicode":{"thoughtSignature":"bound-aicode-sig"}}`},
+		{name: "aicode_nested_contents_sig", payload: `{"aicode":{"contents":[{"parts":[{"thoughtSignature":"bound-aicode-content-sig"}]}]}}`},
+		{name: "request_aicode_continuation", payload: `{"request":{"aicode":{"continuationToken":"aicode-cont-tok"}}}`},
+		{name: "toolCall_thoughtSignature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","thoughtSignature":"bound-toolcall-sig"}}]}]}`},
+		{name: "tool_call_thought_signature", payload: `{"contents":[{"role":"model","parts":[{"tool_call":{"thought_signature":"bound-tool-call-sig"}}]}]}`},
+		{name: "toolResponse_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","signature":"bound-toolresp-sig"}}]}]}`},
+		{name: "tool_response_extra_content_sig", payload: `{"contents":[{"role":"model","parts":[{"tool_response":{"extra_content":{"google":{"thought_signature":"bound-tool-resp-ec-sig"}}}}]}]}`},
+	}
+
+	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
+	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+
+	for _, tc := range boundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = false, want true", tc.payload)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
+				t.Fatalf("bound container did not block cross-account failover: %v", err)
+			}
+		})
+	}
+
+	unboundCases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "aicode_ordinary_metadata", payload: `{"aicode":{"experience":"antigravity","enabledCredits":["GOOGLE_ONE_AI"],"files":[{"signature":"source-code"}]}}`},
+		{name: "toolCall_args_signature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"signature":"ordinary tool arg"}}}]}]}`},
+		{name: "toolResponse_response_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"signature":"ordinary tool output"}}}]}]}`},
+		{name: "toolCall_bypass_sentinel", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"thoughtSignature":"skip_thought_signature_validator"}}]}]}`},
+	}
+
+	for _, tc := range unboundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityOnResultMarksCrossAccountForNonEmptyCallerScope(t *testing.T) {
+	t.Run("marks cross-provider peer group in same callerScope without crossing tenants", func(t *testing.T) {
+		selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+		defer selector.Stop()
+
+		const (
+			callerA     = "caller-auth-key-a"
+			callerB     = "caller-auth-key-b"
+			modelClaude = "claude-sonnet-4-6"
+			modelAG     = "gemini-3-flash"
+		)
+		headers := http.Header{"X-Session-Id": {"scope-xa-cross-provider"}}
+		primaryID, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+		if primaryID == "" {
+			t.Fatal("expected non-empty bound primary session ID")
+		}
+
+		// Seed callerA's session across two providers (claude + antigravity).
+		keyAClaude := sessionAffinityCacheKey("claude", primaryID, modelClaude, callerA)
+		keyAAG := sessionAffinityCacheKey("antigravity", primaryID, modelAG, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyAClaude, false, []string{keyAClaude}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, keyAAG, false, []string{keyAAG}, nil, callerA)
+
+		// Seed identical session ID for callerB and unscoped "" to verify tenant isolation.
+		keyBClaude := sessionAffinityCacheKey("claude", primaryID, modelClaude, callerB)
+		keyUnscopedClaude := sessionAffinityCacheKey("claude", primaryID, modelClaude, "")
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyBClaude, false, []string{keyBClaude}, nil, callerB)
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyUnscopedClaude, false, []string{keyUnscopedClaude}, nil, "")
+
+		selector.OnResult(Result{
+			AuthID:   "ag-auth-2",
+			Provider: "antigravity",
+			Model:    modelAG,
+			Success:  true,
+			Options: cliproxyexecutor.Options{
+				Headers: headers,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey:          callerA,
+					cliproxyexecutor.CrossAccountFailoverMetadataKey: true,
+				},
+			},
+		})
+
+		if _, _, _, xaAClaude, ok := selector.cache.PeekWithBinding(keyAClaude); !ok || !xaAClaude {
+			t.Fatalf("callerA cross-provider peer = (xa=%v, ok=%v), want (true, true)", xaAClaude, ok)
+		}
+		if _, _, _, xaAAG, ok := selector.cache.PeekWithBinding(keyAAG); !ok || !xaAAG {
+			t.Fatalf("callerA antigravity binding = (xa=%v, ok=%v), want (true, true)", xaAAG, ok)
+		}
+		if _, _, _, xaB, ok := selector.cache.PeekWithBinding(keyBClaude); !ok || xaB {
+			t.Fatalf("callerB isolated binding = (xa=%v, ok=%v), want (false, true)", xaB, ok)
+		}
+		if _, _, _, xaUnscoped, ok := selector.cache.PeekWithBinding(keyUnscopedClaude); !ok || xaUnscoped {
+			t.Fatalf("unscoped isolated binding = (xa=%v, ok=%v), want (false, true)", xaUnscoped, ok)
+		}
+	})
+
+	t.Run("marks primary session peer when fallbackKey is touched in non-empty callerScope", func(t *testing.T) {
+		selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+		defer selector.Stop()
+
+		const (
+			callerA = "caller-auth-key-fallback"
+			callerB = "caller-auth-key-other"
+			model1  = "gemini-3-flash"
+			model2  = "claude-sonnet-4-6"
+		)
+		payload := []byte(`{"prompt_cache_key":"pck-scope-rot-2","conversation":"conv-scope-1"}`)
+		primaryID, fallbackID, _ := extractExplicitSessionIDsWithAliases(nil, payload, nil)
+		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+		if primaryID == "" || fallbackID == "" {
+			t.Fatalf("expected non-empty primary=%q and fallback=%q", primaryID, fallbackID)
+		}
+
+		// Model 1 has only the fallback conversation binding; Model 2 has primaryID bound independently.
+		fallbackKeyM1 := sessionAffinityCacheKey("antigravity", fallbackID, model1, callerA)
+		primaryKeyM2 := sessionAffinityCacheKey("antigravity", primaryID, model2, callerA)
+		otherCallerKey := sessionAffinityCacheKey("antigravity", primaryID, model2, callerB)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", fallbackID, fallbackKeyM1, false, []string{fallbackKeyM1}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, primaryKeyM2, false, []string{primaryKeyM2}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, otherCallerKey, false, []string{otherCallerKey}, nil, callerB)
+
+		selector.OnResult(Result{
+			AuthID:   "ag-auth-2",
+			Provider: "antigravity",
+			Model:    model1,
+			Success:  true,
+			Options: cliproxyexecutor.Options{
+				OriginalRequest: payload,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey:          callerA,
+					cliproxyexecutor.CrossAccountFailoverMetadataKey: true,
+				},
+			},
+		})
+
+		if _, _, _, xaPrimaryM2, ok := selector.cache.PeekWithBinding(primaryKeyM2); !ok || !xaPrimaryM2 {
+			t.Fatalf("callerA primary sibling binding = (xa=%v, ok=%v), want (true, true)", xaPrimaryM2, ok)
+		}
+		if _, _, _, xaOther, ok := selector.cache.PeekWithBinding(otherCallerKey); !ok || xaOther {
+			t.Fatalf("callerB isolated binding = (xa=%v, ok=%v), want (false, true)", xaOther, ok)
+		}
+	})
+
+	t.Run("preserves protected per-model rebind-never peer on different credential in non-empty callerScope", func(t *testing.T) {
+		const protectedModel = "claude-opus-4-6"
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback:       &RoundRobinSelector{},
+			RebindOnModels: []string{protectedModel},
+		})
+		defer selector.Stop()
+
+		const (
+			callerA = "caller-protected-scope"
+			modelAG = "gemini-3-flash"
+		)
+		headers := http.Header{"X-Session-Id": {"scope-xa-protected"}}
+		primaryID, _, _ := extractExplicitSessionIDsWithAliases(headers, nil, nil)
+		primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+
+		keyProtected := sessionAffinityCacheKey("claude", primaryID, protectedModel, callerA)
+		keyAG := sessionAffinityCacheKey("antigravity", primaryID, modelAG, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("claude-auth-1", "claude", primaryID, keyProtected, false, []string{keyProtected}, nil, callerA)
+		selector.cache.setSessionAliasesPreserveForeignOwners("ag-auth-2", "antigravity", primaryID, keyAG, false, []string{keyAG}, nil, callerA)
+
+		selector.OnResult(Result{
+			AuthID:   "ag-auth-2",
+			Provider: "antigravity",
+			Model:    modelAG,
+			Success:  true,
+			Options: cliproxyexecutor.Options{
+				Headers: headers,
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey:          callerA,
+					cliproxyexecutor.CrossAccountFailoverMetadataKey: true,
+				},
+			},
+		})
+
+		if _, _, _, xaProtected, ok := selector.cache.PeekWithBinding(keyProtected); !ok || xaProtected {
+			t.Fatalf("protected per-model binding = (xa=%v, ok=%v), want (false, true)", xaProtected, ok)
+		}
+	})
+}

@@ -8,22 +8,30 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func (s *Service) applyKVStoreConfig(cfg *config.Config) {
+func (s *Service) applyKVStoreConfig(cfg *config.Config) error {
 	cache.SetThoughtSignatureTTL(cfg.EffectiveThoughtSignatureTTL())
 	if s == nil {
 		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 			log.Errorf("failed to shutdown local kv store: %v", errShutdown)
+			return errShutdown
 		}
-		return
+		return nil
 	}
 	s.kvStoreManaged.Store(true)
 	if cfg == nil || cfg.Home.Enabled || home.Current() != nil || cfg.KVStore.Disabled {
 		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 			log.Errorf("failed to shutdown local kv store: %v", errShutdown)
+			return errShutdown
 		}
-		return
+		return nil
 	}
-	_ = kvstore.ConfigureLocal(true, cfg.EffectiveKVStorePath())
+	return kvstore.ConfigureLocal(
+		true,
+		cfg.EffectiveKVStorePath(),
+		kvstore.WithSyncMode(cfg.EffectiveKVStoreSyncMode()),
+		kvstore.WithSyncInterval(cfg.EffectiveKVStoreSyncInterval()),
+		kvstore.WithTTLRefreshThreshold(cfg.EffectiveKVStoreTTLRefreshThreshold()),
+	)
 }
 
 func (s *Service) shutdownKVStore() error {

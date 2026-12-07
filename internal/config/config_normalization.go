@@ -47,10 +47,10 @@ func (cfg *Config) NormalizeClaudeConfig() {
 		days := DefaultClaudeSessionDatePinDays
 		cfg.Claude.SessionDatePinDays = &days
 	}
-	normalizeClaudeCloakOptions(&cfg.Claude.Cloak.Entrypoint, &cfg.Claude.Cloak.SystemPromptPrefix, &cfg.Claude.Cloak.SystemPromptPrefixFile)
+	normalizeClaudeCloakOptions(&cfg.Claude.Cloak.Entrypoint, &cfg.Claude.Cloak.SystemPromptPrefix, &cfg.Claude.Cloak.SystemPromptPrefixFile, &cfg.Claude.Cloak.CacheTTL)
 }
 
-func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPrefixFile *string) {
+func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPrefixFile, cacheTTL *string) {
 	if entrypoint != nil {
 		if normalized, ok := NormalizeClaudeCloakEntrypoint(*entrypoint); ok {
 			*entrypoint = normalized
@@ -63,6 +63,13 @@ func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPre
 	}
 	if systemPromptPrefixFile != nil {
 		*systemPromptPrefixFile = strings.TrimSpace(*systemPromptPrefixFile)
+	}
+	if cacheTTL != nil {
+		if normalized, ok := NormalizeClaudeCloakCacheTTL(*cacheTTL); ok {
+			*cacheTTL = normalized
+		} else {
+			*cacheTTL = strings.TrimSpace(*cacheTTL)
+		}
 	}
 }
 
@@ -606,7 +613,7 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	}
 	cloak.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cloak.SensitiveWordsReplace)
 	cloak.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cloak.SensitivePatternsReplace)
-	normalizeClaudeCloakOptions(&cloak.Entrypoint, &cloak.SystemPromptPrefix, &cloak.SystemPromptPrefixFile)
+	normalizeClaudeCloakOptions(&cloak.Entrypoint, &cloak.SystemPromptPrefix, &cloak.SystemPromptPrefixFile, &cloak.CacheTTL)
 	return cloak
 }
 

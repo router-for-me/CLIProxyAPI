@@ -320,9 +320,20 @@ func prepareModelExecutionStream(ctx context.Context, dataChan <-chan []byte, er
 	return wrapModelExecutionChunks(ctx, nextDataChan, nextErrChan, pending), nil
 }
 
+// receiveInitialModelExecutionChunk waits for the first deliverable payload or
+// startup error before handing the stream off to wrapModelExecutionChunks.
+// Context cancellation takes precedence whenever ctx is already done so callers
+// consistently receive an explicit cancellation ErrorMessage (499 / 504).
+// On early return it intentionally does not spawn a background drainer: all
+// executeStreamWithAuthManagerFormats producers exit immediately after sending
+// an error or observing ctx.Done(), and draining dataChan on cancellation would
+// race with <-ctx.Done() in the producer's sendData select.
 func receiveInitialModelExecutionChunk(ctx context.Context, dataChan <-chan []byte, errChan <-chan *interfaces.ErrorMessage) ([]ModelExecutionChunk, <-chan []byte, <-chan *interfaces.ErrorMessage, *interfaces.ErrorMessage) {
 	var done <-chan struct{}
 	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, dataChan, errChan, executionErrorMessage(errCtx)
+		}
 		done = ctx.Done()
 	}
 	for dataChan != nil || errChan != nil {
@@ -332,17 +343,32 @@ func receiveInitialModelExecutionChunk(ctx context.Context, dataChan <-chan []by
 				dataChan = nil
 				continue
 			}
+			if ctx != nil {
+				if errCtx := ctx.Err(); errCtx != nil {
+					return nil, dataChan, errChan, executionErrorMessage(errCtx)
+				}
+			}
 			return []ModelExecutionChunk{{Payload: cloneBytes(payload)}}, dataChan, errChan, nil
 		case errMsg, ok := <-errChan:
 			if !ok {
 				errChan = nil
 				continue
 			}
+			if ctx != nil {
+				if errCtx := ctx.Err(); errCtx != nil {
+					return nil, dataChan, errChan, executionErrorMessage(errCtx)
+				}
+			}
 			if errMsg != nil {
 				return nil, dataChan, errChan, errMsg
 			}
 		case <-done:
-			return nil, dataChan, errChan, nil
+			return nil, dataChan, errChan, executionErrorMessage(ctx.Err())
+		}
+	}
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, dataChan, errChan, executionErrorMessage(errCtx)
 		}
 	}
 	return nil, dataChan, errChan, nil

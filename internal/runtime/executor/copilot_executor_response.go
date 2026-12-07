@@ -27,15 +27,18 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 		result.Headers, result.Payload = result.Headers.Clone(), bytes.Clone(result.Payload)
 		return result, nil
 	}
+	upstreamComplete := false
 	if finish := prepared.finishToolRetry; finish != nil {
 		defer func() {
 			if err != nil {
-				finish(nil)
+				_ = finish(nil, upstreamComplete)
 				return
 			}
 			saved := result
 			saved.Headers, saved.Payload = saved.Headers.Clone(), bytes.Clone(saved.Payload)
-			finish(&helps.CopilotToolReply{Response: saved})
+			if errFinish := finish(&helps.CopilotToolReply{Response: saved}, true); errFinish != nil {
+				result, err = cliproxyexecutor.Response{}, errFinish
+			}
 		}()
 	}
 	prepared, resp, reporter, err := e.openCopilotResponse(ctx, auth, req, opts, prepared, false)
@@ -65,20 +68,34 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 		helps.RecordAPIResponseError(ctx, e.cfg, failure)
 		return cliproxyexecutor.Response{}, failure
 	}
+	upstreamComplete = true
 	if prepared.route.Format == sdktranslator.FormatOpenAIDecisions {
 		// Copilot reports the underlying chat model. Attribute usage to the selected Decisions model.
 		reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 		return cliproxyexecutor.Response{Payload: body, Headers: resp.Header.Clone()}, nil
 	}
 	format := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if prepared.rebuildsFunctionItemIDs(format) {
+		var functionIDs helps.CopilotFunctionItemIDs
+		body = functionIDs.Rewrite(body)
+	}
 	var state any
 	translatedBody := body
+	if prepared.grok != nil {
+		doc := ojson.NewDoc(body)
+		if errRestore := prepared.grok.RestoreResponse(doc); errRestore != nil {
+			failure := statusErr{code: http.StatusBadGateway, msg: "copilot: " + errRestore.Error()}
+			helps.RecordAPIResponseError(ctx, e.cfg, failure)
+			return cliproxyexecutor.Response{}, failure
+		}
+		translatedBody = doc.Bytes()
+	}
 	if prepared.route.Format == sdktranslator.FormatOpenAI && format != prepared.route.Format {
 		prepared.capture.Observe(ojson.ParseBytes(body))
 		translatedBody = helps.CopilotVisibleChatReasoning(body, false)
 	}
 	if prepared.route.Format == sdktranslator.FormatOpenAIResponse && format == sdktranslator.FormatClaude {
-		translatedBody = helps.CopilotVisibleResponsesForClaude(body)
+		translatedBody = helps.CopilotVisibleResponsesForClaude(translatedBody)
 	}
 	out := prepared.responseTranslators.TranslateNonStream(ctx, prepared.route.Format, format, req.Model, prepared.original, prepared.body, translatedBody, &state)
 	if len(out) == 0 || helps.ApplyPatchTranslationError(state) != nil {
@@ -92,17 +109,27 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 	if prepared.messagesCapture != nil {
 		prepared.messagesCapture.Observe(ojson.GetBytesNoCopy(body, "content"))
 	}
+	if errReplay := prepared.replayLinks.FlushReplay(ctx); errReplay != nil {
+		return cliproxyexecutor.Response{}, errReplay
+	}
 	if format == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
 	root := ojson.ParseBytes(body)
-	e.auto.ObserveDelivery(prepared.auto, prepared.turn, prepared.route.Format, root)
-	if prepared.auto != nil && format != prepared.route.Format {
-		e.auto.ObserveDelivery(prepared.auto, prepared.turn, format, ojson.ParseBytes(out))
-	}
+	var delivery helps.CopilotDelivery
 	if prepared.responsesInput.Exists() {
 		public := ojson.ParseBytes(out)
-		e.auto.ObserveResponse(prepared.auto, prepared.responsesInput, public, public.Get("output"))
+		if errObserve := e.auto.ObserveResponse(ctx, &delivery, prepared.auto, prepared.responsesInput, public, public.Get("output")); errObserve != nil {
+			return cliproxyexecutor.Response{}, errObserve
+		}
+	}
+	if errObserve := e.auto.ObserveDelivery(ctx, &delivery, prepared.auto, prepared.turn, prepared.route.Format, root); errObserve != nil {
+		return cliproxyexecutor.Response{}, errObserve
+	}
+	if prepared.auto != nil && (format != prepared.route.Format || prepared.grok != nil) {
+		if errObserve := e.auto.ObserveDelivery(ctx, &delivery, prepared.auto, prepared.turn, format, ojson.ParseBytes(out)); errObserve != nil {
+			return cliproxyexecutor.Response{}, errObserve
+		}
 	}
 	reporter.ObserveResponseModel(body)
 	if prepared.route.Format == sdktranslator.FormatClaude {
@@ -122,10 +149,11 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 		return reply.Stream(ctx), nil
 	}
 	finish := prepared.finishToolRetry
+	upstreamComplete := false
 	if finish != nil {
 		defer func() {
-			if err != nil {
-				finish(nil)
+			if finish != nil && err != nil {
+				_ = finish(nil, upstreamComplete)
 			}
 		}()
 	}
@@ -140,6 +168,7 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 	if finish != nil {
 		// Tool continuations already buffer the selected upstream phase. Finish
 		// capturing its public frames before the first client can disconnect.
+		upstreamComplete = true
 		reply := &helps.CopilotToolReply{Response: cliproxyexecutor.Response{Headers: resp.Header.Clone()}}
 		for chunk := range out {
 			if chunk.Err != nil {
@@ -151,7 +180,11 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		finish(reply)
+		errFinish := finish(reply, true)
+		finish = nil
+		if errFinish != nil {
+			return nil, errFinish
+		}
 		return reply.Stream(ctx), nil
 	}
 	return &cliproxyexecutor.StreamResult{Headers: resp.Header.Clone(), Chunks: out}, nil
@@ -179,6 +212,9 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		streamLogger.AppendChunk(prepared.auto.Redact(rawLine))
 	})
 	from, to := prepared.route.Format, cliproxyexecutor.ResponseFormatOrSource(opts)
+	nativeSSE := from == to && from != sdktranslator.FormatOpenAI
+	var functionIDs helps.CopilotFunctionItemIDs
+	rebuildIDs := prepared.rebuildsFunctionItemIDs(to)
 	var state any
 	var usage helps.StreamUsageBuffer
 	usage.SetRequestPayload(prepared.body)
@@ -192,27 +228,16 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		translationOriginal = doc.Bytes()
 	}
 	var publicOutput helps.CopilotResponsesOutput
-	emit := func(chunk cliproxyexecutor.StreamChunk) bool {
-		if prepared.auto != nil {
-			helps.IterateStreamLines(chunk.Payload, func(line []byte) {
-				data := helps.ExtractStreamJSONPayload(line)
-				if len(data) == 0 {
-					return
-				}
-				event := ojson.ParseBytes(data)
-				if from != to {
-					e.auto.ObserveDelivery(prepared.auto, prepared.turn, to, event)
-				}
-				if !prepared.responsesInput.Exists() {
-					return
-				}
-				output := publicOutput.Observe(event)
-				switch event.Get("type").String() {
-				case "response.completed", "response.incomplete":
-					e.auto.ObserveResponse(prepared.auto, prepared.responsesInput, event.Get("response"), output)
-				}
-			})
-		}
+	// Keep streaming text live. Hold tool frames when the client needs private
+	// replay captured at the end of the upstream tool batch, and hold Responses
+	// terminals and subsequent chunks until continuation bindings are published.
+	holdTools := prepared.replayLinks.HasSharedReplay() && (prepared.capture != nil ||
+		prepared.responsesCapture != nil || prepared.messagesCapture != nil || prepared.grok != nil)
+	delivery := helps.CopilotDelivery{HoldBindings: holdTools}
+	var held []cliproxyexecutor.StreamChunk
+	var heldBytes int
+	var holdTerminal bool
+	forward := func(chunk cliproxyexecutor.StreamChunk) bool {
 		select {
 		case <-ctx.Done():
 			return false
@@ -223,7 +248,53 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 	fail := func(err error) {
 		streamLogger.RecordError(err)
 		usage.PublishFailure(ctx, reporter, err)
-		emit(cliproxyexecutor.StreamChunk{Err: err})
+		forward(cliproxyexecutor.StreamChunk{Err: err})
+	}
+	emit := func(chunk cliproxyexecutor.StreamChunk) bool {
+		if prepared.auto != nil {
+			var errPublish error
+			helps.IterateStreamLines(chunk.Payload, func(line []byte) {
+				if errPublish != nil {
+					return
+				}
+				data := helps.ExtractStreamJSONPayload(line)
+				if len(data) == 0 {
+					return
+				}
+				event := ojson.ParseBytes(data)
+				if delivery.HoldBindings {
+					switch event.Get("type").String() {
+					case "response.completed", "response.incomplete":
+						holdTerminal = true
+					}
+				}
+				if prepared.responsesInput.Exists() {
+					output := publicOutput.Observe(event)
+					switch event.Get("type").String() {
+					case "response.completed", "response.incomplete":
+						errPublish = e.auto.ObserveResponse(ctx, &delivery, prepared.auto, prepared.responsesInput, event.Get("response"), output)
+					}
+				}
+				if errPublish == nil && (from != to || prepared.grok != nil) {
+					errPublish = e.auto.ObserveDelivery(ctx, &delivery, prepared.auto, prepared.turn, to, event)
+				}
+			})
+			if errPublish != nil {
+				fail(errPublish)
+				return false
+			}
+		}
+		if holdTerminal || holdTools && delivery.ToolCalls {
+			heldBytes += len(chunk.Payload) + 64
+			if heldBytes > 64<<20 {
+				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: stream exceeds replay buffer limit"})
+				return false
+			}
+			chunk.Payload = bytes.Clone(chunk.Payload)
+			held = append(held, chunk)
+			return true
+		}
+		return forward(chunk)
 	}
 	var signedBlocks *helps.ClaudeContentStream
 	if prepared.messagesCapture != nil {
@@ -264,6 +335,9 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 				fail(errEvent)
 				return
 			}
+			if rebuildIDs {
+				data = functionIDs.Rewrite(data)
+			}
 		}
 		typ := ojson.GetBytesNoCopy(data, "type").String()
 		switch from {
@@ -278,36 +352,59 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 			usage.ObserveResponsesStream(data)
 			terminal = typ == "response.completed" || typ == "response.incomplete"
 		}
-		var chunks [][]byte
-		if from == to && from != sdktranslator.FormatOpenAI {
-			if typ == "" {
-				continue
+		events := [][]byte{data}
+		grokEvent := prepared.grok != nil && !done
+		if grokEvent {
+			var errRestore error
+			events, errRestore = prepared.grok.RestoreStream(data)
+			if errRestore != nil {
+				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: " + errRestore.Error()})
+				return
 			}
-			frame := common.SSEEventData(typ, data)
-			chunks = prepared.responseTranslators.TranslateStream(ctx, from, to, req.Model, translationOriginal, prepared.body, frame, &state)
-		} else if from != to || !done {
-			translatedLine := bytes.Clone(line)
-			if from == sdktranslator.FormatOpenAI && to != from && !done {
-				prepared.capture.Observe(ojson.ParseBytes(data))
-				if visible := helps.CopilotVisibleChatReasoning(data, true); !bytes.Equal(visible, data) {
-					translatedLine = append([]byte("data: "), visible...)
-				}
-			}
-			if from == sdktranslator.FormatOpenAIResponse && to == sdktranslator.FormatClaude {
-				visible := helps.CopilotVisibleResponsesForClaude(data)
-				if visible == nil {
+		} else if from == sdktranslator.FormatOpenAI && to != from && !done {
+			prepared.capture.Observe(ojson.ParseBytes(data))
+			events[0] = helps.CopilotVisibleChatReasoning(data, true)
+		}
+		frames := events[:0]
+		for _, event := range events {
+			var frame []byte
+			if nativeSSE {
+				eventType := ojson.GetBytesNoCopy(event, "type").String()
+				if eventType == "" {
 					continue
 				}
-				if !bytes.Equal(visible, data) {
-					translatedLine = append([]byte("data: "), visible...)
+				frame = common.SSEEventData(eventType, event)
+			} else if from != to || !done {
+				if from == sdktranslator.FormatOpenAIResponse && to == sdktranslator.FormatClaude {
+					event = helps.CopilotVisibleResponsesForClaude(event)
+					if event == nil {
+						continue
+					}
 				}
+				if grokEvent || !bytes.Equal(event, data) {
+					frame = append([]byte("data: "), event...)
+				} else {
+					frame = bytes.Clone(line)
+				}
+			} else {
+				continue
 			}
-			chunks = prepared.responseTranslators.TranslateStream(ctx, from, to, req.Model, translationOriginal, prepared.body, translatedLine, &state)
-			chunks = inputTokens.FinalizeTranslatedUsage(ctx, to, chunks, &state)
+			frames = append(frames, frame)
 		}
-		if helps.ApplyPatchTranslationError(state) != nil {
-			fail(statusErr{code: http.StatusBadGateway, msg: "copilot: unable to translate upstream tool call"})
-			return
+		if len(frames) == 0 && !done {
+			continue
+		}
+		var chunks [][]byte
+		for _, frame := range frames {
+			translated := prepared.responseTranslators.TranslateStream(ctx, from, to, req.Model, translationOriginal, prepared.body, frame, &state)
+			if helps.ApplyPatchTranslationError(state) != nil {
+				fail(statusErr{code: http.StatusBadGateway, msg: "copilot: unable to translate upstream tool call"})
+				return
+			}
+			if !nativeSSE {
+				translated = inputTokens.FinalizeTranslatedUsage(ctx, to, translated, &state)
+			}
+			chunks = append(chunks, translated...)
 		}
 		if !done {
 			event := ojson.ParseBytes(data)
@@ -333,7 +430,14 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 					}
 				}
 			}
-			e.auto.ObserveDelivery(prepared.auto, prepared.turn, from, event)
+			if errReplay := prepared.replayLinks.FlushReplay(ctx); errReplay != nil {
+				fail(errReplay)
+				return
+			}
+			if errObserve := e.auto.ObserveDelivery(ctx, &delivery, prepared.auto, prepared.turn, from, event); errObserve != nil {
+				fail(errObserve)
+				return
+			}
 		}
 		for _, chunk := range chunks {
 			if len(chunk) > 0 && !bytes.Equal(bytes.TrimSpace(chunk), []byte("[DONE]")) && !emit(cliproxyexecutor.StreamChunk{Payload: chunk}) {
@@ -341,7 +445,6 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 			}
 		}
 		if terminal {
-			terminalDelivered = true
 			break
 		}
 	}
@@ -358,7 +461,6 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 			}
 		}
 		terminal = true
-		terminalDelivered = true
 	}
 	if !terminal {
 		if ctx.Err() == nil {
@@ -366,6 +468,16 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		}
 		return
 	}
+	if errPublish := delivery.Publish(ctx, prepared.auto); errPublish != nil {
+		fail(errPublish)
+		return
+	}
+	for _, chunk := range held {
+		if !forward(chunk) {
+			return
+		}
+	}
+	terminalDelivered = true
 	if model := usage.ResponseModel(); model != "" {
 		reporter.SetUpstreamModel(model)
 	}

@@ -171,7 +171,7 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 	case pluginabi.MethodHostStreamEmit:
 		return h.callHostStreamEmit(ctx, request)
 	case pluginabi.MethodHostStreamClose:
-		return h.callHostStreamClose(request)
+		return h.callHostStreamClose(ctx, request)
 	case pluginabi.MethodHostLog:
 		return h.callHostLog(ctx, request)
 	case pluginabi.MethodHostAuthList:
@@ -394,20 +394,25 @@ func (h *Host) callHostStreamEmit(ctx context.Context, request []byte) ([]byte, 
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode stream emit request: %w", errUnmarshal)
 	}
-	chunk := pluginapi.ExecutorStreamChunk{Payload: append([]byte(nil), req.Payload...)}
+	chunk := pluginapi.ExecutorStreamChunk{
+		Payload:           append([]byte(nil), req.Payload...),
+		UsageMeasurements: clonePluginUsageMeasurements(req.UsageMeasurements),
+	}
 	chunk.Err = rpcStreamError(req.Error, req.ErrorDetail)
-	if errEmit := h.streams.emit(ctx, req.StreamID, chunk); errEmit != nil {
+	if errEmit := h.streams.emitForCaller(ctx, hostCallbackPluginIDFromContext(ctx), hostCallbackInstanceFromContext(ctx), req.StreamID, chunk); errEmit != nil {
 		return nil, errEmit
 	}
 	return marshalRPCResult(rpcEmptyResponse{})
 }
 
-func (h *Host) callHostStreamClose(request []byte) ([]byte, error) {
+func (h *Host) callHostStreamClose(ctx context.Context, request []byte) ([]byte, error) {
 	var req rpcStreamCloseRequest
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode stream close request: %w", errUnmarshal)
 	}
-	h.streams.closeWithError(req.StreamID, rpcStreamError(req.Error, req.ErrorDetail))
+	if errClose := h.streams.closeForCaller(hostCallbackPluginIDFromContext(ctx), hostCallbackInstanceFromContext(ctx), req.StreamID, rpcStreamError(req.Error, req.ErrorDetail), req.UsageMeasurements); errClose != nil {
+		return nil, errClose
+	}
 	return marshalRPCResult(rpcEmptyResponse{})
 }
 

@@ -33,6 +33,11 @@ type responsesWebsocketForwardOptions struct {
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
 	websocketOwned func() bool
+	// canComplete reports whether the upstream producer supports early
+	// delivery acknowledgment after writing response.completed.
+	canComplete func() bool
+	// clientDisconnected reports whether the downstream WebSocket reader closed.
+	clientDisconnected func() bool
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -128,6 +133,18 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, errTerminate
 	}
 
+	handleContextDone := func() ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		cause := context.Cause(c.Request.Context())
+		if completed && (opts.duplexStream == nil || !opts.duplexStream()) {
+			cancel(nil)
+		} else if opts.clientDisconnected != nil && opts.clientDisconnected() {
+			cancel(context.Canceled)
+		} else {
+			cancel(cause)
+		}
+		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
+	}
+
 	for {
 		select {
 		case interruptPayload := <-localFrames:
@@ -148,9 +165,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			markDownstreamCommitted()
 			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
 		case <-c.Request.Context().Done():
-			cause := context.Cause(c.Request.Context())
-			cancel(cause)
-			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
+			return handleContextDone()
 		case errMsg, ok := <-errs:
 			if !ok {
 				errs = nil
@@ -185,6 +200,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, websocket.ErrCloseSent
 				}
 				if !completed {
+					if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+						return handleContextDone()
+					}
 					errMsg := &interfaces.ErrorMessage{
 						StatusCode: http.StatusRequestTimeout,
 						Error:      fmt.Errorf("stream closed before response.completed"),
@@ -225,6 +243,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			}
 
 			payloads := websocketJSONPayloadsFromChunk(chunk)
+			sawCompletionEvent := false
 			for i := range payloads {
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
@@ -284,6 +303,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					// the client socket here would block the follow-up request.
 					completed = true
 					turnEnded = true
+					if isResponsesWebsocketCompletionEvent(eventType) {
+						sawCompletionEvent = true
+					}
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
 				} else if eventType == "response.failed" {
@@ -341,6 +363,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 				}
 			}
+			if sawCompletionEvent && (opts.duplexStream == nil || !opts.duplexStream()) && opts.canComplete != nil && opts.canComplete() {
+				if pendingErrMsg, hasPending := handlers.PendingStreamError(errs); hasPending {
+					return handleErr(pendingErrMsg)
+				}
+				cancel(nil)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+			}
 		}
 	}
 }
@@ -385,8 +414,8 @@ func responsesWebsocketErrorStatus(errMsg *interfaces.ErrorMessage) int {
 // shouldExposeResponsesUpstreamError reports whether a terminal upstream error
 // must reach the downstream client.
 //
-// Request-shape failures, permanent auth failures, terminal 429 quota or
-// model-cooldown failures, and terminal upstream overload failures
+// Request-shape failures, permanent auth or TOS-suspension failures, terminal
+// 429 quota or model-cooldown failures, and terminal upstream overload failures
 // (service_unavailable_error / server_is_overloaded, where credential failover
 // has already exhausted all eligible candidates) are exposed so the client can
 // surface the final error and honour retry-after instead of reconnecting in a
@@ -396,7 +425,9 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
-	if coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsExplicitSchedulerRejection(errMsg.Error) {
+	if coreauth.IsTerminalAuthError(errMsg.Error) ||
+		coreauth.IsExplicitSchedulerRejection(errMsg.Error) ||
+		isResponsesWebsocketTOSViolationError(errMsg) {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
@@ -406,6 +437,47 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	return clienterror.IsRequestFault(status, errMsg.Error)
+}
+
+func isResponsesWebsocketTOSViolationError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	if coreauth.IsTOSViolationError(errMsg.Error) {
+		return true
+	}
+	if responsesWebsocketErrorStatus(errMsg) != http.StatusForbidden {
+		return false
+	}
+	type tosViolationMarker interface {
+		IsTerminalTOSViolation() bool
+	}
+	var marker tosViolationMarker
+	if errors.As(errMsg.Error, &marker) && marker != nil && marker.IsTerminalTOSViolation() {
+		return true
+	}
+	type errorCoder interface {
+		ErrorCode() string
+	}
+	var ec errorCoder
+	if errors.As(errMsg.Error, &ec) && ec != nil && strings.EqualFold(strings.TrimSpace(ec.ErrorCode()), "tos_violation") {
+		return true
+	}
+	body := responsesWebsocketErrorBody(errMsg.Error)
+	if body == "" {
+		return false
+	}
+	if matched, _, _ := coreauth.ParseStructuredTOSViolationBody([]byte(body)); matched {
+		return true
+	}
+	if ojson.Valid(body) {
+		for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+			if strings.EqualFold(strings.TrimSpace(ojson.Get(body, path).String()), "tos_violation") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func responsesWebsocketErrorBody(err error) string {
@@ -423,11 +495,7 @@ func responsesWebsocketErrorBody(err error) string {
 	return body
 }
 
-func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
-	if errMsg == nil || errMsg.Error == nil {
-		return false
-	}
-	body := responsesWebsocketErrorBody(errMsg.Error)
+func isResponsesWebsocketOverloadJSONBody(body string) bool {
 	if body == "" || !ojson.Valid(body) {
 		return false
 	}
@@ -444,7 +512,47 @@ func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
 	return false
 }
 
+const responsesWebsocketCanonicalOverloadMessage = "Our servers are currently overloaded. Please try again later."
+
+const responsesWebsocketCanonicalOverloadBody = `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`
+
+func isResponsesWebsocketAllCoolingOverloadError(err error) bool {
+	if err == nil || !coreauth.HasTrustedRetryDeadline(err) {
+		return false
+	}
+	var authErr *coreauth.Error
+	if !errors.As(err, &authErr) || authErr == nil ||
+		!strings.EqualFold(strings.TrimSpace(authErr.Code), "auth_unavailable") {
+		return false
+	}
+	for cur := errors.Unwrap(err); cur != nil; cur = errors.Unwrap(cur) {
+		if candidate := responsesWebsocketErrorBody(cur); isResponsesWebsocketOverloadJSONBody(candidate) {
+			return true
+		}
+		var innerAuthErr *coreauth.Error
+		if errors.As(cur, &innerAuthErr) && innerAuthErr != nil {
+			if msg := strings.TrimSpace(innerAuthErr.Message); isResponsesWebsocketOverloadJSONBody(msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	if isResponsesWebsocketOverloadJSONBody(responsesWebsocketErrorBody(errMsg.Error)) {
+		return true
+	}
+	return isResponsesWebsocketAllCoolingOverloadError(errMsg.Error)
+}
+
 func responsesWebsocketOverloadCloseReason(errMsg *interfaces.ErrorMessage, payload []byte) string {
+	if errMsg != nil && isResponsesWebsocketAllCoolingOverloadError(errMsg.Error) {
+		return responsesWebsocketCanonicalOverloadMessage
+	}
 	if len(payload) > 0 && ojson.ValidBytes(payload) {
 		if msg := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "error.message").String()); msg != "" {
 			return msg
@@ -536,7 +644,7 @@ func writeResponsesWebsocketTerminalError(
 			}
 			return nil, false, errBuild
 		}
-	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketErrorPayload(payload); errNorm == nil {
+	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketTerminalErrorPayload(payload, errMsg); errNorm == nil {
 		payload = normalizedPayload
 	}
 
@@ -859,6 +967,11 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		errCause = errMsg.Error
 	}
 	body := handlers.BuildErrorResponseBodyWithError(status, errText, errCause)
+	if isResponsesWebsocketAllCoolingOverloadError(errCause) {
+		// Return a canonical sanitized overload error object rather than copying
+		// a raw historical error payload captured from another caller's request.
+		body = []byte(responsesWebsocketCanonicalOverloadBody)
+	}
 	payloadDoc := ojson.NewDoc([]byte(`{}`))
 	if errSet := payloadDoc.Set("type", wsEventTypeError); errSet != nil {
 		return nil, errSet
@@ -867,14 +980,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		return nil, errSet
 	}
 
+	trustedDeadline := false
+	var safeHeaders http.Header
 	if errMsg != nil {
 		headersDoc := ojson.NewDoc([]byte(`{}`))
 		hasHeaders := false
 		seenHeaders := make(map[string]struct{})
-		trustedDeadline := coreauth.HasTrustedRetryDeadline(errMsg.Error)
-		isRetryAfterHeader := func(canonical string) bool {
-			return canonical == "Retry-After" || canonical == "Retry-After-Ms"
-		}
+		trustedDeadline = coreauth.HasTrustedRetryDeadline(errMsg.Error)
+		safeHeaders = coreauth.SafeResponseHeaders(errMsg.Error)
 		addHeader := func(key, value string, skipTrustedRetryAfter bool) error {
 			key = strings.TrimSpace(key)
 			value = strings.TrimSpace(value)
@@ -882,7 +995,7 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 				return nil
 			}
 			canonical := http.CanonicalHeaderKey(key)
-			if skipTrustedRetryAfter && trustedDeadline && isRetryAfterHeader(canonical) {
+			if skipTrustedRetryAfter && trustedDeadline && isResponsesWebsocketRetryAfterHeader(canonical) {
 				return nil
 			}
 			if _, exists := seenHeaders[canonical]; exists {
@@ -896,7 +1009,7 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 			hasHeaders = true
 			return nil
 		}
-		for key, values := range coreauth.SafeResponseHeaders(errMsg.Error) {
+		for key, values := range safeHeaders {
 			if len(values) == 0 {
 				continue
 			}
@@ -921,7 +1034,7 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 				}
 				headersNode.ForEach(func(key, value ojson.Result) bool {
 					name := strings.TrimSpace(key.String())
-					if !isRetryAfterHeader(http.CanonicalHeaderKey(name)) {
+					if !isResponsesWebsocketRetryAfterHeader(http.CanonicalHeaderKey(name)) {
 						return true
 					}
 					var val string
@@ -951,11 +1064,22 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		}
 	}
 
+	isTOS := isResponsesWebsocketTOSViolationError(errMsg)
 	hasErrorField := false
+	var errObjBytes []byte
 	if len(body) > 0 && json.Valid(body) {
-		if errObjBytes, ok := extractResponsesWebsocketErrorObject(body); ok {
+		if extracted, ok := extractResponsesWebsocketErrorObject(body); ok {
+			errObjBytes = extracted
+			if isTOS {
+				errObjBytes = []byte(util.RedactCredentialSecrets(string(errObjBytes)))
+			}
 			if errSet := payloadDoc.SetRawBytes("error", errObjBytes); errSet != nil {
 				return nil, errSet
+			}
+			if trustedDeadline {
+				if errReconcile := reconcileResponsesWebsocketErrorRetryAfterDoc(payloadDoc, errObjBytes, safeHeaders); errReconcile != nil {
+					return nil, errReconcile
+				}
 			}
 			if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, errObjBytes); errNorm != nil {
 				return nil, errNorm
@@ -973,6 +1097,12 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		}
 	}
 
+	if isTOS {
+		if errTOS := applyResponsesWebsocketTOSViolationDoc(payloadDoc, errCause, body, errObjBytes, errText); errTOS != nil {
+			return nil, errTOS
+		}
+	}
+
 	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
 	if errMsg != nil && errors.As(errMsg.Error, &turnErr) && turnErr.EventID != "" {
 		if errSet := payloadDoc.Set("error.event_id", turnErr.EventID); errSet != nil {
@@ -982,8 +1112,136 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	return payloadDoc.Bytes(), nil
 }
 
+func isResponsesWebsocketRetryAfterHeader(canonical string) bool {
+	return canonical == "Retry-After" || canonical == "Retry-After-Ms"
+}
+
+func responsesWebsocketTrustedHeaderValue(headers http.Header, canonicalTarget string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if val := strings.TrimSpace(headers.Get(canonicalTarget)); val != "" {
+		return val
+	}
+	for key, values := range headers {
+		if len(values) == 0 || http.CanonicalHeaderKey(strings.TrimSpace(key)) != canonicalTarget {
+			continue
+		}
+		if val := strings.TrimSpace(values[0]); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+// reconcileResponsesWebsocketErrorRetryAfterDoc reconciles nested Retry-After
+// and Retry-After-Ms entries inside the copied error.headers object with the
+// pool's trusted retry decision so downstream clients (such as Codex CLI) do
+// not observe stale single-credential backoff hints after pool reconciliation.
+func reconcileResponsesWebsocketErrorRetryAfterDoc(payloadDoc *ojson.Doc, errObjRaw []byte, trusted http.Header) error {
+	headersNode := ojson.GetBytesNoCopy(errObjRaw, "headers")
+	if !headersNode.Exists() || !headersNode.IsObject() {
+		return nil
+	}
+	var staleKeys []string
+	remaining := 0
+	headersNode.ForEach(func(key, _ ojson.Result) bool {
+		name := key.String()
+		if isResponsesWebsocketRetryAfterHeader(http.CanonicalHeaderKey(strings.TrimSpace(name))) {
+			staleKeys = append(staleKeys, name)
+		} else {
+			remaining++
+		}
+		return true
+	})
+	if len(staleKeys) == 0 {
+		return nil
+	}
+
+	retryAfter := responsesWebsocketTrustedHeaderValue(trusted, "Retry-After")
+	retryAfterMs := responsesWebsocketTrustedHeaderValue(trusted, "Retry-After-Ms")
+	if remaining == 0 && retryAfter == "" && retryAfterMs == "" {
+		return payloadDoc.Delete("error.headers")
+	}
+
+	for _, name := range staleKeys {
+		escaped := strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), ".", `\.`)
+		if errDel := payloadDoc.Delete("error.headers." + escaped); errDel != nil {
+			return errDel
+		}
+	}
+	if retryAfter != "" {
+		if errSet := payloadDoc.Set("error.headers.retry-after", retryAfter); errSet != nil {
+			return errSet
+		}
+	}
+	if retryAfterMs != "" {
+		if errSet := payloadDoc.Set("error.headers.retry-after-ms", retryAfterMs); errSet != nil {
+			return errSet
+		}
+	}
+	return nil
+}
+
+func applyResponsesWebsocketTOSViolationDoc(payloadDoc *ojson.Doc, errCause error, rawBody []byte, errObjRaw []byte, fallbackMsg string) error {
+	if errSet := payloadDoc.Set("error.code", "tos_violation"); errSet != nil {
+		return errSet
+	}
+	errType := ""
+	msg := ""
+	existingAppeal := ""
+	if len(errObjRaw) > 0 {
+		var fieldsBuf [3]ojson.Result
+		fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], errObjRaw, "type", "message", "appeal_url")
+		errType = strings.Clone(strings.TrimSpace(fields[0].String()))
+		msg = strings.Clone(strings.TrimSpace(fields[1].String()))
+		existingAppeal = strings.Clone(strings.TrimSpace(fields[2].String()))
+	}
+	if errType == "" || errType == "server_error" {
+		if errSet := payloadDoc.Set("error.type", "permission_error"); errSet != nil {
+			return errSet
+		}
+	}
+	if errSet := payloadDoc.Set("error.retryable", false); errSet != nil {
+		return errSet
+	}
+
+	appealURL, _ := coreauth.TOSAppealMetadata(errCause)
+	if appealURL == "" && len(rawBody) > 0 {
+		_, appealURL, _ = coreauth.ParseStructuredTOSViolationBody(rawBody)
+	}
+	if appealURL == "" && len(errObjRaw) > 0 {
+		_, appealURL, _ = coreauth.ParseStructuredTOSViolationBody(errObjRaw)
+	}
+	if appealURL == "" {
+		appealURL = existingAppeal
+	}
+	appealURL = strings.TrimSpace(util.RedactCredentialSecrets(appealURL))
+	if appealURL != "" && appealURL != existingAppeal {
+		if errSet := payloadDoc.Set("error.appeal_url", appealURL); errSet != nil {
+			return errSet
+		}
+	}
+
+	if msg == "" {
+		msg = strings.TrimSpace(fallbackMsg)
+		if msg == "" || ojson.Valid(msg) {
+			msg = "account suspended for TOS_VIOLATION"
+		}
+	}
+	msg = strings.TrimSpace(util.RedactCredentialSecrets(msg))
+	if appealURL != "" && !strings.Contains(msg, appealURL) {
+		msg = msg + " (appeal: " + appealURL + ")"
+	}
+	if errSet := payloadDoc.Set("error.message", msg); errSet != nil {
+		return errSet
+	}
+	return nil
+}
+
 // extractResponsesWebsocketErrorObject extracts an error JSON object from an
-// upstream error body, unwrapping Google-style single-element arrays when needed.
+// upstream error body, unwrapping response.error envelopes and Google-style
+// single-element arrays when needed.
 func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
 	errorNode := ojson.GetBytesNoCopy(body, "error")
 	if errorNode.Exists() {
@@ -991,6 +1249,10 @@ func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
 			return []byte(errorNode.Raw), true
 		}
 		return nil, false
+	}
+	respErrorNode := ojson.GetBytesNoCopy(body, "response.error")
+	if respErrorNode.Exists() && respErrorNode.IsObject() {
+		return []byte(respErrorNode.Raw), true
 	}
 	root := util.ParseGJSONBytesNoCopy(body)
 	if root.IsObject() {
@@ -1000,6 +1262,10 @@ func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
 		firstError := ojson.GetBytesNoCopy(body, "0.error")
 		if firstError.Exists() && firstError.IsObject() {
 			return []byte(firstError.Raw), true
+		}
+		firstRespError := ojson.GetBytesNoCopy(body, "0.response.error")
+		if firstRespError.Exists() && firstRespError.IsObject() {
+			return []byte(firstRespError.Raw), true
 		}
 	}
 	return nil, false
@@ -1041,20 +1307,63 @@ func normalizeResponsesWebsocketErrorCodeDoc(payloadDoc *ojson.Doc, errObjRaw []
 }
 
 func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
+	return normalizeResponsesWebsocketTerminalErrorPayload(payload, nil)
+}
+
+func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *interfaces.ErrorMessage) ([]byte, error) {
 	if len(payload) == 0 || !json.Valid(payload) {
 		return payload, nil
 	}
+	isTOS := isResponsesWebsocketTOSViolationError(errMsg)
 	errorNode := ojson.GetBytesNoCopy(payload, "error")
-	if !errorNode.Exists() || !errorNode.IsObject() {
+	var rawErr []byte
+	promotedFromResponse := false
+	if errorNode.Exists() && errorNode.IsObject() {
+		rawErr = []byte(errorNode.Raw)
+	} else if respErrorNode := ojson.GetBytesNoCopy(payload, "response.error"); respErrorNode.Exists() && respErrorNode.IsObject() {
+		rawErr = []byte(respErrorNode.Raw)
+		promotedFromResponse = true
+	} else if isTOS {
+		return buildResponsesWebsocketErrorPayload(errMsg)
+	} else {
 		return payload, nil
 	}
-	rawErr := []byte(errorNode.Raw)
-	if _, needsRewrite := resolvedResponsesWebsocketErrorCode(rawErr); !needsRewrite {
+	_, needsCodeRewrite := resolvedResponsesWebsocketErrorCode(rawErr)
+	if !needsCodeRewrite && !isTOS && !promotedFromResponse {
 		return payload, nil
 	}
 	payloadDoc := ojson.NewDoc(payload)
-	if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, rawErr); errNorm != nil {
-		return nil, errNorm
+	if promotedFromResponse {
+		if errDel := payloadDoc.Delete("response"); errDel != nil {
+			return nil, errDel
+		}
+	}
+	if isTOS {
+		redactedErr := []byte(util.RedactCredentialSecrets(string(rawErr)))
+		if promotedFromResponse || !bytes.Equal(redactedErr, rawErr) {
+			rawErr = redactedErr
+			if errSet := payloadDoc.SetRawBytes("error", rawErr); errSet != nil {
+				return nil, errSet
+			}
+		}
+	} else if promotedFromResponse {
+		if errSet := payloadDoc.SetRawBytes("error", rawErr); errSet != nil {
+			return nil, errSet
+		}
+	}
+	if needsCodeRewrite {
+		if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, rawErr); errNorm != nil {
+			return nil, errNorm
+		}
+	}
+	if isTOS {
+		var errCause error
+		if errMsg != nil {
+			errCause = errMsg.Error
+		}
+		if errTOS := applyResponsesWebsocketTOSViolationDoc(payloadDoc, errCause, payload, rawErr, ""); errTOS != nil {
+			return nil, errTOS
+		}
 	}
 	return payloadDoc.Bytes(), nil
 }

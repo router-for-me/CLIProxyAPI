@@ -16,35 +16,118 @@ func HasAntigravityResponsePayload(rawJSON []byte) bool {
 	for _, path := range []string{"response.candidates", "candidates"} {
 		if candidates := ojson.GetBytesNoCopy(rawJSON, path); candidates.IsArray() {
 			for _, cand := range candidates.Array() {
-				if strings.TrimSpace(cand.Get("finishReason").String()) != "" {
+				if !cand.IsObject() {
+					continue
+				}
+				if _, ok := AntigravityCandidateTerminalFinishReason(cand); ok {
 					return true
 				}
-				if chunks := cand.Get("groundingMetadata.groundingChunks"); chunks.IsArray() && len(chunks.Array()) > 0 {
+				if hasAntigravityGroundingChunks(cand) {
 					return true
 				}
-				for _, part := range cand.Get("content.parts").Array() {
-					hasVisibleInlineData := !part.Get("thought").Bool() &&
-						(part.Get("inlineData.data").String() != "" || part.Get("inline_data.data").String() != "")
-					if part.Get("text").String() != "" ||
-						part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
-						hasVisibleInlineData ||
-						part.Get("fileData").Exists() || part.Get("file_data").Exists() ||
-						part.Get("executableCode").Exists() || part.Get("executable_code").Exists() ||
-						part.Get("codeExecutionResult").Exists() || part.Get("code_execution_result").Exists() {
-						return true
+				if parts := cand.Get("content.parts"); parts.IsArray() {
+					for _, part := range parts.Array() {
+						if !part.IsObject() {
+							continue
+						}
+						hasVisibleInlineData := !part.Get("thought").Bool() && hasAntigravityInlineData(part)
+						text := part.Get("text")
+						if (text.Type == ojson.String && text.String() != "") ||
+							part.Get("functionCall").IsObject() || part.Get("function_call").IsObject() ||
+							hasVisibleInlineData ||
+							part.Get("fileData").IsObject() || part.Get("file_data").IsObject() ||
+							part.Get("executableCode").IsObject() || part.Get("executable_code").IsObject() ||
+							part.Get("codeExecutionResult").IsObject() || part.Get("code_execution_result").IsObject() {
+							return true
+						}
 					}
 				}
 			}
 		}
 	}
 	// FilterSSEUsageMetadata renames non-terminal usage to cpaUsageMetadata before
-	// the translator sees it, so both spellings must be accepted.
+	// the translator sees it, so both camelCase and snake_case spellings must be accepted.
 	for _, path := range []string{
-		"response.usageMetadata", "response.cpaUsageMetadata",
-		"usageMetadata", "cpaUsageMetadata",
+		"response.usageMetadata", "response.usage_metadata",
+		"response.cpaUsageMetadata", "response.cpa_usage_metadata",
+		"usageMetadata", "usage_metadata",
+		"cpaUsageMetadata", "cpa_usage_metadata",
 	} {
 		if usage := ojson.GetBytesNoCopy(rawJSON, path); usage.IsObject() {
-			if usage.Get("candidatesTokenCount").Int() > 0 || usage.Get("thoughtsTokenCount").Int() > 0 {
+			if usage.Get("candidatesTokenCount").Int() > 0 ||
+				usage.Get("candidates_token_count").Int() > 0 ||
+				usage.Get("thoughtsTokenCount").Int() > 0 ||
+				usage.Get("thoughts_token_count").Int() > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AntigravityCandidateTerminalFinishReason extracts a terminal finishReason or
+// snake_case finish_reason from a candidate object, ignoring empty,
+// FINISH_REASON_UNSPECIFIED, "0"/numeric 0, and CONTINUATION markers.
+func AntigravityCandidateTerminalFinishReason(cand ojson.Result) (string, bool) {
+	if !cand.IsObject() {
+		return "", false
+	}
+	for _, key := range []string{"finishReason", "finish_reason"} {
+		fr := cand.Get(key)
+		if !fr.Exists() || (fr.Type != ojson.String && fr.Type != ojson.Number) {
+			continue
+		}
+		if fr.Type == ojson.Number {
+			if fr.Float() != 0 {
+				return strings.TrimSpace(fr.String()), true
+			}
+			continue
+		}
+		reason := strings.TrimSpace(fr.String())
+		if reason == "" || reason == "0" ||
+			strings.EqualFold(reason, "FINISH_REASON_UNSPECIFIED") ||
+			strings.EqualFold(reason, "CONTINUATION") {
+			continue
+		}
+		return strings.ToUpper(reason), true
+	}
+	return "", false
+}
+
+// AntigravityTerminalFinishReason extracts the first terminal finishReason or
+// snake_case finish_reason from response.candidates or candidates.
+func AntigravityTerminalFinishReason(rawJSON []byte) (string, bool) {
+	for _, path := range []string{"response.candidates", "candidates"} {
+		if candidates := ojson.GetBytesNoCopy(rawJSON, path); candidates.IsArray() {
+			for _, cand := range candidates.Array() {
+				if reason, ok := AntigravityCandidateTerminalFinishReason(cand); ok {
+					return reason, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func hasAntigravityGroundingChunks(cand ojson.Result) bool {
+	for _, metaKey := range []string{"groundingMetadata", "grounding_metadata"} {
+		gm := cand.Get(metaKey)
+		if !gm.IsObject() {
+			continue
+		}
+		for _, chunksKey := range []string{"groundingChunks", "grounding_chunks"} {
+			if chunks := gm.Get(chunksKey); chunks.IsArray() && len(chunks.Array()) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAntigravityInlineData(part ojson.Result) bool {
+	for _, key := range []string{"inlineData", "inline_data"} {
+		if inline := part.Get(key); inline.IsObject() {
+			if data := inline.Get("data"); data.Type == ojson.String && data.String() != "" {
 				return true
 			}
 		}
@@ -111,9 +194,12 @@ func ContentHasGeminiFunctionCall(content []byte) bool {
 // GeminiPartsHaveFunctionCall reports whether a parsed Gemini parts array contains any functionCall part
 // without copying or re-parsing the enclosing content raw bytes.
 func GeminiPartsHaveFunctionCall(parts ojson.Result) bool {
+	if !parts.IsArray() {
+		return false
+	}
 	hasFC := false
 	parts.ForEach(func(_, part ojson.Result) bool {
-		if part.Get("functionCall").Exists() || part.Get("function_call").Exists() {
+		if GeminiPartFunctionCall(part).IsObject() {
 			hasFC = true
 			return false
 		}
@@ -130,9 +216,12 @@ func ContentHasGeminiFunctionResponse(content []byte) bool {
 // GeminiPartsHaveFunctionResponse reports whether a parsed Gemini parts array contains any functionResponse part
 // without copying or re-parsing the enclosing content raw bytes.
 func GeminiPartsHaveFunctionResponse(parts ojson.Result) bool {
+	if !parts.IsArray() {
+		return false
+	}
 	hasFR := false
 	parts.ForEach(func(_, part ojson.Result) bool {
-		if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+		if GeminiPartFunctionResponse(part).IsObject() {
 			hasFR = true
 			return false
 		}
@@ -143,18 +232,30 @@ func GeminiPartsHaveFunctionResponse(parts ojson.Result) bool {
 
 // GeminiPartFunctionCall returns the functionCall or snake_case function_call object from a Gemini part.
 func GeminiPartFunctionCall(part ojson.Result) ojson.Result {
-	if fc := part.Get("functionCall"); fc.Exists() {
+	if !part.IsObject() {
+		return ojson.Result{}
+	}
+	if fc := part.Get("functionCall"); fc.IsObject() {
 		return fc
 	}
-	return part.Get("function_call")
+	if fc := part.Get("function_call"); fc.IsObject() {
+		return fc
+	}
+	return ojson.Result{}
 }
 
 // GeminiPartFunctionResponse returns the functionResponse or snake_case function_response object from a Gemini part.
 func GeminiPartFunctionResponse(part ojson.Result) ojson.Result {
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if !part.IsObject() {
+		return ojson.Result{}
+	}
+	if fr := part.Get("functionResponse"); fr.IsObject() {
 		return fr
 	}
-	return part.Get("function_response")
+	if fr := part.Get("function_response"); fr.IsObject() {
+		return fr
+	}
+	return ojson.Result{}
 }
 
 // NormalizeGeminiTurnRole maps a Gemini content role to "user" or "assistant",
@@ -485,6 +586,14 @@ func MergeAdjacentGeminiUserContents(contents [][]byte) [][]byte {
 	return merged
 }
 
+func isGeminiRole(content []byte, target string) bool {
+	return strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(content, "role").String()), target)
+}
+
+func isGeminiFunctionResponsePart(part ojson.Result) bool {
+	return part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()
+}
+
 // SplitGeminiFunctionResponseTurns separates functionResponse parts from
 // other user parts. Gemini/Antigravity requires a function response turn to
 // immediately follow the model turn containing the corresponding call; text
@@ -495,40 +604,56 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 		return contents
 	}
 	split := make([][]byte, 0, len(contents))
+	splitHasFR := make([]bool, 0, len(contents))
 	for _, content := range contents {
-		if ojson.GetBytesNoCopy(content, "role").String() != "user" || !ContentHasGeminiFunctionResponse(content) {
+		if !isGeminiRole(content, "user") {
 			split = append(split, content)
+			splitHasFR = append(splitHasFR, false)
 			continue
 		}
-		parts := ojson.GetBytesNoCopy(content, "parts").Array()
+		partsResult := ojson.GetBytesNoCopy(content, "parts")
+		if !partsResult.IsArray() {
+			split = append(split, content)
+			splitHasFR = append(splitHasFR, false)
+			continue
+		}
+		hasFRPart := false
+		hasOtherPart := false
+		partsResult.ForEach(func(_, part ojson.Result) bool {
+			if isGeminiFunctionResponsePart(part) {
+				hasFRPart = true
+			} else {
+				hasOtherPart = true
+			}
+			return !(hasFRPart && hasOtherPart)
+		})
+		if !hasFRPart || !hasOtherPart {
+			split = append(split, content)
+			splitHasFR = append(splitHasFR, hasFRPart)
+			continue
+		}
+		parts := partsResult.Array()
 		responseParts := make([][]byte, 0, len(parts))
 		otherParts := make([][]byte, 0, len(parts))
 		for _, part := range parts {
-			if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+			if isGeminiFunctionResponsePart(part) {
 				responseParts = append(responseParts, []byte(part.Raw))
 			} else {
 				otherParts = append(otherParts, []byte(part.Raw))
 			}
 		}
-		var responseTurn, otherTurn []byte
-		var responseErr, otherErr error
-		if len(responseParts) > 0 {
-			responseTurn, responseErr = ojson.SetRawBytes(content, "parts", JoinRawArray(responseParts))
-		}
-		if len(otherParts) > 0 {
-			otherTurn, otherErr = ojson.SetRawBytes(content, "parts", JoinRawArray(otherParts))
-		}
+		responseDoc := ojson.NewDoc(content)
+		responseErr := responseDoc.SetRawBytes("parts", JoinRawArray(responseParts))
+		otherDoc := ojson.NewDoc(content)
+		otherErr := otherDoc.SetRawBytes("parts", JoinRawArray(otherParts))
 		if responseErr != nil || otherErr != nil {
 			// Preserve the original turn if rebuilding either split turn fails.
 			split = append(split, content)
+			splitHasFR = append(splitHasFR, true)
 			continue
 		}
-		if len(responseTurn) > 0 {
-			split = append(split, responseTurn)
-		}
-		if len(otherTurn) > 0 {
-			split = append(split, otherTurn)
-		}
+		split = append(split, responseDoc.Bytes(), otherDoc.Bytes())
+		splitHasFR = append(splitHasFR, true, false)
 	}
 
 	// For any consecutive block of user turns immediately following a model turn
@@ -539,19 +664,19 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 	out := make([][]byte, 0, len(split))
 	n := len(split)
 	for i := 0; i < n; {
-		if ojson.GetBytesNoCopy(split[i], "role").String() != "user" {
+		if !isGeminiRole(split[i], "user") {
 			out = append(out, split[i])
 			i++
 			continue
 		}
 		precedingModelHasFC := len(out) > 0 &&
-			ojson.GetBytesNoCopy(out[len(out)-1], "role").String() == "model" &&
+			isGeminiRole(out[len(out)-1], "model") &&
 			ContentHasGeminiFunctionCall(out[len(out)-1])
 
 		j := i
 		hasFR := false
-		for j < n && ojson.GetBytesNoCopy(split[j], "role").String() == "user" {
-			if ContentHasGeminiFunctionResponse(split[j]) {
+		for j < n && isGeminiRole(split[j], "user") {
+			if splitHasFR[j] {
 				hasFR = true
 			}
 			j++
@@ -560,10 +685,11 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 		if precedingModelHasFC && hasFR && len(userRun) > 1 {
 			var combinedFRParts [][]byte
 			otherTurns := make([][]byte, 0, len(userRun))
-			for _, turn := range userRun {
-				if ContentHasGeminiFunctionResponse(turn) {
-					parts := ojson.GetBytesNoCopy(turn, "parts").Array()
-					for _, p := range parts {
+			for idx := i; idx < j; idx++ {
+				turn := split[idx]
+				if splitHasFR[idx] {
+					turnParts := ojson.GetBytesNoCopy(turn, "parts").Array()
+					for _, p := range turnParts {
 						combinedFRParts = append(combinedFRParts, []byte(p.Raw))
 					}
 				} else {
@@ -571,9 +697,9 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 				}
 			}
 			if len(combinedFRParts) > 0 {
-				frTurn := []byte(`{"role":"user","parts":[]}`)
-				frTurn, _ = ojson.SetRawBytes(frTurn, "parts", JoinRawArray(combinedFRParts))
-				out = append(out, frTurn)
+				frDoc := ojson.NewDocString(`{"role":"user","parts":[]}`)
+				_ = frDoc.SetRawBytes("parts", JoinRawArray(combinedFRParts))
+				out = append(out, frDoc.Bytes())
 			}
 			out = append(out, otherTurns...)
 		} else {
