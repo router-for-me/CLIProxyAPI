@@ -536,9 +536,9 @@ func (h *Host) handleHostModelExecute(ctx context.Context, req rpcHostModelExecu
 	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
 	if callbackCtx != nil {
 		ctx = callbackCtx
-	} else {
-		ctx = h.resolveCallbackContext(req.HostCallbackID, ctx)
 	}
+	// On a miss keep the caller's context: resolving again could pick up a
+	// callback scope opened between the two lookups and hand it to this caller.
 	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPluginContext(ctx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		return nil, modelExecutionError(errMsg)
