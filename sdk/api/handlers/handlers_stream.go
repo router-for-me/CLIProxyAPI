@@ -576,8 +576,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	if grant != nil {
 		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			errMsg := pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			lifecycle.completeError(ctx, errMsg)
 			errChan := make(chan *interfaces.ErrorMessage, 1)
-			errChan <- pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			errChan <- errMsg
 			close(errChan)
 			return nil, nil, errChan
 		}

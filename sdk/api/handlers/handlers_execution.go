@@ -56,6 +56,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
 	var routeDecision modelRouteDecision
 	decisions := entryProtocol == sdktranslator.FormatOpenAIDecisions.String()
+	if decisions && strings.TrimSpace(execOptions.UpstreamPath) != "" {
+		return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+	}
 	if !decisions && !h.isHomeLocalExecutorModel(modelName) {
 		routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, false, alt, execOptions)
 	}
@@ -137,7 +140,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	}
 	if grant != nil {
 		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
-			return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			errMsg := pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			lifecycle.completeError(ctx, errMsg)
+			return nil, nil, errMsg
 		}
 		if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin}); errMsg != nil {
 			lifecycle.completeError(ctx, errMsg)

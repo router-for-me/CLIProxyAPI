@@ -1560,3 +1560,52 @@ func TestUsageMeasurementJSONRoundTripAndExplicitZero(t *testing.T) {
 		t.Fatalf("decodedChunk.UsageMeasurements = %+v, want workbuddy.credits=0.01", decodedChunk.UsageMeasurements)
 	}
 }
+
+func TestDataPlaneRouteJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"snake case", `{"Method":"POST","Path":"/v1/example","upstream_path":"/example"}`},
+		{"go style", `{"Method":"POST","Path":"/v1/example","UpstreamPath":"/example"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var route DataPlaneRoute
+			if err := json.Unmarshal([]byte(tc.raw), &route); err != nil {
+				t.Fatalf("Unmarshal() error = %v", err)
+			}
+			if route.Method != "POST" || route.Path != "/v1/example" || route.UpstreamPath != "/example" {
+				t.Fatalf("route = %#v, want POST /v1/example -> /example", route)
+			}
+		})
+	}
+
+	// Handler must never be serialised; a non-nil handler would otherwise make
+	// the route impossible to marshal.
+	raw, err := json.Marshal(DataPlaneRoute{
+		Method:       "POST",
+		Path:         "/v1/example",
+		UpstreamPath: "/example",
+		Handler:      dataPlaneHandlerStub{},
+	})
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	if strings.Contains(string(raw), "Handler") {
+		t.Fatalf("marshalled route contains the handler: %s", raw)
+	}
+	var roundTrip DataPlaneRoute
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatalf("round-trip Unmarshal() error = %v", err)
+	}
+	if roundTrip.UpstreamPath != "/example" {
+		t.Fatalf("round-trip upstream path = %q, want /example", roundTrip.UpstreamPath)
+	}
+}
+
+type dataPlaneHandlerStub struct{}
+
+func (dataPlaneHandlerStub) HandleDataPlane(context.Context, DataPlaneRequest) (DataPlaneResponse, error) {
+	return DataPlaneResponse{}, nil
+}
