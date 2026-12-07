@@ -149,8 +149,15 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	}
 	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	resp, err := h.AuthManager.Execute(ctx, providers, req, opts)
-	if execOptions.responseStatus != nil && resp.StatusCode != 0 {
-		*execOptions.responseStatus = resp.StatusCode
+	// One effective status for every consumer: the returned response, the
+	// response interceptors and the lifecycle record must agree with what the
+	// caller forwards (a raw plugin path can answer 201/202/204).
+	status := http.StatusOK
+	if resp.StatusCode != 0 {
+		status = resp.StatusCode
+	}
+	if execOptions.responseStatus != nil && status != http.StatusOK {
+		*execOptions.responseStatus = status
 	}
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
@@ -163,8 +170,8 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	rawResponseHeaders := cloneHeader(resp.Headers)
 	passthroughHeaders := executionPassthroughHeaders(h.CurrentConfig(), execOptions.InternalSource)
 	responseHeaders := downstreamHeadersFromExecutor(rawResponseHeaders, passthroughHeaders)
-	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindExecution, lifecycle.requestID(), responseProtocol, normalizedModel, originalRequestedModel, executedOpts, rawResponseHeaders, responseHeaders, executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
-	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
+	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindExecution, lifecycle.requestID(), responseProtocol, normalizedModel, originalRequestedModel, executedOpts, rawResponseHeaders, responseHeaders, executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, status, execOptions.SkipInterceptorPluginID, passthroughHeaders)
+	lifecycle.complete(pluginapi.RequestCompletionSucceeded, status, nil)
 	return body, responseHeaders, nil
 }
 

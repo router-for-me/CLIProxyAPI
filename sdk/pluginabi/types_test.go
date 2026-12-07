@@ -38,7 +38,6 @@ func TestMethodNamesAreStable(t *testing.T) {
 	if SchemaVersionDataPlaneAPI != 13 {
 		t.Fatalf("SchemaVersionDataPlaneAPI = %d, want 13", SchemaVersionDataPlaneAPI)
 	}
-	}
 	if SchemaVersionMultiAuthProviders != 10 {
 		t.Fatalf("SchemaVersionMultiAuthProviders = %d, want 10", SchemaVersionMultiAuthProviders)
 	}
