@@ -1402,6 +1402,37 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		}
 	})
 
+	t.Run("issue #8892: INSUFFICIENT_CREDITS, CREDITS_EXHAUSTED, and PREPAID_BALANCE_EXCEEDED are explicit balance-exhausted reasons like INSUFFICIENT_G1_CREDITS_BALANCE", func(t *testing.T) {
+		// antigravityHasExplicitCreditsBalanceExhaustedReason must treat every
+		// explicit balance-exhaustion code the same way, matching
+		// helps.IsAntigravityHardBillingReason and internal/auth/antigravity.
+		for _, reason := range []string{"INSUFFICIENT_CREDITS", "CREDITS_EXHAUSTED", "PREPAID_BALANCE_EXCEEDED"} {
+			for _, wrapped := range []bool{false, true} {
+				raw := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"credits depleted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`
+				if wrapped {
+					raw = `[` + raw + `]`
+				}
+				if !antigravityHasExplicitCreditsBalanceExhaustedReason([]byte(raw)) {
+					t.Fatalf("antigravityHasExplicitCreditsBalanceExhaustedReason(%s, wrapped=%v) = false, want true", reason, wrapped)
+				}
+			}
+		}
+
+		// Sanity: the two already-supported codes must keep classifying as true.
+		for _, reason := range []string{"INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"} {
+			raw := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`
+			if !antigravityHasExplicitCreditsBalanceExhaustedReason([]byte(raw)) {
+				t.Fatalf("antigravityHasExplicitCreditsBalanceExhaustedReason(%s) = false, want true", reason)
+			}
+		}
+
+		// Sanity: an unrelated reason must still classify as false.
+		unrelated := []byte(`[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}]`)
+		if antigravityHasExplicitCreditsBalanceExhaustedReason(unrelated) {
+			t.Fatal("antigravityHasExplicitCreditsBalanceExhaustedReason(QUOTA_EXHAUSTED) = true, want false")
+		}
+	})
+
 	t.Run("HTTP 402 Payment Required is non-retryable, credentialScoped, disables credits, and fails over to Auth B", func(t *testing.T) {
 		resetAntigravityCreditsRetryState()
 		t.Cleanup(resetAntigravityCreditsRetryState)
