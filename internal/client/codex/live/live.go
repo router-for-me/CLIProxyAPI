@@ -818,6 +818,7 @@ func writeResponseHeaders(destination, source http.Header) {
 			destination.Add(name, value)
 		}
 	}
+	auth.CapRetryAfterHeaders(destination)
 }
 
 func writeLiveError(c *gin.Context, status int, message string) {

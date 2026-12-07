@@ -398,6 +398,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 				c.Writer.Header().Add(key, value)
 			}
 		}
+		coreauth.CapRetryAfterHeaders(c.Writer.Header())
 	}
 
 	body, err := json.Marshal(h.toClaudeError(msg))

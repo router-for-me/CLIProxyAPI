@@ -357,7 +357,7 @@ func (e *modelCooldownError) Headers() http.Header {
 	if resetSeconds < 0 {
 		resetSeconds = 0
 	}
-	headers.Set("Retry-After", strconv.Itoa(resetSeconds))
+	headers.Set("Retry-After", strconv.FormatInt(CapRetryAfterSeconds(int64(resetSeconds)), 10))
 	return headers
 }
 

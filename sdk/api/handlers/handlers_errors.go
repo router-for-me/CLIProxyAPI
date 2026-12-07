@@ -138,6 +138,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 				c.Writer.Header().Add(key, value)
 			}
 		}
+		coreauth.CapRetryAfterHeaders(c.Writer.Header())
 	}
 
 	errText := http.StatusText(status)

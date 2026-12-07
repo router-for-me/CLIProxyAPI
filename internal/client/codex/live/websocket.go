@@ -270,6 +270,7 @@ func copyRealtimeHandshakeHeaders(destination, source http.Header) {
 			destination.Add(name, value)
 		}
 	}
+	auth.CapRetryAfterHeaders(destination)
 }
 
 func closeHandshakeBody(response *http.Response, label string) {

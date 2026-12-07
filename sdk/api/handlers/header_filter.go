@@ -3,6 +3,8 @@ package handlers
 import (
 	"net/http"
 	"strings"
+
+	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 )
 
 // gatewayHeaderPrefixes lists header name prefixes injected by known AI gateway
@@ -89,6 +91,7 @@ func FilterUpstreamHeaders(src http.Header) http.Header {
 	if len(dst) == 0 {
 		return nil
 	}
+	coreauth.CapRetryAfterHeaders(dst)
 	return dst
 }
 
@@ -121,4 +124,5 @@ func WriteUpstreamHeaders(dst http.Header, src http.Header) {
 			dst.Add(key, v)
 		}
 	}
+	coreauth.CapRetryAfterHeaders(dst)
 }

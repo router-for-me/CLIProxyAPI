@@ -591,7 +591,7 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 				continue
 			}
 			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\\`, `\\\\`), ".", `\\.`)
-			headers, errSet = sjson.SetBytes(headers, headerPath, values[0])
+			headers, errSet = sjson.SetBytes(headers, headerPath, coreauth.CapRetryAfterValue(key, values[0]))
 			if errSet != nil {
 				return nil, errSet
 			}

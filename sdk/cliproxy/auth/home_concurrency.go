@@ -323,7 +323,7 @@ func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
 	if seconds < 1 {
 		seconds = 1
 	}
-	return http.Header{"Retry-After": []string{strconv.FormatInt(seconds, 10)}}
+	return http.Header{"Retry-After": []string{strconv.FormatInt(CapRetryAfterSeconds(seconds), 10)}}
 }
 
 func homeConcurrencyInstallError(err error) error {

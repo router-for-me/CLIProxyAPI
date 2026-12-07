@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/pluginstore"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
@@ -411,7 +412,7 @@ func writePluginStoreRateLimit(c *gin.Context, err error) bool {
 		return false
 	}
 	retryAfter := rateLimit.RetryAfterSeconds(time.Now())
-	c.Header("Retry-After", strconv.FormatInt(retryAfter, 10))
+	c.Header("Retry-After", strconv.FormatInt(coreauth.CapRetryAfterSeconds(retryAfter), 10))
 	c.JSON(http.StatusTooManyRequests, gin.H{
 		"error":       "plugin_store_rate_limited",
 		"message":     rateLimit.Error(),
