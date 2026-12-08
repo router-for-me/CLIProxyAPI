@@ -591,6 +591,11 @@ func filterUsableQuotaSummary(raw []byte) []pluginapi.QuotaMetric {
 			switch format {
 			case "number":
 				metric.Format = strings.Clone(format)
+			case "date":
+				if metric.Value <= 0 || metric.Value > 253402300799 || metric.Value != math.Trunc(metric.Value) {
+					continue
+				}
+				metric.Format = "date"
 			case "currency":
 				if currencyResult := rawMetric.Get("currency"); currencyResult.Type == ojson.String {
 					code := strings.ToUpper(strings.TrimSpace(currencyResult.String()))

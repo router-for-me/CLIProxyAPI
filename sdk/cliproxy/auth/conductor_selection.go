@@ -1075,7 +1075,8 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if usesEarliestReset(selector) {
-		auths = filterRoutingQuotaAuths(auths, now, routeModel)
+		ctx = m.withRoutingQuotaResolver(ctx)
+		auths = filterRoutingQuotaAuths(ctx, auths, now, routeModel)
 	}
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
@@ -1121,7 +1122,7 @@ func selectionArgForSelector(selector Selector, routeModel string) string {
 	return routeModel
 }
 
-func selectorContextForAvailableAuths(ctx context.Context, selector Selector, routeModel string) context.Context {
+func (m *Manager) selectorContextForAvailableAuths(ctx context.Context, selector Selector, routeModel string) context.Context {
 	ctx = withWeightedSelectorStateModel(ctx, selector, routeModel)
 	if !isBuiltInSelector(selector) {
 		if _, sessionAffinity := selector.(*SessionAffinitySelector); !sessionAffinity {
@@ -1132,6 +1133,7 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 		ctx = context.Background()
 	}
 	if usesEarliestReset(selector) {
+		ctx = m.withRoutingQuotaResolver(ctx)
 		ctx = context.WithValue(ctx, routingQuotaModelKey{}, routeModel)
 	}
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
@@ -1409,6 +1411,7 @@ func builtinSchedulerStrategy(delegate string) (schedulerStrategy, bool) {
 }
 
 func (m *Manager) pickViaBuiltinScheduler(ctx context.Context, strategy schedulerStrategy, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, bool, error) {
+	ctx = m.withRoutingQuotaResolver(ctx)
 	if m == nil || m.scheduler == nil {
 		return nil, false, nil
 	}
@@ -2731,7 +2734,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx := m.selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
@@ -2947,6 +2950,7 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
 }
 
 func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	ctx = m.withRoutingQuotaResolver(ctx)
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3247,7 +3251,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx := m.selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
@@ -3310,6 +3314,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 }
 
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	ctx = m.withRoutingQuotaResolver(ctx)
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {

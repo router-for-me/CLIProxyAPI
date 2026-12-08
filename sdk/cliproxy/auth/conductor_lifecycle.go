@@ -609,6 +609,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		existingVersion = 1
 	}
 	credChanged := CredentialsChanged(existing, auth)
+	if !credChanged {
+		auth.Quota.Routing = mergeRoutingQuotaSnapshot(existing.Quota.Routing, auth.Quota.Routing)
+	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
@@ -642,6 +645,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
 			auth.Quota = existing.Quota.Clone()
 			auth.Quota.ObservedAt = observation.ObservedAt
+			auth.Quota.Routing = observation.Routing
 			auth.Quota.Signals = observation.Signals
 			auth.Quota.observationModel = observation.observationModel
 			auth.Quota.observationRouteModel = observation.observationRouteModel
@@ -756,6 +760,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
 			auth.Quota = existing.Quota.Clone()
 			auth.Quota.ObservedAt = observation.ObservedAt
+			auth.Quota.Routing = observation.Routing
 			auth.Quota.Signals = observation.Signals
 			auth.Quota.observationModel = observation.observationModel
 			auth.Quota.observationRouteModel = observation.observationRouteModel

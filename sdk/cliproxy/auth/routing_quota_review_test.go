@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func recordRoutingQuota(t *testing.T, m *Manager, id, model, route, pool string,
 func registerRoutingQuotaModels(t *testing.T, m *Manager, auths ...*Auth) {
 	t.Helper()
 	for _, a := range auths {
-		registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "scope-a"}, {ID: "scope-b"}, {ID: "scope-alias"}})
+		registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "scope-a"}, {ID: "scope-b"}, {ID: "scope-alias"}, {ID: "scope-alias2"}})
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
 		if _, err := m.Register(context.Background(), a); err != nil {
 			t.Fatal(err)
@@ -111,7 +112,7 @@ func TestEarliestResetPassiveQuotaUpdatesSiblingShards(t *testing.T) {
 
 func TestRoutingQuotaStalledProbeDoesNotBlockLaterSweeps(t *testing.T) {
 	m := NewManager(nil, &EarliestResetSelector{}, nil)
-	ids := []string{"stalled"}
+	ids := []string{"stalled-0", "stalled-1", "stalled-2", "stalled-3"}
 	for i := 0; i < 8; i++ {
 		ids = append(ids, fmt.Sprintf("healthy-%d", i))
 	}
@@ -123,11 +124,11 @@ func TestRoutingQuotaStalledProbeDoesNotBlockLaterSweeps(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	poller := newRoutingQuotaPoller()
 	defer func() { cancel(); poller.workers.Wait() }()
-	stalledStarted, healthyStarted := make(chan struct{}, 2), make(chan struct{}, 32)
+	stalledStarted, healthyStarted := make(chan struct{}, 8), make(chan struct{}, 32)
 	healthyRelease := make(chan struct{})
 	var stalledCalls, healthyCalls atomic.Int32
 	m.RegisterExecutor(&routingQuotaTestExecutor{schedulerTestExecutor: schedulerTestExecutor{provider: "codex"}, fetch: func(ctx context.Context, a *Auth) (http.Header, error) {
-		if a.ID == "stalled" {
+		if strings.HasPrefix(a.ID, "stalled-") {
 			stalledCalls.Add(1)
 			stalledStarted <- struct{}{}
 			<-ctx.Done()
@@ -156,12 +157,14 @@ func TestRoutingQuotaStalledProbeDoesNotBlockLaterSweeps(t *testing.T) {
 	await(sweepDone)
 	done := make([]<-chan struct{}, 0, 8)
 	poller.mu.Lock()
-	for _, id := range ids[1:] {
+	for _, id := range ids[4:] {
 		done = append(done, poller.inFlight[id].done)
 	}
 	poller.mu.Unlock()
 	close(healthyRelease)
-	await(stalledStarted)
+	for range 4 {
+		await(stalledStarted)
+	}
 	for _, ch := range done {
 		await(ch)
 		await(healthyStarted)
@@ -170,7 +173,7 @@ func TestRoutingQuotaStalledProbeDoesNotBlockLaterSweeps(t *testing.T) {
 	for range 8 {
 		await(healthyStarted)
 	}
-	if stalledCalls.Load() != 1 || healthyCalls.Load() != 16 {
+	if stalledCalls.Load() != 4 || healthyCalls.Load() != 16 {
 		t.Fatalf("probe calls stalled=%d healthy=%d", stalledCalls.Load(), healthyCalls.Load())
 	}
 }
@@ -186,5 +189,65 @@ func TestRoutingQuotaScopeSurvivesObservationMerge(t *testing.T) {
 	merged.ObserveResponseHeadersForProvider("codex", http.Header{"X-Codex-Allowed": {"true"}}, time.Now())
 	if merged.observationModel != "" || merged.observationRouteModel != "" {
 		t.Fatal("account probe inherited a model scope")
+	}
+}
+
+func TestEarliestResetBackgroundProbePreservesModelPool(t *testing.T) {
+	for _, affinity := range []bool{false, true} {
+		t.Run(fmt.Sprint(affinity), func(t *testing.T) {
+			var selector Selector = &EarliestResetSelector{}
+			if affinity {
+				wrapped := NewSessionAffinitySelector(selector)
+				t.Cleanup(wrapped.Stop)
+				selector = wrapped
+			}
+			m := NewManager(nil, selector, nil)
+			cfg := &internalconfig.Config{}
+			cfg.Codex.ModelLevelCooling = true
+			m.SetConfig(cfg)
+			a, b := resetTestAuth("probe-a-"+t.Name(), 72*time.Hour), resetTestAuth("probe-b-"+t.Name(), 96*time.Hour)
+			registerRoutingQuotaModels(t, m, a, b)
+			recordRoutingQuota(t, m, a.ID, "scope-b", "", "spark", 20, time.Now().Add(12*time.Hour), false)
+			recordRoutingQuota(t, m, b.ID, "scope-b", "", "spark", 40, time.Now().Add(24*time.Hour), false)
+			for _, id := range []string{a.ID, b.ID} {
+				base, _ := m.GetByID(id)
+				m.applyRoutingQuota(base, http.Header{"X-Codex-Primary-Window-Minutes": {"10080"}, "X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Reset-At": {fmt.Sprint(time.Now().Add(96 * time.Hour).Unix())}}, time.Now())
+			}
+			got, err := m.SelectAuth(context.Background(), "codex", "scope-b", cliproxyexecutor.Options{})
+			if err != nil || got == nil || got.ID != a.ID {
+				t.Fatalf("root probe hid usable model pool: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestEarliestResetResolvesAllAliasesForScopedQuota(t *testing.T) {
+	for _, affinity := range []bool{false, true} {
+		t.Run(fmt.Sprint(affinity), func(t *testing.T) {
+			var selector Selector = &EarliestResetSelector{}
+			if affinity {
+				wrapped := NewSessionAffinitySelector(selector)
+				t.Cleanup(wrapped.Stop)
+				selector = wrapped
+			}
+			m := NewManager(nil, selector, nil)
+			cfg := &internalconfig.Config{}
+			cfg.Codex.ModelLevelCooling = true
+			m.SetConfig(cfg)
+			m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"codex": {{Name: "scope-a", Alias: "scope-alias", Fork: true}, {Name: "scope-a", Alias: "scope-alias2", Fork: true}}})
+			a, b := resetTestAuth("aliases-a-"+t.Name(), 72*time.Hour), resetTestAuth("aliases-b-"+t.Name(), 96*time.Hour)
+			registerRoutingQuotaModels(t, m, a, b)
+			for _, used := range []int{20, 100} {
+				recordRoutingQuota(t, m, a.ID, "scope-a", "scope-alias", "spark", used, time.Now().Add(12*time.Hour), false)
+				got, err := m.SelectAuth(context.Background(), "codex", "scope-alias2", cliproxyexecutor.Options{})
+				want := a.ID
+				if used == 100 {
+					want = b.ID
+				}
+				if err != nil || got == nil || got.ID != want {
+					t.Fatalf("alias2 used=%d got %v, %v; want %s", used, got, err, want)
+				}
+			}
+		})
 	}
 }

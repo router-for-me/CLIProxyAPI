@@ -7,6 +7,19 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+func TestQuotaObservationPayloadExposesNormalizedPluginWindows(t *testing.T) {
+	quota := coreauth.QuotaState{Routing: &coreauth.RoutingQuotaSnapshot{ObservedAt: time.Now(), Windows: []coreauth.RoutingQuotaWindow{{Name: "Weekly", PeriodSeconds: 604800, ResetAt: time.Now().Add(time.Hour)}}}}
+	payload := quotaObservationPayloadForProvider("zcode", quota)
+	snapshot, ok := payload["routing"].(*coreauth.RoutingQuotaSnapshot)
+	if !ok || len(snapshot.Windows) != 1 {
+		t.Fatalf("missing plugin routing quota: %v", payload)
+	}
+	snapshot.Windows[0].Name = "changed"
+	if quota.Routing.Windows[0].Name != "Weekly" {
+		t.Fatal("management response shares mutable quota state")
+	}
+}
+
 func TestModelQuotaObservationPayloadOmitsUnsupportedProviders(t *testing.T) {
 	states := map[string]*coreauth.ModelState{
 		"grok-4": {

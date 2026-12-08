@@ -3057,8 +3057,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					auth.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}
 			}
-			if modelState != nil {
-				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			if modelState != nil && modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now) {
+				cfg := m.runtimeConfigSnapshot()
+				if strings.EqualFold(result.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling && !result.CredentialScope && modelKey != "" {
+					modelState.Quota.observationModel = modelKey
+					modelState.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
+				}
 			}
 		}
 

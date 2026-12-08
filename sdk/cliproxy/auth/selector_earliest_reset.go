@@ -2,16 +2,15 @@ package auth
 
 import (
 	"context"
-	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// EarliestResetSelector spends the earliest known weekly Codex quota first.
+// EarliestResetSelector spends the earliest known quota reset first, preferring
+// weekly windows when available, across native and plugin quota providers.
 // Explicit priority tiers, transport preferences and session affinity still apply.
 // Equal or unknown reset times use round-robin rather than starving a credential.
 type EarliestResetSelector struct {
@@ -40,21 +39,21 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 			quotaModel = routeModel
 		}
 	}
-	available, err := getSelectorAvailableAuths(ctx, filterRoutingQuotaAuths(auths, now, quotaModel), provider, model, now)
+	available, err := getSelectorAvailableAuths(ctx, filterRoutingQuotaAuths(ctx, auths, now, quotaModel), provider, model, now)
 	if err != nil {
 		return nil, err
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
-	var earliest time.Time
+	var earliest routingResetChoice
 	for _, candidate := range available {
-		if reset := weeklyRoutingReset(candidate, now, quotaModel); !reset.IsZero() && (earliest.IsZero() || reset.Before(earliest)) {
+		if reset := routingResetForAuth(candidate, now, routingSelectionModel(ctx, candidate, quotaModel)); reset.betterThan(earliest) {
 			earliest = reset
 		}
 	}
-	if !earliest.IsZero() {
+	if !earliest.at.IsZero() {
 		matched := make([]*Auth, 0, len(available))
 		for _, candidate := range available {
-			if weeklyRoutingReset(candidate, now, quotaModel).Equal(earliest) {
+			if routingResetForAuth(candidate, now, routingSelectionModel(ctx, candidate, quotaModel)).equal(earliest) {
 				matched = append(matched, candidate)
 			}
 		}
@@ -64,7 +63,7 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 }
 
 func hasFreshRoutingQuota(auth *Auth, now time.Time) bool {
-	return auth != nil && strings.EqualFold(auth.Provider, "codex") && !auth.Quota.ObservedAt.IsZero() &&
+	return auth != nil && !auth.Quota.ObservedAt.IsZero() &&
 		!auth.Quota.ObservedAt.After(now) && now.Sub(auth.Quota.ObservedAt) < routingQuotaMaxAge
 }
 
@@ -82,89 +81,97 @@ func codexWindowReset(auth *Auth, prefix string) time.Time {
 	return time.Time{}
 }
 
-func weeklyRoutingReset(auth *Auth, now time.Time, model ...string) time.Time {
-	auth = routingQuotaAuthForModel(auth, model...)
-	if !hasFreshRoutingQuota(auth, now) {
-		return time.Time{}
-	}
-	var earliest time.Time
-	for _, window := range []string{"Primary", "Secondary"} {
-		prefix := "X-Codex-" + window + "-"
-		minutes, err := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
-		if err != nil || minutes != 7*24*60 {
-			continue
-		}
-		reset := codexWindowReset(auth, prefix)
-		if reset.After(now) && (earliest.IsZero() || reset.Before(earliest)) {
-			earliest = reset
-		}
-	}
-	return earliest
-}
-
-// routingQuotaExhausted is strategy-local. Passive observations never change
-// cooldown state, and an expired window must not keep an account excluded.
+// routingQuotaExhausted is strategy-local and never writes cooldown state.
 func routingQuotaExhausted(auth *Auth, now time.Time, model ...string) bool {
-	auth = routingQuotaAuthForModel(auth, model...)
-	if !hasFreshRoutingQuota(auth, now) {
+	snapshot := routingSnapshotForAuth(auth, now, model...)
+	if snapshot == nil {
 		return false
 	}
-	hasExpiredWindow := false
-	for _, window := range []string{"Primary", "Secondary"} {
-		prefix := "X-Codex-" + window + "-"
-		used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Used-Percent"), 64)
-		if err != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 100 {
+	expired := false
+	for _, w := range applicableRoutingWindows(snapshot, model...) {
+		if w.RemainingFraction == nil || *w.RemainingFraction != 0 {
 			continue
 		}
-		reset := codexWindowReset(auth, prefix)
-		if reset.IsZero() || reset.After(now) {
+		if w.ResetAt.IsZero() || w.ResetAt.After(now) {
 			return true
 		}
-		hasExpiredWindow = true
+		expired = true
 	}
-	return !hasExpiredWindow && (strings.EqualFold(quotaSignal(auth, "X-Codex-Allowed"), "false") || strings.EqualFold(quotaSignal(auth, "X-Codex-Limit-Reached"), "true"))
+	return !expired && snapshot.Denied
 }
 
-func filterRoutingQuotaAuths(auths []*Auth, now time.Time, model ...string) []*Auth {
+func filterRoutingQuotaAuths(ctx context.Context, auths []*Auth, now time.Time, model string) []*Auth {
 	filtered := make([]*Auth, 0, len(auths))
 	for _, candidate := range auths {
-		if !routingQuotaExhausted(candidate, now, model...) {
+		if !routingQuotaExhausted(candidate, now, routingSelectionModel(ctx, candidate, model)) {
 			filtered = append(filtered, candidate)
 		}
 	}
 	return filtered
 }
 
-func routingQuotaPredicate(predicate func(*scheduledAuth) bool, strategy schedulerStrategy, now time.Time, model string) func(*scheduledAuth) bool {
+func routingQuotaPredicate(predicate func(*scheduledAuth) bool, strategy schedulerStrategy, now time.Time, model string, ctx context.Context) func(*scheduledAuth) bool {
 	if strategy != schedulerStrategyEarliestReset {
 		return predicate
 	}
 	return func(entry *scheduledAuth) bool {
-		return predicate(entry) && !routingQuotaExhausted(entry.auth, now, model)
+		return predicate(entry) && !routingQuotaExhausted(entry.auth, now, routingSelectionModel(ctx, entry.auth, model))
 	}
 }
 
-func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now time.Time, model string) *scheduledAuth {
-	var earliest time.Time
+func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now time.Time, model string, contexts ...context.Context) *scheduledAuth {
+	var ctx context.Context
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
+	var earliest routingResetChoice
 	for _, entry := range v.flat {
 		if !predicate(entry) {
 			continue
 		}
-		if reset := weeklyRoutingReset(entry.auth, now, model); !reset.IsZero() && (earliest.IsZero() || reset.Before(earliest)) {
+		if reset := routingResetForAuth(entry.auth, now, routingSelectionModel(ctx, entry.auth, model)); reset.betterThan(earliest) {
 			earliest = reset
 		}
 	}
-	if earliest.IsZero() {
+	if earliest.at.IsZero() {
 		return v.pickRoundRobin(predicate)
 	}
 	return v.pickRoundRobin(func(entry *scheduledAuth) bool {
-		return predicate(entry) && weeklyRoutingReset(entry.auth, now, model).Equal(earliest)
+		return predicate(entry) && routingResetForAuth(entry.auth, now, routingSelectionModel(ctx, entry.auth, model)).equal(earliest)
 	})
 }
 
 // routingQuotaModelKey retains the route when built-in selectors receive an empty
 // availability model after the manager has already resolved aliases/cooldowns.
 type routingQuotaModelKey struct{}
+
+// A root usage probe does not identify which model uses the main quota pool.
+const routingQuotaUnmappedPool = "__unmapped_quota_pool__"
+
+type routingQuotaResolverKey struct{}
+type routingQuotaModelResolver func(*Auth, string) string
+
+func (m *Manager) withRoutingQuotaResolver(ctx context.Context) context.Context {
+	if m == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Value(routingQuotaResolverKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, routingQuotaResolverKey{}, routingQuotaModelResolver(m.selectionModelForAuth))
+}
+
+func routingSelectionModel(ctx context.Context, auth *Auth, route string) string {
+	if ctx != nil {
+		if resolve, ok := ctx.Value(routingQuotaResolverKey{}).(routingQuotaModelResolver); ok {
+			return resolve(auth, route)
+		}
+	}
+	return route
+}
 
 func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	if auth == nil || auth.Quota.observationModel == "" {
@@ -177,16 +184,16 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	if model == "" {
 		return nil
 	}
-	if sameCanonicalModelKey(model, auth.Quota.observationModel) || (auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel)) {
-		return auth
-	}
-	// A sibling may have its own observation from a different active-limit pool.
+	// Preserve observations from the requested model's own pool across root probes.
 	for name, state := range auth.ModelStates {
-		if state != nil && sameCanonicalModelKey(name, model) {
+		if state != nil && sameCanonicalModelKey(state.Quota.observationModel, model) && sameCanonicalModelKey(name, model) {
 			copyAuth := *auth
 			copyAuth.Quota = state.Quota
 			return &copyAuth
 		}
+	}
+	if sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel) {
+		return auth
 	}
 	return nil
 }

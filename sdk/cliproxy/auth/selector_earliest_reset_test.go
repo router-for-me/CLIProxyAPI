@@ -134,7 +134,7 @@ func TestWeeklyRoutingResetWindowsAndRecovery(t *testing.T) {
 		"X-Codex-Primary-Reset-After-Seconds": "3600",
 		"X-Codex-Limit-Reached":               "true",
 	}
-	if reset := weeklyRoutingReset(a, now); !reset.Equal(a.Quota.ObservedAt.Add(time.Hour)) {
+	if reset := routingResetForAuth(a, now).at; !reset.Equal(a.Quota.ObservedAt.Add(time.Hour)) {
 		t.Fatalf("relative reset = %v", reset)
 	}
 	if !routingQuotaExhausted(a, now) {

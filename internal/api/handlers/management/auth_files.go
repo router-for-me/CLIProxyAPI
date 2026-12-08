@@ -935,13 +935,16 @@ func authFileRequestRetryFromJSON(data []byte) (int, bool) {
 // mistaken for scheduler state or influence scheduling behavior.
 func quotaObservationPayloadForProvider(provider string, quota coreauth.QuotaState) gin.H {
 	if !coreauth.ProviderSupportsQuotaObservation(provider) {
-		return quotaObservationPayload(coreauth.QuotaState{})
+		return quotaObservationPayload(coreauth.QuotaState{Routing: quota.Routing})
 	}
 	return quotaObservationPayload(quota)
 }
 
 func quotaObservationPayload(quota coreauth.QuotaState) gin.H {
 	observed := gin.H{}
+	if quota.Routing != nil {
+		observed["routing"] = quota.Routing.Clone()
+	}
 	if !quota.ObservedAt.IsZero() {
 		observed["observed_at"] = quota.ObservedAt
 	}

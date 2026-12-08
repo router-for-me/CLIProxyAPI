@@ -1,0 +1,274 @@
+package auth
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+// RoutingQuotaSnapshot is an immutable provider-neutral quota observation.
+// It is runtime data, independent of cooldowns and token expiration.
+type RoutingQuotaSnapshot struct {
+	ObservedAt time.Time            `json:"observed_at"`
+	Denied     bool                 `json:"denied,omitempty"`
+	Windows    []RoutingQuotaWindow `json:"windows,omitempty"`
+}
+
+type RoutingQuotaWindow struct {
+	Name              string    `json:"name,omitempty"`
+	PeriodSeconds     int64     `json:"period_seconds,omitempty"`
+	ResetAt           time.Time `json:"reset_at,omitempty"`
+	RemainingFraction *float64  `json:"remaining_fraction,omitempty"`
+	Models            []string  `json:"models,omitempty"`
+}
+
+// RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
+type RoutingQuotaSnapshotFetcher interface {
+	FetchRoutingQuotaSnapshot(context.Context, *Auth) (*RoutingQuotaSnapshot, error)
+}
+
+// RoutingQuotaProvider resolves quota plugins without coupling routing to a vendor.
+type RoutingQuotaProvider interface {
+	RoutingQuotaSnapshotFetcher
+}
+
+func (s *RoutingQuotaSnapshot) Clone() *RoutingQuotaSnapshot {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.Windows = make([]RoutingQuotaWindow, len(s.Windows))
+	for i, w := range s.Windows {
+		out.Windows[i] = w
+		out.Windows[i].Models = append([]string(nil), w.Models...)
+		if w.RemainingFraction != nil {
+			value := *w.RemainingFraction
+			out.Windows[i].RemainingFraction = &value
+		}
+	}
+	return &out
+}
+
+func mergeRoutingQuotaSnapshot(current, incoming *RoutingQuotaSnapshot) *RoutingQuotaSnapshot {
+	if incoming == nil || incoming.ObservedAt.IsZero() || current != nil && incoming.ObservedAt.Before(current.ObservedAt) {
+		return current
+	}
+	return incoming.Clone()
+}
+
+func validRoutingFraction(value float64) *float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1 {
+		return nil
+	}
+	return &value
+}
+
+func routingWindowPeriod(name string) int64 {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "weekly", "week", "1w", "1 week", "7d", "7days", "7 days", "7-day":
+		return 7 * 24 * 60 * 60
+	case "daily", "day", "1d", "24 hours":
+		return 24 * 60 * 60
+	case "monthly", "month":
+		return 0 // Calendar months do not have a fixed duration.
+	}
+	if d, err := time.ParseDuration(strings.ReplaceAll(n, " ", "")); err == nil && d > 0 {
+		return int64(d / time.Second)
+	}
+	if strings.HasSuffix(n, "d") {
+		if days, err := strconv.ParseInt(strings.TrimSuffix(n, "d"), 10, 64); err == nil && days > 0 && days <= 365 {
+			return days * 24 * 60 * 60
+		}
+	}
+	return 0
+}
+
+func recurringRoutingWindow(w RoutingQuotaWindow) bool {
+	return w.PeriodSeconds > 0 || strings.EqualFold(w.Name, "monthly") || strings.EqualFold(w.Name, "month")
+}
+
+// RoutingQuotaFromPlugin uses quota buckets, never subscription dates or summary
+// metrics. Recurring windows take precedence over auxiliary dated buckets.
+func RoutingQuotaFromPlugin(response pluginapi.QuotaFetchResponse, observedAt time.Time) *RoutingQuotaSnapshot {
+	snapshot := &RoutingQuotaSnapshot{ObservedAt: observedAt}
+	for _, group := range response.Groups {
+		for _, bucket := range group.Buckets {
+			if len(snapshot.Windows) >= 64 {
+				break
+			}
+			fraction := validRoutingFraction(bucket.RemainingFraction)
+			if fraction == nil {
+				continue
+			}
+			reset, _ := time.Parse(time.RFC3339Nano, strings.TrimSpace(bucket.ResetTime))
+			if !reset.IsZero() && response.ServerTimeOffsetMs != 0 && response.ServerTimeOffsetMs >= -7*24*3600*1000 && response.ServerTimeOffsetMs <= 7*24*3600*1000 {
+				// Offset is server time minus local time. Avoid duration overflow.
+				reset = time.UnixMilli(reset.UnixMilli() - response.ServerTimeOffsetMs)
+			}
+			period := routingWindowPeriod(bucket.Window)
+			if !recurringRoutingWindow(RoutingQuotaWindow{Name: bucket.Window, PeriodSeconds: period}) && reset.IsZero() {
+				continue
+			}
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: bucket.Window, PeriodSeconds: period, ResetAt: reset, RemainingFraction: fraction})
+		}
+	}
+	return snapshot
+}
+
+func passiveRoutingQuota(auth *Auth) *RoutingQuotaSnapshot {
+	if auth == nil || auth.Quota.ObservedAt.IsZero() {
+		return nil
+	}
+	snapshot := &RoutingQuotaSnapshot{ObservedAt: auth.Quota.ObservedAt}
+	switch strings.ToLower(auth.Provider) {
+	case "codex":
+		snapshot.Denied = strings.EqualFold(quotaSignal(auth, "X-Codex-Allowed"), "false") || strings.EqualFold(quotaSignal(auth, "X-Codex-Limit-Reached"), "true")
+		for _, name := range []string{"Primary", "Secondary"} {
+			prefix := "X-Codex-" + name + "-"
+			minutes, err := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
+			if err != nil || minutes <= 0 || minutes > 365*24*60 {
+				continue
+			}
+			used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Used-Percent"), 64)
+			var remaining *float64
+			if err == nil {
+				remaining = validRoutingFraction(1 - used/100)
+			}
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: minutes * 60, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining})
+		}
+	case "claude":
+		for _, window := range []struct {
+			name    string
+			seconds int64
+		}{{"5h", 18000}, {"7d", 604800}} {
+			prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
+			seconds, err := strconv.ParseInt(quotaSignal(auth, prefix+"Reset"), 10, 64)
+			if err != nil || seconds <= 0 {
+				continue
+			}
+			var remaining *float64
+			if used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Utilization"), 64); err == nil {
+				remaining = validRoutingFraction(1 - used)
+			}
+			if strings.EqualFold(quotaSignal(auth, prefix+"Status"), "rejected") {
+				value := 0.0
+				remaining = &value
+			}
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: window.name, PeriodSeconds: window.seconds, ResetAt: time.Unix(seconds, 0), RemainingFraction: remaining})
+		}
+	case "devin":
+		for _, window := range []struct {
+			name    string
+			seconds int64
+		}{{"daily", 86400}, {"weekly", 604800}} {
+			prefix := window.name + "_quota_"
+			reset, _ := time.Parse(time.RFC3339Nano, auth.Quota.Signals[prefix+"reset_at"])
+			value, err := strconv.ParseFloat(strings.TrimSuffix(auth.Quota.Signals[prefix+"remaining_percent"], "%"), 64)
+			var remaining *float64
+			if err == nil {
+				remaining = validRoutingFraction(value / 100)
+			}
+			if reset.IsZero() && remaining == nil {
+				continue
+			}
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: window.name, PeriodSeconds: window.seconds, ResetAt: reset, RemainingFraction: remaining})
+		}
+	default:
+		return nil
+	}
+	if len(snapshot.Windows) == 0 && !snapshot.Denied {
+		return nil
+	}
+	return snapshot
+}
+
+func freshRoutingSnapshot(s *RoutingQuotaSnapshot, now time.Time) bool {
+	return s != nil && !s.ObservedAt.IsZero() && !s.ObservedAt.After(now) && now.Sub(s.ObservedAt) < routingQuotaMaxAge
+}
+
+func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *RoutingQuotaSnapshot {
+	if auth == nil {
+		return nil
+	}
+	var snapshot *RoutingQuotaSnapshot
+	if freshRoutingSnapshot(auth.Quota.Routing, now) {
+		snapshot = auth.Quota.Routing
+	}
+	if passive := passiveRoutingQuota(routingQuotaAuthForModel(auth, model...)); freshRoutingSnapshot(passive, now) && (snapshot == nil || !passive.ObservedAt.Before(snapshot.ObservedAt)) {
+		snapshot = passive
+	}
+	return snapshot
+}
+
+func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
+	if s == nil {
+		return nil
+	}
+	model := ""
+	if len(models) > 0 {
+		model = canonicalModelKey(models[0])
+	}
+	windows := make([]RoutingQuotaWindow, 0, len(s.Windows))
+	hasRecurring := false
+	for _, w := range s.Windows {
+		if len(w.Models) > 0 {
+			matches := false
+			for _, allowed := range w.Models {
+				if model != "" && sameCanonicalModelKey(allowed, model) {
+					matches = true
+					break
+				}
+			}
+			if !matches {
+				continue
+			}
+		}
+		windows = append(windows, w)
+		hasRecurring = hasRecurring || recurringRoutingWindow(w)
+	}
+	if hasRecurring {
+		filtered := windows[:0]
+		for _, w := range windows {
+			if recurringRoutingWindow(w) {
+				filtered = append(filtered, w)
+			}
+		}
+		windows = filtered
+	}
+	return windows
+}
+
+type routingResetChoice struct {
+	at   time.Time
+	rank int
+}
+
+func (c routingResetChoice) betterThan(other routingResetChoice) bool {
+	return !c.at.IsZero() && (other.at.IsZero() || c.rank < other.rank || c.rank == other.rank && c.at.Before(other.at))
+}
+func (c routingResetChoice) equal(other routingResetChoice) bool {
+	return c.rank == other.rank && c.at.Equal(other.at)
+}
+
+func routingResetForAuth(auth *Auth, now time.Time, model ...string) routingResetChoice {
+	var choice routingResetChoice
+	for _, w := range applicableRoutingWindows(routingSnapshotForAuth(auth, now, model...), model...) {
+		if !w.ResetAt.After(now) {
+			continue
+		}
+		rank := 2
+		if w.PeriodSeconds == 604800 {
+			rank = 1
+		}
+		candidate := routingResetChoice{at: w.ResetAt, rank: rank}
+		if candidate.betterThan(choice) {
+			choice = candidate
+		}
+	}
+	return choice
+}

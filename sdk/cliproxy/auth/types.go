@@ -374,6 +374,8 @@ type QuotaState struct {
 	// Cooldown transitions must use applyCooldownFields so they cannot replace
 	// this snapshot.
 	Signals map[string]string `json:"signals,omitempty"`
+	// Routing contains provider-neutral windows supplied by quota plugins or executors.
+	Routing *RoutingQuotaSnapshot `json:"routing,omitempty"`
 	// Observation scope is runtime-only; model-scoped watermarks cannot block siblings.
 	observationModel      string
 	observationRouteModel string
@@ -386,6 +388,7 @@ type QuotaState struct {
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
+	copyQuota.Routing = q.Routing.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
 	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota

@@ -700,6 +700,13 @@ func TestFilterUsableQuotaSummaryRequiresValidCurrencyCode(t *testing.T) {
 	}
 }
 
+func TestFilterUsableQuotaSummaryAcceptsCalendarDates(t *testing.T) {
+	summary := filterUsableQuotaSummary([]byte(`{"summary":[{"key":"end","label":"Paid through","value":1797033600,"format":"date"},{"key":"invalid","label":"Invalid","value":-1,"format":"date"}]}`))
+	if len(summary) != 1 || summary[0].Format != "date" {
+		t.Fatalf("date summary=%v", summary)
+	}
+}
+
 func TestFilterUsableQuotaSummaryOmitsNonStringOptionalMetadata(t *testing.T) {
 	summary := filterUsableQuotaSummary([]byte(`{"summary":[{"key":"balance","label":"Balance","value":42,"unit":123,"format":true,"currency":["USD"]}]}`))
 	if len(summary) != 1 {

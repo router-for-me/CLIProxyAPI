@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,16 @@ type RoutingQuotaFetcher interface {
 	FetchRoutingQuota(context.Context, *Auth) (http.Header, error)
 }
 
+// SetRoutingQuotaProvider connects a host's normalized quota capabilities.
+func (m *Manager) SetRoutingQuotaProvider(provider RoutingQuotaProvider) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.routingQuotaProvider = provider
+	m.mu.Unlock()
+}
+
 const routingQuotaRefreshInterval = 15 * time.Minute
 
 type routingQuotaAttempt struct {
@@ -24,12 +35,12 @@ type routingQuotaAttempt struct {
 }
 
 // routingQuotaPoller owns independent in-flight probes for one auto-refresh run.
-// A stalled account occupies at most one slot and never blocks later sweeps.
+// At most one probe runs per credential. A stalled credential cannot consume
+// any other credential's scheduling budget.
 type routingQuotaPoller struct {
 	mu       sync.Mutex
 	attempts map[string]routingQuotaAttempt
 	inFlight map[string]*routingQuotaProbe
-	slots    chan struct{}
 	workers  sync.WaitGroup
 }
 
@@ -43,7 +54,6 @@ func newRoutingQuotaPoller() *routingQuotaPoller {
 	return &routingQuotaPoller{
 		attempts: make(map[string]routingQuotaAttempt),
 		inFlight: make(map[string]*routingQuotaProbe),
-		slots:    make(chan struct{}, 4),
 	}
 }
 
@@ -68,9 +78,13 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 		return
 	}
 	type job struct {
-		auth    *Auth
-		fetcher RoutingQuotaFetcher
+		auth       *Auth
+		fetcher    RoutingQuotaFetcher
+		normalized RoutingQuotaSnapshotFetcher
 	}
+	m.mu.RLock()
+	provider := m.routingQuotaProvider
+	m.mu.RUnlock()
 	jobs := make([]job, 0)
 	candidates := make(map[string]*Auth)
 	m.mu.RLock()
@@ -82,13 +96,17 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 		if !ok {
 			continue
 		}
-		fetcher, ok := exec.(RoutingQuotaFetcher)
-		if !ok {
+		fetcher, _ := exec.(RoutingQuotaFetcher)
+		normalized, _ := exec.(RoutingQuotaSnapshotFetcher)
+		if normalized == nil && fetcher == nil && provider != nil {
+			normalized = provider
+		}
+		if normalized == nil && fetcher == nil {
 			continue
 		}
 		snapshot := candidate.Clone()
 		candidates[candidate.ID] = snapshot
-		jobs = append(jobs, job{auth: snapshot, fetcher: fetcher})
+		jobs = append(jobs, job{auth: snapshot, fetcher: fetcher, normalized: normalized})
 	}
 	m.mu.RUnlock()
 	poller.mu.Lock()
@@ -118,28 +136,26 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 		poller.inFlight[candidate.ID] = probe
 		poller.attempts[candidate.ID] = routingQuotaAttempt{at: now, epoch: candidate.RegistrationEpoch, version: candidate.CredentialVersion}
 		poller.workers.Go(func() {
-			acquired := false
 			defer func() {
 				cancel()
 				poller.mu.Lock()
 				delete(poller.inFlight, candidate.ID)
-				if acquired {
-					<-poller.slots
-				}
 				poller.mu.Unlock()
 				close(probe.done)
 			}()
-			select {
-			case poller.slots <- struct{}{}:
-				acquired = true
-			case <-probeCtx.Done():
-				return
-			}
 			if probeCtx.Err() != nil {
 				return
 			}
 			started := time.Now()
-			headers, err := work.fetcher.FetchRoutingQuota(m.WithAuthTransport(probeCtx, candidate), candidate)
+			var headers http.Header
+			var snapshot *RoutingQuotaSnapshot
+			var err error
+			fetchCtx := m.WithAuthTransport(probeCtx, candidate)
+			if work.normalized != nil {
+				snapshot, err = work.normalized.FetchRoutingQuotaSnapshot(fetchCtx, candidate)
+			} else {
+				headers, err = work.fetcher.FetchRoutingQuota(fetchCtx, candidate)
+			}
 			if err != nil {
 				// Provider errors can contain private upstream bodies or tokens.
 				if probeCtx.Err() == nil {
@@ -148,7 +164,11 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 				return
 			}
 			if probeCtx.Err() == nil {
-				m.applyRoutingQuota(candidate, headers, started)
+				if work.normalized != nil {
+					m.applyRoutingQuotaSnapshot(candidate, snapshot, started)
+				} else {
+					m.applyRoutingQuota(candidate, headers, started)
+				}
 			}
 		})
 	}
@@ -160,6 +180,41 @@ func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt 
 	current := m.auths[base.ID]
 	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion &&
 		!current.Quota.ObservedAt.After(observedAt) && current.Quota.ObserveResponseHeadersForProvider(current.Provider, headers, observedAt) {
+		cfg := m.runtimeConfigSnapshot()
+		if strings.EqualFold(current.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling {
+			current.Quota.observationModel = routingQuotaUnmappedPool
+		}
+		current.Generation++
+		snapshot = current.Clone()
+	}
+	m.mu.Unlock()
+	if snapshot != nil && m.scheduler != nil {
+		m.scheduler.upsertAuth(snapshot)
+	}
+}
+
+func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnapshot, observedAt time.Time) {
+	if quota == nil {
+		return
+	}
+	bounded := *quota
+	bounded.Windows = quota.Windows[:min(len(quota.Windows), 64)]
+	quota = bounded.Clone()
+	for i, w := range quota.Windows {
+		if w.RemainingFraction != nil {
+			quota.Windows[i].RemainingFraction = validRoutingFraction(*w.RemainingFraction)
+		}
+		if w.ResetAt.Year() < 1 || w.ResetAt.Year() > 9999 {
+			quota.Windows[i].ResetAt = time.Time{}
+		}
+	}
+	quota.ObservedAt = observedAt
+	var snapshot *Auth
+	m.mu.Lock()
+	current := m.auths[base.ID]
+	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion &&
+		(current.Quota.Routing == nil || !current.Quota.Routing.ObservedAt.After(observedAt)) {
+		current.Quota.Routing = quota
 		current.Generation++
 		snapshot = current.Clone()
 	}
