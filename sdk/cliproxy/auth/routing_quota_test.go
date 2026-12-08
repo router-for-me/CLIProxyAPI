@@ -28,15 +28,18 @@ func TestRoutingQuotaRefreshOptInThrottleAndFailure(t *testing.T) {
 		calls++
 		return nil, errors.New("test probe unavailable")
 	}})
-	attempts := make(map[string]routingQuotaAttempt)
+	attempts := newRoutingQuotaPoller()
 	now := time.Now()
 	m.refreshRoutingQuotas(context.Background(), attempts, now)
+	attempts.workers.Wait()
 	if calls != 0 {
 		t.Fatal("probe ran for round-robin")
 	}
 	m.SetSelector(&EarliestResetSelector{})
 	m.refreshRoutingQuotas(context.Background(), attempts, now)
+	attempts.workers.Wait()
 	m.refreshRoutingQuotas(context.Background(), attempts, now.Add(15*time.Minute-time.Second))
+	attempts.workers.Wait()
 	if calls != 1 {
 		t.Fatalf("failed probe calls = %d, want 1", calls)
 	}
@@ -45,12 +48,14 @@ func TestRoutingQuotaRefreshOptInThrottleAndFailure(t *testing.T) {
 		t.Fatal("failed probe changed observation or cooldown")
 	}
 	m.refreshRoutingQuotas(context.Background(), attempts, now.Add(15*time.Minute))
+	attempts.workers.Wait()
 	if calls != 2 {
 		t.Fatalf("retry calls = %d", calls)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	m.refreshRoutingQuotas(ctx, attempts, now.Add(30*time.Minute))
+	attempts.workers.Wait()
 	if calls != 2 {
 		t.Fatal("probe ran after cancellation")
 	}

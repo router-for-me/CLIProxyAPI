@@ -33,7 +33,7 @@ func ProviderSupportsQuotaObservation(provider string) bool {
 // indefinitely. Responses that carry no quota signal at all (transport
 // failures, 5xx, unrelated endpoints) leave the previous snapshot untouched.
 //
-// This function only ever touches ObservedAt and Signals. Cooldown and
+// This function only touches observation data and clears its model scope. Cooldown and
 // scheduling fields are never read or written here.
 func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers http.Header, observedAt time.Time) bool {
 	if q == nil {
@@ -51,6 +51,8 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	}
 	q.Signals = next
 	q.ObservedAt = observedAt
+	q.observationModel = ""
+	q.observationRouteModel = ""
 	return true
 }
 
@@ -62,6 +64,8 @@ func (q *QuotaState) ClearObservationSignals() bool {
 	}
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
+	q.observationModel = ""
+	q.observationRouteModel = ""
 	return true
 }
 
@@ -250,5 +254,7 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	}
 	target.ObservedAt = source.ObservedAt
 	target.Signals = source.Clone().Signals
+	target.observationModel = source.observationModel
+	target.observationRouteModel = source.observationRouteModel
 	return target
 }

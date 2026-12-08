@@ -1075,7 +1075,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if usesEarliestReset(selector) {
-		auths = filterRoutingQuotaAuths(auths, now)
+		auths = filterRoutingQuotaAuths(auths, now, routeModel)
 	}
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
@@ -1130,6 +1130,9 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if usesEarliestReset(selector) {
+		ctx = context.WithValue(ctx, routingQuotaModelKey{}, routeModel)
 	}
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }

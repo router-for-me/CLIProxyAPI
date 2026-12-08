@@ -23,14 +23,38 @@ type routingQuotaAttempt struct {
 	version uint64
 }
 
+// routingQuotaPoller owns independent in-flight probes for one auto-refresh run.
+// A stalled account occupies at most one slot and never blocks later sweeps.
+type routingQuotaPoller struct {
+	mu       sync.Mutex
+	attempts map[string]routingQuotaAttempt
+	inFlight map[string]*routingQuotaProbe
+	slots    chan struct{}
+	workers  sync.WaitGroup
+}
+
+type routingQuotaProbe struct {
+	done   chan struct{}
+	auth   *Auth
+	cancel context.CancelFunc
+}
+
+func newRoutingQuotaPoller() *routingQuotaPoller {
+	return &routingQuotaPoller{
+		attempts: make(map[string]routingQuotaAttempt),
+		inFlight: make(map[string]*routingQuotaProbe),
+		slots:    make(chan struct{}, 4),
+	}
+}
+
 // runRoutingQuotaRefresh shares the auto-refresh lifetime. Network work stays
 // outside the request path and outside manager/scheduler locks.
 func (m *Manager) runRoutingQuotaRefresh(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	attempts := make(map[string]routingQuotaAttempt)
+	poller := newRoutingQuotaPoller()
 	for {
-		m.refreshRoutingQuotas(ctx, attempts, time.Now())
+		m.refreshRoutingQuotas(ctx, poller, time.Now())
 		select {
 		case <-ctx.Done():
 			return
@@ -39,7 +63,7 @@ func (m *Manager) runRoutingQuotaRefresh(ctx context.Context) {
 	}
 }
 
-func (m *Manager) refreshRoutingQuotas(ctx context.Context, attempts map[string]routingQuotaAttempt, now time.Time) {
+func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuotaPoller, now time.Time) {
 	if ctx.Err() != nil || m.HomeEnabled() || !usesEarliestReset(m.Selector()) {
 		return
 	}
@@ -48,12 +72,8 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, attempts map[string]
 		fetcher RoutingQuotaFetcher
 	}
 	jobs := make([]job, 0)
+	candidates := make(map[string]*Auth)
 	m.mu.RLock()
-	for id := range attempts {
-		if m.auths[id] == nil {
-			delete(attempts, id)
-		}
-	}
 	for _, candidate := range m.auths {
 		if candidate == nil || candidate.Disabled || candidate.RequiresSignIn || candidate.Status == StatusDisabled {
 			continue
@@ -66,44 +86,72 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, attempts map[string]
 		if !ok {
 			continue
 		}
-		last := attempts[candidate.ID]
+		snapshot := candidate.Clone()
+		candidates[candidate.ID] = snapshot
+		jobs = append(jobs, job{auth: snapshot, fetcher: fetcher})
+	}
+	m.mu.RUnlock()
+	poller.mu.Lock()
+	defer poller.mu.Unlock()
+	for id := range poller.attempts {
+		if candidates[id] == nil {
+			delete(poller.attempts, id)
+		}
+	}
+	for id, probe := range poller.inFlight {
+		candidate := candidates[id]
+		if candidate == nil || candidate.RegistrationEpoch != probe.auth.RegistrationEpoch || candidate.CredentialVersion != probe.auth.CredentialVersion {
+			probe.cancel()
+		}
+	}
+	for _, work := range jobs {
+		candidate := work.auth
+		if poller.inFlight[candidate.ID] != nil {
+			continue
+		}
+		last := poller.attempts[candidate.ID]
 		if last.epoch == candidate.RegistrationEpoch && last.version == candidate.CredentialVersion && now.Sub(last.at) < routingQuotaRefreshInterval {
 			continue
 		}
-		attempts[candidate.ID] = routingQuotaAttempt{at: now, epoch: candidate.RegistrationEpoch, version: candidate.CredentialVersion}
-		jobs = append(jobs, job{auth: candidate.Clone(), fetcher: fetcher})
-	}
-	m.mu.RUnlock()
-	queue := make(chan job)
-	var workers sync.WaitGroup
-	for range min(4, len(jobs)) {
-		workers.Go(func() {
-			for work := range queue {
-				started := time.Now()
-				headers, err := work.fetcher.FetchRoutingQuota(m.WithAuthTransport(ctx, work.auth), work.auth)
-				if err != nil {
-					// Provider errors can contain private upstream bodies or tokens.
-					if ctx.Err() == nil {
-						log.WithField("provider", work.auth.Provider).Debug("routing quota probe failed; retaining last observation")
-					}
-					continue
+		probeCtx, cancel := context.WithCancel(ctx)
+		probe := &routingQuotaProbe{auth: candidate, cancel: cancel, done: make(chan struct{})}
+		poller.inFlight[candidate.ID] = probe
+		poller.attempts[candidate.ID] = routingQuotaAttempt{at: now, epoch: candidate.RegistrationEpoch, version: candidate.CredentialVersion}
+		poller.workers.Go(func() {
+			acquired := false
+			defer func() {
+				cancel()
+				poller.mu.Lock()
+				delete(poller.inFlight, candidate.ID)
+				if acquired {
+					<-poller.slots
 				}
-				if ctx.Err() == nil {
-					m.applyRoutingQuota(work.auth, headers, started)
+				poller.mu.Unlock()
+				close(probe.done)
+			}()
+			select {
+			case poller.slots <- struct{}{}:
+				acquired = true
+			case <-probeCtx.Done():
+				return
+			}
+			if probeCtx.Err() != nil {
+				return
+			}
+			started := time.Now()
+			headers, err := work.fetcher.FetchRoutingQuota(m.WithAuthTransport(probeCtx, candidate), candidate)
+			if err != nil {
+				// Provider errors can contain private upstream bodies or tokens.
+				if probeCtx.Err() == nil {
+					log.WithField("provider", candidate.Provider).Debug("routing quota probe failed; retaining last observation")
 				}
+				return
+			}
+			if probeCtx.Err() == nil {
+				m.applyRoutingQuota(candidate, headers, started)
 			}
 		})
 	}
-send:
-	for _, work := range jobs {
-		select {
-		case queue <- work:
-		case <-ctx.Done():
-			break send
-		}
-	}
-	close(queue)
-	workers.Wait()
 }
 
 func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt time.Time) {
