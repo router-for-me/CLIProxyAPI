@@ -18,6 +18,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 type stubAntigravityProjectOAuthService struct {
@@ -1063,4 +1065,106 @@ func TestAntigravityV8UntargetedReloginRuntimeOwnerVerification(t *testing.T) {
 			t.Fatalf("status = %#v, want ok for email-less legacy file with proven runtime bearer", statusResp)
 		}
 	})
+}
+
+type stubAntigravityExchangeErrOAuthService struct {
+	stubAntigravityPKCEOAuthService
+	exchangeErr error
+}
+
+func (s *stubAntigravityExchangeErrOAuthService) ExchangeCodeForTokens(context.Context, string, string) (*antigravity.TokenResponse, error) {
+	return nil, s.exchangeErr
+}
+
+func (s *stubAntigravityExchangeErrOAuthService) ExchangeCodeForTokensWithPKCE(context.Context, string, string, string) (*antigravity.TokenResponse, error) {
+	return nil, s.exchangeErr
+}
+
+func TestRequestAntigravityTokenV8LogsRedactedExchangeError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const proxyURL = "http://user:s3cret@proxy.example:8443"
+
+	cases := []struct {
+		name         string
+		exchangeErr  error
+		body         string
+		wantInLog    string
+		wantNotInLog []string
+	}{
+		{
+			name:        "logs_exchange_error",
+			exchangeErr: errors.New("antigravity token exchange: request failed: status 400: invalid_grant: Bad Request"),
+			body:        `{"provider":"antigravity"}`,
+			wantInLog:   "invalid_grant",
+		},
+		{
+			name:         "redacts_session_proxy_credentials",
+			exchangeErr:  errors.New(`Post "` + proxyURL + `": dial failed`),
+			body:         `{"provider":"antigravity","proxy_url":"` + proxyURL + `"}`,
+			wantInLog:    "dial failed",
+			wantNotInLog: []string{"s3cret"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+			hook := logtest.NewGlobal()
+			t.Cleanup(func() { log.StandardLogger().ReplaceHooks(origHooks) })
+
+			origFactory := newAntigravityOAuthService
+			newAntigravityOAuthService = func(*config.Config) antigravityOAuthService {
+				return &stubAntigravityExchangeErrOAuthService{exchangeErr: tc.exchangeErr}
+			}
+			t.Cleanup(func() { newAntigravityOAuthService = origFactory })
+
+			authDir := t.TempDir()
+			h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, coreauth.NewManager(nil, nil, nil))
+
+			router := gin.New()
+			router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+			router.GET("/status", h.GetAuthStatus)
+
+			startRec := httptest.NewRecorder()
+			startReq := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(tc.body))
+			startReq.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(startRec, startReq)
+			if startRec.Code != http.StatusOK {
+				t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+			}
+
+			var startResp struct {
+				State string `json:"state"`
+			}
+			if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+				t.Fatalf("unmarshal start response: %v", errUnmarshal)
+			}
+			t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+
+			if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, "ag-code", ""); errCb != nil {
+				t.Fatalf("write callback file: %v", errCb)
+			}
+
+			statusResp := waitForOAuthStatus(t, router, startResp.State)
+			if statusResp.Status != "error" || statusResp.Error != "Failed to exchange token" {
+				t.Fatalf("status = %#v, want status=error error=%q", statusResp, "Failed to exchange token")
+			}
+
+			var found bool
+			for _, entry := range hook.AllEntries() {
+				for _, secret := range tc.wantNotInLog {
+					if strings.Contains(entry.Message, secret) {
+						t.Fatalf("log entry leaked %q: %q", secret, entry.Message)
+					}
+				}
+				if entry.Level == log.ErrorLevel && strings.Contains(entry.Message, "Failed to exchange token") && strings.Contains(entry.Message, tc.wantInLog) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("no error log entry containing %q and %q; entries = %v", "Failed to exchange token", tc.wantInLog, hook.AllEntries())
+			}
+		})
+	}
 }
