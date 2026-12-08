@@ -385,3 +385,24 @@ func TestServeDataPlaneNoRouteEnforcesExampleKeySafeMode(t *testing.T) {
 		t.Fatalf("auth calls = %d, serve calls = %d, want 0/0", authCalls, serveCalls)
 	}
 }
+
+func TestServeDataPlaneNoRoutePassesGinContextToHandlers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	sawGin := false
+	host := newDataPlaneTestMatchedHost(func(w http.ResponseWriter, r *http.Request) bool {
+		_, sawGin = r.Context().Value("gin").(*gin.Context)
+		w.WriteHeader(http.StatusOK)
+		return true
+	})
+	ctx, recorder := newDataPlaneNoRouteTestContext(t, http.MethodPost, "/v1/kimi/tools")
+	if served := serveDataPlaneNoRoute(ctx, host, func(c *gin.Context) { c.Next() }, false); !served {
+		t.Fatal("serveDataPlaneNoRoute() = false, want true")
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if !sawGin {
+		t.Fatal("plugin handler did not receive the gin context; caller scope would be empty")
+	}
+}

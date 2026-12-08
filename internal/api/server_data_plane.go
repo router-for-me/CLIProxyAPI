@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -48,7 +49,10 @@ func serveDataPlaneNoRoute(c *gin.Context, host dataPlaneRouteHost, auth gin.Han
 	if c.IsAborted() {
 		return true
 	}
-	if host.ServeDataPlaneHTTP(c.Writer, c.Request) {
+	// The handlers derive the opaque caller scope for session affinity from the
+	// gin context; without it every API key shares one unscoped binding.
+	request := c.Request.WithContext(context.WithValue(c.Request.Context(), "gin", c))
+	if host.ServeDataPlaneHTTP(c.Writer, request) {
 		return true
 	}
 	// The route was removed, or its owning plugin was retired, after the
