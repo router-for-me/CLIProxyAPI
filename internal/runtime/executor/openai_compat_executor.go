@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -580,7 +581,14 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
-	payload, rawContentType, errPayload := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
+	decodedPayload, errDecode := openAICompatDecodeRawRequestBody(req.Payload, opts.Headers.Get("Content-Encoding"))
+	if errDecode != nil {
+		err = statusErr{code: http.StatusUnsupportedMediaType, msg: errDecode.Error()}
+		return resp, err
+	}
+	decodedReq := req
+	decodedReq.Payload = decodedPayload
+	payload, rawContentType, errPayload := e.openAICompatRawPayload(decodedReq, opts, baseModel, endpoint)
 	if errPayload != nil {
 		err = statusErr{code: http.StatusBadRequest, msg: errPayload.Error()}
 		return resp, err
@@ -1977,4 +1985,51 @@ func openAICompatHasPayloadRules(cfg *config.Config) bool {
 	return len(payload.Default) > 0 || len(payload.DefaultRaw) > 0 ||
 		len(payload.Override) > 0 || len(payload.OverrideRaw) > 0 ||
 		len(payload.Replace) > 0 || len(payload.Filter) > 0
+}
+
+// openAICompatDecodeRawRequestBody decodes a compressed inbound body. The raw
+// path forwards the payload before translating it, so an encoded body would
+// otherwise skip alias resolution and payload rules and reach the provider
+// without its Content-Encoding.
+func openAICompatDecodeRawRequestBody(body []byte, contentEncoding string) ([]byte, error) {
+	encoding := strings.ToLower(strings.TrimSpace(contentEncoding))
+	if encoding == "" || encoding == "identity" {
+		return body, nil
+	}
+	var reader io.Reader
+	switch encoding {
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("decode gzip request body: %w", err)
+		}
+		defer func() {
+			if errClose := zr.Close(); errClose != nil {
+				log.Warnf("openai compat executor: close request gzip reader: %v", errClose)
+			}
+		}()
+		reader = zr
+	case "deflate":
+		zr, err := zlib.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("decode deflate request body: %w", err)
+		}
+		defer func() {
+			if errClose := zr.Close(); errClose != nil {
+				log.Warnf("openai compat executor: close request zlib reader: %v", errClose)
+			}
+		}()
+		reader = zr
+	default:
+		return nil, fmt.Errorf("unsupported content encoding %q on a declared upstream path", encoding)
+	}
+	const maxDecodedRequestBytes = 32 << 20
+	decoded, err := io.ReadAll(io.LimitReader(reader, maxDecodedRequestBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("decode request body: %w", err)
+	}
+	if len(decoded) > maxDecodedRequestBytes {
+		return nil, fmt.Errorf("decoded request body exceeds the limit")
+	}
+	return decoded, nil
 }
