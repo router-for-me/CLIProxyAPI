@@ -580,3 +580,55 @@ func TestEarliestResetScopedProbeUsesFreshExplicitSidePool(t *testing.T) {
 		}
 	}
 }
+
+func TestEarliestResetPreservesUpstreamImageEligibilityAndQuotaErrors(t *testing.T) {
+	for _, affinity := range []bool{false, true} {
+		for _, mode := range []string{"ready", "quota", "disabled"} {
+			t.Run(fmt.Sprintf("affinity=%v/%s", affinity, mode), func(t *testing.T) {
+				var selector Selector = &EarliestResetSelector{}
+				if affinity {
+					wrapped := NewSessionAffinitySelector(selector)
+					t.Cleanup(wrapped.Stop)
+					selector = wrapped
+				}
+				m := NewManager(nil, selector, nil)
+				a, b := resetTestAuth("image-a-"+t.Name(), time.Hour), resetTestAuth("image-b-"+t.Name(), 2*time.Hour)
+				a.Attributes = map[string]string{AttributeCodexDisableImageGeneration: "true"}
+				if mode == "disabled" {
+					b.Attributes = map[string]string{AttributeCodexDisableImageGeneration: "true"}
+				}
+				registerRoutingQuotaModels(t, m, a, b)
+				if mode == "quota" {
+					zero := 0.0
+					base, _ := m.GetByID(b.ID)
+					m.applyRoutingQuotaSnapshot(base, &RoutingQuotaSnapshot{Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: time.Now().Add(4 * time.Second), RemainingFraction: &zero}}}, time.Now())
+				}
+				opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequireImageGenerationMetadataKey: true}}
+				for _, mixed := range []bool{false, true} {
+					var got *Auth
+					var err error
+					if mixed {
+						got, _, _, err = m.pickNextMixed(context.Background(), []string{"codex"}, "scope-a", opts, nil)
+					} else {
+						got, _, err = m.pickNext(context.Background(), "codex", "scope-a", opts, nil)
+					}
+					switch mode {
+					case "ready":
+						if err != nil || got == nil || got.ID != b.ID {
+							t.Fatalf("picked image-disabled credential: %v %v", got, err)
+						}
+					case "quota":
+						var cooldown *modelCooldownError
+						if !errors.As(err, &cooldown) || cooldown.resetIn <= 0 || cooldown.resetIn > 4*time.Second {
+							t.Fatalf("lost quota deadline: %v", err)
+						}
+					case "disabled":
+						if !isRequestScopedError(err) || statusCodeFromError(err) != http.StatusNotFound {
+							t.Fatalf("lost upstream image error: %v", err)
+						}
+					}
+				}
+			})
+		}
+	}
+}

@@ -66,7 +66,7 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	if !ok {
 		return 0
 	}
-	if isCodexUsageLimitError(body) || isCodexBillingQuotaError(body) || isCodexTransientCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexAccountQuotaError(body) || isCodexTransientCapacityError(body) {
 		return http.StatusTooManyRequests
 	}
 	if codexTerminalErrorIsContextLength(body) {
@@ -100,17 +100,15 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
-	isUsageLimit := isCodexUsageLimitError(out)
-	isBillingQuota := isCodexBillingQuotaError(out)
-	transientCapacity := !isUsageLimit && !isBillingQuota && isCodexTransientCapacityError(out)
+	_, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
 	errCode := status
-	if isBillingQuota {
+	if isAccountQuota {
 		errCode = http.StatusTooManyRequests
 	}
 	statusError := statusErr{
 		code:               errCode,
 		msg:                string(out),
-		credentialScoped:   isBillingQuota || (isUsageLimit && !modelLevelCooling),
+		credentialScoped:   credentialScoped,
 		transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests,
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit

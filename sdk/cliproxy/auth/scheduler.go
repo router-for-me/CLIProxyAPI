@@ -487,11 +487,11 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	}
 	providerState := s.providers[providerKey]
 	if providerState == nil {
-		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
+		return nil, eligibility.noCandidateError(tried, false)
 	}
 	shard := providerState.ensureModelLocked(modelKey, time.Now())
 	if shard == nil {
-		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
+		return nil, eligibility.noCandidateError(tried, false)
 	}
 	predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
 	pickPredicate := routingQuotaPredicate(predicate, strategy, time.Now(), model, ctx)
@@ -502,7 +502,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 		shard.promoteExpiredLocked(time.Now())
 		priority, ready := shard.highestReadyPriorityLocked(preferWebsocket, pickPredicate)
 		if !ready {
-			return nil, shard.unavailableErrorLocked(provider, model, predicate, routingQuotaErrorContext(ctx, strategy))
+			return nil, wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked(provider, model, predicate, routingQuotaErrorContext(ctx, strategy)), eligibility, tried, func() bool {
+				return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
+			})
 		}
 		// A pin controls selection, not the peers against which traffic is charged.
 		accountingPredicate := scheduledAuthPredicate(eligibility, model, tried, "", true)
@@ -533,7 +535,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	if picked := shard.pickReadyLocked(preferWebsocket, strategy, pickPredicate, ctx); picked != nil {
 		return picked, nil
 	}
-	return nil, shard.unavailableErrorLocked(provider, model, predicate, routingQuotaErrorContext(ctx, strategy))
+	return nil, wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked(provider, model, predicate, routingQuotaErrorContext(ctx, strategy)), eligibility, tried, func() bool {
+		return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
+	})
 }
 
 func providerPrefersWebsocketTransport(providerKey string) bool {
@@ -583,11 +587,11 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	if pinnedAuthID != "" && strategy != schedulerStrategyWeightedRoundRobin {
 		providerKey := s.authProviders[pinnedAuthID]
 		if providerKey == "" || !containsProvider(normalized, providerKey) {
-			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
+			return nil, "", eligibility.noCandidateError(tried, false)
 		}
 		providerState := s.providers[providerKey]
 		if providerState == nil {
-			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
+			return nil, "", eligibility.noCandidateError(tried, false)
 		}
 		shard := providerState.ensureModelLocked(modelKey, time.Now())
 		predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
@@ -595,7 +599,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		if picked := shard.pickReadyLocked(false, strategy, pickPredicate, ctx); picked != nil {
 			return picked, providerKey, nil
 		}
-		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate, routingQuotaErrorContext(ctx, strategy))
+		return nil, "", wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked("mixed", model, predicate, routingQuotaErrorContext(ctx, strategy)), eligibility, tried, func() bool {
+			return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
+		})
 	}
 
 	predicate := scheduledAuthPredicate(eligibility, model, tried, "", strategy == schedulerStrategyWeightedRoundRobin)
@@ -626,21 +632,25 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	if pinnedAuthID != "" {
 		providerKey := s.authProviders[pinnedAuthID]
 		if providerKey == "" || !containsProvider(normalized, providerKey) {
-			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
+			return nil, "", eligibility.noCandidateError(tried, false)
 		}
 		shard := s.providers[providerKey].ensureModelLocked(modelKey, now)
 		if shard == nil {
-			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
+			return nil, "", eligibility.noCandidateError(tried, false)
 		}
 		pinned := shard.entries[pinnedAuthID]
 		if pinned == nil || pinned.state != scheduledStateReady || !predicate(pinned) {
 			pinnedPredicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, true)
-			return nil, "", shard.unavailableErrorLocked("mixed", model, pinnedPredicate, routingQuotaErrorContext(ctx, strategy))
+			return nil, "", wrapImageGenerationNoCandidateError(shard.unavailableErrorLocked("mixed", model, pinnedPredicate, routingQuotaErrorContext(ctx, strategy)), eligibility, tried, func() bool {
+				return shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID)
+			})
 		}
 		bestPriority, hasCandidate = pinned.meta.priority, true
 	}
 	if !hasCandidate {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
+		return nil, "", wrapImageGenerationNoCandidateError(s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy)), eligibility, tried, func() bool {
+			return s.hasImageGenerationDisabledCandidateLocked(normalized, eligibility, model, tried, pinnedAuthID)
+		})
 	}
 
 	if strategy == schedulerStrategyFillFirst {
@@ -858,6 +868,63 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		}, terminalCause)
 	}
 	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+}
+
+func wrapImageGenerationNoCandidateError(err error, eligibility authSelectionEligibility, tried map[string]struct{}, hasDisabledCandidate func() bool) error {
+	if !eligibility.requireImageGeneration || len(tried) > 0 || err == nil {
+		return err
+	}
+	var authErr *Error
+	if !errors.As(err, &authErr) || authErr == nil || authErr.Code != "auth_not_found" {
+		return err
+	}
+	if eligibility.globalImageGenDisabledAll || (hasDisabledCandidate != nil && hasDisabledCandidate()) {
+		return eligibility.imageGenerationDisabledError()
+	}
+	return err
+}
+
+func (m *modelScheduler) hasImageGenerationDisabledCandidateLocked(eligibility authSelectionEligibility, model string, tried map[string]struct{}, pinnedAuthID string) bool {
+	if m == nil || !eligibility.requireImageGeneration || len(tried) > 0 {
+		return false
+	}
+	if eligibility.globalImageGenDisabledAll {
+		return true
+	}
+	for _, entry := range m.entries {
+		if entry == nil || entry.auth == nil || isAuthDisabled(entry.auth) {
+			continue
+		}
+		if pinnedAuthID != "" && entry.auth.ID != pinnedAuthID {
+			continue
+		}
+		if eligibility.disallowsForImageGeneration(entry.auth) && entry.auth.allowsModelProtocol(model, eligibility.decisions) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *authScheduler) hasImageGenerationDisabledCandidateLocked(providers []string, eligibility authSelectionEligibility, model string, tried map[string]struct{}, pinnedAuthID string) bool {
+	if s == nil || !eligibility.requireImageGeneration || len(tried) > 0 {
+		return false
+	}
+	if eligibility.globalImageGenDisabledAll {
+		return true
+	}
+	now := time.Now()
+	modelKey := canonicalModelLookupKey(model)
+	for _, providerKey := range providers {
+		providerState := s.providers[providerKey]
+		if providerState == nil {
+			continue
+		}
+		shard := providerState.ensureModelLocked(modelKey, now)
+		if shard != nil && shard.hasImageGenerationDisabledCandidateLocked(eligibility, model, tried, pinnedAuthID) {
+			return true
+		}
+	}
+	return false
 }
 
 // scheduledAuthPredicate filters request-ineligible auths before scheduler state advances.
