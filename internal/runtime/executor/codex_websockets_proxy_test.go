@@ -25,18 +25,25 @@ func TestNewProxyAwareWebsocketDialerHTTPSProxyOpensTLS(t *testing.T) {
 		}
 	}()
 
-	firstByte := make(chan byte, 1)
+	// What the proxy saw: the first byte of the connection, and its own close.
+	type proxyResult struct {
+		first    byte
+		read     bool
+		errClose error
+	}
+	result := make(chan proxyResult, 1)
 	go func() {
-		defer close(firstByte)
+		var res proxyResult
+		defer func() { result <- res }()
 		conn, errAccept := listener.Accept()
 		if errAccept != nil {
 			return
 		}
-		defer func() { _ = conn.Close() }()
 		buf := make([]byte, 1)
 		if _, errRead := io.ReadFull(conn, buf); errRead == nil {
-			firstByte <- buf[0]
+			res.first, res.read = buf[0], true
 		}
+		res.errClose = conn.Close()
 	}()
 
 	cfg := &config.Config{}
@@ -52,7 +59,11 @@ func TestNewProxyAwareWebsocketDialerHTTPSProxyOpensTLS(t *testing.T) {
 	if strings.Contains(errDial.Error(), "unknown scheme") {
 		t.Fatalf("DialContext error = %v, want the https proxy to be dialed", errDial)
 	}
-	if b, ok := <-firstByte; !ok || b != 0x16 {
-		t.Fatalf("first byte at the proxy = %#x (received %v), want 0x16 (TLS handshake)", b, ok)
+	res := <-result
+	if res.errClose != nil {
+		t.Errorf("proxy conn.Close returned error: %v", res.errClose)
+	}
+	if !res.read || res.first != 0x16 {
+		t.Fatalf("first byte at the proxy = %#x (received %v), want 0x16 (TLS handshake)", res.first, res.read)
 	}
 }
