@@ -3177,7 +3177,16 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 	}
 	if result.stateOnly {
 		if result.Error != nil {
-			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), coreusage.Failure{StatusCode: result.Error.HTTPStatus, Body: result.Error.Message, Code: result.Error.Code, Credential: &coreusage.CredentialFailure{CredentialScope: result.CredentialScope, RetryAfter: result.RetryAfter}})
+			// Older Home nodes match local rules against the original body and empty reporting code.
+			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), coreusage.Failure{
+				StatusCode: result.Error.HTTPStatus,
+				Body:       result.Error.Error(),
+				Credential: &coreusage.CredentialFailure{
+					Code:            result.Error.Code,
+					CredentialScope: result.CredentialScope,
+					RetryAfter:      result.RetryAfter,
+				},
+			})
 		}
 	} else {
 		m.hook.OnResult(ctx, result)

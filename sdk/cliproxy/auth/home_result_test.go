@@ -17,6 +17,35 @@ func (capture homeResultCapture) HandleUsage(_ context.Context, record coreusage
 	capture(record)
 }
 
+func TestHomeStateOnlyFailurePreservesLegacyReport(t *testing.T) {
+	auth := &Auth{ID: t.Name(), Index: "late-result", Provider: "antigravity", Metadata: map[string]any{"access_token": "test-token"}}
+	resultErr := &Error{Code: "tos_violation", HTTPStatus: http.StatusForbidden, Message: "account suspended"}
+	records := make(chan coreusage.Failure, 1)
+	coreusage.RegisterNamedPlugin(t.Name(), homeResultCapture(func(record coreusage.Record) {
+		if record.AuthID == auth.ID {
+			records <- record.Fail
+		}
+	}))
+	t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), homeResultCapture(func(coreusage.Record) {})) })
+
+	manager := NewManager(nil, nil, nil)
+	manager.reportHomeResult(t.Context(), Result{
+		AuthID: auth.ID, Provider: auth.Provider, Model: "model-a",
+		Error: resultErr, CredentialScope: true, stateOnly: true,
+	}, auth)
+	select {
+	case fail := <-records:
+		if fail.StatusCode != http.StatusForbidden || fail.Body != resultErr.Error() || fail.Code != "" {
+			t.Errorf("legacy failure fields changed: %+v", fail)
+		}
+		if fail.Credential == nil || fail.Credential.Code != resultErr.Code || !fail.Credential.CredentialScope {
+			t.Errorf("missing credential classification: %+v", fail.Credential)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("late credential failure was not reported")
+	}
+}
+
 func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 	ctx := t.Context()
 	manager := NewManager(nil, nil, nil)

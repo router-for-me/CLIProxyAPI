@@ -484,6 +484,12 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 	}
 
 	expiry, hasExpiry := auth.ExpirationTime()
+	if !hasExpiry {
+		expiry = time.Time{}
+	}
+	if preferred := authPreferredInterval(auth); preferred > 0 {
+		return NextTokenRefresh(now, lastRefresh, expiry, preferred, nil)
+	}
 
 	provider := strings.ToLower(auth.Provider)
 	lead := ProviderRefreshLead(provider, auth.Runtime)
@@ -492,10 +498,7 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 			lead = &d
 		}
 	}
-	if !hasExpiry {
-		expiry = time.Time{}
-	}
-	return NextTokenRefresh(now, lastRefresh, expiry, authPreferredInterval(auth), lead)
+	return NextTokenRefresh(now, lastRefresh, expiry, 0, lead)
 }
 
 type refreshHeapItem struct {
