@@ -1,6 +1,9 @@
 package util
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeClaudeToolInputSchema(t *testing.T) {
 	tests := []struct {
@@ -103,6 +106,248 @@ func TestNormalizeClaudeToolInputSchema(t *testing.T) {
 			input:    `true`,
 			expected: `{"type":"object","properties":{}}`,
 		},
+		{
+			name: "root oneOf merges shared discriminator enum values",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"action":{"type":"string","enum":["read"]},"path":{"type":"string"}},"required":["action","path"]},
+					{"type":"object","properties":{"action":{"type":"string","enum":["write"]},"content":{"type":"string"}},"required":["action","content"]}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string","enum":["read","write"]},
+					"path":{"type":"string"},
+					"content":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root anyOf deduplicates merged enum values across branches",
+			input: `{
+				"anyOf":[
+					{"type":"object","properties":{"action":{"type":"string","enum":["read","list"]},"level":{"type":"integer","enum":[1,2]}}},
+					{"type":"object","properties":{"action":{"type":"string","enum":["list","write"]},"level":{"type":"integer","enum":[2,3]}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string","enum":["read","list","write"]},
+					"level":{"type":"integer","enum":[1,2,3]}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf widens enum when later branch is unconstrained",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"mode":{"type":"string","enum":["fast"]}}},
+					{"type":"object","properties":{"mode":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"mode":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root anyOf keeps unconstrained when earlier branch omits enum",
+			input: `{
+				"anyOf":[
+					{"type":"object","properties":{"mode":{"type":"string"}}},
+					{"type":"object","properties":{"mode":{"type":"string","enum":["fast"]}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"mode":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf merges shared discriminator const values into enum",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"action":{"type":"string","const":"read"},"path":{"type":"string"}}},
+					{"type":"object","properties":{"action":{"type":"string","const":"write"},"content":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string","enum":["read","write"]},
+					"path":{"type":"string"},
+					"content":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf widens const when another branch is unconstrained",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"action":{"type":"string","const":"read"}}},
+					{"type":"object","properties":{"action":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root allOf preserves existing enum constraint",
+			input: `{
+				"allOf":[
+					{"type":"object","properties":{"mode":{"type":"string","enum":["fast"]}}},
+					{"type":"object","properties":{"mode":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"mode":{"type":"string","enum":["fast"]}
+				}
+			}`,
+		},
+		{
+			name: "root properties enum is preserved when oneOf branch omits enum",
+			input: `{
+				"type":"object",
+				"properties":{"mode":{"type":"string","enum":["fast","safe"]}},
+				"oneOf":[
+					{"type":"object","properties":{"mode":{"type":"string","enum":["fast"]},"a":{"type":"string"}}},
+					{"type":"object","properties":{"mode":{"type":"string"},"b":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"mode":{"type":"string","enum":["fast","safe"]},
+					"a":{"type":"string"},
+					"b":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root typed property applies unioned branch enums when all branches constrain it",
+			input: `{
+				"type":"object",
+				"properties":{"action":{"type":"string"}},
+				"oneOf":[
+					{"type":"object","properties":{"action":{"enum":["read"]},"path":{"type":"string"}}},
+					{"type":"object","properties":{"action":{"enum":["write"]},"content":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string","enum":["read","write"]},
+					"path":{"type":"string"},
+					"content":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root typed property stays unconstrained when a branch omits that property",
+			input: `{
+				"type":"object",
+				"properties":{"action":{"type":"string"}},
+				"oneOf":[
+					{"type":"object","properties":{"action":{"enum":["read"]},"path":{"type":"string"}}},
+					{"type":"object","properties":{"url":{"type":"string"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string"},
+					"path":{"type":"string"},
+					"url":{"type":"string"}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf intersects const and enum within same branch before unioning",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"action":{"type":"string","const":"read","enum":["read","delete"]}}},
+					{"type":"object","properties":{"action":{"type":"string","const":"write"}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"action":{"type":"string","enum":["read","write"]}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf unions differing branch types and drops branch-only restrictions",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"value":{"type":"string","minLength":4,"enum":["read"]}}},
+					{"type":"object","properties":{"value":{"type":"integer","enum":[1]}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"value":{"type":["string","integer"],"enum":["read",1]}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf unions differing branch types in reversed order",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"value":{"type":"integer","enum":[1]}}},
+					{"type":"object","properties":{"value":{"type":"string","minLength":4,"enum":["read"]}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"value":{"type":["integer","string"],"enum":[1,"read"]}
+				}
+			}`,
+		},
+		{
+			name: "root oneOf merges property with boolean true schema symmetrically (object first)",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"mode":{"type":"string","enum":["fast"]}}},
+					{"type":"object","properties":{"mode":true}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"mode":true
+				}
+			}`,
+		},
+		{
+			name: "root oneOf merges property with boolean true schema symmetrically (true first)",
+			input: `{
+				"oneOf":[
+					{"type":"object","properties":{"mode":true}},
+					{"type":"object","properties":{"mode":{"type":"string","enum":["fast"]}}}
+				]
+			}`,
+			expected: `{
+				"type":"object",
+				"properties":{
+					"mode":true
+				}
+			}`,
+		},
 	}
 
 	for _, test := range tests {
@@ -111,6 +356,22 @@ func TestNormalizeClaudeToolInputSchema(t *testing.T) {
 			compareJSON(t, test.expected, string(actual))
 		})
 	}
+
+	t.Run("root oneOf preserves distinct large integer enum values without float64 precision loss", func(t *testing.T) {
+		input := `{
+			"oneOf":[
+				{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740992]}}},
+				{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740993]}}}
+			]
+		}`
+		actual := string(NormalizeClaudeToolInputSchema([]byte(input)))
+		if !strings.Contains(actual, "9007199254740992") || !strings.Contains(actual, "9007199254740993") {
+			t.Fatalf("expected both large integer enum values to be preserved, got %s", actual)
+		}
+		if !strings.Contains(actual, `"enum":[9007199254740992,9007199254740993]`) {
+			t.Fatalf("expected exact merged enum array without precision loss, got %s", actual)
+		}
+	})
 }
 
 func TestHasUnsupportedUnicodePropertyEscape(t *testing.T) {

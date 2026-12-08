@@ -696,3 +696,111 @@ func TestGetStaticModelDefinitions_V8ReturnsAntigravityCandidatesWhenStaticCatal
 		t.Fatalf("aliased empty-static models = %+v, want [gemini-4-hydrogen-low]", aliasedBody.Models)
 	}
 }
+
+func TestGetStaticModelDefinitions_V8MergesPluginCandidatesAndPreservesStaticMetadata(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+
+	// Case 1: Plugin declares partial StaticModels AND active credential discovers extra candidates.
+	const (
+		mergedProvider = "workbuddy-merged-8939"
+		mergedClientID = "issue-8939-mgmt-merged"
+	)
+	reg.UnregisterClient(mergedClientID)
+	t.Cleanup(func() { reg.UnregisterClient(mergedClientID) })
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest(mergedProvider+"-plugin", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider: staticPluginModelProvider{
+				provider: mergedProvider,
+				models: []pluginapi.ModelInfo{
+					{ID: "wb-static", DisplayName: "WB Static Metadata"},
+				},
+			},
+		},
+	})
+	host.RegisterModels(t.Context(), reg)
+	host.RegisterExecutors(coreauth.NewManager(nil, nil, nil), reg)
+
+	if !reg.RegisterClientIfEpochCurrentWithCandidates(mergedClientID, mergedProvider, reg.ClientRegistrationEpoch(mergedClientID),
+		nil,
+		[]*registry.ModelInfo{
+			{ID: "wb-static", DisplayName: "Should Not Clobber Plugin Static"},
+			{ID: "wb-dynamic-excluded", DisplayName: "WB Dynamic Excluded"},
+		},
+		func() bool { return true },
+	) {
+		t.Fatal("RegisterClientIfEpochCurrentWithCandidates(merged) failed")
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	h.SetPluginHost(host)
+
+	invoke := func(channel string, v8 bool) (*httptest.ResponseRecorder, []registry.ModelInfo) {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		if v8 {
+			ctx.Set(ConfigV8ContextKey, true)
+		}
+		ctx.Params = gin.Params{{Key: "channel", Value: channel}}
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/"+channel, nil)
+		h.GetStaticModelDefinitions(ctx)
+		if rec.Code != http.StatusOK {
+			return rec, nil
+		}
+		var body struct {
+			Models []registry.ModelInfo `json:"models"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &body); errUnmarshal != nil {
+			t.Fatalf("unmarshal %s v8=%t: %v", channel, v8, errUnmarshal)
+		}
+		return rec, body.Models
+	}
+
+	recV8, v8Models := invoke(mergedProvider, true)
+	if recV8.Code != http.StatusOK {
+		t.Fatalf("v8 merged status=%d body=%s", recV8.Code, recV8.Body.String())
+	}
+	if len(v8Models) != 2 || v8Models[0].ID != "wb-static" || v8Models[0].DisplayName != "WB Static Metadata" || v8Models[1].ID != "wb-dynamic-excluded" {
+		t.Fatalf("v8 merged models = %+v, want [wb-static(WB Static Metadata) wb-dynamic-excluded]", v8Models)
+	}
+	recV0, v0Models := invoke(mergedProvider, false)
+	if recV0.Code != http.StatusOK {
+		t.Fatalf("v0 merged status=%d body=%s", recV0.Code, recV0.Body.String())
+	}
+	if len(v0Models) != 1 || v0Models[0].ID != "wb-static" {
+		t.Fatalf("v0 merged models = %+v, want only [wb-static]", v0Models)
+	}
+
+	// Case 2: Dynamic-only plugin (no StaticModels) with aliased/prefixed routable model and native candidates.
+	const (
+		dynProvider = "workbuddy-dyn-8939"
+		dynClientID = "issue-8939-mgmt-dyn"
+	)
+	reg.UnregisterClient(dynClientID)
+	t.Cleanup(func() { reg.UnregisterClient(dynClientID) })
+	if !reg.RegisterClientIfEpochCurrentWithCandidates(dynClientID, dynProvider, reg.ClientRegistrationEpoch(dynClientID),
+		[]*registry.ModelInfo{{ID: "corp/wb-alias"}},
+		[]*registry.ModelInfo{{ID: "wb-excluded"}, {ID: "wb-native"}},
+		func() bool { return true },
+	) {
+		t.Fatal("RegisterClientIfEpochCurrentWithCandidates(dyn) failed")
+	}
+
+	recDynV8, dynV8Models := invoke(dynProvider, true)
+	if recDynV8.Code != http.StatusOK {
+		t.Fatalf("v8 dyn status=%d body=%s", recDynV8.Code, recDynV8.Body.String())
+	}
+	if len(dynV8Models) != 2 || dynV8Models[0].ID != "wb-excluded" || dynV8Models[1].ID != "wb-native" {
+		t.Fatalf("v8 dyn models = %+v, want [wb-excluded wb-native]", dynV8Models)
+	}
+	recDynV0, dynV0Models := invoke(dynProvider, false)
+	if recDynV0.Code != http.StatusOK {
+		t.Fatalf("v0 dyn status=%d body=%s", recDynV0.Code, recDynV0.Body.String())
+	}
+	if len(dynV0Models) != 1 || dynV0Models[0].ID != "corp/wb-alias" {
+		t.Fatalf("v0 dyn models = %+v, want legacy fallback [corp/wb-alias]", dynV0Models)
+	}
+}

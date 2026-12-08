@@ -779,3 +779,765 @@ func TestAntigravityCreditsFallbackDoesNotSendAcrossAccounts(t *testing.T) {
 		})
 	}
 }
+
+func TestIssue8943_AntigravityThoughtSignatureMidRequest429FailoverScrubsForeignSignature(t *testing.T) {
+	sigA := signaturetest.AntigravityCAQSWithChannel(31)
+	const sentinel = "skip_thought_signature_validator"
+
+	const quotaBody = `{"error":{"code":429,"message":"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h26m5s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"8765s"}]}}`
+
+	type familyCase struct {
+		name         string
+		model        string
+		turn2Payload []byte
+		verifyBodyB  func(t *testing.T, bodyB string)
+	}
+
+	families := []familyCase{
+		{
+			name:  "gemini_function_call",
+			model: "gemini-4-neon-xhigh",
+			turn2Payload: []byte(`{"request":{"contents":[
+				{"role":"user","parts":[{"text":"turn 1 alpha"}]},
+				{"role":"model","parts":[
+					{"text":"gemini thought A","thought":true,"thoughtSignature":"` + sigA + `"},
+					{"functionCall":{"name":"get_weather","args":{"city":"Tokyo"}},"thoughtSignature":"` + sigA + `"}
+				]},
+				{"role":"user","parts":[{"functionResponse":{"name":"get_weather","response":{"temp":"22C"}}}]}
+			]}}`),
+			verifyBodyB: func(t *testing.T, bodyB string) {
+				t.Helper()
+				if strings.Contains(bodyB, sigA) {
+					t.Fatalf("Account B received foreign Gemini signature %q: %s", sigA, bodyB)
+				}
+				if !strings.Contains(bodyB, sentinel) {
+					t.Fatalf("Account B did not replace foreign Gemini functionCall signature with %q: %s", sentinel, bodyB)
+				}
+			},
+		},
+		{
+			name:  "claude_thinking_block",
+			model: "claude-sonnet-5-5-high",
+			turn2Payload: []byte(`{"request":{"contents":[
+				{"role":"user","parts":[{"text":"turn 1 alpha"}]},
+				{"role":"model","parts":[
+					{"text":"claude thought A","thought":true,"thoughtSignature":"` + sigA + `"},
+					{"text":"answer from A"}
+				]},
+				{"role":"user","parts":[{"text":"turn 2 beta"}]}
+			]}}`),
+			verifyBodyB: func(t *testing.T, bodyB string) {
+				t.Helper()
+				if strings.Contains(bodyB, sigA) || strings.Contains(bodyB, "claude thought A") {
+					t.Fatalf("Account B received foreign Claude thinking block: %s", bodyB)
+				}
+				if strings.Contains(bodyB, sentinel) {
+					t.Fatalf("Account B must never inject Gemini bypass sentinel for Claude models: %s", bodyB)
+				}
+			},
+		},
+	}
+
+	for _, fam := range families {
+		for _, streamMode := range []bool{false, true} {
+			modeName := "non_stream"
+			if streamMode {
+				modeName = "stream"
+			}
+			t.Run(fam.name+"_"+modeName, func(t *testing.T) {
+				cache.ClearAntigravityCredentialSignatures()
+				t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+				var aFail429 atomic.Bool
+				var aCalls, bCalls atomic.Int32
+				srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					aCalls.Add(1)
+					if aFail429.Load() {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(quotaBody))
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"turn 1 ok"}]},"finishReason":"STOP"}]}}` + "\n\n"))
+				}))
+				defer srvA.Close()
+
+				var muB sync.Mutex
+				var bodiesB [][]byte
+				srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					bCalls.Add(1)
+					body, errRead := io.ReadAll(r.Body)
+					if errRead != nil {
+						t.Errorf("read body B: %v", errRead)
+						return
+					}
+					muB.Lock()
+					bodiesB = append(bodiesB, body)
+					muB.Unlock()
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"failover ok"}]},"finishReason":"STOP"}]}}` + "\n\n"))
+				}))
+				defer srvB.Close()
+
+				cfg := &config.Config{
+					RequestRetry:     3,
+					MaxRetryInterval: 30,
+				}
+				selector := cliproxyauth.NewSessionAffinitySelector(&cliproxyauth.FillFirstSelector{})
+				t.Cleanup(selector.Stop)
+				mgr := cliproxyauth.NewManager(nil, selector, nil)
+				mgr.SetRetryConfig(3, 30*time.Second, 0)
+				mgr.SetConfig(cfg)
+				mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
+
+				idSuffix := fam.name + "-" + modeName
+				authA := newRegisteredAntigravityAuth(srvA.URL, "auth-8943-a-"+idSuffix, "proj-8943-a", "rt-8943-a")
+				authB := newRegisteredAntigravityAuth(srvB.URL, "auth-8943-b-"+idSuffix, "proj-8943-b", "rt-8943-b")
+				registeredA, errRegA := mgr.Register(t.Context(), authA)
+				if errRegA != nil {
+					t.Fatalf("register authA: %v", errRegA)
+				}
+				if _, errRegB := mgr.Register(t.Context(), authB); errRegB != nil {
+					t.Fatalf("register authB: %v", errRegB)
+				}
+				registerAntigravityTestModels(t, authA.ID, fam.model)
+				registerAntigravityTestModels(t, authB.ID, fam.model)
+				cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(registeredA), sigA)
+
+				// Turn 1 establishes LCP session binding on Account A.
+				callerScope := "caller-8943-" + idSuffix
+				turn1Payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"turn 1 alpha"}]}]}}`)
+				if _, err1 := mgr.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+					Model:   fam.model,
+					Payload: turn1Payload,
+				}, cliproxyexecutor.Options{
+					SourceFormat:    sdktranslator.FormatAntigravity,
+					ResponseFormat:  sdktranslator.FormatAntigravity,
+					OriginalRequest: turn1Payload,
+					Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope},
+				}); err1 != nil {
+					t.Fatalf("Turn 1 Execute() error = %v", err1)
+				}
+				if aCalls.Load() != 1 || bCalls.Load() != 0 {
+					t.Fatalf("after Turn 1: aCalls=%d bCalls=%d, want 1 and 0", aCalls.Load(), bCalls.Load())
+				}
+
+				// Account A now hits 429 QUOTA_EXHAUSTED with a 2h26m5s retry delay on Turn 2.
+				aFail429.Store(true)
+
+				req2 := cliproxyexecutor.Request{
+					Model:   fam.model,
+					Payload: fam.turn2Payload,
+				}
+				opts2 := cliproxyexecutor.Options{
+					SourceFormat:    sdktranslator.FormatAntigravity,
+					ResponseFormat:  sdktranslator.FormatAntigravity,
+					Stream:          streamMode,
+					OriginalRequest: fam.turn2Payload,
+					Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope},
+				}
+				var err2 error
+				if !streamMode {
+					_, err2 = mgr.Execute(t.Context(), []string{"antigravity"}, req2, opts2)
+				} else {
+					res, errStream := mgr.ExecuteStream(t.Context(), []string{"antigravity"}, req2, opts2)
+					if errStream != nil {
+						err2 = errStream
+					} else {
+						for chunk := range res.Chunks {
+							if chunk.Err != nil {
+								err2 = chunk.Err
+							}
+						}
+					}
+				}
+				if err2 != nil {
+					t.Fatalf("Turn 2 error = %v, want mid-request failover success on Account B", err2)
+				}
+				if aCalls.Load() != 2 || bCalls.Load() != 1 {
+					t.Fatalf("after Turn 2: aCalls=%d bCalls=%d, want 2 and 1", aCalls.Load(), bCalls.Load())
+				}
+
+				muB.Lock()
+				defer muB.Unlock()
+				if len(bodiesB) != 1 {
+					t.Fatalf("Account B recorded %d bodies, want 1", len(bodiesB))
+				}
+				fam.verifyBodyB(t, string(bodiesB[0]))
+			})
+		}
+	}
+}
+
+type issue8943RoundTripperProvider struct {
+	rt http.RoundTripper
+}
+
+func (p issue8943RoundTripperProvider) RoundTripperFor(*cliproxyauth.Auth) http.RoundTripper {
+	return p.rt
+}
+
+func TestIssue8943_FullConfigWeightedRoundRobinForkAliasAndAICodeWireProof(t *testing.T) {
+	sigA := signaturetest.AntigravityCAQSWithChannel(33)
+	const sentinel = "skip_thought_signature_validator"
+	const aliasModel = "gemini-4-neon"
+	const targetModel = "gemini-4-neon-xhigh"
+	const quotaBody = `{"error":{"code":429,"message":"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h26m5s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"8765s"}]}}`
+
+	t.Run("weighted_round_robin_fork_alias_gemini_native_v1internal_wire_proof", func(t *testing.T) {
+		cache.ClearAntigravityCredentialSignatures()
+		t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+		var mu sync.Mutex
+		var failAuthID string
+		var turnOrder []string
+		bodiesByAuth := make(map[string][][]byte)
+
+		makeServer := func(authID string) *httptest.Server {
+			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Errorf("read body for %s: %v", authID, errRead)
+					return
+				}
+				mu.Lock()
+				turnOrder = append(turnOrder, authID)
+				bodiesByAuth[authID] = append(bodiesByAuth[authID], body)
+				shouldFail := failAuthID == authID
+				mu.Unlock()
+
+				if shouldFail {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(quotaBody))
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}` + "\n\n"))
+			}))
+		}
+
+		idA := "auth-8943-wrr-a"
+		idB := "auth-8943-wrr-b"
+		srvA := makeServer(idA)
+		defer srvA.Close()
+		srvB := makeServer(idB)
+		defer srvB.Close()
+
+		cfg := &config.Config{
+			RequestRetry:     3,
+			MaxRetryInterval: 30,
+		}
+		selector := cliproxyauth.NewSessionAffinitySelector(&cliproxyauth.WeightedRoundRobinSelector{})
+		t.Cleanup(selector.Stop)
+		mgr := cliproxyauth.NewManager(nil, selector, nil)
+		mgr.SetRetryConfig(3, 30*time.Second, 0)
+		mgr.SetConfig(cfg)
+		mgr.SetOAuthModelAlias(map[string][]config.OAuthModelAlias{
+			"antigravity": {{Name: targetModel, Alias: aliasModel, Fork: true}},
+		})
+		mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
+
+		authA := newRegisteredAntigravityAuth(srvA.URL, idA, "proj-8943-wrr-a", "rt-8943-wrr-a")
+		authB := newRegisteredAntigravityAuth(srvB.URL, idB, "proj-8943-wrr-b", "rt-8943-wrr-b")
+		regA, errRegA := mgr.Register(t.Context(), authA)
+		if errRegA != nil {
+			t.Fatalf("register authA: %v", errRegA)
+		}
+		regB, errRegB := mgr.Register(t.Context(), authB)
+		if errRegB != nil {
+			t.Fatalf("register authB: %v", errRegB)
+		}
+		registerAntigravityTestModels(t, authA.ID, targetModel, aliasModel)
+		registerAntigravityTestModels(t, authB.ID, targetModel, aliasModel)
+
+		// Turn 1 (Gemini-native input) establishes LCP binding on one credential.
+		// Under WeightedRoundRobinSelector with equal weights, an unbound Turn 2 would
+		// rotate to the other credential; hitting Turn 1's credential first on Turn 2
+		// independently proves the LCP binding hit.
+		callerScope := "caller-8943-wrr-fork"
+		turn1Gemini := []byte(`{"contents":[{"role":"user","parts":[{"text":"turn 1 wrr alpha"}]}]}`)
+		if _, err1 := mgr.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+			Model:   aliasModel,
+			Payload: turn1Gemini,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			ResponseFormat:  sdktranslator.FormatGemini,
+			OriginalRequest: turn1Gemini,
+			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope},
+		}); err1 != nil {
+			t.Fatalf("Turn 1 Execute() error = %v", err1)
+		}
+
+		mu.Lock()
+		if len(turnOrder) != 1 {
+			mu.Unlock()
+			t.Fatalf("Turn 1 calls = %v, want 1", turnOrder)
+		}
+		boundID := turnOrder[0]
+		siblingID := idB
+		boundAuth := regA
+		if boundID == idB {
+			siblingID = idA
+			boundAuth = regB
+		}
+		turnOrder = nil
+		failAuthID = boundID
+		mu.Unlock()
+
+		cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(boundAuth), sigA)
+
+		// Turn 2 (Gemini-native streaming) carries boundAuth's thoughtSignature.
+		turn2Gemini := []byte(`{"contents":[
+			{"role":"user","parts":[{"text":"turn 1 wrr alpha"}]},
+			{"role":"model","parts":[
+				{"text":"gemini thought","thought":true,"thoughtSignature":"` + sigA + `"},
+				{"functionCall":{"name":"read_file","args":{"path":"README.md"}},"thoughtSignature":"` + sigA + `"}
+			]},
+			{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"content":"ok"}}}]}
+		]}`)
+		res, errStream := mgr.ExecuteStream(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+			Model:   aliasModel,
+			Payload: turn2Gemini,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			ResponseFormat:  sdktranslator.FormatGemini,
+			Stream:          true,
+			OriginalRequest: turn2Gemini,
+			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: callerScope},
+		})
+		if errStream != nil {
+			t.Fatalf("Turn 2 ExecuteStream() error = %v, want failover success", errStream)
+		}
+		for chunk := range res.Chunks {
+			if chunk.Err != nil {
+				t.Fatalf("Turn 2 stream chunk error = %v", chunk.Err)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(turnOrder) != 2 || turnOrder[0] != boundID || turnOrder[1] != siblingID {
+			t.Fatalf("Turn 2 order = %v, want [%s, %s] (must hit bound auth first, then fail over to sibling)", turnOrder, boundID, siblingID)
+		}
+		siblingBodies := bodiesByAuth[siblingID]
+		if len(siblingBodies) != 1 {
+			t.Fatalf("sibling %s recorded %d bodies, want 1", siblingID, len(siblingBodies))
+		}
+		wireB := string(siblingBodies[0])
+		if strings.Contains(wireB, sigA) {
+			t.Fatalf("sibling %s v1internal wire body leaked foreign signature %q: %s", siblingID, sigA, wireB)
+		}
+		if !strings.Contains(wireB, sentinel) {
+			t.Fatalf("sibling %s v1internal wire body missing Gemini bypass sentinel %q: %s", siblingID, sentinel, wireB)
+		}
+	})
+
+	t.Run("aicode_transport_scrubs_contents_signature_and_blocks_raw_aicode_signature", func(t *testing.T) {
+		resetAntigravityAICodeCaches()
+		t.Cleanup(resetAntigravityAICodeCaches)
+		cache.ClearAntigravityCredentialSignatures()
+		t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+		t.Setenv("USE_AICODE", "")
+
+		var mu sync.Mutex
+		var aicodeBodiesB [][]byte
+		var aCalls, bCalls atomic.Int32
+
+		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body, errRead := io.ReadAll(req.Body)
+			if errRead != nil {
+				return nil, errRead
+			}
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				bodyStr := string(body)
+				tok := "aicode-tok-a"
+				if strings.Contains(bodyStr, "rt-aicode-8943-b") {
+					tok = "aicode-tok-b"
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"` + tok + `","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://aicode.googleapis.com/v1alpha:streamGenerateContent?alt=sse":
+				authHdr := req.Header.Get("Authorization")
+				if strings.Contains(authHdr, "aicode-tok-a") {
+					aCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(quotaBody)),
+					}, nil
+				}
+				bCalls.Add(1)
+				mu.Lock()
+				aicodeBodiesB = append(aicodeBodiesB, body)
+				mu.Unlock()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"aicode failover ok"}]},"finishReason":"STOP"}]}` + "\n\n")),
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected URL: %s", req.URL.String())
+			}
+		})
+
+		cfg := &config.Config{
+			RequestRetry:     3,
+			MaxRetryInterval: 30,
+			Antigravity: config.AntigravityConfig{
+				AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha,
+			},
+		}
+		exec := NewAntigravityExecutor(cfg)
+		mgr := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		mgr.SetRetryConfig(3, 30*time.Second, 0)
+		mgr.SetConfig(cfg)
+		mgr.SetRoundTripperProvider(issue8943RoundTripperProvider{rt: rt})
+		mgr.RegisterExecutor(exec)
+
+		makeAICodeAuth := func(id, rtToken string) *cliproxyauth.Auth {
+			return &cliproxyauth.Auth{
+				ID:                id,
+				Provider:          "antigravity",
+				Status:            cliproxyauth.StatusActive,
+				RegistrationEpoch: 1,
+				Metadata: map[string]any{
+					"access_token":  "broad-" + id,
+					"refresh_token": rtToken,
+					"project_id":    "proj-" + id,
+					"paid_tier":     "g1-pro-tier",
+					"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+				},
+			}
+		}
+		regA, errA := mgr.Register(t.Context(), makeAICodeAuth("auth-aicode-8943-a", "rt-aicode-8943-a"))
+		if errA != nil {
+			t.Fatalf("register aicode authA: %v", errA)
+		}
+		if _, errB := mgr.Register(t.Context(), makeAICodeAuth("auth-aicode-8943-b", "rt-aicode-8943-b")); errB != nil {
+			t.Fatalf("register aicode authB: %v", errB)
+		}
+		registerAntigravityTestModels(t, regA.ID, targetModel)
+		registerAntigravityTestModels(t, "auth-aicode-8943-b", targetModel)
+		cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(regA), sigA)
+
+		// 1. Standard contents thoughtSignature fails over over AICode and scrubs sigA from the actual wire body.
+		contentsSigned := []byte(`{"request":{"contents":[
+			{"role":"user","parts":[{"text":"turn 1"}]},
+			{"role":"model","parts":[{"functionCall":{"name":"ls","args":{}},"thoughtSignature":"` + sigA + `"}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"ls","response":{"ok":true}}}]}
+		]}}`)
+		res, errStream := mgr.ExecuteStream(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+			Model:   targetModel,
+			Payload: contentsSigned,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatAntigravity,
+			ResponseFormat:  sdktranslator.FormatAntigravity,
+			Stream:          true,
+			OriginalRequest: contentsSigned,
+		})
+		if errStream != nil {
+			t.Fatalf("AICode contents thoughtSignature ExecuteStream() error = %v", errStream)
+		}
+		for chunk := range res.Chunks {
+			if chunk.Err != nil {
+				t.Fatalf("AICode stream chunk error = %v", chunk.Err)
+			}
+		}
+		if aCalls.Load() != 1 || bCalls.Load() != 1 {
+			t.Fatalf("AICode calls = (A=%d B=%d), want (1, 1)", aCalls.Load(), bCalls.Load())
+		}
+		mu.Lock()
+		if len(aicodeBodiesB) != 1 {
+			mu.Unlock()
+			t.Fatalf("AICode B recorded %d bodies, want 1", len(aicodeBodiesB))
+		}
+		wireAICodeB := string(aicodeBodiesB[0])
+		mu.Unlock()
+		if strings.Contains(wireAICodeB, sigA) {
+			t.Fatalf("AICode wire body on Account B leaked foreign signature %q: %s", sigA, wireAICodeB)
+		}
+		if !strings.Contains(wireAICodeB, sentinel) {
+			t.Fatalf("AICode wire body on Account B missing Gemini bypass sentinel %q: %s", sentinel, wireAICodeB)
+		}
+
+		// 2. Unscrubbed raw aicode.thoughtSignature remains bound and must NEVER fail over onto Account B.
+		// Reset Account A's cooldown so A runs Attempt 1 again on a fresh manager.
+		aCalls2 := atomic.Int32{}
+		bCalls2 := atomic.Int32{}
+		rt2 := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body, errRead := io.ReadAll(req.Body)
+			if errRead != nil {
+				return nil, errRead
+			}
+			switch req.URL.String() {
+			case "https://oauth2.googleapis.com/token":
+				tok := "aicode-tok-2a"
+				if strings.Contains(string(body), "rt-aicode-8943-2b") {
+					tok = "aicode-tok-2b"
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"` + tok + `","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+				}, nil
+			case "https://aicode.googleapis.com/v1alpha:streamGenerateContent?alt=sse":
+				if strings.Contains(req.Header.Get("Authorization"), "aicode-tok-2a") {
+					aCalls2.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(quotaBody)),
+					}, nil
+				}
+				bCalls2.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"should not happen"}]},"finishReason":"STOP"}]}` + "\n\n")),
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected URL: %s", req.URL.String())
+			}
+		})
+		mgr2 := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+		mgr2.SetRetryConfig(3, 30*time.Second, 0)
+		mgr2.SetConfig(cfg)
+		mgr2.SetRoundTripperProvider(issue8943RoundTripperProvider{rt: rt2})
+		mgr2.RegisterExecutor(NewAntigravityExecutor(cfg))
+		if _, errReg := mgr2.Register(t.Context(), makeAICodeAuth("auth-aicode-8943-2a", "rt-aicode-8943-2a")); errReg != nil {
+			t.Fatalf("register 2a: %v", errReg)
+		}
+		if _, errReg := mgr2.Register(t.Context(), makeAICodeAuth("auth-aicode-8943-2b", "rt-aicode-8943-2b")); errReg != nil {
+			t.Fatalf("register 2b: %v", errReg)
+		}
+		registerAntigravityTestModels(t, "auth-aicode-8943-2a", targetModel)
+		registerAntigravityTestModels(t, "auth-aicode-8943-2b", targetModel)
+
+		rawAICodeSig := []byte(`{"aicode":{"experience":"antigravity","thoughtSignature":"` + sigA + `"},"request":{"contents":[{"role":"user","parts":[{"text":"turn 1"}]}]}}`)
+		_, errBound := mgr2.ExecuteStream(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+			Model:   targetModel,
+			Payload: rawAICodeSig,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatAntigravity,
+			ResponseFormat:  sdktranslator.FormatAntigravity,
+			Stream:          true,
+			OriginalRequest: rawAICodeSig,
+		})
+		var sc interface{ StatusCode() int }
+		if !errors.As(errBound, &sc) || sc.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("raw aicode.thoughtSignature error = %v, want HTTP 429", errBound)
+		}
+		if aCalls2.Load() != 1 || bCalls2.Load() != 0 {
+			t.Fatalf("raw aicode.thoughtSignature calls = (A=%d B=%d), want (1, 0)", aCalls2.Load(), bCalls2.Load())
+		}
+	})
+}
+
+func TestIssue8943_SignedCreditsFallbackExcludesPreBusinessTokenFailureAndUnselectedSibling(t *testing.T) {
+	const model = "claude-sonnet-5-5-high"
+	sigA := signaturetest.AntigravityCAQSWithChannel(29)
+	quotaBody := `{"error":{"code":429,"message":"Individual quota reached. Resets in 2h26m5s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"quotaResetDelay":"2h26m5s"}}]}}`
+	creditsExhaustedBody := `{"error":{"code":429,"message":"Insufficient credits","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE","domain":"cloudcode-pa.googleapis.com"}]}}`
+	successSSE := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"credits-ok-on-a"}]},"finishReason":"STOP"}]}}` + "\n\n"
+
+	for _, tc := range []struct {
+		name               string
+		failCreditsOnAuthA bool
+	}{
+		{name: "credits_succeeds_only_on_executed_account", failCreditsOnAuthA: false},
+		// Even when Account A's paid credits call also fails (forcing the credits loop to
+		// iterate through every remaining candidate) AND Accounts B/C sort alphabetically
+		// ahead of Account A, neither B nor C may ever receive a paid credits attempt.
+		{name: "credits_exhaustion_on_executed_account_never_spills_to_b_or_c", failCreditsOnAuthA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				businessTokens []string
+				creditsTokens  []string
+				oauthRefreshB  atomic.Int32
+			)
+			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				body, errRead := io.ReadAll(req.Body)
+				if errRead != nil {
+					return nil, errRead
+				}
+				if req.URL.String() == "https://oauth2.googleapis.com/token" {
+					// Account B fails during pre-business token acquisition with a 429 body that
+					// matches QUOTA_EXHAUSTED before ever reaching the business upstream endpoint.
+					if strings.Contains(string(body), "rt-f4-b-"+tc.name) {
+						oauthRefreshB.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(quotaBody)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"refreshed-tok","expires_in":3600}`)),
+					}, nil
+				}
+				authHeader := req.Header.Get("Authorization")
+				isCredits := strings.Contains(string(body), "enabledCreditTypes")
+				mu.Lock()
+				if isCredits {
+					creditsTokens = append(creditsTokens, authHeader)
+				} else {
+					businessTokens = append(businessTokens, authHeader)
+				}
+				mu.Unlock()
+				if isCredits {
+					if strings.Contains(authHeader, "tok-f4-a") {
+						if tc.failCreditsOnAuthA {
+							return &http.Response{
+								StatusCode: http.StatusTooManyRequests,
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(creditsExhaustedBody)),
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+							Body:       io.NopCloser(strings.NewReader(successSSE)),
+						}, nil
+					}
+					return nil, fmt.Errorf("unexpected paid credits attempt for %s", authHeader)
+				}
+				if strings.Contains(authHeader, "tok-f4-a") {
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(quotaBody)),
+					}, nil
+				}
+				return nil, fmt.Errorf("unexpected non-credits business attempt for %s", authHeader)
+			})
+
+			cfg := &config.Config{
+				RequestRetry:        3,
+				MaxRetryInterval:    30,
+				MaxRetryCredentials: 0,
+				QuotaExceeded:       config.QuotaExceeded{AntigravityCredits: true},
+			}
+			mgr := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+			mgr.SetRetryConfig(3, 30*time.Second, 0)
+			mgr.SetConfig(cfg)
+			mgr.SetRoundTripperProvider(issue8943RoundTripperProvider{rt: rt})
+			mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
+
+			futureExp := time.Now().Add(time.Hour).Format(time.RFC3339)
+			// Expiring within the proactive refresh skew window: selectable by the scheduler,
+			// yet forces AntigravityExecutor.ensureAccessToken to refresh before business send.
+			soonExp := time.Now().Add(2 * time.Minute).Format(time.RFC3339)
+			makeAuth := func(id, tok, rtTok, exp, priority string) *cliproxyauth.Auth {
+				return &cliproxyauth.Auth{
+					ID:         id,
+					Provider:   "antigravity",
+					Status:     cliproxyauth.StatusActive,
+					Attributes: map[string]string{"priority": priority},
+					Metadata: map[string]any{
+						"access_token":  tok,
+						"refresh_token": rtTok,
+						"expired":       exp,
+						"project_id":    "proj-" + id,
+						"email":         id + "@example.com",
+					},
+				}
+			}
+			// Deliberately name B ("ag-f4-a-tokenfail") and C ("ag-f4-b-unselected") so they
+			// sort alphabetically BEFORE A ("ag-f4-z-executed") in credits candidate ordering.
+			idA := "ag-f4-z-executed-" + tc.name
+			idB := "ag-f4-a-tokenfail-" + tc.name
+			idC := "ag-f4-b-unselected-" + tc.name
+			authA := makeAuth(idA, "tok-f4-a", "rt-f4-a-"+tc.name, futureExp, "30")
+			authB := makeAuth(idB, "tok-f4-b-expired", "rt-f4-b-"+tc.name, soonExp, "20")
+			authC := makeAuth(idC, "tok-f4-c", "rt-f4-c-"+tc.name, futureExp, "10")
+			// Put Account C in quota cooldown so it is never selected during ordinary failover,
+			// yet would be eligible for credits fallback if signed-request isolation regressed.
+			authC.ModelStates = map[string]*cliproxyauth.ModelState{
+				model: {
+					Status:         cliproxyauth.StatusActive,
+					Unavailable:    true,
+					NextRetryAfter: time.Now().Add(10 * time.Minute),
+					Quota: cliproxyauth.QuotaState{
+						Exceeded:      true,
+						NextRecoverAt: time.Now().Add(10 * time.Minute),
+					},
+				},
+			}
+			for _, spec := range []struct {
+				auth   *cliproxyauth.Auth
+				amount float64
+			}{
+				{authA, 100},
+				{authB, 500},
+				{authC, 500},
+			} {
+				registered, errReg := mgr.Register(t.Context(), spec.auth)
+				if errReg != nil {
+					t.Fatalf("register %s: %v", spec.auth.ID, errReg)
+				}
+				registerAntigravityTestModels(t, spec.auth.ID, model)
+				cliproxyauth.SetAntigravityCreditsHintForAuth(registered, cliproxyauth.AntigravityCreditsHint{
+					Known:           true,
+					Available:       true,
+					CreditAmount:    spec.amount,
+					MinCreditAmount: 1,
+					UpdatedAt:       time.Now(),
+				})
+				id := spec.auth.ID
+				t.Cleanup(func() {
+					cliproxyauth.EvictAntigravityCreditsHint(id)
+				})
+				if id == idA {
+					cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(registered), sigA)
+				}
+			}
+
+			signedPayload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"thought":true,"text":"thinking","thoughtSignature":"` + sigA + `"},{"text":"prior answer"}]},{"role":"user","parts":[{"text":"continue"}]}]}}`)
+			resp, errExec := mgr.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+				Model:   model,
+				Payload: signedPayload,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatAntigravity,
+				ResponseFormat:  sdktranslator.FormatAntigravity,
+				OriginalRequest: signedPayload,
+			})
+			if tc.failCreditsOnAuthA {
+				var sc interface{ StatusCode() int }
+				if !errors.As(errExec, &sc) || sc.StatusCode() != http.StatusTooManyRequests {
+					t.Fatalf("Execute() error = %v, want HTTP 429 after Account A credits exhaustion", errExec)
+				}
+			} else {
+				if errExec != nil {
+					t.Fatalf("Execute() error = %v, want credits fallback success on Account A", errExec)
+				}
+				if !strings.Contains(string(resp.Payload), "credits-ok-on-a") {
+					t.Fatalf("Execute() payload = %s, want credits-ok-on-a", string(resp.Payload))
+				}
+			}
+			// Exactly 1 OAuth refresh for Account B (during the ordinary failover loop):
+			// if Account B had been admitted into the credits candidate list, the unlimited
+			// credits loop would have attempted B a second time (oauthRefreshB >= 2).
+			if got := oauthRefreshB.Load(); got != 1 {
+				t.Fatalf("oauthRefreshB = %d, want exactly 1 (Account B must not be retried during paid credits fallback)", got)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(businessTokens) != 1 || businessTokens[0] != "Bearer tok-f4-a" {
+				t.Fatalf("businessTokens = %v, want [Bearer tok-f4-a] (B failed before business send, C was unselected)", businessTokens)
+			}
+			if len(creditsTokens) != 1 || creditsTokens[0] != "Bearer tok-f4-a" {
+				t.Fatalf("creditsTokens = %v, want [Bearer tok-f4-a] (neither B nor C may receive paid credits fallback)", creditsTokens)
+			}
+		})
+	}
+}
