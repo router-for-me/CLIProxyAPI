@@ -3409,8 +3409,3 @@ func setDevinStringWithoutHTMLEscapeDoc(doc *ojson.Doc, path, value string) erro
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *DevinExecutor) SupportsApplyPatch() bool { return e != nil }
-
-// DevinReportedFailure classifies a status/body report from a legacy CPA node.
-func DevinReportedFailure(status int, body []byte, observed time.Time) error {
-	return devinQuotaScopedStatusError(statusErr{code: status, msg: string(body)}, nil, observed)
-}

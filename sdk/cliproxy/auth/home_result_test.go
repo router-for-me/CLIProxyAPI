@@ -17,7 +17,7 @@ func (capture homeResultCapture) HandleUsage(_ context.Context, record coreusage
 	capture(record)
 }
 
-func TestHomeStateOnlyFailurePreservesLegacyReport(t *testing.T) {
+func TestHomeStateOnlyFailurePublishesCredentialClassification(t *testing.T) {
 	auth := &Auth{ID: t.Name(), Index: "late-result", Provider: "antigravity", Metadata: map[string]any{"access_token": "test-token"}}
 	resultErr := &Error{Code: "tos_violation", HTTPStatus: http.StatusForbidden, Message: "account suspended"}
 	records := make(chan coreusage.Failure, 1)
@@ -35,11 +35,8 @@ func TestHomeStateOnlyFailurePreservesLegacyReport(t *testing.T) {
 	}, auth)
 	select {
 	case fail := <-records:
-		if fail.StatusCode != http.StatusForbidden || fail.Body != resultErr.Error() || fail.Code != "" {
-			t.Errorf("legacy failure fields changed: %+v", fail)
-		}
-		if fail.Credential == nil || fail.Credential.Code != resultErr.Code || !fail.Credential.CredentialScope {
-			t.Errorf("missing credential classification: %+v", fail.Credential)
+		if fail.StatusCode != http.StatusForbidden || fail.Body != resultErr.Message || fail.Code != resultErr.Code || !fail.CredentialScope || !fail.StateOnly {
+			t.Errorf("incorrect state-only credential report: %+v", fail)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("late credential failure was not reported")
@@ -62,7 +59,7 @@ func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 		prepareFn: func(ctx context.Context, auth *Auth) (*Auth, error) {
 			close(started)
 			<-release
-			ReportHomeAuthPreparationFailure(ctx, auth, http.StatusTooManyRequests, []byte(body))
+			ReportHomeAuthPreparationFailure(ctx, auth, coreusage.Failure{StatusCode: http.StatusTooManyRequests, Body: body, CredentialScope: true})
 			return nil, prepareErr
 		},
 	}
@@ -104,7 +101,7 @@ func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 		t.Fatalf("preparation calls = %d, want 1", calls)
 	}
 
-	ReportHomeAuthPreparationFailure(ctx, snapshot, http.StatusTooManyRequests, []byte(body))
+	ReportHomeAuthPreparationFailure(ctx, snapshot, coreusage.Failure{StatusCode: http.StatusTooManyRequests, Body: body})
 	coreusage.PublishRecord(ctx, coreusage.Record{Provider: barrier})
 	select {
 	case <-arrived:
@@ -114,7 +111,7 @@ func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("usage records = %d, want 1 from the shared Home preparation and none outside it", len(records))
 	}
-	if record := records[0]; !record.Failed || record.Model != model || record.Fail.StatusCode != http.StatusTooManyRequests || record.Fail.Body != body {
+	if record := records[0]; !record.Failed || record.Model != model || record.Fail.StatusCode != http.StatusTooManyRequests || record.Fail.Body != body || !record.Fail.CredentialScope {
 		t.Errorf("incorrect Home preparation failure record: %+v", record)
 	}
 }

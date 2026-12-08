@@ -263,22 +263,22 @@ type queuedUsageDetail struct {
 }
 
 type requestDetail struct {
-	Timestamp        time.Time   `json:"timestamp"`
-	LatencyMs        int64       `json:"latency_ms"`
-	TTFTMs           int64       `json:"ttft_ms"`
-	Source           string      `json:"source"`
-	AuthIndex        string      `json:"auth_index"`
-	AccessTokenHash  string      `json:"access_token_sha256,omitempty"`
-	ClientIP         string      `json:"client_ip"`
-	ResolvedClientIP string      `json:"resolved_client_ip"`
-	XForwardedFor    string      `json:"x_forwarded_for"`
-	UserAgent        string      `json:"user_agent"`
-	Tokens           tokenStats  `json:"tokens"`
-	Failed           bool        `json:"failed"`
-	Generate         bool        `json:"generate"`
-	Stream           bool        `json:"stream"`
-	Fail             failDetail  `json:"fail"`
-	ResponseHeaders  http.Header `json:"response_headers,omitempty"`
+	Timestamp        time.Time         `json:"timestamp"`
+	LatencyMs        int64             `json:"latency_ms"`
+	TTFTMs           int64             `json:"ttft_ms"`
+	Source           string            `json:"source"`
+	AuthIndex        string            `json:"auth_index"`
+	AccessTokenHash  string            `json:"access_token_sha256,omitempty"`
+	ClientIP         string            `json:"client_ip"`
+	ResolvedClientIP string            `json:"resolved_client_ip"`
+	XForwardedFor    string            `json:"x_forwarded_for"`
+	UserAgent        string            `json:"user_agent"`
+	Tokens           tokenStats        `json:"tokens"`
+	Failed           bool              `json:"failed"`
+	Generate         bool              `json:"generate"`
+	Stream           bool              `json:"stream"`
+	Fail             coreusage.Failure `json:"fail"`
+	ResponseHeaders  http.Header       `json:"response_headers,omitempty"`
 }
 
 type tokenStats struct {
@@ -309,23 +309,13 @@ type tokenStats struct {
 	TotalTokens              int64  `json:"total_tokens"`
 }
 
-type failDetail struct {
-	Credential *coreusage.CredentialFailure `json:"credential,omitempty"`
-	StatusCode int                          `json:"status_code"`
-	Body       string                       `json:"body"`
-	Code       string                       `json:"code,omitempty"`
-}
-
-func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
-	fail := failDetail{
-		Credential: record.Fail.Credential,
-		StatusCode: record.Fail.StatusCode,
-		Body:       strings.TrimSpace(record.Fail.Body),
-		Code:       strings.TrimSpace(record.Fail.Code),
-	}
+func resolveFail(ctx context.Context, record coreusage.Record, failed bool) coreusage.Failure {
 	if !failed {
-		return failDetail{StatusCode: 200}
+		return coreusage.Failure{StatusCode: 200}
 	}
+	fail := record.Fail
+	fail.Body = strings.TrimSpace(fail.Body)
+	fail.Code = strings.TrimSpace(fail.Code)
 	if fail.StatusCode <= 0 {
 		fail.StatusCode = internallogging.GetResponseStatus(ctx)
 	}

@@ -7,22 +7,18 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/feedback"
 )
 
 func TestCredentialResultMatchesStandaloneAfterRestart(t *testing.T) {
 	const accountBody = `{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":2700}}`
 	now := time.Now().UTC()
-	facts := feedback.LegacyFailure("codex", 429, accountBody, false, now)
-	if facts == nil || !facts.CredentialScope || facts.RetryAfter == nil || *facts.RetryAfter != 45*time.Minute {
-		t.Fatalf("Codex classification: %+v", facts)
-	}
+	retry := 45 * time.Minute
 	key := &auth.Auth{ID: t.Name(), Provider: "codex", Status: auth.StatusActive}
 	local := auth.NewManager(nil, nil, nil)
 	if _, err := local.Register(t.Context(), key.Clone()); err != nil {
 		t.Fatal(err)
 	}
-	result := auth.Result{AuthID: key.ID, Provider: key.Provider, Model: "first", Error: &auth.Error{HTTPStatus: 429, Code: facts.Code, Message: accountBody}, CredentialScope: facts.CredentialScope, RetryAfter: facts.RetryAfter}
+	result := auth.Result{AuthID: key.ID, Provider: key.Provider, Model: "first", Error: &auth.Error{HTTPStatus: 429, Message: accountBody}, CredentialScope: true, RetryAfter: &retry}
 	local.MarkResult(t.Context(), result)
 	auth.ApplyCredentialResult(key, result, now, auth.CredentialResultPolicy{})
 	records := auth.CredentialCooldowns(key, now, false)

@@ -94,24 +94,15 @@ const FailureRequestScopedCode = "request_scoped"
 // configured with a cooldown action (stop-and-cooldown or continue-and-cooldown).
 const FailureForceCooldownCode = "force_cooldown"
 
-// Failure holds HTTP failure metadata for an upstream request attempt.
+// Failure carries one execution outcome from the provider to usage sinks and Home.
 type Failure struct {
-	// Credential carries the scheduler facts known to the executor, including an explicit model scope.
-	Credential *CredentialFailure
-	StatusCode int
-	Body       string
-	// Code carries structured failure classification (e.g. FailureStreamTruncatedCode)
-	// across usage sinks so downstream schedulers do not treat locally
-	// synthesized statuses as received upstream refusals.
-	Code string
-}
-
-// CredentialFailure is the portable subset of an execution failure needed for scheduling.
-type CredentialFailure struct {
-	// Code is the scheduler classification; the enclosing failure keeps its original reporting code.
-	Code            string         `json:"code,omitempty"`
-	CredentialScope bool           `json:"credential_scope"`
-	RetryAfter      *time.Duration `json:"retry_after_ns,omitempty"`
+	StatusCode      int    `json:"status_code"`
+	Body            string `json:"body"`
+	Code            string `json:"code,omitempty"`
+	CredentialScope bool   `json:"credential_scope,omitempty"`
+	// StateOnly updates credential health after the execution was already counted.
+	StateOnly  bool           `json:"state_only,omitempty"`
+	RetryAfter *time.Duration `json:"retry_after_ns,omitempty"`
 }
 
 // Detail holds the token and structured usage breakdown captured from an upstream response.

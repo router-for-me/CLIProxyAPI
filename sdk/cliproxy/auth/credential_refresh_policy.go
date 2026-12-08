@@ -63,6 +63,15 @@ func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead
 	return next, true
 }
 
+// TokenRefreshDue reports whether acquisition should start on this check.
+func TokenRefreshDue(now, last, expiry time.Time, preferred time.Duration, lead *time.Duration) bool {
+	if preferred <= 0 && lead != nil && *lead <= 0 {
+		return !expiry.IsZero() && now.After(expiry)
+	}
+	next, scheduled := NextTokenRefresh(now, last, expiry, preferred, lead)
+	return scheduled && !next.After(now)
+}
+
 // IsAntigravityTOSPayload recognizes a structured suspension in a provider response.
 func IsAntigravityTOSPayload(status int, body string) bool {
 	return isStructuredAntigravityTOSPayload(status, body)
