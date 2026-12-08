@@ -23,12 +23,13 @@ import (
 )
 
 type rawPathCapture struct {
-	path        string
-	rawQuery    string
-	auth        string
-	contentType string
-	body        []byte
-	hits        int
+	contentEncoding string
+	path            string
+	rawQuery        string
+	auth            string
+	contentType     string
+	body            []byte
+	hits            int
 }
 
 func newRawPathServer(t *testing.T, status *int, respond *string) (*httptest.Server, *rawPathCapture) {
@@ -40,6 +41,7 @@ func newRawPathServer(t *testing.T, status *int, respond *string) (*httptest.Ser
 		capture.rawQuery = r.URL.RawQuery
 		capture.auth = r.Header.Get("Authorization")
 		capture.contentType = r.Header.Get("Content-Type")
+		capture.contentEncoding = r.Header.Get("Content-Encoding")
 		capture.body, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(*status)
@@ -762,5 +764,37 @@ func TestOpenAICompatRawPath_StripsProxyAuthQuery(t *testing.T) {
 	}
 	if !strings.Contains(capture.rawQuery, "session=abc") {
 		t.Fatalf("legitimate query parameter was dropped: %q", capture.rawQuery)
+	}
+}
+
+func TestOpenAICompatRawPath_DecodesCompressedRequestBody(t *testing.T) {
+	status := http.StatusOK
+	respond := `{}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	defer server.Close()
+	exec, auth := newRawPathExecutor(server.URL)
+
+	plain := []byte(`{"model":"client-alias","input":"x"}`)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(plain)
+	_ = zw.Close()
+
+	opts := rawPathOpts("/embeddings")
+	opts.Headers = http.Header{
+		"Content-Type":     []string{"application/json"},
+		"Content-Encoding": []string{"gzip"},
+	}
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: buf.Bytes(),
+	}, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !strings.Contains(string(capture.body), `"model":"upstream-model"`) {
+		t.Fatalf("upstream body = %q, want a decoded payload with the resolved model", capture.body)
+	}
+	if capture.contentEncoding != "" {
+		t.Fatalf("Content-Encoding = %q, want unset", capture.contentEncoding)
 	}
 }
