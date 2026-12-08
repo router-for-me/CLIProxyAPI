@@ -1041,7 +1041,13 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	// genuine model-scoped 429s carry different messages and stay eligible.
 	seedModelForceCooldownDeadline(state)
 	liveShadow := state.credentialQuotaShadow.cloneShallow()
-	if liveShadow == nil && !state.credentialQuotaPropagated && state.Quota.Reason != "credential_quota" &&
+	// A host may already have restored the public fields of this exact record.
+	// The reporting model can be labelled "quota" even though its outer layer
+	// belongs to the account. Only the stored shadow is independent in that case.
+	sameOuter := isWrappedRecord && state.UpdatedAt.Equal(record.UpdatedAt) &&
+		state.NextRetryAfter.Equal(record.NextRetryAfter) && cooldownQuotaEqual(state.Quota, record.Quota) &&
+		cooldownErrorEqual(state.LastError, record.LastError)
+	if liveShadow == nil && !sameOuter && !state.credentialQuotaPropagated && state.Quota.Reason != "credential_quota" &&
 		isModelStateActiveCooldown(state, now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
 		liveShadow = state.cloneShallow()
 	}
@@ -2453,13 +2459,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
 					disableCooling = false
 				}
-				if result.CredentialScope && policy.DevinModelLevelCooling &&
-					strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
-					statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
-					!isForceCooldownError(result.Error) &&
-					result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
-					result.CredentialScope = false
-				}
+				result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
 				state := ensureModelState(auth, modelKey)
 				modelState = state
 				// Normalize a naturally expired credential-quota wrap before
