@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -672,5 +673,67 @@ func TestOpenAICompatRawPath_DoesNotFollowRedirects(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&leaked); got != 0 {
 		t.Fatalf("redirect target received %d request(s), want 0", got)
+	}
+}
+
+// TestOpenAICompatRawPath_EndpointAbsenceIsRequestScoped proves a provider that
+// does not serve the declared endpoint cannot trigger a model-wide cooldown.
+func TestOpenAICompatRawPath_EndpointAbsenceIsRequestScoped(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":"no such endpoint"}`))
+		}))
+		exec, auth := newRawPathExecutor(server.URL)
+		_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   "upstream-model",
+			Payload: []byte(`{"model":"client-alias","input":"x"}`),
+		}, rawPathOpts("/rerank"))
+		server.Close()
+
+		var authErr *cliproxyauth.Error
+		if !errors.As(err, &authErr) {
+			t.Fatalf("status %d: error = %v, want *auth.Error", status, err)
+		}
+		if !authErr.IsRequestScoped() {
+			t.Fatalf("status %d: error is not request-scoped", status)
+		}
+		if authErr.StatusCode() != status {
+			t.Fatalf("status = %d, want %d", authErr.StatusCode(), status)
+		}
+	}
+}
+
+// TestOpenAICompatRawPath_DecodesGzipResponse covers a credential that asks for
+// gzip itself: Go returns encoded bytes, and the header filter strips
+// Content-Encoding, so the executor must decode before returning.
+func TestOpenAICompatRawPath_DecodesGzipResponse(t *testing.T) {
+	plain := []byte(`{"data":[{"embedding":[0.1]}]}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		_, _ = zw.Write(plain)
+		_ = zw.Close()
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer server.Close()
+
+	exec, auth := newRawPathExecutor(server.URL)
+	opts := rawPathOpts("/rerank")
+	opts.Headers = http.Header{"Accept-Encoding": []string{"gzip"}}
+	resp, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"client-alias","input":"x"}`),
+	}, opts)
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !bytes.Equal(resp.Payload, plain) {
+		t.Fatalf("payload = %q, want the decoded body", resp.Payload)
+	}
+	if enc := resp.Headers.Get("Content-Encoding"); enc != "" {
+		t.Fatalf("Content-Encoding = %q, want removed", enc)
 	}
 }
