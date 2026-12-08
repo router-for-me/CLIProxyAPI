@@ -203,18 +203,28 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	if model == "" {
 		return nil
 	}
-	// Preserve observations from the requested model's own pool across root probes.
+	// Explicit side-pool namespaces remain applicable even when the main pool is
+	// scoped to another model or unmapped. Compare applicable observations by age.
+	rootApplies := sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel)
+	if strings.EqualFold(auth.Provider, "codex") {
+		prefix := codexRoutingQuotaPrefix(auth, model)
+		rootApplies = rootApplies || prefix != "" && prefix != "X-Codex-"
+	}
+	var selected *Auth
+	if rootApplies {
+		selected = auth
+	}
 	for name, state := range auth.ModelStates {
-		if state != nil && sameCanonicalModelKey(state.Quota.observationModel, model) && sameCanonicalModelKey(name, model) {
+		if state == nil || !sameCanonicalModelKey(state.Quota.observationModel, model) || !sameCanonicalModelKey(name, model) {
+			continue
+		}
+		if selected == nil || state.Quota.ObservedAt.After(selected.Quota.ObservedAt) {
 			copyAuth := *auth
 			copyAuth.Quota = state.Quota
-			return &copyAuth
+			selected = &copyAuth
 		}
 	}
-	if sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel) {
-		return auth
-	}
-	return nil
+	return selected
 }
 
 // Snapshot deadlines are request-local availability data, never persisted cooldowns.

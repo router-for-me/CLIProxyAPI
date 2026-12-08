@@ -496,3 +496,87 @@ func TestRoutingQuotaUnknownResetPreservesExistingCooldown(t *testing.T) {
 		t.Fatal("existing cooldown was removed from availability accounting")
 	}
 }
+
+func TestEarliestResetScopedProbeUsesFreshExplicitSidePool(t *testing.T) {
+	for _, affinityEnabled := range []bool{false, true} {
+		for _, priorObservation := range []bool{false, true} {
+			t.Run(fmt.Sprintf("affinity=%v/prior=%v", affinityEnabled, priorObservation), func(t *testing.T) {
+				const model = "gpt-5.3-codex-spark"
+				const prefix = "X-Codex-Additional-GPT-5.3-Codex-Spark-"
+				headers := func(used int, reset time.Time) http.Header {
+					h := http.Header{}
+					for k, v := range map[string]string{"X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Used-Percent": "100", "X-Codex-Primary-Reset-At": fmt.Sprint(reset.Add(24 * time.Hour).Unix()), prefix + "Limit-Name": "GPT-5.3-Codex-Spark", prefix + "Primary-Window-Minutes": "10080", prefix + "Primary-Used-Percent": fmt.Sprint(used), prefix + "Primary-Reset-At": fmt.Sprint(reset.Unix())} {
+						h.Set(k, v)
+					}
+					return h
+				}
+				var selector Selector = &EarliestResetSelector{}
+				if affinityEnabled {
+					a := NewSessionAffinitySelector(selector)
+					t.Cleanup(a.Stop)
+					selector = a
+				}
+				m := NewManager(nil, selector, nil)
+				cfg := &internalconfig.Config{}
+				cfg.Codex.ModelLevelCooling = true
+				m.SetConfig(cfg)
+				m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"codex": {{Name: model, Alias: "spark-alias", Fork: true}}})
+				m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+				now := time.Now()
+				a, b := &Auth{ID: "explicit-a-" + t.Name(), Provider: "codex", Status: StatusActive}, &Auth{ID: "explicit-b-" + t.Name(), Provider: "codex", Status: StatusActive}
+				for _, a := range []*Auth{a, b} {
+					registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: model}, {ID: "spark-alias"}, {ID: "gpt-6.1-sol"}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+					if priorObservation {
+						var quota QuotaState
+						quota.ObserveResponseHeadersForProvider("codex", headers(20, now.Add(time.Hour)), now.Add(-time.Minute))
+						quota.observationModel = model
+						a.ModelStates = map[string]*ModelState{model: {Quota: quota}}
+					}
+					if _, err := m.Register(context.Background(), a); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, phase := range []struct {
+					used  int
+					reset time.Duration
+					want  string
+				}{{20, 12 * time.Hour, b.ID}, {100, 2 * time.Hour, b.ID}, {20, 2 * time.Hour, a.ID}} {
+					for _, candidate := range []*Auth{a, b} {
+						base, _ := m.GetByID(candidate.ID)
+						used, reset := phase.used, phase.reset
+						if candidate.ID == b.ID {
+							used, reset = 40, 6*time.Hour
+						}
+						m.applyRoutingQuota(base, headers(used, now.Add(reset)), time.Now())
+					}
+					for _, route := range []string{model, "spark-alias"} {
+						got, err := m.SelectAuth(context.Background(), "codex", route, cliproxyexecutor.Options{})
+						if err != nil || got == nil || got.ID != phase.want {
+							t.Fatalf("used=%d route=%s got=%v err=%v want=%s", phase.used, route, got, err, phase.want)
+						}
+					}
+				}
+				current, _ := m.GetByID(a.ID)
+				if !routingResetForAuth(current, time.Now(), "gpt-6.1-sol").at.IsZero() || routingQuotaExhausted(current, time.Now(), "gpt-6.1-sol") {
+					t.Fatal("ambiguous main probe leaked into another model")
+				}
+				// Explicit side-pool data is also applicable when the main response
+				// belongs to a different model, rather than a background probe.
+				scoped := current.Clone()
+				scoped.Quota.observationModel = "gpt-6.1-sol"
+				if got := routingResetForAuth(scoped, time.Now(), model).at; got.Unix() != now.Add(2*time.Hour).Unix() {
+					t.Fatalf("explicit side pool hidden by main model scope: %v", got)
+				}
+				// A later passive observation must still supersede the mapped probe.
+				var newer QuotaState
+				newer.ObserveResponseHeadersForProvider("codex", headers(100, now.Add(time.Hour)), current.Quota.ObservedAt.Add(time.Nanosecond))
+				newer.observationModel = model
+				current.ModelStates = map[string]*ModelState{model: {Quota: newer}}
+				if !routingQuotaExhausted(current, time.Now(), model) {
+					t.Fatal("newer model observation was ignored")
+				}
+			})
+		}
+	}
+}
