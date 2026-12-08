@@ -20,9 +20,44 @@ func ParseCodexUsageRoutingHeaders(body []byte) (http.Header, error) {
 		return nil, fmt.Errorf("codex routing quota: missing rate_limit")
 	}
 	headers := make(http.Header)
+	addCodexUsageRoutingPool(headers, "X-Codex-", limits)
+	additional := ojson.GetBytes(body, "additional_rate_limits")
+	count := 0
+	additional.ForEach(func(key, value ojson.Result) bool {
+		if count >= maxCodexAdditionalRateLimits {
+			return false
+		}
+		count++
+		name := firstCodexQuotaResultString(value, "limit_name", "limitName", "name")
+		if additional.IsObject() && name == "" {
+			name = key.String()
+		}
+		id := normalizeCodexQuotaHeaderIdentifier(name)
+		if id == "" || !validCodexQuotaEventText(name) {
+			return true
+		}
+		pool := firstCodexQuotaResult(value, "rate_limit", "rateLimit")
+		if !pool.IsObject() {
+			return true
+		}
+		prefix := codexQuotaAdditionalHeaderKey + id + "-"
+		before := len(headers)
+		addCodexUsageRoutingPool(headers, prefix, pool)
+		if len(headers) > before {
+			headers.Set(prefix+"Limit-Name", name)
+		}
+		return true
+	})
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("codex routing quota: missing usable limits")
+	}
+	return headers, nil
+}
+
+func addCodexUsageRoutingPool(headers http.Header, prefix string, limits ojson.Result) {
 	for _, field := range []struct{ json, header string }{{"allowed", "Allowed"}, {"limit_reached", "Limit-Reached"}} {
 		if value := limits.Get(field.json); value.Type == ojson.True || value.Type == ojson.False {
-			headers.Set("X-Codex-"+field.header, value.String())
+			headers.Set(prefix+field.header, value.String())
 		}
 	}
 	for _, field := range []struct{ json, header string }{{"primary_window", "Primary"}, {"secondary_window", "Secondary"}} {
@@ -32,13 +67,9 @@ func ParseCodexUsageRoutingHeaders(body []byte) (http.Header, error) {
 			seconds.Type != ojson.Number || seconds.Int() <= 0 || seconds.Int()%60 != 0 || reset.Type != ojson.Number || reset.Int() <= 0 {
 			continue
 		}
-		prefix := "X-Codex-" + field.header + "-"
-		headers.Set(prefix+"Used-Percent", used.String())
-		headers.Set(prefix+"Window-Minutes", strconv.FormatInt(seconds.Int()/60, 10))
-		headers.Set(prefix+"Reset-At", reset.String())
+		windowPrefix := prefix + field.header + "-"
+		headers.Set(windowPrefix+"Used-Percent", used.String())
+		headers.Set(windowPrefix+"Window-Minutes", strconv.FormatInt(seconds.Int()/60, 10))
+		headers.Set(windowPrefix+"Reset-At", reset.String())
 	}
-	if len(headers) == 0 {
-		return nil, fmt.Errorf("codex routing quota: missing usable limits")
-	}
-	return headers, nil
 }

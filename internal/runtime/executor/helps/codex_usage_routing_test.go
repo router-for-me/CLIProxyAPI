@@ -26,3 +26,13 @@ func TestParseCodexUsageRoutingHeaders(t *testing.T) {
 		t.Fatalf("single weekly window = %v, %v", headers, err)
 	}
 }
+
+func TestParseCodexUsageRoutingHeadersKeepsAdditionalPools(t *testing.T) {
+	for _, additional := range []string{`[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":false,"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":2000000000}}}]`, `{"GPT-5.3-Codex-Spark":{"rate_limit":{"allowed":false,"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":2000000000}}}}`} {
+		headers, err := ParseCodexUsageRoutingHeaders([]byte(`{"rate_limit":{"allowed":true},"additional_rate_limits":` + additional + `}`))
+		prefix := "X-Codex-Additional-GPT-5.3-Codex-Spark-"
+		if err != nil || headers.Get(prefix+"Allowed") != "false" || headers.Get(prefix+"Primary-Used-Percent") != "100" || headers.Get(prefix+"Primary-Window-Minutes") != "300" || headers.Get(prefix+"Primary-Reset-At") != "2000000000" || headers.Get("X-Codex-Allowed") != "true" {
+			t.Fatalf("headers=%v err=%v", headers, err)
+		}
+	}
+}

@@ -18,7 +18,7 @@ func (h *Host) FetchRoutingQuotaSnapshot(ctx context.Context, auth *coreauth.Aut
 	auth.EnsureIndex()
 	response, handled, err := h.FetchQuota(ctx, pluginapi.QuotaFetchRequest{
 		AuthIndex: auth.Index, AuthID: auth.ID, Provider: auth.Provider,
-		Metadata: auth.Metadata, Attributes: auth.Attributes,
+		Metadata: auth.Metadata, Attributes: auth.Attributes, HTTPClient: h.newHTTPClient(auth, auth.Provider),
 	})
 	if err != nil {
 		return nil, err

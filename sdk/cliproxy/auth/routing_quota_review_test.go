@@ -437,3 +437,62 @@ func TestEarliestResetCodexIndependentPoolNamespaces(t *testing.T) {
 		}
 	}
 }
+
+func TestEarliestResetExhaustedSnapshotsKeepRetryDeadline(t *testing.T) {
+	for _, affinityEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(affinityEnabled), func(t *testing.T) {
+			var selector Selector = &EarliestResetSelector{}
+			if affinityEnabled {
+				a := NewSessionAffinitySelector(selector)
+				t.Cleanup(a.Stop)
+				selector = a
+			}
+			m := NewManager(nil, selector, nil)
+			a := resetTestAuth("retry-deadline-"+t.Name(), time.Hour)
+			registerRoutingQuotaModels(t, m, a)
+			now := time.Now()
+			zero := 0.0
+			base, _ := m.GetByID(a.ID)
+			m.applyRoutingQuotaSnapshot(base, &RoutingQuotaSnapshot{Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: now.Add(4 * time.Second), RemainingFraction: &zero}, {PeriodSeconds: 604800, ResetAt: now.Add(8 * time.Second), RemainingFraction: &zero}}}, now)
+			for _, mixed := range []bool{false, true} {
+				var err error
+				if mixed {
+					_, _, _, err = m.pickNextMixed(context.Background(), []string{"codex"}, "scope-a", cliproxyexecutor.Options{}, nil)
+				} else {
+					_, _, err = m.pickNext(context.Background(), "codex", "scope-a", cliproxyexecutor.Options{}, nil)
+				}
+				var retry *modelCooldownError
+				if !errors.As(err, &retry) || retry.resetIn <= 4*time.Second || retry.resetIn > 8*time.Second || !isRequestRetryRoundError(err) {
+					t.Fatalf("mixed=%v missing pool retry deadline: %v", mixed, err)
+				}
+				m.requestRetry.Store(3)
+				wait, ok := m.shouldRetryAfterError(err, 0, []string{"codex"}, "scope-a", 30*time.Second)
+				if !ok || wait <= 4*time.Second || wait > 8*time.Second {
+					t.Fatalf("retry wait=%v allowed=%v", wait, ok)
+				}
+				if _, ok := m.shouldRetryAfterError(err, 0, []string{"codex"}, "scope-a", time.Second); ok {
+					t.Fatal("ignored retry wait ceiling")
+				}
+
+			}
+			current, _ := m.GetByID(a.ID)
+			if current.Quota.Exceeded {
+				t.Fatal("snapshot deadline persisted as cooldown")
+			}
+		})
+	}
+}
+
+func TestRoutingQuotaUnknownResetPreservesExistingCooldown(t *testing.T) {
+	now := time.Now()
+	zero := 0.0
+	deadline := now.Add(3 * time.Second)
+	a := &Auth{ID: "unknown-reset", Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, RemainingFraction: &zero}}}}, ModelStates: map[string]*ModelState{"model": {Unavailable: true, NextRetryAfter: deadline, Quota: QuotaState{Exceeded: true, NextRecoverAt: deadline}}}}
+	if got := routingQuotaRetryAt(context.Background(), a, now, "model"); !got.Equal(deadline) {
+		t.Fatalf("deadline=%v want %v", got, deadline)
+	}
+	candidates := routingQuotaAvailabilityAuths(context.Background(), []*Auth{a}, now, "model")
+	if len(candidates) != 1 || !candidates[0].Quota.NextRecoverAt.Equal(deadline) {
+		t.Fatal("existing cooldown was removed from availability accounting")
+	}
+}

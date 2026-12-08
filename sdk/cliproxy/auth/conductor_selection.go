@@ -1076,7 +1076,7 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if usesEarliestReset(selector) {
 		ctx = m.withRoutingQuotaResolver(ctx)
-		auths = filterRoutingQuotaAuths(ctx, auths, now, routeModel)
+		auths = routingQuotaAvailabilityAuths(ctx, auths, now, routeModel)
 	}
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
@@ -1831,6 +1831,10 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		}
 		providerSet[key] = struct{}{}
 	}
+	snapshotRouting := usesEarliestReset(m.Selector())
+	if snapshotRouting {
+		ctx = m.withRoutingQuotaResolver(ctx)
+	}
 	registryRef := registry.GetGlobalRegistry()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1869,6 +1873,15 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		retryEligible, next := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...)
 		if !retryEligible {
 			continue
+		}
+		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, auth, now, checkModel) {
+			quotaNext := routingQuotaRetryAt(ctx, auth, now, checkModel)
+			if quotaNext.IsZero() {
+				continue
+			}
+			if quotaNext.After(next) {
+				next = quotaNext
+			}
 		}
 
 		wasAttempted := false

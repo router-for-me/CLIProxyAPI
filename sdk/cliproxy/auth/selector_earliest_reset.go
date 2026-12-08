@@ -40,7 +40,7 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 			quotaModel = routeModel
 		}
 	}
-	available, err := getSelectorAvailableAuths(ctx, filterRoutingQuotaAuths(ctx, auths, now, quotaModel), provider, model, now)
+	available, err := getSelectorAvailableAuths(ctx, routingQuotaAvailabilityAuths(ctx, auths, now, quotaModel), provider, model, now)
 	if err != nil {
 		return nil, err
 	}
@@ -215,4 +215,66 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		return auth
 	}
 	return nil
+}
+
+// Snapshot deadlines are request-local availability data, never persisted cooldowns.
+func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model string) time.Time {
+	if a == nil || a.Disabled || a.Status == StatusDisabled || hasUnauthorizedAuthFailure(a) {
+		return time.Time{}
+	}
+	blocked, _, blockedUntil := isAuthBlockedForModelForRequest(ctx, a, model, now)
+	if blocked && blockedUntil.IsZero() {
+		return time.Time{}
+	}
+	if !routingQuotaExhaustedForRequest(ctx, a, now, model) {
+		return time.Time{}
+	}
+	snapshot := routingSnapshotForAuth(a, now, model)
+	var next time.Time
+	for _, w := range applicableRoutingWindows(snapshot, model) {
+		if (snapshot.Denied || w.RemainingFraction != nil && *w.RemainingFraction == 0) && w.ResetAt.After(next) && w.ResetAt.After(now) {
+			next = w.ResetAt
+		}
+	}
+	if blockedUntil.After(next) {
+		next = blockedUntil
+	}
+	return next
+}
+
+func routingQuotaAvailabilityAuths(ctx context.Context, auths []*Auth, now time.Time, route string) []*Auth {
+	out := make([]*Auth, 0, len(auths))
+	for _, a := range auths {
+		model := routingSelectionModel(ctx, a, route)
+		if !routingQuotaExhaustedForRequest(ctx, a, now, model) {
+			out = append(out, a)
+			continue
+		}
+		next := routingQuotaRetryAt(ctx, a, now, model)
+		if next.IsZero() {
+			if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, a, model, now); blocked {
+				out = append(out, a)
+			}
+			continue
+		}
+		copyAuth := a.Clone()
+		if copyAuth.Quota.NextRecoverAt.After(next) {
+			next = copyAuth.Quota.NextRecoverAt
+		}
+		copyAuth.Quota.Exceeded = true
+		copyAuth.Quota.Reason = "credential_quota"
+		copyAuth.Quota.NextRecoverAt = next
+		out = append(out, copyAuth)
+	}
+	return out
+}
+
+func routingQuotaErrorContext(ctx context.Context, strategy schedulerStrategy) context.Context {
+	if strategy != schedulerStrategyEarliestReset {
+		return nil
+	}
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }

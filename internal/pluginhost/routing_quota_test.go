@@ -2,6 +2,10 @@ package pluginhost
 
 import (
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,5 +27,30 @@ func TestRoutingQuotaBridgeUsesDeclaredProviderAndCredential(t *testing.T) {
 	quota, err := h.FetchRoutingQuotaSnapshot(context.Background(), &coreauth.Auth{ID: "test", Provider: "new-provider", Metadata: map[string]any{"test-marker": "present"}})
 	if err != nil || quota == nil || len(quota.Windows) != 1 || quota.Windows[0].PeriodSeconds != 604800 {
 		t.Fatalf("quota=%v err=%v", quota, err)
+	}
+}
+
+func TestRoutingQuotaBridgeUsesInMemoryCredentialProxy(t *testing.T) {
+	var accountCalls, globalCalls atomic.Int32
+	account := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { accountCalls.Add(1); w.WriteHeader(http.StatusOK) }))
+	defer account.Close()
+	global := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { globalCalls.Add(1); w.WriteHeader(http.StatusBadGateway) }))
+	defer global.Close()
+	provider := &testQuotaProvider{identifier: "new-provider", fetchFn: func(ctx context.Context, req pluginapi.QuotaFetchRequest) (pluginapi.QuotaFetchResponse, error) {
+		response, err := req.HTTPClient.Do(ctx, pluginapi.HTTPRequest{Method: "GET", URL: "http://quota.invalid/usage"})
+		if err != nil {
+			return pluginapi.QuotaFetchResponse{}, err
+		}
+		if response.StatusCode != http.StatusOK {
+			t.Errorf("unexpected proxy status %d", response.StatusCode)
+		}
+		return pluginapi.QuotaFetchResponse{}, nil
+	}}
+	h := newHostWithRecords(capabilityRecord{id: "new-quota-plugin", plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{QuotaProvider: provider}}})
+	h.runtimeConfig = &config.Config{}
+	h.runtimeConfig.ProxyURL = global.URL
+	_, err := h.FetchRoutingQuotaSnapshot(context.Background(), &coreauth.Auth{ID: "memory-only", Provider: "new-provider", ProxyURL: account.URL})
+	if err != nil || accountCalls.Load() != 1 || globalCalls.Load() != 0 {
+		t.Fatalf("err=%v account=%d global=%d", err, accountCalls.Load(), globalCalls.Load())
 	}
 }

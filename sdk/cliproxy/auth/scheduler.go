@@ -493,15 +493,16 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	if shard == nil {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
-	predicate := routingQuotaPredicate(scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin), strategy, time.Now(), model, ctx)
+	predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
+	pickPredicate := routingQuotaPredicate(predicate, strategy, time.Now(), model, ctx)
 	if strategy == schedulerStrategyWeightedRoundRobin {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		shard.promoteExpiredLocked(time.Now())
-		priority, ready := shard.highestReadyPriorityLocked(preferWebsocket, predicate)
+		priority, ready := shard.highestReadyPriorityLocked(preferWebsocket, pickPredicate)
 		if !ready {
-			return nil, shard.unavailableErrorLocked(provider, model, predicate)
+			return nil, shard.unavailableErrorLocked(provider, model, predicate, routingQuotaErrorContext(ctx, strategy))
 		}
 		// A pin controls selection, not the peers against which traffic is charged.
 		accountingPredicate := scheduledAuthPredicate(eligibility, model, tried, "", true)
@@ -529,10 +530,10 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 		route := namespace + ":" + canonicalModelLookupKey(weightedSelectorStateModel(ctx, model))
 		return s.pickWeightedPoolLocked(route, priority, transportClass, entries, accountingPredicate, pinnedAuthID, nonWebsocketOnly)
 	}
-	if picked := shard.pickReadyLocked(preferWebsocket, strategy, predicate, ctx); picked != nil {
+	if picked := shard.pickReadyLocked(preferWebsocket, strategy, pickPredicate, ctx); picked != nil {
 		return picked, nil
 	}
-	return nil, shard.unavailableErrorLocked(provider, model, predicate)
+	return nil, shard.unavailableErrorLocked(provider, model, predicate, routingQuotaErrorContext(ctx, strategy))
 }
 
 func providerPrefersWebsocketTransport(providerKey string) bool {
@@ -589,14 +590,16 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		shard := providerState.ensureModelLocked(modelKey, time.Now())
-		predicate := routingQuotaPredicate(scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin), strategy, time.Now(), model, ctx)
-		if picked := shard.pickReadyLocked(false, strategy, predicate, ctx); picked != nil {
+		predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
+		pickPredicate := routingQuotaPredicate(predicate, strategy, time.Now(), model, ctx)
+		if picked := shard.pickReadyLocked(false, strategy, pickPredicate, ctx); picked != nil {
 			return picked, providerKey, nil
 		}
-		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate)
+		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate, routingQuotaErrorContext(ctx, strategy))
 	}
 
-	predicate := routingQuotaPredicate(scheduledAuthPredicate(eligibility, model, tried, "", strategy == schedulerStrategyWeightedRoundRobin), strategy, time.Now(), model, ctx)
+	predicate := scheduledAuthPredicate(eligibility, model, tried, "", strategy == schedulerStrategyWeightedRoundRobin)
+	pickPredicate := routingQuotaPredicate(predicate, strategy, time.Now(), model, ctx)
 	candidateShards := make([]*modelScheduler, len(normalized))
 	bestPriority := 0
 	hasCandidate := false
@@ -611,7 +614,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		if shard == nil {
 			continue
 		}
-		priorityReady, okPriority := shard.highestReadyPriorityLocked(false, predicate)
+		priorityReady, okPriority := shard.highestReadyPriorityLocked(false, pickPredicate)
 		if !okPriority {
 			continue
 		}
@@ -632,12 +635,12 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		pinned := shard.entries[pinnedAuthID]
 		if pinned == nil || pinned.state != scheduledStateReady || !predicate(pinned) {
 			pinnedPredicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, true)
-			return nil, "", shard.unavailableErrorLocked("mixed", model, pinnedPredicate)
+			return nil, "", shard.unavailableErrorLocked("mixed", model, pinnedPredicate, routingQuotaErrorContext(ctx, strategy))
 		}
 		bestPriority, hasCandidate = pinned.meta.priority, true
 	}
 	if !hasCandidate {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
 	}
 
 	if strategy == schedulerStrategyFillFirst {
@@ -646,12 +649,12 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 			if shard == nil {
 				continue
 			}
-			picked := shard.pickReadyAtPriorityLocked(false, bestPriority, strategy, predicate)
+			picked := shard.pickReadyAtPriorityLocked(false, bestPriority, strategy, pickPredicate)
 			if picked != nil {
 				return picked, providerKey, nil
 			}
 		}
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
 	}
 
 	cursorKey := strings.Join(normalized, ",") + ":" + modelKey
@@ -663,11 +666,11 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 			}
 		}
 		sort.Slice(view.flat, func(i, j int) bool { return view.flat[i].auth.ID < view.flat[j].auth.ID })
-		if picked := view.pickEarliestReset(predicate, now, model, ctx); picked != nil {
+		if picked := view.pickEarliestReset(pickPredicate, now, model, ctx); picked != nil {
 			s.mixedResetCursors[cursorKey] = picked.auth.ID
 			return picked.auth, s.authProviders[picked.auth.ID], nil
 		}
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
 	}
 	if strategy == schedulerStrategyWeightedRoundRobin {
 		entries := make([]*scheduledAuth, 0)
@@ -707,13 +710,13 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	for providerIndex, shard := range candidateShards {
 		segmentStarts[providerIndex] = totalWeight
 		if shard != nil {
-			weights[providerIndex] = shard.readyCountAtPriorityLocked(false, bestPriority, predicate)
+			weights[providerIndex] = shard.readyCountAtPriorityLocked(false, bestPriority, pickPredicate)
 		}
 		totalWeight += weights[providerIndex]
 		segmentEnds[providerIndex] = totalWeight
 	}
 	if totalWeight == 0 {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
 	}
 
 	startSlot := s.mixedCursors[cursorKey] % totalWeight
@@ -728,7 +731,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		}
 	}
 	if startProviderIndex < 0 {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
 	}
 
 	slot := startSlot
@@ -745,18 +748,18 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		if shard == nil {
 			continue
 		}
-		picked := shard.pickReadyAtPriorityLocked(false, bestPriority, schedulerStrategyRoundRobin, predicate)
+		picked := shard.pickReadyAtPriorityLocked(false, bestPriority, schedulerStrategyRoundRobin, pickPredicate)
 		if picked == nil {
 			continue
 		}
 		s.mixedCursors[cursorKey] = slot + 1
 		return picked, providerKey, nil
 	}
-	return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+	return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate, routingQuotaErrorContext(ctx, strategy))
 }
 
 // mixedUnavailableErrorLocked synthesizes the mixed-provider cooldown or unavailable error.
-func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool) error {
+func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool, contexts ...context.Context) error {
 	now := time.Now()
 	total := 0
 	cooldownCount := 0
@@ -785,7 +788,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		if shard == nil {
 			continue
 		}
-		localTotal, localCooldownCount, localUnauthorizedCount, localEarliest := shard.availabilitySummaryLocked(predicate)
+		localTotal, localCooldownCount, localUnauthorizedCount, localEarliest := shard.availabilitySummaryLocked(predicate, contexts...)
 		total += localTotal
 		cooldownCount += localCooldownCount
 		unauthorizedCount += localUnauthorizedCount
@@ -1580,9 +1583,9 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 }
 
 // unavailableErrorLocked returns the correct unavailable or cooldown error for the shard.
-func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool) error {
+func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool, contexts ...context.Context) error {
 	now := time.Now()
-	total, cooldownCount, unauthorizedCount, earliest := m.availabilitySummaryLocked(predicate)
+	total, cooldownCount, unauthorizedCount, earliest := m.availabilitySummaryLocked(predicate, contexts...)
 	_, _, _, authErr, _, _ := m.candidateErrorsLocked(model, predicate)
 	lastCandidateErr, _, _ := m.latestCandidateErrorWithTimeLocked(model, predicate)
 	if total == 0 {
@@ -1685,7 +1688,7 @@ func (m *modelScheduler) candidateErrorsLocked(model string, predicate func(*sch
 }
 
 // availabilitySummaryLocked summarizes total candidates, cooldown count, and earliest retry time.
-func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth) bool) (int, int, int, time.Time) {
+func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth) bool, contexts ...context.Context) (int, int, int, time.Time) {
 	if m == nil {
 		return 0, 0, 0, time.Time{}
 	}
@@ -1703,6 +1706,20 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 		}
 		if hasUnauthorizedAuthFailure(entry.auth) {
 			unauthorizedCount++
+		}
+		var quotaNext time.Time
+		if len(contexts) > 0 && contexts[0] != nil {
+			quotaNext = routingQuotaRetryAt(contexts[0], entry.auth, time.Now(), routingSelectionModel(contexts[0], entry.auth, m.modelKey))
+		}
+		if quotaNext.After(time.Time{}) {
+			if entry.nextRetryAt.After(quotaNext) {
+				quotaNext = entry.nextRetryAt
+			}
+			cooldownCount++
+			if earliest.IsZero() || quotaNext.Before(earliest) {
+				earliest = quotaNext
+			}
+			continue
 		}
 		if entry.state == scheduledStateCooldown {
 			cooldownCount++
