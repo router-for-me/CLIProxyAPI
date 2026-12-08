@@ -596,7 +596,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 	if len(opts.Query) > 0 {
-		httpReq.URL.RawQuery = opts.Query.Encode()
+		httpReq.URL.RawQuery = openAICompatUpstreamQuery(opts.Query).Encode()
 	}
 	contentType := strings.TrimSpace(rawContentType)
 	if contentType == "" {
@@ -1949,6 +1949,23 @@ func openAICompatRetryAfter(status int, headers http.Header, body []byte, now ti
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *OpenAICompatExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// openAICompatUpstreamQuery drops the query parameters this proxy consumes for
+// its own client authentication, so they never reach the provider.
+func openAICompatUpstreamQuery(query neturl.Values) neturl.Values {
+	if len(query) == 0 {
+		return query
+	}
+	out := make(neturl.Values, len(query))
+	for key, values := range query {
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "key", "auth_token":
+			continue
+		}
+		out[key] = values
+	}
+	return out
+}
 
 // openAICompatHasPayloadRules reports whether the operator configured any
 // payload rule at all.
