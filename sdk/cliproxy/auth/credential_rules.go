@@ -51,12 +51,14 @@ func CredentialFailureFromError(err error) *coreusage.CredentialFailure {
 // ApplyCredentialResult applies the standalone availability rules to an exclusively
 // owned credential. The caller owns identity/version fencing, counters, storage,
 // and publication. Model is the host's already-resolved upstream state key.
+// It returns the effective credential scope after provider overrides are applied.
 // No hooks, network requests, registry changes or background jobs are triggered.
-func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy CredentialResultPolicy) {
+func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool) {
 	if auth == nil || now.IsZero() {
-		return
+		return false
 	}
-	applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	effect := applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	return effect.credentialScope
 }
 
 // RestoreCredentialCooldowns restores the SDK-private layers onto the host's current
@@ -96,6 +98,15 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 
 // SkipsCredentialCooldown reports outcomes that carry diagnostics only.
 func SkipsCredentialCooldown(err *Error) bool { return shouldSkipCredentialCooldown(err) }
+
+// IsRequestScopedFeedback identifies explicitly request-scoped failures and legacy
+// item-not-persisted responses. Hosts can count these without touching credential state.
+func IsRequestScopedFeedback(err *Error) bool {
+	return err != nil && (err.IsRequestScoped() || isRequestScopedNotFoundResultError(err))
+}
+
+// IsModelSupportFailure reports errors that suspend a model on this credential.
+func IsModelSupportFailure(err *Error) bool { return isModelSupportResultError(err) }
 
 // ResultPolicyForConfig projects the SDK configuration used by a control plane.
 func ResultPolicyForConfig(cfg *config.Config) CredentialResultPolicy {

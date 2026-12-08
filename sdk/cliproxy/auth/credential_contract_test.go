@@ -62,3 +62,15 @@ func TestQuotaWindowSaturatesForPersistedExtremeLevel(t *testing.T) {
 		t.Fatalf("retry after %v at level %v", next.Sub(now), level)
 	}
 }
+
+func TestCredentialResultReportsEffectiveScope(t *testing.T) {
+	key := &auth.Auth{ID: t.Name(), Provider: "devin", Status: auth.StatusActive}
+	result := auth.Result{AuthID: key.ID, Provider: key.Provider, Model: "metered", CredentialScope: true, Error: &auth.Error{HTTPStatus: 429, Message: "weekly usage quota exhausted"}}
+	now := time.Now()
+	if account := auth.ApplyCredentialResult(key, result, now, auth.CredentialResultPolicy{DevinModelLevelCooling: true}); account {
+		t.Fatal("model-level policy returned an account-wide observation")
+	}
+	if blocked, _, _ := auth.ModelAvailability(key, "other", now); blocked {
+		t.Fatal("model-level policy blocked a sibling")
+	}
+}

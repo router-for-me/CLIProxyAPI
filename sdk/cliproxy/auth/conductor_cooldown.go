@@ -5310,7 +5310,7 @@ func isRequestScopedResultError(err *Error) bool {
 	if err == nil {
 		return false
 	}
-	if err.IsRequestScoped() || isRequestScopedNotFoundResultError(err) {
+	if IsRequestScopedFeedback(err) {
 		return true
 	}
 	return isRequestInvalidError(err)
