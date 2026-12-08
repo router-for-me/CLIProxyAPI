@@ -457,7 +457,15 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 	}
 	// On a miss keep the caller's context: resolving again could pick up a
 	// callback scope opened between the two lookups and hand it to this caller.
-	resp, errMsg := executor.ExecuteModel(ctx, modelExecutionRequestFromPluginContext(ctx, req.HostModelExecutionRequest, skipPluginID))
+	// Only the data-plane execution that declared the target may use it; a
+	// nested call made by an interceptor or router plugin during that execution
+	// is a different request and must not inherit the declared endpoint.
+	execCtx := ctx
+	if hostExecutionInProgress(execCtx) {
+		execCtx = withoutDataPlaneUpstreamPath(execCtx)
+	}
+	execCtx = withHostExecutionInProgress(execCtx)
+	resp, errMsg := executor.ExecuteModel(execCtx, modelExecutionRequestFromPluginContext(execCtx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		return nil, modelExecutionError(errMsg)
 	}
