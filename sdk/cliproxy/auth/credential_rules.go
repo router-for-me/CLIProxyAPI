@@ -3,7 +3,9 @@ package auth
 import (
 	"context"
 	"maps"
+	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -39,6 +41,13 @@ type CredentialResultPolicy struct {
 	TransientErrorCooldownSeconds int
 }
 
+// CredentialScopedFailure resolves the reported scope against provider policy.
+// Hosts can use it to order observations before applying a result.
+func (p CredentialResultPolicy) CredentialScopedFailure(provider string, err *Error, reported bool) bool {
+	return reported && !(p.DevinModelLevelCooling && strings.EqualFold(strings.TrimSpace(provider), "devin") &&
+		statusCodeFromResult(err) == http.StatusTooManyRequests && !isForceCooldownError(err) && isDevinQuotaExhaustionMessage(err.Message))
+}
+
 // CredentialFailureFromError preserves the same typed scope and retry hint used by
 // the local conductor. A zero retry duration is distinct from a missing hint.
 func CredentialFailureFromError(err error) *coreusage.CredentialFailure {
@@ -64,16 +73,69 @@ func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy Cred
 // RestoreCredentialCooldowns restores the SDK-private layers onto the host's current
 // scheduling projection. Apply model records before the enclosing account record.
 func RestoreCredentialCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled bool) {
-	for _, record := range records {
-		if record.Model != "" {
-			restoreCredentialCooldown(auth, record, now, false, coolingDisabled)
+	restoreSelectedCooldowns(auth, records, now, coolingDisabled, nil)
+}
+
+func restoreSelectedCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled bool, matches func(string) bool) {
+	for i := range records {
+		record := &records[i]
+		if record.Model != "" && (matches == nil || matches(record.Model)) {
+			restoreCredentialCooldown(auth, *record, now, false, coolingDisabled)
 		}
 	}
-	for _, record := range records {
-		if record.Model == "" {
-			restoreCredentialCooldown(auth, record, now, false, coolingDisabled)
+	for i := range records {
+		if records[i].Model == "" {
+			restoreCredentialCooldown(auth, records[i], now, false, coolingDisabled)
 		}
 	}
+}
+
+// ProjectedModelAvailability queries an owned scheduling header populated from
+// a host snapshot. project must return an owned SDK state for each selected model.
+func ProjectedModelAvailability[T any](base *Auth, states map[string]*T, records []CooldownStateRecord, project func(*T) *ModelState, model string, now time.Time) (bool, string, time.Time) {
+	if base == nil {
+		return ModelAvailability(nil, model, now)
+	}
+	if len(states) == 0 && len(records) == 0 {
+		return ModelAvailability(base, model, now)
+	}
+	// Aggregate queries, expired account wraps and incomplete or legacy
+	// snapshots must reconcile all siblings. A named lookup in a current
+	// projection only needs its aliases and the independent account record.
+	all := model == "" || (base.Quota.Reason == "credential_quota" && !base.Quota.NextRecoverAt.After(now)) ||
+		(len(records) != 0 && base.LastError != nil && (base.LastError.HTTPStatus == http.StatusUnauthorized || strings.EqualFold(base.LastError.Code, "unauthorized")))
+	for i := range records {
+		r := &records[i]
+		if (r.Model == "" && !r.ForceCooldownEvaluated) || (r.Model != "" && states[r.Model] == nil) {
+			all = true
+			break
+		}
+	}
+	base.ModelStates = make(map[string]*ModelState)
+	lookup := canonicalModelLookupKey(model)
+	matches := func(key string) bool { return modelStateLookupKey(base, key) == lookup }
+	var otherKey string
+	hasOther := false
+	for key, state := range states {
+		if state == nil {
+			continue
+		}
+		if !all && !matches(key) {
+			otherKey, hasOther = key, true
+			continue
+		}
+		base.ModelStates[key] = project(state)
+	}
+	if hasOther && (len(base.ModelStates) == 0 || len(records) != 0) {
+		// An unknown model and a model-less credential have different fallback
+		// rules. One sibling is sufficient for a named model lookup.
+		base.ModelStates[otherKey] = &ModelState{Status: StatusActive}
+	}
+	if all {
+		matches = nil
+	}
+	restoreSelectedCooldowns(base, records, now, false, matches)
+	return ModelAvailability(base, model, now)
 }
 
 // EqualCredentialCooldowns compares persisted scheduling state independently of observation time.
