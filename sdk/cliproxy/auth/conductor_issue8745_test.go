@@ -118,7 +118,7 @@ func (e *issue8745Executor) snapshot() (firstID string, execCalls, prepareCalls 
 
 func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-bound-1"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"request":{"aicode":{"continuationToken":"cont-bound-1"}},"contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 	unboundPayload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
 
 	err503 := &Error{
@@ -462,7 +462,7 @@ func TestIssue8745_PrepareReplayErrorDoesNotMarkResultOrMaskPriorUpstreamError(t
 
 func TestIssue8745_LaterRoundPrepareReplayPreservesPriorUpstreamError(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-later-round-replay"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"request":{"aicode":{"continuationToken":"cont-later-round-replay"}},"contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 	err503 := &Error{
 		Code:       "service_unavailable",
 		Message:    "No capacity available",
@@ -575,7 +575,7 @@ func TestIssue8745_LaterRoundPrepareReplayPreservesPriorUpstreamError(t *testing
 
 func TestIssue8745_HomeNextRoundUnavailablePinnedAuthPreservesPriorUpstreamError(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-home-round1-unavail"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"request":{"aicode":{"continuationToken":"cont-home-round1-unavail"}},"contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 	err503 := &Error{
 		Code:       "service_unavailable",
 		Message:    "No capacity available",
