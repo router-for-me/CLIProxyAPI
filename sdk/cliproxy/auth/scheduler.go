@@ -22,6 +22,7 @@ const (
 	schedulerStrategyRoundRobin         schedulerStrategy = 1
 	schedulerStrategyFillFirst          schedulerStrategy = 2
 	schedulerStrategyWeightedRoundRobin schedulerStrategy = 3
+	schedulerStrategyEarliestReset      schedulerStrategy = 4
 )
 
 // scheduledState describes how an auth currently participates in a model shard.
@@ -50,6 +51,7 @@ type authScheduler struct {
 	authProviders       map[string]string
 	authGenerations     map[string]scheduledGenerationMeta
 	mixedCursors        map[string]int
+	mixedResetCursors   map[string]string
 	mixedWeightedStates map[string]*smoothWeightedState
 }
 
@@ -164,6 +166,7 @@ func newAuthScheduler(selector Selector) *authScheduler {
 		authProviders:       make(map[string]string),
 		authGenerations:     make(map[string]scheduledGenerationMeta),
 		mixedCursors:        make(map[string]int),
+		mixedResetCursors:   make(map[string]string),
 		mixedWeightedStates: make(map[string]*smoothWeightedState),
 	}
 }
@@ -171,6 +174,8 @@ func newAuthScheduler(selector Selector) *authScheduler {
 // selectorStrategy maps a selector implementation to the scheduler semantics it should emulate.
 func selectorStrategy(selector Selector) schedulerStrategy {
 	switch selector.(type) {
+	case *EarliestResetSelector:
+		return schedulerStrategyEarliestReset
 	case *FillFirstSelector:
 		return schedulerStrategyFillFirst
 	case *WeightedRoundRobinSelector:
@@ -192,6 +197,7 @@ func (s *authScheduler) setSelector(selector Selector) {
 	s.strategy = selectorStrategy(selector)
 	s.weightedSelector = UnwrapWeightedRoundRobinSelector(selector)
 	clear(s.mixedCursors)
+	clear(s.mixedResetCursors)
 	clear(s.mixedWeightedStates)
 }
 
@@ -487,7 +493,7 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	if shard == nil {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
-	predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
+	predicate := routingQuotaPredicate(scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin), strategy, time.Now())
 	if strategy == schedulerStrategyWeightedRoundRobin {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -583,14 +589,14 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		shard := providerState.ensureModelLocked(modelKey, time.Now())
-		predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
+		predicate := routingQuotaPredicate(scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin), strategy, time.Now())
 		if picked := shard.pickReadyLocked(false, strategy, predicate); picked != nil {
 			return picked, providerKey, nil
 		}
 		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate)
 	}
 
-	predicate := scheduledAuthPredicate(eligibility, model, tried, "", strategy == schedulerStrategyWeightedRoundRobin)
+	predicate := routingQuotaPredicate(scheduledAuthPredicate(eligibility, model, tried, "", strategy == schedulerStrategyWeightedRoundRobin), strategy, time.Now())
 	candidateShards := make([]*modelScheduler, len(normalized))
 	bestPriority := 0
 	hasCandidate := false
@@ -649,6 +655,20 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	}
 
 	cursorKey := strings.Join(normalized, ",") + ":" + modelKey
+	if strategy == schedulerStrategyEarliestReset {
+		view := readyView{lastPicked: s.mixedResetCursors[cursorKey]}
+		for _, shard := range candidateShards {
+			if shard != nil && shard.readyByPriority[bestPriority] != nil {
+				view.flat = append(view.flat, shard.readyByPriority[bestPriority].all.flat...)
+			}
+		}
+		sort.Slice(view.flat, func(i, j int) bool { return view.flat[i].auth.ID < view.flat[j].auth.ID })
+		if picked := view.pickEarliestReset(predicate, now); picked != nil {
+			s.mixedResetCursors[cursorKey] = picked.auth.ID
+			return picked.auth, s.authProviders[picked.auth.ID], nil
+		}
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+	}
 	if strategy == schedulerStrategyWeightedRoundRobin {
 		entries := make([]*scheduledAuth, 0)
 		for _, shard := range candidateShards {
@@ -1520,6 +1540,8 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
 	}
 	var picked *scheduledAuth
 	switch strategy {
+	case schedulerStrategyEarliestReset:
+		picked = view.pickEarliestReset(predicate, time.Now())
 	case schedulerStrategyFillFirst:
 		picked = view.pickFirst(predicate)
 	case schedulerStrategyWeightedRoundRobin:
