@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -83,7 +84,10 @@ func codexWindowReset(auth *Auth, prefix string) time.Time {
 
 // routingQuotaExhausted is strategy-local and never writes cooldown state.
 func routingQuotaExhausted(auth *Auth, now time.Time, model ...string) bool {
-	snapshot := routingSnapshotForAuth(auth, now, model...)
+	return routingSnapshotExhausted(routingSnapshotForAuth(auth, now, model...), now, model...)
+}
+
+func routingSnapshotExhausted(snapshot *RoutingQuotaSnapshot, now time.Time, model ...string) bool {
 	if snapshot == nil {
 		return false
 	}
@@ -100,10 +104,23 @@ func routingQuotaExhausted(auth *Auth, now time.Time, model ...string) bool {
 	return !expired && snapshot.Denied
 }
 
+// Devin refresh observations describe the metered pool, not every model. Under
+// model-level cooling, actual model cooldowns remain authoritative; normalized
+// sources may still explicitly supply scoped windows.
+func routingQuotaExhaustedForRequest(ctx context.Context, auth *Auth, now time.Time, model string) bool {
+	if auth != nil && strings.EqualFold(auth.Provider, "devin") && ctx != nil && ctx.Value(routingQuotaDevinModelCoolingKey{}) == true {
+		if freshRoutingSnapshot(auth.Quota.Routing, now) {
+			return routingSnapshotExhausted(auth.Quota.Routing, now, model)
+		}
+		return false
+	}
+	return routingQuotaExhausted(auth, now, model)
+}
+
 func filterRoutingQuotaAuths(ctx context.Context, auths []*Auth, now time.Time, model string) []*Auth {
 	filtered := make([]*Auth, 0, len(auths))
 	for _, candidate := range auths {
-		if !routingQuotaExhausted(candidate, now, routingSelectionModel(ctx, candidate, model)) {
+		if !routingQuotaExhaustedForRequest(ctx, candidate, now, routingSelectionModel(ctx, candidate, model)) {
 			filtered = append(filtered, candidate)
 		}
 	}
@@ -115,7 +132,7 @@ func routingQuotaPredicate(predicate func(*scheduledAuth) bool, strategy schedul
 		return predicate
 	}
 	return func(entry *scheduledAuth) bool {
-		return predicate(entry) && !routingQuotaExhausted(entry.auth, now, routingSelectionModel(ctx, entry.auth, model))
+		return predicate(entry) && !routingQuotaExhaustedForRequest(ctx, entry.auth, now, routingSelectionModel(ctx, entry.auth, model))
 	}
 }
 
@@ -149,6 +166,7 @@ type routingQuotaModelKey struct{}
 const routingQuotaUnmappedPool = "__unmapped_quota_pool__"
 
 type routingQuotaResolverKey struct{}
+type routingQuotaDevinModelCoolingKey struct{}
 type routingQuotaModelResolver func(*Auth, string) string
 
 func (m *Manager) withRoutingQuotaResolver(ctx context.Context) context.Context {
@@ -161,6 +179,7 @@ func (m *Manager) withRoutingQuotaResolver(ctx context.Context) context.Context 
 	if ctx.Value(routingQuotaResolverKey{}) != nil {
 		return ctx
 	}
+	ctx = context.WithValue(ctx, routingQuotaDevinModelCoolingKey{}, m.devinModelLevelCoolingEnabled())
 	return context.WithValue(ctx, routingQuotaResolverKey{}, routingQuotaModelResolver(m.selectionModelForAuth))
 }
 

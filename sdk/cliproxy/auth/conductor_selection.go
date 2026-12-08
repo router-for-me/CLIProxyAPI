@@ -1154,6 +1154,9 @@ func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Conte
 			continue
 		}
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
+		if usesEarliestReset(selector) && routingQuotaExhaustedForRequest(ctx, candidate, now, checkModel) {
+			continue
+		}
 		if !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers) {
 			if authIDs == nil {
 				authIDs = make(map[string]struct{}, len(affinityCandidates))

@@ -46,6 +46,96 @@ func registerRoutingQuotaModels(t *testing.T, m *Manager, auths ...*Auth) {
 	m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
 }
 
+func TestEarliestResetDevinModelCoolingKeepsUnmeteredSibling(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, affinityEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(affinityEnabled), func(t *testing.T) {
+			var selector Selector = &EarliestResetSelector{}
+			if affinityEnabled {
+				affinity := NewSessionAffinitySelector(selector)
+				t.Cleanup(affinity.Stop)
+				selector = affinity
+			}
+			m := NewManager(nil, selector, nil)
+			cfg := &internalconfig.Config{}
+			cfg.Devin.ModelLevelCooling = true
+			m.SetConfig(cfg)
+			now := time.Now()
+			a := &Auth{ID: "devin-scoped-" + t.Name(), Provider: "devin", Status: StatusActive, Quota: QuotaState{
+				ObservedAt: now, Signals: map[string]string{"daily_quota_remaining_percent": "0", "daily_quota_reset_at": now.Add(time.Hour).Format(time.RFC3339)},
+			}, ModelStates: map[string]*ModelState{"metered": {
+				Status: StatusError, Unavailable: true, NextRetryAfter: now.Add(time.Hour),
+				Quota: QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: now.Add(time.Hour)},
+			}}}
+			registry.GetGlobalRegistry().RegisterClient(a.ID, "devin", []*registry.ModelInfo{{ID: "metered"}, {ID: "unmetered"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+			m.RegisterExecutor(schedulerTestExecutor{provider: "devin"})
+			if _, err := m.Register(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.SelectAuth(context.Background(), "devin", "unmetered", cliproxyexecutor.Options{}); err != nil {
+				t.Fatalf("unmetered model was blocked by metered refresh quota: %v", err)
+			}
+			if _, err := m.SelectAuth(context.Background(), "devin", "metered", cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("metered model lost its own quota cooldown")
+			}
+			// Reloading the config must immediately restore account-wide filtering.
+			m.SetConfig(&internalconfig.Config{})
+			if _, err := m.SelectAuth(context.Background(), "devin", "unmetered", cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("account-wide exhaustion was ignored after config reload")
+			}
+		})
+	}
+}
+
+func TestEarliestResetSnapshotExhaustionRebindsQuotaAffinity(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		for _, native := range []bool{false, true} {
+			t.Run(fmt.Sprintf("mixed=%v/native=%v", mixed, native), func(t *testing.T) {
+				affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &EarliestResetSelector{}, RebindOn: SessionAffinityRebindOnQuota})
+				t.Cleanup(affinity.Stop)
+				m := NewManager(nil, affinity, nil)
+				a, b, c := resetTestAuth("rebind-a-"+t.Name(), time.Hour), resetTestAuth("rebind-b-"+t.Name(), 2*time.Hour), resetTestAuth("rebind-c-"+t.Name(), 2*time.Hour)
+				registerRoutingQuotaModels(t, m, a, b, c)
+				opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: "quota-snapshot-session"}}
+				pick := func() *Auth {
+					t.Helper()
+					var a *Auth
+					var err error
+					if mixed {
+						a, _, _, err = m.pickNextMixed(context.Background(), []string{"codex"}, "scope-a", opts, nil)
+					} else {
+						a, _, err = m.pickNext(context.Background(), "codex", "scope-a", opts, nil)
+					}
+					if err != nil || a == nil {
+						t.Fatalf("pick failed: %v", err)
+					}
+					return a
+				}
+				if got := pick(); got.ID != a.ID {
+					t.Fatalf("initial binding = %s, want %s", got.ID, a.ID)
+				}
+				if native {
+					recordRoutingQuota(t, m, a.ID, "scope-a", "", "main", 100, time.Now().Add(time.Hour), false)
+				} else {
+					base, _ := m.GetByID(a.ID)
+					zero := 0.0
+					m.applyRoutingQuotaSnapshot(base, &RoutingQuotaSnapshot{Windows: []RoutingQuotaWindow{{PeriodSeconds: 604800, ResetAt: time.Now().Add(time.Hour), RemainingFraction: &zero}}}, time.Now())
+				}
+				replacement := pick()
+				if replacement.ID == a.ID {
+					t.Fatal("exhausted account remained bound")
+				}
+				for range 4 {
+					if got := pick(); got.ID != replacement.ID {
+						t.Fatalf("quota failover did not become sticky: %s then %s", replacement.ID, got.ID)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestEarliestResetModelScopedQuotaDoesNotBlockSibling(t *testing.T) {
 	withQuotaCooldownEnabled(t)
 	for _, affinity := range []bool{false, true} {

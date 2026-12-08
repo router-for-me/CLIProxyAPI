@@ -710,8 +710,8 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	entry["success"] = auth.Success
 	entry["failed"] = auth.Failed
 	entry["recent_requests"] = auth.RecentRequestsSnapshot(time.Now())
-	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)
-	if modelQuotas := modelQuotaObservationPayload(auth.Provider, auth.ModelStates); len(modelQuotas) > 0 {
+	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota, quota.v8)
+	if modelQuotas := modelQuotaObservationPayload(auth.Provider, auth.ModelStates, quota.v8); len(modelQuotas) > 0 {
 		entry["model_quotas"] = modelQuotas
 	}
 	if pluginID := quota.pluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]; pluginID != "" {
@@ -933,7 +933,10 @@ func authFileRequestRetryFromJSON(data []byte) (int, bool) {
 // quotaObservationPayload exposes only passive provider observations. Cooldown
 // fields are intentionally excluded so this management response cannot be
 // mistaken for scheduler state or influence scheduling behavior.
-func quotaObservationPayloadForProvider(provider string, quota coreauth.QuotaState) gin.H {
+func quotaObservationPayloadForProvider(provider string, quota coreauth.QuotaState, includeRouting bool) gin.H {
+	if !includeRouting {
+		quota.Routing = nil
+	}
 	if !coreauth.ProviderSupportsQuotaObservation(provider) {
 		return quotaObservationPayload(coreauth.QuotaState{Routing: quota.Routing})
 	}
@@ -956,7 +959,7 @@ func quotaObservationPayload(quota coreauth.QuotaState) gin.H {
 	return observed
 }
 
-func modelQuotaObservationPayload(provider string, states map[string]*coreauth.ModelState) gin.H {
+func modelQuotaObservationPayload(provider string, states map[string]*coreauth.ModelState, includeRouting bool) gin.H {
 	if !coreauth.ProviderSupportsQuotaObservation(provider) {
 		return gin.H{}
 	}
@@ -968,7 +971,7 @@ func modelQuotaObservationPayload(provider string, states map[string]*coreauth.M
 		if state.Quota.ObservedAt.IsZero() && len(state.Quota.Signals) == 0 {
 			continue
 		}
-		observations[model] = quotaObservationPayloadForProvider(provider, state.Quota)
+		observations[model] = quotaObservationPayloadForProvider(provider, state.Quota, includeRouting)
 	}
 	return observations
 }
