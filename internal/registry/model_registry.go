@@ -500,13 +500,21 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 // mutex. publish must be fast and must not call back into the registry or
 // block. The returned value reports whether the registration was applied.
 func (r *ModelRegistry) RegisterClientIfEpochCurrent(clientID, clientProvider string, expectedEpoch uint64, models []*ModelInfo, publish func() bool) bool {
+	return r.RegisterClientIfEpochCurrentWithCandidates(clientID, clientProvider, expectedEpoch, models, nil, publish)
+}
+
+// RegisterClientIfEpochCurrentWithCandidates registers a client's routable models and
+// records its pre-exclusion native model candidates for management discovery only if its
+// registration epoch still equals expectedEpoch and publish is non-nil. Passing empty models
+// with non-empty candidates unregisters routable models while retaining candidates.
+func (r *ModelRegistry) RegisterClientIfEpochCurrentWithCandidates(clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo, publish func() bool) bool {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	if r.clientEpochs[clientID] != expectedEpoch || publish == nil || !publish() {
 		return false
 	}
 	r.registerClientLocked(clientID, clientProvider, models, false)
-	r.setClientModelCandidatesLocked(clientID, clientProvider, nil)
+	r.setClientModelCandidatesLocked(clientID, clientProvider, candidates)
 	return true
 }
 
