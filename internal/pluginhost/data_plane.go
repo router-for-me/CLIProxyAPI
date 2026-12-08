@@ -57,6 +57,28 @@ func withDataPlaneUpstreamPath(ctx context.Context, upstreamPath string) context
 	return context.WithValue(ctx, dataPlaneUpstreamPathContextKey{}, upstreamPath)
 }
 
+// hostExecutionInProgressKey marks a context that is already running a host
+// model execution. A plugin called from inside that execution must not inherit
+// the declared target of the data-plane request that started it.
+type hostExecutionInProgressKey struct{}
+
+func withHostExecutionInProgress(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hostExecutionInProgressKey{}, true)
+}
+
+func hostExecutionInProgress(ctx context.Context) bool {
+	inProgress, _ := ctx.Value(hostExecutionInProgressKey{}).(bool)
+	return inProgress
+}
+
+// withoutDataPlaneUpstreamPath drops the declared target from a context.
+func withoutDataPlaneUpstreamPath(ctx context.Context) context.Context {
+	if dataPlaneUpstreamPathFromContext(ctx) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, dataPlaneUpstreamPathContextKey{}, "")
+}
+
 // dataPlaneUpstreamPathFromContext returns the upstream path of the plugin
 // data-plane route serving ctx, or "" for any other request.
 func dataPlaneUpstreamPathFromContext(ctx context.Context) string {
