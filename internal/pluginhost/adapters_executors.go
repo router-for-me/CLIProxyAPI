@@ -652,22 +652,10 @@ func (a *executorAdapter) homeExecutorUnavailableError() *coreauth.Error {
 	}
 }
 
-func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+func (a *executorAdapter) validateHomeLocalExecutorGrant(ctx context.Context) error {
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	if !local {
 		return nil
-	}
-	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
-	if req.Model != grant.Model {
-		return modelChanged
-	}
-	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
-		doc := ojson.NewDoc(body)
-		for _, path := range []string{"model", "request.model"} {
-			if value := doc.Get(path).String(); value != "" && value != grant.Model {
-				return modelChanged
-			}
-		}
 	}
 	a.host.mu.Lock()
 	loaded := a.homePlugin
@@ -687,6 +675,26 @@ func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, 
 		return a.homeExecutorUnavailableError()
 	}
 	return nil
+}
+
+func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local {
+		return nil
+	}
+	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
+	if req.Model != grant.Model {
+		return modelChanged
+	}
+	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
+		doc := ojson.NewDoc(body)
+		for _, path := range []string{"model", "request.model"} {
+			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+				return modelChanged
+			}
+		}
+	}
+	return a.validateHomeLocalExecutorGrant(ctx)
 }
 
 func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error) error {
@@ -748,6 +756,11 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
 	if errOutput != nil {
 		return preparedExecutorCall{}, errOutput
+	}
+	if inputRequested == sdktranslator.FormatOpenAIResponse {
+		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
+			return preparedExecutorCall{}, errExpand
+		}
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
@@ -1180,7 +1193,24 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 		return coreexecutor.Response{}, nil, errAvailable
 	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return coreexecutor.Response{}, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			return a.executeHostResponsesCompaction(ctx, auth, req, opts)
+		}
+	}
+	return a.executePreparedWithAttribution(ctx, auth, req, opts, nil)
+}
 
+func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, finalize func(coreexecutor.Response) (coreexecutor.Response, error)) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
 
 	defer func() {
@@ -1234,24 +1264,40 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		return coreexecutor.Response{}, nil, a.homeLocalExecutorError(ctx, errExecute)
 	}
 
+	var detail usage.Detail
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 		reporter.RecordFirstPacket()
-		detail := helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		detail = helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
 		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
 			detail.Measurements = usage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
 		}
-		reporter.Publish(ctx, detail)
-		reporter.EnsurePublished(ctx)
 	} else {
 		helps.ObservePluginUsageMeasurements(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
 
-	return coreexecutor.Response{
+	translatedResp := coreexecutor.Response{
 		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil),
 		Metadata: cloneAnyMap(pluginResp.Metadata),
 		Headers:  cloneHeader(pluginResp.Headers),
-	}, pluginResp.Attribution, nil
+	}
+	if finalize != nil {
+		finalResp, errFinalize := finalize(translatedResp)
+		if errFinalize != nil {
+			if reporter != nil {
+				reporter.PublishFailureWithDetail(ctx, detail, errFinalize)
+			}
+			return coreexecutor.Response{}, pluginResp.Attribution, errFinalize
+		}
+		translatedResp = finalResp
+	}
+
+	if reporter != nil {
+		reporter.Publish(ctx, detail)
+		reporter.EnsurePublished(ctx)
+	}
+
+	return translatedResp, pluginResp.Attribution, nil
 }
 
 func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
@@ -1265,6 +1311,26 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			errAvailable = a.homeExecutorUnavailableError()
 		}
 		return nil, nil, errAvailable
+	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return nil, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return nil, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			if opts.Alt == "responses/compact" {
+				return nil, nil, &pluginCompactionStatusError{
+					code: http.StatusBadRequest,
+					msg:  "streaming not supported for /responses/compact",
+				}
+			}
+			return a.executeHostResponsesCompactionStream(ctx, auth, req, opts)
+		}
 	}
 
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
@@ -1674,6 +1740,11 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 			errAvailable = a.homeExecutorUnavailableError()
 		}
 		return coreexecutor.Response{}, errAvailable
+	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, errGrant
+		}
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {

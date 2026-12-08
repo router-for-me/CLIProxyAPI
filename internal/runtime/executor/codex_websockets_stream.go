@@ -353,6 +353,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	// delivered as an in-stream chunk after the buffered handshake so downstream behaviour stays
 	// identical to the unbuffered path instead of silently turning into a credential failover.
 	var bootstrapTerminalErr error
+	var bootstrapDisconnectErr error
 	sawOutputDelta := false
 
 	if buffering {
@@ -444,10 +445,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 
 			if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
 				if sess != nil {
+					e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_error", wsErr)
 					if timeoutReached && len(bufferedChunks) > 0 {
-						e.invalidateUpstreamConn(sess, conn, "upstream_error", wsErr)
-					} else {
-						e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_error", wsErr)
+						bootstrapDisconnectErr = wsErr
 					}
 					sess.clearActive(conn, readCh)
 					unlockStreamSession()
@@ -483,18 +483,21 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				// can deliver anything.
 				overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
 				usageLimitFailover := isCodexUsageLimitError(terminalBody)
-				billingQuotaFailover := isCodexBillingQuotaError(terminalBody)
-				failoverPending := overloadFailover || usageLimitFailover || billingQuotaFailover
+				accountQuotaFailover := isCodexAccountQuotaError(terminalBody)
+				failoverPending := overloadFailover || usageLimitFailover || accountQuotaFailover
 				if failoverPending && timeoutReached {
 					failoverPending = false
 					helps.LogWithRequestID(ctx).Debugf("codex websockets executor: bootstrap overload rejection after %d messages read / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
 				}
 				notifyDisconnect := !failoverPending && len(bufferedChunks) > 0
 				if sess != nil {
-					if notifyDisconnect {
+					if notifyDisconnect && !timeoutReached {
 						e.invalidateUpstreamConn(sess, conn, "terminal_failure", streamErr)
 					} else {
 						e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "terminal_failure", streamErr)
+						if notifyDisconnect {
+							bootstrapDisconnectErr = streamErr
+						}
 					}
 					sess.clearActive(conn, readCh)
 					unlockStreamSession()
@@ -519,7 +522,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					// Fail the attempt before the downstream headers are committed so the
 					// conductor can transparently retry on another credential, and report the
 					// status the upstream refused to put on the wire.
-					if billingQuotaFailover || usageLimitFailover {
+					if accountQuotaFailover || usageLimitFailover {
 						helps.LogWithRequestID(ctx).Debugf("codex websockets executor: bootstrap quota rejection after %d messages read, failing over", bufferedFrames)
 						return nil, streamErr
 					}
@@ -634,6 +637,36 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	if bootstrapTerminalErr != nil {
 		if isEphemeralSession {
 			closeCodexWebsocketSession(sess, "bootstrap_terminal_error")
+		}
+		if bootstrapDisconnectErr != nil && sess != nil {
+			// Deliver the buffered payloads and terminal error to the conductor before
+			// notifying the downstream websocket disconnect; otherwise the disconnect can
+			// cancel the request context before the conductor reads the terminal error.
+			errCh := make(chan cliproxyexecutor.StreamChunk)
+			go func() {
+				defer close(errCh)
+				sendChunk := func(chunk cliproxyexecutor.StreamChunk) bool {
+					if ctx == nil {
+						errCh <- chunk
+						return true
+					}
+					select {
+					case errCh <- chunk:
+						return true
+					case <-ctx.Done():
+						return false
+					}
+				}
+				for _, chunk := range bufferedChunks {
+					if !sendChunk(cliproxyexecutor.StreamChunk{Payload: chunk}) {
+						sess.notifyUpstreamDisconnect(bootstrapDisconnectErr)
+						return
+					}
+				}
+				_ = sendChunk(cliproxyexecutor.StreamChunk{Err: bootstrapTerminalErr})
+				sess.notifyUpstreamDisconnect(bootstrapDisconnectErr)
+			}()
+			return &cliproxyexecutor.StreamResult{Headers: upstreamHeaders, Chunks: errCh}, nil
 		}
 		// The upstream connection was already invalidated and released in the terminal-failure
 		// branch above, so only the buffered payloads plus the in-stream error remain to emit.
