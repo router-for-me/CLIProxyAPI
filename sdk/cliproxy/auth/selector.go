@@ -18,14 +18,13 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
-	log "github.com/sirupsen/logrus"
-
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	log "github.com/sirupsen/logrus"
 )
 
 // RoundRobinSelector provides a simple provider scoped round-robin selection strategy.
@@ -801,18 +800,10 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 }
 
 func authPriority(auth *Auth) int {
-	if auth == nil || auth.Attributes == nil {
+	if auth == nil {
 		return 0
 	}
-	raw := strings.TrimSpace(auth.Attributes["priority"])
-	if raw == "" {
-		return 0
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	return parsed
+	return CandidatePriority(auth.Attributes)
 }
 
 func authWeight(auth *Auth) int64 {
@@ -1105,14 +1096,7 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 // credential that follows the previous pick even when candidates were filtered out in
 // between. An empty lastID starts at the head.
 func successorIndex(available []*Auth, lastID string) int {
-	if lastID == "" {
-		return 0
-	}
-	index := sort.Search(len(available), func(i int) bool { return available[i].ID > lastID })
-	if index >= len(available) {
-		return 0
-	}
-	return index
+	return PickReadyIndex(len(available), lastID, func(i int) string { return available[i].ID }, nil)
 }
 
 // ensureRotationKey ensures the rotation map has capacity for the given key.
@@ -1427,7 +1411,7 @@ type SessionAffinitySelector struct {
 	subagentAffinity    bool
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
-	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
+	rebindOnNeverModels atomic.Pointer[SessionRebindModels]
 }
 
 const (
@@ -1478,16 +1462,20 @@ func NormalizeSessionAffinityRebindOnModels(models []string) []string {
 	return out
 }
 
-func buildSessionAffinityRebindOnModelsSet(models []string) *map[string]struct{} {
+// SessionRebindModels is an immutable policy for model-specific sticky bindings.
+type SessionRebindModels struct{ models map[string]struct{} }
+
+// NewSessionRebindModels compiles model names with the same canonicalization as routing.
+func NewSessionRebindModels(models []string) SessionRebindModels {
 	normalized := NormalizeSessionAffinityRebindOnModels(models)
 	if len(normalized) == 0 {
-		return nil
+		return SessionRebindModels{}
 	}
 	set := make(map[string]struct{}, len(normalized))
 	for _, modelKey := range normalized {
 		set[modelKey] = struct{}{}
 	}
-	return &set
+	return SessionRebindModels{models: set}
 }
 
 // SetRebindOnModels atomically replaces the per-model "never" rebind list
@@ -1496,7 +1484,8 @@ func (s *SessionAffinitySelector) SetRebindOnModels(models []string) {
 	if s == nil {
 		return
 	}
-	s.rebindOnNeverModels.Store(buildSessionAffinityRebindOnModelsSet(models))
+	compiled := NewSessionRebindModels(models)
+	s.rebindOnNeverModels.Store(&compiled)
 }
 
 func (s *SessionAffinitySelector) hasPerModelRebindNever() bool {
@@ -1504,7 +1493,7 @@ func (s *SessionAffinitySelector) hasPerModelRebindNever() bool {
 		return false
 	}
 	modelsPtr := s.rebindOnNeverModels.Load()
-	return modelsPtr != nil && len(*modelsPtr) > 0
+	return modelsPtr != nil && len(modelsPtr.models) > 0
 }
 
 func (s *SessionAffinitySelector) isPerModelRebindNever(model string) bool {
@@ -1512,15 +1501,10 @@ func (s *SessionAffinitySelector) isPerModelRebindNever(model string) bool {
 		return false
 	}
 	modelsPtr := s.rebindOnNeverModels.Load()
-	if modelsPtr == nil || len(*modelsPtr) == 0 {
+	if modelsPtr == nil || len(modelsPtr.models) == 0 {
 		return false
 	}
-	key := canonicalModelLookupKey(model)
-	if key == "" {
-		return false
-	}
-	_, ok := (*modelsPtr)[key]
-	return ok
+	return (*modelsPtr).Mode("", model) == SessionAffinityRebindOnNever
 }
 
 func (s *SessionAffinitySelector) rebindNeverForModel(model string) bool {
@@ -3286,7 +3270,7 @@ func (s *SessionAffinitySelector) InvalidateDisabledAuth(authID string) {
 		return
 	}
 	protectedModels := s.rebindOnNeverModels.Load()
-	if protectedModels == nil || len(*protectedModels) == 0 {
+	if protectedModels == nil || len(protectedModels.models) == 0 {
 		_ = s.InvalidateAuthCount(authID)
 		return
 	}
@@ -3295,7 +3279,7 @@ func (s *SessionAffinitySelector) InvalidateDisabledAuth(authID string) {
 		if key == "" {
 			return false
 		}
-		_, ok := (*protectedModels)[key]
+		_, ok := protectedModels.models[key]
 		return ok
 	}
 	if s.cache != nil {
@@ -4230,4 +4214,35 @@ func extractResponsesAPIContent(content ojson.Result) string {
 // Deprecated: Use ExtractSessionID instead.
 func extractSessionID(payload []byte) string {
 	return ExtractSessionID(nil, payload, nil)
+}
+
+// ModelAvailability reports the same selection decision used by the standalone
+// scheduler, including the reason and effective deadline for an excluded key.
+func ModelAvailability(auth *Auth, model string, now time.Time) (blocked bool, reason string, next time.Time) {
+	blocked, kind, next := isAuthBlockedForModel(auth, model, now)
+	switch kind {
+	case blockReasonCooldown:
+		reason = "cooldown"
+	case blockReasonDisabled:
+		reason = "disabled"
+	case blockReasonOther:
+		reason = "other"
+	}
+	return
+}
+
+// RebindForFailure reports whether a quota-only session binding can move after this error.
+func RebindForFailure(err *Error) bool { return shouldRebindSessionAffinityOnError(err) }
+
+// Mode resolves the global rebind policy and the per-model override.
+func (models SessionRebindModels) Mode(global, model string) string {
+	if _, ok := models.models[canonicalModelLookupKey(model)]; ok {
+		return SessionAffinityRebindOnNever
+	}
+	return normalizeSessionAffinityRebindOn(global)
+}
+
+// SessionQuotaBlocked reports whether a quota-only binding can be reassigned.
+func SessionQuotaBlocked(auth *Auth, model string, now time.Time) bool {
+	return isAuthBlockedByQuotaOrAuthForModel(auth, model, now)
 }

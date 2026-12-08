@@ -6,6 +6,9 @@ package config
 
 import internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 
+type RequestScopedErrorRule = internalconfig.RequestScopedErrorRule
+type CloakConfig = internalconfig.CloakConfig
+
 type SDKConfig = internalconfig.SDKConfig
 
 type Config = internalconfig.Config

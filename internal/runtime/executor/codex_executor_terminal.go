@@ -384,6 +384,10 @@ func codexQuotaErrorScope(body []byte, modelLevelCooling bool) (isUsageLimit boo
 }
 
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
+	return codexStatusErrAt(statusCode, headers, body, modelLevelCooling, time.Now())
+}
+
+func codexStatusErrAt(statusCode int, headers http.Header, body []byte, modelLevelCooling bool, now time.Time) statusErr {
 	errCode := statusCode
 	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(body, modelLevelCooling)
 	if transientCapacity || isUsageLimit || isAccountQuota {
@@ -395,10 +399,10 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 	// the generic Retry-After header. Other 429s and recoverable transient
 	// upstream errors honour the upstream header so capacity rejections cool
 	// until their real deadline.
-	if retryAfter := parseCodexRetryAfter(errCode, body, time.Now()); retryAfter != nil {
+	if retryAfter := parseCodexRetryAfter(errCode, body, now); retryAfter != nil {
 		err.retryAfter = retryAfter
 	} else if shouldParseCodexRetryAfterHeader(errCode) {
-		if retryAfter := parseRetryAfterHeader(headers, time.Now()); retryAfter != nil {
+		if retryAfter := parseRetryAfterHeader(headers, now); retryAfter != nil {
 			err.retryAfter = retryAfter
 		}
 	}
@@ -865,4 +869,9 @@ func isCodexOverloadBootstrapFailure(body []byte) bool {
 	default:
 		return false
 	}
+}
+
+// CodexReportedFailure classifies a status/body report from a legacy CPA node.
+func CodexReportedFailure(status int, body []byte, modelLevelCooling bool, observed time.Time) error {
+	return codexStatusErrAt(status, nil, body, modelLevelCooling, observed)
 }

@@ -1,0 +1,157 @@
+package auth
+
+import (
+	"context"
+	"maps"
+	"sort"
+	"time"
+
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+// CredentialCooldowns captures independent model and account cooldown layers for persistence.
+func CredentialCooldowns(auth *Auth, now time.Time, coolingDisabled bool) []CooldownStateRecord {
+	if auth == nil || auth.ID == "" || auth.Disabled || auth.Status == StatusDisabled {
+		return nil
+	}
+	records := make([]CooldownStateRecord, 0, 1+len(auth.ModelStates))
+	if record, ok := authCooldownStateRecord(auth, now); ok && (!coolingDisabled || isForceCooldownRecordAt(record, now)) {
+		records = append(records, record)
+	}
+	for model, state := range auth.ModelStates {
+		if record, ok := modelCooldownStateRecord(auth, model, state, now); ok && (!coolingDisabled || isForceCooldownRecordAt(record, now)) {
+			records = append(records, record)
+		}
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].Model < records[j].Model
+	})
+	return records
+}
+
+// CredentialResultPolicy contains the configuration that affects an execution outcome.
+// Hosts resolve credential-specific overrides before entering their storage transaction.
+type CredentialResultPolicy struct {
+	CodexModelLevelCooling        bool
+	DisableCooling                bool
+	DevinModelLevelCooling        bool
+	TransientErrorCooldownSeconds int
+}
+
+// CredentialFailureFromError preserves the same typed scope and retry hint used by
+// the local conductor. A zero retry duration is distinct from a missing hint.
+func CredentialFailureFromError(err error) *coreusage.CredentialFailure {
+	if err == nil {
+		return nil
+	}
+	return &coreusage.CredentialFailure{Code: resultErrorFromError(err).Code, CredentialScope: isCredentialScopedError(err), RetryAfter: retryAfterFromError(err)}
+}
+
+// ApplyCredentialResult applies the standalone availability rules to an exclusively
+// owned credential. The caller owns identity/version fencing, counters, storage,
+// and publication. Model is the host's already-resolved upstream state key.
+// No hooks, network requests, registry changes or background jobs are triggered.
+func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy CredentialResultPolicy) {
+	if auth == nil || now.IsZero() {
+		return
+	}
+	applyCredentialResult(context.Background(), auth, result, result.Model, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+}
+
+// RestoreCredentialCooldowns restores the SDK-private layers onto the host's current
+// scheduling projection. Apply model records before the enclosing account record.
+func RestoreCredentialCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled bool) {
+	for _, record := range records {
+		if record.Model != "" {
+			restoreCredentialCooldown(auth, record, now, false, coolingDisabled)
+		}
+	}
+	for _, record := range records {
+		if record.Model == "" {
+			restoreCredentialCooldown(auth, record, now, false, coolingDisabled)
+		}
+	}
+}
+
+// EqualCredentialCooldowns compares persisted scheduling state independently of observation time.
+func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, left := range a {
+		right := b[i]
+		left.UpdatedAt = right.UpdatedAt
+		if left.IndependentState != nil && right.IndependentState != nil {
+			c := *left.IndependentState
+			c.UpdatedAt = right.IndependentState.UpdatedAt
+			left.IndependentState = &c
+		}
+		if !cooldownStateRecordEqual(left, right) {
+			return false
+		}
+	}
+	return true
+}
+
+// SkipsCredentialCooldown reports outcomes that carry diagnostics only.
+func SkipsCredentialCooldown(err *Error) bool { return shouldSkipCredentialCooldown(err) }
+
+// ResultPolicyForConfig projects the SDK configuration used by a control plane.
+func ResultPolicyForConfig(cfg *config.Config) CredentialResultPolicy {
+	if cfg == nil {
+		return CredentialResultPolicy{}
+	}
+	return CredentialResultPolicy{
+		DisableCooling:                cfg.DisableCooling,
+		TransientErrorCooldownSeconds: cfg.TransientErrorCooldownSeconds,
+		DevinModelLevelCooling:        cfg.Devin.ModelLevelCooling,
+		CodexModelLevelCooling:        cfg.Codex.ModelLevelCooling,
+	}
+}
+
+// QuotaRecoveryWindow predicts a model 429 deadline without applying an outcome.
+// A provider hint leaves the exponential backoff level unchanged. An active
+// window may be extended, but concurrent reports cannot shorten or escalate it.
+func QuotaRecoveryWindow(q QuotaState, at time.Time, retry *time.Duration) (time.Time, int) {
+	if retry == nil {
+		return quotaCooldownAfterFailure(q, at)
+	}
+	next := at.Add(max(*retry, minQuotaCooldownFloor)).Round(0)
+	if q.NextRecoverAt.After(next) {
+		next = q.NextRecoverAt
+	}
+	return next, q.BackoffLevel
+}
+
+// ClearDisabledCredentialCooldowns applies a cooling-policy change to an owned snapshot.
+func ClearDisabledCredentialCooldowns(a *Auth, now time.Time) bool {
+	return a != nil && clearDisabledCooldownStateForAuth(a, now)
+}
+
+// ReleaseCredentialQuota removes an account-level quota and restores independent model failures.
+func ReleaseCredentialQuota(a *Auth, now time.Time) bool {
+	if a == nil || a.Quota.Reason != "credential_quota" {
+		return false
+	}
+	releaseCredentialQuota(a, a.Clone(), now, false)
+	return true
+}
+
+// CloneCredentialCooldowns copies a snapshot, including its nested model states.
+func CloneCredentialCooldowns(records []CooldownStateRecord) []CooldownStateRecord {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]CooldownStateRecord, len(records))
+	for i, rec := range records {
+		rec.LastError = cloneError(rec.LastError)
+		rec.NonAuthCredentialLastError = cloneError(rec.NonAuthCredentialLastError)
+		rec.IndependentState = rec.IndependentState.Clone()
+		rec.Quota = rec.Quota.Clone()
+		rec.CooldownSignals = maps.Clone(rec.CooldownSignals)
+		rec.IndependentCooldownSignals = maps.Clone(rec.IndependentCooldownSignals)
+		out[i] = rec
+	}
+	return out
+}

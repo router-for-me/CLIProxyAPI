@@ -25,7 +25,7 @@ func ReportHomeAuthPreparationFailure(ctx context.Context, auth *Auth, status in
 	if model == "" || auth == nil {
 		return
 	}
-	publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), status, string(body))
+	publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), coreusage.Failure{StatusCode: status, Body: string(body)})
 }
 
 // ReportHomeUnauthorized publishes a result-only zero-token usage record for an
@@ -45,10 +45,10 @@ func (m *Manager) reportHomeUnauthorized(ctx context.Context, auth *Auth, provid
 	if failureBody == "" {
 		failureBody = "upstream unauthorized"
 	}
-	publishHomeCredentialFailure(ctx, auth, provider, model, accessTokenSHA256, http.StatusUnauthorized, failureBody)
+	publishHomeCredentialFailure(ctx, auth, provider, model, accessTokenSHA256, coreusage.Failure{StatusCode: http.StatusUnauthorized, Body: failureBody})
 }
 
-func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, model, accessTokenSHA256 string, status int, failureBody string) {
+func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, model, accessTokenSHA256 string, failure coreusage.Failure) {
 	if auth == nil {
 		return
 	}
@@ -97,9 +97,6 @@ func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, mod
 		Generate:          coreusage.GenerateFlag(false),
 		RequestedAt:       time.Now(),
 		Failed:            true,
-		Fail: coreusage.Failure{
-			StatusCode: status,
-			Body:       failureBody,
-		},
+		Fail:              failure,
 	})
 }
