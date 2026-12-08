@@ -29,7 +29,7 @@ func resetTestAuth(id string, delay time.Duration) *Auth {
 func TestEarliestResetSelection(t *testing.T) {
 	t.Parallel()
 	for _, path := range []string{"selector", "scheduler"} {
-		for _, scenario := range []string{"weekly", "unknown", "equal", "stale", "priority", "exhausted", "disabled", "expired"} {
+		for _, scenario := range []string{"weekly", "unknown", "equal", "stale", "priority", "exhausted", "denied", "disabled", "expired"} {
 			t.Run(path+"/"+scenario, func(t *testing.T) {
 				a, b := resetTestAuth("a", 72*time.Hour), resetTestAuth("b", 24*time.Hour)
 				want := []string{"b", "b"}
@@ -49,6 +49,9 @@ func TestEarliestResetSelection(t *testing.T) {
 				case "exhausted":
 					b.Quota.Signals["X-Codex-Primary-Used-Percent"] = "100"
 					b.Attributes = map[string]string{"priority": "10"}
+					want = []string{"a", "a"}
+				case "denied":
+					b.Quota.Signals["X-Codex-Allowed"] = "False"
 					want = []string{"a", "a"}
 				case "disabled":
 					b.Disabled = true

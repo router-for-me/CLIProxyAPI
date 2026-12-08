@@ -113,7 +113,7 @@ func routingQuotaExhausted(auth *Auth, now time.Time) bool {
 		}
 		hasExpiredWindow = true
 	}
-	return !hasExpiredWindow && (quotaSignal(auth, "X-Codex-Allowed") == "false" || quotaSignal(auth, "X-Codex-Limit-Reached") == "true")
+	return !hasExpiredWindow && (strings.EqualFold(quotaSignal(auth, "X-Codex-Allowed"), "false") || strings.EqualFold(quotaSignal(auth, "X-Codex-Limit-Reached"), "true"))
 }
 
 func filterRoutingQuotaAuths(auths []*Auth, now time.Time) []*Auth {
