@@ -897,14 +897,15 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 
 	projectID, paidTierID, errProject := e.fetchAntigravityProjectIDWithTier(ctx, updated, token)
 	if errProject != nil {
-		var upstreamErr *antigravity.HTTPStatusError
-		if errors.As(errProject, &upstreamErr) {
-			cliproxyauth.ReportHomeAuthPreparationFailure(ctx, updated, upstreamErr.StatusCode(), upstreamErr.ResponseBody())
-		}
 		if ctx != nil && ctx.Err() != nil && antigravityStatusCodeFromError(errProject) == 0 {
 			return nil, errProject
 		}
 		preparedErr := prepareAntigravityProjectIDError(errProject)
+		var upstreamErr *antigravity.HTTPStatusError
+		if errors.As(errProject, &upstreamErr) {
+			rules := cliproxyauth.ResolveRequestScopedErrorRules(updated, e.cfg)
+			cliproxyauth.ReportHomeAuthPreparationFailure(ctx, updated, cliproxyauth.UsageFailureFromError(updated.Provider, preparedErr, rules))
+		}
 		if preparedErr.tosViolation {
 			closeAntigravityAuthIdleTransports(updated)
 			e.applyAntigravityTOSState(e.cfg, updated, antigravityResponseBodyFromError(errProject))
@@ -1775,14 +1776,15 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 		}
 		projectID, paidTierID, errProject := e.fetchAntigravityProjectIDWithTier(callCtx, auth, accessToken)
 		if errProject != nil {
-			var upstreamErr *antigravity.HTTPStatusError
-			if errors.As(errProject, &upstreamErr) {
-				cliproxyauth.ReportHomeAuthPreparationFailure(callCtx, auth, upstreamErr.StatusCode(), upstreamErr.ResponseBody())
-			}
 			if callCtx != nil && callCtx.Err() != nil && antigravityStatusCodeFromError(errProject) == 0 {
 				return "", errProject
 			}
 			preparedErr := prepareAntigravityProjectIDError(errProject)
+			var upstreamErr *antigravity.HTTPStatusError
+			if errors.As(errProject, &upstreamErr) {
+				rules := cliproxyauth.ResolveRequestScopedErrorRules(auth, e.cfg)
+				cliproxyauth.ReportHomeAuthPreparationFailure(callCtx, auth, cliproxyauth.UsageFailureFromError(auth.Provider, preparedErr, rules))
+			}
 			if preparedErr.tosViolation {
 				closeAntigravityAuthIdleTransports(auth)
 				e.applyAntigravityTOSState(e.cfg, auth, antigravityResponseBodyFromError(errProject))

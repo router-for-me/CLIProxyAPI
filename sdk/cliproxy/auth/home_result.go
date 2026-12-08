@@ -17,15 +17,15 @@ type homeAuthPreparationModelKey struct{}
 // ReportHomeAuthPreparationFailure publishes an upstream 401 or 429 using the
 // credential snapshot used for that call. Report from the preparer, not from each
 // request waiting on a shared preparation.
-func ReportHomeAuthPreparationFailure(ctx context.Context, auth *Auth, status int, body []byte) {
-	if ctx == nil || (status != http.StatusUnauthorized && status != http.StatusTooManyRequests) {
+func ReportHomeAuthPreparationFailure(ctx context.Context, auth *Auth, failure coreusage.Failure) {
+	if ctx == nil || (failure.StatusCode != http.StatusUnauthorized && failure.StatusCode != http.StatusTooManyRequests) {
 		return
 	}
 	model, _ := ctx.Value(homeAuthPreparationModelKey{}).(string)
 	if model == "" || auth == nil {
 		return
 	}
-	publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), coreusage.Failure{StatusCode: status, Body: string(body)})
+	publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), failure)
 }
 
 // ReportHomeUnauthorized publishes a result-only zero-token usage record for an

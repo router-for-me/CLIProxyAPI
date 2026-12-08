@@ -29,7 +29,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	internalutil "github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -3177,16 +3176,7 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 	}
 	if result.stateOnly {
 		if result.Error != nil {
-			// Older Home nodes match local rules against the original body and empty reporting code.
-			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), coreusage.Failure{
-				StatusCode: result.Error.HTTPStatus,
-				Body:       result.Error.Error(),
-				Credential: &coreusage.CredentialFailure{
-					Code:            result.Error.Code,
-					CredentialScope: result.CredentialScope,
-					RetryAfter:      result.RetryAfter,
-				},
-			})
+			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.UsageFailure())
 		}
 	} else {
 		m.hook.OnResult(ctx, result)
@@ -5423,6 +5413,12 @@ func isExplicitModelNotFoundError(err error, requestedModel string) bool {
 	}
 	if isModelNotFoundIdentifier(errorCodeFromError(err)) {
 		return true
+	}
+	if status := statusCodeFromError(err); status == http.StatusBadRequest || status == http.StatusNotFound {
+		// Some upstreams return the machine code as the entire response body.
+		if strings.EqualFold(strings.TrimSpace(extractErrorBody(err)), "model_not_found") {
+			return true
+		}
 	}
 	var authErr *Error
 	if errors.As(err, &authErr) && authErr != nil {

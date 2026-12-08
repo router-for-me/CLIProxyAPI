@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -48,13 +49,41 @@ func (p CredentialResultPolicy) CredentialScopedFailure(provider string, err *Er
 		statusCodeFromResult(err) == http.StatusTooManyRequests && !isForceCooldownError(err) && isDevinQuotaExhaustionMessage(err.Message))
 }
 
-// CredentialFailureFromError preserves the same typed scope and retry hint used by
-// the local conductor. A zero retry duration is distinct from a missing hint.
-func CredentialFailureFromError(err error) *coreusage.CredentialFailure {
-	if err == nil {
-		return nil
+// UsageFailure returns the classified execution failure for a usage record.
+func (r Result) UsageFailure() coreusage.Failure {
+	if r.Error == nil {
+		return coreusage.Failure{}
 	}
-	return &coreusage.CredentialFailure{Code: resultErrorFromError(err).Code, CredentialScope: isCredentialScopedError(err), RetryAfter: retryAfterFromError(err)}
+	return coreusage.Failure{
+		StatusCode:      r.Error.HTTPStatus,
+		Body:            r.Error.Message,
+		Code:            r.Error.Code,
+		CredentialScope: r.CredentialScope,
+		RetryAfter:      r.RetryAfter,
+		StateOnly:       r.stateOnly,
+	}
+}
+
+// UsageFailureFromError applies the conductor's classification and configured rules
+// while the provider's typed error and original response body are still available.
+func UsageFailureFromError(provider string, err error, rules []config.RequestScopedErrorRule) coreusage.Failure {
+	if err == nil {
+		return coreusage.Failure{}
+	}
+	result := Result{
+		Provider:        provider,
+		Error:           resultErrorFromError(err),
+		CredentialScope: isCredentialScopedError(err),
+		RetryAfter:      retryAfterFromError(err),
+	}
+	action, matched := MatchRequestScopedErrorRules(rules, err)
+	applyRequestScopedActionToResult(err, action, matched, &result)
+	failure := result.UsageFailure()
+	failure.Body = extractErrorBody(err)
+	if failure.StatusCode == 0 {
+		failure.StatusCode = clienterror.HTTPStatusFromError(err)
+	}
+	return failure
 }
 
 // ApplyCredentialResult applies the standalone availability rules to an exclusively

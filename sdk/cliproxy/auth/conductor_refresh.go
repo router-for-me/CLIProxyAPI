@@ -211,21 +211,9 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 		}
 	}
 
-	expiry, hasExpiry := a.ExpirationTime()
-
-	if interval := authPreferredInterval(a); interval > 0 {
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) {
-				return true
-			}
-			if expiry.Sub(now) <= interval {
-				return true
-			}
-		}
-		if lastRefresh.IsZero() {
-			return true
-		}
-		return now.Sub(lastRefresh) >= interval
+	expiry, _ := a.ExpirationTime()
+	if preferred := authPreferredInterval(a); preferred > 0 {
+		return TokenRefreshDue(now, lastRefresh, expiry, preferred, nil)
 	}
 
 	provider := strings.ToLower(a.Provider)
@@ -233,22 +221,7 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if d, errParse := time.ParseDuration(m.antigravityRefreshPolicy(a).lead); errParse == nil && d > 0 {
 		lead = &d
 	}
-	if lead == nil {
-		return false
-	}
-	if *lead <= 0 {
-		if hasExpiry && !expiry.IsZero() {
-			return now.After(expiry)
-		}
-		return false
-	}
-	if hasExpiry && !expiry.IsZero() {
-		return expiry.Sub(now) <= *lead
-	}
-	if !lastRefresh.IsZero() {
-		return now.Sub(lastRefresh) >= *lead
-	}
-	return true
+	return TokenRefreshDue(now, lastRefresh, expiry, 0, lead)
 }
 
 func authPreferredInterval(a *Auth) time.Duration {

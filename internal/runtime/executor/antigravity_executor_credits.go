@@ -3148,8 +3148,3 @@ func redactTOSAppealURL(raw string) string {
 	}
 	return trimmed
 }
-
-// AntigravityReportedFailure classifies a status/body report from a legacy CPA node.
-func AntigravityReportedFailure(status int, body []byte) error {
-	return newAntigravityStatusErr(status, body)
-}

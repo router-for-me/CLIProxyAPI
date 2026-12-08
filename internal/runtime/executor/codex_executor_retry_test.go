@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestCodexQuotaErrorCredentialScope(t *testing.T) {
@@ -56,7 +57,14 @@ func TestCodexQuotaErrorCredentialScope(t *testing.T) {
 			if got != test.want {
 				t.Errorf("credential scope = %t, want %t; actual error type %T", got, test.want, err)
 			}
+			failure := auth.UsageFailureFromError("codex", err, nil)
+			if failure.CredentialScope != test.want {
+				t.Errorf("reported credential scope = %t, want %t", failure.CredentialScope, test.want)
+			}
 			if test.want && strings.Contains(test.body, "resets_in_seconds") {
+				if failure.RetryAfter == nil || *failure.RetryAfter != time.Hour {
+					t.Errorf("reported retry = %v, want 1h", failure.RetryAfter)
+				}
 				var retry interface{ RetryAfter() *time.Duration }
 				if !errors.As(err, &retry) || retry.RetryAfter() == nil || *retry.RetryAfter() != time.Hour {
 					t.Errorf("real Codex quota error must preserve its one-hour reset: %v", err)

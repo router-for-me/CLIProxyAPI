@@ -1097,6 +1097,10 @@ func TestFailFromErrorsPrefersResponseBody(t *testing.T) {
 	}
 }
 
+func failFromErrors(errs ...error) usage.Failure {
+	return (&UsageReporter{}).failFromErrors(context.Background(), errs...)
+}
+
 func TestFailFromErrorsMapsContextStatuses(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1515,9 +1519,13 @@ func TestFailFromErrorsCarriesRequestScopedCode(t *testing.T) {
 			t.Fatalf("request-scoped classification lost during usage reporting: %+v", fail)
 		}
 	}
+	badRequest := failFromErrors(&cliproxyauth.Error{HTTPStatus: http.StatusBadRequest, Message: "invalid input"})
+	if badRequest.Code != usage.FailureRequestScopedCode {
+		t.Fatalf("upstream request fault should leave credentials available: %+v", badRequest)
+	}
 	plain := failFromErrors(&cliproxyauth.Error{HTTPStatus: http.StatusBadRequest, Message: "model_not_found"})
-	if plain.Code != "" {
-		t.Fatalf("upstream model rejection gained request-scoped classification: %+v", plain)
+	if plain.Code != "model_not_found" {
+		t.Fatalf("upstream model rejection lost its model classification: %+v", plain)
 	}
 
 	rules := []config.RequestScopedErrorRule{
@@ -2317,11 +2325,12 @@ func TestStripUsageMetadataContinuationNonTerminalGuard(t *testing.T) {
 }
 
 func TestUpdateAccessTokenFingerprintPreservesAndResolvesConfigRules(t *testing.T) {
+	// An unclassified 403 makes a removed rule distinguishable from the SDK default.
 	cfg := &config.Config{
 		OAuthRequestScopedErrors: map[string][]config.RequestScopedErrorRule{
 			"antigravity": {
 				{
-					Status: http.StatusBadRequest,
+					Status: http.StatusForbidden,
 					Match:  []string{"global_rule_marker"},
 					Action: cliproxyauth.RequestScopedActionStop,
 				},
@@ -2331,13 +2340,13 @@ func TestUpdateAccessTokenFingerprintPreservesAndResolvesConfigRules(t *testing.
 	ctxWithCfg := cliproxyauth.WithRequestScopedErrorConfig(context.Background(), cfg)
 	perAuthRules := []config.RequestScopedErrorRule{
 		{
-			Status: http.StatusBadRequest,
+			Status: http.StatusForbidden,
 			Match:  []string{"per_auth_only_marker"},
 			Action: cliproxyauth.RequestScopedActionStopAndCooldown,
 		},
 	}
-	errGlobal := &cliproxyauth.Error{HTTPStatus: http.StatusBadRequest, Message: "global_rule_marker"}
-	errPerAuth := &cliproxyauth.Error{HTTPStatus: http.StatusBadRequest, Message: "per_auth_only_marker"}
+	errGlobal := &cliproxyauth.Error{HTTPStatus: http.StatusForbidden, Message: "global_rule_marker"}
+	errPerAuth := &cliproxyauth.Error{HTTPStatus: http.StatusForbidden, Message: "per_auth_only_marker"}
 
 	t.Run("falls back to config rules when refreshed auth removes per-auth metadata rules", func(t *testing.T) {
 		initialAuth := &cliproxyauth.Auth{

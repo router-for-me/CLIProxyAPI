@@ -3,7 +3,6 @@ package helps
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -18,7 +17,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -825,45 +823,13 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 }
 
 func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
-	return failFromErrorsWithRules(r.requestScopedErrorRules(), errs...)
-}
-
-func failFromErrors(errs ...error) usage.Failure {
-	return failFromErrorsWithRules(nil, errs...)
-}
-
-func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs ...error) usage.Failure {
 	for _, err := range errs {
-		if err == nil {
-			continue
-		}
-		body := strings.TrimSpace(err.Error())
-		type responseBodyProvider interface {
-			ResponseBody() []byte
-		}
-		var responseErr responseBodyProvider
-		if errors.As(err, &responseErr) && responseErr != nil {
-			if responseBody := responseErr.ResponseBody(); len(responseBody) > 0 {
-				body = string(responseBody)
+		if err != nil {
+			if r == nil {
+				return cliproxyauth.UsageFailureFromError("", err, nil)
 			}
+			return cliproxyauth.UsageFailureFromError(r.provider, err, r.requestScopedErrorRules())
 		}
-		fail := usage.Failure{
-			Body:       body,
-			StatusCode: clienterror.HTTPStatusFromError(err),
-		}
-		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
-			fail.Code = usage.FailureStreamTruncatedCode
-		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
-			if action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionContinue {
-				fail.Code = usage.FailureRequestScopedCode
-			} else if action == cliproxyauth.RequestScopedActionStopAndCooldown || action == cliproxyauth.RequestScopedActionContinueAndCooldown {
-				fail.Code = usage.FailureForceCooldownCode
-			}
-		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
-			fail.Code = usage.FailureRequestScopedCode
-		}
-		fail.Credential = cliproxyauth.CredentialFailureFromError(err)
-		return fail
 	}
 	return usage.Failure{}
 }
