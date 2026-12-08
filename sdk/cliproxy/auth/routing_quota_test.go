@@ -36,7 +36,7 @@ func TestRoutingQuotaRefreshOptInThrottleAndFailure(t *testing.T) {
 	}
 	m.SetSelector(&EarliestResetSelector{})
 	m.refreshRoutingQuotas(context.Background(), attempts, now)
-	m.refreshRoutingQuotas(context.Background(), attempts, now.Add(time.Minute))
+	m.refreshRoutingQuotas(context.Background(), attempts, now.Add(15*time.Minute-time.Second))
 	if calls != 1 {
 		t.Fatalf("failed probe calls = %d, want 1", calls)
 	}
@@ -44,13 +44,13 @@ func TestRoutingQuotaRefreshOptInThrottleAndFailure(t *testing.T) {
 	if !after.Quota.ObservedAt.Equal(a.Quota.ObservedAt) || after.Quota.Exceeded {
 		t.Fatal("failed probe changed observation or cooldown")
 	}
-	m.refreshRoutingQuotas(context.Background(), attempts, now.Add(5*time.Minute))
+	m.refreshRoutingQuotas(context.Background(), attempts, now.Add(15*time.Minute))
 	if calls != 2 {
 		t.Fatalf("retry calls = %d", calls)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	m.refreshRoutingQuotas(ctx, attempts, now.Add(10*time.Minute))
+	m.refreshRoutingQuotas(ctx, attempts, now.Add(30*time.Minute))
 	if calls != 2 {
 		t.Fatal("probe ran after cancellation")
 	}
@@ -83,5 +83,18 @@ func TestRoutingQuotaObservationRejectsStaleAndReplacedCredentials(t *testing.T)
 	after, _ = m.GetByID(a.ID)
 	if !after.Quota.ObservedAt.Equal(now) || after.Generation <= a.Generation {
 		t.Fatal("fresh probe was not published")
+	}
+}
+
+func TestRoutingQuotaFreshnessSpansPollingAndTransientFailures(t *testing.T) {
+	observedAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	candidate := &Auth{Provider: "codex", Quota: QuotaState{ObservedAt: observedAt}}
+	for _, age := range []time.Duration{15 * time.Minute, 30 * time.Minute, 45*time.Minute - time.Second} {
+		if !hasFreshRoutingQuota(candidate, observedAt.Add(age)) {
+			t.Fatalf("quota expired at %v before retries could complete", age)
+		}
+	}
+	if hasFreshRoutingQuota(candidate, observedAt.Add(45*time.Minute)) {
+		t.Fatal("quota remained fresh after 45 minutes without an observation")
 	}
 }

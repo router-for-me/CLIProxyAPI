@@ -15,6 +15,8 @@ type RoutingQuotaFetcher interface {
 	FetchRoutingQuota(context.Context, *Auth) (http.Header, error)
 }
 
+const routingQuotaRefreshInterval = 15 * time.Minute
+
 type routingQuotaAttempt struct {
 	at      time.Time
 	epoch   uint64
@@ -65,7 +67,7 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, attempts map[string]
 			continue
 		}
 		last := attempts[candidate.ID]
-		if last.epoch == candidate.RegistrationEpoch && last.version == candidate.CredentialVersion && now.Sub(last.at) < 5*time.Minute {
+		if last.epoch == candidate.RegistrationEpoch && last.version == candidate.CredentialVersion && now.Sub(last.at) < routingQuotaRefreshInterval {
 			continue
 		}
 		attempts[candidate.ID] = routingQuotaAttempt{at: now, epoch: candidate.RegistrationEpoch, version: candidate.CredentialVersion}

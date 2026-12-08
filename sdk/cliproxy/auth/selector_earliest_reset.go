@@ -18,7 +18,8 @@ type EarliestResetSelector struct {
 	roundRobin RoundRobinSelector
 }
 
-const routingQuotaMaxAge = 15 * time.Minute
+// Keep observations across two failed probes without expiring them between polls.
+const routingQuotaMaxAge = 3 * routingQuotaRefreshInterval
 
 func usesEarliestReset(selector Selector) bool {
 	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {

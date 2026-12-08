@@ -200,7 +200,8 @@ access:
 routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first, earliest-reset
   # earliest-reset prefers the soonest weekly Codex OAuth quota reset within the highest priority tier.
-  # It probes quota every 5 minutes; equal/unknown resets and other providers use round-robin.
+  # It probes quota every 15 minutes; equal/unknown resets and other providers use round-robin.
+  # Observations expire after 45 minutes without a successful probe or passive response.
   # Existing session affinity still applies. No external timer or priority rewriting is needed.
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.
