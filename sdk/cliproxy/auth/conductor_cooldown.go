@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	internalutil "github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -119,17 +120,22 @@ func recoverableFailureRetryAfter(now time.Time, disableCooling bool) time.Time 
 // accepts an immediate retry and suppresses the default transient cooldown;
 // only a missing hint falls back to that default.
 func transientRateLimitRetryAfter(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
+	return transientRateLimitRetryAfterWithPolicy(now, retryAfter, disableCooling, int(transientErrorCooldownSeconds.Load()))
+}
+func transientRateLimitRetryAfterWithPolicy(now time.Time, retryAfter *time.Duration, disableCooling bool, seconds int) time.Time {
 	if retryAfter != nil && *retryAfter == 0 {
 		return time.Time{}
 	}
-	return recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
+	return transientRetryDeadline(now, retryAfter, disableCooling, seconds)
 }
 
 func recoverableFailureRetryAfterWithHint(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
+	return transientRetryDeadline(now, retryAfter, disableCooling, int(transientErrorCooldownSeconds.Load()))
+}
+func transientRetryDeadline(now time.Time, retryAfter *time.Duration, disableCooling bool, seconds int) time.Time {
 	if disableCooling {
 		return time.Time{}
 	}
-	seconds := transientErrorCooldownSeconds.Load()
 	if seconds < 0 {
 		return time.Time{}
 	}
@@ -613,12 +619,12 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 }
 
 func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRecord, now time.Time, refreshedOrReplaced bool) bool {
-	authID := strings.TrimSpace(record.AuthID)
-	if authID == "" || record.NextRetryAfter.IsZero() || !record.NextRetryAfter.After(now) {
-		return false
-	}
-	auth := m.auths[authID]
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || (m.cooldownDisabledForAuth(auth) && !isForceCooldownRecordAt(record, now)) || hasUnauthorizedAuthFailure(auth) {
+	auth := m.auths[strings.TrimSpace(record.AuthID)]
+	return restoreCredentialCooldown(auth, record, now, refreshedOrReplaced, m.cooldownDisabledForAuth(auth))
+}
+
+func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.Time, refreshedOrReplaced, disableCooling bool) bool {
+	if auth == nil || strings.TrimSpace(record.AuthID) != auth.ID || !record.NextRetryAfter.After(now) || auth.Disabled || auth.Status == StatusDisabled || (disableCooling && !isForceCooldownRecordAt(record, now)) || hasUnauthorizedAuthFailure(auth) {
 		return false
 	}
 	updatedAt := record.UpdatedAt
@@ -1824,23 +1830,7 @@ func (m *Manager) cooldownStateRecordsSnapshot() []CooldownStateRecord {
 }
 
 func (m *Manager) cooldownStateRecordsForAuthLocked(auth *Auth, now time.Time) []CooldownStateRecord {
-	if auth == nil || auth.ID == "" || auth.Disabled || auth.Status == StatusDisabled {
-		return nil
-	}
-	coolingDisabled := m.cooldownDisabledForAuth(auth)
-	records := make([]CooldownStateRecord, 0, 1+len(auth.ModelStates))
-	if record, ok := authCooldownStateRecord(auth, now); ok && (!coolingDisabled || isForceCooldownRecordAt(record, now)) {
-		records = append(records, record)
-	}
-	for model, state := range auth.ModelStates {
-		if record, ok := modelCooldownStateRecord(auth, model, state, now); ok && (!coolingDisabled || isForceCooldownRecordAt(record, now)) {
-			records = append(records, record)
-		}
-	}
-	sort.Slice(records, func(i, j int) bool {
-		return records[i].Model < records[j].Model
-	})
-	return records
+	return CredentialCooldowns(auth, now, m.cooldownDisabledForAuth(auth))
 }
 
 func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
@@ -1883,6 +1873,9 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 		!a.NonAuthCredentialRetryAfter.Equal(b.NonAuthCredentialRetryAfter) ||
 		!cooldownErrorEqual(a.NonAuthCredentialLastError, b.NonAuthCredentialLastError) ||
 		!a.NonAuthCredentialRebindUntil.Equal(b.NonAuthCredentialRebindUntil) {
+		return false
+	}
+	if !a.QuotaForceCooldownUntil.Equal(b.QuotaForceCooldownUntil) || !a.IndependentQuotaForceCooldownUntil.Equal(b.IndependentQuotaForceCooldownUntil) || !a.NonQuotaCooldownUntil.Equal(b.NonQuotaCooldownUntil) || !a.IndependentNonQuotaCooldownUntil.Equal(b.IndependentNonQuotaCooldownUntil) || !a.NonCapacityCooldownUntil.Equal(b.NonCapacityCooldownUntil) || !a.IndependentNonCapacityCooldownUntil.Equal(b.IndependentNonCapacityCooldownUntil) || !a.NonAuthNonQuotaCooldownUntil.Equal(b.NonAuthNonQuotaCooldownUntil) || !a.IndependentNonAuthNonQuotaCooldownUntil.Equal(b.IndependentNonAuthNonQuotaCooldownUntil) || !a.NonAuthNonCapacityCooldownUntil.Equal(b.NonAuthNonCapacityCooldownUntil) || !a.IndependentNonAuthNonCapacityCooldownUntil.Equal(b.IndependentNonAuthNonCapacityCooldownUntil) {
 		return false
 	}
 	if !maps.Equal(a.CooldownSignals, b.CooldownSignals) || !maps.Equal(a.IndependentCooldownSignals, b.IndependentCooldownSignals) {
@@ -2234,7 +2227,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	wasTOSSkippedBefore := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
-	rejectsToken := !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized && result.Error.Code != antigravityTerminalOAuthGrantCode)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
+	rejectsToken := rejectsAccessToken(result)
 
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
@@ -2277,7 +2270,6 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				modelKey = m.resolveMarkResultModelKeyLocked(auth, modelKey, result.RouteModel)
 			}
 		}
-		modelState := existingModelState(auth, modelKey)
 		if !result.stateOnly {
 			auth.recordRecentRequest(now, result.Success)
 			if result.Success {
@@ -2287,775 +2279,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
-		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
-
-		// retainModelCooldown pins a still-live model cooldown against a success
-		// from an execution dispatched before that cooldown was recorded. Such a
-		// success predates the failure and proves nothing about recovery, so the
-		// state transition it normally causes is skipped entirely.
-		retainModelCooldown := modelKey != "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0
-		if retainModelCooldown {
-			if existing := existingModelState(auth, modelKey); existing != nil && isModelStateActiveCooldown(existing, now) &&
-				existing.cooldownRecordedSeq > 0 && result.ExecutionSeq <= existing.cooldownRecordedSeq {
-				modelState = existing
-			} else {
-				retainModelCooldown = false
-			}
-		}
-		retainAuthCooldown := modelKey == "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
-			isAuthActiveCooldown(auth, now) && auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
-		retainCredentialRetry := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
-			!auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) &&
-			auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
-		retainCredentialQuota := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
-			auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
-			auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
-
-		isDisabled := auth.Disabled || auth.Status == StatusDisabled
-		if result.Success {
-			if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
-				!isDisabled && !wasTerminalUnauthorized &&
-				!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
-				auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-				// A completed, operator-triggered account-pinned verify dispatched after the
-				// credential_quota cooldown was recorded proves the quota is available again.
-				releaseCredentialQuota(auth, auth.Clone(), now, false)
-				releasedCredentialQuota = true
-			}
-			if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
-				auth.InferenceVerified = true
-				auth.LastInferenceVerifiedAt = now
-				appliedVerification = true
-			}
-			if !isDisabled {
-				clearTOSViolationMetadata(auth)
-				clearClaudeAccountOnHoldMetadata(auth)
-			}
-			if isDisabled {
-				// A disabled credential (operator action or terminal TOS) stays
-				// unavailable until explicitly re-enabled; a late in-flight success
-				// must not reset model states or flip availability back to active.
-				auth.Unavailable = true
-			} else if wasTerminalUnauthorized {
-				if modelKey != "" {
-					state := ensureModelState(auth, modelKey)
-					modelState = state
-					resetModelState(state, now)
-				}
-			} else if releasedCredentialQuota {
-				// releaseCredentialQuota already cleared the credential_quota layer and
-				// reinstated any independent per-model shadow or auth-level cooldowns;
-				// skip the generic success reset so those independent timers survive.
-				if modelKey != "" {
-					modelState = existingModelState(auth, modelKey)
-				}
-			} else if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-				// Retain active credential-scoped cooldown
-			} else if retainModelCooldown || retainAuthCooldown || retainCredentialRetry {
-				// Retain a cooldown recorded after this execution was dispatched.
-			} else if modelKey != "" {
-				state := ensureModelState(auth, modelKey)
-				modelState = state
-				resetModelState(state, now)
-				auth.credentialRetryAfter = time.Time{}
-				auth.authCredentialRebindUntil = time.Time{}
-				auth.nonAuthCredentialRetryAfter = time.Time{}
-				auth.nonAuthCredentialLastError = nil
-				auth.nonAuthCredentialRebindUntil = time.Time{}
-				updateAggregatedAvailability(auth, now)
-				if !auth.Disabled && auth.Status != StatusDisabled && !hasModelError(auth, now) && !effectiveAuthForceUntil(auth).After(now) {
-					auth.LastError = nil
-					auth.StatusMessage = ""
-					auth.Status = StatusActive
-				}
-			} else {
-				clearAuthStateOnSuccess(auth, now)
-			}
-		} else {
-			if modelKey != "" {
-				if auth.Disabled || auth.Status == StatusDisabled {
-					// A disabled credential (operator action or terminal TOS) is
-					// terminal until explicitly re-enabled; a late failure must not
-					// overwrite its disabled state or arm a new cooldown.
-				} else if !shouldSkipCredentialCooldown(result.Error) {
-					disableCooling := m.cooldownDisabledForAuth(auth)
-					if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
-						disableCooling = false
-					}
-					if result.CredentialScope && m.devinModelLevelCoolingEnabled() &&
-						strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
-						statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
-						!isForceCooldownError(result.Error) &&
-						result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
-						result.CredentialScope = false
-					}
-					state := ensureModelState(auth, modelKey)
-					modelState = state
-					// Normalize a naturally expired credential-quota wrap before
-					// applying a new result (issue #6690): reinstate the
-					// independent layer (or a clean slate) and drop stale wrap
-					// provenance so a future window snapshots fresh state.
-					if (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") &&
-						!(auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) {
-						if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
-							preservedSeq := shadow.cooldownRecordedSeq
-							*state = *shadow.cloneShallow()
-							state.cooldownRecordedSeq = preservedSeq
-						} else {
-							resetModelState(state, now)
-						}
-					}
-					// Two-layer handling (issue #6690): while an auth-level
-					// credential quota wraps the credential, a non-credential
-					// own failure is applied to the independent layer (shadow)
-					// so its deadline/backoff never inherit the propagated
-					// quota; the outer fields are then composed from both
-					// layers. Credential-scoped failures refresh the outer
-					// layer and are never independent.
-					outerState := state
-					savedOuterState := state.cloneShallow()
-					ownLayerPending := !result.CredentialScope &&
-						auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
-					if ownLayerPending {
-						if state.credentialQuotaShadow != nil {
-							preservedSeq := state.credentialQuotaShadow.cooldownRecordedSeq
-							*state = *state.credentialQuotaShadow.cloneShallow()
-							state.cooldownRecordedSeq = preservedSeq
-						} else {
-							fresh := &ModelState{}
-							*state = *fresh
-						}
-					}
-					seedInitialForceCooldownDeadlines(auth)
-					seedModelForceCooldownDeadline(state)
-					state.Unavailable = true
-					state.Status = StatusError
-					state.UpdatedAt = now
-					prevModelRetryAfter := state.NextRetryAfter
-					prevModelForceUntil := state.forceCooldownUntil
-					prevModelQuota := cooldownFieldsOf(state.Quota)
-					prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
-					var ownModelForceDeadline time.Time
-					var ownModelNonQuotaDeadline time.Time
-					isForceResult := isForceCooldownError(result.Error)
-					appliedCredQuotaWrap := false
-					if result.Error != nil {
-						state.LastError = cloneError(result.Error)
-						recordAntigravityCreditsRetryHint(state.LastError, result)
-						state.StatusMessage = result.Error.Message
-						if !wasTerminalUnauthorized {
-							auth.LastError = cloneError(result.Error)
-							auth.StatusMessage = result.Error.Message
-						}
-					}
-
-					statusCode := statusCodeFromResult(result.Error)
-					if isModelSupportResultError(result.Error) {
-						if disableCooling {
-							state.NextRetryAfter = time.Time{}
-						} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
-							state.NextRetryAfter = now.Add(*result.RetryAfter)
-						} else {
-							next := now.Add(12 * time.Hour)
-							state.NextRetryAfter = next
-						}
-						ownModelNonQuotaDeadline = state.NextRetryAfter
-					} else if isCloudflareChallengeResultError(result.Error) {
-						next, backoffLevel := nextCloudflareCooldown(state.Quota.BackoffLevel, disableCooling, now)
-						state.NextRetryAfter = next
-						ownModelNonQuotaDeadline = next
-						state.StatusMessage = "cloudflare challenge"
-						if auth.LastError != nil && !wasTerminalUnauthorized {
-							auth.StatusMessage = "cloudflare challenge"
-						}
-						applyCooldownFields(&state.Quota, QuotaState{
-							Exceeded:      true,
-							Reason:        "cloudflare challenge",
-							NextRecoverAt: next,
-							BackoffLevel:  backoffLevel,
-						})
-					} else if isInvalidGrantResultError(result.Error) || isCreditBalanceTooLowResultError(result.Error) {
-						if disableCooling {
-							state.NextRetryAfter = time.Time{}
-						} else {
-							state.NextRetryAfter = now.Add(30 * time.Minute)
-						}
-						ownModelNonQuotaDeadline = state.NextRetryAfter
-					} else if !result.CredentialScope && isTransientRateLimitResultError(result.Error) && statusCode == http.StatusTooManyRequests {
-						// Transient per-turn capacity rejection (issue 7017): cool
-						// only the reporting model until the provider retry hint.
-						// The credential quota is not exhausted, so no quota state
-						// is written and the quota exponential backoff never moves;
-						// a still-live genuine quota deadline is left untouched and
-						// keeps blocking through the generic retry branches below.
-						next := transientRateLimitRetryAfter(now, result.RetryAfter, disableCooling)
-						ownModelNonQuotaDeadline = next
-						if isForceResult {
-							ownModelForceDeadline = next
-						}
-						if !next.IsZero() && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(next) {
-							next = state.Quota.NextRecoverAt
-						}
-						if next.IsZero() && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
-							next = state.Quota.NextRecoverAt
-						}
-						state.NextRetryAfter = next
-						state.Unavailable = !next.IsZero()
-					} else if isTOSViolationResultError(result.Error) {
-						// Terminal TOS suspension: keep the model state blocked
-						// without a retry deadline; the auth-level terminal state
-						// is finalized below.
-						state.NextRetryAfter = time.Time{}
-						state.Unavailable = true
-						state.Status = StatusDisabled
-						state.StatusMessage = "tos_violation"
-					} else {
-						switch statusCode {
-						case 401, 402, 403:
-							if disableCooling {
-								state.NextRetryAfter = time.Time{}
-							} else {
-								next := now.Add(30 * time.Minute)
-								state.NextRetryAfter = next
-							}
-						case 404:
-							if disableCooling {
-								state.NextRetryAfter = time.Time{}
-							} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
-								state.NextRetryAfter = now.Add(*result.RetryAfter)
-							} else {
-								next := now.Add(12 * time.Hour)
-								state.NextRetryAfter = next
-							}
-						case 429:
-							prevStateQuotaActive := state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now)
-							prevStateRecoverAt := state.Quota.NextRecoverAt
-							prevStateCooldownSignals := maps.Clone(state.Quota.cooldownSignals)
-							var next time.Time
-							var credentialNext time.Time
-							keptPriorStateQuota := false
-							backoffLevel := state.Quota.BackoffLevel
-							if result.CredentialScope {
-								backoffLevel = 0
-								if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
-									backoffLevel = auth.Quota.BackoffLevel
-								}
-							}
-							if !disableCooling {
-								reusedOpenWindow := false
-								var baseBackoffBefore int
-								if result.RetryAfter != nil {
-									cooldown := *result.RetryAfter
-									if cooldown < minQuotaCooldownFloor {
-										cooldown = minQuotaCooldownFloor
-									}
-									next = now.Add(cooldown).Round(0)
-								} else {
-									quotaForFailure := state.Quota
-									if result.CredentialScope {
-										if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
-											quotaForFailure = auth.Quota
-										} else {
-											quotaForFailure.NextRecoverAt = time.Time{}
-											quotaForFailure.BackoffLevel = 0
-										}
-									}
-									reusedOpenWindow = quotaForFailure.NextRecoverAt.After(now)
-									baseBackoffBefore = quotaForFailure.BackoffLevel
-									next, backoffLevel = quotaCooldownAfterFailure(quotaForFailure, now)
-								}
-								credentialNext = next
-								if isForceResult {
-									if result.RetryAfter != nil || !reusedOpenWindow {
-										ownModelForceDeadline = credentialNext
-									} else if result.CredentialScope {
-										if auth.credQuotaForceUntil.After(now) {
-											ownModelForceDeadline = auth.credQuotaForceUntil
-										} else {
-											ownModelForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseBackoffBefore}, now)
-										}
-									} else if prevModelForceUntil.After(now) {
-										ownModelForceDeadline = prevModelForceUntil
-									} else {
-										ownModelForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseBackoffBefore}, now)
-									}
-								}
-								if prevStateQuotaActive && (prevStateRecoverAt.After(next) || (!result.CredentialScope && result.RetryAfter == nil)) {
-									next = prevStateRecoverAt
-									keptPriorStateQuota = true
-								} else if result.CredentialScope && result.RetryAfter == nil && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-									// quotaCooldownAfterFailure reused the open credential_quota window.
-									keptPriorStateQuota = prevStateQuotaActive && prevStateRecoverAt.Equal(next)
-								}
-							}
-							var cooldownSignals map[string]string
-							if !disableCooling {
-								if keptPriorStateQuota {
-									cooldownSignals = prevStateCooldownSignals
-								} else {
-									cooldownSignals = rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders)
-									if len(cooldownSignals) == 0 && prevStateQuotaActive && prevStateRecoverAt.Equal(next) {
-										cooldownSignals = prevStateCooldownSignals
-									}
-								}
-							}
-							state.NextRetryAfter = next
-							applyCooldownFields(&state.Quota, QuotaState{
-								Exceeded:        true,
-								Reason:          "quota",
-								NextRecoverAt:   next,
-								BackoffLevel:    backoffLevel,
-								cooldownSignals: cooldownSignals,
-							})
-							// Non-credential own failures re-derive their independent layer
-							// below, so a stale shadow is dropped. A credential-scoped
-							// report must not erase an existing independent layer: it only
-							// refreshes the propagated outer layer.
-							if !result.CredentialScope {
-								if !disableCooling && strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
-									result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
-									if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
-										// Keep the existing active independent layer beneath repeated quota reports.
-									} else if prevModelRetryAfter.After(now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(savedOuterState)) {
-										preserved := savedOuterState.cloneShallow()
-										preserved.NextRetryAfter = prevModelRetryAfter
-										preserved.Unavailable = true
-										preserved.Status = StatusError
-										preserved.credentialQuotaPropagated = false
-										preserved.credentialQuotaShadow = nil
-										state.credentialQuotaShadow = preserved
-									} else {
-										state.credentialQuotaShadow = nil
-									}
-								} else {
-									state.credentialQuotaShadow = nil
-								}
-							} else if !disableCooling && !state.credentialQuotaPropagated && savedOuterState.Quota.Reason != "credential_quota" {
-								// First wrap of the reporting model: preserve any live prior
-								// own block (including an ordinary model-scoped 429, which
-								// quota restoration does not supersede). An outer
-								// credential_quota label instead proves a prior wrap whose
-								// state must never be snapshotted as independence.
-								priorIndependent := prevModelRetryAfter.After(now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(savedOuterState))
-								if priorIndependent {
-									preserved := savedOuterState.cloneShallow()
-									preserved.NextRetryAfter = prevModelRetryAfter
-									preserved.Unavailable = true
-									preserved.Status = StatusError
-									state.credentialQuotaShadow = preserved
-								} else {
-									state.credentialQuotaShadow = nil
-								}
-							}
-							if result.CredentialScope && !disableCooling {
-								appliedCredQuotaWrap = true
-								prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
-								prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
-								prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
-								var credCooldownSignals map[string]string
-								if prevAuthCredActive && (prevAuthCredRecoverAt.After(credentialNext) || result.RetryAfter == nil) {
-									credCooldownSignals = prevAuthCredSignals
-								} else {
-									credCooldownSignals = rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders)
-									if len(credCooldownSignals) == 0 && prevAuthCredActive && prevAuthCredRecoverAt.Equal(credentialNext) {
-										credCooldownSignals = prevAuthCredSignals
-									}
-								}
-								propagateCredentialQuotaToModelStatesLocked(auth, state, credentialNext, backoffLevel, credCooldownSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
-								if !wasTerminalUnauthorized {
-									auth.Unavailable = true
-									authNext := credentialNext
-									if prevAuthCredActive && prevAuthCredRecoverAt.After(authNext) {
-										authNext = prevAuthCredRecoverAt
-									}
-									auth.Quota.Exceeded = true
-									auth.Quota.Reason = "credential_quota"
-									auth.Quota.NextRecoverAt = authNext
-									auth.Quota.BackoffLevel = backoffLevel
-									auth.Quota.cooldownSignals = maps.Clone(credCooldownSignals)
-									auth.Quota.cooldownEvaluated = true
-									auth.NextRetryAfter = authNext
-									if authNext.After(state.Quota.NextRecoverAt) || (prevAuthCredActive && result.RetryAfter == nil) {
-										state.Quota.NextRecoverAt = authNext
-										state.Quota.cooldownSignals = maps.Clone(credCooldownSignals)
-										if state.NextRetryAfter.Before(authNext) {
-											state.NextRetryAfter = authNext
-										}
-									}
-									if isForceResult && ownModelForceDeadline.After(auth.credQuotaForceUntil) {
-										auth.credQuotaForceUntil = ownModelForceDeadline
-									}
-									auth.forceCooldownSeeded = true
-									// The reporting model is now part of the wrap too: mark it
-									// so a later credential report from another model cannot
-									// snapshot this credential-derived state as independent.
-									state.credentialQuotaPropagated = true
-								}
-							}
-						case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
-							state.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, result.RetryAfter, disableCooling)
-							state.Unavailable = !state.NextRetryAfter.IsZero()
-						default:
-							state.NextRetryAfter = recoverableFailureRetryAfter(now, disableCooling)
-							state.Unavailable = !state.NextRetryAfter.IsZero()
-						}
-						if !isQuotaCooldownResultError(result.Error) {
-							ownModelNonQuotaDeadline = state.NextRetryAfter
-						}
-					}
-
-					if disableCooling && !isTOSViolationResultError(result.Error) && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
-						state.Unavailable = false
-						state.Quota.Exceeded = false
-					}
-					if isForceResult && state.NextRetryAfter.IsZero() {
-						state.NextRetryAfter = now.Add(transientErrorCooldown)
-						state.Unavailable = true
-					}
-					if isForceResult && !isQuotaCooldownResultError(result.Error) && state.NextRetryAfter.After(ownModelNonQuotaDeadline) {
-						ownModelNonQuotaDeadline = state.NextRetryAfter
-					}
-					isCapacity503Only := !isForceResult && isNonForcedAntigravityCapacity503ResultError(result.Error)
-					isNonAuthNonQuota := !isRefreshClearableCredentialError(result.Error)
-					if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
-						state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
-					}
-					if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonCapacityCooldownUntil) {
-						state.nonCapacityCooldownUntil = ownModelNonQuotaDeadline
-					}
-					if isNonAuthNonQuota {
-						if ownModelNonQuotaDeadline.After(state.nonAuthNonQuotaCooldownUntil) {
-							state.nonAuthNonQuotaCooldownUntil = ownModelNonQuotaDeadline
-						}
-						if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonAuthNonCapacityCooldownUntil) {
-							state.nonAuthNonCapacityCooldownUntil = ownModelNonQuotaDeadline
-						}
-					}
-					if !appliedCredQuotaWrap {
-						if result.CredentialScope && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.credQuotaForceUntil.After(now) && auth.Quota.NextRecoverAt.After(now) {
-							lastErr := cloneError(state.LastError)
-							statusMsg := state.StatusMessage
-							*state = *savedOuterState
-							state.LastError = lastErr
-							state.StatusMessage = statusMsg
-							state.Unavailable = true
-							state.Status = StatusError
-							if state.NextRetryAfter.Before(auth.credQuotaForceUntil) {
-								state.NextRetryAfter = auth.credQuotaForceUntil
-							}
-							if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
-								state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
-							}
-							if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonCapacityCooldownUntil) {
-								state.nonCapacityCooldownUntil = ownModelNonQuotaDeadline
-							}
-							if isNonAuthNonQuota {
-								if ownModelNonQuotaDeadline.After(state.nonAuthNonQuotaCooldownUntil) {
-									state.nonAuthNonQuotaCooldownUntil = ownModelNonQuotaDeadline
-								}
-								if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonAuthNonCapacityCooldownUntil) {
-									state.nonAuthNonCapacityCooldownUntil = ownModelNonQuotaDeadline
-								}
-							}
-							state.UpdatedAt = now
-						} else {
-							if isForceResult {
-								if ownModelForceDeadline.IsZero() {
-									ownModelForceDeadline = state.NextRetryAfter
-								}
-								if ownModelForceDeadline.After(prevModelForceUntil) {
-									state.forceCooldownUntil = ownModelForceDeadline
-								} else {
-									state.forceCooldownUntil = prevModelForceUntil
-								}
-							} else {
-								state.forceCooldownUntil = prevModelForceUntil
-							}
-							state.forceCooldownSeeded = true
-							if isForceResult && isQuotaCooldownResultError(result.Error) && ownModelForceDeadline.After(state.quotaForceCooldownUntil) {
-								state.quotaForceCooldownUntil = ownModelForceDeadline
-							}
-							if state.forceCooldownUntil.After(now) {
-								if state.NextRetryAfter.Before(state.forceCooldownUntil) {
-									state.NextRetryAfter = state.forceCooldownUntil
-								}
-								state.Unavailable = true
-								state.Status = StatusError
-								if (!state.Quota.Exceeded || state.Quota.NextRecoverAt.IsZero()) && prevModelQuota.Exceeded && prevModelQuota.NextRecoverAt.After(now) {
-									restored := prevModelQuota
-									if disableCooling && restored.NextRecoverAt.After(state.forceCooldownUntil) {
-										restored.NextRecoverAt = state.forceCooldownUntil
-									}
-									restored.cooldownSignals = prevModelQuotaSignals
-									applyCooldownFields(&state.Quota, restored)
-								}
-							}
-						}
-					}
-					// A later failure only extends a still-live cooldown; it never
-					// shortens one. A deliberate zero write (disableCooling) still
-					// clears the deadline.
-					if !state.NextRetryAfter.IsZero() && prevModelRetryAfter.After(state.NextRetryAfter) && prevModelRetryAfter.After(now) {
-						state.NextRetryAfter = prevModelRetryAfter
-					}
-					// Capture the dispatch watermark before composing layers so the
-					// independent shadow carries this failure's stale-success
-					// protection (issue #6690).
-					cooldownSeq := m.currentExecutionSeq()
-					state.cooldownRecordedSeq = cooldownSeq
-					if ownLayerPending {
-						// Compose the outer presentation from the saved propagated
-						// layer and the independent layer just updated in place.
-						independent := state.cloneShallow()
-						outer := savedOuterState.cloneShallow()
-						if isModelStateActiveCooldown(independent, now) {
-							outer.credentialQuotaShadow = independent
-						} else {
-							outer.credentialQuotaShadow = nil
-						}
-						outer.cooldownRecordedSeq = cooldownSeq
-						// A composed outer state is wrapped by definition; stamp it so
-						// a later credential report cannot mistake it for unwrapped.
-						outer.credentialQuotaPropagated = true
-						outer.Unavailable = true
-						outer.Status = StatusError
-						outer.UpdatedAt = now
-						outer.LastError = cloneError(state.LastError)
-						outer.StatusMessage = state.StatusMessage
-						if state.NextRetryAfter.After(outer.NextRetryAfter) {
-							outer.NextRetryAfter = state.NextRetryAfter
-						}
-						if auth.Quota.NextRecoverAt.After(outer.NextRetryAfter) {
-							outer.NextRetryAfter = auth.Quota.NextRecoverAt
-						}
-						if !(outer.Quota.Exceeded && outer.Quota.Reason == "credential_quota") {
-							applyCooldownFields(&outer.Quota, QuotaState{
-								Exceeded:        true,
-								Reason:          "credential_quota",
-								NextRecoverAt:   auth.Quota.NextRecoverAt,
-								BackoffLevel:    auth.Quota.BackoffLevel,
-								cooldownSignals: auth.Quota.cooldownSignals,
-							})
-						}
-						*outerState = *outer
-						state = outerState
-						modelState = state
-					}
-					if result.CredentialScope && !disableCooling && statusCodeFromResult(result.Error) == 429 {
-						auth.cooldownRecordedSeq = cooldownSeq
-						for _, otherState := range auth.ModelStates {
-							if otherState != nil && otherState != state {
-								otherState.cooldownRecordedSeq = cooldownSeq
-							}
-						}
-					}
-					if result.CredentialScope && !disableCooling && !appliedCredQuotaWrap && !isTOSViolationResultError(result.Error) && !wasTerminalUnauthorized && ownModelNonQuotaDeadline.After(now) {
-						if ownModelNonQuotaDeadline.After(auth.credentialRetryAfter) {
-							auth.credentialRetryAfter = ownModelNonQuotaDeadline
-						}
-						if isRefreshClearableCredentialError(result.Error) {
-							if ownModelNonQuotaDeadline.After(auth.authCredentialRebindUntil) {
-								auth.authCredentialRebindUntil = ownModelNonQuotaDeadline
-							}
-						} else {
-							if ownModelNonQuotaDeadline.After(auth.nonAuthCredentialRetryAfter) {
-								auth.nonAuthCredentialRetryAfter = ownModelNonQuotaDeadline
-								auth.nonAuthCredentialLastError = cloneError(result.Error)
-							} else if auth.nonAuthCredentialLastError == nil {
-								auth.nonAuthCredentialLastError = cloneError(result.Error)
-							}
-							if shouldRebindSessionAffinityOnError(result.Error) && ownModelNonQuotaDeadline.After(auth.nonAuthCredentialRebindUntil) {
-								auth.nonAuthCredentialRebindUntil = ownModelNonQuotaDeadline
-							}
-						}
-						if ownModelNonQuotaDeadline.After(auth.nonQuotaCooldownUntil) {
-							auth.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
-						}
-						if isForceResult {
-							if ownModelNonQuotaDeadline.After(auth.forceCooldownUntil) {
-								auth.forceCooldownUntil = ownModelNonQuotaDeadline
-							}
-							auth.forceCooldownSeeded = true
-						}
-						auth.cooldownRecordedSeq = cooldownSeq
-					}
-					if isTOSViolationResultError(result.Error) {
-						auth.StatusMessage = "tos_violation"
-						auth.Status = StatusDisabled
-						auth.Disabled = true
-						auth.Unavailable = true
-						auth.NextRetryAfter = time.Time{}
-						persistTOSViolationMetadata(auth, result.Error)
-					} else {
-						auth.Status = StatusError
-					}
-					updateAggregatedAvailability(auth, now)
-				}
-			} else {
-				disableCooling := m.cooldownDisabledForAuth(auth)
-				if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
-					disableCooling = false
-				}
-				if auth.Disabled || auth.Status == StatusDisabled {
-					// A disabled credential (operator action or terminal TOS) is
-					// terminal until explicitly re-enabled; a late auth-level failure
-					// must not overwrite its disabled state or arm a new cooldown.
-				} else if !wasTerminalUnauthorized {
-					prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
-					prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
-					prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
-					isolatedModelAgg := result.CredentialScope && len(auth.ModelStates) > 0 && auth.Quota.Reason != "credential_quota"
-					var savedModelAggQuota QuotaState
-					if isolatedModelAgg {
-						savedModelAggQuota = auth.Quota.Clone()
-						authOwnRetry := auth.credentialRetryAfter
-						if activeAuthForce := effectiveAuthForceUntil(auth); activeAuthForce.After(authOwnRetry) {
-							authOwnRetry = activeAuthForce
-						}
-						auth.NextRetryAfter = authOwnRetry
-						auth.Quota = QuotaState{
-							ObservedAt: savedModelAggQuota.ObservedAt,
-							Signals:    maps.Clone(savedModelAggQuota.Signals),
-						}
-					}
-					prevAuthQuotaActive := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
-					prevAuthRecoverAt := auth.Quota.NextRecoverAt
-					prevAuthCooldownSignals := maps.Clone(auth.Quota.cooldownSignals)
-					keptPriorAuthQuota := false
-					if !disableCooling && statusCodeFromResult(result.Error) == 429 && prevAuthQuotaActive {
-						if result.RetryAfter == nil {
-							keptPriorAuthQuota = true
-						} else {
-							cooldown := *result.RetryAfter
-							if cooldown < minQuotaCooldownFloor {
-								cooldown = minQuotaCooldownFloor
-							}
-							if prevAuthRecoverAt.After(now.Add(cooldown).Round(0)) {
-								keptPriorAuthQuota = true
-							}
-						}
-					}
-					ownAuthForceDeadline, ownAuthRetryDeadline := applyAuthFailureState(auth, result.Error, result.RetryAfter, now, disableCooling)
-					cooldownSeq := m.currentExecutionSeq()
-					isQuota429 := !disableCooling &&
-						statusCodeFromResult(result.Error) == 429 &&
-						!isTransientRateLimitResultError(result.Error) &&
-						!isCloudflareChallengeResultError(result.Error) &&
-						!isCreditBalanceTooLowResultError(result.Error) &&
-						!isInvalidGrantResultError(result.Error) &&
-						auth.Quota.Exceeded
-					if isQuota429 {
-						auth.Quota.cooldownEvaluated = true
-						if keptPriorAuthQuota {
-							auth.Quota.cooldownSignals = prevAuthCooldownSignals
-						} else if rejectedSignals := rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders); len(rejectedSignals) > 0 {
-							auth.Quota.cooldownSignals = rejectedSignals
-						} else if prevAuthQuotaActive && auth.Quota.NextRecoverAt.Equal(prevAuthRecoverAt) {
-							auth.Quota.cooldownSignals = prevAuthCooldownSignals
-						} else {
-							auth.Quota.cooldownSignals = nil
-						}
-						if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
-							auth.Quota.Reason = "credential_quota"
-							if isForceCooldownError(result.Error) && ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
-								auth.credQuotaForceUntil = ownAuthForceDeadline
-								auth.forceCooldownSeeded = true
-							}
-							credSignals := auth.Quota.cooldownSignals
-							if prevAuthCredActive && (prevAuthCredRecoverAt.After(auth.Quota.NextRecoverAt) || result.RetryAfter == nil) {
-								credSignals = prevAuthCredSignals
-							}
-							propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, credSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
-							for _, otherState := range auth.ModelStates {
-								if otherState != nil {
-									otherState.cooldownRecordedSeq = cooldownSeq
-								}
-							}
-						}
-					} else {
-						if result.CredentialScope && !disableCooling && !shouldSkipCredentialCooldown(result.Error) && !ownAuthRetryDeadline.IsZero() && ownAuthRetryDeadline.After(now) {
-							if ownAuthRetryDeadline.After(auth.credentialRetryAfter) {
-								auth.credentialRetryAfter = ownAuthRetryDeadline
-							}
-							if isRefreshClearableCredentialError(result.Error) {
-								if ownAuthRetryDeadline.After(auth.authCredentialRebindUntil) {
-									auth.authCredentialRebindUntil = ownAuthRetryDeadline
-								}
-							} else {
-								if ownAuthRetryDeadline.After(auth.nonAuthCredentialRetryAfter) {
-									auth.nonAuthCredentialRetryAfter = ownAuthRetryDeadline
-									auth.nonAuthCredentialLastError = cloneError(result.Error)
-								} else if auth.nonAuthCredentialLastError == nil {
-									auth.nonAuthCredentialLastError = cloneError(result.Error)
-								}
-								if shouldRebindSessionAffinityOnError(result.Error) && ownAuthRetryDeadline.After(auth.nonAuthCredentialRebindUntil) {
-									auth.nonAuthCredentialRebindUntil = ownAuthRetryDeadline
-								}
-							}
-						}
-						if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTOSViolationResultError(result.Error) {
-							savedModelAggQuota.Signals = mergeQuotaObservation(auth.Quota, savedModelAggQuota).Signals
-							applyCooldownFields(&auth.Quota, savedModelAggQuota)
-							updateAggregatedAvailability(auth, now)
-						}
-					}
-					auth.cooldownRecordedSeq = cooldownSeq
-				}
-			}
-		}
-
-		if !result.Success && result.Error != nil && result.Error.Code == antigravityTerminalOAuthGrantCode &&
-			strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && authHasRefreshCredential(auth) {
-			terminalAntigravityGrant = true
-			auth.RequiresSignIn = true
-			auth.RenewalVerified = false
-			auth.LastRenewalVerifiedAt = time.Time{}
-			auth.RefreshError = cloneError(result.Error)
-			auth.NextRefreshAfter = time.Time{}
-			recordRejectedRefreshTokens(auth, result.Error)
-			if auth.RenewalEventAt.IsZero() {
-				auth.RenewalEventAt = now
-			}
+		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
+		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
+		result.CredentialScope = effect.credentialScope
+		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
-
-		if rejectsToken {
-			tokenToReject := result.AccessToken
-			if tokenToReject == "" {
-				tokenToReject = authAccessTokenForRequest(ctx, auth, result.Options.Headers)
-			}
-			_ = recordRejectedTokenOnAuth(auth, tokenToReject)
-		}
-		if wasTerminalUnauthorized {
-			auth.Unavailable = true
-			auth.Status = StatusError
-			auth.NextRefreshAfter = time.Time{}
-			auth.NextRetryAfter = time.Time{}
-		} else if auth.Disabled || auth.Status == StatusDisabled {
-			// A terminal TOS_VIOLATION already deactivated the credential inside
-			// applyAuthFailureState; preserve that state instead of overwriting
-			// it with a generic error status.
-		} else if rejectsToken && authHasRefreshCredential(auth) {
-			if auth.NextRefreshAfter.IsZero() {
-				if !auth.LastRefreshedAt.IsZero() && now.Sub(auth.LastRefreshedAt) < refreshFailureBackoff {
-					auth.NextRefreshAfter = now.Add(refreshFailureBackoff)
-				} else {
-					auth.NextRefreshAfter = now
-				}
-			}
-			scheduleUnauthorizedRefresh = true
-		}
-
-		auth.Generation++
-		auth.UpdatedAt = now
-
-		if !result.SkipQuotaObservation {
-			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
-			if modelState != nil {
-				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
-			}
-		}
-
 		_ = m.persistLocked(ctx, auth)
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
@@ -3112,6 +2343,789 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	return appliedVerification
 }
 
+type credentialResultEffect struct {
+	scheduleUnauthorizedRefresh bool
+	terminalAntigravityGrant    bool
+	releasedCredentialQuota     bool
+	appliedVerification         bool
+	credentialScope             bool
+}
+
+func rejectsAccessToken(result Result) bool {
+	return !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized && result.Error.Code != antigravityTerminalOAuthGrantCode)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
+}
+
+func applyCredentialResult(ctx context.Context, auth *Auth, result Result, modelKey string, now time.Time, responseHeaders http.Header, policy CredentialResultPolicy, rejectsToken bool, currentSeq func() uint64) credentialResultEffect {
+	var effect credentialResultEffect
+	modelState := existingModelState(auth, modelKey)
+	wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
+
+	// retainModelCooldown pins a still-live model cooldown against a success
+	// from an execution dispatched before that cooldown was recorded. Such a
+	// success predates the failure and proves nothing about recovery, so the
+	// state transition it normally causes is skipped entirely.
+	retainModelCooldown := modelKey != "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0
+	if retainModelCooldown {
+		if existing := existingModelState(auth, modelKey); existing != nil && isModelStateActiveCooldown(existing, now) &&
+			existing.cooldownRecordedSeq > 0 && result.ExecutionSeq <= existing.cooldownRecordedSeq {
+			modelState = existing
+		} else {
+			retainModelCooldown = false
+		}
+	}
+	retainAuthCooldown := modelKey == "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
+		isAuthActiveCooldown(auth, now) && auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
+	retainCredentialRetry := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
+		!auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) &&
+		auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
+	retainCredentialQuota := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
+		auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
+		auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
+
+	isDisabled := auth.Disabled || auth.Status == StatusDisabled
+	if result.Success {
+		if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
+			!isDisabled && !wasTerminalUnauthorized &&
+			!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
+			auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+			// A completed, operator-triggered account-pinned verify dispatched after the
+			// credential_quota cooldown was recorded proves the quota is available again.
+			releaseCredentialQuota(auth, auth.Clone(), now, false)
+			effect.releasedCredentialQuota = true
+		}
+		if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
+			auth.InferenceVerified = true
+			auth.LastInferenceVerifiedAt = now
+			effect.appliedVerification = true
+		}
+		if !isDisabled {
+			clearTOSViolationMetadata(auth)
+			clearClaudeAccountOnHoldMetadata(auth)
+		}
+		if isDisabled {
+			// A disabled credential (operator action or terminal TOS) stays
+			// unavailable until explicitly re-enabled; a late in-flight success
+			// must not reset model states or flip availability back to active.
+			auth.Unavailable = true
+		} else if wasTerminalUnauthorized {
+			if modelKey != "" {
+				state := ensureModelState(auth, modelKey)
+				modelState = state
+				resetModelState(state, now)
+			}
+		} else if effect.releasedCredentialQuota {
+			// releaseCredentialQuota already cleared the credential_quota layer and
+			// reinstated any independent per-model shadow or auth-level cooldowns;
+			// skip the generic success reset so those independent timers survive.
+			if modelKey != "" {
+				modelState = existingModelState(auth, modelKey)
+			}
+		} else if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+			// Retain active credential-scoped cooldown
+		} else if retainModelCooldown || retainAuthCooldown || retainCredentialRetry {
+			// Retain a cooldown recorded after this execution was dispatched.
+		} else if modelKey != "" {
+			state := ensureModelState(auth, modelKey)
+			modelState = state
+			resetModelState(state, now)
+			auth.credentialRetryAfter = time.Time{}
+			auth.authCredentialRebindUntil = time.Time{}
+			auth.nonAuthCredentialRetryAfter = time.Time{}
+			auth.nonAuthCredentialLastError = nil
+			auth.nonAuthCredentialRebindUntil = time.Time{}
+			updateAggregatedAvailability(auth, now)
+			if !auth.Disabled && auth.Status != StatusDisabled && !hasModelError(auth, now) && !effectiveAuthForceUntil(auth).After(now) {
+				auth.LastError = nil
+				auth.StatusMessage = ""
+				auth.Status = StatusActive
+			}
+		} else {
+			clearAuthStateOnSuccess(auth, now)
+		}
+	} else {
+		if modelKey != "" {
+			if auth.Disabled || auth.Status == StatusDisabled {
+				// A disabled credential (operator action or terminal TOS) is
+				// terminal until explicitly re-enabled; a late failure must not
+				// overwrite its disabled state or arm a new cooldown.
+			} else if !shouldSkipCredentialCooldown(result.Error) {
+				disableCooling := policy.DisableCooling
+				if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
+					disableCooling = false
+				}
+				if result.CredentialScope && policy.DevinModelLevelCooling &&
+					strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+					statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
+					!isForceCooldownError(result.Error) &&
+					result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
+					result.CredentialScope = false
+				}
+				state := ensureModelState(auth, modelKey)
+				modelState = state
+				// Normalize a naturally expired credential-quota wrap before
+				// applying a new result (issue #6690): reinstate the
+				// independent layer (or a clean slate) and drop stale wrap
+				// provenance so a future window snapshots fresh state.
+				if (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") &&
+					!(auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) {
+					if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
+						preservedSeq := shadow.cooldownRecordedSeq
+						*state = *shadow.cloneShallow()
+						state.cooldownRecordedSeq = preservedSeq
+					} else {
+						resetModelState(state, now)
+					}
+				}
+				// Two-layer handling (issue #6690): while an auth-level
+				// credential quota wraps the credential, a non-credential
+				// own failure is applied to the independent layer (shadow)
+				// so its deadline/backoff never inherit the propagated
+				// quota; the outer fields are then composed from both
+				// layers. Credential-scoped failures refresh the outer
+				// layer and are never independent.
+				outerState := state
+				savedOuterState := state.cloneShallow()
+				ownLayerPending := !result.CredentialScope &&
+					auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+				if ownLayerPending {
+					if state.credentialQuotaShadow != nil {
+						preservedSeq := state.credentialQuotaShadow.cooldownRecordedSeq
+						*state = *state.credentialQuotaShadow.cloneShallow()
+						state.cooldownRecordedSeq = preservedSeq
+					} else {
+						fresh := &ModelState{}
+						*state = *fresh
+					}
+				}
+				seedInitialForceCooldownDeadlines(auth)
+				seedModelForceCooldownDeadline(state)
+				state.Unavailable = true
+				state.Status = StatusError
+				state.UpdatedAt = now
+				prevModelRetryAfter := state.NextRetryAfter
+				prevModelForceUntil := state.forceCooldownUntil
+				prevModelQuota := cooldownFieldsOf(state.Quota)
+				prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
+				var ownModelForceDeadline time.Time
+				var ownModelNonQuotaDeadline time.Time
+				isForceResult := isForceCooldownError(result.Error)
+				appliedCredQuotaWrap := false
+				if result.Error != nil {
+					state.LastError = cloneError(result.Error)
+					recordAntigravityCreditsRetryHint(state.LastError, result)
+					state.StatusMessage = result.Error.Message
+					if !wasTerminalUnauthorized {
+						auth.LastError = cloneError(result.Error)
+						auth.StatusMessage = result.Error.Message
+					}
+				}
+
+				statusCode := statusCodeFromResult(result.Error)
+				if isModelSupportResultError(result.Error) {
+					if disableCooling {
+						state.NextRetryAfter = time.Time{}
+					} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
+						state.NextRetryAfter = now.Add(*result.RetryAfter)
+					} else {
+						next := now.Add(12 * time.Hour)
+						state.NextRetryAfter = next
+					}
+					ownModelNonQuotaDeadline = state.NextRetryAfter
+				} else if isCloudflareChallengeResultError(result.Error) {
+					next, backoffLevel := nextCloudflareCooldown(state.Quota.BackoffLevel, disableCooling, now)
+					state.NextRetryAfter = next
+					ownModelNonQuotaDeadline = next
+					state.StatusMessage = "cloudflare challenge"
+					if auth.LastError != nil && !wasTerminalUnauthorized {
+						auth.StatusMessage = "cloudflare challenge"
+					}
+					applyCooldownFields(&state.Quota, QuotaState{
+						Exceeded:      true,
+						Reason:        "cloudflare challenge",
+						NextRecoverAt: next,
+						BackoffLevel:  backoffLevel,
+					})
+				} else if isInvalidGrantResultError(result.Error) || isCreditBalanceTooLowResultError(result.Error) {
+					if disableCooling {
+						state.NextRetryAfter = time.Time{}
+					} else {
+						state.NextRetryAfter = now.Add(30 * time.Minute)
+					}
+					ownModelNonQuotaDeadline = state.NextRetryAfter
+				} else if !result.CredentialScope && isTransientRateLimitResultError(result.Error) && statusCode == http.StatusTooManyRequests {
+					// Transient per-turn capacity rejection (issue 7017): cool
+					// only the reporting model until the provider retry hint.
+					// The credential quota is not exhausted, so no quota state
+					// is written and the quota exponential backoff never moves;
+					// a still-live genuine quota deadline is left untouched and
+					// keeps blocking through the generic retry branches below.
+					next := transientRateLimitRetryAfterWithPolicy(now, result.RetryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+					ownModelNonQuotaDeadline = next
+					if isForceResult {
+						ownModelForceDeadline = next
+					}
+					if !next.IsZero() && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(next) {
+						next = state.Quota.NextRecoverAt
+					}
+					if next.IsZero() && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
+						next = state.Quota.NextRecoverAt
+					}
+					state.NextRetryAfter = next
+					state.Unavailable = !next.IsZero()
+				} else if isTOSViolationResultError(result.Error) {
+					// Terminal TOS suspension: keep the model state blocked
+					// without a retry deadline; the auth-level terminal state
+					// is finalized below.
+					state.NextRetryAfter = time.Time{}
+					state.Unavailable = true
+					state.Status = StatusDisabled
+					state.StatusMessage = "tos_violation"
+				} else {
+					switch statusCode {
+					case 401, 402, 403:
+						if disableCooling {
+							state.NextRetryAfter = time.Time{}
+						} else {
+							next := now.Add(30 * time.Minute)
+							state.NextRetryAfter = next
+						}
+					case 404:
+						if disableCooling {
+							state.NextRetryAfter = time.Time{}
+						} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
+							state.NextRetryAfter = now.Add(*result.RetryAfter)
+						} else {
+							next := now.Add(12 * time.Hour)
+							state.NextRetryAfter = next
+						}
+					case 429:
+						prevStateQuotaActive := state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now)
+						prevStateRecoverAt := state.Quota.NextRecoverAt
+						prevStateCooldownSignals := maps.Clone(state.Quota.cooldownSignals)
+						var next time.Time
+						var credentialNext time.Time
+						keptPriorStateQuota := false
+						backoffLevel := state.Quota.BackoffLevel
+						if result.CredentialScope {
+							backoffLevel = 0
+							if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
+								backoffLevel = auth.Quota.BackoffLevel
+							}
+						}
+						if !disableCooling {
+							reusedOpenWindow := false
+							var baseBackoffBefore int
+							if result.RetryAfter != nil {
+								next, _ = QuotaRecoveryWindow(QuotaState{BackoffLevel: backoffLevel}, now, result.RetryAfter)
+							} else {
+								quotaForFailure := state.Quota
+								if result.CredentialScope {
+									if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
+										quotaForFailure = auth.Quota
+									} else {
+										quotaForFailure.NextRecoverAt = time.Time{}
+										quotaForFailure.BackoffLevel = 0
+									}
+								}
+								reusedOpenWindow = quotaForFailure.NextRecoverAt.After(now)
+								baseBackoffBefore = quotaForFailure.BackoffLevel
+								next, backoffLevel = quotaCooldownAfterFailure(quotaForFailure, now)
+							}
+							credentialNext = next
+							if isForceResult {
+								if result.RetryAfter != nil || !reusedOpenWindow {
+									ownModelForceDeadline = credentialNext
+								} else if result.CredentialScope {
+									if auth.credQuotaForceUntil.After(now) {
+										ownModelForceDeadline = auth.credQuotaForceUntil
+									} else {
+										ownModelForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseBackoffBefore}, now)
+									}
+								} else if prevModelForceUntil.After(now) {
+									ownModelForceDeadline = prevModelForceUntil
+								} else {
+									ownModelForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseBackoffBefore}, now)
+								}
+							}
+							if prevStateQuotaActive && (prevStateRecoverAt.After(next) || (!result.CredentialScope && result.RetryAfter == nil)) {
+								next = prevStateRecoverAt
+								keptPriorStateQuota = true
+							} else if result.CredentialScope && result.RetryAfter == nil && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+								// quotaCooldownAfterFailure reused the open credential_quota window.
+								keptPriorStateQuota = prevStateQuotaActive && prevStateRecoverAt.Equal(next)
+							}
+						}
+						var cooldownSignals map[string]string
+						if !disableCooling {
+							if keptPriorStateQuota {
+								cooldownSignals = prevStateCooldownSignals
+							} else {
+								cooldownSignals = rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders)
+								if len(cooldownSignals) == 0 && prevStateQuotaActive && prevStateRecoverAt.Equal(next) {
+									cooldownSignals = prevStateCooldownSignals
+								}
+							}
+						}
+						state.NextRetryAfter = next
+						applyCooldownFields(&state.Quota, QuotaState{
+							Exceeded:        true,
+							Reason:          "quota",
+							NextRecoverAt:   next,
+							BackoffLevel:    backoffLevel,
+							cooldownSignals: cooldownSignals,
+						})
+						// Non-credential own failures re-derive their independent layer
+						// below, so a stale shadow is dropped. A credential-scoped
+						// report must not erase an existing independent layer: it only
+						// refreshes the propagated outer layer.
+						if !result.CredentialScope {
+							if !disableCooling && strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+								result.Error != nil && isDevinQuotaExhaustionMessage(result.Error.Message) {
+								if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+									// Keep the existing active independent layer beneath repeated quota reports.
+								} else if prevModelRetryAfter.After(now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(savedOuterState)) {
+									preserved := savedOuterState.cloneShallow()
+									preserved.NextRetryAfter = prevModelRetryAfter
+									preserved.Unavailable = true
+									preserved.Status = StatusError
+									preserved.credentialQuotaPropagated = false
+									preserved.credentialQuotaShadow = nil
+									state.credentialQuotaShadow = preserved
+								} else {
+									state.credentialQuotaShadow = nil
+								}
+							} else {
+								state.credentialQuotaShadow = nil
+							}
+						} else if !disableCooling && !state.credentialQuotaPropagated && savedOuterState.Quota.Reason != "credential_quota" {
+							// First wrap of the reporting model: preserve any live prior
+							// own block (including an ordinary model-scoped 429, which
+							// quota restoration does not supersede). An outer
+							// credential_quota label instead proves a prior wrap whose
+							// state must never be snapshotted as independence.
+							priorIndependent := prevModelRetryAfter.After(now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(savedOuterState))
+							if priorIndependent {
+								preserved := savedOuterState.cloneShallow()
+								preserved.NextRetryAfter = prevModelRetryAfter
+								preserved.Unavailable = true
+								preserved.Status = StatusError
+								state.credentialQuotaShadow = preserved
+							} else {
+								state.credentialQuotaShadow = nil
+							}
+						}
+						if result.CredentialScope && !disableCooling {
+							appliedCredQuotaWrap = true
+							prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+							prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
+							prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
+							var credCooldownSignals map[string]string
+							if prevAuthCredActive && (prevAuthCredRecoverAt.After(credentialNext) || result.RetryAfter == nil) {
+								credCooldownSignals = prevAuthCredSignals
+							} else {
+								credCooldownSignals = rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders)
+								if len(credCooldownSignals) == 0 && prevAuthCredActive && prevAuthCredRecoverAt.Equal(credentialNext) {
+									credCooldownSignals = prevAuthCredSignals
+								}
+							}
+							propagateCredentialQuotaToModelStatesLocked(auth, state, credentialNext, backoffLevel, credCooldownSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
+							if !wasTerminalUnauthorized {
+								auth.Unavailable = true
+								authNext := credentialNext
+								if prevAuthCredActive && prevAuthCredRecoverAt.After(authNext) {
+									authNext = prevAuthCredRecoverAt
+								}
+								auth.Quota.Exceeded = true
+								auth.Quota.Reason = "credential_quota"
+								auth.Quota.NextRecoverAt = authNext
+								auth.Quota.BackoffLevel = backoffLevel
+								auth.Quota.cooldownSignals = maps.Clone(credCooldownSignals)
+								auth.Quota.cooldownEvaluated = true
+								auth.NextRetryAfter = authNext
+								if authNext.After(state.Quota.NextRecoverAt) || (prevAuthCredActive && result.RetryAfter == nil) {
+									state.Quota.NextRecoverAt = authNext
+									state.Quota.cooldownSignals = maps.Clone(credCooldownSignals)
+									if state.NextRetryAfter.Before(authNext) {
+										state.NextRetryAfter = authNext
+									}
+								}
+								if isForceResult && ownModelForceDeadline.After(auth.credQuotaForceUntil) {
+									auth.credQuotaForceUntil = ownModelForceDeadline
+								}
+								auth.forceCooldownSeeded = true
+								// The reporting model is now part of the wrap too: mark it
+								// so a later credential report from another model cannot
+								// snapshot this credential-derived state as independent.
+								state.credentialQuotaPropagated = true
+							}
+						}
+					case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
+						state.NextRetryAfter = transientRetryDeadline(now, result.RetryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						state.Unavailable = !state.NextRetryAfter.IsZero()
+					default:
+						state.NextRetryAfter = transientRetryDeadline(now, nil, disableCooling, policy.TransientErrorCooldownSeconds)
+						state.Unavailable = !state.NextRetryAfter.IsZero()
+					}
+					if !isQuotaCooldownResultError(result.Error) {
+						ownModelNonQuotaDeadline = state.NextRetryAfter
+					}
+				}
+
+				if disableCooling && !isTOSViolationResultError(result.Error) && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
+					state.Unavailable = false
+					state.Quota.Exceeded = false
+				}
+				if isForceResult && state.NextRetryAfter.IsZero() {
+					state.NextRetryAfter = now.Add(transientErrorCooldown)
+					state.Unavailable = true
+				}
+				if isForceResult && !isQuotaCooldownResultError(result.Error) && state.NextRetryAfter.After(ownModelNonQuotaDeadline) {
+					ownModelNonQuotaDeadline = state.NextRetryAfter
+				}
+				isCapacity503Only := !isForceResult && isNonForcedAntigravityCapacity503ResultError(result.Error)
+				isNonAuthNonQuota := !isRefreshClearableCredentialError(result.Error)
+				if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
+					state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
+				}
+				if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonCapacityCooldownUntil) {
+					state.nonCapacityCooldownUntil = ownModelNonQuotaDeadline
+				}
+				if isNonAuthNonQuota {
+					if ownModelNonQuotaDeadline.After(state.nonAuthNonQuotaCooldownUntil) {
+						state.nonAuthNonQuotaCooldownUntil = ownModelNonQuotaDeadline
+					}
+					if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonAuthNonCapacityCooldownUntil) {
+						state.nonAuthNonCapacityCooldownUntil = ownModelNonQuotaDeadline
+					}
+				}
+				if !appliedCredQuotaWrap {
+					if result.CredentialScope && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.credQuotaForceUntil.After(now) && auth.Quota.NextRecoverAt.After(now) {
+						lastErr := cloneError(state.LastError)
+						statusMsg := state.StatusMessage
+						*state = *savedOuterState
+						state.LastError = lastErr
+						state.StatusMessage = statusMsg
+						state.Unavailable = true
+						state.Status = StatusError
+						if state.NextRetryAfter.Before(auth.credQuotaForceUntil) {
+							state.NextRetryAfter = auth.credQuotaForceUntil
+						}
+						if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
+							state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
+						}
+						if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonCapacityCooldownUntil) {
+							state.nonCapacityCooldownUntil = ownModelNonQuotaDeadline
+						}
+						if isNonAuthNonQuota {
+							if ownModelNonQuotaDeadline.After(state.nonAuthNonQuotaCooldownUntil) {
+								state.nonAuthNonQuotaCooldownUntil = ownModelNonQuotaDeadline
+							}
+							if !isCapacity503Only && ownModelNonQuotaDeadline.After(state.nonAuthNonCapacityCooldownUntil) {
+								state.nonAuthNonCapacityCooldownUntil = ownModelNonQuotaDeadline
+							}
+						}
+						state.UpdatedAt = now
+					} else {
+						if isForceResult {
+							if ownModelForceDeadline.IsZero() {
+								ownModelForceDeadline = state.NextRetryAfter
+							}
+							if ownModelForceDeadline.After(prevModelForceUntil) {
+								state.forceCooldownUntil = ownModelForceDeadline
+							} else {
+								state.forceCooldownUntil = prevModelForceUntil
+							}
+						} else {
+							state.forceCooldownUntil = prevModelForceUntil
+						}
+						state.forceCooldownSeeded = true
+						if isForceResult && isQuotaCooldownResultError(result.Error) && ownModelForceDeadline.After(state.quotaForceCooldownUntil) {
+							state.quotaForceCooldownUntil = ownModelForceDeadline
+						}
+						if state.forceCooldownUntil.After(now) {
+							if state.NextRetryAfter.Before(state.forceCooldownUntil) {
+								state.NextRetryAfter = state.forceCooldownUntil
+							}
+							state.Unavailable = true
+							state.Status = StatusError
+							if (!state.Quota.Exceeded || state.Quota.NextRecoverAt.IsZero()) && prevModelQuota.Exceeded && prevModelQuota.NextRecoverAt.After(now) {
+								restored := prevModelQuota
+								if disableCooling && restored.NextRecoverAt.After(state.forceCooldownUntil) {
+									restored.NextRecoverAt = state.forceCooldownUntil
+								}
+								restored.cooldownSignals = prevModelQuotaSignals
+								applyCooldownFields(&state.Quota, restored)
+							}
+						}
+					}
+				}
+				// A later failure only extends a still-live cooldown; it never
+				// shortens one. A deliberate zero write (disableCooling) still
+				// clears the deadline.
+				if !state.NextRetryAfter.IsZero() && prevModelRetryAfter.After(state.NextRetryAfter) && prevModelRetryAfter.After(now) {
+					state.NextRetryAfter = prevModelRetryAfter
+				}
+				// Capture the dispatch watermark before composing layers so the
+				// independent shadow carries this failure's stale-success
+				// protection (issue #6690).
+				cooldownSeq := currentSeq()
+				state.cooldownRecordedSeq = cooldownSeq
+				if ownLayerPending {
+					// Compose the outer presentation from the saved propagated
+					// layer and the independent layer just updated in place.
+					independent := state.cloneShallow()
+					outer := savedOuterState.cloneShallow()
+					if isModelStateActiveCooldown(independent, now) {
+						outer.credentialQuotaShadow = independent
+					} else {
+						outer.credentialQuotaShadow = nil
+					}
+					outer.cooldownRecordedSeq = cooldownSeq
+					// A composed outer state is wrapped by definition; stamp it so
+					// a later credential report cannot mistake it for unwrapped.
+					outer.credentialQuotaPropagated = true
+					outer.Unavailable = true
+					outer.Status = StatusError
+					outer.UpdatedAt = now
+					outer.LastError = cloneError(state.LastError)
+					outer.StatusMessage = state.StatusMessage
+					if state.NextRetryAfter.After(outer.NextRetryAfter) {
+						outer.NextRetryAfter = state.NextRetryAfter
+					}
+					if auth.Quota.NextRecoverAt.After(outer.NextRetryAfter) {
+						outer.NextRetryAfter = auth.Quota.NextRecoverAt
+					}
+					if !(outer.Quota.Exceeded && outer.Quota.Reason == "credential_quota") {
+						applyCooldownFields(&outer.Quota, QuotaState{
+							Exceeded:        true,
+							Reason:          "credential_quota",
+							NextRecoverAt:   auth.Quota.NextRecoverAt,
+							BackoffLevel:    auth.Quota.BackoffLevel,
+							cooldownSignals: auth.Quota.cooldownSignals,
+						})
+					}
+					*outerState = *outer
+					state = outerState
+					modelState = state
+				}
+				if result.CredentialScope && !disableCooling && statusCodeFromResult(result.Error) == 429 {
+					auth.cooldownRecordedSeq = cooldownSeq
+					for _, otherState := range auth.ModelStates {
+						if otherState != nil && otherState != state {
+							otherState.cooldownRecordedSeq = cooldownSeq
+						}
+					}
+				}
+				if result.CredentialScope && !disableCooling && !appliedCredQuotaWrap && !isTOSViolationResultError(result.Error) && !wasTerminalUnauthorized && ownModelNonQuotaDeadline.After(now) {
+					if ownModelNonQuotaDeadline.After(auth.credentialRetryAfter) {
+						auth.credentialRetryAfter = ownModelNonQuotaDeadline
+					}
+					if isRefreshClearableCredentialError(result.Error) {
+						if ownModelNonQuotaDeadline.After(auth.authCredentialRebindUntil) {
+							auth.authCredentialRebindUntil = ownModelNonQuotaDeadline
+						}
+					} else {
+						if ownModelNonQuotaDeadline.After(auth.nonAuthCredentialRetryAfter) {
+							auth.nonAuthCredentialRetryAfter = ownModelNonQuotaDeadline
+							auth.nonAuthCredentialLastError = cloneError(result.Error)
+						} else if auth.nonAuthCredentialLastError == nil {
+							auth.nonAuthCredentialLastError = cloneError(result.Error)
+						}
+						if shouldRebindSessionAffinityOnError(result.Error) && ownModelNonQuotaDeadline.After(auth.nonAuthCredentialRebindUntil) {
+							auth.nonAuthCredentialRebindUntil = ownModelNonQuotaDeadline
+						}
+					}
+					if ownModelNonQuotaDeadline.After(auth.nonQuotaCooldownUntil) {
+						auth.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
+					}
+					if isForceResult {
+						if ownModelNonQuotaDeadline.After(auth.forceCooldownUntil) {
+							auth.forceCooldownUntil = ownModelNonQuotaDeadline
+						}
+						auth.forceCooldownSeeded = true
+					}
+					auth.cooldownRecordedSeq = cooldownSeq
+				}
+				if isTOSViolationResultError(result.Error) {
+					auth.StatusMessage = "tos_violation"
+					auth.Status = StatusDisabled
+					auth.Disabled = true
+					auth.Unavailable = true
+					auth.NextRetryAfter = time.Time{}
+					persistTOSViolationMetadata(auth, result.Error)
+				} else {
+					auth.Status = StatusError
+				}
+				updateAggregatedAvailability(auth, now)
+			}
+		} else {
+			disableCooling := policy.DisableCooling
+			if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
+				disableCooling = false
+			}
+			if auth.Disabled || auth.Status == StatusDisabled {
+				// A disabled credential (operator action or terminal TOS) is
+				// terminal until explicitly re-enabled; a late auth-level failure
+				// must not overwrite its disabled state or arm a new cooldown.
+			} else if !wasTerminalUnauthorized {
+				prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+				prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
+				prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
+				isolatedModelAgg := result.CredentialScope && len(auth.ModelStates) > 0 && auth.Quota.Reason != "credential_quota"
+				var savedModelAggQuota QuotaState
+				if isolatedModelAgg {
+					savedModelAggQuota = auth.Quota.Clone()
+					authOwnRetry := auth.credentialRetryAfter
+					if activeAuthForce := effectiveAuthForceUntil(auth); activeAuthForce.After(authOwnRetry) {
+						authOwnRetry = activeAuthForce
+					}
+					auth.NextRetryAfter = authOwnRetry
+					auth.Quota = QuotaState{
+						ObservedAt: savedModelAggQuota.ObservedAt,
+						Signals:    maps.Clone(savedModelAggQuota.Signals),
+					}
+				}
+				prevAuthQuotaActive := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
+				prevAuthRecoverAt := auth.Quota.NextRecoverAt
+				prevAuthCooldownSignals := maps.Clone(auth.Quota.cooldownSignals)
+				keptPriorAuthQuota := false
+				if !disableCooling && statusCodeFromResult(result.Error) == 429 && prevAuthQuotaActive {
+					if result.RetryAfter == nil {
+						keptPriorAuthQuota = true
+					} else {
+						cooldown := *result.RetryAfter
+						if cooldown < minQuotaCooldownFloor {
+							cooldown = minQuotaCooldownFloor
+						}
+						if prevAuthRecoverAt.After(now.Add(cooldown).Round(0)) {
+							keptPriorAuthQuota = true
+						}
+					}
+				}
+				ownAuthForceDeadline, ownAuthRetryDeadline := applyAuthFailureWithPolicy(auth, result.Error, result.RetryAfter, now, disableCooling, policy.TransientErrorCooldownSeconds)
+				cooldownSeq := currentSeq()
+				isQuota429 := !disableCooling &&
+					statusCodeFromResult(result.Error) == 429 &&
+					!isTransientRateLimitResultError(result.Error) &&
+					!isCloudflareChallengeResultError(result.Error) &&
+					!isCreditBalanceTooLowResultError(result.Error) &&
+					!isInvalidGrantResultError(result.Error) &&
+					auth.Quota.Exceeded
+				if isQuota429 {
+					auth.Quota.cooldownEvaluated = true
+					if keptPriorAuthQuota {
+						auth.Quota.cooldownSignals = prevAuthCooldownSignals
+					} else if rejectedSignals := rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders); len(rejectedSignals) > 0 {
+						auth.Quota.cooldownSignals = rejectedSignals
+					} else if prevAuthQuotaActive && auth.Quota.NextRecoverAt.Equal(prevAuthRecoverAt) {
+						auth.Quota.cooldownSignals = prevAuthCooldownSignals
+					} else {
+						auth.Quota.cooldownSignals = nil
+					}
+					if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
+						auth.Quota.Reason = "credential_quota"
+						if isForceCooldownError(result.Error) && ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
+							auth.credQuotaForceUntil = ownAuthForceDeadline
+							auth.forceCooldownSeeded = true
+						}
+						credSignals := auth.Quota.cooldownSignals
+						if prevAuthCredActive && (prevAuthCredRecoverAt.After(auth.Quota.NextRecoverAt) || result.RetryAfter == nil) {
+							credSignals = prevAuthCredSignals
+						}
+						propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, credSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
+						for _, otherState := range auth.ModelStates {
+							if otherState != nil {
+								otherState.cooldownRecordedSeq = cooldownSeq
+							}
+						}
+					}
+				} else {
+					if result.CredentialScope && !disableCooling && !shouldSkipCredentialCooldown(result.Error) && !ownAuthRetryDeadline.IsZero() && ownAuthRetryDeadline.After(now) {
+						if ownAuthRetryDeadline.After(auth.credentialRetryAfter) {
+							auth.credentialRetryAfter = ownAuthRetryDeadline
+						}
+						if isRefreshClearableCredentialError(result.Error) {
+							if ownAuthRetryDeadline.After(auth.authCredentialRebindUntil) {
+								auth.authCredentialRebindUntil = ownAuthRetryDeadline
+							}
+						} else {
+							if ownAuthRetryDeadline.After(auth.nonAuthCredentialRetryAfter) {
+								auth.nonAuthCredentialRetryAfter = ownAuthRetryDeadline
+								auth.nonAuthCredentialLastError = cloneError(result.Error)
+							} else if auth.nonAuthCredentialLastError == nil {
+								auth.nonAuthCredentialLastError = cloneError(result.Error)
+							}
+							if shouldRebindSessionAffinityOnError(result.Error) && ownAuthRetryDeadline.After(auth.nonAuthCredentialRebindUntil) {
+								auth.nonAuthCredentialRebindUntil = ownAuthRetryDeadline
+							}
+						}
+					}
+					if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTOSViolationResultError(result.Error) {
+						savedModelAggQuota.Signals = mergeQuotaObservation(auth.Quota, savedModelAggQuota).Signals
+						applyCooldownFields(&auth.Quota, savedModelAggQuota)
+						updateAggregatedAvailability(auth, now)
+					}
+				}
+				auth.cooldownRecordedSeq = cooldownSeq
+			}
+		}
+	}
+
+	if !result.Success && result.Error != nil && result.Error.Code == antigravityTerminalOAuthGrantCode &&
+		strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && authHasRefreshCredential(auth) {
+		effect.terminalAntigravityGrant = true
+		auth.RequiresSignIn = true
+		auth.RenewalVerified = false
+		auth.LastRenewalVerifiedAt = time.Time{}
+		auth.RefreshError = cloneError(result.Error)
+		auth.NextRefreshAfter = time.Time{}
+		recordRejectedRefreshTokens(auth, result.Error)
+		if auth.RenewalEventAt.IsZero() {
+			auth.RenewalEventAt = now
+		}
+	}
+
+	if rejectsToken {
+		tokenToReject := result.AccessToken
+		if tokenToReject == "" {
+			tokenToReject = authAccessTokenForRequest(ctx, auth, result.Options.Headers)
+		}
+		_ = recordRejectedTokenOnAuth(auth, tokenToReject)
+	}
+	if wasTerminalUnauthorized {
+		auth.Unavailable = true
+		auth.Status = StatusError
+		auth.NextRefreshAfter = time.Time{}
+		auth.NextRetryAfter = time.Time{}
+	} else if auth.Disabled || auth.Status == StatusDisabled {
+		// A terminal TOS_VIOLATION already deactivated the credential inside
+		// applyAuthFailureState; preserve that state instead of overwriting
+		// it with a generic error status.
+	} else if rejectsToken && authHasRefreshCredential(auth) {
+		if auth.NextRefreshAfter.IsZero() {
+			if !auth.LastRefreshedAt.IsZero() && now.Sub(auth.LastRefreshedAt) < refreshFailureBackoff {
+				auth.NextRefreshAfter = now.Add(refreshFailureBackoff)
+			} else {
+				auth.NextRefreshAfter = now
+			}
+		}
+		effect.scheduleUnauthorizedRefresh = true
+	}
+
+	auth.Generation++
+	auth.UpdatedAt = now
+
+	if !result.SkipQuotaObservation {
+		auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+		if modelState != nil {
+			modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+		}
+	}
+
+	effect.credentialScope = result.CredentialScope
+	return effect
+}
+
 func (m *Manager) updateSessionAffinity(result Result) {
 	if m == nil {
 		return
@@ -3163,7 +3177,7 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 	}
 	if result.stateOnly {
 		if result.Error != nil {
-			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.Error.HTTPStatus, result.Error.Error())
+			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), coreusage.Failure{StatusCode: result.Error.HTTPStatus, Body: result.Error.Message, Code: result.Error.Code, Credential: &coreusage.CredentialFailure{CredentialScope: result.CredentialScope, RetryAfter: result.RetryAfter}})
 		}
 	} else {
 		m.hook.OnResult(ctx, result)
@@ -4999,7 +5013,8 @@ func antigravityRefreshSettings(cfg *internalconfig.Config) antigravityRefreshPo
 	if cfg == nil {
 		return antigravityRefreshPolicy{}
 	}
-	return antigravityRefreshPolicy{cfg.Antigravity.RefreshMode, cfg.Antigravity.RefreshLead}
+	policy := RefreshPolicyForConfig(cfg)
+	return antigravityRefreshPolicy{policy.mode, cfg.Antigravity.RefreshLead}
 }
 
 func (m *Manager) antigravityRefreshPolicy(auth *Auth) antigravityRefreshPolicy {
@@ -5634,6 +5649,9 @@ func isRequestInvalidError(err error) bool {
 }
 
 func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool) (time.Time, time.Time) {
+	return applyAuthFailureWithPolicy(auth, resultErr, retryAfter, now, disableCooling, int(transientErrorCooldownSeconds.Load()))
+}
+func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool, seconds int) (time.Time, time.Time) {
 	if auth == nil {
 		return time.Time{}, time.Time{}
 	}
@@ -5685,7 +5703,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 	} else if isTransientRateLimitResultError(resultErr) && statusCode == http.StatusTooManyRequests {
 		// Without a model key the transient capacity rejection degrades to an
 		// auth-level transient cooldown (issue 7017), never quota exhaustion.
-		next := transientRateLimitRetryAfter(now, retryAfter, disableCooling)
+		next := transientRateLimitRetryAfterWithPolicy(now, retryAfter, disableCooling, seconds)
 		ownAuthNonQuotaDeadline = next
 		if isForceAuth {
 			ownAuthForceDeadline = next
@@ -5785,13 +5803,13 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 			auth.NextRetryAfter = next
 		case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
 			auth.StatusMessage = "transient upstream error"
-			auth.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, retryAfter, disableCooling)
+			auth.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, seconds)
 			auth.Unavailable = !auth.NextRetryAfter.IsZero()
 		default:
 			if auth.StatusMessage == "" {
 				auth.StatusMessage = "request failed"
 			}
-			auth.NextRetryAfter = recoverableFailureRetryAfter(now, disableCooling)
+			auth.NextRetryAfter = transientRetryDeadline(now, nil, disableCooling, seconds)
 			auth.Unavailable = !auth.NextRetryAfter.IsZero()
 		}
 	}
@@ -5901,6 +5919,9 @@ func nextQuotaCooldown(prevLevel int, disableCooling bool) (time.Duration, int) 
 	}
 	if disableCooling {
 		return 0, prevLevel
+	}
+	if prevLevel >= 11 {
+		return quotaBackoffMax, prevLevel
 	}
 	cooldown := quotaBackoffBase * time.Duration(1<<prevLevel)
 	if cooldown < quotaBackoffBase {

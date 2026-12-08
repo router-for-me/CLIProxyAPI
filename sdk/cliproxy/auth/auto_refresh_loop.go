@@ -485,30 +485,6 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 
 	expiry, hasExpiry := auth.ExpirationTime()
 
-	if pref := authPreferredInterval(auth); pref > 0 {
-		candidates := make([]time.Time, 0, 2)
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) || expiry.Sub(now) <= pref {
-				return now, true
-			}
-			candidates = append(candidates, expiry.Add(-pref))
-		}
-		if lastRefresh.IsZero() {
-			return now, true
-		}
-		candidates = append(candidates, lastRefresh.Add(pref))
-		next := candidates[0]
-		for _, candidate := range candidates[1:] {
-			if candidate.Before(next) {
-				next = candidate
-			}
-		}
-		if !next.After(now) {
-			return now, true
-		}
-		return next, true
-	}
-
 	provider := strings.ToLower(auth.Provider)
 	lead := ProviderRefreshLead(provider, auth.Runtime)
 	if len(override) > 0 {
@@ -516,24 +492,10 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 			lead = &d
 		}
 	}
-	if lead == nil {
-		return time.Time{}, false
+	if !hasExpiry {
+		expiry = time.Time{}
 	}
-	if hasExpiry && !expiry.IsZero() {
-		dueAt := expiry.Add(-*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	if !lastRefresh.IsZero() {
-		dueAt := lastRefresh.Add(*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	return now, true
+	return NextTokenRefresh(now, lastRefresh, expiry, authPreferredInterval(auth), lead)
 }
 
 type refreshHeapItem struct {

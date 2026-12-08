@@ -310,13 +310,15 @@ type tokenStats struct {
 }
 
 type failDetail struct {
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body"`
-	Code       string `json:"code,omitempty"`
+	Credential *coreusage.CredentialFailure `json:"credential,omitempty"`
+	StatusCode int                          `json:"status_code"`
+	Body       string                       `json:"body"`
+	Code       string                       `json:"code,omitempty"`
 }
 
 func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
 	fail := failDetail{
+		Credential: record.Fail.Credential,
 		StatusCode: record.Fail.StatusCode,
 		Body:       strings.TrimSpace(record.Fail.Body),
 		Code:       strings.TrimSpace(record.Fail.Code),

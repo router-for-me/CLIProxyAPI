@@ -862,6 +862,7 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
 			fail.Code = usage.FailureRequestScopedCode
 		}
+		fail.Credential = cliproxyauth.CredentialFailureFromError(err)
 		return fail
 	}
 	return usage.Failure{}

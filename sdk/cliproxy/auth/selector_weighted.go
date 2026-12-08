@@ -920,3 +920,17 @@ func (s *weightedPoolState) boundCredits(totalWeight int64) {
 		member.current = max(-limit, saturatingAddInt64(member.current, -offset))
 	}
 }
+
+// ReserveCandidates selects from the caller's authorized, available, same-priority
+// credentials. A host can defer charging the selected key until atomic admission.
+// Call finish exactly once with the outcome of admission.
+func (s *WeightedRoundRobinSelector) ReserveCandidates(route string, candidates []*Auth, boundID string) (string, func(bool)) {
+	picked, reservation := s.reserveScoped(route, inferredWeightedPoolPriority(candidates), "", candidates, boundID)
+	if picked == nil {
+		return "", nil
+	}
+	return picked.ID, reservation.finish
+}
+
+// CandidateWeight returns the effective SDK routing weight of a credential.
+func CandidateWeight(auth *Auth) int64 { return authWeight(auth) }
