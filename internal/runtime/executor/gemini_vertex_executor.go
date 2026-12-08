@@ -1123,6 +1123,18 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 				pendingFilterMsg = filterMsg
 				continue
 			}
+			if inBandErr, isInBandError := geminiInBandErrorStatusErr(rawPayload, responseFormat); isInBandError {
+				streamUsage.ObserveGeminiStream(line)
+				helps.RecordAPIResponseError(ctx, e.cfg, inBandErr)
+				if !streamUsage.PublishFailure(ctx, reporter, inBandErr) {
+					reporter.PublishFailure(ctx, inBandErr)
+				}
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: inBandErr}:
+				case <-ctx.Done():
+				}
+				return
+			}
 			if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
 				streamUsage.ObserveGeminiStream(line)
 				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
@@ -1544,6 +1556,18 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 				pendingFilterLine = bytes.Clone(line)
 				pendingFilterMsg = filterMsg
 				continue
+			}
+			if inBandErr, isInBandError := geminiInBandErrorStatusErr(rawPayload, responseFormat); isInBandError {
+				streamUsage.ObserveGeminiStream(line)
+				helps.RecordAPIResponseError(ctx, e.cfg, inBandErr)
+				if !streamUsage.PublishFailure(ctx, reporter, inBandErr) {
+					reporter.PublishFailure(ctx, inBandErr)
+				}
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: inBandErr}:
+				case <-ctx.Done():
+				}
+				return
 			}
 			if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
 				streamUsage.ObserveGeminiStream(line)

@@ -435,3 +435,68 @@ func TestGeminiStreamGenerateContentPostThoughtMalformedFunctionCallThroughAntig
 		t.Fatalf("APIError = %+v, want 502 UNAVAILABLE containing MALFORMED_FUNCTION_CALL", apiErrors[0])
 	}
 }
+
+// TestGeminiStreamGenerateContentInBandErrorKeepsGoogleEnvelope covers the
+// native Gemini egress path: an in-band SSE error frame that arrives before any
+// data is committed must surface the upstream Google envelope (numeric code,
+// RPC status and details), not the OpenAI error wrapper.
+func TestGeminiStreamGenerateContentInBandErrorKeepsGoogleEnvelope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		_, _ = io.WriteString(w, `data: {"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OVERLOADED"}]}}`+"\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{}
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(executor.NewGeminiExecutor(cfg))
+
+	model := "gemini-inband-envelope-test"
+	auth := &coreauth.Auth{
+		ID:       "gemini-inband-envelope-auth",
+		Provider: "gemini",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"base_url": upstream.URL,
+			"api_key":  "test-api-key",
+		},
+	}
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register error = %v", errReg)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewGeminiAPIHandler(base)
+	router := gin.New()
+	router.POST("/v1beta/models/*action", h.GeminiHandler)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/"+model+":streamGenerateContent?alt=sse",
+		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body=%q", rec.Code, rec.Body.String())
+	}
+	var resp goGenAIResponseWithError
+	if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+		t.Fatalf("body is not a Google error envelope: %v; body=%q", errUnmarshal, rec.Body.String())
+	}
+	if resp.ErrorInfo == nil || resp.ErrorInfo.Code != http.StatusServiceUnavailable || resp.ErrorInfo.Status != "UNAVAILABLE" || len(resp.ErrorInfo.Details) != 1 {
+		t.Fatalf("error envelope = %+v, want 503 UNAVAILABLE with details; body=%q", resp.ErrorInfo, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"type":"server_error"`) {
+		t.Fatalf("body leaked the OpenAI error wrapper: %q", rec.Body.String())
+	}
+}

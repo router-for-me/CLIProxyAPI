@@ -538,6 +538,18 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				pendingFilterMsg = filterMsg
 				continue
 			}
+			if inBandErr, isInBandError := geminiInBandErrorStatusErr(rawPayload, responseFormat); isInBandError {
+				streamUsage.ObserveGeminiStream(rawPayload)
+				helps.RecordAPIResponseError(ctx, e.cfg, inBandErr)
+				if !streamUsage.PublishFailure(ctx, reporter, inBandErr) {
+					reporter.PublishFailure(ctx, inBandErr)
+				}
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: inBandErr}:
+				case <-ctx.Done():
+				}
+				return
+			}
 			if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
 				streamUsage.ObserveGeminiStream(rawPayload)
 				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
@@ -707,6 +719,59 @@ func geminiPromptBlockErrorMessage(payload []byte) (string, bool) {
 		return fmt.Sprintf("upstream blocked the prompt: %s", reason), true
 	}
 	return "", false
+}
+
+// geminiInBandErrorStatusErr reports an upstream error frame delivered inside an
+// otherwise successful Gemini SSE response. Gemini-compatible upstreams may
+// commit HTTP 200 before the generation starts (keep-alive heartbeats) and can
+// only report later failures in-band; surfacing the real status lets the
+// conductor retry another credential instead of treating the frame as a
+// truncation that must never be replayed.
+func geminiInBandErrorStatusErr(payload []byte, responseFormat sdktranslator.Format) (statusErr, bool) {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return statusErr{}, false
+	}
+	for _, cPath := range []string{"candidates", "response.candidates"} {
+		if candidates := ojson.GetBytesNoCopy(payload, cPath); candidates.IsArray() && len(candidates.Array()) > 0 {
+			return statusErr{}, false
+		}
+	}
+	prefix := ""
+	for _, p := range []string{"error", "response.error"} {
+		if node := ojson.GetBytesNoCopy(payload, p); node.Exists() && node.Type != ojson.Null {
+			prefix = p
+			break
+		}
+	}
+	if prefix == "" {
+		return statusErr{}, false
+	}
+	statusCode := 0
+	for _, path := range []string{prefix + ".code", prefix + ".status_code"} {
+		if code := int(ojson.GetBytesNoCopy(payload, path).Int()); code >= http.StatusBadRequest && code <= 599 {
+			statusCode = code
+			break
+		}
+	}
+	if statusCode == 0 {
+		statusCode = http.StatusBadGateway
+	}
+	errBody := payload
+	if prefix == "response.error" {
+		if raw := ojson.GetBytesNoCopy(payload, prefix).Raw; raw != "" {
+			errBody = []byte(`{"error":` + raw + `}`)
+		}
+	}
+	inBandErr := newGeminiStatusErr(statusCode, nil, errBody)
+	// Native Gemini egress keeps the structured Google envelope (numeric code,
+	// RPC status and details) so google.golang.org/genai can decode it; other
+	// egress formats surface the readable message instead.
+	if responseFormat != sdktranslator.FormatGemini {
+		if msg := strings.TrimSpace(ojson.GetBytesNoCopy(payload, prefix+".message").String()); msg != "" {
+			inBandErr.msg = msg
+		}
+	}
+	return inBandErr, true
 }
 
 func geminiStreamHasFinishSignal(payload []byte) bool {
