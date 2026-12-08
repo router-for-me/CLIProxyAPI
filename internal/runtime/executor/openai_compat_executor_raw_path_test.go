@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"io"
@@ -723,8 +724,9 @@ func TestOpenAICompatRawPath_DecodesGzipResponse(t *testing.T) {
 	defer server.Close()
 
 	exec, auth := newRawPathExecutor(server.URL)
+	// The credential asks for gzip itself, so Go does not transparently decode.
+	auth.Attributes["header:Accept-Encoding"] = "gzip"
 	opts := rawPathOpts("/rerank")
-	opts.Headers = http.Header{"Accept-Encoding": []string{"gzip"}}
 	resp, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "upstream-model",
 		Payload: []byte(`{"model":"client-alias","input":"x"}`),
@@ -751,6 +753,7 @@ func TestOpenAICompatRawPath_StripsProxyAuthQuery(t *testing.T) {
 	opts.Query = url.Values{
 		"key":        {"proxy-client-key"},
 		"auth_token": {"proxy-auth-token"},
+		"Key":        {"provider-key"},
 		"session":    {"abc"},
 	}
 	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
@@ -762,7 +765,7 @@ func TestOpenAICompatRawPath_StripsProxyAuthQuery(t *testing.T) {
 	if strings.Contains(capture.rawQuery, "proxy-client-key") || strings.Contains(capture.rawQuery, "proxy-auth-token") {
 		t.Fatalf("proxy credentials were forwarded upstream: %q", capture.rawQuery)
 	}
-	if !strings.Contains(capture.rawQuery, "session=abc") {
+	if !strings.Contains(capture.rawQuery, "session=abc") || !strings.Contains(capture.rawQuery, "Key=provider-key") {
 		t.Fatalf("legitimate query parameter was dropped: %q", capture.rawQuery)
 	}
 }
@@ -796,5 +799,179 @@ func TestOpenAICompatRawPath_DecodesCompressedRequestBody(t *testing.T) {
 	}
 	if capture.contentEncoding != "" {
 		t.Fatalf("Content-Encoding = %q, want unset", capture.contentEncoding)
+	}
+}
+
+func TestOpenAICompatRawPath_UnsupportedContentEncodingIsRequestScoped(t *testing.T) {
+	status := http.StatusOK
+	respond := "{}"
+	server, capture := newRawPathServer(t, &status, &respond)
+	defer server.Close()
+	exec, auth := newRawPathExecutor(server.URL)
+
+	opts := rawPathOpts("/embeddings")
+	opts.Headers = http.Header{
+		"Content-Type":     []string{"application/json"},
+		"Content-Encoding": []string{"snappy"},
+	}
+	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"client-alias","input":"x"}`),
+	}, opts)
+	var authErr *cliproxyauth.Error
+	if !errors.As(err, &authErr) {
+		t.Fatalf("error = %v, want *auth.Error", err)
+	}
+	if !authErr.IsRequestScoped() {
+		t.Fatal("415 is not request-scoped; it would cool down the model")
+	}
+	if authErr.StatusCode() != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415", authErr.StatusCode())
+	}
+	if capture.hits != 0 {
+		t.Fatal("upstream was contacted for a locally rejected payload")
+	}
+}
+
+func TestOpenAICompatRawPath_DecodesCompressedMultipartOriginal(t *testing.T) {
+	status := http.StatusOK
+	respond := "{}"
+	server, capture := newRawPathServer(t, &status, &respond)
+	defer server.Close()
+	exec, auth := newRawPathExecutor(server.URL)
+	// A non-matching rule forces the media finalizer to parse the original body.
+	exec.cfg.Payload.Default = []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "some-other-model"}},
+		Params: map[string]any{"metadata.user_id": "configured"},
+	}}
+
+	var multipartBody bytes.Buffer
+	writer := multipart.NewWriter(&multipartBody)
+	_ = writer.WriteField("model", "client-alias")
+	_ = writer.WriteField("language", "en")
+	part, errPart := writer.CreateFormFile("file", "a.txt")
+	if errPart != nil {
+		t.Fatalf("CreateFormFile: %v", errPart)
+	}
+	_, _ = part.Write([]byte("hello"))
+	_ = writer.Close()
+
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	_, _ = zw.Write(multipartBody.Bytes())
+	_ = zw.Close()
+
+	opts := rawPathOpts("/audio/transcriptions")
+	opts.Headers = http.Header{
+		"Content-Type":     []string{writer.FormDataContentType()},
+		"Content-Encoding": []string{"gzip"},
+	}
+	opts.OriginalRequest = compressed.Bytes()
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: compressed.Bytes(),
+	}, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !strings.Contains(string(capture.body), "upstream-model") {
+		t.Fatalf("upstream body does not carry the resolved model: %q", capture.body)
+	}
+}
+
+func TestOpenAICompatRawPath_DecodesStackedContentEncoding(t *testing.T) {
+	status := http.StatusOK
+	respond := "{}"
+	server, capture := newRawPathServer(t, &status, &respond)
+	defer server.Close()
+	exec, auth := newRawPathExecutor(server.URL)
+
+	plain := []byte(`{"model":"client-alias","input":"x"}`)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(plain)
+	_ = zw.Close()
+
+	opts := rawPathOpts("/embeddings")
+	// Two header lines: Get() would only see "identity" and forward the gzip body.
+	opts.Headers = http.Header{
+		"Content-Type":     []string{"application/json"},
+		"Content-Encoding": []string{"identity", "gzip"},
+	}
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: buf.Bytes(),
+	}, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !strings.Contains(string(capture.body), `"model":"upstream-model"`) {
+		t.Fatalf("upstream body = %q, want the decoded payload", capture.body)
+	}
+}
+
+func TestOpenAICompatRawPath_OversizedDecodedBodyIs413(t *testing.T) {
+	status := http.StatusOK
+	respond := "{}"
+	server, capture := newRawPathServer(t, &status, &respond)
+	defer server.Close()
+	exec, auth := newRawPathExecutor(server.URL)
+
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	chunk := bytes.Repeat([]byte("a"), 1<<20)
+	for i := 0; i < 33; i++ {
+		_, _ = zw.Write(chunk)
+	}
+	_ = zw.Close()
+
+	opts := rawPathOpts("/embeddings")
+	opts.Headers = http.Header{
+		"Content-Type":     []string{"application/json"},
+		"Content-Encoding": []string{"gzip"},
+	}
+	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: compressed.Bytes(),
+	}, opts)
+	var authErr *cliproxyauth.Error
+	if !errors.As(err, &authErr) {
+		t.Fatalf("error = %v, want *auth.Error", err)
+	}
+	if authErr.StatusCode() != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", authErr.StatusCode())
+	}
+	if !authErr.IsRequestScoped() || capture.hits != 0 {
+		t.Fatal("oversized payload must be request-scoped and never reach upstream")
+	}
+}
+
+// TestOpenAICompatRawPath_DecodesDeflateResponse uses deflate, which Go's
+// transport never decodes on its own, so it proves the executor's decoder
+// actually ran.
+func TestOpenAICompatRawPath_DecodesDeflateResponse(t *testing.T) {
+	plain := []byte(`{"data":[{"embedding":[0.2]}]}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "deflate")
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		_, _ = zw.Write(plain)
+		_ = zw.Close()
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer server.Close()
+
+	exec, auth := newRawPathExecutor(server.URL)
+	resp, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"client-alias","input":"x"}`),
+	}, rawPathOpts("/rerank"))
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !bytes.Equal(resp.Payload, plain) {
+		t.Fatalf("payload = %q, want the decoded body", resp.Payload)
+	}
+	if enc := resp.Headers.Get("Content-Encoding"); enc != "" {
+		t.Fatalf("Content-Encoding = %q, want removed", enc)
 	}
 }
