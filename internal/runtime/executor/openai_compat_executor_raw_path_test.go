@@ -737,3 +737,30 @@ func TestOpenAICompatRawPath_DecodesGzipResponse(t *testing.T) {
 		t.Fatalf("Content-Encoding = %q, want removed", enc)
 	}
 }
+
+func TestOpenAICompatRawPath_StripsProxyAuthQuery(t *testing.T) {
+	status := http.StatusOK
+	respond := `{}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	defer server.Close()
+	exec, auth := newRawPathExecutor(server.URL)
+
+	opts := rawPathOpts("/embeddings")
+	opts.Query = url.Values{
+		"key":        {"proxy-client-key"},
+		"auth_token": {"proxy-auth-token"},
+		"session":    {"abc"},
+	}
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: []byte(`{"model":"upstream-model","input":"x"}`),
+	}, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if strings.Contains(capture.rawQuery, "proxy-client-key") || strings.Contains(capture.rawQuery, "proxy-auth-token") {
+		t.Fatalf("proxy credentials were forwarded upstream: %q", capture.rawQuery)
+	}
+	if !strings.Contains(capture.rawQuery, "session=abc") {
+		t.Fatalf("legitimate query parameter was dropped: %q", capture.rawQuery)
+	}
+}
