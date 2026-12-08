@@ -739,3 +739,96 @@ func TestParseRetryDelay_MultiElementRPCArray(t *testing.T) {
 		t.Fatalf("MaxRetryDelayWithHeaders(complete 2s then truncated 300s) = %v, want 300s", gotMax)
 	}
 }
+
+func TestParseRetryDelay_ResetsInAndLocalizedMessage(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	wantDelay := time.Hour + 19*time.Minute + 6*time.Second
+	hdrShort := http.Header{"Retry-After": []string{"8"}}
+
+	payloadA := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 1h19m6s."}}`)
+	payloadB := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}`)
+	payloadBSingularUpper := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Reset in 1H19M6S."}]}}`)
+	payloadBArrayWrapped := []byte(`[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}]`)
+	payloadBResponseWrapped := []byte(`{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}}`)
+	payloadBMultiLocalized := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached."},{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Resets in 1h19m6s."}]}}`)
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "error.message Resets in", body: payloadA},
+		{name: "LocalizedMessage Resets in", body: payloadB},
+		{name: "LocalizedMessage singular Reset in uppercase", body: payloadBSingularUpper},
+		{name: "array wrapped LocalizedMessage Resets in", body: payloadBArrayWrapped},
+		{name: "response.error wrapped LocalizedMessage Resets in", body: payloadBResponseWrapped},
+		{name: "multiple LocalizedMessage entries fall through to duration", body: payloadBMultiLocalized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errParse := ParseRetryDelay(tc.body)
+			if errParse != nil || got == nil || *got != wantDelay {
+				t.Fatalf("ParseRetryDelay() = (%v, %v), want (%v, nil)", got, errParse, wantDelay)
+			}
+			gotWithHdr, errHdr := ParseRetryDelayWithHeaders(hdrShort, tc.body, now)
+			if errHdr != nil || gotWithHdr == nil || *gotWithHdr != wantDelay {
+				t.Fatalf("ParseRetryDelayWithHeaders(Retry-After: 8) = (%v, %v), want (%v, nil)", gotWithHdr, errHdr, wantDelay)
+			}
+			gotLast, errLast := ParseLastRetryInfoDelayWithHeaders(hdrShort, tc.body, now)
+			if errLast != nil || gotLast == nil || *gotLast != wantDelay {
+				t.Fatalf("ParseLastRetryInfoDelayWithHeaders(Retry-After: 8) = (%v, %v), want (%v, nil)", gotLast, errLast, wantDelay)
+			}
+			gotMax := MaxRetryDelayWithHeaders(hdrShort, tc.body, now)
+			if gotMax == nil || *gotMax != wantDelay {
+				t.Fatalf("MaxRetryDelayWithHeaders(Retry-After: 8) = %v, want %v", gotMax, wantDelay)
+			}
+			if !ExceedsAntigravityRetryDelayCeiling(hdrShort, tc.body, now) {
+				t.Fatalf("ExceedsAntigravityRetryDelayCeiling(Retry-After: 8) = false, want true")
+			}
+		})
+	}
+
+	t.Run("MaxRetryDelayWithHeaders picks longer LocalizedMessage over shorter error.message", func(t *testing.T) {
+		body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 5s.","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}`)
+		gotMax := MaxRetryDelayWithHeaders(hdrShort, body, now)
+		if gotMax == nil || *gotMax != wantDelay {
+			t.Fatalf("MaxRetryDelayWithHeaders() = %v, want %v", gotMax, wantDelay)
+		}
+		if !ExceedsAntigravityRetryDelayCeiling(hdrShort, body, now) {
+			t.Fatalf("ExceedsAntigravityRetryDelayCeiling() = false, want true")
+		}
+	})
+
+	t.Run("truncated JSON with Resets in triggers ceiling", func(t *testing.T) {
+		body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Individual quota reached. Resets in 1h19m6s."`)
+		gotMax := MaxRetryDelayWithHeaders(hdrShort, body, now)
+		if gotMax == nil || *gotMax != wantDelay {
+			t.Fatalf("MaxRetryDelayWithHeaders(truncated) = %v, want %v", gotMax, wantDelay)
+		}
+		if !ExceedsAntigravityRetryDelayCeiling(hdrShort, body, now) {
+			t.Fatalf("ExceedsAntigravityRetryDelayCeiling(truncated) = false, want true")
+		}
+	})
+
+	t.Run("ParseGoogleRetryAfter preserves Retry-After header priority and falls back to LocalizedMessage", func(t *testing.T) {
+		if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, hdrShort, payloadB, now); got == nil || *got != 8*time.Second {
+			t.Fatalf("ParseGoogleRetryAfter(hdr=8, payloadB) = %v, want 8s", got)
+		}
+		if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, payloadB, now); got == nil || *got != wantDelay {
+			t.Fatalf("ParseGoogleRetryAfter(nil hdr, payloadB) = %v, want %v", got, wantDelay)
+		}
+	})
+
+	t.Run("zero duration and non-duration edge cases for resets in", func(t *testing.T) {
+		zeroBody := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Individual quota reached. Resets in 0s."}]}}`)
+		if got, errParse := ParseRetryDelay(zeroBody); errParse != nil || got == nil || *got != 0 {
+			t.Fatalf("ParseRetryDelay(zero LocalizedMessage) = (%v, %v), want (0s, nil)", got, errParse)
+		}
+		if got := ParseGoogleRetryAfter(http.StatusTooManyRequests, nil, zeroBody, now); got != nil {
+			t.Fatalf("ParseGoogleRetryAfter(zero LocalizedMessage) = %v, want nil", *got)
+		}
+
+		invalidWord := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota resets in 2steps or reset in 3models."}}`)
+		if got, errParse := ParseRetryDelay(invalidWord); errParse == nil || got != nil {
+			t.Fatalf("ParseRetryDelay(non-duration unit word) = (%v, %v), want error", got, errParse)
+		}
+	})
+}

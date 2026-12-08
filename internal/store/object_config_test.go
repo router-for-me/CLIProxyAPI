@@ -281,3 +281,117 @@ func TestObjectOptionalConfigStandsByWithoutUploading(t *testing.T) {
 		t.Fatalf("standby modified local input: %v", errStat)
 	}
 }
+
+func TestObjectConfigConditionalPutRejectedIncludesHint(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	store := objectConfigTestStore(t, path, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			respondObjectConfig(t, w, `"initial"`, mirrorTestInitial)
+		case http.MethodPut:
+			if r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", `"saved"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	if _, errSync := store.syncConfigFromBucket(ctx, ""); errSync != nil {
+		t.Fatal(errSync)
+	}
+	writeSeedTestFile(t, path, "port: 8999\n"+mirrorTestServer)
+	errPersist := store.PersistConfig(ctx)
+	if errPersist == nil {
+		t.Fatal("expected conditional PUT HTTP 400 to fail in default mode")
+	}
+	if !strings.Contains(errPersist.Error(), "HTTP 400") || !strings.Contains(errPersist.Error(), "OBJECTSTORE_ALLOW_UNCONDITIONAL=true") {
+		t.Fatalf("PersistConfig error = %v, want HTTP 400 with OBJECTSTORE_ALLOW_UNCONDITIONAL=true hint", errPersist)
+	}
+}
+
+func TestObjectConfigAllowUnconditionalPersistsWithoutConditionalHeaders(t *testing.T) {
+	for _, omitETag := range []bool{false, true} {
+		name := "with_etag"
+		if omitETag {
+			name = "without_etag"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			var mu sync.Mutex
+			var remoteBody string
+			var hasRemote bool
+			var puts atomic.Int32
+
+			store := objectConfigTestStore(t, path, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method {
+				case http.MethodGet:
+					if !hasRemote {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					etag := `"v1"`
+					if omitETag {
+						etag = ""
+					}
+					respondObjectConfig(t, w, etag, remoteBody)
+				case http.MethodPut:
+					if r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "" {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					data, errRead := io.ReadAll(r.Body)
+					if errRead != nil {
+						t.Error(errRead)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					remoteBody = string(data)
+					hasRemote = true
+					n := puts.Add(1)
+					if !omitETag {
+						w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, n))
+					}
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+			store.cfg.AllowUnconditional = true
+
+			writeSeedTestFile(t, path, mirrorTestInitial)
+			if _, errSync := store.syncConfigFromBucket(ctx, ""); errSync != nil {
+				t.Fatalf("syncConfigFromBucket() initial create error = %v", errSync)
+			}
+
+			updated := "port: 8999\n" + mirrorTestServer
+			writeSeedTestFile(t, path, updated)
+			if errPersist := store.PersistConfig(ctx); errPersist != nil {
+				t.Fatalf("PersistConfig() error = %v", errPersist)
+			}
+
+			// Re-sync into a fresh mirror to verify the updated config is preserved across restarts.
+			restarted := &ObjectTokenStore{
+				client:     store.client,
+				cfg:        store.cfg,
+				configPath: filepath.Join(t.TempDir(), "config.yaml"),
+			}
+			cfg, errRestart := restarted.syncConfigFromBucket(ctx, "")
+			if errRestart != nil {
+				t.Fatalf("restarted syncConfigFromBucket() error = %v", errRestart)
+			}
+			if cfg.Port != 8999 {
+				t.Fatalf("restarted cfg.Port = %d, want 8999", cfg.Port)
+			}
+			if puts.Load() != 2 {
+				t.Fatalf("PUTs = %d, want 2 (initial create + update)", puts.Load())
+			}
+		})
+	}
+}
