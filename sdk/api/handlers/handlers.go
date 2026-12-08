@@ -5,7 +5,7 @@ package handlers
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -26,7 +28,6 @@ import (
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
-	"github.com/tidwall/gjson"
 	"golang.org/x/net/context"
 )
 
@@ -49,6 +50,9 @@ type ErrorDetail struct {
 	// Code is a short code identifying the error, if applicable.
 	Code string `json:"code,omitempty"`
 
+	// AppealURL optionally carries an operator-facing appeal URL for terminal account suspensions.
+	AppealURL string `json:"appeal_url,omitempty"`
+
 	// Retryable optionally indicates whether a retry might fix the issue automatically.
 	Retryable *bool `json:"retryable,omitempty"`
 }
@@ -56,8 +60,9 @@ type ErrorDetail struct {
 const idempotencyKeyMetadataKey = "idempotency_key"
 
 const (
-	defaultStreamingKeepAliveSeconds = 0
-	defaultStreamingBootstrapRetries = 0
+	defaultStreamingKeepAliveSeconds   = 0
+	defaultStreamingBootstrapRetries   = 0
+	defaultContinuityKeepAliveInterval = 10 * time.Second
 	// Stream interceptor history is intentionally bounded and not configurable in the first SDK surface.
 	maxStreamInterceptorHistoryChunks = 64
 	maxStreamInterceptorHistoryBytes  = 1 << 20
@@ -120,6 +125,46 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		return []byte(trimmed)
 	}
 
+	if coreauth.IsTOSViolationError(err) {
+		message := util.RedactCredentialSecrets(errText)
+		appealURL, _ := coreauth.TOSAppealMetadata(err)
+		appealURL = strings.TrimSpace(util.RedactCredentialSecrets(appealURL))
+		if appealURL != "" && !strings.Contains(message, appealURL) {
+			message = message + " (appeal: " + appealURL + ")"
+		}
+		r := false
+		payload, errMarshal := json.Marshal(ErrorResponse{
+			Error: ErrorDetail{
+				Message:   message,
+				Type:      "permission_error",
+				Code:      "tos_violation",
+				AppealURL: appealURL,
+				Retryable: &r,
+			},
+		})
+		if errMarshal != nil {
+			return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"permission_error","code":"tos_violation","retryable":false}}`, message))
+		}
+		return payload
+	}
+
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "session_auth_unavailable") {
+		r := authErr.Retryable
+		payload, errMarshal := json.Marshal(ErrorResponse{
+			Error: ErrorDetail{
+				Message:   errText,
+				Type:      "server_error",
+				Code:      "session_auth_unavailable",
+				Retryable: &r,
+			},
+		})
+		if errMarshal != nil {
+			return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"server_error","code":"session_auth_unavailable","retryable":%t}}`, errText, r))
+		}
+		return payload
+	}
+
 	errType := "invalid_request_error"
 	var code string
 	switch status {
@@ -158,9 +203,21 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	return payload
 }
 
-var streamingKeepAliveTickerFactory = func(interval time.Duration) (<-chan time.Time, func()) {
+var streamingKeepAliveTickerFactory func(interval time.Duration) (<-chan time.Time, func())
+var streamingKeepAliveTickerWithResetFactory func(interval time.Duration) (<-chan time.Time, func(), func())
+var continuityKeepAliveTickerFactory func(interval time.Duration) (<-chan time.Time, func())
+var continuityKeepAliveIntervalOverride time.Duration
+
+func defaultStreamingKeepAliveTickerWithReset(interval time.Duration) (<-chan time.Time, func(), func()) {
 	ticker := time.NewTicker(interval)
-	return ticker.C, ticker.Stop
+	reset := func() {
+		ticker.Reset(interval)
+		select {
+		case <-ticker.C:
+		default:
+		}
+	}
+	return ticker.C, ticker.Stop, reset
 }
 
 // StreamingKeepAliveInterval returns the streaming keep-alive interval for this server (SSE heartbeats and WebSocket Ping frames).
@@ -182,13 +239,27 @@ func StreamingSendKeepAliveBeforeFT(cfg *config.SDKConfig) bool {
 	return cfg != nil && cfg.Streaming.SendKeepAliveBeforeFT && StreamingKeepAliveInterval(cfg) > 0
 }
 
+// NewStreamingKeepAliveTickerWithReset returns a ticker channel, a stop function, and a reset function
+// for streaming keep-alives. When interval <= 0, it returns a nil channel and no-op functions.
+func NewStreamingKeepAliveTickerWithReset(interval time.Duration) (<-chan time.Time, func(), func()) {
+	if interval <= 0 {
+		return nil, func() {}, func() {}
+	}
+	if streamingKeepAliveTickerWithResetFactory != nil {
+		return streamingKeepAliveTickerWithResetFactory(interval)
+	}
+	if streamingKeepAliveTickerFactory != nil {
+		keepAliveC, stop := streamingKeepAliveTickerFactory(interval)
+		return keepAliveC, stop, func() {}
+	}
+	return defaultStreamingKeepAliveTickerWithReset(interval)
+}
+
 // NewStreamingKeepAliveTicker returns a ticker channel and a stop function for streaming keep-alives.
 // When interval <= 0, it returns a nil channel and a no-op stop function.
 func NewStreamingKeepAliveTicker(interval time.Duration) (<-chan time.Time, func()) {
-	if interval <= 0 {
-		return nil, func() {}
-	}
-	return streamingKeepAliveTickerFactory(interval)
+	keepAliveC, stop, _ := NewStreamingKeepAliveTickerWithReset(interval)
+	return keepAliveC, stop
 }
 
 // NewPreFirstTokenKeepAliveTicker returns a ticker channel and a stop function for pre-first-token SSE keep-alives.
@@ -200,6 +271,48 @@ func NewPreFirstTokenKeepAliveTicker(cfg *config.SDKConfig) (<-chan time.Time, f
 	return NewStreamingKeepAliveTicker(StreamingKeepAliveInterval(cfg))
 }
 
+// ContinuityKeepAliveInterval returns the keep-alive interval used only while a
+// bounded scheduler continuity wait is active.
+func ContinuityKeepAliveInterval(cfg *config.SDKConfig) time.Duration {
+	if continuityKeepAliveIntervalOverride > 0 {
+		return continuityKeepAliveIntervalOverride
+	}
+	if interval := StreamingKeepAliveInterval(cfg); interval > 0 {
+		return interval
+	}
+	return defaultContinuityKeepAliveInterval
+}
+
+// NewContinuityKeepAliveTicker returns a ticker channel and stop function for wait-only continuity keep-alives.
+func NewContinuityKeepAliveTicker(cfg *config.SDKConfig) (<-chan time.Time, func()) {
+	interval := ContinuityKeepAliveInterval(cfg)
+	if interval <= 0 {
+		return nil, func() {}
+	}
+	if continuityKeepAliveTickerFactory != nil {
+		return continuityKeepAliveTickerFactory(interval)
+	}
+	return NewStreamingKeepAliveTicker(interval)
+}
+
+// SetContinuityKeepAliveTickerFactoryForTest overrides the wait-only continuity ticker factory for tests.
+func SetContinuityKeepAliveTickerFactoryForTest(factory func(interval time.Duration) (<-chan time.Time, func())) func() {
+	prev := continuityKeepAliveTickerFactory
+	continuityKeepAliveTickerFactory = factory
+	return func() {
+		continuityKeepAliveTickerFactory = prev
+	}
+}
+
+// SetContinuityKeepAliveIntervalForTest overrides the continuity wait keep-alive interval for tests.
+func SetContinuityKeepAliveIntervalForTest(interval time.Duration) func() {
+	prev := continuityKeepAliveIntervalOverride
+	continuityKeepAliveIntervalOverride = interval
+	return func() {
+		continuityKeepAliveIntervalOverride = prev
+	}
+}
+
 // SetStreamingKeepAliveTickerFactoryForTest overrides the keep-alive ticker factory for deterministic tests
 // and returns a restore function.
 func SetStreamingKeepAliveTickerFactoryForTest(factory func(interval time.Duration) (<-chan time.Time, func())) func() {
@@ -209,6 +322,18 @@ func SetStreamingKeepAliveTickerFactoryForTest(factory func(interval time.Durati
 	}
 	return func() {
 		streamingKeepAliveTickerFactory = prev
+	}
+}
+
+// SetStreamingKeepAliveTickerWithResetFactoryForTest overrides the keep-alive ticker-with-reset factory
+// for deterministic tests and returns a restore function.
+func SetStreamingKeepAliveTickerWithResetFactoryForTest(factory func(interval time.Duration) (<-chan time.Time, func(), func())) func() {
+	prev := streamingKeepAliveTickerWithResetFactory
+	if factory != nil {
+		streamingKeepAliveTickerWithResetFactory = factory
+	}
+	return func() {
+		streamingKeepAliveTickerWithResetFactory = prev
 	}
 }
 
@@ -276,8 +401,14 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if pinnedAuthID := pinnedAuthIDFromContext(ctx); pinnedAuthID != "" {
 		meta[coreexecutor.PinnedAuthMetadataKey] = pinnedAuthID
 	}
+	if excludedAuthIDs := excludedAuthIDsFromContext(ctx); len(excludedAuthIDs) > 0 {
+		meta[coreexecutor.ExcludedAuthIDsMetadataKey] = excludedAuthIDs
+	}
 	if selectedCallback := selectedAuthIDCallbackFromContext(ctx); selectedCallback != nil {
 		meta[coreexecutor.SelectedAuthCallbackMetadataKey] = selectedCallback
+	}
+	if finalizedFormatCallback := finalizedResponseFormatCallbackFromContext(ctx); finalizedFormatCallback != nil {
+		meta[coreexecutor.FinalizedResponseFormatCallbackMetadataKey] = finalizedFormatCallback
 	}
 	if ginCtx != nil && !websocket.IsWebSocketUpgrade(ginCtx.Request) {
 		if traceCallback := logging.GinCPATraceIDCallback(ginCtx); traceCallback != nil {
@@ -292,6 +423,12 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	}
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
+	}
+	if requireImageGen, globalDisabledAll := imageGenerationEligibilityFromContext(ctx); requireImageGen {
+		meta[coreexecutor.RequireImageGenerationMetadataKey] = true
+		if globalDisabledAll {
+			meta[coreexecutor.GlobalDisableImageGenerationAllMetadataKey] = true
+		}
 	}
 	return meta
 }
@@ -354,6 +491,28 @@ func requestCallerScope(ginCtx *gin.Context) string {
 	return coresession.CallerScope(fmt.Sprint(value))
 }
 
+func addCallerScopeMetadata(meta map[string]any, callerScope string) {
+	if meta == nil {
+		return
+	}
+	callerScope = strings.TrimSpace(callerScope)
+	if callerScope == "" {
+		return
+	}
+	meta[coreexecutor.CallerScopeMetadataKey] = callerScope
+}
+
+func callerScopeFromMetadata(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	value, ok := meta[coreexecutor.CallerScopeMetadataKey].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
 func addAuthSelectionModelMetadata(meta map[string]any, model string) {
 	if meta == nil {
 		return
@@ -381,11 +540,11 @@ func setServiceTierMetadata(meta map[string]any, rawJSON []byte) {
 		return
 	}
 	serviceTier := coreusage.AutoServiceTier
-	node := gjson.GetBytes(rawJSON, "service_tier")
+	node := ojson.GetBytesNoCopy(rawJSON, "service_tier")
 	if node.Exists() {
 		value := strings.TrimSpace(node.String())
 		if value != "" {
-			serviceTier = value
+			serviceTier = strings.Clone(value)
 		}
 	}
 	meta[coreexecutor.ServiceTierMetadataKey] = serviceTier
@@ -397,7 +556,7 @@ func setGenerateMetadata(meta map[string]any, rawJSON []byte) {
 	}
 	// Missing or true means generation is enabled; only an explicit false disables generation.
 	generate := true
-	node := gjson.GetBytes(rawJSON, "generate")
+	node := ojson.GetBytesNoCopy(rawJSON, "generate")
 	if node.Exists() && node.IsBool() && !node.Bool() {
 		generate = false
 	}
@@ -453,6 +612,15 @@ func (h *BaseAPIHandler) UpdateClients(cfg *config.SDKConfig) {
 	h.runtimeMu.Lock()
 	h.Cfg = cfg
 	h.runtimeMu.Unlock()
+}
+
+// HasSchedulerContinuity reports whether the configured auth manager has an active
+// plugin scheduler supporting bounded Codex continuity.
+func (h *BaseAPIHandler) HasSchedulerContinuity() bool {
+	if h == nil || h.AuthManager == nil {
+		return false
+	}
+	return h.AuthManager.HasSchedulerContinuity()
 }
 
 // CurrentConfig returns the current application configuration snapshot.
@@ -574,6 +742,14 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 
 	if requestCtx != nil {
 		parentCtx = httptransport.InheritDecorator(parentCtx, requestCtx)
+		parentCtx = logging.InheritDeferredCapture(parentCtx, requestCtx)
+	}
+	if c != nil && logging.DeferredAPICaptureFromContext(parentCtx) == nil && !logging.DeferredAPIRequestCaptureDisabled(parentCtx) {
+		if value, exists := c.Get(logging.DeferredAPIResponseContextKey); exists {
+			if capture, ok := value.(*logging.DeferredAPICapture); ok && capture != nil {
+				parentCtx = logging.WithDeferredAPICapture(parentCtx, capture)
+			}
+		}
 	}
 	if requestCtx != nil && logging.GetRequestID(parentCtx) == "" {
 		if requestID := logging.GetRequestID(requestCtx); requestID != "" {
@@ -627,6 +803,8 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		}()
 	}
 	newCtx = context.WithValue(newCtx, "gin", c)
+	newCtx = coreusage.CaptureIdentity(newCtx)
+	newCtx = coreauth.WithCodexClientRequest(newCtx, coreauth.IsCodexClientRequest(newCtx))
 	newCtx = context.WithValue(newCtx, "handler", handler)
 	return newCtx, func(params ...interface{}) {
 		if c != nil {
@@ -725,9 +903,13 @@ func (h *BaseAPIHandler) StartNonStreamingKeepAlive(c *gin.Context, ctx context.
 	}
 }
 
-// appendAPIResponse preserves any previously captured API response and appends new data.
+// appendAPIResponse records handler fallback data only when executor capture is unavailable.
 func appendAPIResponse(c *gin.Context, data []byte) {
 	if c == nil || len(data) == 0 {
+		return
+	}
+	// Handler payloads are translated or synthesized; never append them to executor capture.
+	if captured, _ := c.Get(logging.APIResponseCapturedContextKey); captured == true {
 		return
 	}
 

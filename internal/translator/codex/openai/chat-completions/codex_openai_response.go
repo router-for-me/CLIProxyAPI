@@ -9,22 +9,40 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/ojson"
 	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
+
+const codexMessageSeparator = "\n\n"
 
 var (
 	dataTag = []byte("data:")
 )
+
+type messageStreamState struct {
+	seq                uint64
+	itemID             string
+	outputIdx          int64
+	hasOutputIdx       bool
+	fromAdded          bool
+	phaseKnown         bool
+	isCommentary       bool
+	hasTextDelta       bool
+	done               bool
+	contentStarted     bool
+	queued             bool
+	pendingText        strings.Builder
+	pendingAnnotations []ojson.Result
+}
 
 type toolCallStreamState struct {
 	Index            int
@@ -53,17 +71,42 @@ func (m *codexChatToolMetadata) resolve(original []byte) {
 	m.resolved = true
 	m.reverseToolNames = buildReverseMapFromOriginalOpenAI(original)
 	m.functionToolNames = map[string]struct{}{}
-	for _, tool := range gjson.GetBytes(original, "tools").Array() {
+	for _, tool := range ojson.GetBytesNoCopy(original, "tools").Array() {
 		if tool.Get("type").String() == "function" {
-			m.functionToolNames[tool.Get("function.name").String()] = struct{}{}
+			m.functionToolNames[strings.Clone(tool.Get("function.name").String())] = struct{}{}
 		}
 	}
 	m.customPatchWinners = map[string]bool{}
-	for name, winner := range util.CollectResponsesToolWinners(gjson.ParseBytes(original)) {
+	for name, winner := range collectChatToolWinners(original) {
 		if applypatch.IsCustomTool(winner.Tool) {
-			m.customPatchWinners[name] = true
+			m.customPatchWinners[strings.Clone(name)] = true
 		}
 	}
+}
+
+// collectChatToolWinners normalizes nested Chat custom declarations for Responses metadata.
+func collectChatToolWinners(original []byte) map[string]util.ResponsesToolDescriptor {
+	root := util.ParseGJSONBytesNoCopy(original)
+	var doc *ojson.Doc
+	for i, tool := range root.Get("tools").Array() {
+		if tool.Get("type").String() != "custom" {
+			continue
+		}
+		definition := customToolDefinition(tool)
+		if definition.Raw == tool.Raw {
+			continue
+		}
+		if doc == nil {
+			doc = ojson.NewDoc(original)
+		}
+		path := "tools." + strconv.Itoa(i)
+		_ = doc.SetRaw(path, definition.Raw)
+		_ = doc.Set(path+".type", "custom")
+	}
+	if doc != nil {
+		return util.CollectResponsesToolWinnersDoc(doc)
+	}
+	return util.CollectResponsesToolWinners(root)
 }
 
 // restoreToolName maps a shortened upstream tool name back to the
@@ -77,7 +120,7 @@ func (m *codexChatToolMetadata) restoreToolName(original []byte, name string) st
 }
 
 // isCustomPatch matches isOriginalCustomPatch using the cached metadata.
-func (m *codexChatToolMetadata) isCustomPatch(original []byte, item gjson.Result) bool {
+func (m *codexChatToolMetadata) isCustomPatch(original []byte, item ojson.Result) bool {
 	if item.Get("type").String() != "custom_tool_call" {
 		return false
 	}
@@ -91,17 +134,30 @@ func (m *codexChatToolMetadata) isCustomPatch(original []byte, item gjson.Result
 
 // ConvertCliToOpenAIParams holds parameters for response conversion.
 type ConvertCliToOpenAIParams struct {
-	ServiceTier           string
-	toolMetadata          codexChatToolMetadata
-	ResponseID            string
-	CreatedAt             int64
-	Model                 string
-	FunctionCallIndex     int
-	toolCallStates        map[string]*toolCallStreamState
-	currentToolCall       *toolCallStreamState
-	citationKeys          map[string]struct{}
-	emittedTextRunes      int64
-	LastImageHashByItemID map[string][32]byte
+	ServiceTier                 string
+	toolMetadata                codexChatToolMetadata
+	ResponseID                  string
+	CreatedAt                   int64
+	Model                       string
+	FunctionCallIndex           int
+	toolCallStates              map[string]*toolCallStreamState
+	currentToolCall             *toolCallStreamState
+	citationKeys                map[string]struct{}
+	emittedTextRunes            int64
+	HasMessageTextDelta         bool
+	nextMessageSeq              uint64
+	unkeyedMessageState         *messageStreamState
+	messageStatesByID           map[string]*messageStreamState
+	messageStatesByIndex        map[int64]*messageStreamState
+	openMessageStates           map[*messageStreamState]struct{}
+	activeContentMessage        *messageStreamState
+	queuedContentMessages       []*messageStreamState
+	emittedVisibleMessage       bool
+	reasoningHasText            bool
+	reasoningTrailingNewlines   int
+	lastReasoningFromCommentary bool
+	lastReasoningMessageSeq     uint64
+	LastImageHashByItemID       map[string][32]byte
 }
 
 // ConvertCodexResponseToOpenAI translates a single chunk of a streaming response from the
@@ -137,89 +193,133 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 	rawJSON = bytes.TrimSpace(rawJSON[5:])
 
 	// Initialize the OpenAI SSE template.
-	template := []byte(`{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":null,"native_finish_reason":null}]}`)
-
-	rootResult := gjson.ParseBytes(rawJSON)
+	rootResult := util.ParseGJSONBytesNoCopy(rawJSON)
 
 	p := (*param).(*ConvertCliToOpenAIParams)
 	if tier := codexResponseServiceTier(rootResult.Get("response")); tier != "" {
-		p.ServiceTier = tier
+		p.ServiceTier = strings.Clone(tier)
 	} else if tier := codexResponseServiceTier(rootResult); tier != "" {
-		p.ServiceTier = tier
-	}
-	if p.ServiceTier != "" {
-		template, _ = sjson.SetBytes(template, "service_tier", p.ServiceTier)
+		p.ServiceTier = strings.Clone(tier)
 	}
 
 	typeResult := rootResult.Get("type")
 	dataType := typeResult.String()
 	if dataType == "response.created" {
-		(*param).(*ConvertCliToOpenAIParams).ResponseID = rootResult.Get("response.id").String()
-		(*param).(*ConvertCliToOpenAIParams).CreatedAt = rootResult.Get("response.created_at").Int()
-		(*param).(*ConvertCliToOpenAIParams).Model = rootResult.Get("response.model").String()
-		if (*param).(*ConvertCliToOpenAIParams).LastImageHashByItemID == nil {
-			(*param).(*ConvertCliToOpenAIParams).LastImageHashByItemID = make(map[string][32]byte)
+		p.ResponseID = strings.Clone(rootResult.Get("response.id").String())
+		p.CreatedAt = rootResult.Get("response.created_at").Int()
+		p.Model = strings.Clone(rootResult.Get("response.model").String())
+		p.resetMessageTextDeltaState()
+		if p.LastImageHashByItemID == nil {
+			p.LastImageHashByItemID = make(map[string][32]byte)
 		}
 		return [][]byte{}
 	}
 
-	// Extract and set the model version.
-	cachedModel := (*param).(*ConvertCliToOpenAIParams).Model
-	if modelResult := gjson.GetBytes(rawJSON, "model"); modelResult.Exists() {
-		template, _ = sjson.SetBytes(template, "model", modelResult.String())
-	} else if cachedModel != "" {
-		template, _ = sjson.SetBytes(template, "model", cachedModel)
-	} else if modelName != "" {
-		template, _ = sjson.SetBytes(template, "model", modelName)
-	}
-
-	template, _ = sjson.SetBytes(template, "created", (*param).(*ConvertCliToOpenAIParams).CreatedAt)
-
-	// Extract and set the response ID.
-	template, _ = sjson.SetBytes(template, "id", (*param).(*ConvertCliToOpenAIParams).ResponseID)
+	templateDoc := newOpenAIStreamChunkDoc(p, rootResult, modelName)
 
 	// Extract and set usage metadata (token counts).
-	if usageResult := gjson.GetBytes(rawJSON, "response.usage"); usageResult.Exists() {
+	if usageResult := rootResult.Get("response.usage"); usageResult.Exists() {
 		if outputTokensResult := usageResult.Get("output_tokens"); outputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens", outputTokensResult.Int())
+			_ = templateDoc.Set("usage.completion_tokens", outputTokensResult.Int())
 		}
 		if totalTokensResult := usageResult.Get("total_tokens"); totalTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokensResult.Int())
+			_ = templateDoc.Set("usage.total_tokens", totalTokensResult.Int())
 		}
 		if inputTokensResult := usageResult.Get("input_tokens"); inputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens", inputTokensResult.Int())
+			_ = templateDoc.Set("usage.prompt_tokens", inputTokensResult.Int())
 		}
 		if cachedTokensResult := usageResult.Get("input_tokens_details.cached_tokens"); cachedTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int())
+			_ = templateDoc.Set("usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int())
 		}
-		template = setCodexCacheWriteTokens(template, usageResult)
+		setCodexCacheWriteTokensDoc(templateDoc, usageResult)
 		if reasoningTokensResult := usageResult.Get("output_tokens_details.reasoning_tokens"); reasoningTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int())
+			_ = templateDoc.Set("usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int())
 		}
 	}
 
 	if dataType == "response.reasoning_summary_text.delta" || dataType == "response.reasoning_text.delta" {
 		if deltaResult := rootResult.Get("delta"); deltaResult.Exists() {
-			template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-			template, _ = sjson.SetBytes(template, "choices.0.delta.reasoning_content", deltaResult.String())
+			delta := deltaResult.String()
+			if delta != "" {
+				delta = p.prefixReasoningDelta(delta)
+			}
+			_ = templateDoc.Set("choices.0.delta.role", "assistant")
+			_ = templateDoc.Set("choices.0.delta.reasoning_content", delta)
 		}
 	} else if dataType == "response.reasoning_summary_text.done" || dataType == "response.reasoning_text.done" {
-		template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-		template, _ = sjson.SetBytes(template, "choices.0.delta.reasoning_content", "\n\n")
-	} else if dataType == "response.output_text.delta" {
+		_ = templateDoc.Set("choices.0.delta.role", "assistant")
+		_ = templateDoc.Set("choices.0.delta.reasoning_content", codexMessageSeparator)
+		p.markReasoningSeparatorEmitted()
+	} else if dataType == "response.output_text.delta" || dataType == "response.refusal.delta" {
 		if deltaResult := rootResult.Get("delta"); deltaResult.Exists() {
 			delta := deltaResult.String()
-			template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-			template, _ = sjson.SetBytes(template, "choices.0.delta.content", delta)
-			p.emittedTextRunes += int64(utf8.RuneCountInString(delta))
+			state := p.resolveOrCreateMessageDeltaState(rootResult, delta != "")
+			if state != nil && !state.phaseKnown {
+				if delta != "" {
+					state.pendingText.WriteString(delta)
+				}
+				return [][]byte{}
+			}
+			if state != nil && state.isCommentary {
+				outDelta := delta
+				if outDelta != "" {
+					outDelta = p.prefixCommentaryReasoningDelta(state.seq, outDelta)
+				}
+				_ = templateDoc.Set("choices.0.delta.role", "assistant")
+				_ = templateDoc.Set("choices.0.delta.reasoning_content", outDelta)
+			} else if state != nil {
+				if p.activeContentMessage != nil && p.activeContentMessage != state {
+					if delta != "" {
+						state.pendingText.WriteString(delta)
+						p.enqueueContentMessage(state)
+					}
+					return [][]byte{}
+				}
+				_ = templateDoc.Set("choices.0.delta.role", "assistant")
+				if delta == "" {
+					_ = templateDoc.Set("choices.0.delta.content", "")
+				} else {
+					p.activeContentMessage = state
+					outDelta, sepRunes := p.prepareVisibleMessageDelta(state, delta)
+					citationOffset := p.emittedTextRunes + sepRunes
+					p.emittedTextRunes += int64(utf8.RuneCountInString(outDelta))
+					_ = templateDoc.Set("choices.0.delta.content", outDelta)
+					if len(state.pendingAnnotations) > 0 {
+						citations := buildCodexURLCitations(state.pendingAnnotations, citationOffset, p.citationKeys)
+						state.pendingAnnotations = nil
+						if len(citations) > 0 {
+							_ = templateDoc.SetRawBytes("choices.0.delta.annotations", translatorcommon.JoinRawArray(citations))
+						}
+					}
+				}
+			} else {
+				_ = templateDoc.Set("choices.0.delta.role", "assistant")
+				_ = templateDoc.Set("choices.0.delta.content", delta)
+				p.emittedTextRunes += int64(utf8.RuneCountInString(delta))
+				if delta != "" {
+					p.emittedVisibleMessage = true
+				}
+			}
 		}
 	} else if dataType == "response.output_text.annotation.added" || dataType == "response.output_text.done" || dataType == "response.content_part.done" {
-		citations := buildCodexURLCitations(codexAnnotationsFromEvent(rootResult), p.emittedTextRunes, p.citationKeys)
+		annotations := codexAnnotationsFromEvent(rootResult)
+		if len(annotations) == 0 {
+			return [][]byte{}
+		}
+		state := p.resolveOrCreateMessageAnnotationState(rootResult)
+		if state != nil && state.phaseKnown && state.isCommentary {
+			return [][]byte{}
+		}
+		if state != nil && (!state.phaseKnown || !state.contentStarted || (p.activeContentMessage != nil && p.activeContentMessage != state)) {
+			state.pendingAnnotations = append(state.pendingAnnotations, cloneCodexAnnotations(annotations)...)
+			return [][]byte{}
+		}
+		citations := buildCodexURLCitations(annotations, p.emittedTextRunes, p.citationKeys)
 		if len(citations) == 0 {
 			return [][]byte{}
 		}
-		template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.annotations", translatorcommon.JoinRawArray(citations))
+		_ = templateDoc.Set("choices.0.delta.role", "assistant")
+		_ = templateDoc.SetRawBytes("choices.0.delta.annotations", translatorcommon.JoinRawArray(citations))
 	} else if dataType == "response.image_generation_call.partial_image" {
 		itemID := rootResult.Get("item_id").String()
 		b64 := rootResult.Get("partial_image_b64").String()
@@ -235,25 +335,21 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			if last, ok := p.LastImageHashByItemID[itemID]; ok && last == hash {
 				return [][]byte{}
 			}
-			p.LastImageHashByItemID[itemID] = hash
+			p.LastImageHashByItemID[strings.Clone(itemID)] = hash
 		}
 
 		outputFormat := rootResult.Get("output_format").String()
 		mimeType := mimeTypeFromCodexOutputFormat(outputFormat)
 		imageURL := "data:" + mimeType + ";base64," + b64
 
-		imagesResult := gjson.GetBytes(template, "choices.0.delta.images")
-		if !imagesResult.Exists() || !imagesResult.IsArray() {
-			template, _ = sjson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
-		}
-		imageIndex := len(gjson.GetBytes(template, "choices.0.delta.images").Array())
-		imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-		imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-		imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
+		imagePayloadDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
+		_ = imagePayloadDoc.Set("index", 0)
+		_ = imagePayloadDoc.Set("image_url.url", imageURL)
 
-		template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
+		_ = templateDoc.Set("choices.0.delta.role", "assistant")
+		_ = templateDoc.SetRawBytes("choices.0.delta.images", translatorcommon.JoinRawArray([][]byte{imagePayloadDoc.Bytes()}))
 	} else if dataType == "response.completed" || dataType == "response.incomplete" {
+		flushed := p.flushPendingMessages(rootResult, modelName)
 		finishReason := "stop"
 		nativeFinishReason := finishReason
 		if dataType == "response.incomplete" {
@@ -268,10 +364,18 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			finishReason = "tool_calls"
 			nativeFinishReason = finishReason
 		}
-		template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-		template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
+		_ = templateDoc.Set("choices.0.finish_reason", finishReason)
+		_ = templateDoc.Set("choices.0.native_finish_reason", nativeFinishReason)
+		if len(flushed) > 0 {
+			return append(flushed, templateDoc.Bytes())
+		}
+	} else if dataType == "response.failed" || dataType == "error" {
+		return [][]byte{buildCodexFailedOpenAIError(rootResult)}
 	} else if dataType == "response.output_item.added" {
 		itemResult := rootResult.Get("item")
+		if itemResult.Exists() && itemResult.Get("type").String() == "message" {
+			return p.startMessageState(rootResult, itemResult, modelName)
+		}
 		if !itemResult.Exists() || !isCodexToolCallType(itemResult.Get("type").String()) {
 			return [][]byte{}
 		}
@@ -282,22 +386,21 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 		state := &toolCallStreamState{Index: p.FunctionCallIndex, Patch: p.toolMetadata.isCustomPatch(originalRequestRawJSON, itemResult)}
 		registerToolCallState(p, rootResult, itemResult, state)
 
-		functionCallItemTemplate := []byte(`{"index":0,"id":"","type":"function","function":{"name":"","arguments":""}}`)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "index", state.Index)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "id", itemResult.Get("call_id").String())
+		functionCallItemDoc := ojson.NewDocString(`{"index":0,"id":"","type":"function","function":{"name":"","arguments":""}}`)
+		_ = functionCallItemDoc.Set("index", state.Index)
+		_ = functionCallItemDoc.Set("id", itemResult.Get("call_id").String())
 
 		// Restore original tool name if it was shortened.
 		name := p.toolMetadata.restoreToolName(originalRequestRawJSON, itemResult.Get("name").String())
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.name", name)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.arguments", "")
+		_ = functionCallItemDoc.Set("function.name", name)
+		_ = functionCallItemDoc.Set("function.arguments", "")
 
-		template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallItemTemplate)
+		_ = templateDoc.Set("choices.0.delta.role", "assistant")
+		_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls", translatorcommon.JoinRawArray([][]byte{functionCallItemDoc.Bytes()}))
 
 	} else if dataType == "response.function_call_arguments.delta" || dataType == "response.custom_tool_call_input.delta" {
 		p := (*param).(*ConvertCliToOpenAIParams)
-		state := findToolCallState(p, rootResult, gjson.Result{})
+		state := findToolCallState(p, rootResult, ojson.Result{})
 		deltaValue := rootResult.Get("delta").String()
 		if state == nil || state.Done || deltaValue == "" {
 			return [][]byte{}
@@ -311,16 +414,15 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			}
 		}
 
-		functionCallItemTemplate := []byte(`{"index":0,"function":{"arguments":""}}`)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "index", state.Index)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.arguments", deltaValue)
+		functionCallItemDoc := ojson.NewDocString(`{"index":0,"function":{"arguments":""}}`)
+		_ = functionCallItemDoc.Set("index", state.Index)
+		_ = functionCallItemDoc.Set("function.arguments", deltaValue)
 
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallItemTemplate)
+		_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls", translatorcommon.JoinRawArray([][]byte{functionCallItemDoc.Bytes()}))
 
 	} else if dataType == "response.function_call_arguments.done" || dataType == "response.custom_tool_call_input.done" {
 		p := (*param).(*ConvertCliToOpenAIParams)
-		state := findToolCallState(p, rootResult, gjson.Result{})
+		state := findToolCallState(p, rootResult, ojson.Result{})
 		if state == nil || state.Done || state.InputClosed || (state.ArgumentsEmitted && !state.Patch) {
 			return [][]byte{}
 		}
@@ -338,12 +440,11 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 		if fullArgs == "" {
 			return [][]byte{}
 		}
-		functionCallItemTemplate := []byte(`{"index":0,"function":{"arguments":""}}`)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "index", state.Index)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.arguments", fullArgs)
+		functionCallItemDoc := ojson.NewDocString(`{"index":0,"function":{"arguments":""}}`)
+		_ = functionCallItemDoc.Set("index", state.Index)
+		_ = functionCallItemDoc.Set("function.arguments", fullArgs)
 
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallItemTemplate)
+		_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls", translatorcommon.JoinRawArray([][]byte{functionCallItemDoc.Bytes()}))
 
 	} else if dataType == "response.output_item.done" {
 		itemResult := rootResult.Get("item")
@@ -351,13 +452,49 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			return [][]byte{}
 		}
 		if itemResult.Get("type").String() == "message" {
-			citations := buildCodexURLCitations(codexAnnotationsFromEvent(rootResult), p.emittedTextRunes, p.citationKeys)
-			if len(citations) == 0 {
+			state, hadMessageTextDelta, isCommentary := p.consumeMessageDoneState(rootResult, itemResult)
+			if !hadMessageTextDelta {
+				for _, part := range itemResult.Get("content").Array() {
+					switch part.Get("type").String() {
+					case "output_text":
+						state.pendingText.WriteString(part.Get("text").String())
+					case "refusal":
+						if txt := part.Get("refusal").String(); txt != "" {
+							state.pendingText.WriteString(txt)
+						} else {
+							state.pendingText.WriteString(part.Get("text").String())
+						}
+					}
+				}
+			}
+			if isCommentary {
+				state.pendingAnnotations = nil
+				if text := state.pendingText.String(); text != "" {
+					state.pendingText.Reset()
+					_ = templateDoc.Set("choices.0.delta.role", "assistant")
+					_ = templateDoc.Set("choices.0.delta.reasoning_content", p.prefixCommentaryReasoningDelta(state.seq, text))
+					return [][]byte{templateDoc.Bytes()}
+				}
 				return [][]byte{}
 			}
-			template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-			template, _ = sjson.SetRawBytes(template, "choices.0.delta.annotations", translatorcommon.JoinRawArray(citations))
-			return [][]byte{template}
+			if doneAnnotations := codexAnnotationsFromEvent(rootResult); len(doneAnnotations) > 0 {
+				state.pendingAnnotations = append(state.pendingAnnotations, cloneCodexAnnotations(doneAnnotations)...)
+			}
+			if p.activeContentMessage != nil && p.activeContentMessage != state {
+				if state.pendingText.Len() > 0 || len(state.pendingAnnotations) > 0 {
+					p.enqueueContentMessage(state)
+				}
+				return [][]byte{}
+			}
+			var outChunks [][]byte
+			if chunk := p.emitVisibleMessagePending(state, rootResult, modelName); chunk != nil {
+				outChunks = append(outChunks, chunk)
+			}
+			if p.activeContentMessage == state {
+				p.activeContentMessage = nil
+			}
+			outChunks = append(outChunks, p.drainQueuedContentMessages(rootResult, modelName)...)
+			return outChunks
 		}
 		itemType := itemResult.Get("type").String()
 		if itemType == "image_generation_call" {
@@ -375,25 +512,20 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 				if last, ok := p.LastImageHashByItemID[itemID]; ok && last == hash {
 					return [][]byte{}
 				}
-				p.LastImageHashByItemID[itemID] = hash
+				p.LastImageHashByItemID[strings.Clone(itemID)] = hash
 			}
 
 			outputFormat := itemResult.Get("output_format").String()
 			mimeType := mimeTypeFromCodexOutputFormat(outputFormat)
 			imageURL := "data:" + mimeType + ";base64," + b64
 
-			imagesResult := gjson.GetBytes(template, "choices.0.delta.images")
-			if !imagesResult.Exists() || !imagesResult.IsArray() {
-				template, _ = sjson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
-			}
-			imageIndex := len(gjson.GetBytes(template, "choices.0.delta.images").Array())
-			imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-			imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-			imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
+			imagePayloadDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
+			_ = imagePayloadDoc.Set("index", 0)
+			_ = imagePayloadDoc.Set("image_url.url", imageURL)
 
-			template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-			template, _ = sjson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
-			return [][]byte{template}
+			_ = templateDoc.Set("choices.0.delta.role", "assistant")
+			_ = templateDoc.SetRawBytes("choices.0.delta.images", translatorcommon.JoinRawArray([][]byte{imagePayloadDoc.Bytes()}))
+			return [][]byte{templateDoc.Bytes()}
 		}
 		if !isCodexToolCallType(itemType) {
 			return [][]byte{}
@@ -420,12 +552,11 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			if fullArgs == "" {
 				return [][]byte{}
 			}
-			functionCallItemTemplate := []byte(`{"index":0,"function":{"arguments":""}}`)
-			functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "index", state.Index)
-			functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.arguments", fullArgs)
-			template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
-			template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallItemTemplate)
-			return [][]byte{template}
+			functionCallItemDoc := ojson.NewDocString(`{"index":0,"function":{"arguments":""}}`)
+			_ = functionCallItemDoc.Set("index", state.Index)
+			_ = functionCallItemDoc.Set("function.arguments", fullArgs)
+			_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls", translatorcommon.JoinRawArray([][]byte{functionCallItemDoc.Bytes()}))
+			return [][]byte{templateDoc.Bytes()}
 		}
 
 		// Fallback path: model skipped output_item.added, so emit the complete tool call now.
@@ -433,29 +564,27 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 		state = &toolCallStreamState{Index: p.FunctionCallIndex, ArgumentsEmitted: true, Done: true, Patch: p.toolMetadata.isCustomPatch(originalRequestRawJSON, itemResult)}
 		registerToolCallState(p, rootResult, itemResult, state)
 
-		functionCallItemTemplate := []byte(`{"index":0,"id":"","type":"function","function":{"name":"","arguments":""}}`)
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "index", state.Index)
-
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "id", itemResult.Get("call_id").String())
+		functionCallItemDoc := ojson.NewDocString(`{"index":0,"id":"","type":"function","function":{"name":"","arguments":""}}`)
+		_ = functionCallItemDoc.Set("index", state.Index)
+		_ = functionCallItemDoc.Set("id", itemResult.Get("call_id").String())
 
 		// Restore original tool name if it was shortened.
 		name := p.toolMetadata.restoreToolName(originalRequestRawJSON, itemResult.Get("name").String())
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.name", name)
+		_ = functionCallItemDoc.Set("function.name", name)
 
 		fullArgs := codexToolCallArguments(itemResult)
 		if state.Patch {
 			fullArgs = finishPatchChatArguments(state, fullArgs)
 		}
-		functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.arguments", fullArgs)
-		template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-		template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallItemTemplate)
+		_ = functionCallItemDoc.Set("function.arguments", fullArgs)
+		_ = templateDoc.Set("choices.0.delta.role", "assistant")
+		_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls", translatorcommon.JoinRawArray([][]byte{functionCallItemDoc.Bytes()}))
 
 	} else {
 		return [][]byte{}
 	}
 
-	return [][]byte{template}
+	return [][]byte{templateDoc.Bytes()}
 }
 
 // ConvertCodexResponseToOpenAINonStream converts a non-streaming Codex response to a non-streaming OpenAI response.
@@ -472,9 +601,12 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
 func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
-	rootResult := gjson.ParseBytes(rawJSON)
+	rootResult := util.ParseGJSONBytesNoCopy(rawJSON)
 	// Verify this is a terminal response event.
 	responseType := rootResult.Get("type").String()
+	if responseType == "response.failed" || responseType == "error" {
+		return buildCodexFailedOpenAIError(rootResult)
+	}
 	if responseType != "response.completed" && responseType != "response.incomplete" {
 		return []byte{}
 	}
@@ -483,48 +615,48 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 
 	responseResult := rootResult.Get("response")
 
-	template := []byte(`{"id":"","object":"chat.completion","created":123456,"model":"model","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}]}`)
+	templateDoc := ojson.NewDocString(`{"id":"","object":"chat.completion","created":123456,"model":"model","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}]}`)
 
 	if tier := codexResponseServiceTier(responseResult); tier != "" {
-		template, _ = sjson.SetBytes(template, "service_tier", tier)
+		_ = templateDoc.Set("service_tier", tier)
 	} else if tier := codexResponseServiceTier(rootResult); tier != "" {
-		template, _ = sjson.SetBytes(template, "service_tier", tier)
+		_ = templateDoc.Set("service_tier", tier)
 	}
 
 	// Extract and set the model version.
 	if modelResult := responseResult.Get("model"); modelResult.Exists() {
-		template, _ = sjson.SetBytes(template, "model", modelResult.String())
+		_ = templateDoc.Set("model", modelResult.String())
 	}
 
 	// Extract and set the creation timestamp.
 	if createdAtResult := responseResult.Get("created_at"); createdAtResult.Exists() {
-		template, _ = sjson.SetBytes(template, "created", createdAtResult.Int())
+		_ = templateDoc.Set("created", createdAtResult.Int())
 	} else {
-		template, _ = sjson.SetBytes(template, "created", unixTimestamp)
+		_ = templateDoc.Set("created", unixTimestamp)
 	}
 
 	// Extract and set the response ID.
 	if idResult := responseResult.Get("id"); idResult.Exists() {
-		template, _ = sjson.SetBytes(template, "id", idResult.String())
+		_ = templateDoc.Set("id", idResult.String())
 	}
 
 	// Extract and set usage metadata (token counts).
 	if usageResult := responseResult.Get("usage"); usageResult.Exists() {
 		if outputTokensResult := usageResult.Get("output_tokens"); outputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens", outputTokensResult.Int())
+			_ = templateDoc.Set("usage.completion_tokens", outputTokensResult.Int())
 		}
 		if totalTokensResult := usageResult.Get("total_tokens"); totalTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokensResult.Int())
+			_ = templateDoc.Set("usage.total_tokens", totalTokensResult.Int())
 		}
 		if inputTokensResult := usageResult.Get("input_tokens"); inputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens", inputTokensResult.Int())
+			_ = templateDoc.Set("usage.prompt_tokens", inputTokensResult.Int())
 		}
 		if cachedTokensResult := usageResult.Get("input_tokens_details.cached_tokens"); cachedTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int())
+			_ = templateDoc.Set("usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int())
 		}
-		template = setCodexCacheWriteTokens(template, usageResult)
+		setCodexCacheWriteTokensDoc(templateDoc, usageResult)
 		if reasoningTokensResult := usageResult.Get("output_tokens_details.reasoning_tokens"); reasoningTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int())
+			_ = templateDoc.Set("usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int())
 		}
 	}
 
@@ -537,6 +669,7 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 		outputArray := outputResult.Array()
 		var contentText string
 		var reasoningText string
+		var lastReasoningFromCommentary bool
 		var messageAnnotations [][]byte
 		annotationKeys := make(map[string]struct{})
 		var contentRuneOffset int64
@@ -546,15 +679,15 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 
 			switch outputType {
 			case "reasoning":
+				var itemReasoning strings.Builder
 				// Extract reasoning content from summary
 				if summaryResult := outputItem.Get("summary"); summaryResult.IsArray() {
 					summaryArray := summaryResult.Array()
 					for _, summaryItem := range summaryArray {
 						if summaryItem.Get("type").String() == "summary_text" {
 							if text := summaryItem.Get("text").String(); text != "" {
-								reasoningText += text
+								itemReasoning.WriteString(text)
 							}
-							break
 						}
 					}
 				}
@@ -564,19 +697,66 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 					for _, contentItem := range contentArray {
 						if contentItem.Get("type").String() == "reasoning_text" {
 							if text := contentItem.Get("text").String(); text != "" {
-								reasoningText += text
+								itemReasoning.WriteString(text)
 							}
 						}
 					}
 				}
+				if text := itemReasoning.String(); text != "" {
+					if reasoningText != "" && lastReasoningFromCommentary && !strings.HasSuffix(reasoningText, codexMessageSeparator) {
+						reasoningText += codexMessageSeparator
+					}
+					reasoningText += text
+					lastReasoningFromCommentary = false
+				}
 			case "message":
+				if isCodexCommentaryPhase(outputItem) {
+					if contentResult := outputItem.Get("content"); contentResult.IsArray() {
+						var commentaryBuilder strings.Builder
+						for _, contentItem := range contentResult.Array() {
+							partType := contentItem.Get("type").String()
+							if partType != "output_text" && partType != "refusal" {
+								continue
+							}
+							text := contentItem.Get("text").String()
+							if partType == "refusal" {
+								if refusal := contentItem.Get("refusal").String(); refusal != "" {
+									text = refusal
+								}
+							}
+							commentaryBuilder.WriteString(text)
+						}
+						if commentaryText := commentaryBuilder.String(); commentaryText != "" {
+							if reasoningText != "" && !strings.HasSuffix(reasoningText, codexMessageSeparator) {
+								reasoningText += codexMessageSeparator
+							}
+							reasoningText += commentaryText
+							lastReasoningFromCommentary = true
+						}
+					}
+					break
+				}
 				// Extract message content and URL citations.
 				if contentResult := outputItem.Get("content"); contentResult.IsArray() {
+					msgHasText := false
 					for _, contentItem := range contentResult.Array() {
-						if contentItem.Get("type").String() != "output_text" {
+						partType := contentItem.Get("type").String()
+						if partType != "output_text" && partType != "refusal" {
 							continue
 						}
 						text := contentItem.Get("text").String()
+						if partType == "refusal" {
+							if refusal := contentItem.Get("refusal").String(); refusal != "" {
+								text = refusal
+							}
+						}
+						if text != "" && !msgHasText {
+							if contentText != "" {
+								contentText += codexMessageSeparator
+								contentRuneOffset += int64(utf8.RuneCountInString(codexMessageSeparator))
+							}
+							msgHasText = true
+						}
 						contentText += text
 						messageAnnotations = append(messageAnnotations, buildCodexURLCitations(
 							codexAnnotationResults(contentItem.Get("annotations")),
@@ -588,24 +768,24 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 				}
 			case "function_call", "custom_tool_call":
 				// Handle function and custom tool call content.
-				functionCallTemplate := []byte(`{"id":"","type":"function","function":{"name":"","arguments":""}}`)
+				functionCallDoc := ojson.NewDocString(`{"id":"","type":"function","function":{"name":"","arguments":""}}`)
 
 				if callIdResult := outputItem.Get("call_id"); callIdResult.Exists() {
-					functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", callIdResult.String())
+					_ = functionCallDoc.Set("id", callIdResult.String())
 				}
 
 				if nameResult := outputItem.Get("name"); nameResult.Exists() {
 					n := toolMetadata.restoreToolName(originalRequestRawJSON, nameResult.String())
-					functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", n)
+					_ = functionCallDoc.Set("function.name", n)
 				}
 
 				fullArgs := codexToolCallArguments(outputItem)
 				if toolMetadata.isCustomPatch(originalRequestRawJSON, outputItem) {
 					fullArgs = applypatch.WrapInput(fullArgs)
 				}
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.arguments", fullArgs)
+				_ = functionCallDoc.Set("function.arguments", fullArgs)
 
-				toolCalls = append(toolCalls, functionCallTemplate)
+				toolCalls = append(toolCalls, functionCallDoc.Bytes())
 			case "image_generation_call":
 				b64 := outputItem.Get("result").String()
 				if b64 == "" {
@@ -615,34 +795,34 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 				mimeType := mimeTypeFromCodexOutputFormat(outputFormat)
 				imageURL := "data:" + mimeType + ";base64," + b64
 
-				imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-				imagePayload, _ = sjson.SetBytes(imagePayload, "index", len(images))
-				imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
-				images = append(images, imagePayload)
+				imagePayloadDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
+				_ = imagePayloadDoc.Set("index", len(images))
+				_ = imagePayloadDoc.Set("image_url.url", imageURL)
+				images = append(images, imagePayloadDoc.Bytes())
 			}
 		}
 
 		// Set content and reasoning content if found
 		if contentText != "" {
-			template, _ = sjson.SetBytes(template, "choices.0.message.content", contentText)
+			_ = templateDoc.Set("choices.0.message.content", contentText)
 		}
 
 		if reasoningText != "" {
-			template, _ = sjson.SetBytes(template, "choices.0.message.reasoning_content", reasoningText)
+			_ = templateDoc.Set("choices.0.message.reasoning_content", reasoningText)
 		}
 
 		if len(messageAnnotations) > 0 {
-			template, _ = sjson.SetRawBytes(template, "choices.0.message.annotations", translatorcommon.JoinRawArray(messageAnnotations))
+			_ = templateDoc.SetRawBytes("choices.0.message.annotations", translatorcommon.JoinRawArray(messageAnnotations))
 		}
 
 		// Add tool calls if any
 		if len(toolCalls) > 0 {
-			template, _ = sjson.SetRawBytes(template, "choices.0.message.tool_calls", translatorcommon.JoinRawArray(toolCalls))
+			_ = templateDoc.SetRawBytes("choices.0.message.tool_calls", translatorcommon.JoinRawArray(toolCalls))
 		}
 
 		// Add images if any
 		if len(images) > 0 {
-			template, _ = sjson.SetRawBytes(template, "choices.0.message.images", translatorcommon.JoinRawArray(images))
+			_ = templateDoc.SetRawBytes("choices.0.message.images", translatorcommon.JoinRawArray(images))
 		}
 	}
 
@@ -671,31 +851,65 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 			}
 		}
 		if finishReason != "" {
-			template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-			template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
+			_ = templateDoc.Set("choices.0.finish_reason", finishReason)
+			_ = templateDoc.Set("choices.0.native_finish_reason", nativeFinishReason)
 		}
 	}
 
-	return template
+	return templateDoc.Bytes()
 }
 
-func codexAnnotationResults(value gjson.Result) []gjson.Result {
+func buildCodexFailedOpenAIError(rootResult ojson.Result) []byte {
+	errNode := rootResult.Get("response.error")
+	if !errNode.Exists() || errNode.Type == ojson.Null {
+		errNode = rootResult.Get("error")
+	}
+	var msg string
+	if errNode.Type == ojson.String {
+		msg = strings.TrimSpace(errNode.String())
+	} else {
+		msg = strings.TrimSpace(errNode.Get("message").String())
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(rootResult.Get("message").String())
+	}
+	if msg == "" {
+		msg = "upstream response failed"
+	}
+	errType := strings.TrimSpace(errNode.Get("type").String())
+	if errType == "" {
+		errType = "server_error"
+	}
+	errDoc := ojson.NewDocString(`{"error":{"message":"","type":""}}`)
+	_ = errDoc.Set("error.message", msg)
+	_ = errDoc.Set("error.type", errType)
+	code := errNode.Get("code")
+	if !code.Exists() || code.Type == ojson.Null {
+		code = rootResult.Get("code")
+	}
+	if code.Exists() && code.Type != ojson.Null && strings.TrimSpace(code.String()) != "" {
+		_ = errDoc.Set("error.code", strings.TrimSpace(code.String()))
+	}
+	return errDoc.Bytes()
+}
+
+func codexAnnotationResults(value ojson.Result) []ojson.Result {
 	if !value.Exists() {
 		return nil
 	}
 	if value.IsArray() {
-		results := make([]gjson.Result, 0, len(value.Array()))
-		value.ForEach(func(_, item gjson.Result) bool {
+		results := make([]ojson.Result, 0, len(value.Array()))
+		value.ForEach(func(_, item ojson.Result) bool {
 			results = append(results, item)
 			return true
 		})
 		return results
 	}
-	return []gjson.Result{value}
+	return []ojson.Result{value}
 }
 
-func codexAnnotationsFromEvent(event gjson.Result) []gjson.Result {
-	annotations := make([]gjson.Result, 0)
+func codexAnnotationsFromEvent(event ojson.Result) []ojson.Result {
+	annotations := make([]ojson.Result, 0)
 	for _, path := range []string{"annotation", "annotations", "part.annotations"} {
 		annotations = append(annotations, codexAnnotationResults(event.Get(path))...)
 	}
@@ -711,7 +925,7 @@ func codexAnnotationsFromEvent(event gjson.Result) []gjson.Result {
 	return annotations
 }
 
-func buildCodexURLCitations(annotations []gjson.Result, runeOffset int64, seen map[string]struct{}) [][]byte {
+func buildCodexURLCitations(annotations []ojson.Result, runeOffset int64, seen map[string]struct{}) [][]byte {
 	citations := make([][]byte, 0, len(annotations))
 	for _, annotation := range annotations {
 		if annotation.Get("type").String() != "url_citation" {
@@ -747,37 +961,636 @@ func buildCodexURLCitations(annotations []gjson.Result, runeOffset int64, seen m
 				continue
 			}
 			for _, key := range keys {
-				seen[key] = struct{}{}
+				seen[strings.Clone(key)] = struct{}{}
 			}
 		}
 
-		citation := []byte(`{"type":"url_citation","url":"","title":"","start_index":0,"end_index":0}`)
-		citation, _ = sjson.SetBytes(citation, "url", url)
-		citation, _ = sjson.SetBytes(citation, "title", annotation.Get("title").String())
-		citation, _ = sjson.SetBytes(citation, "start_index", startIndex)
-		citation, _ = sjson.SetBytes(citation, "end_index", endIndex)
-		citations = append(citations, citation)
+		citationDoc := ojson.NewDocString(`{"type":"url_citation","url":"","title":"","start_index":0,"end_index":0}`)
+		_ = citationDoc.Set("url", url)
+		_ = citationDoc.Set("title", annotation.Get("title").String())
+		_ = citationDoc.Set("start_index", startIndex)
+		_ = citationDoc.Set("end_index", endIndex)
+		citations = append(citations, citationDoc.Bytes())
 	}
 	return citations
 }
 
-func registerToolCallState(p *ConvertCliToOpenAIParams, eventResult, itemResult gjson.Result, state *toolCallStreamState) {
+func messageEventKeys(eventResult, itemResult ojson.Result) (itemID string, outputIdx int64, hasOutputIdx bool) {
+	if itemResult.Exists() {
+		itemID = strings.TrimSpace(itemResult.Get("id").String())
+	}
+	if itemID == "" {
+		itemID = strings.TrimSpace(eventResult.Get("item_id").String())
+	}
+	if outIdx := eventResult.Get("output_index"); outIdx.Exists() && outIdx.Type == ojson.Number {
+		outputIdx = outIdx.Int()
+		hasOutputIdx = true
+	}
+	return itemID, outputIdx, hasOutputIdx
+}
+
+func isCodexCommentaryPhase(itemResult ojson.Result) bool {
+	return itemResult.Exists() && itemResult.Get("phase").String() == "commentary"
+}
+
+func newOpenAIStreamChunkDoc(p *ConvertCliToOpenAIParams, rootResult ojson.Result, modelName string) *ojson.Doc {
+	doc := ojson.NewDocString(`{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":null,"native_finish_reason":null}]}`)
+	if p.ServiceTier != "" {
+		_ = doc.Set("service_tier", p.ServiceTier)
+	}
+	if modelResult := rootResult.Get("model"); modelResult.Exists() {
+		_ = doc.Set("model", modelResult.String())
+	} else if p.Model != "" {
+		_ = doc.Set("model", p.Model)
+	} else if modelName != "" {
+		_ = doc.Set("model", modelName)
+	}
+	_ = doc.Set("created", p.CreatedAt)
+	_ = doc.Set("id", p.ResponseID)
+	return doc
+}
+
+func cloneCodexAnnotations(annotations []ojson.Result) []ojson.Result {
+	if len(annotations) == 0 {
+		return nil
+	}
+	cloned := make([]ojson.Result, 0, len(annotations))
+	for _, ann := range annotations {
+		if ann.Raw == "" {
+			continue
+		}
+		cloned = append(cloned, ojson.Parse(strings.Clone(ann.Raw)))
+	}
+	return cloned
+}
+
+func updateTrailingNewlines(prev int, text string) int {
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\n' {
+			if prev < 2 {
+				prev++
+			}
+		} else {
+			prev = 0
+		}
+	}
+	return prev
+}
+
+func (p *ConvertCliToOpenAIParams) allocMessageSeq() uint64 {
+	p.nextMessageSeq++
+	return p.nextMessageSeq
+}
+
+func (p *ConvertCliToOpenAIParams) resetMessageTextDeltaState() {
+	p.HasMessageTextDelta = false
+	p.unkeyedMessageState = nil
+	p.messageStatesByID = nil
+	p.messageStatesByIndex = nil
+	p.openMessageStates = nil
+	p.activeContentMessage = nil
+	p.queuedContentMessages = nil
+	p.emittedVisibleMessage = false
+	p.reasoningHasText = false
+	p.reasoningTrailingNewlines = 0
+	p.lastReasoningFromCommentary = false
+	p.lastReasoningMessageSeq = 0
+}
+
+func (p *ConvertCliToOpenAIParams) prefixReasoningDelta(delta string) string {
+	if p.reasoningHasText && p.reasoningTrailingNewlines < 2 && p.lastReasoningFromCommentary {
+		delta = codexMessageSeparator + delta
+	}
+	p.reasoningHasText = true
+	p.reasoningTrailingNewlines = updateTrailingNewlines(p.reasoningTrailingNewlines, delta)
+	p.lastReasoningFromCommentary = false
+	p.lastReasoningMessageSeq = 0
+	return delta
+}
+
+func (p *ConvertCliToOpenAIParams) markReasoningSeparatorEmitted() {
+	p.reasoningHasText = true
+	p.reasoningTrailingNewlines = 2
+	p.lastReasoningFromCommentary = false
+	p.lastReasoningMessageSeq = 0
+}
+
+func (p *ConvertCliToOpenAIParams) prefixCommentaryReasoningDelta(seq uint64, delta string) string {
+	if p.reasoningHasText && p.reasoningTrailingNewlines < 2 && (!p.lastReasoningFromCommentary || p.lastReasoningMessageSeq != seq) {
+		delta = codexMessageSeparator + delta
+	}
+	p.reasoningHasText = true
+	p.reasoningTrailingNewlines = updateTrailingNewlines(p.reasoningTrailingNewlines, delta)
+	p.lastReasoningFromCommentary = true
+	p.lastReasoningMessageSeq = seq
+	return delta
+}
+
+func (p *ConvertCliToOpenAIParams) prepareVisibleMessageDelta(state *messageStreamState, text string) (string, int64) {
+	var sepRunes int64
+	if !state.contentStarted && p.emittedVisibleMessage {
+		text = codexMessageSeparator + text
+		sepRunes = int64(utf8.RuneCountInString(codexMessageSeparator))
+	}
+	state.contentStarted = true
+	p.emittedVisibleMessage = true
+	return text, sepRunes
+}
+
+func (p *ConvertCliToOpenAIParams) enqueueContentMessage(state *messageStreamState) {
+	if state == nil || state.queued {
+		return
+	}
+	state.queued = true
+	p.queuedContentMessages = append(p.queuedContentMessages, state)
+}
+
+func (p *ConvertCliToOpenAIParams) emitVisibleMessagePending(state *messageStreamState, rootResult ojson.Result, modelName string) []byte {
+	if state == nil {
+		return nil
+	}
+	text := state.pendingText.String()
+	state.pendingText.Reset()
+	annotations := state.pendingAnnotations
+	state.pendingAnnotations = nil
+	if text == "" && len(annotations) == 0 {
+		return nil
+	}
+	var citationOffset int64
+	if text != "" {
+		var sepRunes int64
+		text, sepRunes = p.prepareVisibleMessageDelta(state, text)
+		citationOffset = p.emittedTextRunes + sepRunes
+		p.emittedTextRunes += int64(utf8.RuneCountInString(text))
+	} else {
+		citationOffset = p.emittedTextRunes
+	}
+	citations := buildCodexURLCitations(annotations, citationOffset, p.citationKeys)
+	if text == "" && len(citations) == 0 {
+		return nil
+	}
+	doc := newOpenAIStreamChunkDoc(p, rootResult, modelName)
+	_ = doc.Set("choices.0.delta.role", "assistant")
+	if text != "" {
+		_ = doc.Set("choices.0.delta.content", text)
+	}
+	if len(citations) > 0 {
+		_ = doc.SetRawBytes("choices.0.delta.annotations", translatorcommon.JoinRawArray(citations))
+	}
+	return doc.Bytes()
+}
+
+func (p *ConvertCliToOpenAIParams) drainQueuedContentMessages(rootResult ojson.Result, modelName string) [][]byte {
+	var outChunks [][]byte
+	for p.activeContentMessage == nil && len(p.queuedContentMessages) > 0 {
+		next := p.queuedContentMessages[0]
+		p.queuedContentMessages = p.queuedContentMessages[1:]
+		next.queued = false
+		if next.isCommentary {
+			continue
+		}
+		if chunk := p.emitVisibleMessagePending(next, rootResult, modelName); chunk != nil {
+			outChunks = append(outChunks, chunk)
+		}
+		if !next.done && next.contentStarted {
+			p.activeContentMessage = next
+			break
+		}
+	}
+	return outChunks
+}
+
+func (p *ConvertCliToOpenAIParams) flushPendingMessages(rootResult ojson.Result, modelName string) [][]byte {
+	var outChunks [][]byte
+	p.activeContentMessage = nil
+	for len(p.queuedContentMessages) > 0 {
+		next := p.queuedContentMessages[0]
+		p.queuedContentMessages = p.queuedContentMessages[1:]
+		next.queued = false
+		next.done = true
+		if next.isCommentary {
+			continue
+		}
+		if chunk := p.emitVisibleMessagePending(next, rootResult, modelName); chunk != nil {
+			outChunks = append(outChunks, chunk)
+		}
+	}
+	if len(p.openMessageStates) > 0 {
+		remaining := make([]*messageStreamState, 0, len(p.openMessageStates))
+		needsOutputPhaseLookup := false
+		for state := range p.openMessageStates {
+			if state.pendingText.Len() > 0 || len(state.pendingAnnotations) > 0 {
+				remaining = append(remaining, state)
+				if !state.phaseKnown {
+					needsOutputPhaseLookup = true
+				}
+			}
+		}
+		var commentaryByID map[string]bool
+		var commentaryByIdx map[int64]bool
+		if needsOutputPhaseLookup {
+			commentaryByID, commentaryByIdx = codexCompletedOutputCommentaryLookup(rootResult)
+		}
+		slices.SortFunc(remaining, func(a, b *messageStreamState) int {
+			if a.seq < b.seq {
+				return -1
+			}
+			if a.seq > b.seq {
+				return 1
+			}
+			return 0
+		})
+		for _, state := range remaining {
+			state.done = true
+			if !state.phaseKnown && ((state.itemID != "" && commentaryByID[state.itemID]) || (state.hasOutputIdx && commentaryByIdx[state.outputIdx])) {
+				state.phaseKnown = true
+				state.isCommentary = true
+			}
+			p.unlinkMessageState(state)
+			if state.isCommentary {
+				state.pendingAnnotations = nil
+				if text := state.pendingText.String(); text != "" {
+					state.pendingText.Reset()
+					doc := newOpenAIStreamChunkDoc(p, rootResult, modelName)
+					_ = doc.Set("choices.0.delta.role", "assistant")
+					_ = doc.Set("choices.0.delta.reasoning_content", p.prefixCommentaryReasoningDelta(state.seq, text))
+					outChunks = append(outChunks, doc.Bytes())
+				}
+				continue
+			}
+			if chunk := p.emitVisibleMessagePending(state, rootResult, modelName); chunk != nil {
+				outChunks = append(outChunks, chunk)
+			}
+		}
+	}
+	if p.unkeyedMessageState != nil && (p.unkeyedMessageState.pendingText.Len() > 0 || len(p.unkeyedMessageState.pendingAnnotations) > 0) {
+		state := p.unkeyedMessageState
+		p.unkeyedMessageState = nil
+		state.done = true
+		if !state.phaseKnown || !state.isCommentary {
+			if chunk := p.emitVisibleMessagePending(state, rootResult, modelName); chunk != nil {
+				outChunks = append(outChunks, chunk)
+			}
+		}
+	}
+	return outChunks
+}
+
+func codexCompletedOutputCommentaryLookup(rootResult ojson.Result) (map[string]bool, map[int64]bool) {
+	outputResult := rootResult.Get("response.output")
+	if !outputResult.Exists() || !outputResult.IsArray() {
+		return nil, nil
+	}
+	var byID map[string]bool
+	var byIndex map[int64]bool
+	for idx, item := range outputResult.Array() {
+		if item.Get("type").String() != "message" || !isCodexCommentaryPhase(item) {
+			continue
+		}
+		if id := item.Get("id").String(); id != "" {
+			if byID == nil {
+				byID = make(map[string]bool)
+			}
+			byID[id] = true
+		}
+		if byIndex == nil {
+			byIndex = make(map[int64]bool)
+		}
+		byIndex[int64(idx)] = true
+	}
+	return byID, byIndex
+}
+
+func (p *ConvertCliToOpenAIParams) findMessageState(itemID string, outputIdx int64, hasOutputIdx bool) *messageStreamState {
+	if itemID != "" {
+		if state := p.messageStatesByID[itemID]; state != nil {
+			return state
+		}
+		if hasOutputIdx {
+			if state := p.messageStatesByIndex[outputIdx]; state != nil && state.itemID == "" {
+				return state
+			}
+		}
+		return nil
+	}
+	if hasOutputIdx {
+		return p.messageStatesByIndex[outputIdx]
+	}
+	return nil
+}
+
+func (p *ConvertCliToOpenAIParams) adoptUnkeyedMessageState(itemID string, outputIdx int64, hasOutputIdx bool) *messageStreamState {
+	if p.unkeyedMessageState == nil || len(p.openMessageStates) != 0 {
+		return nil
+	}
+	state := p.unkeyedMessageState
+	p.unkeyedMessageState = nil
+	if itemID != "" {
+		state.itemID = strings.Clone(itemID)
+	}
+	if hasOutputIdx {
+		state.outputIdx = outputIdx
+		state.hasOutputIdx = true
+	}
+	p.registerMessageState(state)
+	return state
+}
+
+func (p *ConvertCliToOpenAIParams) registerMessageState(state *messageStreamState) {
+	if state.itemID != "" {
+		if p.messageStatesByID == nil {
+			p.messageStatesByID = make(map[string]*messageStreamState)
+		}
+		p.messageStatesByID[state.itemID] = state
+	}
+	if state.hasOutputIdx {
+		if p.messageStatesByIndex == nil {
+			p.messageStatesByIndex = make(map[int64]*messageStreamState)
+		}
+		p.messageStatesByIndex[state.outputIdx] = state
+	}
+	if p.openMessageStates == nil {
+		p.openMessageStates = make(map[*messageStreamState]struct{})
+	}
+	p.openMessageStates[state] = struct{}{}
+}
+
+func (p *ConvertCliToOpenAIParams) unlinkMessageState(state *messageStreamState) {
+	if state == nil {
+		return
+	}
+	if state.itemID != "" && p.messageStatesByID[state.itemID] == state {
+		delete(p.messageStatesByID, state.itemID)
+	}
+	if state.hasOutputIdx && p.messageStatesByIndex[state.outputIdx] == state {
+		delete(p.messageStatesByIndex, state.outputIdx)
+	}
+	delete(p.openMessageStates, state)
+}
+
+// startMessageState records a message item from response.output_item.added.
+// Item phase is fixed at creation in the Responses API, so an added event
+// establishes phaseKnown = true to preserve real-time streaming for models
+// that omit phase.
+func (p *ConvertCliToOpenAIParams) startMessageState(eventResult, itemResult ojson.Result, modelName string) [][]byte {
+	itemID, outputIdx, hasOutputIdx := messageEventKeys(eventResult, itemResult)
+	isCommentary := isCodexCommentaryPhase(itemResult)
+	if itemID == "" && !hasOutputIdx {
+		var outChunks [][]byte
+		if p.unkeyedMessageState != nil && !p.unkeyedMessageState.fromAdded && !p.unkeyedMessageState.hasTextDelta && !p.unkeyedMessageState.contentStarted && len(p.unkeyedMessageState.pendingAnnotations) > 0 {
+			p.HasMessageTextDelta = false
+			p.unkeyedMessageState.fromAdded = true
+			p.unkeyedMessageState.phaseKnown = true
+			p.unkeyedMessageState.isCommentary = isCommentary
+			if isCommentary {
+				p.unkeyedMessageState.pendingAnnotations = nil
+			}
+			return outChunks
+		}
+		if p.unkeyedMessageState != nil && p.activeContentMessage == p.unkeyedMessageState {
+			p.activeContentMessage = nil
+			outChunks = p.drainQueuedContentMessages(eventResult, modelName)
+		}
+		p.HasMessageTextDelta = false
+		p.unkeyedMessageState = &messageStreamState{
+			seq:          p.allocMessageSeq(),
+			fromAdded:    true,
+			phaseKnown:   true,
+			isCommentary: isCommentary,
+		}
+		return outChunks
+	}
+	var outChunks [][]byte
+	if existing := p.findMessageState(itemID, outputIdx, hasOutputIdx); existing != nil {
+		if !existing.fromAdded {
+			existing.fromAdded = true
+			existing.phaseKnown = true
+			existing.isCommentary = isCommentary
+			if itemID != "" && existing.itemID == "" {
+				existing.itemID = strings.Clone(itemID)
+			}
+			if hasOutputIdx && !existing.hasOutputIdx {
+				existing.outputIdx = outputIdx
+				existing.hasOutputIdx = true
+			}
+			p.registerMessageState(existing)
+			if existing.isCommentary {
+				existing.pendingAnnotations = nil
+				if text := existing.pendingText.String(); text != "" {
+					existing.pendingText.Reset()
+					doc := newOpenAIStreamChunkDoc(p, eventResult, modelName)
+					_ = doc.Set("choices.0.delta.role", "assistant")
+					_ = doc.Set("choices.0.delta.reasoning_content", p.prefixCommentaryReasoningDelta(existing.seq, text))
+					return [][]byte{doc.Bytes()}
+				}
+				return [][]byte{}
+			}
+			if existing.pendingText.Len() > 0 {
+				if p.activeContentMessage == nil || p.activeContentMessage == existing {
+					p.activeContentMessage = existing
+					if chunk := p.emitVisibleMessagePending(existing, eventResult, modelName); chunk != nil {
+						return [][]byte{chunk}
+					}
+				} else {
+					p.enqueueContentMessage(existing)
+				}
+			}
+			return [][]byte{}
+		}
+		p.unlinkMessageState(existing)
+		if p.activeContentMessage == existing {
+			p.activeContentMessage = nil
+			outChunks = p.drainQueuedContentMessages(eventResult, modelName)
+		}
+	}
+	if p.unkeyedMessageState != nil && len(p.openMessageStates) == 0 && !p.unkeyedMessageState.fromAdded && !p.unkeyedMessageState.hasTextDelta && !p.unkeyedMessageState.contentStarted && len(p.unkeyedMessageState.pendingAnnotations) > 0 {
+		adopted := p.adoptUnkeyedMessageState(itemID, outputIdx, hasOutputIdx)
+		adopted.fromAdded = true
+		adopted.phaseKnown = true
+		adopted.isCommentary = isCommentary
+		if isCommentary {
+			adopted.pendingAnnotations = nil
+		}
+		return outChunks
+	}
+	state := &messageStreamState{
+		seq:          p.allocMessageSeq(),
+		itemID:       strings.Clone(itemID),
+		outputIdx:    outputIdx,
+		hasOutputIdx: hasOutputIdx,
+		fromAdded:    true,
+		phaseKnown:   true,
+		isCommentary: isCommentary,
+	}
+	p.registerMessageState(state)
+	return outChunks
+}
+
+func (p *ConvertCliToOpenAIParams) resolveOrCreateMessageDeltaState(eventResult ojson.Result, markDelta bool) *messageStreamState {
+	itemID, outputIdx, hasOutputIdx := messageEventKeys(eventResult, ojson.Result{})
+	if itemID == "" && !hasOutputIdx {
+		if len(p.openMessageStates) == 1 {
+			for state := range p.openMessageStates {
+				if markDelta {
+					state.hasTextDelta = true
+				}
+				return state
+			}
+		}
+		if p.unkeyedMessageState != nil {
+			if !p.unkeyedMessageState.fromAdded && !p.unkeyedMessageState.phaseKnown {
+				p.unkeyedMessageState.phaseKnown = true
+			}
+			if markDelta {
+				p.unkeyedMessageState.hasTextDelta = true
+			}
+			return p.unkeyedMessageState
+		}
+		if len(p.openMessageStates) == 0 {
+			state := &messageStreamState{
+				seq:          p.allocMessageSeq(),
+				phaseKnown:   true,
+				hasTextDelta: markDelta,
+			}
+			p.unkeyedMessageState = state
+			return state
+		}
+		if markDelta {
+			p.HasMessageTextDelta = true
+		}
+		return nil
+	}
+	state := p.findMessageState(itemID, outputIdx, hasOutputIdx)
+	if state == nil {
+		state = p.adoptUnkeyedMessageState(itemID, outputIdx, hasOutputIdx)
+	}
+	if state == nil {
+		state = &messageStreamState{
+			seq:          p.allocMessageSeq(),
+			itemID:       strings.Clone(itemID),
+			outputIdx:    outputIdx,
+			hasOutputIdx: hasOutputIdx,
+		}
+	} else {
+		if itemID != "" && state.itemID == "" {
+			state.itemID = strings.Clone(itemID)
+		}
+		if hasOutputIdx && !state.hasOutputIdx {
+			state.outputIdx = outputIdx
+			state.hasOutputIdx = true
+		}
+	}
+	if markDelta {
+		state.hasTextDelta = true
+	}
+	p.registerMessageState(state)
+	return state
+}
+
+func (p *ConvertCliToOpenAIParams) resolveOrCreateMessageAnnotationState(eventResult ojson.Result) *messageStreamState {
+	itemID, outputIdx, hasOutputIdx := messageEventKeys(eventResult, ojson.Result{})
+	if itemID == "" && !hasOutputIdx {
+		if len(p.openMessageStates) == 1 {
+			for state := range p.openMessageStates {
+				return state
+			}
+		}
+		if p.unkeyedMessageState != nil {
+			return p.unkeyedMessageState
+		}
+		if len(p.openMessageStates) == 0 && p.emittedVisibleMessage {
+			// Hold an unkeyed annotation arriving between visible messages until
+			// the next message emits its text (and inter-message separator).
+			p.unkeyedMessageState = &messageStreamState{
+				seq: p.allocMessageSeq(),
+			}
+			return p.unkeyedMessageState
+		}
+		return nil
+	}
+	state := p.findMessageState(itemID, outputIdx, hasOutputIdx)
+	if state == nil {
+		state = p.adoptUnkeyedMessageState(itemID, outputIdx, hasOutputIdx)
+	}
+	if state == nil {
+		state = &messageStreamState{
+			seq:          p.allocMessageSeq(),
+			itemID:       strings.Clone(itemID),
+			outputIdx:    outputIdx,
+			hasOutputIdx: hasOutputIdx,
+		}
+		p.registerMessageState(state)
+	}
+	return state
+}
+
+func (p *ConvertCliToOpenAIParams) consumeMessageDoneState(eventResult, itemResult ojson.Result) (state *messageStreamState, hadDelta bool, isCommentary bool) {
+	donePhase := itemResult.Get("phase").String()
+	isCommentary = isCodexCommentaryPhase(itemResult)
+	itemID, outputIdx, hasOutputIdx := messageEventKeys(eventResult, itemResult)
+	if itemID == "" && !hasOutputIdx {
+		if len(p.openMessageStates) == 1 {
+			for openState := range p.openMessageStates {
+				state = openState
+				p.unlinkMessageState(state)
+				break
+			}
+		} else if p.unkeyedMessageState != nil {
+			state = p.unkeyedMessageState
+			p.unkeyedMessageState = nil
+		}
+	} else {
+		state = p.findMessageState(itemID, outputIdx, hasOutputIdx)
+		if state != nil {
+			p.unlinkMessageState(state)
+		} else if p.unkeyedMessageState != nil && len(p.openMessageStates) == 0 &&
+			(!p.unkeyedMessageState.fromAdded || donePhase == "" || p.unkeyedMessageState.isCommentary == isCommentary) {
+			state = p.unkeyedMessageState
+			p.unkeyedMessageState = nil
+		}
+	}
+	if state == nil {
+		state = &messageStreamState{
+			seq:          p.allocMessageSeq(),
+			itemID:       strings.Clone(itemID),
+			outputIdx:    outputIdx,
+			hasOutputIdx: hasOutputIdx,
+		}
+		if p.HasMessageTextDelta {
+			hadDelta = true
+			p.HasMessageTextDelta = false
+		}
+	} else {
+		hadDelta = state.hasTextDelta
+		if !hadDelta && p.HasMessageTextDelta {
+			hadDelta = true
+			p.HasMessageTextDelta = false
+		}
+		isCommentary = isCommentary || state.isCommentary
+	}
+	state.done = true
+	state.phaseKnown = true
+	state.isCommentary = isCommentary
+	return state, hadDelta, isCommentary
+}
+
+func registerToolCallState(p *ConvertCliToOpenAIParams, eventResult, itemResult ojson.Result, state *toolCallStreamState) {
 	if p.toolCallStates == nil {
 		p.toolCallStates = make(map[string]*toolCallStreamState)
 	}
 	if itemID := eventResult.Get("item_id").String(); itemID != "" {
-		p.toolCallStates["item:"+itemID] = state
+		p.toolCallStates[strings.Clone("item:"+itemID)] = state
 	}
 	if itemID := itemResult.Get("id").String(); itemID != "" {
-		p.toolCallStates["item:"+itemID] = state
+		p.toolCallStates[strings.Clone("item:"+itemID)] = state
 	}
 	if outputIndex := eventResult.Get("output_index"); outputIndex.Exists() {
-		p.toolCallStates["output:"+outputIndex.Raw] = state
+		p.toolCallStates[strings.Clone("output:"+outputIndex.Raw)] = state
 	}
 	p.currentToolCall = state
 }
 
-func findToolCallState(p *ConvertCliToOpenAIParams, eventResult, itemResult gjson.Result) *toolCallStreamState {
+func findToolCallState(p *ConvertCliToOpenAIParams, eventResult, itemResult ojson.Result) *toolCallStreamState {
 	if itemID := eventResult.Get("item_id").String(); itemID != "" {
 		if state := p.toolCallStates["item:"+itemID]; state != nil {
 			return state
@@ -800,7 +1613,7 @@ func isCodexToolCallType(itemType string) bool {
 	return itemType == "function_call" || itemType == "custom_tool_call"
 }
 
-func codexToolCallArguments(itemResult gjson.Result) string {
+func codexToolCallArguments(itemResult ojson.Result) string {
 	if itemResult.Get("type").String() == "custom_tool_call" {
 		return itemResult.Get("input").String()
 	}
@@ -843,21 +1656,21 @@ func mimeTypeFromCodexOutputFormat(outputFormat string) string {
 }
 
 // codexResponseServiceTier returns only an actual nonempty upstream tier.
-func codexResponseServiceTier(response gjson.Result) string {
+func codexResponseServiceTier(response ojson.Result) string {
 	tier := response.Get("service_tier")
-	if tier.Type != gjson.String || strings.TrimSpace(tier.Str) == "" {
+	if tier.Type != ojson.String || strings.TrimSpace(tier.Str) == "" {
 		return ""
 	}
 	return strings.TrimSpace(tier.Str)
 }
 
-// setCodexCacheWriteTokens preserves the upstream integer without float conversion.
-func setCodexCacheWriteTokens(template []byte, usage gjson.Result) []byte {
+// setCodexCacheWriteTokensDoc preserves the upstream integer without float conversion.
+func setCodexCacheWriteTokensDoc(doc *ojson.Doc, usage ojson.Result) {
 	value := usage.Get("input_tokens_details.cache_write_tokens")
-	if !value.Exists() || value.Type == gjson.Null {
-		return template
+	if !value.Exists() || value.Type == ojson.Null {
+		return
 	}
-	valid := value.Type == gjson.Number && value.Raw != ""
+	valid := value.Type == ojson.Number && value.Raw != ""
 	for _, digit := range value.Raw {
 		if digit < '0' || digit > '9' {
 			valid = false
@@ -866,26 +1679,25 @@ func setCodexCacheWriteTokens(template []byte, usage gjson.Result) []byte {
 	}
 	if !valid {
 		log.WithField("field", "usage.input_tokens_details.cache_write_tokens").Warn("Ignoring invalid Codex cache write token count")
-		return template
+		return
 	}
-	template, _ = sjson.SetRawBytes(template, "usage.prompt_tokens_details.cache_write_tokens", []byte(value.Raw))
-	template, _ = sjson.SetRawBytes(template, "usage.prompt_tokens_details.cached_creation_tokens", []byte(value.Raw))
-	return template
+	_ = doc.SetRawBytes("usage.prompt_tokens_details.cache_write_tokens", []byte(value.Raw))
+	_ = doc.SetRawBytes("usage.prompt_tokens_details.cached_creation_tokens", []byte(value.Raw))
 }
 
 // isOriginalCustomPatch never promotes an ordinary same-name function to custom.
-func isOriginalCustomPatch(original []byte, item gjson.Result) bool {
+func isOriginalCustomPatch(original []byte, item ojson.Result) bool {
 	if item.Get("type").String() != "custom_tool_call" {
 		return false
 	}
 	name := util.QualifyResponsesNamespaceToolName(item.Get("namespace").String(), item.Get("name").String())
 	// Chat Completions prefers ordinary functions for ambiguous names, regardless of order.
-	for _, tool := range gjson.GetBytes(original, "tools").Array() {
+	for _, tool := range ojson.GetBytesNoCopy(original, "tools").Array() {
 		if tool.Get("type").String() == "function" && tool.Get("function.name").String() == name {
 			return false
 		}
 	}
-	winner, ok := util.CollectResponsesToolWinners(gjson.ParseBytes(original))[name]
+	winner, ok := collectChatToolWinners(original)[name]
 	return ok && applypatch.IsCustomTool(winner.Tool)
 }
 

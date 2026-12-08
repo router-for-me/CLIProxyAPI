@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,13 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -46,12 +47,12 @@ func codexTestAuth(baseURL string) *cliproxyauth.Auth {
 
 func codexTestRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	return cliproxyexecutor.Request{
-		Model:   "gpt-5.6-terra",
-		Payload: []byte(`{"model":"gpt-5.6-terra","input":"hello"}`),
-	}, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FromString("openai-response"),
-		Stream:       true,
-	}
+			Model:   "gpt-5.6-terra",
+			Payload: []byte(`{"model":"gpt-5.6-terra","input":"hello"}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FromString("openai-response"),
+			Stream:       true,
+		}
 }
 
 // codexSSEServer streams the supplied event payloads as an HTTP 200 SSE response.
@@ -92,11 +93,11 @@ func codexWebsocketServer(t *testing.T, frames ...string) *httptest.Server {
 
 func codexWebsocketRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	return cliproxyexecutor.Request{
-		Model:   "gpt-5.6-terra",
-		Payload: []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"hello"}]}`),
-	}, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FromString("openai-response"),
-	}
+			Model:   "gpt-5.6-terra",
+			Payload: []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"hello"}]}`),
+		}, cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FromString("openai-response"),
+		}
 }
 
 // drainChunks collects every payload and the first error from a stream result.
@@ -922,7 +923,7 @@ func TestIsCodexBootstrapBufferableEvent(t *testing.T) {
 		`   `,
 	}
 	for _, payload := range hold {
-		eventType := gjson.GetBytes([]byte(payload), "type").String()
+		eventType := ojson.GetBytes([]byte(payload), "type").String()
 		if !isCodexBootstrapBufferableEvent(eventType, []byte(payload)) {
 			t.Errorf("must stay bufferable: %s", payload)
 		}
@@ -958,7 +959,7 @@ func TestIsCodexBootstrapBufferableEvent(t *testing.T) {
 		`{"type":"response.some_future_event_we_have_never_seen"}`,
 	}
 	for _, payload := range release {
-		eventType := gjson.GetBytes([]byte(payload), "type").String()
+		eventType := ojson.GetBytes([]byte(payload), "type").String()
 		if isCodexBootstrapBufferableEvent(eventType, []byte(payload)) {
 			t.Errorf("must release the stream: %s", payload)
 		}
@@ -1789,9 +1790,9 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_StatusBearingErrorAfterTimeo
 }
 
 // The downstream handler closes the client connection as soon as the executor publishes an
-// upstream disconnect, which cancels the request context. A usage-limit error must reach the
-// conductor before that happens, otherwise the cancellation drops the error and the credential
-// cooldown it carries (issue 6503).
+// upstream disconnect, which cancels the request context. When an upstream error arrives after
+// the stream has already emitted payload chunks, the error chunk must still reach the conductor
+// before the disconnect notification fires (issue 6503).
 func TestCodexWebsocketsExecutor_UnbufferedUpstreamErrorIsDeliveredBeforeDisconnectNotify(t *testing.T) {
 	frames := map[string]string{
 		"error frame":     `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":600}}`,
@@ -1799,7 +1800,7 @@ func TestCodexWebsocketsExecutor_UnbufferedUpstreamErrorIsDeliveredBeforeDisconn
 	}
 	for name, frame := range frames {
 		t.Run(name, func(t *testing.T) {
-			server := codexWebsocketServerHoldingConnection(t, frame)
+			server := codexWebsocketServerHoldingConnection(t, codexCreatedEvent, codexOutputDeltaEvent, frame)
 			defer server.Close()
 
 			exec := NewCodexWebsocketsExecutor(codexBufferingConfig(false))
@@ -1852,4 +1853,369 @@ func TestCodexWebsocketsExecutor_UnbufferedUpstreamErrorIsDeliveredBeforeDisconn
 			}
 		})
 	}
+}
+
+// When an upstream usage-limit error arrives before any downstream payload chunk is emitted
+// (or after buffered handshake events while bootstrap buffering is enabled), the executor must
+// not signal UpstreamDisconnectChan so the conductor can fail over to another credential on the
+// same downstream WebSocket connection (issue 7051).
+func TestCodexWebsocketsExecutor_PreOutputUpstreamErrorDoesNotNotifyDisconnect(t *testing.T) {
+	frames := map[string]string{
+		"error frame":     `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":600}}`,
+		"response.failed": `{"type":"response.failed","response":{"error":{"type":"usage_limit_reached","status_code":429,"message":"The usage limit has been reached","resets_in_seconds":600}}}`,
+	}
+	cases := []struct {
+		label     string
+		buffering bool
+		preamble  []string
+	}{
+		{label: "immediate/buffering=false", buffering: false},
+		{label: "immediate/buffering=true", buffering: true},
+		{label: "after_handshake/buffering=true", buffering: true, preamble: []string{codexCreatedEvent, codexInProgressEvent}},
+	}
+	for name, frame := range frames {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/%s", name, tc.label), func(t *testing.T) {
+				seq := append(append([]string(nil), tc.preamble...), frame)
+				server := codexWebsocketServerHoldingConnection(t, seq...)
+				defer server.Close()
+
+				exec := NewCodexWebsocketsExecutor(codexBufferingConfig(tc.buffering))
+				exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+
+				const sessionID = "issue-7051-session"
+				disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+				if disconnectCh == nil {
+					t.Fatal("expected a disconnect channel")
+				}
+
+				req, opts := codexWebsocketRequest()
+				opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
+				result, err := exec.ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
+
+				streamErr := err
+				if result != nil {
+					for chunk := range result.Chunks {
+						if chunk.Err != nil {
+							streamErr = chunk.Err
+						}
+					}
+				}
+				if streamErr == nil {
+					t.Fatal("expected upstream usage-limit error")
+				}
+				if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+					t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
+				}
+				select {
+				case disconnectErr := <-disconnectCh:
+					t.Fatalf("pre-output upstream error must not notify downstream disconnect, got %v", disconnectErr)
+				default:
+				}
+			})
+		}
+	}
+}
+
+func TestCodexBillingQuotaBootstrapFailoverAndTimeout(t *testing.T) {
+	const billingErrorFrame = `{"type":"error","sequence_number":2,"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Your credit balance is too low to access the API.","param":null}}`
+	const billingFailedFrame = `{"type":"response.failed","sequence_number":2,"response":{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Your credit balance is too low to access the API.","param":null}}}`
+
+	t.Run("sse_billing_error_directly_after_timeout_delivers_in_stream", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+		clock := withMockClock(t, t0)
+
+		bootstrapStarted := make(chan struct{})
+		var once sync.Once
+		cleanup := setCodexBootstrapNowForTest(func() time.Time {
+			now := clock.now()
+			once.Do(func() {
+				close(bootstrapStarted)
+			})
+			return now
+		})
+		t.Cleanup(cleanup)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-bootstrapStarted
+			clock.advance(11 * time.Second)
+			// Send the billing error as the first frame after timeout so the billing branch itself
+			// must evaluate timeoutReached rather than relying on an earlier frame releasing the stream.
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", billingErrorFrame)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		exec := NewCodexExecutor(codexBufferingConfigWithTimeout(true, "10s"))
+		req, opts := codexTestRequest()
+		result, err := exec.ExecuteStream(context.Background(), codexTestAuth(srv.URL), req, opts)
+		if err != nil {
+			t.Fatalf("expected timed-out bootstrap billing error to be delivered in-stream, got direct err=%v", err)
+		}
+		_, streamErr := drainChunks(result)
+		if streamErr == nil {
+			t.Fatal("expected in-stream billing error after timeout")
+		}
+		if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+			t.Fatalf("status code = %d, want 429", got)
+		}
+		var scoped interface{ IsCredentialScoped() bool }
+		if !errors.As(streamErr, &scoped) || !scoped.IsCredentialScoped() {
+			t.Fatalf("in-stream billing error must remain credential-scoped: %v", streamErr)
+		}
+	})
+
+	t.Run("ws_billing_error_directly_after_timeout_delivers_in_stream", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+		clock := withMockClock(t, t0)
+
+		bootstrapStarted := make(chan struct{})
+		var once sync.Once
+		cleanup := setCodexBootstrapNowForTest(func() time.Time {
+			now := clock.now()
+			once.Do(func() {
+				close(bootstrapStarted)
+			})
+			return now
+		})
+		t.Cleanup(cleanup)
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+			if errUpgrade != nil {
+				return
+			}
+			defer func() {
+				if errClose := conn.Close(); errClose != nil {
+					t.Errorf("close websocket: %v", errClose)
+				}
+			}()
+			if _, _, errRead := conn.ReadMessage(); errRead != nil {
+				return
+			}
+			<-bootstrapStarted
+			clock.advance(11 * time.Second)
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(billingErrorFrame))
+		}))
+		defer srv.Close()
+
+		exec := NewCodexWebsocketsExecutor(codexBufferingConfigWithTimeout(true, "10s"))
+		req, opts := codexWebsocketRequest()
+		result, err := exec.ExecuteStream(context.Background(), codexTestAuth(srv.URL), req, opts)
+		if err != nil {
+			t.Fatalf("expected timed-out bootstrap billing error to be delivered in-stream, got direct err=%v", err)
+		}
+		_, streamErr := drainChunks(result)
+		if streamErr == nil {
+			t.Fatal("expected in-stream billing error after timeout")
+		}
+		if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+			t.Fatalf("status code = %d, want 429", got)
+		}
+		var scoped interface{ IsCredentialScoped() bool }
+		if !errors.As(streamErr, &scoped) || !scoped.IsCredentialScoped() {
+			t.Fatalf("in-stream billing error must remain credential-scoped: %v", streamErr)
+		}
+	})
+
+	for name, frame := range map[string]string{
+		"ws_error_no_status": billingErrorFrame,
+		"ws_response_failed": billingFailedFrame,
+	} {
+		t.Run(name+"_does_not_notify_disconnect", func(t *testing.T) {
+			server := codexWebsocketServerHoldingConnection(t, codexCreatedEvent, codexInProgressEvent, frame)
+			defer server.Close()
+
+			exec := NewCodexWebsocketsExecutor(codexBufferingConfig(true))
+			exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+
+			const sessionID = "issue-8527-ws-session"
+			disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+			req, opts := codexWebsocketRequest()
+			opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
+			result, err := exec.ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
+			if err == nil {
+				t.Fatalf("expected direct failover error from ExecuteStream, got result=%v", result)
+			}
+			if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+				t.Fatalf("status code = %d, want 429", got)
+			}
+			var scoped interface{ IsCredentialScoped() bool }
+			if !errors.As(err, &scoped) || !scoped.IsCredentialScoped() {
+				t.Fatalf("expected credential-scoped error, got %T %v", err, err)
+			}
+			select {
+			case disconnectErr := <-disconnectCh:
+				t.Fatalf("pre-output billing quota error must not notify downstream disconnect, got %v", disconnectErr)
+			default:
+			}
+		})
+	}
+}
+
+func TestCodexSubscriptionSharingUsageLimitBootstrapFailover(t *testing.T) {
+	const sharingErrorFrame = `{"type":"error","error":{"message":"The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.","type":"invalid_request_error","param":null,"code":"subscription_sharing_usage_limit_exceeded"},"sequence_number":3}`
+
+	t.Run("sse_before_output_fails_over_as_credential_scoped_429", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n", codexCreatedEvent, codexInProgressEvent, sharingErrorFrame)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		cfg := codexBufferingConfig(true)
+		cfg.Codex.ModelLevelCooling = true
+		exec := NewCodexExecutor(cfg)
+		req, opts := codexTestRequest()
+		result, err := exec.ExecuteStream(context.Background(), codexTestAuth(srv.URL), req, opts)
+		if err == nil {
+			t.Fatalf("expected direct failover error from ExecuteStream, got result=%v", result)
+		}
+		if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+			t.Fatalf("status code = %d, want 429", got)
+		}
+		var scoped interface{ IsCredentialScoped() bool }
+		if !errors.As(err, &scoped) || !scoped.IsCredentialScoped() {
+			t.Fatalf("expected credential-scoped error even with modelLevelCooling=true, got %T %v", err, err)
+		}
+	})
+
+	t.Run("ws_before_output_fails_over_without_disconnect_notify", func(t *testing.T) {
+		server := codexWebsocketServerHoldingConnection(t, codexCreatedEvent, codexInProgressEvent, sharingErrorFrame)
+		defer server.Close()
+
+		cfg := codexBufferingConfig(true)
+		cfg.Codex.ModelLevelCooling = true
+		exec := NewCodexWebsocketsExecutor(cfg)
+		exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+
+		const sessionID = "issue-8929-ws-session"
+		disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+		req, opts := codexWebsocketRequest()
+		opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
+		result, err := exec.ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
+		if err == nil {
+			t.Fatalf("expected direct failover error from ExecuteStream, got result=%v", result)
+		}
+		if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+			t.Fatalf("status code = %d, want 429", got)
+		}
+		var scoped interface{ IsCredentialScoped() bool }
+		if !errors.As(err, &scoped) || !scoped.IsCredentialScoped() {
+			t.Fatalf("expected credential-scoped error even with modelLevelCooling=true, got %T %v", err, err)
+		}
+		select {
+		case disconnectErr := <-disconnectCh:
+			t.Fatalf("pre-output subscription sharing usage limit error must not notify downstream disconnect, got %v", disconnectErr)
+		default:
+		}
+	})
+
+	t.Run("ws_timeout_after_buffered_preamble_delivers_error_before_disconnect_notify", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		clock := withMockClock(t, t0)
+
+		// Advance the clock right after the first buffered frame (response.created)
+		// is processed so the subsequent sharingErrorFrame arrives after timeout.
+		frameChecks := make(chan struct{}, 4)
+		cleanup := setCodexBootstrapNowForTest(func() time.Time {
+			select {
+			case frameChecks <- struct{}{}:
+			default:
+			}
+			return clock.now()
+		})
+		t.Cleanup(cleanup)
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+			if errUpgrade != nil {
+				return
+			}
+			defer func() {
+				if errClose := conn.Close(); errClose != nil {
+					t.Errorf("close websocket: %v", errClose)
+				}
+			}()
+			if _, _, errRead := conn.ReadMessage(); errRead != nil {
+				return
+			}
+			// Wait for bootstrapStart, send response.created, wait for its frame check, then expire timeout.
+			<-frameChecks
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(codexCreatedEvent))
+			<-frameChecks
+			clock.advance(11 * time.Second)
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(sharingErrorFrame))
+			// Hold the connection open until the client closes it so the test
+			// observes executor disconnect notification rather than server-induced EOF.
+			_, _, _ = conn.ReadMessage()
+		}))
+		defer srv.Close()
+
+		cfg := codexBufferingConfigWithTimeout(true, "10s")
+		cfg.Codex.ModelLevelCooling = true
+		exec := NewCodexWebsocketsExecutor(cfg)
+		exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+
+		const sessionID = "issue-8929-ws-timeout-session"
+		disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		canceled := make(chan struct{})
+		go func() {
+			<-disconnectCh
+			cancel()
+			close(canceled)
+		}()
+
+		req, opts := codexWebsocketRequest()
+		opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
+		result, err := exec.ExecuteStream(ctx, codexTestAuth(srv.URL), req, opts)
+		if err != nil {
+			t.Fatalf("expected timed-out bootstrap error to be delivered in-stream, got direct err=%v", err)
+		}
+
+		select {
+		case <-canceled:
+			t.Fatal("disconnect notification fired and canceled ctx before buffered error was delivered")
+		default:
+		}
+
+		payloads, streamErr := drainChunks(result)
+		if !strings.Contains(string(payloads), "response.created") {
+			t.Fatalf("expected buffered response.created payload before error, got %q", payloads)
+		}
+		if streamErr == nil {
+			t.Fatal("expected in-stream subscription sharing error after timeout")
+		}
+		if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+			t.Fatalf("status code = %d, want 429", got)
+		}
+		var scoped interface{ IsCredentialScoped() bool }
+		if !errors.As(streamErr, &scoped) || !scoped.IsCredentialScoped() {
+			t.Fatalf("expected credential-scoped error, got %T %v", streamErr, streamErr)
+		}
+		var retry interface{ RetryAfter() *time.Duration }
+		if errors.As(streamErr, &retry) && retry.RetryAfter() != nil {
+			t.Fatalf("expected nil RetryAfter for error without reset hint, got %v", *retry.RetryAfter())
+		}
+		select {
+		case <-canceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("downstream disconnect was never signalled after the error was delivered")
+		}
+	})
 }

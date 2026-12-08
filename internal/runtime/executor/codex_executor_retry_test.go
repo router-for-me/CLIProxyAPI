@@ -1,13 +1,14 @@
 package executor
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestCodexQuotaErrorCredentialScope(t *testing.T) {
@@ -355,6 +356,233 @@ func assertCodexErrorCode(t *testing.T, raw string, wantType string, wantCode st
 	if payload.Error.Code != wantCode {
 		t.Fatalf("error.code = %q, want %q; body=%s", payload.Error.Code, wantCode, raw)
 	}
+}
+
+func TestCodexBillingQuotaErrorClassificationAndCredentialScope(t *testing.T) {
+	const billingErrObj = `{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Your credit balance is too low to access the API.","param":null}`
+	const codeOnlyErrObj = `{"type":"billing_error","code":"credit_balance_exhausted","message":"Credit balance exhausted."}`
+	const quotaCodeObj = `{"code":"insufficient_quota","message":"You exceeded your current quota."}`
+
+	for _, modelLevelCooling := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			path string
+			body string
+		}{
+			{name: "http_429_insufficient_quota", path: "http", body: `{"error":` + billingErrObj + `}`},
+			{name: "http_200_terminal_error", path: "terminal", body: `{"type":"error","sequence_number":2,"error":` + billingErrObj + `}`},
+			{name: "http_200_terminal_code_only", path: "terminal", body: `{"type":"error","sequence_number":2,"error":` + codeOnlyErrObj + `}`},
+			{name: "http_200_terminal_quota_code", path: "terminal", body: `{"type":"error","sequence_number":2,"error":` + quotaCodeObj + `}`},
+			{name: "http_200_response_failed", path: "terminal", body: `{"type":"response.failed","sequence_number":2,"response":{"error":` + billingErrObj + `}}`},
+			{name: "websocket_status_429_error", path: "websocket", body: `{"type":"error","status":429,"error":` + billingErrObj + `}`},
+			{name: "websocket_status_402_error", path: "websocket", body: `{"type":"error","status":402,"error":` + billingErrObj + `}`},
+			{name: "websocket_body_error", path: "websocket", body: `{"type":"error","status":429,"body":{"error":` + billingErrObj + `}}`},
+		} {
+			t.Run(tc.name+"/model_level_cooling="+strconv.FormatBool(modelLevelCooling), func(t *testing.T) {
+				var err error
+				switch tc.path {
+				case "http":
+					err = newCodexStatusErrWithCooling(http.StatusTooManyRequests, []byte(tc.body), modelLevelCooling)
+				case "terminal":
+					terminalErr, _, ok := codexTerminalFailureErrWithCooling([]byte(tc.body), modelLevelCooling)
+					if !ok {
+						t.Fatal("terminal billing quota error was not recognized")
+					}
+					err = terminalErr
+				case "websocket":
+					var ok bool
+					err, ok = parseCodexWebsocketErrorWithCooling([]byte(tc.body), modelLevelCooling)
+					if !ok {
+						t.Fatal("websocket billing quota error was not recognized")
+					}
+				}
+				var status interface{ StatusCode() int }
+				if !errors.As(err, &status) || status.StatusCode() != http.StatusTooManyRequests {
+					t.Fatalf("status code = %v, want 429; err=%v", err, err)
+				}
+				var scoped interface{ IsCredentialScoped() bool }
+				if !errors.As(err, &scoped) || !scoped.IsCredentialScoped() {
+					t.Fatalf("billing quota error must always be credential scoped (modelLevelCooling=%t); err=%T %v", modelLevelCooling, err, err)
+				}
+				var transient interface{ IsTransientRateLimit() bool }
+				if errors.As(err, &transient) && transient.IsTransientRateLimit() {
+					t.Fatalf("billing quota error must not be classified as transient rate limit: %v", err)
+				}
+			})
+		}
+	}
+
+	negative := []string{
+		`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached"}}`,
+		`{"error":{"type":"invalid_request_error","code":"invalid_value","message":"Your credit balance is too low to access the API."}}`,
+		`{"error":{"type":"authentication_error","code":"invalid_api_key","message":"Incorrect API key"}}`,
+		`{"error":{"type":"usage_limit_reached","message":"You have hit your usage limit"}}`,
+	}
+	for _, body := range negative {
+		if isCodexBillingQuotaError([]byte(body)) {
+			t.Fatalf("isCodexBillingQuotaError unexpectedly matched %s", body)
+		}
+	}
+}
+
+func TestCodexSubscriptionSharingUsageLimitErrorClassificationAndCredentialScope(t *testing.T) {
+	const (
+		prodErrObj   = `{"message":"The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.","type":"invalid_request_error","param":null,"code":"subscription_sharing_usage_limit_exceeded"}`
+		resetErrObj  = `{"message":"The ChatGPT user has reached their Subscription Sharing usage limit.","type":"invalid_request_error","param":null,"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":3600}`
+		prodSSEEvent = `{"type":"error","error":` + prodErrObj + `,"sequence_number":3}`
+	)
+
+	for _, modelLevelCooling := range []bool{false, true} {
+		for _, tc := range []struct {
+			name           string
+			path           string
+			statusCode     int
+			body           string
+			wantRetryAfter time.Duration
+		}{
+			{name: "http_400_exact_error", path: "http", statusCode: http.StatusBadRequest, body: `{"error":` + prodErrObj + `}`},
+			{name: "http_429_with_reset", path: "http", statusCode: http.StatusTooManyRequests, body: `{"error":` + resetErrObj + `}`, wantRetryAfter: time.Hour},
+			{name: "http_top_level_with_reset", path: "http", statusCode: http.StatusBadRequest, body: resetErrObj, wantRetryAfter: time.Hour},
+			{name: "sse_error_exact_production", path: "terminal", body: prodSSEEvent},
+			{name: "sse_error_with_reset", path: "terminal", body: `{"type":"error","error":` + resetErrObj + `,"sequence_number":3}`, wantRetryAfter: time.Hour},
+			{name: "sse_top_level_error_with_reset", path: "terminal", body: `{"type":"error","code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":3600}`, wantRetryAfter: time.Hour},
+			{name: "sse_response_failed", path: "terminal", body: `{"type":"response.failed","sequence_number":3,"response":{"error":` + prodErrObj + `}}`},
+			{name: "websocket_status_400_error", path: "websocket", body: `{"type":"error","status":400,"error":` + prodErrObj + `}`},
+			{name: "websocket_status_429_with_reset", path: "websocket", body: `{"type":"error","status":429,"error":` + resetErrObj + `}`, wantRetryAfter: time.Hour},
+			{name: "websocket_top_level_status_400_with_reset", path: "websocket", body: `{"type":"error","status":400,"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":3600}`, wantRetryAfter: time.Hour},
+			{name: "websocket_headers_inferred_status", path: "websocket", body: `{"type":"error","headers":{"retry-after":"120"},"error":` + prodErrObj + `}`, wantRetryAfter: 120 * time.Second},
+			{name: "websocket_body_error_with_reset", path: "websocket", body: `{"type":"error","status":400,"body":{"error":` + resetErrObj + `}}`, wantRetryAfter: time.Hour},
+		} {
+			t.Run(tc.name+"/model_level_cooling="+strconv.FormatBool(modelLevelCooling), func(t *testing.T) {
+				var err error
+				switch tc.path {
+				case "http":
+					err = newCodexStatusErrWithCooling(tc.statusCode, []byte(tc.body), modelLevelCooling)
+				case "terminal":
+					terminalErr, _, ok := codexTerminalFailureErrWithCooling([]byte(tc.body), modelLevelCooling)
+					if !ok {
+						t.Fatal("terminal subscription sharing usage limit error was not recognized")
+					}
+					err = terminalErr
+				case "websocket":
+					var ok bool
+					err, ok = parseCodexWebsocketErrorWithCooling([]byte(tc.body), modelLevelCooling)
+					if !ok {
+						t.Fatal("websocket subscription sharing usage limit error was not recognized")
+					}
+				}
+				var status interface{ StatusCode() int }
+				if !errors.As(err, &status) || status.StatusCode() != http.StatusTooManyRequests {
+					t.Fatalf("status code = %v, want 429; err=%v", err, err)
+				}
+				var scoped interface{ IsCredentialScoped() bool }
+				if !errors.As(err, &scoped) || !scoped.IsCredentialScoped() {
+					t.Fatalf("subscription sharing usage limit must always be credential scoped (modelLevelCooling=%t); err=%T %v", modelLevelCooling, err, err)
+				}
+				var transient interface{ IsTransientRateLimit() bool }
+				if errors.As(err, &transient) && transient.IsTransientRateLimit() {
+					t.Fatalf("subscription sharing usage limit must not be classified as transient rate limit: %v", err)
+				}
+				var retry interface{ RetryAfter() *time.Duration }
+				if tc.wantRetryAfter > 0 {
+					if !errors.As(err, &retry) || retry.RetryAfter() == nil || *retry.RetryAfter() != tc.wantRetryAfter {
+						t.Fatalf("retryAfter = %v, want %v; err=%v", retry, tc.wantRetryAfter, err)
+					}
+				} else if errors.As(err, &retry) && retry.RetryAfter() != nil {
+					t.Fatalf("retryAfter = %v, want nil; err=%v", *retry.RetryAfter(), err)
+				}
+			})
+		}
+	}
+
+	t.Run("terminal_failure_status_maps_to_429", func(t *testing.T) {
+		body := []byte(`{"error":` + prodErrObj + `}`)
+		if got := codexTerminalFailureStatus(body); got != http.StatusTooManyRequests {
+			t.Fatalf("codexTerminalFailureStatus = %d, want 429", got)
+		}
+	})
+
+	t.Run("parse_retry_after_honors_resets_at_and_resets_in_seconds", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		for _, tc := range []struct {
+			name string
+			body string
+			want time.Duration
+		}{
+			{
+				name: "prefers_resets_at",
+				body: `{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","resets_at":1700000300,"resets_in_seconds":1}}`,
+				want: 5 * time.Minute,
+			},
+			{
+				name: "falls_back_to_resets_in_seconds_when_resets_at_past",
+				body: `{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","resets_at":1699999940,"resets_in_seconds":77}}`,
+				want: 77 * time.Second,
+			},
+			{
+				name: "case_insensitive_top_level",
+				body: `{"type":"invalid_request_error","code":" SUBSCRIPTION_SHARING_USAGE_LIMIT_EXCEEDED ","resets_in_seconds":45}`,
+				want: 45 * time.Second,
+			},
+			{
+				name: "ordinary_invalid_request_error_is_ignored",
+				body: `{"error":{"type":"invalid_request_error","code":"invalid_value","resets_in_seconds":45}}`,
+				want: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := parseCodexRetryAfter(http.StatusTooManyRequests, []byte(tc.body), now)
+				if tc.want == 0 {
+					if got != nil {
+						t.Fatalf("parseCodexRetryAfter = %v, want nil", *got)
+					}
+					return
+				}
+				if got == nil || *got != tc.want {
+					t.Fatalf("parseCodexRetryAfter = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("top_level_terminal_and_ws_preserve_resets_at", func(t *testing.T) {
+		futureReset := time.Now().Add(10 * time.Minute).Unix()
+		sseFrame := []byte(`{"type":"error","code":"subscription_sharing_usage_limit_exceeded","resets_at":` + itoa(futureReset) + `,"resets_in_seconds":1}`)
+		terminalErr, _, ok := codexTerminalFailureErrWithCooling(sseFrame, true)
+		if !ok {
+			t.Fatal("expected top-level SSE error to be handled")
+		}
+		if terminalErr.StatusCode() != http.StatusTooManyRequests || !terminalErr.IsCredentialScoped() {
+			t.Fatalf("terminalErr = (status=%d, cred=%v), want (429, true)", terminalErr.StatusCode(), terminalErr.IsCredentialScoped())
+		}
+		if retry := terminalErr.RetryAfter(); retry == nil || *retry < 9*time.Minute || *retry > 11*time.Minute {
+			t.Fatalf("terminalErr.RetryAfter() = %v, want ~10m from resets_at", retry)
+		}
+
+		wsFrame := []byte(`{"type":"error","status":400,"code":"subscription_sharing_usage_limit_exceeded","resets_at":` + itoa(futureReset) + `,"resets_in_seconds":1}`)
+		wsErr, okWS := parseCodexWebsocketErrorWithCooling(wsFrame, true)
+		if !okWS {
+			t.Fatal("expected top-level WS error to be handled")
+		}
+		var retryWS interface{ RetryAfter() *time.Duration }
+		if !errors.As(wsErr, &retryWS) || retryWS.RetryAfter() == nil || *retryWS.RetryAfter() < 9*time.Minute || *retryWS.RetryAfter() > 11*time.Minute {
+			t.Fatalf("wsErr.RetryAfter() = %v, want ~10m from resets_at", wsErr)
+		}
+	})
+
+	t.Run("ordinary_invalid_request_error_stays_400_request_scoped", func(t *testing.T) {
+		body := []byte(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","message":"bad param"},"sequence_number":3}`)
+		terminalErr, _, ok := codexTerminalFailureErrWithCooling(body, false)
+		if !ok {
+			t.Fatal("expected terminal error to be returned")
+		}
+		if got := terminalErr.StatusCode(); got != http.StatusBadRequest {
+			t.Fatalf("status code = %d, want 400", got)
+		}
+		if terminalErr.IsCredentialScoped() {
+			t.Fatal("ordinary invalid_request_error must not be credential scoped")
+		}
+	})
 }
 
 func itoa(v int64) string {

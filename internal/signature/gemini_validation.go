@@ -69,12 +69,12 @@
 package signature
 
 import (
-	"encoding/base64"
 	"fmt"
+	"github.com/MoeForge/moego/base64"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -109,12 +109,21 @@ type GeminiThoughtSignatureEnvelope string
 
 const (
 	GeminiThoughtSignatureEnvelopeUnknown GeminiThoughtSignatureEnvelope = "unknown"
-	// GeminiThoughtSignatureEnvelopeProtobufField2 is the only replay-safe Gemini
+	// GeminiThoughtSignatureEnvelopeProtobufField2 is a replay-safe Gemini
 	// envelope. The repeated field-1 form emitted by Gemini 2.5 is no longer
 	// recognized: those models are out of scope, and their signatures now fall
 	// through to the bypass sentinel like any other unknown envelope.
 	GeminiThoughtSignatureEnvelopeProtobufField2 GeminiThoughtSignatureEnvelope = "protobuf_field_2"
-	GeminiThoughtSignatureEnvelopeASCIIUUID      GeminiThoughtSignatureEnvelope = "ascii_uuid"
+	// GeminiThoughtSignatureEnvelopeBareTink is the envelope emitted by the
+	// Vertex AI serve path (observed on gemini-4-argon and gemini-3.8-flash via
+	// the Vertex channel, 2026-10-26): the Tink primitive output is carried directly
+	// in the thoughtSignature field with no protobuf wrapper. The decoded payload is
+	// byte 0 = 0x01 (TINK prefix-type), bytes 1..4 = big-endian key id, remainder
+	// ciphertext. Only Vertex accepts it; Antigravity and AI Studio reject it, so
+	// non-Vertex callers must treat it as incompatible
+	// (see IsGeminiVertexBareTinkSignature).
+	GeminiThoughtSignatureEnvelopeBareTink  GeminiThoughtSignatureEnvelope = "bare_tink"
+	GeminiThoughtSignatureEnvelopeASCIIUUID GeminiThoughtSignatureEnvelope = "ascii_uuid"
 )
 
 // GeminiThoughtSignatureInfo describes the locally inspectable properties of an
@@ -138,7 +147,7 @@ type geminiFunctionCallRef struct {
 }
 
 type geminiFunctionResponseRef struct {
-	part gjson.Result
+	part ojson.Result
 	path string
 }
 
@@ -241,7 +250,7 @@ func ValidateGeminiThoughtSignatures(inputRawJSON []byte, opts ...GeminiThoughtS
 		partResults := parts.Array()
 		for j := 0; j < len(partResults); j++ {
 			part := partResults[j]
-			hasFunctionCall := part.Get("functionCall").Exists()
+			hasFunctionCall := geminiPartHasFunctionCall(part)
 			isFirstFunctionCall := isModelTurn && hasFunctionCall && !firstFunctionCallSeen
 			if isModelTurn && (hasFunctionCall || !part.Get("thought").Bool()) {
 				firstFunctionCallSeen = hasFunctionCall
@@ -253,7 +262,7 @@ func ValidateGeminiThoughtSignatures(inputRawJSON []byte, opts ...GeminiThoughtS
 
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, i, j)
 			rawSignature = strings.TrimSpace(rawSignature)
-			if part.Get("functionResponse").Exists() && hasSignature {
+			if geminiPartHasFunctionResponse(part) && hasSignature {
 				return fmt.Errorf("%s: functionResponse must not carry thoughtSignature", partPath)
 			}
 			if rawSignature == "" {
@@ -293,7 +302,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 
 	var pending []geminiFunctionCallRef
 	var validationErr error
-	contents.ForEach(func(contentIndex, content gjson.Result) bool {
+	contents.ForEach(func(contentIndex, content ojson.Result) bool {
 		i := int(contentIndex.Int())
 		parts := content.Get("parts")
 		if !parts.IsArray() || parts.Raw == "[]" || !parts.Get("0").Exists() {
@@ -310,10 +319,10 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 
 		var calls []geminiFunctionCallRef
 		var responses []geminiFunctionResponseRef
-		parts.ForEach(func(partIndex, part gjson.Result) bool {
+		parts.ForEach(func(partIndex, part ojson.Result) bool {
 			j := int(partIndex.Int())
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, i, j)
-			if call := part.Get("functionCall"); call.Exists() {
+			if call := geminiPartFunctionCall(part); call.IsObject() {
 				if call.Get("name").String() == "" {
 					validationErr = fmt.Errorf("%s: missing functionCall.name", partPath)
 					return false
@@ -324,7 +333,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 					path: partPath,
 				})
 			}
-			if response := part.Get("functionResponse"); response.Exists() {
+			if response := geminiPartFunctionResponse(part); response.IsObject() {
 				responses = append(responses, geminiFunctionResponseRef{
 					part: part,
 					path: partPath,
@@ -384,18 +393,52 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 			return false
 		}
 
+		if errResponses := validateGeminiFunctionResponses(pending, responses); errResponses != nil {
+			validationErr = errResponses
+			return false
+		}
+
+		pending = nil
+		return true
+	})
+	return validationErr
+}
+
+func geminiResponsesMatchPositionally(pending []geminiFunctionCallRef, responses []geminiFunctionResponseRef) bool {
+	for i, responseRef := range responses {
+		response := geminiPartFunctionResponse(responseRef.part)
+		call := pending[i]
+		responseID := response.Get("id").String()
+		responseName := response.Get("name").String()
+		if responseID == "" || responseID != call.id || responseName == "" || (call.name != "" && responseName != call.name) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateGeminiFunctionResponses(pending []geminiFunctionCallRef, responses []geminiFunctionResponseRef) error {
+	allCallsHaveID := true
+	for _, call := range pending {
+		if call.id == "" {
+			allCallsHaveID = false
+			break
+		}
+	}
+
+	if len(pending) <= 1 || !allCallsHaveID {
 		for responseIndex, responseRef := range responses {
 			partPath := responseRef.path
-			response := responseRef.part.Get("functionResponse")
+			response := geminiPartFunctionResponse(responseRef.part)
 			call := pending[responseIndex]
 			responseID := response.Get("id").String()
 			responseName := response.Get("name").String()
 
 			switch {
 			case call.id != "" && responseID == "":
-				validationErr = fmt.Errorf("%s: missing functionResponse.id for %s", partPath, call.path)
+				return fmt.Errorf("%s: missing functionResponse.id for %s", partPath, call.path)
 			case call.id != "" && responseID != call.id:
-				validationErr = fmt.Errorf(
+				return fmt.Errorf(
 					"%s: functionResponse.id %q does not match functionCall.id %q at %s",
 					partPath,
 					responseID,
@@ -403,9 +446,9 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 					call.path,
 				)
 			case responseName == "":
-				validationErr = fmt.Errorf("%s: missing functionResponse.name", partPath)
+				return fmt.Errorf("%s: missing functionResponse.name", partPath)
 			case call.name != "" && responseName != call.name:
-				validationErr = fmt.Errorf(
+				return fmt.Errorf(
 					"%s: functionResponse.name %q does not match functionCall.name %q at %s",
 					partPath,
 					responseName,
@@ -413,15 +456,82 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 					call.path,
 				)
 			}
-			if validationErr != nil {
-				return false
+		}
+		return nil
+	}
+
+	if geminiResponsesMatchPositionally(pending, responses) {
+		return nil
+	}
+
+	used := make([]bool, len(pending))
+	for responseIndex, responseRef := range responses {
+		partPath := responseRef.path
+		response := geminiPartFunctionResponse(responseRef.part)
+		responseID := response.Get("id").String()
+		responseName := response.Get("name").String()
+
+		fallbackCall := pending[responseIndex]
+		if used[responseIndex] {
+			for idx := range pending {
+				if !used[idx] {
+					fallbackCall = pending[idx]
+					break
+				}
 			}
 		}
 
-		pending = nil
-		return true
-	})
-	return validationErr
+		if responseID == "" {
+			return fmt.Errorf("%s: missing functionResponse.id for %s", partPath, fallbackCall.path)
+		}
+
+		matchedIndex := -1
+		if !used[responseIndex] && pending[responseIndex].id == responseID &&
+			(pending[responseIndex].name == "" || responseName == "" || pending[responseIndex].name == responseName) {
+			matchedIndex = responseIndex
+		}
+		if matchedIndex < 0 {
+			for idx, call := range pending {
+				if !used[idx] && call.id == responseID && (call.name == "" || call.name == responseName) {
+					matchedIndex = idx
+					break
+				}
+			}
+		}
+		if matchedIndex < 0 {
+			for idx, call := range pending {
+				if !used[idx] && call.id == responseID {
+					matchedIndex = idx
+					break
+				}
+			}
+		}
+		if matchedIndex < 0 {
+			return fmt.Errorf(
+				"%s: functionResponse.id %q does not match functionCall.id %q at %s",
+				partPath,
+				responseID,
+				fallbackCall.id,
+				fallbackCall.path,
+			)
+		}
+
+		used[matchedIndex] = true
+		call := pending[matchedIndex]
+		switch {
+		case responseName == "":
+			return fmt.Errorf("%s: missing functionResponse.name", partPath)
+		case call.name != "" && responseName != call.name:
+			return fmt.Errorf(
+				"%s: functionResponse.name %q does not match functionCall.name %q at %s",
+				partPath,
+				responseName,
+				call.name,
+				call.path,
+			)
+		}
+	}
+	return nil
 }
 
 func decodeGeminiThoughtSignature(sig string) ([]byte, error) {
@@ -450,6 +560,9 @@ func classifyGeminiThoughtSignatureEnvelope(decoded []byte) (GeminiThoughtSignat
 	if isGeminiField2Envelope(decoded) {
 		return GeminiThoughtSignatureEnvelopeProtobufField2, true
 	}
+	if isGeminiBareTinkEnvelope(decoded) {
+		return GeminiThoughtSignatureEnvelopeBareTink, true
+	}
 	return GeminiThoughtSignatureEnvelopeUnknown, false
 }
 
@@ -459,12 +572,62 @@ func isGeminiField2Envelope(decoded []byte) bool {
 }
 
 func inspectGeminiEnvelope(decoded []byte, envelope GeminiThoughtSignatureEnvelope) (recordCount int, opaquePayloadLen int) {
-	if envelope == GeminiThoughtSignatureEnvelopeProtobufField2 {
+	switch envelope {
+	case GeminiThoughtSignatureEnvelopeProtobufField2:
 		if info, ok := inspectGeminiField2Envelope(decoded); ok {
 			return info.RecordCount, info.OpaquePayloadLen
 		}
+	case GeminiThoughtSignatureEnvelopeBareTink:
+		// The whole decoded payload is the Tink primitive output; there is no
+		// inner record separator, so the single record spans the full blob.
+		if isGeminiBareTinkEnvelope(decoded) {
+			return 1, len(decoded)
+		}
 	}
 	return 0, 0
+}
+
+// geminiBareTinkMinLen is the structural floor for a bare Tink payload:
+// one prefix-type byte, a four-byte key id, and at least a 16-byte
+// authentication tag.
+const geminiBareTinkMinLen = 1 + 4 + 16
+
+// geminiVertexBareTinkKeyIDs are the Tink key ids observed on the Vertex AI
+// serve path. Without a protobuf wrapper the ciphertext is indistinguishable
+// from uniform random bytes, so the prefix byte alone would claim about 1/256
+// of any unenveloped payload (xAI encrypted_content, Kimi signatures). Matching
+// the key id as well raises that to 40 fixed bits. A rotated key is simply not
+// recognized and falls back to the bypass sentinel, which is the behavior
+// before bare-Tink recognition existed; add the new id when it is observed.
+var geminiVertexBareTinkKeyIDs = [][4]byte{
+	{0x8f, 0x3d, 0x6b, 0x5f},
+}
+
+// isGeminiBareTinkEnvelope reports whether decoded is the unwrapped Tink
+// primitive output that the Vertex serve path emits as the whole thought
+// signature.
+func isGeminiBareTinkEnvelope(decoded []byte) bool {
+	if len(decoded) < geminiBareTinkMinLen || decoded[0] != 0x01 {
+		return false
+	}
+	keyID := [4]byte(decoded[1:5])
+	for _, known := range geminiVertexBareTinkKeyIDs {
+		if keyID == known {
+			return true
+		}
+	}
+	return false
+}
+
+// IsGeminiVertexBareTinkSignature reports whether rawSignature is a Vertex AI
+// bare-Tink thought signature. Callers sending to Gemini endpoints other than
+// Vertex AI must treat such signatures as incompatible.
+func IsGeminiVertexBareTinkSignature(rawSignature string) bool {
+	info, err := InspectGeminiThoughtSignature(
+		SignaturePayloadWithoutProviderPrefix(rawSignature),
+		GeminiThoughtSignatureValidationOptions{RequireKnownEnvelope: true},
+	)
+	return err == nil && info.Envelope == GeminiThoughtSignatureEnvelopeBareTink
 }
 
 type geminiEnvelopeInfo struct {
@@ -603,9 +766,32 @@ func isASCIIUUIDBytes(decoded []byte) bool {
 	return true
 }
 
-func geminiContents(inputRawJSON []byte) (gjson.Result, string) {
-	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.Exists() {
+func geminiPartFunctionCall(part ojson.Result) ojson.Result {
+	if call := part.Get("functionCall"); call.IsObject() {
+		return call
+	}
+	if call := part.Get("function_call"); call.IsObject() {
+		return call
+	}
+	return ojson.Result{}
+}
+
+func geminiPartFunctionResponse(part ojson.Result) ojson.Result {
+	if response := part.Get("functionResponse"); response.IsObject() {
+		return response
+	}
+	if response := part.Get("function_response"); response.IsObject() {
+		return response
+	}
+	return ojson.Result{}
+}
+
+func geminiContents(inputRawJSON []byte) (ojson.Result, string) {
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.IsArray() {
 		return contents, "contents"
 	}
-	return util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"), "request.contents"
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"); contents.IsArray() {
+		return contents, "request.contents"
+	}
+	return ojson.Result{}, ""
 }

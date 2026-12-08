@@ -3,11 +3,16 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -265,4 +270,255 @@ func devinStreamTrailerError(t *testing.T, auth *cliproxyauth.Auth, code, messag
 		t.Fatal("expected stream trailer error chunk, got none")
 	}
 	return streamErr
+}
+
+func TestDevinQuotaExhaustedError_ModelLevelCoolingStaysModelScopedWithResetRetryAfter(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dailyReset := now.Add(3 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+
+	cfgEnabled := &config.Config{Devin: config.DevinConfig{ModelLevelCooling: true}}
+	execEnabled := NewDevinExecutor(cfgEnabled)
+
+	t.Run("stream_trailer_weekly_and_daily", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			message string
+			want    time.Duration
+		}{
+			{name: "weekly", message: "Your weekly usage quota has been exhausted.", want: 6 * 24 * time.Hour},
+			{name: "daily", message: "Your daily usage quota has been exhausted.", want: 3 * time.Hour},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				auth := devinTestAuthWithQuotaResets(dailyReset, weeklyReset)
+				trailer := fmt.Sprintf(`{"error":{"code":"failed_precondition","message":%q}}`, tc.message)
+				var buf bytes.Buffer
+				buf.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(trailer)))
+
+				out := make(chan cliproxyexecutor.StreamChunk, 16)
+				opts := cliproxyexecutor.Options{
+					SourceFormat:    sdktranslator.FormatOpenAI,
+					OriginalRequest: []byte(`{"model":"devin/swe-2","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+				}
+				go func() {
+					defer close(out)
+					execEnabled.streamDevinFramesForAuth(
+						context.Background(),
+						&buf,
+						cliproxyexecutor.Request{Model: "devin/swe-2", Payload: opts.OriginalRequest},
+						opts,
+						"swe-2-high",
+						sdktranslator.FormatOpenAI,
+						nil,
+						out,
+						auth,
+					)
+				}()
+
+				var streamErr error
+				for chunk := range out {
+					if chunk.Err != nil {
+						streamErr = chunk.Err
+					}
+				}
+				var se statusErr
+				if !errors.As(streamErr, &se) {
+					t.Fatalf("stream error = %T (%v), want statusErr", streamErr, streamErr)
+				}
+				if se.code != http.StatusTooManyRequests {
+					t.Fatalf("code = %d, want 429", se.code)
+				}
+				if se.IsCredentialScoped() {
+					t.Fatalf("IsCredentialScoped() = true, want false when devin.model-level-cooling is enabled")
+				}
+				if se.RetryAfter() == nil {
+					t.Fatal("RetryAfter() = nil, want reset-based RetryAfter preserved")
+				}
+				if got := *se.RetryAfter(); got < tc.want-time.Minute || got > tc.want+time.Minute {
+					t.Fatalf("RetryAfter = %v, want ~%v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("execute_and_execute_stream_http429_and_nonstream_trailer", func(t *testing.T) {
+		mode := "http429"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if mode == "http429" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte("Your weekly usage quota has been exhausted."))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			trailer := []byte(`{"error":{"code":"failed_precondition","message":"Your weekly usage quota has been exhausted."}}`)
+			_, _ = w.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, trailer))
+		}))
+		defer srv.Close()
+
+		auth := devinTestAuthWithQuotaResets(dailyReset, weeklyReset)
+		auth.Attributes = map[string]string{"api_key": "test-session-token", "base_url": srv.URL}
+		reqPayload := []byte(`{"model":"devin/swe-2","messages":[{"role":"user","content":"hi"}]}`)
+		req := cliproxyexecutor.Request{Model: "devin/swe-2", Payload: reqPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: reqPayload}
+
+		assertModelScopedWeekly := func(t *testing.T, err error) {
+			t.Helper()
+			var se statusErr
+			if !errors.As(err, &se) {
+				t.Fatalf("err = %T (%v), want statusErr", err, err)
+			}
+			if se.code != http.StatusTooManyRequests {
+				t.Fatalf("code = %d, want 429", se.code)
+			}
+			if se.IsCredentialScoped() {
+				t.Fatalf("IsCredentialScoped() = true, want false when devin.model-level-cooling is enabled")
+			}
+			if se.RetryAfter() == nil {
+				t.Fatal("RetryAfter() = nil, want weekly reset preserved")
+			}
+			want := 6 * 24 * time.Hour
+			if got := *se.RetryAfter(); got < want-time.Minute || got > want+time.Minute {
+				t.Fatalf("RetryAfter = %v, want ~%v", got, want)
+			}
+		}
+
+		mode = "http429"
+		_, errExecHTTP := execEnabled.Execute(context.Background(), auth, req, opts)
+		assertModelScopedWeekly(t, errExecHTTP)
+
+		_, errStreamHTTP := execEnabled.ExecuteStream(context.Background(), auth, req, opts)
+		assertModelScopedWeekly(t, errStreamHTTP)
+
+		mode = "trailer"
+		_, errExecTrailer := execEnabled.Execute(context.Background(), auth, req, opts)
+		assertModelScopedWeekly(t, errExecTrailer)
+	})
+}
+
+func TestDevinInFlightStreamStartedBeforeHotReloadDoesNotRelockFreeModels(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dailyReset := now.Add(3 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+
+	streamStarted := make(chan struct{})
+	releaseTrailer := make(chan struct{})
+	var startOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := make([]byte, 8192)
+		n, _ := r.Body.Read(body)
+		body = body[:n]
+		if bytes.Contains(body, []byte("swe-2-1")) {
+			// Unmetered model succeeds with a minimal valid Connect stream response.
+			w.Header().Set("Content-Type", "application/connect+proto")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(devinContentTestFrame(3, "OK"))
+			_, _ = w.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte("{}")))
+			return
+		}
+		w.Header().Set("Content-Type", "application/connect+proto")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		startOnce.Do(func() { close(streamStarted) })
+		select {
+		case <-releaseTrailer:
+		case <-r.Context().Done():
+			return
+		}
+		trailer := []byte(`{"error":{"code":"failed_precondition","message":"Your weekly usage quota has been exhausted."}}`)
+		_, _ = w.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, trailer))
+	}))
+	defer srv.Close()
+
+	mgr := cliproxyauth.NewManager(nil, nil, nil)
+	// Executor initially holds pre-reload config (ModelLevelCooling = false).
+	execBeforeReload := NewDevinExecutor(&config.Config{Devin: config.DevinConfig{ModelLevelCooling: false}})
+	mgr.RegisterExecutor(execBeforeReload)
+
+	auth := devinTestAuthWithQuotaResets(dailyReset, weeklyReset)
+	auth.ID = "devin-inflight-stream-8682"
+	auth.Status = cliproxyauth.StatusActive
+	auth.Attributes = map[string]string{"api_key": "test-session-token", "base_url": srv.URL}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{
+		{ID: "devin/swe-2"},
+		{ID: "devin/swe-2-1"},
+	})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := mgr.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register auth: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Start stream on metered model swe-2 BEFORE enabling model-level-cooling.
+	streamDone := make(chan error, 1)
+	go func() {
+		reqPayload := []byte(`{"model":"devin/swe-2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		chunks, errStream := mgr.ExecuteStream(
+			ctx,
+			[]string{"devin"},
+			cliproxyexecutor.Request{Model: "devin/swe-2", Payload: reqPayload},
+			cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: reqPayload, Stream: true},
+		)
+		if errStream != nil {
+			streamDone <- errStream
+			return
+		}
+		var gotErr error
+		for chunk := range chunks.Chunks {
+			if chunk.Err != nil {
+				gotErr = chunk.Err
+			}
+		}
+		streamDone <- gotErr
+	}()
+
+	select {
+	case <-streamStarted:
+	case errEarly := <-streamDone:
+		t.Fatalf("stream exited before reaching upstream: %v", errEarly)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for in-flight stream to reach upstream")
+	}
+
+	// 2. Hot-reload devin.model-level-cooling = true while stream is still in flight.
+	mgr.SetConfig(&config.Config{Devin: config.DevinConfig{ModelLevelCooling: true}})
+
+	// 3. Release the weekly quota error from the pre-reload stream.
+	close(releaseTrailer)
+	select {
+	case errStream := <-streamDone:
+		if errStream == nil {
+			t.Fatal("expected weekly quota error from in-flight stream, got nil")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for in-flight stream to finish")
+	}
+
+	// 4. Verify credential was NOT locked credential-wide and free model swe-2-1 remains usable.
+	stored, ok := mgr.GetByID(auth.ID)
+	if !ok || stored == nil {
+		t.Fatal("stored auth missing")
+	}
+	if stored.Quota.Reason == "credential_quota" {
+		t.Fatalf("in-flight pre-reload stream must not re-lock credential_quota after hot-reload, got %+v", stored.Quota)
+	}
+	freePayload := []byte(`{"model":"devin/swe-2-1","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	freeChunks, errFree := mgr.ExecuteStream(
+		ctx,
+		[]string{"devin"},
+		cliproxyexecutor.Request{Model: "devin/swe-2-1", Payload: freePayload},
+		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: freePayload, Stream: true},
+	)
+	if errFree != nil {
+		t.Fatalf("free model swe-2-1 must remain callable after in-flight pre-reload quota error, got: %v", errFree)
+	}
+	for chunk := range freeChunks.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("unexpected error on free model stream: %v", chunk.Err)
+		}
+	}
 }

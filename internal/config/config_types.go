@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"math"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -121,11 +123,51 @@ type ClaudeConfig struct {
 	// translation elsewhere, and per-credential search advertising in the Codex
 	// catalog. Default false keeps the translation that predates tool_search support.
 	ToolSearch bool `yaml:"tool-search" json:"tool-search"`
+	// ServerSideFallback opts cloaked Claude requests into Anthropic server-side
+	// refusal fallback injection (claude-opus-5-5 -> claude-opus-4-8 and
+	// claude-fable-5-1 -> claude-opus-5) when the request body does not already
+	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
+	// explicitly configured by the caller or payload rules.
+	ServerSideFallback bool `yaml:"server-side-fallback" json:"server-side-fallback"`
 	// SessionDatePinDays retains the cloaked currentDate pin per session for
-	// this many days, independently of continuity expiry and credential
-	// switches. A nil value (unset) defaults to 7 days; an explicit 0 keeps
-	// the continuity-scoped pin (1h lifetime).
+	// this many days in in-memory mode (server.kv-store.disabled: true without
+	// Home), independently of continuity expiry and credential switches. A nil
+	// value (unset) defaults to 7 days; an explicit 0 keeps the
+	// continuity-scoped pin (1h lifetime). When a KV store (local bbolt or Home
+	// KV) is active, session date pins are persisted permanently and
+	// session-date-pin-days is ignored.
 	SessionDatePinDays *int `yaml:"session-date-pin-days" json:"session-date-pin-days"`
+	// OAuthIncludeCreateAPIKey controls whether new Claude OAuth authorization
+	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
+	// Nil defaults to true to match native Claude Code.
+	OAuthIncludeCreateAPIKey *bool `yaml:"oauth-include-create-api-key,omitempty" json:"oauth-include-create-api-key,omitempty"`
+	// Cloak configures provider-wide defaults for cloaked Claude requests
+	// (such as entrypoint flavor and optional top-level system-prompt prefix).
+	// Per-credential auth attributes and per-key cloak blocks override these values.
+	Cloak ClaudeCloakDefaults `yaml:"cloak,omitempty" json:"cloak,omitempty"`
+}
+
+// ClaudeCloakDefaults holds shared opt-in cloak defaults under upstream.claude.cloak.
+type ClaudeCloakDefaults struct {
+	// Entrypoint selects the cloaked Claude Code flavor: "cli" (default) or "sdk-cli".
+	// Switching this keeps the identity prompt, cc_entrypoint billing tag, User-Agent suffix,
+	// and entrypoint-specific Anthropic-Beta headers aligned.
+	Entrypoint string `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	// SystemPromptPrefix supplies optional extra top-level system text block(s) inserted
+	// after the billing and identity blocks on cloaked requests.
+	SystemPromptPrefix string `yaml:"system-prompt-prefix,omitempty" json:"system-prompt-prefix,omitempty"`
+	// SystemPromptPrefixFile loads optional extra top-level system text block(s) from a file
+	// when SystemPromptPrefix is empty.
+	SystemPromptPrefixFile string `yaml:"system-prompt-prefix-file,omitempty" json:"system-prompt-prefix-file,omitempty"`
+	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
+	// Mirrors native CLAUDE_CODE_PROMPT_CACHE_TTL.
+	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+}
+
+// OAuthIncludeCreateAPIKeyEnabled reports whether Claude OAuth authorization
+// requests should include the org:create_api_key scope.
+func (c *ClaudeConfig) OAuthIncludeCreateAPIKeyEnabled() bool {
+	return c == nil || c.OAuthIncludeCreateAPIKey == nil || *c.OAuthIncludeCreateAPIKey
 }
 
 // DefaultClaudeSessionDatePinDays is the session date pin retention applied
@@ -156,6 +198,7 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 // Claude Code, package, and runtime versions exactly match this baseline; unmeasured
 // versions use the configured values. Timeout remains a fallback. Stabilized profiles
 // also pin OS and Arch and never learn newer software versions automatically.
+// NativeEntrypoints extends the built-in native Claude Code entrypoint allowlist.
 // AnthropicBetaStrip and AnthropicBetaAppend are exact-name operator overrides applied
 // to the final Anthropic-Beta set; InjectDiagnostics and ClientRequestID tune the
 // first-party Claude Code CLI request shape.
@@ -168,6 +211,7 @@ type ClaudeHeaderDefaults struct {
 	Timeout                string   `yaml:"timeout" json:"timeout"`
 	Timezone               string   `yaml:"timezone" json:"timezone"`
 	StabilizeDeviceProfile *bool    `yaml:"stabilize-device-profile,omitempty" json:"stabilize-device-profile,omitempty"`
+	NativeEntrypoints      []string `yaml:"native-entrypoints,omitempty" json:"native-entrypoints,omitempty"`
 	AnthropicBetaStrip     []string `yaml:"anthropic-beta-strip,omitempty" json:"anthropic-beta-strip,omitempty"`
 	AnthropicBetaAppend    []string `yaml:"anthropic-beta-append,omitempty" json:"anthropic-beta-append,omitempty"`
 	InjectDiagnostics      *bool    `yaml:"inject-diagnostics,omitempty" json:"inject-diagnostics,omitempty"`
@@ -196,23 +240,113 @@ type XAIConfig struct {
 	InjectXSearch bool `yaml:"inject-x-search" json:"inject-x-search"`
 }
 
+// SensitivePatternRule defines a Go RE2 regular expression replacement rule.
+type SensitivePatternRule struct {
+	// Pattern is the Go RE2 regular expression to match.
+	Pattern string `yaml:"pattern" json:"pattern"`
+
+	// Replacement is the substitution string (empty string deletes matches).
+	Replacement string `yaml:"replacement" json:"replacement"`
+}
+
 // DevinConfig configures provider-wide Devin request behavior.
 type DevinConfig struct {
+	// ModelLevelCooling scopes Devin daily/weekly usage quota cooldowns to the requested model
+	// rather than cooling down the entire credential across all sibling models.
+	ModelLevelCooling bool `yaml:"model-level-cooling,omitempty" json:"model-level-cooling,omitempty"`
+
 	// SensitiveWords is a list of words to obfuscate with zero-width characters in system prompts and messages.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
+
+	// SensitiveWordsReplace maps sensitive words or phrases to literal replacements in system prompts.
+	SensitiveWordsReplace map[string]string `yaml:"sensitive-words-replace,omitempty" json:"sensitive-words-replace,omitempty"`
+
+	// SensitivePatternsReplace defines ordered Go RE2 regex replacement rules for system prompts.
+	SensitivePatternsReplace []SensitivePatternRule `yaml:"sensitive-patterns-replace,omitempty" json:"sensitive-patterns-replace,omitempty"`
 }
+
+// ProxyConnectionPoolConfig configures upstream connection reuse for one api-key
+// credential (group level or per key).
+//
+// Pools are per credential: two API keys never share a connection, and OAuth
+// credentials are not poolable at all (Antigravity keeps its own switch). The
+// transport cache is bounded, so a deployment with very many keys degrades to the
+// historical one-transport-per-request behavior instead of growing without limit.
+type ProxyConnectionPoolConfig struct {
+	// Enabled controls whether connection reuse is active for this credential.
+	// Writing the connection-pool block is the opt-in, so an omitted or true
+	// value enables pooling; an explicit false opts a key out of its group pool.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// IdleConnTimeout is how long an idle pooled connection survives before it
+	// is closed. Defaults to "300s". Measured against ollama.com, an idle
+	// connection was still reused after 600s, so 300s sits inside the upstream
+	// window while covering the multi-minute gaps between interactive requests.
+	// Zero or a negative value disables keep-alives, so every request dials
+	// afresh.
+	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
+
+	// MaxIdleConnsPerHost caps idle connections kept per upstream host.
+	// Defaults to 2, matching net/http's DefaultMaxIdleConnsPerHost. Zero or a
+	// negative value disables keep-alives as well.
+	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
+}
+
+const (
+	// AntigravityAICodeEndpointModeV1Internal routes Antigravity inference to legacy daily-cloudcode-pa (v1internal).
+	AntigravityAICodeEndpointModeV1Internal = "v1internal"
+	// AntigravityAICodeEndpointModeAuto routes Antigravity inference to aicode.googleapis.com (v1alpha)
+	// only when an upstream migration or endpoint flag selects it and the credential can obtain auth/aicode scope.
+	AntigravityAICodeEndpointModeAuto = "auto"
+	// AntigravityAICodeEndpointModeV1Alpha routes Antigravity inference to aicode.googleapis.com (v1alpha),
+	// subject to upstream credential eligibility. Discovery prefers v1alpha and does not fall back on denials.
+	AntigravityAICodeEndpointModeV1Alpha = "v1alpha"
+)
 
 // AntigravityConfig configures provider-wide Antigravity request behavior.
 type AntigravityConfig struct {
-	// SensitiveWords is a list of words to obfuscate with zero-width characters in system instructions.
+	RefreshMode                 string `yaml:"refresh-mode,omitempty" json:"refresh-mode,omitempty"`
+	RefreshLead                 string `yaml:"refresh-lead,omitempty" json:"refresh-lead,omitempty"`
+	GzipRequestMinBytes         *int   `yaml:"gzip-request-min-bytes,omitempty" json:"gzip-request-min-bytes,omitempty"`
+	PreserveStreamUsageMetadata bool   `yaml:"preserve-stream-usage-metadata,omitempty" json:"preserve-stream-usage-metadata,omitempty"`
+	UserAgentPlatform           string `yaml:"user-agent-platform,omitempty" json:"user-agent-platform,omitempty"`
+	StrictHubEnvelope           bool   `yaml:"strict-hub-envelope,omitempty" json:"strict-hub-envelope,omitempty"`
+
+	// SensitiveWords is a list of words to obfuscate with invisible combining grapheme joiners in system instructions.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
+
+	// SensitiveWordsReplace maps sensitive words or phrases to literal replacements in system instructions.
+	SensitiveWordsReplace map[string]string `yaml:"sensitive-words-replace,omitempty" json:"sensitive-words-replace,omitempty"`
+
+	// SensitivePatternsReplace defines ordered Go RE2 regex replacement rules for system instructions.
+	SensitivePatternsReplace []SensitivePatternRule `yaml:"sensitive-patterns-replace,omitempty" json:"sensitive-patterns-replace,omitempty"`
 
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
+	// TOSPauseWindow controls the pool-wide protective pause armed after the first
+	// 403 TOS_VIOLATION. Defaults to "0" (disabled), so only the violating
+	// credential is deactivated unless a positive Go duration string (e.g. "6h")
+	// is explicitly configured. Set to "0", "off", "false", "none", or
+	// "disabled" to explicitly disable the pause.
+	TOSPauseWindow string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
+
+	// AICodeEndpointMode selects the upstream Antigravity inference protocol.
+	// Supported values: "" / "v1internal" (default), "auto", "v1alpha".
+	// Overridden at runtime by the USE_AICODE=true|false environment variable.
+	AICodeEndpointMode string `yaml:"aicode-endpoint-mode,omitempty" json:"aicode-endpoint-mode,omitempty"`
+
+	// SkipRefreshOnTOSViolation disables periodic background OAuth /token refresh
+	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
+	// false to preserve existing self-healing refresh behavior.
+	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
 type AntigravityConnectionPoolConfig struct {
+	ReuseWithinTurn bool `yaml:"reuse-within-turn,omitempty" json:"reuse-within-turn,omitempty"`
+	ShareWithProbes bool `yaml:"share-with-probes,omitempty" json:"share-with-probes,omitempty"`
+
 	// Enabled controls whether upstream connection pooling is enabled.
 	// Defaults to false (short-lived connection mode). Set to true to enable connection pooling.
 	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
@@ -222,12 +356,39 @@ type AntigravityConnectionPoolConfig struct {
 	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
 
 	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential.
-	// Defaults to 2.
+	// Defaults to 2. Zero or negative values disable idle pooling (short-lived connection mode).
 	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
+}
+
+// ResponseCompressionConfig controls downstream HTTP response compression.
+type ResponseCompressionConfig struct {
+	// Enabled defaults to true when unset.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// MinBytes defaults to 1024 when zero or negative.
+	MinBytes int `yaml:"min-bytes" json:"min-bytes"`
+}
+
+// IsEnabled reports whether negotiated response compression is enabled.
+func (c ResponseCompressionConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+// EffectiveMinBytes returns the minimum non-streaming response size to compress.
+func (c ResponseCompressionConfig) EffectiveMinBytes() int {
+	if c.MinBytes <= 0 {
+		return 1024
+	}
+	return c.MinBytes
 }
 
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
+	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.
+	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
+	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
+	// UpstreamRequestCompressionMinBytes defaults to 1024 when zero or negative.
+	UpstreamRequestCompressionMinBytes int `yaml:"upstream-request-compression-min-bytes,omitempty" json:"upstream-request-compression-min-bytes,omitempty"`
 	// DisableCodexCloaking disables forcing the official Codex identity headers on HTTP/SSE and WebSocket requests.
 	DisableCodexCloaking bool `yaml:"disable-codex-cloaking" json:"disable-codex-cloaking"`
 	// StreamBootstrapBuffering holds back the frames that arrive before generation starts, none of
@@ -241,7 +402,10 @@ type CodexConfig struct {
 	// intervals rather than one, and can trip client or reverse-proxy read timeouts. The hold is
 	// bounded by a frame and a byte budget, not by wall-clock time, and neither budget is advanced
 	// by a websocket peer that sends only control frames or by an upstream that never terminates an
-	// SSE line. Only overload and rate-limit rejections fail over deliberately. A stream that ends
+	// SSE line. Only overload/rate-limit rejections and structured billing quota exhaustion
+	// (insufficient_quota / credit_balance_exhausted) fail over deliberately while the bootstrap
+	// window is uncommitted; once output or tool events commit the stream, errors are delivered
+	// in-stream with no replay. A stream that ends
 	// while the bootstrap is still holding ends the attempt rather than reaching the client, and
 	// what follows is pre-existing but now far more likely, since the hold can span the whole
 	// reasoning phase instead of ending at the first keepalive: a clean end with no terminal event
@@ -269,6 +433,19 @@ type CodexConfig struct {
 	// for Codex Sign in with ChatGPT (SIWC) OAuth authorization and API requests.
 	// Defaults to "CLIProxyAPI".
 	SignInWithChatGPTIdentifier string `yaml:"signin-with-chatgpt-identifier,omitempty" json:"signin-with-chatgpt-identifier,omitempty"`
+}
+
+// WebsocketCompressionEnabled reports whether WebSocket compression is enabled.
+func (c *CodexConfig) WebsocketCompressionEnabled() bool {
+	return c == nil || c.WebsocketCompression == nil || *c.WebsocketCompression
+}
+
+// RequestCompressionMinBytes returns the minimum request size eligible for compression.
+func (c *CodexConfig) RequestCompressionMinBytes() int {
+	if c == nil || c.UpstreamRequestCompressionMinBytes <= 0 {
+		return 1024
+	}
+	return c.UpstreamRequestCompressionMinBytes
 }
 
 // DefaultSignInWithChatGPTIdentifier is the default identifier (agent_name_hint and User-Agent prefix)
@@ -356,6 +533,225 @@ type DiscoveryInterfacesConfig struct {
 	Exclude []string `yaml:"exclude" json:"exclude"`
 }
 
+const (
+	// KVStoreSyncModeSync commits every local bbolt write with its own fsync'd db.Update (default).
+	KVStoreSyncModeSync = "sync"
+	// KVStoreSyncModeBatch coalesces concurrent local bbolt writes via fsync'd db.Batch.
+	KVStoreSyncModeBatch = "batch"
+	// KVStoreSyncModePeriodic opens local bbolt with NoSync/NoFreelistSync and flushes dirty writes via db.Sync on an interval and on shutdown.
+	KVStoreSyncModePeriodic = "periodic"
+)
+
+// KVStoreConfig holds configuration for the local persistent bbolt KV store
+// and global cache retention defaults.
+type KVStoreConfig struct {
+	// Disabled turns off the local bbolt KV store when true (fallback to in-memory).
+	// Defaults to false (bbolt enabled by default in non-Home mode).
+	Disabled bool `yaml:"disabled" json:"disabled"`
+
+	// Path is the file system path to the bbolt database file.
+	// When empty, it defaults to "<auth-dir>/kv.db".
+	Path string `yaml:"path,omitempty" json:"path,omitempty"`
+
+	// ThoughtSignatureTTL specifies how long cached thought signatures and
+	// Antigravity thought-signature ownership leases remain valid (Go duration
+	// string with whole-second precision, minimum "1s", e.g. "24h", "168h", "720h";
+	// defaults to 168h / 7 days).
+	ThoughtSignatureTTL string `yaml:"thought-signature-ttl,omitempty" json:"thought-signature-ttl,omitempty"`
+
+	// SyncMode controls how local bbolt write transactions synchronize to disk:
+	// "sync" (default: per-transaction db.Update with fsync),
+	// "batch" (coalesce concurrent writes via db.Batch with fsync), or
+	// "periodic" (NoSync + NoFreelistSync with periodic dirty db.Sync and sync on shutdown).
+	SyncMode string `yaml:"sync-mode,omitempty" json:"sync-mode,omitempty"`
+
+	// SyncInterval controls how frequently dirty writes are synced to disk when
+	// SyncMode is "periodic" (Go duration string, minimum "100ms", default "5s").
+	SyncInterval string `yaml:"sync-interval,omitempty" json:"sync-interval,omitempty"`
+
+	// TTLRefreshThreshold skips redundant sliding-TTL rewrites in local bbolt
+	// while a key's remaining TTL is still at or above this fraction of the
+	// requested TTL. Range: 0 (default: disabled, refresh on every hit) or (0, 1)
+	// (e.g., 0.5 skips rewrites until remaining TTL drops below 50% of the full TTL).
+	TTLRefreshThreshold float64 `yaml:"ttl-refresh-threshold,omitempty" json:"ttl-refresh-threshold,omitempty"`
+}
+
+func parseThoughtSignatureTTL(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultThoughtSignatureTTL, nil
+	}
+	parsed, errParse := time.ParseDuration(trimmed)
+	if errParse != nil {
+		return 0, fmt.Errorf("server.kv-store.thought-signature-ttl %q is invalid: %w", trimmed, errParse)
+	}
+	if parsed < time.Second {
+		return 0, fmt.Errorf("server.kv-store.thought-signature-ttl must be at least 1s")
+	}
+	if parsed%time.Second != 0 {
+		return 0, fmt.Errorf("server.kv-store.thought-signature-ttl must use whole-second precision")
+	}
+	return parsed, nil
+}
+
+func parseKVStoreSyncMode(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	switch normalized {
+	case "", KVStoreSyncModeSync:
+		return KVStoreSyncModeSync, nil
+	case KVStoreSyncModeBatch:
+		return KVStoreSyncModeBatch, nil
+	case KVStoreSyncModePeriodic:
+		return KVStoreSyncModePeriodic, nil
+	default:
+		return "", fmt.Errorf("server.kv-store.sync-mode %q is invalid: must be %q, %q, or %q", strings.TrimSpace(raw), KVStoreSyncModeSync, KVStoreSyncModeBatch, KVStoreSyncModePeriodic)
+	}
+}
+
+func parseKVStoreSyncInterval(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultKVStoreSyncInterval, nil
+	}
+	parsed, errParse := time.ParseDuration(trimmed)
+	if errParse != nil {
+		return 0, fmt.Errorf("server.kv-store.sync-interval %q is invalid: %w", trimmed, errParse)
+	}
+	if parsed < MinKVStoreSyncInterval {
+		return 0, fmt.Errorf("server.kv-store.sync-interval must be at least %s", MinKVStoreSyncInterval)
+	}
+	return parsed, nil
+}
+
+func validateKVStoreTTLRefreshThreshold(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= 1 {
+		return fmt.Errorf("server.kv-store.ttl-refresh-threshold must be in [0, 1)")
+	}
+	return nil
+}
+
+// Validate checks KVStoreConfig settings.
+func (c KVStoreConfig) Validate() error {
+	if _, errParse := parseThoughtSignatureTTL(c.ThoughtSignatureTTL); errParse != nil {
+		return errParse
+	}
+	if _, errMode := parseKVStoreSyncMode(c.SyncMode); errMode != nil {
+		return errMode
+	}
+	if _, errInterval := parseKVStoreSyncInterval(c.SyncInterval); errInterval != nil {
+		return errInterval
+	}
+	if errThreshold := validateKVStoreTTLRefreshThreshold(c.TTLRefreshThreshold); errThreshold != nil {
+		return errThreshold
+	}
+	return nil
+}
+
+// EffectiveThoughtSignatureTTL returns the configured thought-signature TTL,
+// or DefaultThoughtSignatureTTL when empty or invalid.
+func (c KVStoreConfig) EffectiveThoughtSignatureTTL() time.Duration {
+	parsed, errParse := parseThoughtSignatureTTL(c.ThoughtSignatureTTL)
+	if errParse != nil || parsed <= 0 {
+		return DefaultThoughtSignatureTTL
+	}
+	return parsed
+}
+
+// EffectiveSyncMode returns the normalized local KV store sync mode,
+// or DefaultKVStoreSyncMode ("sync") when empty or invalid.
+func (c KVStoreConfig) EffectiveSyncMode() string {
+	mode, errMode := parseKVStoreSyncMode(c.SyncMode)
+	if errMode != nil {
+		return DefaultKVStoreSyncMode
+	}
+	return mode
+}
+
+// EffectiveSyncInterval returns the configured periodic sync interval,
+// or DefaultKVStoreSyncInterval ("5s") when empty or invalid.
+func (c KVStoreConfig) EffectiveSyncInterval() time.Duration {
+	parsed, errParse := parseKVStoreSyncInterval(c.SyncInterval)
+	if errParse != nil || parsed < MinKVStoreSyncInterval {
+		return DefaultKVStoreSyncInterval
+	}
+	return parsed
+}
+
+// EffectiveTTLRefreshThreshold returns the configured sliding-TTL refresh
+// threshold in [0, 1), or 0 (disabled) when unset or invalid.
+func (c KVStoreConfig) EffectiveTTLRefreshThreshold() float64 {
+	if errThreshold := validateKVStoreTTLRefreshThreshold(c.TTLRefreshThreshold); errThreshold != nil {
+		return 0
+	}
+	return c.TTLRefreshThreshold
+}
+
+// EffectivePath returns the trimmed Path or DefaultKVStorePath ("kv.db") when empty.
+func (c KVStoreConfig) EffectivePath() string {
+	if trimmed := strings.TrimSpace(c.Path); trimmed != "" {
+		return trimmed
+	}
+	return DefaultKVStorePath
+}
+
+// EffectivePathForAuthDir returns the trimmed Path when explicitly configured,
+// or joins the given authDir (falling back to DefaultAuthDir when authDir is empty)
+// with DefaultKVStorePath ("<auth-dir>/kv.db").
+func (c KVStoreConfig) EffectivePathForAuthDir(authDir string) string {
+	if trimmed := strings.TrimSpace(c.Path); trimmed != "" {
+		return trimmed
+	}
+	baseDir := strings.TrimSpace(authDir)
+	if baseDir == "" {
+		baseDir = DefaultAuthDir
+	}
+	return filepath.Join(baseDir, DefaultKVStorePath)
+}
+
+// EffectiveKVStorePath returns the configured KVStore.Path or "<auth-dir>/kv.db" when empty.
+func (cfg *Config) EffectiveKVStorePath() string {
+	if cfg == nil {
+		return filepath.Join(DefaultAuthDir, DefaultKVStorePath)
+	}
+	return cfg.KVStore.EffectivePathForAuthDir(cfg.AuthDir)
+}
+
+// EffectiveThoughtSignatureTTL returns the configured thought-signature cache TTL,
+// or DefaultThoughtSignatureTTL when unset or invalid.
+func (cfg *Config) EffectiveThoughtSignatureTTL() time.Duration {
+	if cfg == nil {
+		return DefaultThoughtSignatureTTL
+	}
+	return cfg.KVStore.EffectiveThoughtSignatureTTL()
+}
+
+// EffectiveKVStoreSyncMode returns the normalized local KV store sync mode,
+// or DefaultKVStoreSyncMode when cfg is nil or unset.
+func (cfg *Config) EffectiveKVStoreSyncMode() string {
+	if cfg == nil {
+		return DefaultKVStoreSyncMode
+	}
+	return cfg.KVStore.EffectiveSyncMode()
+}
+
+// EffectiveKVStoreSyncInterval returns the configured local KV store periodic
+// sync interval, or DefaultKVStoreSyncInterval when cfg is nil or unset.
+func (cfg *Config) EffectiveKVStoreSyncInterval() time.Duration {
+	if cfg == nil {
+		return DefaultKVStoreSyncInterval
+	}
+	return cfg.KVStore.EffectiveSyncInterval()
+}
+
+// EffectiveKVStoreTTLRefreshThreshold returns the configured sliding-TTL refresh
+// threshold in [0, 1), or 0 (disabled) when cfg is nil or unset.
+func (cfg *Config) EffectiveKVStoreTTLRefreshThreshold() float64 {
+	if cfg == nil {
+		return 0
+	}
+	return cfg.KVStore.EffectiveTTLRefreshThreshold()
+}
+
 // DiscoveryConfig controls local network mDNS / DNS-SD service advertising.
 type DiscoveryConfig struct {
 	// Enabled toggles mDNS service advertising on the local network (default: false).
@@ -376,7 +772,8 @@ type DiscoveryConfig struct {
 	// AuthRequired indicates whether authentication is required for client calls (default: true).
 	AuthRequired *bool `yaml:"auth-required" json:"auth-required"`
 
-	// AdvertiseManagement explicitly controls whether management endpoints are exposed (default: false).
+	// AdvertiseManagement is deprecated and ignored. Management endpoints are never
+	// advertised over DNS-SD; the field remains so existing config files still load.
 	AdvertiseManagement bool `yaml:"advertise-management" json:"advertise-management"`
 }
 
@@ -421,9 +818,13 @@ type RoutingConfig struct {
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 
 	// SessionAffinity enables universal session-sticky routing for all clients.
-	// Explicit Claude Code, Codex, OpenCode, and pi session headers are preferred,
-	// followed by prompt_cache_key, Responses conversation IDs, legacy body IDs,
-	// execution or derived session identity, and the existing message-content hash fallback.
+	// Explicit Claude Code, Codex, OpenCode, pi, and generic (X-Session-ID) session headers
+	// are preferred, followed by prompt_cache_key, Responses conversation IDs, legacy body IDs,
+	// execution session identity, Merkle LCP prefix/compaction matching, derived session
+	// identity, and the existing message-content hash fallback.
+	// LCP compaction matching requires at least 2 shared trailing turns; clients whose
+	// compaction replaces all earlier turns with a summary should send X-Session-ID (or
+	// another explicit session ID), or affinity starts a new binding at every compaction.
 	// Automatic failover is always enabled when bound auth becomes unavailable.
 	SessionAffinity bool `yaml:"session-affinity,omitempty" json:"session-affinity,omitempty"`
 
@@ -445,8 +846,16 @@ type RoutingConfig struct {
 	//   - "quota": transient errors (408, 5xx, empty stream, buffer limit) fail over for that
 	//     request only while keeping the session bound to its original credential; quota and
 	//     auth errors (429, 401/402/403, 404/model support, invalid_grant) rebind as normal.
+	//   - "never": never move or fail over an established session to another credential;
+	//     keep the binding and return the error (or retry the same credential) instead.
 	// Ignored when SessionAffinity is false.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+
+	// SessionAffinityRebindOnModels lists models that always use the "never" rebind policy
+	// regardless of SessionAffinityRebindOn. Unlisted models keep the global policy.
+	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
+	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
+	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
@@ -485,13 +894,11 @@ func (s OAuthModelSetting) GetMaxContextLength() int { return s.MaxContextLength
 // ResolveOAuthModelSetting finds the best matching OAuthModelSetting for a given model.
 // An exact Alias match on the model ID takes precedence over a general Name match.
 // Within the same match specificity, later entries in the slice override earlier ones.
-func ResolveOAuthModelSetting(settings []OAuthModelSetting, modelID, metadataModelID, modelName string) *OAuthModelSetting {
+func ResolveOAuthModelSetting(settings []OAuthModelSetting, modelID string, modelNames ...string) *OAuthModelSetting {
 	if len(settings) == 0 {
 		return nil
 	}
 	id := strings.ToLower(strings.TrimSpace(modelID))
-	metaID := strings.ToLower(strings.TrimSpace(metadataModelID))
-	name := strings.ToLower(strings.TrimSpace(modelName))
 
 	var aliasMatch *OAuthModelSetting
 	var nameMatch *OAuthModelSetting
@@ -506,7 +913,9 @@ func ResolveOAuthModelSetting(settings []OAuthModelSetting, modelID, metadataMod
 
 		if entryAlias != "" && id != "" && id == entryAlias {
 			aliasMatch = entry
-		} else if (entryAlias == "" || entryAlias == id) && (id == entryName || (metaID != "" && metaID == entryName) || (name != "" && name == entryName)) {
+		} else if entryAlias == "" && (id == entryName || slices.ContainsFunc(modelNames, func(name string) bool {
+			return strings.ToLower(strings.TrimSpace(name)) == entryName
+		})) {
 			nameMatch = entry
 		}
 	}
@@ -517,7 +926,7 @@ func ResolveOAuthModelSetting(settings []OAuthModelSetting, modelID, metadataMod
 	return nameMatch
 }
 
-// PayloadConfig defines default and override parameter rules applied to provider payloads.
+// PayloadConfig defines parameter and text mutation rules applied to provider payloads.
 type PayloadConfig struct {
 	// Default defines rules that only set parameters when they are missing in the payload.
 	Default []PayloadRule `yaml:"default" json:"default"`
@@ -527,6 +936,8 @@ type PayloadConfig struct {
 	Override []PayloadRule `yaml:"override" json:"override"`
 	// OverrideRaw defines rules that always set raw JSON values, overwriting any existing values.
 	OverrideRaw []PayloadRule `yaml:"override-raw" json:"override-raw"`
+	// Replace defines ordered literal and Go RE2 regex replacements in selected strings.
+	Replace []PayloadReplaceRule `yaml:"replace" json:"replace"`
 	// Filter defines rules that remove parameters from the payload by JSON path.
 	Filter []PayloadFilterRule `yaml:"filter" json:"filter"`
 }
@@ -587,9 +998,31 @@ type CloakConfig struct {
 	// This can help bypass certain content filters.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
 
+	// SensitiveWordsReplace maps sensitive words or phrases to literal replacements.
+	SensitiveWordsReplace map[string]string `yaml:"sensitive-words-replace,omitempty" json:"sensitive-words-replace,omitempty"`
+
+	// SensitivePatternsReplace defines ordered Go RE2 regex replacement rules.
+	SensitivePatternsReplace []SensitivePatternRule `yaml:"sensitive-patterns-replace,omitempty" json:"sensitive-patterns-replace,omitempty"`
+
 	// CacheUserID controls whether Claude user_id values are cached per API key.
 	// When false, a fresh random user_id is generated for every request.
 	CacheUserID *bool `yaml:"cache-user-id,omitempty" json:"cache-user-id,omitempty"`
+
+	// Entrypoint selects the cloaked Claude Code flavor: "cli" (default) or "sdk-cli".
+	// Overrides upstream.claude.cloak.entrypoint for this credential.
+	Entrypoint string `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+
+	// SystemPromptPrefix supplies optional extra top-level system text block(s) inserted
+	// after the billing and identity blocks on cloaked requests.
+	SystemPromptPrefix string `yaml:"system-prompt-prefix,omitempty" json:"system-prompt-prefix,omitempty"`
+
+	// SystemPromptPrefixFile loads optional extra top-level system text block(s) from a file
+	// when SystemPromptPrefix is empty.
+	SystemPromptPrefixFile string `yaml:"system-prompt-prefix-file,omitempty" json:"system-prompt-prefix-file,omitempty"`
+
+	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
+	// Overrides upstream.claude.cloak.cache-ttl for this credential.
+	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,
@@ -615,6 +1048,11 @@ type ClaudeKey struct {
 
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
+
+	// ConnectionPool configures upstream connection reuse for this credential.
+	// Omitted disables pooling (preserving the fresh-transport-per-request default);
+	// pools stay per credential, so opting in never shares connections with another key.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
 	// Models defines upstream model names and aliases for request routing.
 	Models []ClaudeModel `yaml:"models" json:"models"`
@@ -742,6 +1180,11 @@ type CodexKey struct {
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
 
+	// ConnectionPool configures upstream connection reuse for this credential.
+	// Omitted disables pooling (preserving the fresh-transport-per-request default);
+	// pools stay per credential, so opting in never shares connections with another key.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
 	// Models defines upstream model names and aliases for request routing.
 	Models []CodexModel `yaml:"models" json:"models"`
 
@@ -758,6 +1201,10 @@ type CodexKey struct {
 	// DisableCodexCloaking optionally overrides the global codex.disable-codex-cloaking for this credential.
 	// True disables cloaking; false explicitly enables cloaking; omitted inherits global codex.disable-codex-cloaking.
 	DisableCodexCloaking *bool `yaml:"disable-codex-cloaking,omitempty" json:"disable-codex-cloaking,omitempty"`
+
+	// DisableImageGeneration optionally overrides the global multimedia.disable-image-generation
+	// for this credential (false, true, "chat", or "passthrough"). Omitted inherits the global value.
+	DisableImageGeneration *DisableImageGenerationMode `yaml:"disable-image-generation,omitempty" json:"disable-image-generation,omitempty"`
 
 	// RequestRetry optionally overrides the global request-retry for this credential.
 	// Nil or a negative value means "use the global request-retry". 0 disables additional retry rounds.
@@ -797,6 +1244,7 @@ type CodexModel struct {
 	// Use this for third-party Responses-compatible endpoints that do not accept
 	// native agent_message items or empty-signature thinking blocks. Default false
 	// keeps the native behavior unchanged.
+	// When enabled, compaction_trigger items also use local summary compaction.
 	IsCompat bool `yaml:"is-compat,omitempty" json:"is-compat,omitempty"`
 
 	// SupportConfigurationUpdate enables configuration_update for this API-key model.
@@ -853,6 +1301,11 @@ type GeminiKey struct {
 	// ProxyURL optionally overrides the global proxy for this API key.
 	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
 
+	// ConnectionPool configures upstream connection reuse for this credential.
+	// Omitted disables pooling (preserving the fresh-transport-per-request default);
+	// pools stay per credential, so opting in never shares connections with another key.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
 	// Models defines upstream model names and aliases for request routing.
 	Models []GeminiModel `yaml:"models,omitempty" json:"models,omitempty"`
 
@@ -872,6 +1325,11 @@ type GeminiKey struct {
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+
+	// AllowVertexSignatures preserves Vertex AI bare-Tink thought signatures instead of
+	// replacing them with the bypass sentinel, for custom base-url relays that serve
+	// AI Studio paths backed by Vertex AI. Defaults to false.
+	AllowVertexSignatures bool `yaml:"allow-vertex-signatures,omitempty" json:"allow-vertex-signatures,omitempty"`
 }
 
 func (k GeminiKey) GetAPIKey() string { return k.APIKey }
@@ -940,6 +1398,10 @@ type OpenAICompatibility struct {
 	// APIKeyEntries defines API keys with optional per-key proxy configuration.
 	APIKeyEntries []OpenAICompatibilityAPIKey `yaml:"api-key-entries,omitempty" json:"api-key-entries,omitempty"`
 
+	// ConnectionPool is the provider-group default for upstream connection reuse.
+	// A per-key connection-pool entry overrides it field by field; omitted disables pooling.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
 	// Models defines the model configurations including aliases for routing.
 	Models []OpenAICompatibilityModel `yaml:"models" json:"models"`
 
@@ -972,6 +1434,11 @@ type OpenAICompatibilityAPIKey struct {
 
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
+
+	// ConnectionPool configures upstream connection reuse for this key, overriding
+	// the provider-group default field by field. Pools stay per credential, so
+	// opting in never shares connections with another key.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 // OpenAICompatibilityModel represents a model configuration for OpenAI compatibility,

@@ -3,13 +3,13 @@ package registry
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -97,6 +97,7 @@ func detectChangedProviders(oldData, newData *staticModelsJSON) []string {
 		{"codex", oldData.CodexTeam, newData.CodexTeam},
 		{"codex", oldData.CodexPlus, newData.CodexPlus},
 		{"codex", oldData.CodexPro, newData.CodexPro},
+		{"copilot", oldData.Copilot, newData.Copilot},
 		{"kimi", oldData.Kimi, newData.Kimi},
 		{"kimi-ai", oldData.Kimi, newData.Kimi},
 		{"kimi.ai", oldData.Kimi, newData.Kimi},
@@ -132,7 +133,7 @@ func modelSectionChanged(a, b []*ModelInfo) bool {
 	}
 	for i := range a {
 		if a[i] != nil && b[i] != nil {
-			if !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate {
+			if a[i].SupportsDecisions != b[i].SupportsDecisions || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate || !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) {
 				return true
 			}
 		}
@@ -230,6 +231,7 @@ func validateModelsCatalog(data *staticModelsJSON) error {
 		{name: "codex-team", models: data.CodexTeam},
 		{name: "codex-plus", models: data.CodexPlus},
 		{name: "codex-pro", models: data.CodexPro},
+		{name: "copilot", models: data.Copilot},
 		{name: "kimi", models: data.Kimi},
 		{name: "antigravity", models: data.Antigravity},
 		{name: "xai", models: data.XAI},

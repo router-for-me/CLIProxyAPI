@@ -3,7 +3,6 @@ package api
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	gin "github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -43,7 +44,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
-	"github.com/tidwall/gjson"
 	"gopkg.in/yaml.v3"
 )
 
@@ -536,8 +536,8 @@ func TestHomeCodexAlphaSearchRequestLogPreservesBodyReturnedWithReadError(t *tes
 	}
 	rawAPIResponse, okResponse := c.Get("API_RESPONSE")
 	apiResponse, _ := rawAPIResponse.([]byte)
-	if !okResponse || !strings.Contains(string(apiResponse), upstreamError) || !strings.Contains(string(apiResponse), io.ErrUnexpectedEOF.Error()) {
-		t.Fatalf("API_RESPONSE = %q, want upstream body and read error", apiResponse)
+	if !okResponse || !strings.Contains(string(apiResponse), upstreamError) || strings.Contains(string(apiResponse), io.ErrUnexpectedEOF.Error()) {
+		t.Fatalf("API_RESPONSE = %q, want upstream body without local read error", apiResponse)
 	}
 }
 
@@ -2159,6 +2159,9 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 		{ID: "gpt-image-2.5-flare", Object: "model", OwnedBy: "openai", Type: "openai"},
 		{ID: "gpt-image-2.5-sunburst", Object: "model", OwnedBy: "openai", Type: "openai"},
 		{ID: "gpt-image-2.5", Object: "model", OwnedBy: "openai", Type: "openai"},
+		{ID: "gpt-image-2.6-flare", Object: "model", OwnedBy: "openai", Type: "openai"},
+		{ID: "gpt-image-2.6-sunburst", Object: "model", OwnedBy: "openai", Type: "openai"},
+		{ID: "gpt-image-2.6", Object: "model", OwnedBy: "openai", Type: "openai"},
 		{ID: "grok-imagine-image", Object: "model", OwnedBy: "xai", Type: "openai"},
 		{ID: "grok-imagine-image-2.0", Object: "model", OwnedBy: "xai", Type: "openai"},
 		{ID: "grok-imagine-video", Object: "model", OwnedBy: "xai", Type: "openai"},
@@ -2216,18 +2219,21 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	if got := gpt55["apply_patch_tool_type"]; got != "freeform" {
 		t.Fatalf("gpt-5.5 apply_patch_tool_type = %#v, want freeform", got)
 	}
-	if _, ok := gpt55["minimal_client_version"]; !ok {
-		t.Fatal("expected minimal_client_version in codex catalog")
+	if got, _ := gpt55["minimal_client_version"].(string); got != "0.124.0" {
+		t.Fatalf("gpt-5.5 minimal_client_version = %#v, want 0.124.0", gpt55["minimal_client_version"])
 	}
 	if got, _ := gpt55["max_tokens"].(float64); got != 64000 {
 		t.Fatalf("gpt-5.5 max_tokens = %v, want 64000", gpt55["max_tokens"])
 	}
 	serviceTiers, ok := gpt55["service_tiers"].([]any)
-	if !ok || len(serviceTiers) != 1 {
+	if !ok || !hasCodexServiceTier(serviceTiers, "priority") {
 		t.Fatalf("expected gpt-5.5 priority service tier, got %#v", gpt55["service_tiers"])
 	}
 	if custom == nil {
 		t.Fatal("expected custom model codex catalog entry")
+	}
+	if got, _ := custom["minimal_client_version"].(string); got != "0.124.0" {
+		t.Fatalf("custom minimal_client_version = %#v, want 0.124.0", custom["minimal_client_version"])
 	}
 	if got, _ := custom["display_name"].(string); got != "Custom Codex Model" {
 		t.Fatalf("custom display_name = %q, want Custom Codex Model", got)
@@ -2275,6 +2281,9 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 		"gpt-image-2.5-flare":            false,
 		"gpt-image-2.5-sunburst":         false,
 		"gpt-image-2.5":                  false,
+		"gpt-image-2.6-flare":            false,
+		"gpt-image-2.6-sunburst":         false,
+		"gpt-image-2.6":                  false,
 		"grok-imagine-image":             false,
 		"grok-imagine-image-2.0":         false,
 		"grok-imagine-video":             false,
@@ -2294,6 +2303,32 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	for slug, found := range hiddenModels {
 		if !found {
 			t.Fatalf("expected hidden model %s in codex catalog", slug)
+		}
+	}
+
+	olderReq := httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.153.4", nil)
+	olderReq.Header.Set("Authorization", "Bearer test-key")
+	olderRR := httptest.NewRecorder()
+	server.engine.ServeHTTP(olderRR, olderReq)
+	if olderRR.Code != http.StatusOK {
+		t.Fatalf("older client status = %d, want %d body=%s", olderRR.Code, http.StatusOK, olderRR.Body.String())
+	}
+	var olderResp struct {
+		Models []map[string]any `json:"models"`
+	}
+	if errUnmarshal := json.Unmarshal(olderRR.Body.Bytes(), &olderResp); errUnmarshal != nil {
+		t.Fatalf("failed to parse older client response JSON: %v", errUnmarshal)
+	}
+	olderMinVersions := make(map[string]string, 2)
+	for _, model := range olderResp.Models {
+		slug, _ := model["slug"].(string)
+		if slug == "gpt-5.5" || slug == "custom-codex-model-test" {
+			olderMinVersions[slug], _ = model["minimal_client_version"].(string)
+		}
+	}
+	for _, slug := range []string{"gpt-5.5", "custom-codex-model-test"} {
+		if got := olderMinVersions[slug]; got != "0.124.0" {
+			t.Fatalf("older client %s minimal_client_version = %q, want 0.124.0", slug, got)
 		}
 	}
 }
@@ -2556,6 +2591,19 @@ func codexClientTestPriority(raw any) int {
 	default:
 		return -1
 	}
+}
+
+func hasCodexServiceTier(tiers []any, id string) bool {
+	for _, raw := range tiers {
+		tier, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tierID, _ := tier["id"].(string); tierID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func codexClientTestMaxTemplatePriority(t *testing.T) int {
@@ -3515,7 +3563,7 @@ func TestHomeApplyPatchCapabilityForModel(t *testing.T) {
 	}
 }
 
-// newHomeCatalogClient serves the existing Home models protocol without new metadata.
+// newHomeCatalogClient serves a model catalog and a Decisions-capable scheduler config.
 func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 	t.Helper()
 	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
@@ -3557,6 +3605,11 @@ func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 							t.Error("invalid Home GET request")
 							return
 						}
+						if string(args[1]) == "config" {
+							const config = "home-decisions: true\n"
+							response = fmt.Sprintf("$%d\r\n%s\r\n", len(config), config)
+							break
+						}
 						if errUnmarshal := json.Unmarshal(args[1], &request); errUnmarshal != nil || request.Type != "models" {
 							t.Errorf("unexpected Home request %q: %v", args[1], errUnmarshal)
 							return
@@ -3588,6 +3641,78 @@ func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 		connections.Wait()
 	})
 	return client
+}
+
+func TestHomePiModelsDecisions(t *testing.T) {
+	server := newTestServer(t)
+	server.cfg.Home.Enabled = true
+	// Register the production list and detail routes without the heartbeat middleware.
+	server.engine = gin.New()
+	server.setupRoutes()
+	client := newHomeCatalogClient(t, `{
+		"custom":[{"id":"shared"},{"id":"legacy-decisions"},{"id":"chat","supports_decisions":false}],
+		"partner":[{"id":"shared","supports_decisions":true},
+			{"id":"tenant/grok-tts(high)","supports_decisions":true},
+			{"id":"gpt-image-2","supports_decisions":true}],
+		"third-party":[{"id":"shared","supports_decisions":false}],
+		"codex":[{"id":"gpt-5.5","native_capabilities":{"web_search":true}}]
+	}`)
+	previousHome := home.Current()
+	home.SetCurrent(client)
+	t.Cleanup(func() { home.SetCurrent(previousHome) })
+	get := func(path string) ojson.Result {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer test-key")
+		recorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s: HTTP %d: %s", path, recorder.Code, recorder.Body.String())
+		}
+		return ojson.Parse(recorder.Body.String())
+	}
+	const pi = "/v1/models?client_version=pi"
+	const shared = `models.#(slug=="shared")`
+	if get(pi).Get(shared + ".supports_decisions").Exists() {
+		t.Fatal("advertised Decisions before Home scheduler negotiation")
+	}
+	if _, errConfig := client.GetConfig(t.Context()); errConfig != nil {
+		t.Fatal(errConfig)
+	}
+	for _, tc := range []struct {
+		path, entry string
+		want        bool
+	}{
+		{pi, shared, true},
+		{pi + "&client_version=cpa", shared, true},
+		{pi, `models.#(slug=="legacy-decisions")`, false},
+		{pi, `models.#(slug=="chat")`, false},
+		{pi, `models.#(slug=="tenant/grok-tts(high)")`, false},
+		{pi, `models.#(slug=="gpt-image-2")`, false},
+		{"/v1/models?client_version=PI", shared, false},
+		{"/v1/models?client_version=", shared, false},
+		{"/v1/models?client_version=0.171.0", shared, false},
+		{"/v1/models?client_version=cpa", shared, false},
+		{"/v1/models", `data.#(id=="shared")`, false},
+		{"/v1/models/shared?client_version=pi", "", false},
+	} {
+		model := get(tc.path)
+		if tc.entry != "" {
+			model = model.Get(tc.entry)
+		} else if model.Get("slug").String() != "shared" {
+			t.Fatalf("GET %s did not return the shared model detail", tc.path)
+		}
+		if model.Get("cpa_capabilities.decisions").Exists() {
+			t.Errorf("GET %s %s contains the legacy cpa_capabilities.decisions field", tc.path, tc.entry)
+		}
+		flag := model.Get("supports_decisions")
+		if !model.Exists() || flag.Exists() != tc.want || (tc.want && flag.Type != ojson.True) {
+			t.Errorf("GET %s %s: model present = %t, supports_decisions = %q, want advertised = %t", tc.path, tc.entry, model.Exists(), flag.Raw, tc.want)
+		}
+	}
+	if flag := get("/v1/models?client_version=cpa").Get(`models.#(slug=="gpt-5.5").cpa_capabilities.web_search`); flag.Type != ojson.True {
+		t.Errorf("cpa web_search = %q, want true", flag.Raw)
+	}
 }
 
 func TestModelsWithClientVersionHomeApplyPatchRouting(t *testing.T) {
@@ -3900,7 +4025,18 @@ func (e *serverResponsesWebsocketCaptureExecutor) HttpRequest(context.Context, *
 }
 
 func TestServerResponsesWebsocketReauthorizesEachTurn(t *testing.T) {
-	server := newTestServer(t)
+	for _, requestLog := range []bool{false, true} {
+		t.Run(fmt.Sprintf("request_log=%t", requestLog), func(t *testing.T) {
+			testServerResponsesWebsocketReauthorizesEachTurn(t, requestLog)
+		})
+	}
+}
+
+func testServerResponsesWebsocketReauthorizesEachTurn(t *testing.T, requestLog bool) {
+	t.Helper()
+	server := newTestServerWithConfig(t, &proxyconfig.Config{
+		SDKConfig: sdkconfig.SDKConfig{RequestLog: requestLog},
+	})
 	provider := &revocableServerAccessProvider{}
 	server.accessManager.SetProviders([]sdkaccess.Provider{provider})
 
@@ -3921,8 +4057,17 @@ func TestServerResponsesWebsocketReauthorizesEachTurn(t *testing.T) {
 		registry.GetGlobalRegistry().UnregisterClient(authEntry.ID)
 	})
 
-	httpServer := httptest.NewServer(server.engine)
-	defer httpServer.Close()
+	var requests sync.WaitGroup
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		defer requests.Done()
+		server.engine.ServeHTTP(w, r)
+	}))
+	defer func() {
+		httpServer.Close()
+		// Close does not wait for hijacked WebSocket handlers or their logging middleware.
+		requests.Wait()
+	}()
 
 	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/responses"
 	headers := http.Header{"Authorization": []string{"Bearer key-1"}}
@@ -3930,7 +4075,11 @@ func TestServerResponsesWebsocketReauthorizesEachTurn(t *testing.T) {
 	if errDial != nil {
 		t.Fatalf("dial websocket: %v", errDial)
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Errorf("close websocket: %v", errClose)
+		}
+	}()
 
 	turn1 := []byte(`{"type":"response.create","model":"ws-reauth-model","input":[{"type":"message","role":"user","content":"turn 1"}]}`)
 	if errWrite := conn.WriteMessage(websocket.TextMessage, turn1); errWrite != nil {
@@ -3940,7 +4089,7 @@ func TestServerResponsesWebsocketReauthorizesEachTurn(t *testing.T) {
 	if errRead1 != nil {
 		t.Fatalf("read turn 1: %v", errRead1)
 	}
-	if got := gjson.GetBytes(msg1, "type").String(); got != "response.completed" {
+	if got := ojson.GetBytesNoCopy(msg1, "type").String(); got != "response.completed" {
 		t.Fatalf("turn 1 event type = %q, want response.completed (%s)", got, msg1)
 	}
 
@@ -3972,13 +4121,32 @@ func TestServerResponsesWebsocketReauthorizesEachTurn(t *testing.T) {
 	if errRead2 != nil {
 		t.Fatalf("read turn 2: %v", errRead2)
 	}
-	if got := gjson.GetBytes(msg2, "type").String(); got != "error" {
+	if got := ojson.GetBytesNoCopy(msg2, "type").String(); got != "error" {
 		t.Fatalf("turn 2 event type = %q, want error (%s)", got, msg2)
 	}
-	if got := int(gjson.GetBytes(msg2, "status").Int()); got != http.StatusUnauthorized {
+	if got := int(ojson.GetBytesNoCopy(msg2, "status").Int()); got != http.StatusUnauthorized {
 		t.Fatalf("turn 2 error status = %d, want %d (%s)", got, http.StatusUnauthorized, msg2)
 	}
 	if gotCalls := wsExec.calls.Load(); gotCalls != 1 {
 		t.Fatalf("executor calls after revoked turn = %d, want 1", gotCalls)
 	}
+	t.Cleanup(func() {
+		// Deferred connection shutdown and request draining must finish before inspecting logs.
+		entries, errReadDir := os.ReadDir(filepath.Join(server.cfg.AuthDir, "logs"))
+		if errReadDir != nil {
+			t.Fatalf("read request logs: %v", errReadDir)
+		}
+		var logCount int
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasPrefix(entry.Name(), "request-log-parts-") {
+				t.Errorf("request log temporary entry remains after handler completion: %s", entry.Name())
+			}
+			if strings.HasSuffix(entry.Name(), ".log") {
+				logCount++
+			}
+		}
+		if logCount == 0 {
+			t.Error("expected a completed request log for the revoked credential")
+		}
+	})
 }

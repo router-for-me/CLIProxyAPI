@@ -1,17 +1,18 @@
 package helps
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/tidwall/gjson"
 )
 
 // IsVertexOpenAPIModel reports whether the given model identifier targets a
@@ -116,11 +117,11 @@ func ShouldExecuteVertexOpenAPIForRequest(cfg *config.Config, auth *cliproxyauth
 	}
 	requestedModel := PayloadRequestedModel(opts, "")
 	if requestedModel == "" {
-		requestedModel = strings.TrimSpace(gjson.GetBytes(opts.OriginalRequest, "model").String())
+		requestedModel = strings.TrimSpace(ojson.GetBytesNoCopy(opts.OriginalRequest, "model").String())
 	}
 	if requestedModel == "" && len(opts.Metadata) > 0 {
 		if data, errMarshal := json.Marshal(opts.Metadata); errMarshal == nil {
-			requestedModel = strings.TrimSpace(gjson.GetBytes(data, "model").String())
+			requestedModel = strings.TrimSpace(ojson.GetBytesNoCopy(data, "model").String())
 		}
 	}
 	requestedModel = stripVertexAuthPrefix(requestedModel, auth)
@@ -204,7 +205,7 @@ func isVertexOAuthCredential(auth *cliproxyauth.Auth) bool {
 
 func vertexModelOpenAPIRules(data []byte) []config.OAuthModelAlias {
 	var rules []config.OAuthModelAlias
-	for _, item := range gjson.ParseBytes(data).Array() {
+	for _, item := range util.ParseGJSONBytesNoCopy(data).Array() {
 		var rule config.OAuthModelAlias
 		if errUnmarshal := json.Unmarshal([]byte(item.Raw), &rule); errUnmarshal == nil && (strings.TrimSpace(rule.Name) != "" || strings.TrimSpace(rule.Alias) != "") {
 			rules = append(rules, rule)
@@ -449,7 +450,7 @@ func VertexOpenAPILocation(auth *cliproxyauth.Auth, defaultLocation string) stri
 			}
 		}
 	}
-	return "us-central1"
+	return "global"
 }
 
 // VertexAuthBaseURL extracts an optional custom base_url from a Vertex credential.
@@ -488,9 +489,7 @@ func VertexAuthProjectID(auth *cliproxyauth.Auth) string {
 // VertexOpenAPIHostBaseURL returns the Vertex regional, multi-region REP, or global host URL.
 func VertexOpenAPIHostBaseURL(location string) string {
 	loc := strings.TrimSpace(location)
-	if loc == "" {
-		loc = "us-central1"
-	} else if strings.EqualFold(loc, "global") {
+	if loc == "" || strings.EqualFold(loc, "global") {
 		return "https://aiplatform.googleapis.com"
 	} else if strings.EqualFold(loc, "us") || strings.EqualFold(loc, "eu") {
 		return fmt.Sprintf("https://aiplatform.%s.rep.googleapis.com", strings.ToLower(loc))
@@ -504,7 +503,7 @@ func VertexServiceAccountOpenAPIBaseURL(baseURL, version, projectID, location st
 	explicitLoc := strings.TrimSpace(location)
 	loc := explicitLoc
 	if loc == "" {
-		loc = "us-central1"
+		loc = "global"
 	}
 	ver := strings.TrimSpace(version)
 	if ver == "" {
@@ -586,14 +585,34 @@ func rewriteVertexOpenAPILocation(base, location string) string {
 	return rewritten
 }
 
-func vertexOpenAPIHasVersionSegment(base string) bool {
+func vertexURLPath(base string) string {
 	if base == "" {
+		return ""
+	}
+	s := base
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	pathStart := strings.IndexByte(s, '/')
+	if pathStart < 0 {
+		return ""
+	}
+	return s[pathStart:]
+}
+
+// VertexAPIVersionSuffix reports whether the base URL's path portion ends with
+// a Google API version segment such as "/v1" or "/v1beta1". Only the URL path
+// is inspected so bare hostnames like "http://vertex1" or "http://v1-gateway"
+// are not mistaken for a version segment.
+func VertexAPIVersionSuffix(base string) bool {
+	path := strings.TrimRight(vertexURLPath(base), "/")
+	if path == "" {
 		return false
 	}
-	if strings.Contains(base, "/v1/") || strings.Contains(base, "/v1beta1/") {
-		return true
-	}
-	seg := base[strings.LastIndexByte(base, '/')+1:]
+	seg := path[strings.LastIndexByte(path, '/')+1:]
 	if len(seg) < 2 || seg[0] != 'v' {
 		return false
 	}
@@ -609,4 +628,15 @@ func vertexOpenAPIHasVersionSegment(base string) bool {
 		}
 	}
 	return hasDigit
+}
+
+func vertexOpenAPIHasVersionSegment(base string) bool {
+	if base == "" {
+		return false
+	}
+	if VertexAPIVersionSuffix(base) {
+		return true
+	}
+	path := vertexURLPath(base)
+	return strings.Contains(path, "/v1/") || strings.Contains(path, "/v1beta1/")
 }

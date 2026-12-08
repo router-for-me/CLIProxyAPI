@@ -2,9 +2,11 @@ package auth
 
 import (
 	"context"
+	"maps"
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -241,7 +243,16 @@ func mergeAuthSaveDelta(target, before, after *Auth, preserveConcurrent bool) {
 	next := reflect.ValueOf(after).Elem()
 	for i := 0; i < dst.NumField(); i++ {
 		field := dst.Type().Field(i)
-		if field.PkgPath != "" || field.Name == "ID" || field.Name == "RegistrationEpoch" || field.Name == "CredentialVersion" || field.Name == "Generation" || field.Name == "RejectedAccessToken" || field.Name == "RejectedSIWCAccessToken" {
+		switch field.Name {
+		case "ID", "RegistrationEpoch", "CredentialVersion", "Generation",
+			"RejectedAccessToken", "RejectedSIWCAccessToken",
+			"RejectedRefreshToken", "RejectedSIWCRefreshToken", "RenewalWarnedRefreshToken",
+			"RequiresSignIn", "RefreshError", "RenewalEventAt",
+			"AdoptedAt", "InferenceVerified", "LastInferenceVerifiedAt",
+			"RenewalVerified", "LastRenewalVerifiedAt":
+			continue
+		}
+		if field.PkgPath != "" {
 			continue
 		}
 		d, b, n := dst.Field(i), base.Field(i), next.Field(i)
@@ -268,6 +279,11 @@ func mergeAuthSaveDelta(target, before, after *Auth, preserveConcurrent bool) {
 				if d.IsNil() {
 					d.Set(reflect.MakeMap(d.Type()))
 				}
+				if field.Name == "ModelStates" && newValue.IsValid() && !newValue.IsNil() {
+					if ms, ok := newValue.Interface().(*ModelState); ok {
+						newValue = reflect.ValueOf(ms.Clone())
+					}
+				}
 				d.SetMapIndex(key, newValue)
 			}
 			continue
@@ -275,6 +291,67 @@ func mergeAuthSaveDelta(target, before, after *Auth, preserveConcurrent bool) {
 		if !preserveConcurrent {
 			d.Set(n)
 		}
+	}
+	mergeRuntimeCooldownSaveDelta(target, before, after, preserveConcurrent)
+}
+
+func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurrent bool) {
+	if target == nil || before == nil || after == nil {
+		return
+	}
+	if !after.forceCooldownUntil.Equal(before.forceCooldownUntil) && (!preserveConcurrent || target.forceCooldownUntil.Equal(before.forceCooldownUntil)) {
+		target.forceCooldownUntil = after.forceCooldownUntil
+	}
+	if !after.quotaForceCooldownUntil.Equal(before.quotaForceCooldownUntil) && (!preserveConcurrent || target.quotaForceCooldownUntil.Equal(before.quotaForceCooldownUntil)) {
+		target.quotaForceCooldownUntil = after.quotaForceCooldownUntil
+	}
+	if !after.credQuotaForceUntil.Equal(before.credQuotaForceUntil) && (!preserveConcurrent || target.credQuotaForceUntil.Equal(before.credQuotaForceUntil)) {
+		target.credQuotaForceUntil = after.credQuotaForceUntil
+	}
+	if !after.credentialRetryAfter.Equal(before.credentialRetryAfter) && (!preserveConcurrent || target.credentialRetryAfter.Equal(before.credentialRetryAfter)) {
+		target.credentialRetryAfter = after.credentialRetryAfter
+	}
+	if !after.authCredentialRebindUntil.Equal(before.authCredentialRebindUntil) && (!preserveConcurrent || target.authCredentialRebindUntil.Equal(before.authCredentialRebindUntil)) {
+		target.authCredentialRebindUntil = after.authCredentialRebindUntil
+	}
+	if !after.nonAuthCredentialRetryAfter.Equal(before.nonAuthCredentialRetryAfter) && (!preserveConcurrent || target.nonAuthCredentialRetryAfter.Equal(before.nonAuthCredentialRetryAfter)) {
+		target.nonAuthCredentialRetryAfter = after.nonAuthCredentialRetryAfter
+	}
+	if !cooldownErrorEqual(after.nonAuthCredentialLastError, before.nonAuthCredentialLastError) && (!preserveConcurrent || cooldownErrorEqual(target.nonAuthCredentialLastError, before.nonAuthCredentialLastError)) {
+		target.nonAuthCredentialLastError = cloneError(after.nonAuthCredentialLastError)
+	}
+	if !after.nonAuthCredentialRebindUntil.Equal(before.nonAuthCredentialRebindUntil) && (!preserveConcurrent || target.nonAuthCredentialRebindUntil.Equal(before.nonAuthCredentialRebindUntil)) {
+		target.nonAuthCredentialRebindUntil = after.nonAuthCredentialRebindUntil
+	}
+	if !after.nonQuotaCooldownUntil.Equal(before.nonQuotaCooldownUntil) && (!preserveConcurrent || target.nonQuotaCooldownUntil.Equal(before.nonQuotaCooldownUntil)) {
+		target.nonQuotaCooldownUntil = after.nonQuotaCooldownUntil
+	}
+	if after.forceCooldownSeeded != before.forceCooldownSeeded && (!preserveConcurrent || target.forceCooldownSeeded == before.forceCooldownSeeded) {
+		target.forceCooldownSeeded = after.forceCooldownSeeded
+	}
+	if after.cooldownRecordedSeq != before.cooldownRecordedSeq && (!preserveConcurrent || target.cooldownRecordedSeq == before.cooldownRecordedSeq) {
+		target.cooldownRecordedSeq = after.cooldownRecordedSeq
+	}
+	if !maps.Equal(after.Quota.cooldownSignals, before.Quota.cooldownSignals) && (!preserveConcurrent || maps.Equal(target.Quota.cooldownSignals, before.Quota.cooldownSignals)) {
+		target.Quota.cooldownSignals = maps.Clone(after.Quota.cooldownSignals)
+	}
+	if after.Quota.cooldownEvaluated != before.Quota.cooldownEvaluated && (!preserveConcurrent || target.Quota.cooldownEvaluated == before.Quota.cooldownEvaluated) {
+		target.Quota.cooldownEvaluated = after.Quota.cooldownEvaluated
+	}
+	if (before.Unavailable || before.Quota.Exceeded) &&
+		after.Unavailable == before.Unavailable &&
+		after.NextRetryAfter.Equal(before.NextRetryAfter) &&
+		!target.Unavailable && target.NextRetryAfter.IsZero() &&
+		(!target.Quota.Exceeded || target.Quota.NextRecoverAt.IsZero()) {
+		target.forceCooldownUntil = time.Time{}
+		target.quotaForceCooldownUntil = time.Time{}
+		target.credQuotaForceUntil = time.Time{}
+		target.credentialRetryAfter = time.Time{}
+		target.authCredentialRebindUntil = time.Time{}
+		target.nonAuthCredentialRetryAfter = time.Time{}
+		target.nonAuthCredentialLastError = nil
+		target.nonAuthCredentialRebindUntil = time.Time{}
+		target.nonQuotaCooldownUntil = time.Time{}
 	}
 }
 
@@ -364,10 +441,36 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		return false, false
 	}
 	mergeAuthSaveDelta(updated, existingBeforeSave, current, false)
-	if current.Generation > updated.Generation {
-		updated.Generation = current.Generation
-	}
+	preserveManagerOwnedRuntimeState(updated, current)
 	m.auths[id] = updated.Clone()
 	m.mu.Unlock()
 	return true, false
+}
+
+// preserveManagerOwnedRuntimeState copies live manager-owned runtime fields
+// skipped by mergeAuthSaveDelta from current onto target so metadata-only
+// saves never roll back concurrent revocation, rejection, or verification updates.
+func preserveManagerOwnedRuntimeState(target, current *Auth) {
+	if target == nil || current == nil {
+		return
+	}
+	if current.CredentialVersion > target.CredentialVersion {
+		target.CredentialVersion = current.CredentialVersion
+	}
+	if current.Generation > target.Generation {
+		target.Generation = current.Generation
+	}
+	target.RejectedAccessToken = current.RejectedAccessToken
+	target.RejectedSIWCAccessToken = current.RejectedSIWCAccessToken
+	target.RejectedRefreshToken = current.RejectedRefreshToken
+	target.RejectedSIWCRefreshToken = current.RejectedSIWCRefreshToken
+	target.RenewalWarnedRefreshToken = current.RenewalWarnedRefreshToken
+	target.RequiresSignIn = current.RequiresSignIn
+	target.RefreshError = cloneError(current.RefreshError)
+	target.RenewalEventAt = current.RenewalEventAt
+	target.AdoptedAt = current.AdoptedAt
+	target.InferenceVerified = current.InferenceVerified
+	target.LastInferenceVerifiedAt = current.LastInferenceVerifiedAt
+	target.RenewalVerified = current.RenewalVerified
+	target.LastRenewalVerifiedAt = current.LastRenewalVerifiedAt
 }

@@ -1,17 +1,11 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"io/fs"
-	"os"
+	"bytes"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 )
 
 func TestArgvEnablesBoolFlag(t *testing.T) {
@@ -229,73 +223,53 @@ func TestResolveManagementBaseURL(t *testing.T) {
 	}
 }
 
-const seededConfigTestSecret = "git-seed-plaintext-secret"
-
-// persistSeededConfigForTest seeds content into configFilePath and returns what each
-// persist call found in that file.
-func persistSeededConfigForTest(t *testing.T, configFilePath, content string) ([]string, error) {
-	t.Helper()
-	if errMkdir := os.MkdirAll(filepath.Dir(configFilePath), 0o700); errMkdir != nil {
-		t.Fatalf("create config directory: %v", errMkdir)
+func TestLoadPluginBootstrapConfigDoesNotRewriteFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := []byte("port: 8317\nmanagement:\n  secret-key: bootstrap-secret\n")
+	if errCreate := config.CreateConfigFile(path, raw); errCreate != nil {
+		t.Fatal(errCreate)
 	}
-	if errWrite := os.WriteFile(configFilePath, []byte(content), 0o600); errWrite != nil {
-		t.Fatalf("write config: %v", errWrite)
+	cfg := loadPluginBootstrapConfig(path)
+	if cfg.Port != 8317 || cfg.ServerID != "" {
+		t.Fatalf("plugin config port = %d, server ID = %q", cfg.Port, cfg.ServerID)
 	}
-	var persisted []string
-	errPersist := persistSeededConfig(context.Background(), configFilePath, func(context.Context) error {
-		data, errRead := os.ReadFile(configFilePath)
-		if errRead != nil {
-			return errRead
-		}
-		persisted = append(persisted, string(data))
-		return nil
-	})
-	return persisted, errPersist
-}
-
-func TestPersistSeededConfigHashesSecretBeforePersisting(t *testing.T) {
-	configFilePath := filepath.Join(t.TempDir(), "config", "config.yaml")
-	persisted, errPersist := persistSeededConfigForTest(t, configFilePath, "port: 8317\nremote-management:\n  secret-key: "+seededConfigTestSecret+"\n")
-	if errPersist != nil {
-		t.Fatalf("persistSeededConfig() error = %v", errPersist)
-	}
-	if len(persisted) != 1 {
-		t.Fatalf("persist calls = %d, want 1", len(persisted))
-	}
-	if strings.Contains(persisted[0], seededConfigTestSecret) {
-		t.Fatalf("persisted the plaintext management secret:\n%s", persisted[0])
-	}
-	var doc struct {
-		RemoteManagement struct {
-			SecretKey string `yaml:"secret-key"`
-		} `yaml:"remote-management"`
-	}
-	if errParse := yaml.Unmarshal([]byte(persisted[0]), &doc); errParse != nil {
-		t.Fatalf("parse persisted config: %v", errParse)
-	}
-	if errCompare := bcrypt.CompareHashAndPassword([]byte(doc.RemoteManagement.SecretKey), []byte(seededConfigTestSecret)); errCompare != nil {
-		t.Fatalf("persisted secret %q is not the bcrypt hash of the plaintext secret", doc.RemoteManagement.SecretKey)
+	got, errRead := config.ReadConfigFile(path)
+	if errRead != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("plugin bootstrap changed the config: %q, %v", got, errRead)
 	}
 }
 
-// The template copy is removed when refused, so the next start seeds again and fails
-// again instead of running from a config the repository never received.
-func TestPersistSeededConfigRefusesConfigThatKeepsPlaintextSecret(t *testing.T) {
-	for name, content := range map[string]string{
-		"unparsable":      "remote-management:\n  secret-key: " + seededConfigTestSecret + "\nport: [8317\n",
-		"anchored secret": "defaults: &management\n  secret-key: " + seededConfigTestSecret + "\nmanagement: *management\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			configFilePath := filepath.Join(t.TempDir(), "config", "config.yaml")
-			persisted, errPersist := persistSeededConfigForTest(t, configFilePath, content)
-			if errPersist == nil {
-				t.Fatal("persistSeededConfig() succeeded, want the seed refused")
+func TestParseObjectStoreAllowUnconditional(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    bool
+		wantErr bool
+	}{
+		{name: "empty defaults false", raw: "", want: false},
+		{name: "whitespace defaults false", raw: "   ", want: false},
+		{name: "true", raw: "true", want: true},
+		{name: "uppercase TRUE", raw: "TRUE", want: true},
+		{name: "numeric 1", raw: "1", want: true},
+		{name: "false", raw: "false", want: false},
+		{name: "numeric 0", raw: "0", want: false},
+		{name: "invalid value", raw: "yes", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, errParse := parseObjectStoreAllowUnconditional(tt.raw)
+			if tt.wantErr {
+				if errParse == nil {
+					t.Fatalf("parseObjectStoreAllowUnconditional(%q) error = nil, want error", tt.raw)
+				}
+				return
 			}
-			if len(persisted) != 0 {
-				t.Fatalf("persisted a config that still holds the plaintext secret:\n%s", persisted[0])
+			if errParse != nil {
+				t.Fatalf("parseObjectStoreAllowUnconditional(%q) unexpected error: %v", tt.raw, errParse)
 			}
-			if _, errStat := os.Stat(configFilePath); !errors.Is(errStat, fs.ErrNotExist) {
-				t.Fatalf("refused template copy left in place (stat error = %v)", errStat)
+			if got != tt.want {
+				t.Fatalf("parseObjectStoreAllowUnconditional(%q) = %t, want %t", tt.raw, got, tt.want)
 			}
 		})
 	}

@@ -5,18 +5,22 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 	"github.com/tiktoken-go/tokenizer"
 )
 
 func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	if _, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel); errExpand != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
+	}
 
 	from := opts.SourceFormat
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
@@ -30,21 +34,24 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 		originalTranslatedForPayload, _, _ = helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, opts.Headers, e.cfg, e.Identifier(), from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
 	}
 
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged)
-	if err != nil {
+	doc := ojson.NewDoc(body)
+	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body, _ = sjson.DeleteBytes(body, "previous_response_id")
-	body, _ = sjson.DeleteBytes(body, "generate")
-	body, _ = sjson.DeleteBytes(body, "prompt_cache_retention")
-	body, _ = sjson.DeleteBytes(body, "safety_identifier")
-	body, _ = sjson.DeleteBytes(body, "stream_options")
-	body = helps.SetBoolIfDifferent(body, "stream", false)
-	body = normalizeCodexInstructions(body, helps.IsNativeCodexRequest(req.Payload, opts))
+	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	_ = doc.Delete("previous_response_id")
+	helps.StripCodexSessionInstructionMarker(doc, from)
+	_ = doc.Delete("generate")
+	_ = doc.Delete("prompt_cache_retention")
+	_ = doc.Delete("safety_identifier")
+	_ = doc.Delete("stream_options")
+	helps.SetBoolIfDifferentDoc(doc, "stream", false)
+	normalizeCodexInstructionsDoc(doc, helps.IsNativeCodexRequest(req.Payload, opts))
 
-	body = helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts)(body)
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth))
+	helps.FinalizePayloadDoc(ctx, doc)
+	body = doc.Bytes()
 	enc, err := tokenizerForCodexModel(baseModel)
 	if err != nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("codex executor: tokenizer init failed: %w", err)
@@ -65,6 +72,9 @@ func tokenizerForCodexModel(model string) (tokenizer.Codec, error) {
 	switch {
 	case sanitized == "":
 		return tokenizer.Get(tokenizer.Cl100kBase)
+	case sanitized == "gpt-6", strings.HasPrefix(sanitized, "gpt-6."), strings.HasPrefix(sanitized, "gpt-6-"):
+		// Use o200k_base as an estimate until a GPT-6 tokenizer is known.
+		return tokenizer.Get(tokenizer.O200kBase)
 	case strings.HasPrefix(sanitized, "gpt-5"):
 		return tokenizer.ForModel(tokenizer.GPT5)
 	case strings.HasPrefix(sanitized, "gpt-4.1"):
@@ -88,7 +98,7 @@ func countCodexInputTokens(enc tokenizer.Codec, body []byte) (int64, error) {
 		return 0, nil
 	}
 
-	root := gjson.ParseBytes(body)
+	root := util.ParseGJSONBytesNoCopy(body)
 	var segments []string
 
 	if inst := strings.TrimSpace(root.Get("instructions").String()); inst != "" {
@@ -96,14 +106,26 @@ func countCodexInputTokens(enc tokenizer.Codec, body []byte) (int64, error) {
 	}
 
 	inputItems := root.Get("input")
-	if inputItems.IsArray() {
+	if inputItems.Type == ojson.String {
+		if text := strings.TrimSpace(inputItems.String()); text != "" {
+			segments = append(segments, text)
+		}
+	} else if inputItems.IsArray() {
 		arr := inputItems.Array()
 		for i := range arr {
 			item := arr[i]
-			switch item.Get("type").String() {
+			itemType := item.Get("type").String()
+			if itemType == "" && item.Get("role").String() != "" && item.Get("content").Exists() {
+				itemType = "message"
+			}
+			switch itemType {
 			case "message":
 				content := item.Get("content")
-				if content.IsArray() {
+				if content.Type == ojson.String {
+					if text := strings.TrimSpace(content.String()); text != "" {
+						segments = append(segments, text)
+					}
+				} else if content.IsArray() {
 					parts := content.Array()
 					for j := range parts {
 						part := parts[j]
@@ -144,7 +166,7 @@ func countCodexInputTokens(enc tokenizer.Codec, body []byte) (int64, error) {
 			}
 			if params := tool.Get("parameters"); params.Exists() {
 				val := params.Raw
-				if params.Type == gjson.String {
+				if params.Type == ojson.String {
 					val = params.String()
 				}
 				if trimmed := strings.TrimSpace(val); trimmed != "" {
@@ -161,7 +183,7 @@ func countCodexInputTokens(enc tokenizer.Codec, body []byte) (int64, error) {
 		}
 		if schema := textFormat.Get("schema"); schema.Exists() {
 			val := schema.Raw
-			if schema.Type == gjson.String {
+			if schema.Type == ojson.String {
 				val = schema.String()
 			}
 			if trimmed := strings.TrimSpace(val); trimmed != "" {

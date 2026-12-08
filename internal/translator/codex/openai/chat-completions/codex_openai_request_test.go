@@ -1,12 +1,49 @@
 package chat_completions
 
 import (
-	"regexp"
+	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 )
+
+func TestConvertOpenAIRequestToCodex_MaxOutputTokens(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"no limit", `{}`, ""},
+		{"max_tokens", `{"max_tokens":1024}`, "1024"},
+		{"max_completion_tokens", `{"max_completion_tokens":2048}`, "2048"},
+		{"max_output_tokens fallback", `{"max_output_tokens":4096}`, "4096"},
+		{"completion limit takes precedence", `{"max_completion_tokens":1024,"max_tokens":2048,"max_output_tokens":4096}`, "1024"},
+		{"max_tokens takes precedence over output limit", `{"max_tokens":1024,"max_output_tokens":2048}`, "1024"},
+		{"invalid completion limit skipped", `{"max_completion_tokens":"1024","max_tokens":2048}`, "2048"},
+		{"null completion limit skipped", `{"max_completion_tokens":null,"max_tokens":2048}`, "2048"},
+		{"invalid legacy limits skipped", `{"max_completion_tokens":false,"max_tokens":{},"max_output_tokens":4096}`, "4096"},
+		{"zero takes precedence", `{"max_completion_tokens":0,"max_tokens":2048}`, "0"},
+		{"non-numeric limits ignored", `{"max_completion_tokens":"1024","max_tokens":null,"max_output_tokens":true}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, errConvert := ConvertOpenAIRequestToCodex("codex-test", []byte(tt.input), false)
+			if errConvert != nil {
+				t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "max_output_tokens").Raw; got != tt.want {
+				t.Fatalf("max_output_tokens = %q, want %q; output=%s", got, tt.want, out)
+			}
+			for _, path := range []string{"max_completion_tokens", "max_tokens"} {
+				if ojson.GetBytesNoCopy(out, path).Exists() {
+					t.Fatalf("%s should not be forwarded; output=%s", path, out)
+				}
+			}
+		})
+	}
+}
 
 // Basic tool-call: system + user + assistant(tool_calls, no content) + tool result.
 // Expects developer msg + user msg + function_call + function_call_output.
@@ -52,9 +89,9 @@ func TestToolCallSimple(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 	if len(items) != 4 {
-		t.Fatalf("expected 4 input items, got %d: %s", len(items), gjson.Get(result, "input").Raw)
+		t.Fatalf("expected 4 input items, got %d: %s", len(items), ojson.Get(result, "input").Raw)
 	}
 
 	// system -> developer
@@ -141,10 +178,10 @@ func TestToolCallWithContent(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 	// user + assistant(with content) + function_call + function_call_output
 	if len(items) != 4 {
-		t.Fatalf("expected 4 input items, got %d: %s", len(items), gjson.Get(result, "input").Raw)
+		t.Fatalf("expected 4 input items, got %d: %s", len(items), ojson.Get(result, "input").Raw)
 	}
 
 	if items[0].Get("role").String() != "user" {
@@ -218,7 +255,7 @@ func TestToolCallOutputWithMultimodalContent(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	output := gjson.Get(result, "input.2.output")
+	output := ojson.Get(result, "input.2.output")
 	if !output.IsArray() {
 		t.Fatalf("expected tool output to be an array, got: %s", output.Raw)
 	}
@@ -307,7 +344,7 @@ func TestToolCallOutputWithStringifiedImageContent(t *testing.T) {
 			}`)
 
 			out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-			output := gjson.GetBytes(out, "input.2.output")
+			output := ojson.GetBytesNoCopy(out, "input.2.output")
 			if !output.IsArray() {
 				t.Fatalf("expected stringified image output to be an array, got: %s", output.Raw)
 			}
@@ -365,8 +402,8 @@ func TestToolCallOutputKeepsNonImageStrings(t *testing.T) {
 			}`)
 
 			out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-			output := gjson.GetBytes(out, "input.2.output")
-			if output.Type != gjson.String {
+			output := ojson.GetBytesNoCopy(out, "input.2.output")
+			if output.Type != ojson.String {
 				t.Fatalf("expected output to remain a string, got: %s", output.Raw)
 			}
 			if output.String() != tt.expectedOutput {
@@ -406,9 +443,9 @@ func TestToolCallOutputFallsBackForInvalidStructuredParts(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	parts := gjson.Get(result, "input.2.output").Array()
+	parts := ojson.Get(result, "input.2.output").Array()
 	if len(parts) != 3 {
-		t.Fatalf("expected 3 output parts, got %d: %s", len(parts), gjson.Get(result, "input.2.output").Raw)
+		t.Fatalf("expected 3 output parts, got %d: %s", len(parts), ojson.Get(result, "input.2.output").Raw)
 	}
 
 	expectedFallbacks := []string{
@@ -463,9 +500,9 @@ func TestToolCallOutputWithNonStringJSONContent(t *testing.T) {
 			out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 			result := string(out)
 
-			output := gjson.Get(result, "input.2.output")
+			output := ojson.Get(result, "input.2.output")
 			if !output.Exists() {
-				t.Fatalf("expected output field to exist: %s", gjson.Get(result, "input.2").Raw)
+				t.Fatalf("expected output field to exist: %s", ojson.Get(result, "input.2").Raw)
 			}
 			if output.String() != tt.expectedOutput {
 				t.Fatalf("expected output %s, got %s", tt.expectedOutput, output.String())
@@ -489,9 +526,9 @@ func TestConvertOpenAIRequestToCodexPreservesInputAudio(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.5", input, true)
-	parts := gjson.GetBytes(out, "input.0.content").Array()
+	parts := ojson.GetBytesNoCopy(out, "input.0.content").Array()
 	if len(parts) != 2 {
-		t.Fatalf("expected 2 content parts, got %d: %s", len(parts), gjson.GetBytes(out, "input.0.content").Raw)
+		t.Fatalf("expected 2 content parts, got %d: %s", len(parts), ojson.GetBytesNoCopy(out, "input.0.content").Raw)
 	}
 	if parts[0].Get("type").String() != "input_text" || parts[0].Get("text").String() != "Transcribe this audio verbatim." {
 		t.Fatalf("part 0: expected input_text with prompt text, got %s", parts[0].Raw)
@@ -499,11 +536,11 @@ func TestConvertOpenAIRequestToCodexPreservesInputAudio(t *testing.T) {
 	if parts[1].Get("type").String() != "input_audio" {
 		t.Fatalf("part 1: expected input_audio, got %s", parts[1].Raw)
 	}
-	if parts[1].Get("data").String() != "SUQzBA==" {
-		t.Fatalf("part 1: expected audio data to be preserved, got %s", parts[1].Get("data").String())
+	if parts[1].Get("input_audio.data").String() != "SUQzBA==" {
+		t.Fatalf("part 1: expected nested audio data to be preserved, got %s", parts[1].Raw)
 	}
-	if parts[1].Get("format").String() != "mp3" {
-		t.Fatalf("part 1: expected audio format mp3, got %s", parts[1].Get("format").String())
+	if parts[1].Get("input_audio.format").String() != "mp3" {
+		t.Fatalf("part 1: expected nested audio format mp3, got %s", parts[1].Raw)
 	}
 }
 
@@ -563,10 +600,10 @@ func TestMultipleToolCalls(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 	// user + 3 function_call + 3 function_call_output = 7
 	if len(items) != 7 {
-		t.Fatalf("expected 7 input items, got %d: %s", len(items), gjson.Get(result, "input").Raw)
+		t.Fatalf("expected 7 input items, got %d: %s", len(items), ojson.Get(result, "input").Raw)
 	}
 
 	if items[0].Get("role").String() != "user" {
@@ -634,7 +671,7 @@ func TestNoSpuriousEmptyAssistantMessage(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 
 	for i, item := range items {
 		typ := item.Get("type").String()
@@ -649,7 +686,7 @@ func TestNoSpuriousEmptyAssistantMessage(t *testing.T) {
 
 	// should be exactly: user + function_call + function_call_output
 	if len(items) != 3 {
-		t.Fatalf("expected 3 input items (user + function_call + function_call_output), got %d: %s", len(items), gjson.Get(result, "input").Raw)
+		t.Fatalf("expected 3 input items (user + function_call + function_call_output), got %d: %s", len(items), ojson.Get(result, "input").Raw)
 	}
 	if items[0].Get("type").String() != "message" || items[0].Get("role").String() != "user" {
 		t.Errorf("item 0: expected user message")
@@ -698,10 +735,10 @@ func TestMultiTurnToolCalling(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 	// user, func_call(r1), func_output(r1), assistant text, user, func_call(r2), func_output(r2)
 	if len(items) != 7 {
-		t.Fatalf("expected 7 input items, got %d: %s", len(items), gjson.Get(result, "input").Raw)
+		t.Fatalf("expected 7 input items, got %d: %s", len(items), ojson.Get(result, "input").Raw)
 	}
 
 	for i, item := range items {
@@ -782,10 +819,10 @@ func TestToolNameShortening(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 
 	// find function_call
-	var funcCallItem gjson.Result
+	var funcCallItem ojson.Result
 	for _, item := range items {
 		if item.Get("type").String() == "function_call" {
 			funcCallItem = item
@@ -812,6 +849,86 @@ func TestToolNameShortening(t *testing.T) {
 	}
 }
 
+func TestNestedCustomToolDeclaration(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		format string
+		want   string
+	}{
+		{"grammar", `,"format":{"type":"grammar","grammar":{"syntax":"lark","definition":"start: patch"}}`, `{"type":"grammar","syntax":"lark","definition":"start: patch"}`},
+		{"text", `,"format":{"type":"text"}`, `{"type":"text"}`},
+		{"default", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"messages":[
+					{"role":"assistant","tool_calls":[{"id":"call_patch","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"patch\"}"}}]},
+					{"role":"tool","tool_call_id":"call_patch","content":"done"}
+				],
+				"tools":[
+					{"type":"function","function":{"name":"bash"}},
+					{"type":"function","function":{"name":"read_bash"}},
+					{"type":"function","function":{"name":"stop_bash"}},
+					{"type":"function","function":{"name":"list_bash"}},
+					{"type":"custom","custom":{"name":"apply_patch","description":"Edit files"` + tt.format + `}}
+				],
+				"tool_choice":{"type":"custom","custom":{"name":"apply_patch"}}
+			}`)
+			out, errConvert := ConvertOpenAIRequestToCodex("codex-test", input, true)
+			if errConvert != nil {
+				t.Fatal(errConvert)
+			}
+			tool := ojson.GetBytesNoCopy(out, "tools.4")
+			if tool.Get("custom").Exists() {
+				t.Fatalf("unknown parameter tools[4].custom would be sent upstream: %s", tool.Raw)
+			}
+			if tool.Get("type").String() != "custom" || tool.Get("name").String() != "apply_patch" || tool.Get("description").String() != "Edit files" {
+				t.Fatalf("unexpected custom declaration: %s", tool.Raw)
+			}
+			if got, want := tool.Get("format").Value(), ojson.Parse(tt.want).Value(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("format = %v, want %v", got, want)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != "apply_patch" {
+				t.Fatalf("tool_choice.name = %q, want apply_patch", got)
+			}
+			if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "custom_tool_call" {
+				t.Fatalf("history call type = %q, want custom_tool_call", got)
+			}
+			if got := ojson.GetBytesNoCopy(out, "input.0.input").String(); got != "patch" {
+				t.Fatalf("history input = %q, want patch", got)
+			}
+			if got := ojson.GetBytesNoCopy(out, "input.1.type").String(); got != "custom_tool_call_output" {
+				t.Fatalf("history output type = %q, want custom_tool_call_output", got)
+			}
+		})
+	}
+}
+
+func TestNestedCustomToolNameShortening(t *testing.T) {
+	name := strings.Repeat("custom_tool_", 7)
+	input := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_long","type":"function","function":{"name":"` + name + `","arguments":"raw"}}]},{"role":"tool","tool_call_id":"call_long","content":"ok"}],"tools":[{"type":"custom","custom":{"name":"` + name + `"}}],"tool_choice":{"type":"custom","custom":{"name":"` + name + `"}}}`)
+	out, errConvert := ConvertOpenAIRequestToCodex("codex-test", input, true)
+	if errConvert != nil {
+		t.Fatal(errConvert)
+	}
+	shortName := ojson.GetBytesNoCopy(out, "tools.0.name").String()
+	if shortName == "" || shortName == name || len(shortName) > 64 {
+		t.Fatalf("unexpected shortened custom name: %q", shortName)
+	}
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != shortName {
+		t.Fatalf("tool_choice.name = %q, want %q", got, shortName)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "custom_tool_call" {
+		t.Fatalf("input.0.type = %q, want custom_tool_call", got)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.name").String(); got != shortName {
+		t.Fatalf("input.0.name = %q, want %q", got, shortName)
+	}
+	if got := buildReverseMapFromOriginalOpenAI(input)[shortName]; got != name {
+		t.Fatalf("reverse mapping = %q, want %q", got, name)
+	}
+}
+
 func TestCustomToolNameShortening(t *testing.T) {
 	longName := "a_very_long_custom_tool_name_that_exceeds_sixty_four_characters_limit_test"
 	if len(longName) <= 64 {
@@ -833,9 +950,9 @@ func TestCustomToolNameShortening(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 3 {
-		t.Fatalf("expected user, custom call, and custom output, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected user, custom call, and custom output, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[1].Get("type").String(); got != "custom_tool_call" {
 		t.Fatalf("expected custom_tool_call, got %s", items[1].Raw)
@@ -844,13 +961,13 @@ func TestCustomToolNameShortening(t *testing.T) {
 	if shortName == longName || len(shortName) > 64 {
 		t.Fatalf("expected shortened custom tool name, got %q", shortName)
 	}
-	if got := gjson.GetBytes(out, "tools.0.name").String(); got != shortName {
+	if got := ojson.GetBytesNoCopy(out, "tools.0.name").String(); got != shortName {
 		t.Fatalf("expected custom declaration name %q, got %q", shortName, got)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.type").String(); got != "custom" {
-		t.Fatalf("expected custom tool choice, got %s", gjson.GetBytes(out, "tool_choice").Raw)
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.type").String(); got != "custom" {
+		t.Fatalf("expected custom tool choice, got %s", ojson.GetBytesNoCopy(out, "tool_choice").Raw)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.name").String(); got != shortName {
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != shortName {
 		t.Fatalf("expected shortened custom tool choice name %q, got %q", shortName, got)
 	}
 	if got := items[2].Get("type").String(); got != "custom_tool_call_output" {
@@ -879,9 +996,9 @@ func TestCustomToolShortNameCollisionPreservesFunctionFamily(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 2 {
-		t.Fatalf("expected function call and output, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected function call and output, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[0].Get("type").String(); got != "function_call" {
 		t.Fatalf("expected colliding original function name to remain function_call, got %s", items[0].Raw)
@@ -889,11 +1006,11 @@ func TestCustomToolShortNameCollisionPreservesFunctionFamily(t *testing.T) {
 	if got := items[1].Get("type").String(); got != "function_call_output" {
 		t.Fatalf("expected colliding function output to remain function_call_output, got %s", items[1].Raw)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.type").String(); got != "function" {
-		t.Fatalf("expected colliding function choice to remain function, got %s", gjson.GetBytes(out, "tool_choice").Raw)
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.type").String(); got != "function" {
+		t.Fatalf("expected colliding function choice to remain function, got %s", ojson.GetBytesNoCopy(out, "tool_choice").Raw)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.name").String(); got != gjson.GetBytes(out, "tools.1.name").String() {
-		t.Fatalf("expected function choice name to match translated declaration, got %s", gjson.GetBytes(out, "tool_choice").Raw)
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != ojson.GetBytesNoCopy(out, "tools.1.name").String() {
+		t.Fatalf("expected function choice name to match translated declaration, got %s", ojson.GetBytesNoCopy(out, "tool_choice").Raw)
 	}
 }
 
@@ -913,9 +1030,9 @@ func TestSameNameCustomAndFunctionDefaultsToFunctionFamily(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 2 {
-		t.Fatalf("expected function call and output, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected function call and output, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[0].Get("type").String(); got != "function_call" {
 		t.Fatalf("expected ambiguous normalized call to preserve function family, got %s", items[0].Raw)
@@ -923,10 +1040,10 @@ func TestSameNameCustomAndFunctionDefaultsToFunctionFamily(t *testing.T) {
 	if got := items[1].Get("type").String(); got != "function_call_output" {
 		t.Fatalf("expected ambiguous output to preserve function family, got %s", items[1].Raw)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.type").String(); got != "function" {
-		t.Fatalf("expected ambiguous function choice to preserve function family, got %s", gjson.GetBytes(out, "tool_choice").Raw)
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.type").String(); got != "function" {
+		t.Fatalf("expected ambiguous function choice to preserve function family, got %s", ojson.GetBytesNoCopy(out, "tool_choice").Raw)
 	}
-	if first, second := gjson.GetBytes(out, "tools.0.name").String(), gjson.GetBytes(out, "tools.1.name").String(); first != second {
+	if first, second := ojson.GetBytesNoCopy(out, "tools.0.name").String(), ojson.GetBytesNoCopy(out, "tools.1.name").String(); first != second {
 		t.Fatalf("expected same-name declarations to use a consistent translated name, got %q and %q", first, second)
 	}
 }
@@ -965,7 +1082,7 @@ func TestEmptyStringContent(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 
 	for i, item := range items {
 		if item.Get("type").String() == "message" && item.Get("role").String() == "assistant" {
@@ -1007,7 +1124,7 @@ func TestCallIDsMatchBetweenCallAndOutput(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	items := gjson.Get(result, "input").Array()
+	items := ojson.Get(result, "input").Array()
 
 	// collect call_ids from function_call items
 	callIDs := make(map[string]bool)
@@ -1082,9 +1199,9 @@ func TestCustomToolCallHistory(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 5 {
-		t.Fatalf("expected 5 input items, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected 5 input items, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 
 	customCall := items[2]
@@ -1114,11 +1231,11 @@ func TestCustomToolCallHistory(t *testing.T) {
 	if got := items[4].Get("content.0.text").String(); got != "The specification is updated." {
 		t.Fatalf("expected final assistant continuation, got %s", items[4].Raw)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.type").String(); got != "custom" {
-		t.Fatalf("expected normalized custom tool choice, got %s", gjson.GetBytes(out, "tool_choice").Raw)
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.type").String(); got != "custom" {
+		t.Fatalf("expected normalized custom tool choice, got %s", ojson.GetBytesNoCopy(out, "tool_choice").Raw)
 	}
-	if got := gjson.GetBytes(out, "tool_choice.name").String(); got != "apply_patch" {
-		t.Fatalf("expected custom tool choice name apply_patch, got %s", gjson.GetBytes(out, "tool_choice").Raw)
+	if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != "apply_patch" {
+		t.Fatalf("expected custom tool choice name apply_patch, got %s", ojson.GetBytesNoCopy(out, "tool_choice").Raw)
 	}
 }
 
@@ -1138,7 +1255,7 @@ func TestCustomToolCallResponseFollowUpRoundTrip(t *testing.T) {
 	}`)
 
 	chatResponse := ConvertCodexResponseToOpenAINonStream(nil, "", originalRequest, nil, upstreamResponse, nil)
-	assistantMessage := gjson.GetBytes(chatResponse, "choices.0.message")
+	assistantMessage := ojson.GetBytesNoCopy(chatResponse, "choices.0.message")
 	if got := assistantMessage.Get("tool_calls.0.type").String(); got != "function" {
 		t.Fatalf("expected response to normalize custom call as function, got %s", assistantMessage.Raw)
 	}
@@ -1155,9 +1272,9 @@ func TestCustomToolCallResponseFollowUpRoundTrip(t *testing.T) {
 		"tools":[{"type":"custom","name":"apply_patch","description":"Apply a patch."}]
 	}`)
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", followUpRequest, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 3 {
-		t.Fatalf("expected user, custom call, and custom output, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected user, custom call, and custom output, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[1].Get("type").String(); got != "custom_tool_call" {
 		t.Fatalf("expected custom_tool_call after response round trip, got %s", items[1].Raw)
@@ -1188,9 +1305,9 @@ func TestMixedToolCallHistoryPreservesCallFamilies(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 5 {
-		t.Fatalf("expected 5 input items, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected 5 input items, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 
 	expectedTypes := []string{"message", "function_call", "custom_tool_call", "custom_tool_call_output", "function_call_output"}
@@ -1223,9 +1340,9 @@ func TestToolCallHistoryAllowsReusedCallIDAcrossRounds(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 5 {
-		t.Fatalf("expected 5 input items, got %d: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected 5 input items, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[2].Get("type").String(); got != "function_call_output" {
 		t.Fatalf("expected first reused call output to remain function_call_output, got %s", items[2].Raw)
@@ -1247,9 +1364,9 @@ func TestCustomToolCallHistorySynthesizesMissingCallID(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 2 {
-		t.Fatalf("expected orphan output to be dropped and missing ID pair preserved, got %d items: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected orphan output to be dropped and missing ID pair preserved, got %d items: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[0].Get("type").String(); got != "custom_tool_call" {
 		t.Fatalf("expected custom_tool_call, got %s", items[0].Raw)
@@ -1280,9 +1397,9 @@ func TestToolCallHistoryClearsUnmatchedCallAtNewBatch(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 3 {
-		t.Fatalf("expected two calls and one output, got %d items: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected two calls and one output, got %d items: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[2].Get("type").String(); got != "function_call_output" {
 		t.Fatalf("expected new batch output to match function call, got %s", items[2].Raw)
@@ -1302,9 +1419,9 @@ func TestToolCallOutputWithoutIDUsesPendingCall(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 4 {
-		t.Fatalf("expected two calls and two outputs, got %d items: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected two calls and two outputs, got %d items: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[2].Get("type").String(); got != "function_call_output" {
 		t.Fatalf("expected first empty-ID output to match function call, got %s", items[2].Raw)
@@ -1334,9 +1451,9 @@ func TestAmbiguousDuplicateToolCallIDsAreDropped(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 1 || items[0].Get("role").String() != "user" {
-		t.Fatalf("expected ambiguous calls and outputs to be dropped, got %s", gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected ambiguous calls and outputs to be dropped, got %s", ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 }
 
@@ -1356,9 +1473,9 @@ func TestOrphanAndDuplicateToolCallOutputsAreDropped(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	items := gjson.GetBytes(out, "input").Array()
+	items := ojson.GetBytesNoCopy(out, "input").Array()
 	if len(items) != 2 {
-		t.Fatalf("expected only the matched call and first output, got %d items: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		t.Fatalf("expected only the matched call and first output, got %d items: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
 	}
 	if got := items[0].Get("type").String(); got != "custom_tool_call" {
 		t.Fatalf("expected custom_tool_call, got %s", items[0].Raw)
@@ -1393,7 +1510,7 @@ func TestToolsDefinitionTranslated(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-4o", input, true)
 	result := string(out)
 
-	tools := gjson.Get(result, "tools").Array()
+	tools := ojson.Get(result, "tools").Array()
 	if len(tools) == 0 {
 		t.Fatal("no tools found in output")
 	}
@@ -1406,7 +1523,7 @@ func TestToolsDefinitionTranslated(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("tool 'search' not found in output tools: %s", gjson.Get(result, "tools").Raw)
+		t.Errorf("tool 'search' not found in output tools: %s", ojson.Get(result, "tools").Raw)
 	}
 }
 
@@ -1444,9 +1561,9 @@ func TestFunctionToolStrictDefaultsToFalse(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	tools := gjson.GetBytes(out, "tools").Array()
+	tools := ojson.GetBytesNoCopy(out, "tools").Array()
 	if len(tools) != 3 {
-		t.Fatalf("expected 3 tools, got %d: %s", len(tools), gjson.GetBytes(out, "tools").Raw)
+		t.Fatalf("expected 3 tools, got %d: %s", len(tools), ojson.GetBytesNoCopy(out, "tools").Raw)
 	}
 
 	expected := map[string]bool{"omitted": false, "explicit_true": true, "explicit_false": false}
@@ -1502,14 +1619,14 @@ func TestNormalizeInvalidToolNames(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	toolNameInTools := gjson.GetBytes(out, "tools.0.name").String()
+	toolNameInTools := ojson.GetBytesNoCopy(out, "tools.0.name").String()
 	nameRegex := regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	if !nameRegex.MatchString(toolNameInTools) {
 		t.Fatalf("expected tool name in tools to match ^[a-zA-Z0-9_-]+$, got %q", toolNameInTools)
 	}
 
 	var funcCallName string
-	for _, item := range gjson.GetBytes(out, "input").Array() {
+	for _, item := range ojson.GetBytesNoCopy(out, "input").Array() {
 		if item.Get("type").String() == "function_call" {
 			funcCallName = item.Get("name").String()
 			break
@@ -1519,7 +1636,7 @@ func TestNormalizeInvalidToolNames(t *testing.T) {
 		t.Fatalf("expected function_call name %q to match tools declaration %q", funcCallName, toolNameInTools)
 	}
 
-	toolChoiceName := gjson.GetBytes(out, "tool_choice.name").String()
+	toolChoiceName := ojson.GetBytesNoCopy(out, "tool_choice.name").String()
 	if toolChoiceName != toolNameInTools {
 		t.Fatalf("expected tool_choice name %q to match tools declaration %q", toolChoiceName, toolNameInTools)
 	}
@@ -1554,7 +1671,7 @@ func TestNormalizeInvalidToolNamesCollisionAndNonASCII(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	tools := gjson.GetBytes(out, "tools").Array()
+	tools := ojson.GetBytesNoCopy(out, "tools").Array()
 	if len(tools) != 3 {
 		t.Fatalf("expected 3 tools, got %d", len(tools))
 	}
@@ -1608,10 +1725,10 @@ func TestHistoricalToolCallCollisionWithDeclaredTool(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
-	toolDeclared := gjson.GetBytes(out, "tools.0.name").String()
+	toolDeclared := ojson.GetBytesNoCopy(out, "tools.0.name").String()
 
 	var histCallName string
-	for _, item := range gjson.GetBytes(out, "input").Array() {
+	for _, item := range ojson.GetBytesNoCopy(out, "input").Array() {
 		if item.Get("type").String() == "function_call" {
 			histCallName = item.Get("name").String()
 			break
@@ -1707,14 +1824,14 @@ func TestConvertOpenAIRequestToCodexServiceTier(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out, _ := ConvertOpenAIRequestToCodex("gpt-6-sol", []byte(tt.body), true)
-			tierRes := gjson.GetBytes(out, "service_tier")
+			tierRes := ojson.GetBytesNoCopy(out, "service_tier")
 			if tierRes.Exists() != tt.wantExists {
 				t.Fatalf("service_tier exists = %v, want %v; payload=%s", tierRes.Exists(), tt.wantExists, out)
 			}
 			if tt.wantExists && tierRes.String() != tt.wantTier {
 				t.Fatalf("service_tier = %q, want %q; payload=%s", tierRes.String(), tt.wantTier, out)
 			}
-			if gotEffort := gjson.GetBytes(out, "reasoning.effort").String(); gotEffort != tt.wantEffort {
+			if gotEffort := ojson.GetBytesNoCopy(out, "reasoning.effort").String(); gotEffort != tt.wantEffort {
 				t.Fatalf("reasoning.effort = %q, want %q; payload=%s", gotEffort, tt.wantEffort, out)
 			}
 		})
@@ -1732,7 +1849,7 @@ func TestApplyPatchChatHistoryBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(`{"tools":` + tc.tools + `,"messages":[{"role":"assistant","tool_calls":[` + tc.call + `]}]}`)
 			out, _ := ConvertOpenAIRequestToCodex("m", raw, true)
-			items := gjson.GetBytes(out, "input").Array()
+			items := ojson.GetBytesNoCopy(out, "input").Array()
 			item := items[len(items)-1]
 			field := "arguments"
 			if tc.wantType == "custom_tool_call" {
@@ -1773,7 +1890,7 @@ func TestOverLengthToolCallIDsAreShortenedConsistently(t *testing.T) {
 	out, _ := ConvertOpenAIRequestToCodex("gpt-6.1-sol", input, true)
 
 	var callIDs, outputIDs []string
-	for _, item := range gjson.GetBytes(out, "input").Array() {
+	for _, item := range ojson.GetBytesNoCopy(out, "input").Array() {
 		switch item.Get("type").String() {
 		case "function_call":
 			callIDs = append(callIDs, item.Get("call_id").String())
@@ -1829,7 +1946,7 @@ func TestShortenedToolCallIDCollisionWithLegalIDKeepsResultsMatched(t *testing.T
 
 	callIDByName := map[string]string{}
 	outputIDByResult := map[string]string{}
-	for _, item := range gjson.GetBytes(out, "input").Array() {
+	for _, item := range ojson.GetBytesNoCopy(out, "input").Array() {
 		switch item.Get("type").String() {
 		case "function_call":
 			callIDByName[item.Get("name").String()] = item.Get("call_id").String()
@@ -1855,12 +1972,12 @@ func TestConvertOpenAIRequestToCodexParallelToolCalls(t *testing.T) {
 	tests := []struct {
 		name     string
 		field    string
-		wantType gjson.Type
+		wantType ojson.Type
 	}{
-		{name: "false preserved", field: `"parallel_tool_calls":false,`, wantType: gjson.False},
-		{name: "true preserved", field: `"parallel_tool_calls":true,`, wantType: gjson.True},
-		{name: "null defaults to true", field: `"parallel_tool_calls":null,`, wantType: gjson.True},
-		{name: "omitted defaults to true", field: "", wantType: gjson.True},
+		{name: "false preserved", field: `"parallel_tool_calls":false,`, wantType: ojson.False},
+		{name: "true preserved", field: `"parallel_tool_calls":true,`, wantType: ojson.True},
+		{name: "null defaults to true", field: `"parallel_tool_calls":null,`, wantType: ojson.True},
+		{name: "omitted defaults to true", field: "", wantType: ojson.True},
 	}
 
 	for _, tt := range tests {
@@ -1870,9 +1987,464 @@ func TestConvertOpenAIRequestToCodexParallelToolCalls(t *testing.T) {
 			if errConvert != nil {
 				t.Fatalf("ConvertOpenAIRequestToCodex returned error: %v", errConvert)
 			}
-			if got := gjson.GetBytes(output, "parallel_tool_calls"); got.Type != tt.wantType {
+			if got := ojson.GetBytesNoCopy(output, "parallel_tool_calls"); got.Type != tt.wantType {
 				t.Fatalf("parallel_tool_calls = %s (type %v), want type %v; output: %s", got.Raw, got.Type, tt.wantType, string(output))
 			}
 		})
 	}
+}
+
+func TestConvertOpenAIRequestToCodex_ReasoningEffortNullAndEmpty(t *testing.T) {
+	tests := []struct {
+		name            string
+		field           string
+		wantCodexEffort string
+		wantRespExists  bool
+		wantRespEffort  string
+	}{
+		{
+			name:            "null reasoning_effort falls back to medium for codex and omitted for responses",
+			field:           `"reasoning_effort":null,`,
+			wantCodexEffort: "medium",
+			wantRespExists:  false,
+		},
+		{
+			name:            "empty reasoning_effort falls back to medium for codex and omitted for responses",
+			field:           `"reasoning_effort":"",`,
+			wantCodexEffort: "medium",
+			wantRespExists:  false,
+		},
+		{
+			name:            "whitespace reasoning_effort falls back to medium for codex and omitted for responses",
+			field:           `"reasoning_effort":"   ",`,
+			wantCodexEffort: "medium",
+			wantRespExists:  false,
+		},
+		{
+			name:            "non-string reasoning_effort falls back to medium for codex and omitted for responses",
+			field:           `"reasoning_effort":123,`,
+			wantCodexEffort: "medium",
+			wantRespExists:  false,
+		},
+		{
+			name:            "trimmed string reasoning_effort preserved",
+			field:           `"reasoning_effort":" high ",`,
+			wantCodexEffort: "high",
+			wantRespExists:  true,
+			wantRespEffort:  "high",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{"model":"gpt-5.4",` + tt.field + `"messages":[{"role":"user","content":"hi"}]}`)
+
+			codexOut, errCodex := ConvertOpenAIRequestToCodex("gpt-5.4", input, true)
+			if errCodex != nil {
+				t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errCodex)
+			}
+			codexEffort := ojson.GetBytesNoCopy(codexOut, "reasoning.effort")
+			if codexEffort.Type != ojson.String || codexEffort.String() != tt.wantCodexEffort {
+				t.Fatalf("codex reasoning.effort = %s (type %v), want %q; output=%s", codexEffort.Raw, codexEffort.Type, tt.wantCodexEffort, string(codexOut))
+			}
+
+			respOut, errResp := ConvertOpenAIRequestToResponses("gpt-5.4", input, true)
+			if errResp != nil {
+				t.Fatalf("ConvertOpenAIRequestToResponses() error = %v", errResp)
+			}
+			respEffort := ojson.GetBytesNoCopy(respOut, "reasoning.effort")
+			if respEffort.Exists() != tt.wantRespExists {
+				t.Fatalf("responses reasoning.effort exists = %v (raw=%s), want %v; output=%s", respEffort.Exists(), respEffort.Raw, tt.wantRespExists, string(respOut))
+			}
+			if tt.wantRespExists && (respEffort.Type != ojson.String || respEffort.String() != tt.wantRespEffort) {
+				t.Fatalf("responses reasoning.effort = %s (type %v), want %q; output=%s", respEffort.Raw, respEffort.Type, tt.wantRespEffort, string(respOut))
+			}
+		})
+	}
+}
+
+func TestToolResultSurvivesInterveningUserMessage(t *testing.T) {
+	input := []byte(`{
+		"messages": [
+			{"role":"user","content":"Call lookup_status."},
+			{"role":"assistant","tool_calls":[{"id":"call_demo","type":"function","function":{"name":"lookup_status","arguments":"{}"}}]},
+			{"role":"user","content":"When it finishes, report the status."},
+			{"role":"tool","tool_call_id":"call_demo","content":"READY"}
+		]
+	}`)
+
+	for _, tc := range []struct {
+		name    string
+		convert func(string, []byte, bool) ([]byte, error)
+	}{
+		{name: "codex", convert: ConvertOpenAIRequestToCodex},
+		{name: "responses", convert: ConvertOpenAIRequestToResponses},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errConvert := tc.convert("gpt-5.6-sol", input, true)
+			if errConvert != nil {
+				t.Fatalf("convert error = %v", errConvert)
+			}
+			items := ojson.GetBytesNoCopy(out, "input").Array()
+			if len(items) != 4 {
+				t.Fatalf("expected 4 input items (user, function_call, user, function_call_output), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+			}
+			if items[0].Get("type").String() != "message" || items[0].Get("role").String() != "user" {
+				t.Fatalf("item 0 = %s, want user message", items[0].Raw)
+			}
+			if items[1].Get("type").String() != "function_call" || items[1].Get("call_id").String() != "call_demo" {
+				t.Fatalf("item 1 = %s, want function_call call_demo", items[1].Raw)
+			}
+			if items[2].Get("type").String() != "message" || items[2].Get("role").String() != "user" || items[2].Get("content.0.text").String() != "When it finishes, report the status." {
+				t.Fatalf("item 2 = %s, want intervening user message", items[2].Raw)
+			}
+			if items[3].Get("type").String() != "function_call_output" || items[3].Get("call_id").String() != "call_demo" || items[3].Get("output").String() != "READY" {
+				t.Fatalf("item 3 = %s, want function_call_output call_demo READY", items[3].Raw)
+			}
+		})
+	}
+}
+
+func TestCustomAndShortenedToolResultSurvivesInterveningUserMessage(t *testing.T) {
+	longCustomID := strings.Repeat("c", 70) + "_custom"
+	longFuncID := strings.Repeat("f", 70) + "_func"
+	input := []byte(`{
+		"messages": [
+			{"role":"user","content":"Run both tools."},
+			{"role":"assistant","content":null,"tool_calls":[
+				{"id":"` + longCustomID + `","type":"custom","custom":{"name":"apply_patch","input":"patch"}},
+				{"id":"` + longFuncID + `","type":"function","function":{"name":"lookup","arguments":"{}"}}
+			]},
+			{"role":"user","content":"Still waiting on both."},
+			{"role":"tool","tool_call_id":"` + longCustomID + `","content":"patched"},
+			{"role":"tool","tool_call_id":"` + longFuncID + `","content":"done"}
+		]
+	}`)
+
+	out, errConvert := ConvertOpenAIRequestToCodex("gpt-6.1-sol", input, true)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+	}
+	items := ojson.GetBytesNoCopy(out, "input").Array()
+	if len(items) != 6 {
+		t.Fatalf("expected 6 input items, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+	}
+	customCallID := items[1].Get("call_id").String()
+	funcCallID := items[2].Get("call_id").String()
+	if len(customCallID) == 0 || len(customCallID) > 64 || len(funcCallID) == 0 || len(funcCallID) > 64 {
+		t.Fatalf("expected shortened call_ids <= 64, got custom=%q func=%q", customCallID, funcCallID)
+	}
+	if items[4].Get("type").String() != "custom_tool_call_output" || items[4].Get("call_id").String() != customCallID || items[4].Get("output").String() != "patched" {
+		t.Fatalf("item 4 = %s, want custom_tool_call_output for %q", items[4].Raw, customCallID)
+	}
+	if items[5].Get("type").String() != "function_call_output" || items[5].Get("call_id").String() != funcCallID || items[5].Get("output").String() != "done" {
+		t.Fatalf("item 5 = %s, want function_call_output for %q", items[5].Raw, funcCallID)
+	}
+}
+
+func TestToolResultsMatchAcrossTwoDistinctBatchesWithInterleavedUserTurns(t *testing.T) {
+	input := []byte(`{
+		"messages": [
+			{"role":"user","content":"Start first tool."},
+			{"role":"assistant","content":null,"tool_calls":[
+				{"id":"call_batch_1","type":"function","function":{"name":"lookup_a","arguments":"{}"}}
+			]},
+			{"role":"user","content":"Also start second tool while waiting."},
+			{"role":"assistant","content":null,"tool_calls":[
+				{"id":"call_batch_2","type":"custom","custom":{"name":"apply_patch","input":"patch"}}
+			]},
+			{"role":"user","content":"Report both results."},
+			{"role":"tool","tool_call_id":"call_batch_1","content":"result_1"},
+			{"role":"tool","tool_call_id":"call_batch_2","content":"result_2"}
+		]
+	}`)
+
+	out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+	}
+	items := ojson.GetBytesNoCopy(out, "input").Array()
+	if len(items) != 7 {
+		t.Fatalf("expected 7 input items, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+	}
+	if items[5].Get("type").String() != "function_call_output" || items[5].Get("call_id").String() != "call_batch_1" || items[5].Get("output").String() != "result_1" {
+		t.Fatalf("item 5 = %s, want function_call_output call_batch_1 result_1", items[5].Raw)
+	}
+	if items[6].Get("type").String() != "custom_tool_call_output" || items[6].Get("call_id").String() != "call_batch_2" || items[6].Get("output").String() != "result_2" {
+		t.Fatalf("item 6 = %s, want custom_tool_call_output call_batch_2 result_2", items[6].Raw)
+	}
+}
+
+func TestIDLessToolOutputDoesNotMatchAfterInterveningUserMessageOrAcrossBatches(t *testing.T) {
+	t.Run("intervening user closes id-less window without dropping explicit match", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"user","content":"Call tool."},
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"user","content":"Intervening note."},
+				{"role":"tool","content":"stale_idless"},
+				{"role":"tool","tool_call_id":"call_1","content":"explicit_result"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 4 {
+			t.Fatalf("expected 4 input items (id-less output dropped, explicit kept), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+		if items[3].Get("type").String() != "function_call_output" || items[3].Get("call_id").String() != "call_1" || items[3].Get("output").String() != "explicit_result" {
+			t.Fatalf("item 3 = %s, want explicit_result for call_1", items[3].Raw)
+		}
+	})
+
+	t.Run("id-less output in second batch does not match unresolved call from first batch", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_1","type":"function","function":{"name":"lookup_a","arguments":"{}"}}
+				]},
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_2","type":"function","function":{"name":"lookup_b","arguments":"{}"}}
+				]},
+				{"role":"tool","tool_call_id":"call_2","content":"res_2"},
+				{"role":"tool","content":"extra_idless"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 3 {
+			t.Fatalf("expected 3 input items (extra id-less output dropped), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+		if items[2].Get("type").String() != "function_call_output" || items[2].Get("call_id").String() != "call_2" || items[2].Get("output").String() != "res_2" {
+			t.Fatalf("item 2 = %s, want res_2 for call_2", items[2].Raw)
+		}
+	})
+}
+
+func TestReusedToolCallIDAcrossBatchesDoesNotAttachToWrongCall(t *testing.T) {
+	t.Run("reused unresolved ID is ambiguous after intervening user message and is not guessed", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_reused","type":"custom","custom":{"name":"apply_patch","input":"old patch"}}
+				]},
+				{"role":"user","content":"Retry with lookup."},
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_reused","type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"user","content":"Waiting."},
+				{"role":"tool","tool_call_id":"call_reused","content":"late_result"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 4 {
+			t.Fatalf("expected 4 input items (ambiguous cross-turn output must be dropped), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+	})
+
+	t.Run("reused unresolved ID matches immediate batch once and drops duplicate output", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_reused","type":"custom","custom":{"name":"apply_patch","input":"old patch"}}
+				]},
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_reused","type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"tool","tool_call_id":"call_reused","content":"first_result"},
+				{"role":"tool","tool_call_id":"call_reused","content":"second_duplicate"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 3 {
+			t.Fatalf("expected 3 input items (duplicate output must not fall back to older call), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+		if items[2].Get("type").String() != "function_call_output" || items[2].Get("call_id").String() != "call_reused" || items[2].Get("output").String() != "first_result" {
+			t.Fatalf("item 2 = %s, want function_call_output first_result", items[2].Raw)
+		}
+	})
+
+	t.Run("reused ID after prior call resolved still survives intervening user turn", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_reused","type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"tool","tool_call_id":"call_reused","content":"r1"},
+				{"role":"user","content":"Now patch."},
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_reused","type":"custom","custom":{"name":"apply_patch","input":"patch"}}
+				]},
+				{"role":"user","content":"Tell me when patched."},
+				{"role":"tool","tool_call_id":"call_reused","content":"r2"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 6 {
+			t.Fatalf("expected 6 input items, got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+		if items[1].Get("type").String() != "function_call_output" || items[1].Get("output").String() != "r1" {
+			t.Fatalf("item 1 = %s, want function_call_output r1", items[1].Raw)
+		}
+		if items[5].Get("type").String() != "custom_tool_call_output" || items[5].Get("output").String() != "r2" {
+			t.Fatalf("item 5 = %s, want custom_tool_call_output r2", items[5].Raw)
+		}
+	})
+
+	t.Run("ambiguous duplicate ID in newer batch invalidates earlier unresolved call", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_dup","type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"user","content":"Continue."},
+				{"role":"assistant","content":null,"tool_calls":[
+					{"id":"call_dup","type":"function","function":{"name":"lookup_a","arguments":"{}"}},
+					{"id":"call_dup","type":"custom","custom":{"name":"apply_patch","input":"patch"}}
+				]},
+				{"role":"user","content":"Still waiting."},
+				{"role":"tool","tool_call_id":"call_dup","content":"ambiguous_output"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 3 {
+			t.Fatalf("expected 3 input items (ambiguous tool output must not attach to earlier call), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+	})
+
+	t.Run("shortened over-length ID does not collide with legal ID in either batch order", func(t *testing.T) {
+		longA := strings.Repeat("a", 70) + "_A"
+		idB := shortenCodexCallIDIfNeeded(longA)
+
+		cases := []struct {
+			name      string
+			firstName string
+			firstID   string
+			second    string
+			secondID  string
+		}{
+			{name: "legal first then over-length", firstName: "tool_b", firstID: idB, second: "tool_a", secondID: longA},
+			{name: "over-length first then legal", firstName: "tool_a", firstID: longA, second: "tool_b", secondID: idB},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				input := []byte(`{
+					"messages": [
+						{"role":"assistant","content":null,"tool_calls":[
+							{"id":"` + tc.firstID + `","type":"function","function":{"name":"` + tc.firstName + `","arguments":"{}"}}
+						]},
+						{"role":"user","content":"Also run second tool."},
+						{"role":"assistant","content":null,"tool_calls":[
+							{"id":"` + tc.secondID + `","type":"function","function":{"name":"` + tc.second + `","arguments":"{}"}}
+						]},
+						{"role":"user","content":"Done?"},
+						{"role":"tool","tool_call_id":"` + idB + `","content":"res_b"},
+						{"role":"tool","tool_call_id":"` + longA + `","content":"res_a"}
+					]
+				}`)
+
+				out, errConvert := ConvertOpenAIRequestToCodex("gpt-6.1-sol", input, true)
+				if errConvert != nil {
+					t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+				}
+				callIDByName := map[string]string{}
+				outputIDByResult := map[string]string{}
+				for _, item := range ojson.GetBytesNoCopy(out, "input").Array() {
+					switch item.Get("type").String() {
+					case "function_call":
+						callIDByName[item.Get("name").String()] = item.Get("call_id").String()
+					case "function_call_output":
+						outputIDByResult[item.Get("output").String()] = item.Get("call_id").String()
+					}
+				}
+				if len(callIDByName) != 2 || len(outputIDByResult) != 2 {
+					t.Fatalf("expected 2 calls and 2 outputs: %s", out)
+				}
+				if callIDByName["tool_a"] == callIDByName["tool_b"] {
+					t.Fatalf("calls share call_id %q", callIDByName["tool_a"])
+				}
+				if callIDByName["tool_b"] != idB {
+					t.Fatalf("legal call_id = %q, want unchanged %q", callIDByName["tool_b"], idB)
+				}
+				if outputIDByResult["res_a"] != callIDByName["tool_a"] || outputIDByResult["res_b"] != callIDByName["tool_b"] {
+					t.Fatalf("results mismatched: calls=%v outputs=%v", callIDByName, outputIDByResult)
+				}
+			})
+		}
+	})
+}
+
+func TestSynthesizedMissingCallIDMatchesWithinSameBatchOnly(t *testing.T) {
+	t.Run("explicit synthesized ID matches within same batch", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"tool","tool_call_id":"call_missing_0_0","content":"ok"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 2 {
+			t.Fatalf("expected 2 input items (call + output), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+		if items[1].Get("type").String() != "function_call_output" || items[1].Get("call_id").String() != "call_missing_0_0" || items[1].Get("output").String() != "ok" {
+			t.Fatalf("item 1 = %s, want function_call_output call_missing_0_0 ok", items[1].Raw)
+		}
+	})
+
+	t.Run("synthesized ID does not match after intervening user message", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[
+					{"type":"function","function":{"name":"lookup","arguments":"{}"}}
+				]},
+				{"role":"user","content":"Intervening message."},
+				{"role":"tool","tool_call_id":"call_missing_0_0","content":"late"}
+			]
+		}`)
+
+		out, errConvert := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errConvert)
+		}
+		items := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(items) != 2 {
+			t.Fatalf("expected 2 input items (synthesized ID output dropped across turns), got %d: %s", len(items), ojson.GetBytesNoCopy(out, "input").Raw)
+		}
+	})
 }

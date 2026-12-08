@@ -16,10 +16,9 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-// A user turn that only holds a file Antigravity cannot receive must be refused
-// before any HTTP call, for every entry point and for both execution paths
-// (Gemini models and Claude-on-Antigravity models), even after earlier turns.
-func TestAntigravityExecutorRefusesAFileOnlyTurnBeforeCallingUpstream(t *testing.T) {
+// Unsupported attachments must be refused before any HTTP call, for every
+// entry point and for both Gemini models and Claude-on-Antigravity models.
+func TestAntigravityExecutorRefusesUnsupportedAttachmentsBeforeCallingUpstream(t *testing.T) {
 	var upstreamCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		upstreamCalls.Add(1)
@@ -48,6 +47,8 @@ func TestAntigravityExecutorRefusesAFileOnlyTurnBeforeCallingUpstream(t *testing
 		{"openai image_url source to gemini model", "gemini-3.7-flash", "openai", openAIImageURL, "image_url"},
 		{"interactions developer step to gemini model", "gemini-3.7-flash", "interactions", interactionsDeveloper, "document"},
 		{"openai source to claude model", "claude-sonnet-4-5", "openai", openAIFile, "file"},
+		{"native octet-stream beside text", "gemini-3.7-flash", "antigravity", `{"request":{"contents":[{"role":"user","parts":[{"text":"hello"},{"inlineData":{"mimeType":"application/octet-stream","data":"QUJD"}}]}]}}`, "attachment with an octet-stream MIME type"},
+		{"Gemini missing MIME", "gemini-3.7-flash", "gemini", `{"contents":[{"role":"user","parts":[{"inline_data":{"data":"QUJD"}}]}]}`, "attachment requires a valid MIME type"},
 	}
 	for _, tc := range cases {
 		auth := &cliproxyauth.Auth{

@@ -2,11 +2,13 @@ package pluginhost
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
+
+var bootstrapAfterFunc = context.AfterFunc
 
 func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) ([]byte, error) {
 	var req rpcHostModelExecutionRequest
@@ -23,30 +25,95 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 	if executor == nil {
 		return nil, fmt.Errorf("host model executor is unavailable")
 	}
+	if h == nil || h.modelStreams == nil {
+		return nil, fmt.Errorf("host model stream bridge is unavailable")
+	}
+	callerPluginID := hostCallbackPluginIDFromContext(ctx)
+	callerInstance := hostCallbackInstanceFromContext(ctx)
+	var callbackPluginID string
+	var callbackInstance *hostCallbackInstance
+	if req.HostCallbackID != "" {
+		var exists bool
+		if _, callbackPluginID, callbackInstance, exists = h.lookupCallbackContext(req.HostCallbackID); exists {
+			if callerPluginID != "" && callbackPluginID != "" && callerPluginID != callbackPluginID {
+				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin")
+			}
+			if callerInstance != nil && callbackInstance != nil && callerInstance != callbackInstance {
+				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin instance")
+			}
+		}
+	}
 	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
 	callbackCtx := h.resolveCallbackContext(req.HostCallbackID, ctx)
 	if callbackCtx == nil {
 		callbackCtx = context.Background()
 	}
-	// Detach request cancellation while preserving callback values; callback cleanup owns the model stream lifetime.
+	if errCtx := callbackCtx.Err(); errCtx != nil {
+		return nil, errCtx
+	}
+	// Detach request cancellation after handoff while preserving callback values and propagating cancellation during bootstrap.
 	streamCtx, cancel := newStreamContext(context.WithoutCancel(callbackCtx))
+	inflightID, okBegin := h.modelStreams.begin(callerPluginID, callbackPluginID, callerInstance, callbackInstance, cancel)
+	if !okBegin {
+		return nil, fmt.Errorf("host plugin callback instance is closed")
+	}
+	var stopBootstrapCancel func() bool
+	if callbackCtx.Done() != nil {
+		stopBootstrapCancel = bootstrapAfterFunc(callbackCtx, func() {
+			h.modelStreams.abort(inflightID)
+		})
+		defer func() {
+			if stopBootstrapCancel != nil {
+				stopBootstrapCancel()
+			}
+		}()
+	}
+	if req.HostCallbackID != "" {
+		stopInflightScopeCleanup, attachedInflight := h.addCallbackCleanupHandle(req.HostCallbackID, func() {
+			h.modelStreams.abort(inflightID)
+		})
+		if !attachedInflight {
+			h.modelStreams.abort(inflightID)
+			cancel()
+			return nil, fmt.Errorf("host callback context closed while opening model stream")
+		}
+		defer stopInflightScopeCleanup()
+	}
 	stream, errMsg := executor.ExecuteModelStream(streamCtx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
+		h.modelStreams.abort(inflightID)
 		cancel()
 		return nil, modelExecutionError(errMsg)
 	}
-	streamID := ""
-	if h.modelStreams != nil {
-		streamID = h.modelStreams.open(req.HostCallbackID, stream.Chunks, cancel)
+	if stopBootstrapCancel != nil {
+		stopped := stopBootstrapCancel()
+		stopBootstrapCancel = nil
+		if !stopped || callbackCtx.Err() != nil {
+			h.modelStreams.abort(inflightID)
+			cancel()
+			if errCtxStartup := callbackCtx.Err(); errCtxStartup != nil {
+				return nil, fmt.Errorf("host model stream closed during startup: %w", errCtxStartup)
+			}
+			return nil, fmt.Errorf("host model stream closed during startup")
+		}
+	} else if errCtxStartup := callbackCtx.Err(); errCtxStartup != nil {
+		h.modelStreams.abort(inflightID)
+		cancel()
+		return nil, fmt.Errorf("host model stream closed during startup: %w", errCtxStartup)
 	}
+	streamID := h.modelStreams.complete(inflightID, callerPluginID, callerInstance, req.HostCallbackID, stream.Chunks, cancel)
 	if streamID == "" {
 		cancel()
-		return nil, fmt.Errorf("host model stream bridge is unavailable")
+		return nil, fmt.Errorf("host model stream closed during startup")
 	}
 	if req.HostCallbackID != "" {
-		h.addCallbackCleanup(req.HostCallbackID, func() {
-			h.modelStreams.close(streamID)
+		stopScopeCleanup, attached := h.addCallbackCleanupHandle(req.HostCallbackID, func() {
+			h.modelStreams.close(callerPluginID, callerInstance, streamID)
 		})
+		if !attached || !h.modelStreams.setScopeCleanup(callerPluginID, callerInstance, streamID, stopScopeCleanup) {
+			h.modelStreams.close(callerPluginID, callerInstance, streamID)
+			return nil, fmt.Errorf("host callback context closed while opening model stream")
+		}
 	}
 	return marshalRPCResult(pluginapi.HostModelStreamResponse{
 		StatusCode: stream.StatusCode,
@@ -63,7 +130,7 @@ func (h *Host) callHostModelStreamRead(ctx context.Context, request []byte) ([]b
 	if h == nil || h.modelStreams == nil {
 		return nil, fmt.Errorf("host model stream bridge is unavailable")
 	}
-	chunk, done, errRead := h.modelStreams.read(ctx, req.StreamID)
+	chunk, done, errRead := h.modelStreams.read(ctx, hostCallbackPluginIDFromContext(ctx), hostCallbackInstanceFromContext(ctx), req.StreamID)
 	if errRead != nil {
 		return nil, errRead
 	}
@@ -78,13 +145,13 @@ func (h *Host) callHostModelStreamRead(ctx context.Context, request []byte) ([]b
 	return marshalRPCResult(resp)
 }
 
-func (h *Host) callHostModelStreamClose(request []byte) ([]byte, error) {
+func (h *Host) callHostModelStreamClose(ctx context.Context, request []byte) ([]byte, error) {
 	var req pluginapi.HostModelStreamCloseRequest
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host model stream close request: %w", errUnmarshal)
 	}
 	if h != nil && h.modelStreams != nil {
-		h.modelStreams.close(req.StreamID)
+		h.modelStreams.close(hostCallbackPluginIDFromContext(ctx), hostCallbackInstanceFromContext(ctx), req.StreamID)
 	}
 	return marshalRPCResult(rpcEmptyResponse{})
 }

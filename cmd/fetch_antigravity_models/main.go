@@ -1,61 +1,32 @@
-// Command fetch_antigravity_models connects to the Antigravity API using the
-// stored auth credentials and saves the dynamically fetched model list to a
-// JSON file for inspection or offline use.
-//
-// Usage:
-//
-//	go run ./cmd/fetch_antigravity_models [flags]
-//
-// Flags:
-//
-//	--auths-dir <path>  Directory containing auth JSON files (default: config auth-dir)
-//	--config    <path>  Config file path                 (default: "config.yaml")
-//	--output    <path>  Output JSON file path             (default: "antigravity_models.json")
-//	--pretty            Pretty-print the output JSON      (default: true)
+// Command fetch_antigravity_models exports the catalog granted to a single
+// existing Antigravity credential. It only calls fixed upstream discovery APIs.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
-	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
-const (
-	antigravityBaseURLDaily        = "https://daily-cloudcode-pa.googleapis.com"
-	antigravitySandboxBaseURLDaily = "https://daily-cloudcode-pa.sandbox.googleapis.com"
-	antigravityBaseURLProd         = "https://cloudcode-pa.googleapis.com"
-	antigravityModelsPath          = "/v1internal:fetchAvailableModels"
-	maxFetchAttemptsPerEndpoint    = 2
-)
+const maxAuthFileBytes = 1 << 20
 
-func init() {
-	logging.SetupBaseLogger()
-	log.SetLevel(log.InfoLevel)
-}
-
-// modelOutput wraps the fetched model list with fetch metadata.
 type modelOutput struct {
 	Models []modelEntry `json:"models"`
 }
 
-// modelEntry contains only the fields we want to keep for static model definitions.
 type modelEntry struct {
 	ID                  string `json:"id"`
 	Object              string `json:"object"`
@@ -69,278 +40,181 @@ type modelEntry struct {
 }
 
 func main() {
-	var authsDir string
-	var configPath string
-	var outputPath string
-	var pretty bool
-
-	flag.StringVar(&authsDir, "auths-dir", "", "Directory containing auth JSON files (overrides config auth-dir)")
-	flag.StringVar(&configPath, "config", "", "Configure File Path")
-	flag.StringVar(&outputPath, "output", "antigravity_models.json", "Output JSON file path")
-	flag.BoolVar(&pretty, "pretty", true, "Pretty-print the output JSON")
+	authDir := flag.String("auths-dir", "", "Directory containing auth JSON files (overrides configured auth-dir)")
+	authID := flag.String("auth-id", "", "Required Antigravity credential filename within the auth directory")
+	configPath := flag.String("config", "config.yaml", "Configuration file path")
+	output := flag.String("output", "antigravity_models.json", "Output JSON file path")
+	pretty := flag.Bool("pretty", true, "Pretty-print output JSON")
+	mode := flag.String("mode", config.AntigravityAICodeEndpointModeV1Internal, "Discovery mode: v1internal or v1alpha")
 	flag.Parse()
-	authsDirOverridden := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "auths-dir" {
-			authsDirOverridden = true
-		}
-	})
-
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: cannot get working directory: %v\n", err)
+	if err := run(*configPath, *authDir, *authID, *mode, *output, *pretty); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
 
-	if strings.TrimSpace(configPath) == "" {
-		configPath = filepath.Join(wd, "config.yaml")
+func run(configPath, authDir, authID, mode, output string, pretty bool) error {
+	if !validAuthID(authID) {
+		return fmt.Errorf("--auth-id must be a JSON filename within the auth directory")
 	}
-	cfg, err := config.LoadConfigOptional(configPath, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to load config file %s: %v\n", configPath, err)
-		os.Exit(1)
+	if mode != config.AntigravityAICodeEndpointModeV1Internal && mode != config.AntigravityAICodeEndpointModeV1Alpha {
+		return fmt.Errorf("--mode must be v1internal or v1alpha")
 	}
-	if cfg == nil {
-		cfg = &config.Config{}
+	cfg, errLoad := config.LoadConfigOptional(configPath, false)
+	if errLoad != nil {
+		return fmt.Errorf("load configuration: %w", errLoad)
 	}
-
-	if !authsDirOverridden {
-		authsDir = cfg.AuthDir
-	} else if strings.TrimSpace(authsDir) != "" && !strings.HasPrefix(strings.TrimSpace(authsDir), "~") && !filepath.IsAbs(authsDir) {
-		authsDir = filepath.Join(wd, authsDir)
+	if authDir == "" {
+		authDir = cfg.AuthDir
 	}
-	if authsDir, err = util.ResolveAuthDir(authsDir); err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to resolve auth directory: %v\n", err)
-		os.Exit(1)
+	authDir, errResolve := util.ResolveAuthDir(authDir)
+	if errResolve != nil {
+		return fmt.Errorf("resolve auth directory: %w", errResolve)
 	}
-	if _, errStat := os.Stat(authsDir); errStat != nil && !authsDirOverridden {
-		localAuths := filepath.Join(wd, "auths")
-		if fi, errLocal := os.Stat(localAuths); errLocal == nil && fi.IsDir() {
-			authsDir = localAuths
-		}
+	auth, errAuth := loadCredential(authDir, authID)
+	if errAuth != nil {
+		return errAuth
 	}
-	if realDir, errSym := filepath.EvalSymlinks(authsDir); errSym == nil {
-		authsDir = realDir
+	outputDir, errDir := filepath.EvalSymlinks(filepath.Dir(output))
+	authRoot, errRoot := filepath.EvalSymlinks(authDir)
+	if errDir != nil || errRoot != nil {
+		return fmt.Errorf("resolve output or auth directory")
 	}
-	if !filepath.IsAbs(outputPath) {
-		outputPath = filepath.Join(wd, outputPath)
+	outputDir, errDir = filepath.Abs(outputDir)
+	authRoot, errRoot = filepath.Abs(authRoot)
+	if errDir != nil || errRoot != nil {
+		return fmt.Errorf("resolve absolute output or auth path")
 	}
-
-	fmt.Printf("Scanning auth files in: %s\n", authsDir)
-
-	// Load all auth records from the directory.
-	fileStore := sdkauth.NewFileTokenStore()
-	fileStore.SetBaseDir(authsDir)
-
-	ctx := context.Background()
-	auths, err := fileStore.List(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to list auth files: %v\n", err)
-		os.Exit(1)
+	if strings.EqualFold(outputDir, authRoot) && strings.EqualFold(filepath.Base(output), authID) {
+		return fmt.Errorf("output must not replace the selected credential")
 	}
-	if len(auths) == 0 {
-		fmt.Fprintf(os.Stderr, "error: no auth files found in %s\n", authsDir)
-		os.Exit(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	entries, errFetch := fetchModels(ctx, auth, cfg, mode)
+	if errFetch != nil {
+		return errFetch
 	}
-
-	// Find enabled antigravity auths.
-	var agAuths []*coreauth.Auth
-	for _, a := range auths {
-		if a == nil || a.Disabled {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
-			if !strings.Contains(a.ID, ".back") {
-				agAuths = append(agAuths, a)
-			}
-		}
-	}
-	if len(agAuths) == 0 {
-		for _, a := range auths {
-			if a != nil && !a.Disabled && strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
-				agAuths = append(agAuths, a)
-			}
-		}
-	}
-	if len(agAuths) == 0 {
-		fmt.Fprintf(os.Stderr, "error: no enabled antigravity auth found in %s\n", authsDir)
-		os.Exit(1)
-	}
-
-	// Fetch models from the upstream Antigravity API using available auths.
-	var models []modelEntry
-	for _, chosen := range agAuths {
-		fmt.Printf("Using auth: id=%s label=%s\n", chosen.ID, chosen.Label)
-		fmt.Println("Fetching Antigravity model list from upstream...")
-
-		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		models = fetchModels(fetchCtx, chosen)
-		cancel()
-
-		if len(models) > 0 {
-			fmt.Printf("Fetched %d models.\n", len(models))
-			break
-		}
-		fmt.Fprintln(os.Stderr, "warning: no models returned from this auth, trying next...")
-	}
-	if len(models) == 0 {
-		fmt.Fprintln(os.Stderr, "warning: no models returned from any auth (API may be unavailable or tokens expired)")
-	}
-
-	// Build the output payload.
-	out := modelOutput{
-		Models: models,
-	}
-
-	// Marshal to JSON.
 	var raw []byte
+	var errJSON error
+	out := modelOutput{Models: entries}
 	if pretty {
-		raw, err = json.MarshalIndent(out, "", "  ")
+		raw, errJSON = json.MarshalIndent(out, "", "  ")
 	} else {
-		raw, err = json.Marshal(out)
+		raw, errJSON = json.Marshal(out)
 	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to marshal JSON: %v\n", err)
-		os.Exit(1)
+	if errJSON != nil {
+		return fmt.Errorf("encode catalog: %w", errJSON)
 	}
-
-	if err = os.WriteFile(outputPath, raw, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to write output file %s: %v\n", outputPath, err)
-		os.Exit(1)
+	// Rename rather than following an existing output symlink or hard link.
+	f, errFile := os.CreateTemp(outputDir, ".antigravity-models-*")
+	if errFile != nil {
+		return fmt.Errorf("create catalog file: %w", errFile)
 	}
-
-	fmt.Printf("Model list saved to: %s\n", outputPath)
-}
-
-func defaultAntigravityFetchBaseURLs() []string {
-	return []string{antigravityBaseURLDaily, antigravityBaseURLProd, antigravitySandboxBaseURLDaily}
-}
-
-func fetchModels(ctx context.Context, auth *coreauth.Auth) []modelEntry {
-	return fetchModelsFromBaseURLs(ctx, auth, defaultAntigravityFetchBaseURLs(), nil)
-}
-
-func fetchModelsFromBaseURLs(ctx context.Context, auth *coreauth.Auth, baseURLs []string, client *http.Client) []modelEntry {
-	var accessToken string
-	if auth != nil {
-		accessToken = metaStringValue(auth.Metadata, "access_token")
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, errWrite := f.Write(raw)
+	errClose := f.Close()
+	if errWrite != nil {
+		return fmt.Errorf("write catalog: %w", errWrite)
 	}
-	if accessToken == "" {
-		fmt.Fprintln(os.Stderr, "error: no access token found in auth")
-		return nil
+	if errClose != nil {
+		return fmt.Errorf("close catalog: %w", errClose)
 	}
-
-	for _, baseURL := range baseURLs {
-		modelsURL := baseURL + antigravityModelsPath
-
-		var payload []byte
-		if auth != nil && auth.Metadata != nil {
-			if pid, ok := auth.Metadata["project_id"].(string); ok && strings.TrimSpace(pid) != "" {
-				payload = []byte(fmt.Sprintf(`{"project": "%s"}`, strings.TrimSpace(pid)))
-			}
-		}
-		if len(payload) == 0 {
-			payload = []byte(`{}`)
-		}
-
-		for attempt := 1; attempt <= maxFetchAttemptsPerEndpoint; attempt++ {
-			httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, modelsURL, strings.NewReader(string(payload)))
-			if errReq != nil {
-				continue
-			}
-			httpReq.Close = true
-			httpReq.Header.Set("Content-Type", "application/json")
-			httpReq.Header.Set("Authorization", "Bearer "+accessToken)
-			httpReq.Header.Set("User-Agent", misc.AntigravityUserAgent())
-
-			httpClient := client
-			if httpClient == nil {
-				httpClient = &http.Client{Timeout: 30 * time.Second}
-				if auth != nil {
-					if transport, _, errProxy := proxyutil.BuildHTTPTransport(auth.ProxyURL); errProxy == nil && transport != nil {
-						httpClient.Transport = transport
-					}
-				}
-			}
-			httpResp, errDo := httpClient.Do(httpReq)
-			if errDo != nil {
-				continue
-			}
-
-			bodyBytes, errRead := io.ReadAll(httpResp.Body)
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("response body close error: %v", errClose)
-			}
-			if errRead != nil {
-				continue
-			}
-
-			if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
-				continue
-			}
-
-			result := gjson.GetBytes(bodyBytes, "models")
-			if !result.Exists() {
-				continue
-			}
-
-			var models []modelEntry
-
-			for originalName, modelData := range result.Map() {
-				modelID := strings.TrimSpace(originalName)
-				if modelID == "" {
-					continue
-				}
-				// Skip internal/experimental models
-				switch modelID {
-				case "chat_20706", "chat_23310", "tab_flash_lite_preview", "tab_jump_flash_lite_preview", "gemini-2.5-flash-thinking", "gemini-2.5-pro":
-					continue
-				}
-
-				displayName := modelData.Get("displayName").String()
-				if displayName == "" {
-					displayName = modelID
-				}
-
-				entry := modelEntry{
-					ID:          modelID,
-					Object:      "model",
-					OwnedBy:     "antigravity",
-					Type:        "antigravity",
-					DisplayName: displayName,
-					Name:        modelID,
-					Description: displayName,
-				}
-
-				if maxTok := modelData.Get("maxTokens").Int(); maxTok > 0 {
-					entry.ContextLength = int(maxTok)
-				}
-				if maxOut := modelData.Get("maxOutputTokens").Int(); maxOut > 0 {
-					entry.MaxCompletionTokens = int(maxOut)
-				}
-
-				models = append(models, entry)
-			}
-
-			return models
-		}
+	if errRename := os.Rename(f.Name(), filepath.Join(outputDir, filepath.Base(output))); errRename != nil {
+		return fmt.Errorf("save catalog: %w", errRename)
 	}
-
+	fmt.Printf("Saved %d models to %s\n", len(entries), output)
 	return nil
 }
 
-func metaStringValue(m map[string]interface{}, key string) string {
-	if m == nil {
-		return ""
+func validAuthID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, "/\\:\r\n\t") && strings.EqualFold(filepath.Ext(id), ".json")
+}
+
+func loadCredential(dir, id string) (*coreauth.Auth, error) {
+	if !validAuthID(id) {
+		return nil, fmt.Errorf("invalid credential filename")
 	}
-	v, ok := m[key]
-	if !ok {
-		return ""
+	root, errRoot := os.OpenRoot(dir)
+	if errRoot != nil {
+		return nil, fmt.Errorf("open auth directory: %w", errRoot)
 	}
-	switch val := v.(type) {
-	case string:
-		return val
-	default:
-		return ""
+	defer func() { _ = root.Close() }()
+	info, errInfo := root.Lstat(id)
+	if errInfo != nil || !info.Mode().IsRegular() || info.Size() > maxAuthFileBytes {
+		return nil, fmt.Errorf("credential must be a regular JSON file no larger than %d bytes", maxAuthFileBytes)
 	}
+	file, errOpen := root.Open(id)
+	if errOpen != nil {
+		return nil, fmt.Errorf("open credential file: %w", errOpen)
+	}
+	defer func() { _ = file.Close() }()
+	data, errRead := io.ReadAll(io.LimitReader(file, maxAuthFileBytes+1))
+	if errRead != nil || len(data) > maxAuthFileBytes {
+		return nil, fmt.Errorf("cannot read credential file within limit")
+	}
+	var metadata map[string]any
+	if errJSON := json.Unmarshal(data, &metadata); errJSON != nil {
+		return nil, fmt.Errorf("invalid credential JSON")
+	}
+	provider, _ := metadata["type"].(string)
+	disabled, hasDisabled := metadata["disabled"]
+	if !strings.EqualFold(strings.TrimSpace(provider), "antigravity") || (hasDisabled && disabled != false) {
+		return nil, fmt.Errorf("selected file is not an active Antigravity credential")
+	}
+	excluded, errExcluded := synthesizer.ExtractExcludedModelsFromMetadata(metadata)
+	if errExcluded != nil {
+		return nil, fmt.Errorf("invalid credential model exclusions: %w", errExcluded)
+	}
+	return &coreauth.Auth{ID: id, Provider: "antigravity", Status: coreauth.StatusActive, Metadata: metadata,
+		Attributes: map[string]string{"excluded_models": strings.Join(excluded, ",")}}, nil
+}
+
+func fetchModels(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode string) ([]modelEntry, error) {
+	if mode == config.AntigravityAICodeEndpointModeV1Alpha {
+		// Credential files contain the ordinary OAuth bearer, not an independently
+		// acquired and validated single-scope AICode token. Never send it to AICode.
+		return nil, fmt.Errorf("v1alpha export requires a separately verified single-scope AICode bearer; use --mode v1internal")
+	}
+	if auth.Disabled || auth.RequiresSignIn || coreauth.HasAntigravityTOSViolation(auth) || coreauth.HasUnauthorizedAuthFailure(auth) || !auth.HasValidAccessToken(time.Now()) {
+		return nil, fmt.Errorf("selected credential needs a valid access token; sign in again through the normal OAuth flow")
+	}
+	if mode != config.AntigravityAICodeEndpointModeV1Internal {
+		return nil, fmt.Errorf("unsupported catalog mode")
+	}
+	project, _ := auth.Metadata["project_id"].(string)
+	hints, status := sdkauth.FetchAntigravityAvailableModels(ctx, sdkauth.AntigravityModelProbeRequest{
+		BaseURLs: []string{sdkauth.AntigravityModelBaseURLDaily}, ProxyURL: cfg.ProxyURL,
+		AccessToken: coreauth.AntigravityAccessToken(auth), ProjectID: project,
+	})
+	if status != sdkauth.AntigravityProbeStatusSuccess {
+		return nil, fmt.Errorf("v1internal catalog request failed (status %v)", status)
+	}
+	if hints.ModelIDs == nil {
+		return nil, fmt.Errorf("upstream did not return a model catalog")
+	}
+	return modelEntries(auth, cfg, hints), nil
+}
+
+func modelEntries(auth *coreauth.Auth, cfg *config.Config, hints sdkauth.AntigravityModelCapabilityHints) []modelEntry {
+	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
+	models := make([]modelEntry, 0, len(hints.CatalogModels))
+	for id, descriptor := range hints.CatalogModels {
+		if _, allowed := hints.ModelIDs[id]; !allowed {
+			continue
+		}
+		if _, denied := hints.UnavailableModelIDs[id]; denied {
+			continue
+		}
+		if coreauth.AntigravityModelExcluded(id, excluded) {
+			continue
+		}
+		displayName := descriptor.DisplayName
+		if displayName == "" {
+			displayName = id
+		}
+		models = append(models, modelEntry{ID: id, Object: "model", OwnedBy: "antigravity", Type: "antigravity", Name: id, DisplayName: displayName,
+			Description: descriptor.Description, ContextLength: descriptor.InputTokenLimit, MaxCompletionTokens: descriptor.OutputTokenLimit})
+	}
+	slices.SortFunc(models, func(a, b modelEntry) int { return strings.Compare(a.ID, b.ID) })
+	return models
 }

@@ -3,7 +3,6 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -945,4 +945,214 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 	if recorder.Code != clienterror.StatusClientClosedRequest {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
 	}
+}
+
+type explicitSchedulerRejectStubError struct {
+	base       *coreauth.Error
+	body       string
+	retryAfter string
+}
+
+func (e *explicitSchedulerRejectStubError) Error() string                      { return e.body }
+func (e *explicitSchedulerRejectStubError) Unwrap() error                      { return e.base }
+func (e *explicitSchedulerRejectStubError) StatusCode() int                    { return e.base.HTTPStatus }
+func (e *explicitSchedulerRejectStubError) IsExplicitSchedulerRejection() bool { return true }
+func (e *explicitSchedulerRejectStubError) SafeResponseHeaders() http.Header {
+	if e.retryAfter == "" {
+		return nil
+	}
+	return http.Header{"Retry-After": []string{e.retryAfter}}
+}
+
+func TestEnrichAuthSelectionError_LeavesExplicitSchedulerRejectionUntouched(t *testing.T) {
+	err := &explicitSchedulerRejectStubError{
+		base: &coreauth.Error{
+			Code:       "auth_unavailable",
+			Message:    "Plan quota exhausted",
+			HTTPStatus: http.StatusTooManyRequests,
+		},
+		body:       `{"error":{"code":"usage_limit_reached","type":"usage_limit_reached","message":"Plan quota exhausted"}}`,
+		retryAfter: "3600",
+	}
+
+	if isAuthSelectionUnavailable(err) {
+		t.Fatal("isAuthSelectionUnavailable() = true, want false for explicit scheduler rejection")
+	}
+	out := enrichAuthSelectionError(err, []string{"codex"}, "synthetic-quota-model")
+	if out != err {
+		t.Fatalf("enrichAuthSelectionError() modified explicit scheduler rejection: got %T (%v)", out, out)
+	}
+}
+
+type issue8832TOSStubError struct {
+	status     int
+	msg        string
+	appealURL  string
+	appealText string
+}
+
+func (e issue8832TOSStubError) Error() string                { return e.msg }
+func (e issue8832TOSStubError) StatusCode() int              { return e.status }
+func (e issue8832TOSStubError) IsTerminalTOSViolation() bool { return true }
+func (e issue8832TOSStubError) ErrorCode() string            { return "tos_violation" }
+func (e issue8832TOSStubError) TOSAppealMetadata() map[string]string {
+	if e.appealURL == "" && e.appealText == "" {
+		return nil
+	}
+	return map[string]string{
+		"tos_appeal_url":      e.appealURL,
+		"tos_appeal_url_text": e.appealText,
+	}
+}
+
+func TestBuildErrorResponseBodyWithError_SessionAuthUnavailablePreservesCode(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		msg    string
+	}{
+		{
+			name:   "local_429_bound_auth_unavailable",
+			status: http.StatusTooManyRequests,
+			msg:    "bound session credential is unavailable",
+		},
+		{
+			name:   "home_503_bound_auth_unavailable",
+			status: http.StatusServiceUnavailable,
+			msg:    "bound Home session credential is unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			authErr := &coreauth.Error{
+				Code:       "session_auth_unavailable",
+				Message:    tc.msg,
+				Retryable:  false,
+				HTTPStatus: tc.status,
+			}
+			body := BuildErrorResponseBodyWithError(tc.status, authErr.Error(), authErr)
+			var payload struct {
+				Error struct {
+					Type      string `json:"type"`
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					Retryable *bool  `json:"retryable"`
+				} `json:"error"`
+			}
+			if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+				t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+			}
+			if payload.Error.Code != "session_auth_unavailable" {
+				t.Fatalf("code = %q, want session_auth_unavailable (body=%s)", payload.Error.Code, string(body))
+			}
+			if payload.Error.Type == "rate_limit_error" {
+				t.Fatalf("type = %q, must not be rate_limit_error (body=%s)", payload.Error.Type, string(body))
+			}
+			if payload.Error.Type != "server_error" {
+				t.Fatalf("type = %q, want server_error (body=%s)", payload.Error.Type, string(body))
+			}
+			if payload.Error.Retryable == nil || *payload.Error.Retryable {
+				t.Fatalf("retryable = %v, want false (body=%s)", payload.Error.Retryable, string(body))
+			}
+			if !strings.Contains(payload.Error.Message, tc.msg) {
+				t.Fatalf("message = %q, want to contain %q", payload.Error.Message, tc.msg)
+			}
+		})
+	}
+}
+
+func TestBuildErrorResponseBodyWithError_TOSViolationNonJSONPreservesCodeAndAppeal(t *testing.T) {
+	const appealURL = "https://forms.gle/test-appeal-8832"
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "typed_executor_oauth_tos_error",
+			err: issue8832TOSStubError{
+				status:     http.StatusForbidden,
+				msg:        "account suspended for violating Google Terms of Service",
+				appealURL:  appealURL,
+				appealText: "Submit appeal",
+			},
+		},
+		{
+			name: "coreauth_tos_error_with_metadata",
+			err: &coreauth.Error{
+				Code:       "tos_violation",
+				Message:    "account suspended",
+				HTTPStatus: http.StatusForbidden,
+				Metadata: map[string]string{
+					"tos_appeal_url":      appealURL,
+					"tos_appeal_url_text": "Submit appeal",
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := BuildErrorResponseBodyWithError(http.StatusForbidden, tc.err.Error(), tc.err)
+			var payload struct {
+				Error struct {
+					Type      string `json:"type"`
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					AppealURL string `json:"appeal_url"`
+					Retryable *bool  `json:"retryable"`
+				} `json:"error"`
+			}
+			if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+				t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+			}
+			if payload.Error.Type != "permission_error" {
+				t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+			}
+			if payload.Error.Code != "tos_violation" {
+				t.Fatalf("code = %q, want tos_violation (body=%s)", payload.Error.Code, string(body))
+			}
+			if payload.Error.Retryable == nil || *payload.Error.Retryable {
+				t.Fatalf("retryable = %v, want false (body=%s)", payload.Error.Retryable, string(body))
+			}
+			if payload.Error.AppealURL != appealURL {
+				t.Fatalf("appeal_url = %q, want %q (body=%s)", payload.Error.AppealURL, appealURL, string(body))
+			}
+			if !strings.Contains(payload.Error.Message, appealURL) {
+				t.Fatalf("message = %q, want to include appeal URL %q", payload.Error.Message, appealURL)
+			}
+		})
+	}
+
+	t.Run("redacts_plt_token_in_appeal_url", func(t *testing.T) {
+		const (
+			rawAppeal      = "https://accounts.google.com/appeal?plt=SECRET_APPEAL_PLT_8832&hl=en"
+			redactedAppeal = "https://accounts.google.com/appeal?plt=[REDACTED]&hl=en"
+		)
+		err := issue8832TOSStubError{
+			status:     http.StatusForbidden,
+			msg:        "account suspended for TOS violation",
+			appealURL:  rawAppeal,
+			appealText: "Submit appeal",
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, err.Error(), err)
+		if strings.Contains(string(body), "SECRET_APPEAL_PLT_8832") {
+			t.Fatalf("public error body leaked raw plt token: %s", string(body))
+		}
+		var payload struct {
+			Error struct {
+				AppealURL string `json:"appeal_url"`
+				Message   string `json:"message"`
+			} `json:"error"`
+		}
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.AppealURL != redactedAppeal {
+			t.Fatalf("appeal_url = %q, want %q", payload.Error.AppealURL, redactedAppeal)
+		}
+		if !strings.Contains(payload.Error.Message, redactedAppeal) {
+			t.Fatalf("message = %q, want to include redacted appeal URL %q", payload.Error.Message, redactedAppeal)
+		}
+	})
 }

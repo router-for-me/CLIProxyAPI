@@ -2,8 +2,11 @@ package usage
 
 import (
 	"context"
+	"net/http"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 )
 
 func TestStreamFromContextDefaultsMissingToFalse(t *testing.T) {
@@ -184,5 +187,132 @@ func TestManagerPublishBackfillsContextAuthFields(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for usage record")
+	}
+}
+
+type notifyUsagePlugin struct {
+	delivered chan struct{}
+}
+
+func (p *notifyUsagePlugin) HandleUsage(_ context.Context, _ Record) {
+	p.delivered <- struct{}{}
+}
+
+type retainedRequestPayload struct {
+	data [64 << 10]byte
+}
+
+type retainedRequestContextKey struct{}
+
+//go:noinline
+func publishConsumableRecord(mgr *Manager) (weak.Pointer[retainedRequestPayload], weak.Pointer[CacheDetails], weak.Pointer[string]) {
+	ctxPayload := &retainedRequestPayload{}
+	cacheDetails := &CacheDetails{}
+	headerSlice := []string{"req-header-value"}
+
+	ctx := context.WithValue(context.Background(), retainedRequestContextKey{}, ctxPayload)
+	mgr.Publish(ctx, Record{
+		Provider:        "openai",
+		Model:           "gpt-5.4",
+		ResponseHeaders: http.Header{"X-Request-Id": headerSlice},
+		Detail: Detail{
+			CacheDetails: cacheDetails,
+		},
+	})
+
+	return weak.Make(ctxPayload), weak.Make(cacheDetails), weak.Make(&headerSlice[0])
+}
+
+func TestManagerReleasesConsumedQueueItemReferencesWhenIdle(t *testing.T) {
+	mgr := NewManager(10)
+	t.Cleanup(mgr.Stop)
+
+	plugin := &notifyUsagePlugin{delivered: make(chan struct{}, 1)}
+	mgr.Register(plugin)
+
+	ctxWeak, detailWeak, headerWeak := publishConsumableRecord(mgr)
+
+	select {
+	case <-plugin.delivered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for usage record dispatch")
+	}
+
+	for range 10 {
+		runtime.Gosched()
+		runtime.GC()
+		if ctxWeak.Value() == nil && detailWeak.Value() == nil && headerWeak.Value() == nil {
+			break
+		}
+	}
+
+	if ctxWeak.Value() != nil {
+		t.Fatalf("consumed request context payload is still retained while manager is idle")
+	}
+	if detailWeak.Value() != nil {
+		t.Fatalf("consumed record Detail.CacheDetails is still retained while manager is idle")
+	}
+	if headerWeak.Value() != nil {
+		t.Fatalf("consumed record ResponseHeaders backing value is still retained while manager is idle")
+	}
+}
+
+type measurementCapturePlugin struct {
+	mutate    bool
+	delivered chan Record
+}
+
+func (p *measurementCapturePlugin) HandleUsage(_ context.Context, record Record) {
+	if p.mutate && record.Detail.Measurements != nil && len(*record.Detail.Measurements) > 0 {
+		items := *record.Detail.Measurements
+		items[0].Name = "mutated.name"
+		if items[0].Value != nil {
+			*items[0].Value = 999
+		}
+	}
+	p.delivered <- record
+}
+
+func TestManagerDeepClonesMeasurementsAcrossConsumersAndCaller(t *testing.T) {
+	mgr := NewManager(10)
+	t.Cleanup(mgr.Stop)
+
+	first := &measurementCapturePlugin{mutate: true, delivered: make(chan Record, 1)}
+	second := &measurementCapturePlugin{delivered: make(chan Record, 1)}
+	mgr.Register(first)
+	mgr.Register(second)
+
+	val := 0.01
+	src := []Measurement{{Name: "workbuddy.credits", Value: &val, Unit: "credits"}}
+	mgr.Publish(context.Background(), Record{
+		Provider: "workbuddy",
+		Model:    "wb-model",
+		Detail: Detail{
+			Measurements: &src,
+		},
+	})
+	// Mutate caller's slice and pointer immediately after Publish.
+	src[0].Name = "caller.mutated"
+	val = 777
+
+	select {
+	case <-first.delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first consumer")
+	}
+
+	var gotSecond Record
+	select {
+	case gotSecond = <-second.delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second consumer")
+	}
+
+	measurements := gotSecond.Detail.MeasurementSlice()
+	if len(measurements) != 1 {
+		t.Fatalf("second consumer measurements = %+v, want 1", measurements)
+	}
+	if measurements[0].Name != "workbuddy.credits" || measurements[0].Value == nil || *measurements[0].Value != 0.01 || measurements[0].Unit != "credits" {
+		t.Fatalf("second consumer saw mutated measurement: %+v, want workbuddy.credits=0.01 credits", measurements[0])
 	}
 }

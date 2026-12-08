@@ -1,11 +1,11 @@
 package signature
 
 import (
-	"encoding/base64"
+	"github.com/MoeForge/moego/base64"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -68,13 +68,14 @@ func replaySafeEnvelopeFixtures(t *testing.T) map[string]struct {
 		sig  string
 		want SignatureProvider
 	}{
-		"claude single-layer E":  {testClaudeThinkingSignature(), SignatureProviderClaude},
-		"claude double-layer R":  {testUnpaddedAntigravityClaudeThinkingSignature(), SignatureProviderClaude},
-		"claude CAIS":            {testClaudeCAISSignature("claude-fable-5"), SignatureProviderClaude},
-		"antigravity CAQS":       {antigravityCAQSFixture(t), SignatureProviderClaude},
-		"gemini protobuf field2": {testGeminiThoughtSignatureEnvelope(), SignatureProviderGemini},
-		"gpt fernet":             {testGPTReasoningSignature(), SignatureProviderGPT},
-		"meta muse":              {testMetaReasoningSignature(1024), SignatureProviderMeta},
+		"claude single-layer E":   {testClaudeThinkingSignature(), SignatureProviderClaude},
+		"claude double-layer R":   {testUnpaddedAntigravityClaudeThinkingSignature(), SignatureProviderClaude},
+		"claude CAIS":             {testClaudeCAISSignature("claude-fable-5"), SignatureProviderClaude},
+		"antigravity CAQS":        {antigravityCAQSFixture(t), SignatureProviderClaude},
+		"gemini protobuf field2":  {testGeminiThoughtSignatureEnvelope(), SignatureProviderGemini},
+		"gemini vertex bare tink": {testGeminiBareTinkSignature(405), SignatureProviderGemini},
+		"gpt fernet":              {testGPTReasoningSignature(), SignatureProviderGPT},
+		"meta muse":               {testMetaReasoningSignature(1024), SignatureProviderMeta},
 	}
 }
 
@@ -352,7 +353,7 @@ func TestSanitizeClaudeMessagesSignaturesForModel_NormalizesSameProviderClaude(t
 	if report.Preserved != 1 || report.DroppedBlocks != 0 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	if got := gjson.GetBytes(output, "messages.0.content.0.signature").String(); got != expectedSig {
+	if got := ojson.GetBytes(output, "messages.0.content.0.signature").String(); got != expectedSig {
 		t.Fatalf("signature = %q, want normalized %q", got, expectedSig)
 	}
 }
@@ -365,7 +366,7 @@ func TestSanitizeClaudeMessagesSignaturesForModel_DropsClaudeThinkingForGemini(t
 	if report.DroppedBlocks != 1 {
 		t.Fatalf("DroppedBlocks = %d, want 1; report=%+v", report.DroppedBlocks, report)
 	}
-	content := gjson.GetBytes(output, "messages.0.content").Array()
+	content := ojson.GetBytes(output, "messages.0.content").Array()
 	if len(content) != 1 {
 		t.Fatalf("content length = %d, want 1: %s", len(content), output)
 	}
@@ -383,7 +384,7 @@ func TestSanitizeClaudeMessagesSignaturesForModel_PreservesGeminiThinkingForGemi
 	if report.Preserved != 1 || report.DroppedBlocks != 0 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	if got := gjson.GetBytes(output, "messages.0.content.0.signature").String(); got != nativeSig {
+	if got := ojson.GetBytes(output, "messages.0.content.0.signature").String(); got != nativeSig {
 		t.Fatalf("signature = %q, want normalized %q", got, nativeSig)
 	}
 }
@@ -396,7 +397,7 @@ func TestSanitizeClaudeMessagesSignaturesForModel_PreservesGPTForGPT(t *testing.
 	if report.Preserved != 1 || report.DroppedBlocks != 0 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	if got := gjson.GetBytes(output, "messages.0.content.0.signature").String(); got != sig {
+	if got := ojson.GetBytes(output, "messages.0.content.0.signature").String(); got != sig {
 		t.Fatalf("signature = %q, want preserved %q", got, sig)
 	}
 }
@@ -409,7 +410,7 @@ func TestSanitizeClaudeMessagesSignaturesForModel_DropsEmptyAssistantMessage(t *
 	if report.DroppedBlocks != 1 {
 		t.Fatalf("DroppedBlocks = %d, want 1", report.DroppedBlocks)
 	}
-	messages := gjson.GetBytes(output, "messages").Array()
+	messages := ojson.GetBytes(output, "messages").Array()
 	if len(messages) != 1 {
 		t.Fatalf("messages length = %d, want 1: %s", len(messages), output)
 	}
@@ -425,7 +426,7 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_DropsInvalidThinkingAndCleansTo
 	if report.DroppedBlocks != 1 {
 		t.Fatalf("DroppedBlocks = %d, want 1; report=%+v", report.DroppedBlocks, report)
 	}
-	parts := gjson.GetBytes(output, "messages.0.content").Array()
+	parts := ojson.GetBytes(output, "messages.0.content").Array()
 	if len(parts) != 2 {
 		t.Fatalf("content length = %d, want 2: %s", len(parts), output)
 	}
@@ -461,7 +462,7 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_NormalizesValidThinkingAndDrops
 	if report.Preserved != 1 || report.DroppedBlocks != 1 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	messages := gjson.GetBytes(output, "messages").Array()
+	messages := ojson.GetBytes(output, "messages").Array()
 	if len(messages) != 2 {
 		t.Fatalf("messages length = %d, want 2: %s", len(messages), output)
 	}
@@ -470,5 +471,41 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_NormalizesValidThinkingAndDrops
 	}
 	if got := messages[1].Get("role").String(); got != "user" {
 		t.Fatalf("remaining second role = %q, want user", got)
+	}
+}
+
+func TestSignatureProviderFromModelName_AnthropicAliases(t *testing.T) {
+	cases := []struct {
+		model string
+		want  SignatureProvider
+	}{
+		{model: "claude-sonnet-5-5", want: SignatureProviderClaude},
+		{model: "fable-1-high", want: SignatureProviderClaude},
+		{model: "models/fable-5-5", want: SignatureProviderClaude},
+		{model: "opus-4-6", want: SignatureProviderClaude},
+		{model: "sonnet-4-6", want: SignatureProviderClaude},
+		{model: "haiku-4-5", want: SignatureProviderClaude},
+		{model: "anthropic/custom-model", want: SignatureProviderClaude},
+		{model: "publishers/anthropic/models/custom", want: SignatureProviderClaude},
+		{model: "fable", want: SignatureProviderUnknown},
+		{model: "my-opus-model", want: SignatureProviderUnknown},
+		{model: "gemini-4-carbon-high", want: SignatureProviderGemini},
+		{model: "gpt-5", want: SignatureProviderGPT},
+		{model: "gemini-router/opus-4-6:thinking", want: SignatureProviderClaude},
+		{model: "gpt-router/opus-4-6", want: SignatureProviderClaude},
+		{model: "gemini-router/codex-mini", want: SignatureProviderGPT},
+		{model: "gemini-router/codex-mini:high", want: SignatureProviderGPT},
+		{model: "provider:opus-4-6", want: SignatureProviderClaude},
+		{model: "gpt-router:opus-4-6:thinking", want: SignatureProviderClaude},
+		{model: "provider/gemini-3-flash:high", want: SignatureProviderGemini},
+		{model: "claude-router/gemini-3-flash:high", want: SignatureProviderGemini},
+		{model: "openai-compatible/muse-spark-1.3:beta", want: SignatureProviderMeta},
+		{model: "anthropic/custom-model:thinking", want: SignatureProviderClaude},
+		{model: "gpt-router/custom-model:high", want: SignatureProviderGPT},
+	}
+	for _, tc := range cases {
+		if got := SignatureProviderFromModelName(tc.model); got != tc.want {
+			t.Errorf("SignatureProviderFromModelName(%q) = %q, want %q", tc.model, got, tc.want)
+		}
 	}
 }

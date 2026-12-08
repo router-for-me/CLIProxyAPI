@@ -1,13 +1,13 @@
 package util
 
 import (
-	"encoding/json"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestCleanJSONSchemaForAntigravity_ConstToEnum(t *testing.T) {
@@ -299,7 +299,7 @@ func TestCleanJSONSchemaForAntigravity_CyclicRefDefaults(t *testing.T) {
 		t.Errorf("Expected type: object, got: %v", resMap["type"])
 	}
 
-	child := gjson.Get(result, "properties.child")
+	child := ojson.Get(result, "properties.child")
 	if child.Get("type").String() != "object" || !strings.Contains(child.Get("description").String(), "Node") {
 		t.Errorf("Expected typed cycle hint containing Node, got: %s", result)
 	}
@@ -617,7 +617,7 @@ func TestCleanJSONSchemaForAntigravity_SingleEnumBecomesHint(t *testing.T) {
 
 	result := CleanJSONSchemaForAntigravity(input)
 
-	if !strings.Contains(result, "Allowed: fixed") || gjson.Get(result, "properties.kind.enum").Exists() {
+	if !strings.Contains(result, "Allowed: fixed") || ojson.Get(result, "properties.kind.enum").Exists() {
 		t.Errorf("Ignored tool enum should become a hint, got: %s", result)
 	}
 }
@@ -679,6 +679,22 @@ func TestCleanJSONSchemaForAntigravity_EmptySchemaPlaceholder(t *testing.T) {
 	}
 }
 
+func TestCleanJSONSchemaForAntigravity_UppercaseObjectPlaceholder(t *testing.T) {
+	for _, input := range []string{
+		`{"type":"OBJECT"}`,
+		`{"type":"OBJECT","properties":{}}`,
+	} {
+		result := ojson.Parse(CleanJSONSchemaForAntigravity(input))
+		if got := result.Get("properties.reason.type").String(); got != "string" {
+			t.Errorf("uppercase object should get a reason placeholder, got type %q in %s", got, result.Raw)
+		}
+		required := result.Get("required").Array()
+		if len(required) != 1 || required[0].String() != "reason" {
+			t.Errorf("uppercase object should require reason, got %s in %s", result.Get("required").Raw, result.Raw)
+		}
+	}
+}
+
 func TestCleanJSONSchemaForAntigravity_EmptyPropertiesPlaceholder(t *testing.T) {
 	// Object with empty properties object
 	input := `{
@@ -734,7 +750,7 @@ func TestCleanJSONSchemaForAntigravity_NestedEmptySchema(t *testing.T) {
 
 	// Nested empty object should also get placeholder
 	// Check that the nested object has a reason property
-	parsed := gjson.Parse(result)
+	parsed := ojson.Parse(result)
 	nestedProps := parsed.Get("properties.items.items.properties")
 	if !nestedProps.Exists() || !nestedProps.Get("reason").Exists() {
 		t.Errorf("Nested empty object should have 'reason' placeholder, got: %s", result)
@@ -760,7 +776,7 @@ func TestCleanJSONSchemaForAntigravity_EmptySchemaWithDescription(t *testing.T) 
 }
 
 func TestCleanJSONSchemaForAntigravityResponseDoesNotAddToolPlaceholders(t *testing.T) {
-	bare := gjson.Parse(CleanJSONSchemaForAntigravityResponse(`{"type":"object"}`))
+	bare := ojson.Parse(CleanJSONSchemaForAntigravityResponse(`{"type":"object"}`))
 	if bare.Get("properties.reason").Exists() || bare.Get("required").Exists() {
 		t.Fatalf("bare response schema gained tool placeholders: %s", bare.Raw)
 	}
@@ -774,7 +790,7 @@ func TestCleanJSONSchemaForAntigravityResponseDoesNotAddToolPlaceholders(t *test
 			"optional":{"type":"object","properties":{"value":{"type":"string"}}}
 		}
 	}`
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	for _, path := range []string{
 		"properties.empty.properties.reason",
 		"properties.empty.required",
@@ -802,7 +818,7 @@ func TestCleanJSONSchemaForAntigravityResponseProjectsIgnoredUnions(t *testing.T
 		}
 	}`
 
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	for _, path := range []string{"properties.action.anyOf", "properties.label.oneOf"} {
 		if result.Get(path).Exists() {
 			t.Errorf("ignored response union %s survived: %s", path, result.Raw)
@@ -835,17 +851,17 @@ func TestCleanJSONSchemaForAntigravityResponsePreservesAdditionalPropertiesFalse
 		"additionalProperties":false
 	}`
 
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 
 	// Root additionalProperties should be preserved as false
 	rootAP := result.Get("additionalProperties")
-	if !rootAP.Exists() || rootAP.Type != gjson.False {
+	if !rootAP.Exists() || rootAP.Type != ojson.False {
 		t.Errorf("root additionalProperties = %v, want false; cleaned: %s", rootAP, result.Raw)
 	}
 
 	// Nested additionalProperties should be preserved as false
 	nestedAP := result.Get("properties.nested.additionalProperties")
-	if !nestedAP.Exists() || nestedAP.Type != gjson.False {
+	if !nestedAP.Exists() || nestedAP.Type != ojson.False {
 		t.Errorf("nested additionalProperties = %v, want false; cleaned: %s", nestedAP, result.Raw)
 	}
 
@@ -886,7 +902,7 @@ func TestCleanJSONSchemaForAntigravityResponsePreservesEnumType(t *testing.T) {
 		}
 	}`
 
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	for _, testCase := range []struct {
 		path       string
 		wantType   string
@@ -901,7 +917,7 @@ func TestCleanJSONSchemaForAntigravityResponsePreservesEnumType(t *testing.T) {
 		}
 		var gotValues []string
 		for _, enumValue := range schema.Get("enum").Array() {
-			if enumValue.Type != gjson.String {
+			if enumValue.Type != ojson.String {
 				t.Errorf("%s enum value is not a string: %s", testCase.path, enumValue.Raw)
 			}
 			gotValues = append(gotValues, enumValue.String())
@@ -1009,7 +1025,7 @@ func TestCleanJSONSchemaForAntigravity_ToolEnumsBecomeHints(t *testing.T) {
 	}`
 
 	result := CleanJSONSchemaForAntigravity(input)
-	parsed := gjson.Parse(result)
+	parsed := ojson.Parse(result)
 
 	// Antigravity ignores function-argument enum but still uses the declared type to choose the
 	// emitted JSON type. Preserve types and convert enum values to advisory hints.
@@ -1037,7 +1053,7 @@ func TestCleanJSONSchemaForAntigravity_BooleanToolEnumBecomesHint(t *testing.T) 
 
 	result := CleanJSONSchemaForAntigravity(input)
 
-	value := gjson.Get(result, "properties.enabled")
+	value := ojson.Get(result, "properties.enabled")
 	if value.Get("enum").Exists() || value.Get("type").String() != "boolean" || !strings.Contains(value.Get("description").String(), "Allowed: true, false") {
 		t.Errorf("Boolean tool enum should become a typed hint, got: %s", result)
 	}
@@ -1341,7 +1357,7 @@ func TestCleanJSONSchemaKeepsPropertiesNamedLikeKeywords(t *testing.T) {
 		"antigravity": CleanJSONSchemaForAntigravity,
 		"gemini":      CleanJSONSchemaForGemini,
 	} {
-		got := gjson.Parse(clean(input))
+		got := ojson.Parse(clean(input))
 		for _, path := range []string{
 			"properties.propertyNames",
 			"properties.patternProperties",
@@ -1370,7 +1386,7 @@ func TestCleanJSONSchema_ConditionalKeywords(t *testing.T) {
 		"Antigravity":         CleanJSONSchemaForAntigravity,
 		"Gemini":              CleanJSONSchemaForGemini,
 	} {
-		res := gjson.Parse(clean(rootInput))
+		res := ojson.Parse(clean(rootInput))
 		if res.Get("if").Exists() {
 			t.Errorf("[%s] root 'if' was not removed: %s", name, res.Raw)
 		}
@@ -1412,7 +1428,7 @@ func TestCleanJSONSchema_ConditionalKeywords(t *testing.T) {
 		"Antigravity":         CleanJSONSchemaForAntigravity,
 		"Gemini":              CleanJSONSchemaForGemini,
 	} {
-		res := gjson.Parse(clean(allOfInput))
+		res := ojson.Parse(clean(allOfInput))
 		if res.Get("allOf").Exists() {
 			t.Errorf("[%s] 'allOf' was not removed: %s", name, res.Raw)
 		}
@@ -1445,7 +1461,7 @@ func TestCleanJSONSchema_ConditionalKeywords(t *testing.T) {
 		"Antigravity":         CleanJSONSchemaForAntigravity,
 		"Gemini":              CleanJSONSchemaForGemini,
 	} {
-		res := gjson.Parse(clean(nestedInput))
+		res := ojson.Parse(clean(nestedInput))
 		if res.Get("properties.trade.if").Exists() {
 			t.Errorf("[%s] nested 'if' was not removed: %s", name, res.Raw)
 		}
@@ -1475,7 +1491,7 @@ func TestCleanJSONSchemaForAntigravityResponseConditionalCannotOverwriteParent(t
 		}]
 	}`
 
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	action := result.Get("properties.action")
 	if action.Get("type").String() != "object" || !action.Get("properties.full").Exists() {
 		t.Fatalf("conditional branch replaced canonical action: %s", result.Raw)
@@ -1496,7 +1512,7 @@ func TestCleanJSONSchemaForAntigravityResponseInlinesLocalRef(t *testing.T) {
 		"required":["payload"]
 	}`
 
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	if result.Get(`\$defs`).Exists() || strings.Contains(result.Raw, `"$ref"`) {
 		t.Fatalf("local reference metadata survived: %s", result.Raw)
 	}
@@ -1508,7 +1524,7 @@ func TestCleanJSONSchemaForAntigravityResponseInlinesLocalRef(t *testing.T) {
 
 func TestCleanJSONSchemaForAntigravityResponseTypeArrayUsesNativeNullable(t *testing.T) {
 	input := `{"type":"object","properties":{"value":{"type":["number","null"]}},"required":["value"]}`
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	value := result.Get("properties.value")
 	if value.Get("type").String() != "number" || !value.Get("nullable").Bool() {
 		t.Fatalf("type array was not projected to native nullable: %s", result.Raw)
@@ -1520,7 +1536,7 @@ func TestCleanJSONSchemaForAntigravityResponseTypeArrayUsesNativeNullable(t *tes
 
 func TestCleanJSONSchemaForAntigravityToolKeepsNumericEnumType(t *testing.T) {
 	input := `{"type":"object","properties":{"value":{"type":"number","enum":[1,2]}},"required":["value"]}`
-	result := gjson.Parse(CleanJSONSchemaForAntigravityTool(input, false))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityTool(input, false))
 	value := result.Get("properties.value")
 	if value.Get("type").String() != "number" {
 		t.Fatalf("numeric tool enum changed argument JSON type: %s", result.Raw)
@@ -1532,7 +1548,7 @@ func TestCleanJSONSchemaForAntigravityToolKeepsNumericEnumType(t *testing.T) {
 
 func TestCleanJSONSchemaForAntigravityResponseDropsIgnoredBooleanEnum(t *testing.T) {
 	input := `{"type":"object","properties":{"value":{"type":"boolean","enum":["true"]}},"required":["value"]}`
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	value := result.Get("properties.value")
 	if value.Get("enum").Exists() || value.Get("type").String() != "boolean" || !strings.Contains(value.Get("description").String(), "Allowed: true") {
 		t.Fatalf("ignored boolean response enum was not projected to a hint: %s", result.Raw)
@@ -1541,7 +1557,7 @@ func TestCleanJSONSchemaForAntigravityResponseDropsIgnoredBooleanEnum(t *testing
 
 func TestCleanJSONSchemaForAntigravityResponseHintsIgnoredConstraints(t *testing.T) {
 	input := `{"type":"object","properties":{"value":{"type":"number","minimum":1,"maximum":2,"not":{"enum":[1.5]}}}}`
-	result := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	result := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	value := result.Get("properties.value")
 	for _, keyword := range []string{"minimum", "maximum", "not"} {
 		if value.Get(keyword).Exists() {
@@ -1601,7 +1617,7 @@ func TestCleanJSONSchemaStripsEncryptedMetadata(t *testing.T) {
 		if strings.Contains(got, `"encrypted"`) {
 			t.Errorf("%s: 'encrypted' marker survived cleaning: %s", cleaner, got)
 		}
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if !parsed.Get("properties.api_key.type").Exists() || parsed.Get("properties.api_key.description").String() != "API credential" {
 			t.Errorf("%s: api_key schema was corrupted: %s", cleaner, got)
 		}
@@ -1634,7 +1650,7 @@ func TestCleanJSONSchemaKeepsPropertyNamedEncrypted(t *testing.T) {
 		"gemini":      CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if !parsed.Get("properties.encrypted").Exists() {
 			t.Errorf("%s: property named 'encrypted' was removed: %s", cleaner, got)
 		}
@@ -1673,7 +1689,7 @@ func TestCleanJSONSchema_BarePropertyMapNormalized(t *testing.T) {
 		"gemini":              CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		// data must be normalized into an object schema with properties
 		if parsed.Get("properties.data.type").String() != "object" {
@@ -1732,7 +1748,7 @@ func TestCleanJSONSchema_NestedBarePropertyMap(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.data.type").String() != "object" {
 			t.Errorf("%s: properties.data.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.data.type").String(), got)
@@ -1789,7 +1805,7 @@ func TestCleanJSONSchema_BarePropertyMapWithKeywordNames(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.data.type").String() != "object" {
 			t.Errorf("%s: properties.data.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.data.type").String(), got)
@@ -1835,7 +1851,7 @@ func TestCleanJSONSchema_ArrayItemsBarePropertyMap(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.tasks.items.type").String() != "object" {
 			t.Errorf("%s: properties.tasks.items.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.tasks.items.type").String(), got)
@@ -1871,7 +1887,7 @@ func TestCleanJSONSchema_ToolArraysMissingItems(t *testing.T) {
 		"gemini":            CleanJSONSchemaForGemini,
 	} {
 		t.Run(cleaner, func(t *testing.T) {
-			got := gjson.Parse(clean(input))
+			got := ojson.Parse(clean(input))
 
 			for _, path := range []string{"properties.params.items.type", "properties.values.items.type"} {
 				if itemType := got.Get(path).String(); itemType != "string" {
@@ -1882,7 +1898,7 @@ func TestCleanJSONSchema_ToolArraysMissingItems(t *testing.T) {
 				t.Errorf("existing items type = %q, want number; got schema: %s", itemType, got.Raw)
 			}
 
-			rootArray := gjson.Parse(clean(`{"type":"array"}`))
+			rootArray := ojson.Parse(clean(`{"type":"array"}`))
 			if itemType := rootArray.Get("items.type").String(); itemType != "string" {
 				t.Errorf("root items type = %q, want string; got schema: %s", itemType, rootArray.Raw)
 			}
@@ -1892,7 +1908,7 @@ func TestCleanJSONSchema_ToolArraysMissingItems(t *testing.T) {
 
 func TestCleanJSONSchema_ResponseArrayMissingItemsUnchanged(t *testing.T) {
 	input := `{"type":"object","properties":{"values":{"type":"array"}}}`
-	got := gjson.Parse(CleanJSONSchemaForAntigravityResponse(input))
+	got := ojson.Parse(CleanJSONSchemaForAntigravityResponse(input))
 	if got.Get("properties.values.items").Exists() {
 		t.Fatalf("response schema gained tool-only items placeholder: %s", got.Raw)
 	}
@@ -1918,7 +1934,7 @@ func TestCleanJSONSchema_BooleanRequiredPromoted(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		var req []string
 		for _, r := range parsed.Get("required").Array() {
@@ -1990,7 +2006,7 @@ func TestCleanJSONSchema_BarePropertyMapWithRequestAndToolsNames(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.data.type").String() != "object" {
 			t.Errorf("%s: properties.data.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.data.type").String(), got)
@@ -2037,7 +2053,7 @@ func TestCleanJSONSchema_BarePropertyMapWithSiblingDescription(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.data.type").String() != "object" {
 			t.Errorf("%s: properties.data.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.data.type").String(), got)
@@ -2075,7 +2091,7 @@ func TestCleanJSONSchema_SingleKeySchemaWrapper(t *testing.T) {
 	wrapped := `{"schema": ` + inner + `}`
 
 	result := CleanJSONSchemaForAntigravityTool(wrapped, true)
-	parsed := gjson.Parse(result)
+	parsed := ojson.Parse(result)
 
 	if !parsed.Get("schema").Exists() {
 		t.Fatalf("wrapper key 'schema' was lost: %s", result)
@@ -2115,7 +2131,7 @@ func TestCleanJSONSchema_BarePropertyMapWithExplicitTypeObject(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.data.type").String() != "object" {
 			t.Errorf("%s: properties.data.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.data.type").String(), got)
@@ -2154,7 +2170,7 @@ func TestCleanJSONSchema_BarePropertyMapWithNullable(t *testing.T) {
 		"gemini":              CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.data.type").String() != "object" {
 			t.Errorf("%s: properties.data.type = %q, want object; got schema: %s", cleaner, parsed.Get("properties.data.type").String(), got)
@@ -2205,7 +2221,7 @@ func TestCleanJSONSchema_VendorExtensionOnEnumNotWrappedIntoProperties(t *testin
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties").Exists() {
 			t.Errorf("%s: string enum gained unexpected properties: %s", cleaner, got)
@@ -2235,7 +2251,7 @@ func TestCleanJSONSchema_ObjectDefaultNotWrappedIntoProperties(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		// settings must not gain properties.default.properties.theme
 		if parsed.Get("properties.settings.properties.default").Exists() {
@@ -2264,7 +2280,7 @@ func TestCleanJSONSchema_MixedPropertiesAndOrphanBareProperty(t *testing.T) {
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		if parsed.Get("properties.foo.type").String() != "string" {
 			t.Errorf("%s: foo corrupted: %s", cleaner, got)
@@ -2299,7 +2315,7 @@ func TestCleanJSONSchema_PreservesAdditionalPropertiesObjectSchema(t *testing.T)
 		"gemini":              CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		// Should not be wrapped as properties.additionalProperties
 		if parsed.Get("properties.additionalProperties").Exists() {
 			t.Errorf("%s: additionalProperties was wrapped into properties: %s", cleaner, got)
@@ -2325,7 +2341,7 @@ func TestCleanJSONSchemaForAntigravityResponse_AnyOfRequiredOnlyBranches(t *test
 	}`
 
 	got := CleanJSONSchemaForAntigravityResponse(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 
 	if parsed.Get("type").String() != "object" {
 		t.Fatalf("type = %q, want object; cleaned: %s", parsed.Get("type").String(), got)
@@ -2367,7 +2383,7 @@ func TestCleanJSONSchemaForAntigravityResponse_ContainsKeywordStripped(t *testin
 		"gemini":              CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if parsed.Get("properties.tags.contains").Exists() {
 			t.Errorf("%s: contains keyword was not removed: %s", cleaner, got)
 		}
@@ -2413,7 +2429,7 @@ func TestCleanJSONSchema_RemovesDraft04IdAndSchemaIdentifierKeywords(t *testing.
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		// Root keywords should be stripped
 		if parsed.Get("id").Exists() {
@@ -2470,7 +2486,7 @@ func TestCleanJSONSchema_RemovesDraft04IdAndSchemaIdentifierKeywords(t *testing.
 		"antigravityResponse": CleanJSONSchemaForAntigravityResponse,
 	} {
 		got := clean(refInput)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if !parsed.Get("properties.kind").Exists() || parsed.Get("properties.kind.type").String() != "string" {
 			t.Errorf("%s: inlined $ref property 'properties.kind' corrupted or missing: %s", cleaner, got)
 		}
@@ -2504,7 +2520,7 @@ func TestCleanJSONSchema_TrueBooleanSubschemas(t *testing.T) {
 		"gemini":              CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		// true subschemas under properties must be converted to empty object schemas {}
 		for _, prop := range []string{"screenshot_id", "filename", "file_size", "source_file_checksum"} {
@@ -2512,7 +2528,7 @@ func TestCleanJSONSchema_TrueBooleanSubschemas(t *testing.T) {
 			if !val.Exists() {
 				t.Fatalf("%s: expected property %q to exist in %s", cleaner, prop, got)
 			}
-			if val.Type != gjson.JSON || val.Raw != "{}" {
+			if val.Type != ojson.JSON || val.Raw != "{}" {
 				t.Errorf("%s: property %q should be normalized to {}, got %s (type %v)", cleaner, prop, val.Raw, val.Type)
 			}
 		}
@@ -2522,7 +2538,7 @@ func TestCleanJSONSchema_TrueBooleanSubschemas(t *testing.T) {
 		if !disabledVal.Exists() {
 			t.Fatalf("%s: expected property 'disabled_field' to exist in %s", cleaner, got)
 		}
-		if disabledVal.Type != gjson.False {
+		if disabledVal.Type != ojson.False {
 			t.Errorf("%s: property 'disabled_field' should remain false, got %s", cleaner, disabledVal.Raw)
 		}
 	}
@@ -2569,29 +2585,29 @@ func TestCleanJSONSchema_NestedTrueBooleanSubschemas(t *testing.T) {
 		"gemini":              CleanJSONSchemaForGemini,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 
 		// tags.items: true -> {}
-		if val := parsed.Get("properties.tags.items"); val.Exists() && val.Type == gjson.True {
+		if val := parsed.Get("properties.tags.items"); val.Exists() && val.Type == ojson.True {
 			t.Errorf("%s: tags.items should not be boolean true: %s", cleaner, got)
 		}
 
 		// nested properties: true -> {}, false preserved
-		if val := parsed.Get("properties.metadata.properties.nested_true"); !val.Exists() || val.Type != gjson.JSON || val.Raw != "{}" {
+		if val := parsed.Get("properties.metadata.properties.nested_true"); !val.Exists() || val.Type != ojson.JSON || val.Raw != "{}" {
 			t.Errorf("%s: nested_true should be {}, got %s", cleaner, val.Raw)
 		}
-		if val := parsed.Get("properties.metadata.properties.nested_false"); !val.Exists() || val.Type != gjson.False {
+		if val := parsed.Get("properties.metadata.properties.nested_false"); !val.Exists() || val.Type != ojson.False {
 			t.Errorf("%s: nested_false should remain false, got %s", cleaner, val.Raw)
 		}
 
 		// tuple items: true in list should be normalized to {}
-		if val := parsed.Get("properties.tuple.items.0"); val.Exists() && val.Type == gjson.True {
+		if val := parsed.Get("properties.tuple.items.0"); val.Exists() && val.Type == ojson.True {
 			t.Errorf("%s: tuple items[0] should not be boolean true: %s", cleaner, got)
 		}
 
 		// union / combination inner property
 		if val := parsed.Get("properties.combination.properties.opt"); val.Exists() {
-			if val.Type == gjson.True {
+			if val.Type == ojson.True {
 				t.Errorf("%s: combination.properties.opt should not be boolean true: %s", cleaner, got)
 			}
 		}
@@ -2619,8 +2635,8 @@ func TestCleanJSONSchema_RootAndWrappedTrue(t *testing.T) {
 		// Verify wrapped {"schema": true} normalization
 		wrapped := `{"schema": true}`
 		gotWrapped := clean(wrapped)
-		parsed := gjson.Parse(gotWrapped)
-		if parsed.Get("schema").Exists() && parsed.Get("schema").Type == gjson.True {
+		parsed := ojson.Parse(gotWrapped)
+		if parsed.Get("schema").Exists() && parsed.Get("schema").Type == ojson.True {
 			t.Errorf("%s: wrapped schema true should normalize to {}, got %s", cleaner, gotWrapped)
 		}
 	}
@@ -2665,9 +2681,9 @@ func TestCleanJSONSchemaForGeminiJSONSchema_PreservesAdditionalPropertiesAndPatt
 	}`
 
 	cleaned := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(cleaned)
+	parsed := ojson.Parse(cleaned)
 
-	if got := parsed.Get("additionalProperties"); !got.Exists() || got.Type != gjson.False {
+	if got := parsed.Get("additionalProperties"); !got.Exists() || got.Type != ojson.False {
 		t.Fatalf("additionalProperties should be preserved as false, got: %v. Cleaned: %s", got, cleaned)
 	}
 	if got := parsed.Get("properties.recipient.pattern"); !got.Exists() || got.String() != "^(alice|bob)$" {
@@ -2682,7 +2698,7 @@ func TestCleanJSONSchemaForGeminiJSONSchema_PreservesAdditionalPropertiesAndPatt
 	if got := parsed.Get("properties.amount.minimum").Int(); got != 1 {
 		t.Fatalf("minimum should be preserved as 1, got: %v. Cleaned: %s", got, cleaned)
 	}
-	if got := parsed.Get("properties.nested.additionalProperties"); !got.Exists() || got.Type != gjson.False {
+	if got := parsed.Get("properties.nested.additionalProperties"); !got.Exists() || got.Type != ojson.False {
 		t.Fatalf("nested additionalProperties should be preserved as false, got: %v. Cleaned: %s", got, cleaned)
 	}
 	if got := parsed.Get("properties.nested.properties.tag.pattern"); !got.Exists() || got.String() != "^[a-z]+$" {
@@ -2717,7 +2733,7 @@ func TestCleanJSONSchemaForGeminiJSONSchema_PreservesAdditionalPropertiesAndPatt
 
 	// Compare with legacy CleanJSONSchemaForGemini to verify backward compatibility
 	legacyCleaned := CleanJSONSchemaForGemini(input)
-	legacyParsed := gjson.Parse(legacyCleaned)
+	legacyParsed := ojson.Parse(legacyCleaned)
 	if legacyParsed.Get("additionalProperties").Exists() {
 		t.Fatalf("legacy cleaner should strip additionalProperties. Cleaned: %s", legacyCleaned)
 	}
@@ -2740,7 +2756,7 @@ func TestCleanJSONSchemaForGeminiJSONSchema_PreservesSchemaValuedAdditionalPrope
 	}`
 
 	cleaned := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(cleaned)
+	parsed := ojson.Parse(cleaned)
 
 	ap := parsed.Get("additionalProperties")
 	if !ap.Exists() || !ap.IsObject() {
@@ -2761,7 +2777,7 @@ func TestCleanJSONSchemaForGeminiJSONSchema_PreservesSchemaValuedAdditionalPrope
 
 	// Legacy cleaner should strip schema-valued additionalProperties
 	legacyCleaned := CleanJSONSchemaForGemini(input)
-	if gjson.Get(legacyCleaned, "additionalProperties").Exists() {
+	if ojson.Get(legacyCleaned, "additionalProperties").Exists() {
 		t.Fatalf("legacy CleanJSONSchemaForGemini should strip additionalProperties schema: %s", legacyCleaned)
 	}
 }
@@ -2803,7 +2819,7 @@ func TestCleanJSONSchema_ArrayItemsRequireArrayType_Issue6011(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name+"_missing_type", func(t *testing.T) {
 			cleaned := clean(inputMissingType)
-			parsed := gjson.Parse(cleaned)
+			parsed := ojson.Parse(cleaned)
 			target := parsed.Get("properties.revision_reasons.items.properties.evidence_reference")
 			if !target.Exists() {
 				t.Fatalf("evidence_reference property missing in %s: %s", name, cleaned)
@@ -2841,7 +2857,7 @@ func TestCleanJSONSchema_ArrayItemsRequireArrayType_Issue6011(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name+"_union_type_with_items", func(t *testing.T) {
 			cleaned := clean(inputUnionType)
-			parsed := gjson.Parse(cleaned)
+			parsed := ojson.Parse(cleaned)
 			target := parsed.Get("properties.revision_reasons.items.properties.evidence_reference")
 			if gotType := target.Get("type").String(); gotType != "array" {
 				t.Fatalf("%s: evidence_reference.type = %q, want 'array' when items is defined; cleaned schema: %s", name, gotType, cleaned)
@@ -2868,7 +2884,7 @@ func TestCleanJSONSchema_ArrayItemsRequireArrayType_Issue6011(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name+"_non_array_strips_items", func(t *testing.T) {
 			cleaned := clean(inputNonArrayWithItems)
-			parsed := gjson.Parse(cleaned)
+			parsed := ojson.Parse(cleaned)
 			if parsed.Get("properties.label.items").Exists() {
 				t.Fatalf("%s: properties.label should not retain items on string type: %s", name, cleaned)
 			}
@@ -2895,7 +2911,7 @@ func TestCleanJSONSchema_ArrayItemsRequireArrayType_Issue6011(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name+"_property_named_items_preserved", func(t *testing.T) {
 			cleaned := clean(inputPropertyNamedItems)
-			parsed := gjson.Parse(cleaned)
+			parsed := ojson.Parse(cleaned)
 			itemProp := parsed.Get("properties.items")
 			if !itemProp.Exists() {
 				t.Fatalf("%s: property named 'items' was removed: %s", name, cleaned)
@@ -2916,7 +2932,7 @@ func TestCleanJSONSchema_ArrayItemsRequireArrayType_Issue6011(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name+"_root_array_missing_type", func(t *testing.T) {
 			cleaned := clean(inputRootArrayMissingType)
-			parsed := gjson.Parse(cleaned)
+			parsed := ojson.Parse(cleaned)
 			if parsed.Get("type").String() != "array" {
 				t.Fatalf("%s: root schema type should be inferred as 'array': %s", name, cleaned)
 			}
@@ -2942,14 +2958,14 @@ func TestCleanJSONSchema_ArrayItemsRequireArrayType_Issue6011(t *testing.T) {
 		// Response schema declaring items without type infers array type
 		respInput := `{"type":"object","properties":{"names":{"items":{"type":"string"}}}}`
 		cleaned := CleanJSONSchemaForAntigravityResponse(respInput)
-		parsed := gjson.Parse(cleaned)
+		parsed := ojson.Parse(cleaned)
 		if parsed.Get("properties.names.type").String() != "array" {
 			t.Fatalf("response schema should infer type 'array' when items is defined: %s", cleaned)
 		}
 		// Response array missing items still remains untouched
 		respNoItems := `{"type":"object","properties":{"values":{"type":"array"}}}`
 		cleanedNoItems := CleanJSONSchemaForAntigravityResponse(respNoItems)
-		parsedNoItems := gjson.Parse(cleanedNoItems)
+		parsedNoItems := ojson.Parse(cleanedNoItems)
 		if parsedNoItems.Get("properties.values.items").Exists() {
 			t.Fatalf("response array missing items should not gain placeholder items: %s", cleanedNoItems)
 		}
@@ -2990,7 +3006,7 @@ func TestSanitizeArrayItems_PreservesItemsForUppercaseArrayType(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name, func(t *testing.T) {
 			got := clean(input)
-			parsed := gjson.Parse(got)
+			parsed := ojson.Parse(got)
 
 			brandsItems := parsed.Get("properties.brands.items")
 			if !brandsItems.Exists() {
@@ -3027,7 +3043,7 @@ func TestCleanJSONSchema_EnforcesObjectTypeForProperties_Issue6394(t *testing.T)
 		for name, clean := range cleaners {
 			t.Run(name, func(t *testing.T) {
 				got := clean(input)
-				parsed := gjson.Parse(got)
+				parsed := ojson.Parse(got)
 
 				endpointType := parsed.Get("properties.requestBody.properties.delivery.properties.endpoint.type").String()
 				if !strings.EqualFold(endpointType, "object") {
@@ -3046,7 +3062,7 @@ func TestCleanJSONSchema_EnforcesObjectTypeForProperties_Issue6394(t *testing.T)
 		for name, clean := range cleaners {
 			t.Run(name, func(t *testing.T) {
 				got := clean(input)
-				parsed := gjson.Parse(got)
+				parsed := ojson.Parse(got)
 
 				endpointType := parsed.Get("properties.endpoint.type").String()
 				if !strings.EqualFold(endpointType, "object") {
@@ -3065,7 +3081,7 @@ func TestCleanJSONSchema_EnforcesObjectTypeForProperties_Issue6394(t *testing.T)
 		for name, clean := range cleaners {
 			t.Run(name, func(t *testing.T) {
 				got := clean(input)
-				parsed := gjson.Parse(got)
+				parsed := ojson.Parse(got)
 
 				endpointType := parsed.Get("properties.endpoint.type").String()
 				if !strings.EqualFold(endpointType, "object") {
@@ -3148,7 +3164,7 @@ func TestCleanJSONSchema_RemovesDependentKeywords_Issue6539(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name, func(t *testing.T) {
 			got := clean(input)
-			parsed := gjson.Parse(got)
+			parsed := ojson.Parse(got)
 
 			for _, kw := range []string{"dependentRequired", "dependentSchemas", "dependencies"} {
 				if parsed.Get(kw).Exists() {
@@ -3249,7 +3265,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			"required": ["item"]
 		}`
 
-		agCleaned := gjson.Parse(CleanJSONSchemaForAntigravity(nullableUnion))
+		agCleaned := ojson.Parse(CleanJSONSchemaForAntigravity(nullableUnion))
 		branches := agCleaned.Get("properties.item.anyOf").Array()
 		if len(branches) != 3 {
 			t.Fatalf("Antigravity anyOf branch count = %d, want 3: %s", len(branches), agCleaned.Raw)
@@ -3261,7 +3277,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			t.Fatalf("Antigravity lost audio branch: %s", agCleaned.Raw)
 		}
 
-		geminiCleaned := gjson.Parse(CleanJSONSchemaForGeminiJSONSchema(nullableUnion))
+		geminiCleaned := ojson.Parse(CleanJSONSchemaForGeminiJSONSchema(nullableUnion))
 		if len(geminiCleaned.Get("properties.item.anyOf").Array()) != 3 {
 			t.Fatalf("GeminiJSONSchema anyOf branch count = %d, want 3: %s", len(geminiCleaned.Get("properties.item.anyOf").Array()), geminiCleaned.Raw)
 		}
@@ -3327,7 +3343,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			"AntigravityResponse": CleanJSONSchemaForAntigravityResponse,
 			"Gemini":              CleanJSONSchemaForGemini,
 		} {
-			parsed := gjson.Parse(clean(oneOfInput))
+			parsed := ojson.Parse(clean(oneOfInput))
 			if parsed.Get("properties.item.oneOf").Exists() {
 				t.Fatalf("[%s] oneOf survived on native Schema carrier: %s", name, parsed.Raw)
 			}
@@ -3337,7 +3353,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 		}
 
 		// parametersJsonSchema carrier preserves standard JSON Schema oneOf
-		jsonSchemaParsed := gjson.Parse(CleanJSONSchemaForGeminiJSONSchema(oneOfInput))
+		jsonSchemaParsed := ojson.Parse(CleanJSONSchemaForGeminiJSONSchema(oneOfInput))
 		if got := len(jsonSchemaParsed.Get("properties.item.oneOf").Array()); got != 3 {
 			t.Fatalf("[GeminiJSONSchema] oneOf branch count = %d, want 3: %s", got, jsonSchemaParsed.Raw)
 		}
@@ -3493,7 +3509,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			"AntigravityResponse": CleanJSONSchemaForAntigravityResponse,
 			"Gemini":              CleanJSONSchemaForGemini,
 		} {
-			parsed := gjson.Parse(clean(siblingUnions))
+			parsed := ojson.Parse(clean(siblingUnions))
 			if parsed.Get("properties.value.oneOf").Exists() {
 				t.Fatalf("[%s] sibling oneOf survived on native Schema carrier: %s", name, parsed.Raw)
 			}
@@ -3505,7 +3521,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			}
 		}
 
-		jsonSchemaSibling := gjson.Parse(CleanJSONSchemaForGeminiJSONSchema(siblingUnions))
+		jsonSchemaSibling := ojson.Parse(CleanJSONSchemaForGeminiJSONSchema(siblingUnions))
 		if len(jsonSchemaSibling.Get("properties.value.anyOf").Array()) != 2 || len(jsonSchemaSibling.Get("properties.value.oneOf").Array()) != 2 {
 			t.Fatalf("[GeminiJSONSchema] expected both anyOf and oneOf to be preserved: %s", jsonSchemaSibling.Raw)
 		}
@@ -3515,7 +3531,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 		// Antigravity Claude backend is known to reject nested multi-branch unions when
 		// it converts function declarations to Claude custom.input_schema.
 		t.Run("AntigravityClaudeToolFlattensNestedUnions", func(t *testing.T) {
-			flattened := gjson.Parse(CleanJSONSchemaForAntigravityClaudeTool(input, false))
+			flattened := ojson.Parse(CleanJSONSchemaForAntigravityClaudeTool(input, false))
 			item := flattened.Get("properties.item")
 			if item.Get("anyOf").Exists() || item.Get("oneOf").Exists() {
 				t.Fatalf("Antigravity Claude tool union survived cleaning: %s", flattened.Raw)
@@ -3547,12 +3563,12 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			// pass must inherit that marker instead of silently dropping it.
 			nullableUnionInput := `{"type":"object","properties":{"value":{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"null"}]}}}`
 			directFlattened := CleanJSONSchemaForAntigravityClaudeTool(nullableUnionInput, false)
-			directValue := gjson.Parse(directFlattened).Get("properties.value")
+			directValue := ojson.Parse(directFlattened).Get("properties.value")
 			if !directValue.Get("nullable").Bool() || directValue.Get("type").String() != "string" {
 				t.Fatalf("direct Claude flattening lost nullability: %s", directFlattened)
 			}
 			chainedFlattened := CleanJSONSchemaForAntigravityClaudeTool(CleanJSONSchemaForAntigravity(nullableUnionInput), false)
-			chainedValue := gjson.Parse(chainedFlattened).Get("properties.value")
+			chainedValue := ojson.Parse(chainedFlattened).Get("properties.value")
 			if !chainedValue.Get("nullable").Bool() || chainedValue.Get("type").String() != "string" || chainedValue.Get("anyOf").Exists() {
 				t.Fatalf("translator -> executor chain lost nullability while flattening: %s", chainedFlattened)
 			}
@@ -3568,7 +3584,7 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 			// Sibling anyOf + oneOf on one node: both are flattened and neither raw union
 			// JSON leaks into the description (paths are processed oneOf-first, so the
 			// oneOf branch set wins the single remaining node).
-			siblingClaude := gjson.Parse(CleanJSONSchemaForAntigravityClaudeTool(siblingUnions, false))
+			siblingClaude := ojson.Parse(CleanJSONSchemaForAntigravityClaudeTool(siblingUnions, false))
 			siblingValue := siblingClaude.Get("properties.value")
 			if siblingValue.Get("anyOf").Exists() || siblingValue.Get("oneOf").Exists() {
 				t.Fatalf("Antigravity Claude sibling union survived cleaning: %s", siblingClaude.Raw)
@@ -3593,10 +3609,10 @@ func TestCleanJSONSchema_PreservesMultiBranchAnyOfOneOf_Issue3662(t *testing.T) 
 		} {
 			for name, clean := range nullOnlyCleaners {
 				got := clean(nullOnlyInput)
-				if !gjson.Valid(got) {
+				if !ojson.Valid(got) {
 					t.Fatalf("[%s] invalid JSON for null-only union %s: %s", name, nullOnlyInput, got)
 				}
-				if gjson.Get(got, "properties.value.type").String() != "null" {
+				if ojson.Get(got, "properties.value.type").String() != "null" {
 					t.Fatalf("[%s] expected properties.value.type = null, got: %s", name, got)
 				}
 			}
@@ -3677,7 +3693,7 @@ func TestCleanJSONSchema_RemovesDiscriminatorKeyword_Issue6639(t *testing.T) {
 	for name, clean := range cleaners {
 		t.Run(name, func(t *testing.T) {
 			got := clean(input)
-			parsed := gjson.Parse(got)
+			parsed := ojson.Parse(got)
 
 			for _, forbiddenPath := range []string{
 				"discriminator",
@@ -3759,7 +3775,7 @@ func TestCleanJSONSchema_RemovesContentMediaTypeKeyword_Issue6699(t *testing.T) 
 	for name, clean := range cleaners {
 		t.Run(name, func(t *testing.T) {
 			got := clean(input)
-			parsed := gjson.Parse(got)
+			parsed := ojson.Parse(got)
 
 			for _, forbiddenPath := range []string{
 				"contentMediaType",
@@ -3805,7 +3821,7 @@ func TestIssue6732_GeminiCleanersInlineLocalDefs(t *testing.T) {
 		"geminiJSONSchema": CleanJSONSchemaForGeminiJSONSchema,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if gotType := parsed.Get("properties.person.properties.name.type").String(); gotType != "string" {
 			t.Errorf("%s: inlined properties.person.properties.name.type = %q, want %q: %s", name, gotType, "string", got)
 		}
@@ -3828,7 +3844,7 @@ func TestIssue6732_GeminiCleanersInlinePropertyReuse(t *testing.T) {
 		"geminiJSONSchema": CleanJSONSchemaForGeminiJSONSchema,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if gotType := parsed.Get("properties.shipping.properties.zip.type").String(); gotType != "string" {
 			t.Errorf("%s: properties.shipping.properties.zip.type = %q, want %q: %s", name, gotType, "string", got)
 		}
@@ -3846,7 +3862,7 @@ func TestIssue6732_GeminiCleanersReuseSameDefinitionTwice(t *testing.T) {
 		"geminiJSONSchema": CleanJSONSchemaForGeminiJSONSchema,
 	} {
 		got := clean(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		for _, field := range []string{"billing", "shipping"} {
 			if gotType := parsed.Get("properties." + field + ".properties.zip.type").String(); gotType != "string" {
 				t.Errorf("%s: properties.%s.properties.zip.type = %q, want %q: %s", name, field, gotType, "string", got)
@@ -3863,7 +3879,7 @@ func TestIssue6732_WrappedSchemaResolvesAgainstInnerRoot(t *testing.T) {
 	wrapped := `{"schema":` + inner + `}`
 
 	got := CleanJSONSchemaForAntigravityTool(wrapped, false)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("schema.properties.person.properties.name.type").String(); gotType != "string" {
 		t.Errorf("wrapped schema.properties.person.properties.name.type = %q, want %q: %s", gotType, "string", got)
 	}
@@ -3881,7 +3897,7 @@ func TestIssue6732_DefaultLiteralPreservedOnJSONSchemaRoute(t *testing.T) {
 	input := `{"type":"object","properties":{"report":{"type":"object","default":{"title":"Report","format":"pdf","id":7,"x-owner":"ops"}}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	def := gjson.Parse(got).Get("properties.report.default")
+	def := ojson.Parse(got).Get("properties.report.default")
 	if !def.Exists() {
 		t.Fatalf("default literal missing: %s", got)
 	}
@@ -3896,7 +3912,7 @@ func TestIssue6732_ExampleLiteralsPreserved(t *testing.T) {
 	input := `{"type":"object","properties":{"a":{"type":"string","example":{"title":"Hi","x-owner":"ops","id":3},"examples":[{"title":"Hi2","x-owner":"ops","id":4}]}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	example := parsed.Get("properties.a.example")
 	if example.Get("title").String() != "Hi" || example.Get("x-owner").String() != "ops" || example.Get("id").Int() != 3 {
 		t.Errorf("example literal was rewritten, got %s: %s", example.Raw, got)
@@ -3913,7 +3929,7 @@ func TestIssue6732_InlineLocalRefsLeavesLiteralRefs(t *testing.T) {
 	input := `{"type":"object","properties":{"a":{"type":"object","default":{"$ref":"#/$defs/Person"}}},"$defs":{"Person":{"type":"object","properties":{"name":{"type":"string"}}}}}`
 
 	got := InlineLocalRefs(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if ref := parsed.Get("properties.a.default.$ref").String(); ref != "#/$defs/Person" {
 		t.Errorf("literal $ref inside default = %q, want it preserved verbatim: %s", ref, got)
 	}
@@ -3932,7 +3948,7 @@ func TestIssue6732_PropertiesNamedDefaultAndTypeRemainSchemas(t *testing.T) {
 	input := `{"type":"object","properties":{"default":{"$ref":"#/$defs/Person"},"type":{"type":"string","title":"Kind"}},"$defs":{"Person":{"type":"object","properties":{"name":{"type":"string"}}}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("properties.default.properties.name.type").String(); gotType != "string" {
 		t.Errorf("property named \"default\" ref was not inlined, name type = %q: %s", gotType, got)
 	}
@@ -3950,7 +3966,7 @@ func TestIssue6732_ExpansionBudgetBoundsSharedDefs(t *testing.T) {
 	if len(got) >= 512*1024 {
 		t.Errorf("diamond schema output = %d bytes, want < %d (input %d bytes)", len(got), 512*1024, len(input))
 	}
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if !parsed.Get("properties.leaf").Exists() {
 		t.Errorf("diamond schema lost the top-level property: %s", got)
 	}
@@ -3984,7 +4000,7 @@ func TestIssue6732_UnusedDefinitionsDoNotConsumeExpansionBudget(t *testing.T) {
 		if got != first {
 			t.Fatalf("run %d: output is not deterministic:\nfirst: %s\ngot:   %s", run, first, got)
 		}
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		if gotType := parsed.Get("properties.person.properties.name.type").String(); gotType != "string" {
 			t.Fatalf("run %d: used definition was not inlined, name type = %q: %s", run, gotType, got)
 		}
@@ -4011,7 +4027,7 @@ func TestIssue6732_BudgetFallbackDoesNotCopyLargeDescriptions(t *testing.T) {
 	if len(got) >= 512*1024 {
 		t.Errorf("shared large-description output = %d bytes, want < %d", len(got), 512*1024)
 	}
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if !parsed.Get("properties.p0").Exists() || !parsed.Get("properties.p199").Exists() {
 		t.Errorf("shared large-description schema lost properties: %s", got)
 	}
@@ -4035,7 +4051,7 @@ func TestIssue6732_NestedUnusedDefinitionsGraphDoesNotConsumeBudget(t *testing.T
 	sb.WriteString(`}}},"required":["person"],"$defs":{"Person":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}`)
 
 	got := CleanJSONSchemaForGeminiJSONSchema(sb.String())
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("properties.person.properties.name.type").String(); gotType != "string" {
 		t.Errorf("nested unused definitions starved the kept field, name type = %q: %s", gotType, got)
 	}
@@ -4050,7 +4066,7 @@ func TestIssue6732_RefSiblingNameMapReferencesStillExpand(t *testing.T) {
 	input := `{"type":"object","properties":{"a":{"$ref":"#/$defs/Base","properties":{"x":{"$ref":"#/$defs/S"}}}},"$defs":{"Base":{"type":"object"},"S":{"type":"string"}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("properties.a.properties.x.type").String(); gotType != "string" {
 		t.Errorf("ref sibling name-map reference lost its type, got %q: %s", gotType, got)
 	}
@@ -4068,7 +4084,7 @@ func TestIssue6732_CleanInliningStripsDefinitionsFromIntermediate(t *testing.T) 
 	if len(got) >= 64*1024 {
 		t.Errorf("clean inlining intermediate = %d bytes, want < %d", len(got), 64*1024)
 	}
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if parsed.Get("$defs").Exists() {
 		t.Errorf("intermediate should not carry root $defs: %s", got)
 	}
@@ -4087,7 +4103,7 @@ func TestIssue6732_ArrayRefWithExplicitTypeKeepsTargetItems(t *testing.T) {
 	input := `{"type":"object","properties":{"rows":{"type":"array","$ref":"#/$defs/Rows"}},"$defs":{"Rows":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"}}}}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("properties.rows.items.properties.name.type").String(); gotType != "string" {
 		t.Errorf("array ref target items were clobbered, name type = %q: %s", gotType, got)
 	}
@@ -4100,7 +4116,7 @@ func TestIssue6732_BudgetFallbackStillResolvesSiblings(t *testing.T) {
 	input := `{"type":"object","properties":{"a":{"$ref":"#/$defs/Big","properties":{"x":{"$ref":"#/$defs/S"}}}},"$defs":{"Big":{"type":"object","description":"` + strings.Repeat("x", 280*1024) + `"},"S":{"type":"string"}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("properties.a.properties.x.type").String(); gotType != "string" {
 		t.Errorf("sibling reference after budget fallback lost its type, got %q: %s", gotType, got)
 	}
@@ -4116,7 +4132,7 @@ func TestIssue6732_InlineLocalRefsDefinitionNamesKeepSchemaSemantics(t *testing.
 	input := `{"$defs":{"S":{"type":"string"},"properties":{"type":"object","default":{"$ref":"#/$defs/S"}},"default":{"type":"object","properties":{"x":{"$ref":"#/$defs/S"}}}}}`
 
 	got := InlineLocalRefs(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if ref := parsed.Get("$defs.properties.default.$ref").String(); ref != "#/$defs/S" {
 		t.Errorf("literal default inside definition named \"properties\" was expanded, $ref = %q: %s", ref, got)
 	}
@@ -4135,7 +4151,7 @@ func TestIssue6732_TargetNestedDefinitionsExemptFromBudget(t *testing.T) {
 	}
 	for caseName, input := range cases {
 		got := CleanJSONSchemaForGeminiJSONSchema(input)
-		parsed := gjson.Parse(got)
+		parsed := ojson.Parse(got)
 		namePath := "properties.person.properties.name.type"
 		if caseName == "rootRef" {
 			namePath = "properties.name.type"
@@ -4156,7 +4172,7 @@ func TestIssue6732_ArrayRefWithoutTargetItemsGetsPlaceholder(t *testing.T) {
 	input := `{"type":"object","properties":{"rows":{"type":"array","$ref":"#/$defs/Common"}},"$defs":{"Common":{"description":"Rows"}}}`
 
 	first := CleanJSONSchemaForAntigravityTool(input, false)
-	parsed := gjson.Parse(first)
+	parsed := ojson.Parse(first)
 	if gotType := parsed.Get("properties.rows.items.type").String(); gotType != "string" {
 		t.Errorf("array ref without target items missing placeholder items, got %q: %s", gotType, first)
 	}
@@ -4203,7 +4219,7 @@ func TestIssue6732_DependenciesNameMapKeepsSchemaSemantics(t *testing.T) {
 	input := `{"type":"object","dependencies":{"default":{"properties":{"x":{"$ref":"#/definitions/S"}}}},"definitions":{"S":{"type":"string"}}}`
 
 	got := InlineLocalRefs(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("dependencies.default.properties.x.type").String(); gotType != "string" {
 		t.Errorf("dependency schema named \"default\" was not resolved, x type = %q: %s", gotType, got)
 	}
@@ -4219,7 +4235,7 @@ func TestIssue6732_OmittedFallbackDescriptionNotCharged(t *testing.T) {
 	input := `{"type":"object","properties":{"a":{"$ref":"#/$defs/A"},"b":{"$ref":"#/$defs/B"}},"$defs":{"A":{"type":"string","description":"` + strings.Repeat("x", 262142) + `"},"B":{"type":"object","properties":{"name":{"type":"string"}}}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get("properties.b.properties.name.type").String(); gotType != "string" {
 		t.Errorf("small reference after omitted fallback description lost its fields, name type = %q: %s", gotType, got)
 	}
@@ -4232,7 +4248,7 @@ func TestIssue6732_SynthesizedTypeDoesNotOverrideRefTarget(t *testing.T) {
 	input := `{"$ref":"#/$defs/O","items":{"type":"integer"},"$defs":{"O":{"type":"object","properties":{"x":{"type":"string"}}}}}`
 
 	first := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(first)
+	parsed := ojson.Parse(first)
 	if gotType := parsed.Get("type").String(); gotType != "object" {
 		t.Errorf("root ref target type = %q, want %q: %s", gotType, "object", first)
 	}
@@ -4253,7 +4269,7 @@ func TestIssue6732_PropertyNamedRefRemainsProperty(t *testing.T) {
 	input := `{"type":"object","properties":{"$ref":{"type":"string"}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get(`properties.\$ref.type`).String(); gotType != "string" {
 		t.Errorf("property named $ref lost its schema, type = %q: %s", gotType, got)
 	}
@@ -4268,12 +4284,17 @@ func TestIssue6732_PropertyNamedConstRemainsProperty(t *testing.T) {
 	input := `{"type":"object","properties":{"const":{"type":"string"}}}`
 
 	got := CleanJSONSchemaForGeminiJSONSchema(input)
-	parsed := gjson.Parse(got)
+	parsed := ojson.Parse(got)
 	if gotType := parsed.Get(`properties.const.type`).String(); gotType != "string" {
 		t.Errorf("property named const lost its schema, type = %q: %s", gotType, got)
 	}
 	if parsed.Get("enum").Exists() {
 		t.Errorf("property named const fabricates a root enum: %s", got)
+	}
+	for _, forbidden := range []string{"properties.enum", "properties.type", "properties.description"} {
+		if parsed.Get(forbidden).Exists() {
+			t.Errorf("property named const fabricates %s: %s", forbidden, got)
+		}
 	}
 }
 
@@ -4357,7 +4378,7 @@ func TestCleanJSONSchema_RemovesReadOnlyWriteOnlyKeywords_Issue6778(t *testing.T
 	for name, clean := range cleaners {
 		t.Run(name, func(t *testing.T) {
 			got := clean(input)
-			parsed := gjson.Parse(got)
+			parsed := ojson.Parse(got)
 
 			for _, forbiddenPath := range []string{
 				"readOnly",
@@ -4409,4 +4430,1439 @@ func TestCleanJSONSchema_RemovesReadOnlyWriteOnlyKeywords_Issue6778(t *testing.T
 			}
 		})
 	}
+}
+
+// TestIssue6950_ArrayItemsFromAllOfPreserved verifies that array schemas whose items come from
+// allOf branches (directly, through a $ref, or alongside a base array $ref/branch) retain their
+// real items schema instead of having it replaced by Phase 0's {"type":"string"} placeholder.
+func TestIssue6950_ArrayItemsFromAllOfPreserved(t *testing.T) {
+	cleaners := map[string]struct {
+		clean             func(string) string
+		preservesNullable bool
+	}{
+		"Antigravity": {
+			clean:             CleanJSONSchemaForAntigravity,
+			preservesNullable: true,
+		},
+		"AntigravityTool": {
+			clean:             func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) },
+			preservesNullable: true,
+		},
+		"AntigravityClaudeTool": {
+			clean:             func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, false) },
+			preservesNullable: true,
+		},
+		"Gemini": {
+			clean:             CleanJSONSchemaForGemini,
+			preservesNullable: false,
+		},
+	}
+
+	cases := []struct {
+		name         string
+		input        string
+		path         string
+		wantItemType string
+		wantDesc     string
+		wantNullable bool
+	}{
+		{
+			name:         "direct_allof_items",
+			input:        `{"type":"object","properties":{"ids":{"type":"array","allOf":[{"items":{"type":"integer"}}]}}}`,
+			path:         "properties.ids",
+			wantItemType: "integer",
+		},
+		{
+			name:         "ref_in_allof_items",
+			input:        `{"type":"object","properties":{"ids":{"type":"array","allOf":[{"$ref":"#/$defs/Ids"}]}},"$defs":{"Ids":{"type":"array","items":{"type":"integer"}}}}`,
+			path:         "properties.ids",
+			wantItemType: "integer",
+		},
+		{
+			name:         "nullable_type_array_with_ref_in_allof",
+			input:        `{"type":"object","properties":{"ids":{"type":["array","null"],"allOf":[{"$ref":"#/$defs/Ids"}]}},"$defs":{"Ids":{"type":"array","items":{"type":"integer"}}}}`,
+			path:         "properties.ids",
+			wantItemType: "integer",
+			wantDesc:     "(nullable)",
+			wantNullable: true,
+		},
+		{
+			name:         "split_allof_branches",
+			input:        `{"type":"object","properties":{"ids":{"allOf":[{"type":"array","description":"ID list"},{"items":{"type":"integer"}}]}}}`,
+			path:         "properties.ids",
+			wantItemType: "integer",
+			wantDesc:     "ID list",
+		},
+		{
+			name:         "ref_base_array_with_allof_items",
+			input:        `{"type":"object","properties":{"ids":{"$ref":"#/$defs/BaseArray","allOf":[{"items":{"type":"integer"}}]}},"$defs":{"BaseArray":{"type":"array","description":"ID list"}}}`,
+			path:         "properties.ids",
+			wantItemType: "integer",
+			wantDesc:     "ID list",
+		},
+		{
+			name:         "root_array_with_allof_items",
+			input:        `{"type":"array","allOf":[{"items":{"type":"integer"}}]}`,
+			path:         "",
+			wantItemType: "integer",
+		},
+		{
+			name:         "allof_without_items_gets_placeholder",
+			input:        `{"type":"object","properties":{"ids":{"type":"array","allOf":[{"description":"x"}]}}}`,
+			path:         "properties.ids",
+			wantItemType: "string",
+			wantDesc:     "x",
+		},
+	}
+
+	for cleanerName, cleaner := range cleaners {
+		for _, tc := range cases {
+			t.Run(cleanerName+"/"+tc.name, func(t *testing.T) {
+				got := cleaner.clean(tc.input)
+				node := ojson.Parse(got)
+				if tc.path != "" {
+					node = node.Get(tc.path)
+				}
+				if gotType := node.Get("type").String(); gotType != "array" {
+					t.Errorf("type = %q, want \"array\": %s", gotType, got)
+				}
+				if gotItemType := node.Get("items.type").String(); gotItemType != tc.wantItemType {
+					t.Errorf("items.type = %q, want %q: %s", gotItemType, tc.wantItemType, got)
+				}
+				if tc.wantDesc != "" {
+					if gotDesc := node.Get("description").String(); gotDesc != tc.wantDesc {
+						t.Errorf("description = %q, want %q: %s", gotDesc, tc.wantDesc, got)
+					}
+				}
+				if tc.wantNullable && cleaner.preservesNullable {
+					if !node.Get("nullable").Bool() {
+						t.Errorf("nullable = false, want true: %s", got)
+					}
+				}
+				compareJSON(t, got, cleaner.clean(got))
+			})
+		}
+	}
+}
+
+func TestIssue7149_CleanJSONSchemaForGeminiJSONSchemaNormalizesNumericConstraintStrings(t *testing.T) {
+	input := `{
+		"type": "OBJECT",
+		"minProperties": "1",
+		"maxProperties": "8",
+		"$defs": {
+			"Tag": {
+				"type": "STRING",
+				"minLength": "2",
+				"maxLength": "16"
+			}
+		},
+		"properties": {
+			"Message": {
+				"type": "STRING",
+				"minLength": "1",
+				"maxLength": "100",
+				"enum": ["1", "2"],
+				"default": "1",
+				"example": "1",
+				"examples": ["1", {"minLength": "1"}]
+			},
+			"Items": {
+				"type": "ARRAY",
+				"minItems": "1",
+				"maxItems": "4",
+				"items": {
+					"$ref": "#/$defs/Tag"
+				}
+			},
+			"EqualRef": {
+				"$ref": "#/$defs/Tag",
+				"minLength": 2
+			}
+		}
+	}`
+
+	got := CleanJSONSchemaForGeminiJSONSchema(input)
+	parsed := ojson.Parse(got)
+
+	for _, tc := range []struct {
+		path string
+		want int64
+	}{
+		{"minProperties", 1},
+		{"maxProperties", 8},
+		{"properties.Message.minLength", 1},
+		{"properties.Message.maxLength", 100},
+		{"properties.Items.minItems", 1},
+		{"properties.Items.maxItems", 4},
+		{"properties.Items.items.minLength", 2},
+		{"properties.Items.items.maxLength", 16},
+		{"properties.EqualRef.minLength", 2},
+		{"properties.EqualRef.maxLength", 16},
+	} {
+		val := parsed.Get(tc.path)
+		if val.Type != ojson.Number || val.Int() != tc.want {
+			t.Errorf("%s = %s (type %v), want number %d; output=%s", tc.path, val.Raw, val.Type, tc.want, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"properties.Message.enum.0", "1"},
+		{"properties.Message.enum.1", "2"},
+		{"properties.Message.default", "1"},
+		{"properties.Message.example", "1"},
+		{"properties.Message.examples.0", "1"},
+		{"properties.Message.examples.1.minLength", "1"},
+	} {
+		val := parsed.Get(tc.path)
+		if val.Type != ojson.String || val.String() != tc.want {
+			t.Errorf("%s = %s (type %v), want string %q; output=%s", tc.path, val.Raw, val.Type, tc.want, got)
+		}
+	}
+
+	extInput := `{"type":"string","minLength":"1","x-metadata":{"minLength":"2","maxItems":"3"},"customAnnotation":{"minProperties":"4"},"schema":{"minLength":"5"},"defs":{"metadata":{"minLength":"9"}},"properties":{"a\\b":{"type":"string","minLength":"6"},"a.b":{"type":"string","maxLength":"7"}},"patternProperties":{"^\\d+$":{"type":"string","minLength":"8"}}}`
+	extGot := NormalizeJSONSchemaNumericConstraints(extInput)
+	extParsed := ojson.Parse(extGot)
+	if got := extParsed.Get("minLength"); got.Type != ojson.Number || got.Int() != 1 {
+		t.Errorf("minLength = %s (type %v), want number 1; output=%s", got.Raw, got.Type, extGot)
+	}
+	if got := extParsed.Get("properties").Map()[`a\b`].Get("minLength"); got.Type != ojson.Number || got.Int() != 6 {
+		t.Errorf(`properties["a\\b"].minLength = %s (type %v), want number 6; output=%s`, got.Raw, got.Type, extGot)
+	}
+	if _, BogusExists := extParsed.Get("properties").Map()["ab"]; BogusExists {
+		t.Errorf(`unexpected fabricated property "ab" in output: %s`, extGot)
+	}
+	if got := extParsed.Get("properties").Map()["a.b"].Get("maxLength"); got.Type != ojson.Number || got.Int() != 7 {
+		t.Errorf(`properties["a.b"].maxLength = %s (type %v), want number 7; output=%s`, got.Raw, got.Type, extGot)
+	}
+	if got := extParsed.Get("patternProperties").Map()[`^\d+$`].Get("minLength"); got.Type != ojson.Number || got.Int() != 8 {
+		t.Errorf(`patternProperties["^\\d+$"].minLength = %s (type %v), want number 8; output=%s`, got.Raw, got.Type, extGot)
+	}
+	for _, path := range []struct {
+		path string
+		want string
+	}{
+		{"x-metadata.minLength", "2"},
+		{"x-metadata.maxItems", "3"},
+		{"customAnnotation.minProperties", "4"},
+		{"schema.minLength", "5"},
+		{"defs.metadata.minLength", "9"},
+	} {
+		got := extParsed.Get(path.path)
+		if got.Type != ojson.String || got.String() != path.want {
+			t.Errorf("%s = %s (type %v), want string %q; output=%s", path.path, got.Raw, got.Type, path.want, extGot)
+		}
+	}
+
+	unicodeEscapedInput := `{"type":"string","\u006dinLength":"1","\u0070roperties":{"Msg":{"type":"string","\u006daxLength":"2"}}}`
+	unicodeEscapedGot := NormalizeJSONSchemaNumericConstraints(unicodeEscapedInput)
+	unicodeParsed := ojson.Parse(unicodeEscapedGot)
+	if got := unicodeParsed.Get("minLength"); got.Type != ojson.Number || got.Int() != 1 {
+		t.Errorf("unicode-escaped minLength = %s (type %v), want number 1; output=%s", got.Raw, got.Type, unicodeEscapedGot)
+	}
+	if got := unicodeParsed.Get("properties.Msg.maxLength"); got.Type != ojson.Number || got.Int() != 2 {
+		t.Errorf("unicode-escaped properties.Msg.maxLength = %s (type %v), want number 2; output=%s", got.Raw, got.Type, unicodeEscapedGot)
+	}
+}
+
+// TestIssue7762_PropertyNamedConstEnumAndAdditionalPropertiesPreserved verifies that
+// author-defined tool parameters literally named "const", "enum", or "additionalProperties"
+// are not treated as schema keywords by convertConstToEnum, enum passes, or
+// addAdditionalPropertiesHints.
+func TestIssue7762_PropertyNamedConstEnumAndAdditionalPropertiesPreserved(t *testing.T) {
+	cleaners := map[string]func(string) string{
+		"Antigravity":           CleanJSONSchemaForAntigravity,
+		"AntigravityTool":       func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) },
+		"AntigravityClaudeTool": func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, true) },
+		"AntigravityResponse":   CleanJSONSchemaForAntigravityResponse,
+		"Gemini":                CleanJSONSchemaForGemini,
+		"GeminiJSONSchema":      CleanJSONSchemaForGeminiJSONSchema,
+	}
+
+	t.Run("property named const", func(t *testing.T) {
+		input := `{"type":"object","properties":{"const":{"type":"string"}}}`
+		for name, clean := range cleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				parsed := ojson.Parse(got)
+				if gotType := parsed.Get("properties.const.type").String(); gotType != "string" {
+					t.Errorf("properties.const.type = %q, want string; output=%s", gotType, got)
+				}
+				for _, forbidden := range []string{"properties.description", "properties.enum", "properties.type"} {
+					if parsed.Get(forbidden).Exists() {
+						t.Errorf("unexpected %s fabricated inside properties: %s", forbidden, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("property named const with nested const constraint", func(t *testing.T) {
+		input := `{"type":"object","properties":{"const":{"type":"string","const":"v1"}},"required":["const"]}`
+		got := CleanJSONSchemaForAntigravityTool(input, true)
+		parsed := ojson.Parse(got)
+		if gotType := parsed.Get("properties.const.type").String(); gotType != "string" {
+			t.Errorf("properties.const.type = %q, want string; output=%s", gotType, got)
+		}
+		if gotDesc := parsed.Get("properties.const.description").String(); gotDesc != "Allowed: v1" {
+			t.Errorf("properties.const.description = %q, want %q; output=%s", gotDesc, "Allowed: v1", got)
+		}
+		if parsed.Get("properties.const.const").Exists() {
+			t.Errorf("nested const keyword should be stripped: %s", got)
+		}
+		for _, forbidden := range []string{"properties.description", "properties.enum", "properties.type"} {
+			if parsed.Get(forbidden).Exists() {
+				t.Errorf("unexpected %s fabricated inside properties: %s", forbidden, got)
+			}
+		}
+	})
+
+	t.Run("property named enum", func(t *testing.T) {
+		input := `{"type":"object","properties":{"enum":{"type":"string","description":"Enum name"}},"required":["enum"]}`
+		for name, clean := range cleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				parsed := ojson.Parse(got)
+				if gotType := parsed.Get("properties.enum.type").String(); gotType != "string" {
+					t.Errorf("properties.enum.type = %q, want string; output=%s", gotType, got)
+				}
+				if gotDesc := parsed.Get("properties.enum.description").String(); gotDesc != "Enum name" {
+					t.Errorf("properties.enum.description = %q, want %q; output=%s", gotDesc, "Enum name", got)
+				}
+				req := getStrings(got, "required")
+				if !reflect.DeepEqual(req, []string{"enum"}) {
+					t.Errorf("required = %v, want [enum]; output=%s", req, got)
+				}
+				for _, forbidden := range []string{"properties.description", "properties.type"} {
+					if parsed.Get(forbidden).Exists() {
+						t.Errorf("unexpected %s fabricated inside properties: %s", forbidden, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("property named enum with nested enum constraint", func(t *testing.T) {
+		input := `{"type":"object","properties":{"enum":{"type":"string","enum":["a","b"]}},"required":["enum"]}`
+		got := CleanJSONSchemaForAntigravityTool(input, true)
+		parsed := ojson.Parse(got)
+		if gotType := parsed.Get("properties.enum.type").String(); gotType != "string" {
+			t.Errorf("properties.enum.type = %q, want string; output=%s", gotType, got)
+		}
+		if gotDesc := parsed.Get("properties.enum.description").String(); gotDesc != "Allowed: a, b" {
+			t.Errorf("properties.enum.description = %q, want %q; output=%s", gotDesc, "Allowed: a, b", got)
+		}
+		if parsed.Get("properties.enum.enum").Exists() {
+			t.Errorf("nested enum keyword should be dropped on Antigravity tool: %s", got)
+		}
+		if parsed.Get("properties.description").Exists() {
+			t.Errorf("unexpected properties.description fabricated: %s", got)
+		}
+	})
+
+	t.Run("property named additionalProperties with false value", func(t *testing.T) {
+		input := `{"type":"object","properties":{"additionalProperties":false}}`
+		for name, clean := range cleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				parsed := ojson.Parse(got)
+				if parsed.Get("properties.additionalProperties").Type != ojson.False {
+					t.Errorf("properties.additionalProperties = %s, want false; output=%s", parsed.Get("properties.additionalProperties").Raw, got)
+				}
+				if parsed.Get("properties.description").Exists() {
+					t.Errorf("unexpected properties.description fabricated: %s", got)
+				}
+			})
+		}
+	})
+
+	t.Run("property named additionalProperties with nested additionalProperties false", func(t *testing.T) {
+		input := `{"type":"object","properties":{"additionalProperties":{"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false}}}`
+		got := CleanJSONSchemaForAntigravityTool(input, false)
+		parsed := ojson.Parse(got)
+		if gotDesc := parsed.Get("properties.additionalProperties.description").String(); gotDesc != "No extra properties allowed" {
+			t.Errorf("properties.additionalProperties.description = %q, want %q; output=%s", gotDesc, "No extra properties allowed", got)
+		}
+		if parsed.Get("properties.additionalProperties.additionalProperties").Exists() {
+			t.Errorf("nested additionalProperties keyword should be stripped: %s", got)
+		}
+		if parsed.Get("properties.description").Exists() {
+			t.Errorf("unexpected properties.description fabricated: %s", got)
+		}
+	})
+
+	t.Run("direct passes skip property map entries", func(t *testing.T) {
+		// Verify each guarded pass independently skips name-map keys even when values look like keywords.
+		constInput := `{"type":"object","properties":{"const":{"type":"string"}}}`
+		if got := convertConstToEnum(constInput); got != constInput {
+			t.Errorf("convertConstToEnum mutated properties.const: got=%s", got)
+		}
+
+		enumArrInput := `{"type":"object","properties":{"enum":[1,2]}}`
+		if got := convertEnumValuesToStrings(enumArrInput, true); got != enumArrInput {
+			t.Errorf("convertEnumValuesToStrings mutated properties.enum: got=%s", got)
+		}
+		if got := addEnumHints(enumArrInput); got != enumArrInput {
+			t.Errorf("addEnumHints mutated properties.enum: got=%s", got)
+		}
+		if got := dropIgnoredEnumsToHints(enumArrInput, jsonSchemaCleanOptions{dropAllEnums: true}); got != enumArrInput {
+			t.Errorf("dropIgnoredEnumsToHints mutated properties.enum: got=%s", got)
+		}
+
+		addPropsInput := `{"type":"object","properties":{"additionalProperties":false}}`
+		if got := addAdditionalPropertiesHints(addPropsInput); got != addPropsInput {
+			t.Errorf("addAdditionalPropertiesHints mutated properties.additionalProperties: got=%s", got)
+		}
+	})
+
+	t.Run("root-level const converts to root enum", func(t *testing.T) {
+		input := `{"type":"string","const":"fixed"}`
+		got := convertConstToEnum(input)
+		parsed := ojson.Parse(got)
+		enum := getStrings(got, "enum")
+		if !reflect.DeepEqual(enum, []string{"fixed"}) {
+			t.Errorf("root enum = %v, want [fixed]; output=%s", enum, got)
+		}
+		if _, hasEmptyKey := parsed.Map()[""]; hasEmptyKey {
+			t.Errorf("unexpected empty key fabricated in root object: %s", got)
+		}
+	})
+}
+
+func TestIssue7763_NormalizeTupleArrayItems(t *testing.T) {
+	type cleanerSpec struct {
+		clean              func(string) string
+		flattenMultiBranch bool
+		addMissing         bool
+		allowNullable      bool
+	}
+	cleaners := map[string]cleanerSpec{
+		"Antigravity": {
+			clean:         CleanJSONSchemaForAntigravity,
+			addMissing:    true,
+			allowNullable: true,
+		},
+		"AntigravityTool": {
+			clean:         func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) },
+			addMissing:    true,
+			allowNullable: true,
+		},
+		"AntigravityClaudeTool": {
+			clean:              func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, true) },
+			flattenMultiBranch: true,
+			addMissing:         true,
+			allowNullable:      true,
+		},
+		"AntigravityClaudeToolNoPlaceholder": {
+			clean:              func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, false) },
+			flattenMultiBranch: true,
+			addMissing:         true,
+			allowNullable:      true,
+		},
+		"AntigravityResponse": {
+			clean:         CleanJSONSchemaForAntigravityResponse,
+			addMissing:    false,
+			allowNullable: true,
+		},
+		"Gemini": {
+			clean:         CleanJSONSchemaForGemini,
+			addMissing:    true,
+			allowNullable: false,
+		},
+	}
+
+	cases := []struct {
+		name      string
+		input     string
+		itemsPath string
+		verify    func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string)
+	}{
+		{
+			name:      "root_mixed_tuple",
+			input:     `{"type":"array","items":[{"type":"string"},{"type":"number"}]}`,
+			itemsPath: "items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if spec.flattenMultiBranch {
+					if items.Get("anyOf").Exists() {
+						t.Fatalf("Claude tool cleaner must not leave multi-branch anyOf at items: %s", raw)
+					}
+					if got := items.Get("type").String(); got != "string" {
+						t.Fatalf("items.type = %q, want string: %s", got, raw)
+					}
+					if !strings.Contains(items.Get("description").String(), "string | number") {
+						t.Fatalf("expected type hint in items.description, got %s", raw)
+					}
+				} else {
+					if len(items.Get("anyOf").Array()) != 2 {
+						t.Fatalf("expected 2-branch items.anyOf, got: %s", raw)
+					}
+				}
+			},
+		},
+		{
+			name:      "single_element_tuple",
+			input:     `{"type":"array","items":[{"type":"integer"}]}`,
+			itemsPath: "items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if items.Get("anyOf").Exists() || items.Get("type").String() != "integer" {
+					t.Fatalf("single-element tuple should collapse to integer schema, got: %s", raw)
+				}
+			},
+		},
+		{
+			name:      "homogeneous_tuple_dedup",
+			input:     `{"type":"array","items":[{"type":"number"},{"type":"number"}]}`,
+			itemsPath: "items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if items.Get("anyOf").Exists() || items.Get("type").String() != "number" {
+					t.Fatalf("homogeneous tuple should collapse to single number schema, got: %s", raw)
+				}
+			},
+		},
+		{
+			name:      "empty_tuple_array",
+			input:     `{"type":"array","items":[]}`,
+			itemsPath: "items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if spec.addMissing {
+					if got := items.Get("type").String(); got != "string" {
+						t.Fatalf("empty tuple items.type = %q, want string: %s", got, raw)
+					}
+				} else if items.Raw != "{}" {
+					t.Fatalf("empty tuple items = %s, want {}: %s", items.Raw, raw)
+				}
+			},
+		},
+		{
+			name:      "nullable_tuple_items",
+			input:     `{"type":"array","items":[{"type":"string"},{"type":"null"}]}`,
+			itemsPath: "items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if items.Get("anyOf").Exists() || items.Get("type").String() != "string" {
+					t.Fatalf("nullable single-type tuple should collapse to string, got: %s", raw)
+				}
+				if spec.allowNullable {
+					if !items.Get("nullable").Bool() {
+						t.Fatalf("expected nullable:true on Antigravity cleaner, got: %s", raw)
+					}
+				} else if items.Get("nullable").Exists() {
+					t.Fatalf("Gemini cleaner must not emit nullable keyword, got: %s", raw)
+				}
+			},
+		},
+		{
+			name:      "null_only_tuple_items",
+			input:     `{"type":"array","items":[{"type":"null"}]}`,
+			itemsPath: "items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if items.Get("type").String() == "null" {
+					t.Fatalf("null-only tuple must not emit unsupported type:null, got: %s", raw)
+				}
+				if !spec.allowNullable && items.Get("nullable").Exists() {
+					t.Fatalf("Gemini cleaner must not emit nullable keyword, got: %s", raw)
+				}
+			},
+		},
+		{
+			name:      "nested_tuple_arrays",
+			input:     `{"type":"object","properties":{"matrix":{"type":"array","items":[{"type":"array","items":[{"type":"string"},{"type":"integer"}]},{"type":"boolean"}]}}}`,
+			itemsPath: "properties.matrix.items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if spec.flattenMultiBranch {
+					if items.Get("anyOf").Exists() {
+						t.Fatalf("Claude cleaner left anyOf on outer tuple: %s", raw)
+					}
+					innerItems := items.Get("items")
+					if !innerItems.IsObject() || innerItems.Get("anyOf").Exists() {
+						t.Fatalf("Claude cleaner inner tuple items must be flattened object, got: %s", raw)
+					}
+				} else {
+					innerItems := items.Get("anyOf.0.items")
+					if !innerItems.IsObject() || len(innerItems.Get("anyOf").Array()) != 2 {
+						t.Fatalf("inner tuple items must be normalized to anyOf object, got: %s", raw)
+					}
+				}
+			},
+		},
+		{
+			name:      "ref_and_allof_tuple_items",
+			input:     `{"$defs":{"Pair":{"type":"array","items":[{"type":"string"},{"type":"number"}]}},"type":"object","properties":{"pair":{"$ref":"#/$defs/Pair"},"merged":{"allOf":[{"items":[{"type":"string"},{"type":"boolean"}]}]}}}`,
+			itemsPath: "properties.pair.items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				mergedItems := root.Get("properties.merged.items")
+				if !mergedItems.IsObject() {
+					t.Fatalf("allOf tuple items must be normalized to object, got: %s", raw)
+				}
+				if root.Get("properties.merged.type").String() != "array" {
+					t.Fatalf("allOf tuple parent type must be array, got: %s", raw)
+				}
+			},
+		},
+		{
+			name:      "property_named_items_with_tuple_items",
+			input:     `{"type":"object","properties":{"items":{"type":"array","items":[{"type":"string"},{"type":"number"}]}}}`,
+			itemsPath: "properties.items.items",
+			verify: func(t *testing.T, spec cleanerSpec, root, items ojson.Result, raw string) {
+				if root.Get("type").String() != "object" || root.Get("properties.items.type").String() != "array" {
+					t.Fatalf("property named 'items' was corrupted: %s", raw)
+				}
+			},
+		},
+	}
+
+	for cleanerName, spec := range cleaners {
+		for _, tc := range cases {
+			t.Run(cleanerName+"/"+tc.name, func(t *testing.T) {
+				got := spec.clean(tc.input)
+				if !ojson.Valid(got) {
+					t.Fatalf("invalid JSON output: %s", got)
+				}
+				root := ojson.Parse(got)
+				items := root.Get(tc.itemsPath)
+				if !items.IsObject() {
+					t.Fatalf("%s must be a JSON object, got %s (type=%v); full=%s", tc.itemsPath, items.Raw, items.Type, got)
+				}
+				if tc.verify != nil {
+					tc.verify(t, spec, root, items, got)
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+	}
+
+	// Verify translator -> executor double-clean chain for Antigravity Claude.
+	t.Run("AntigravityToClaudeChain", func(t *testing.T) {
+		input := `{"type":"array","items":[{"type":"string"},{"type":"number"}]}`
+		direct := CleanJSONSchemaForAntigravityClaudeTool(input, true)
+		chained := CleanJSONSchemaForAntigravityClaudeTool(CleanJSONSchemaForAntigravity(input), true)
+		compareJSON(t, direct, chained)
+	})
+}
+
+func TestIssue7763_NormalizeNonObjectArrayItems(t *testing.T) {
+	cleaners := map[string]struct {
+		clean      func(string) string
+		addMissing bool
+	}{
+		"Antigravity":           {clean: CleanJSONSchemaForAntigravity, addMissing: true},
+		"AntigravityTool":       {clean: func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) }, addMissing: true},
+		"AntigravityClaudeTool": {clean: func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, true) }, addMissing: true},
+		"AntigravityResponse":   {clean: CleanJSONSchemaForAntigravityResponse, addMissing: false},
+		"Gemini":                {clean: CleanJSONSchemaForGemini, addMissing: true},
+	}
+
+	inputs := map[string]string{
+		"items_false":                   `{"type":"array","items":false}`,
+		"prefix_items_with_items_false": `{"type":"array","prefixItems":[{"type":"integer"}],"items":false}`,
+		"empty_prefix_items_false":      `{"type":"array","prefixItems":[],"items":false}`,
+		"items_null":                    `{"type":"array","items":null}`,
+		"items_number":                  `{"type":"array","items":42}`,
+		"items_string":                  `{"type":"array","items":"string"}`,
+		"nested_items_false":            `{"type":"object","properties":{"emptyList":{"type":"array","description":"Must be empty","items":false}}}`,
+	}
+
+	for cleanerName, spec := range cleaners {
+		for caseName, input := range inputs {
+			t.Run(cleanerName+"/"+caseName, func(t *testing.T) {
+				got := spec.clean(input)
+				if !ojson.Valid(got) {
+					t.Fatalf("invalid JSON output: %s", got)
+				}
+				itemsPath := "items"
+				descPath := "description"
+				if caseName == "nested_items_false" {
+					itemsPath = "properties.emptyList.items"
+					descPath = "properties.emptyList.description"
+				}
+				root := ojson.Parse(got)
+				items := root.Get(itemsPath)
+				if !items.IsObject() {
+					t.Fatalf("%s must be a JSON object, got %s (type=%v); full=%s", itemsPath, items.Raw, items.Type, got)
+				}
+				if spec.addMissing {
+					if gotType := items.Get("type").String(); gotType != "string" {
+						t.Fatalf("%s.type = %q, want string; full=%s", itemsPath, gotType, got)
+					}
+				} else if items.Raw != "{}" {
+					t.Fatalf("%s = %s, want {}; full=%s", itemsPath, items.Raw, got)
+				}
+				switch caseName {
+				case "items_false", "empty_prefix_items_false", "nested_items_false":
+					if !strings.Contains(root.Get(descPath).String(), "No items allowed") {
+						t.Fatalf("expected 'No items allowed' hint in %s for %s, got: %s", descPath, caseName, got)
+					}
+				case "prefix_items_with_items_false":
+					desc := root.Get(descPath).String()
+					if !strings.Contains(desc, "No additional items allowed") || strings.Contains(desc, "No items allowed") {
+						t.Fatalf("expected 'No additional items allowed' (not 'No items allowed') in %s, got: %s", descPath, got)
+					}
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+	}
+
+	// Standard JSON Schema 2020-12 carrier (parametersJsonSchema) must preserve prefixItems + items:false.
+	t.Run("GeminiJSONSchemaPreservesPrefixItemsAndItemsFalse", func(t *testing.T) {
+		input := `{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}],"items":false}`
+		got := CleanJSONSchemaForGeminiJSONSchema(input)
+		parsed := ojson.Parse(got)
+		if parsed.Get("items").Type != ojson.False {
+			t.Fatalf("CleanJSONSchemaForGeminiJSONSchema should preserve items:false, got: %s", got)
+		}
+		if len(parsed.Get("prefixItems").Array()) != 2 {
+			t.Fatalf("CleanJSONSchemaForGeminiJSONSchema should preserve prefixItems, got: %s", got)
+		}
+		compareJSON(t, got, CleanJSONSchemaForGeminiJSONSchema(got))
+	})
+}
+
+func TestIssue7917_AntigravityCleanersStripUnsupportedSchemaKeywords(t *testing.T) {
+	input := `{
+		"type": "object",
+		"minProperties": 1,
+		"maxProperties": 5,
+		"properties": {
+			"tags": {
+				"type": "array",
+				"prefixItems": [{"type": "string"}]
+			}
+		}
+	}`
+	cleaners := map[string]func(string) string{
+		"Antigravity":           CleanJSONSchemaForAntigravity,
+		"AntigravityTool":       func(schema string) string { return CleanJSONSchemaForAntigravityTool(schema, false) },
+		"AntigravityClaudeTool": func(schema string) string { return CleanJSONSchemaForAntigravityClaudeTool(schema, true) },
+		"AntigravityResponse":   CleanJSONSchemaForAntigravityResponse,
+	}
+
+	for name, clean := range cleaners {
+		t.Run(name, func(t *testing.T) {
+			got := clean(input)
+			root := ojson.Parse(got)
+			for _, path := range []string{"minProperties", "maxProperties", "properties.tags.prefixItems"} {
+				if root.Get(path).Exists() {
+					t.Fatalf("unsupported keyword %s survived: %s", path, got)
+				}
+			}
+			if description := root.Get("description").String(); !strings.Contains(description, "minProperties: 1") || !strings.Contains(description, "maxProperties: 5") {
+				t.Fatalf("object size constraints were not retained as description hints: %s", got)
+			}
+		})
+	}
+
+	t.Run("escaped property names", func(t *testing.T) {
+		escapedInput := `{"type":"object","properties":{"a\\b":{"type":"array","prefixItems":[{"type":"object","minProperties":1,"maxProperties":2}]}}}`
+		for name, clean := range cleaners {
+			got := clean(escapedInput)
+			property := ojson.Parse(got).Get("properties").Map()[`a\b`]
+			if !property.Exists() {
+				t.Fatalf("%s changed the property name: %s", name, got)
+			}
+			if property.Get("prefixItems").Exists() || strings.Contains(got, `"minProperties"`) || strings.Contains(got, `"maxProperties"`) {
+				t.Fatalf("%s retained unsupported keywords below an escaped property name: %s", name, got)
+			}
+		}
+	})
+}
+
+func TestIssue8032_NormalizeJSONSchemaNumericProtoTypes(t *testing.T) {
+	t.Run("normalizes protobuf Schema.Type enums 1..7 and preserves literals and invalid values", func(t *testing.T) {
+		input := `{
+			"type": 6,
+			"properties": {
+				"strField": {"type": 1, "default": {"type": 1}, "example": {"type": 2}, "examples": [{"type": 3}], "const": {"type": 4}, "enum": [{"type": 5}]},
+				"numField": {"type": 2},
+				"intField": {"type": 3},
+				"boolField": {"type": 4},
+				"arrField": {"type": 5, "items": {"type": 1}},
+				"objField": {"type": 6, "additionalProperties": {"type": 2}},
+				"nullField": {"type": 7},
+				"type": {"type": 1},
+				"unionField": {"anyOf": [{"type": 1}, {"type": 7}]},
+				"unspecifiedType": {"type": 0},
+				"outOfRangeType": {"type": 8},
+				"negativeType": {"type": -1},
+				"floatType": {"type": 1.5},
+				"stringDigitType": {"type": "1"}
+			},
+			"$defs": {
+				"Tag": {"type": 1}
+			},
+			"x-metadata": {"type": 6}
+		}`
+
+		got := NormalizeJSONSchemaNumericConstraints(input)
+		parsed := ojson.Parse(got)
+
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{"type", "object"},
+			{"properties.strField.type", "string"},
+			{"properties.numField.type", "number"},
+			{"properties.intField.type", "integer"},
+			{"properties.boolField.type", "boolean"},
+			{"properties.arrField.type", "array"},
+			{"properties.arrField.items.type", "string"},
+			{"properties.objField.type", "object"},
+			{"properties.objField.additionalProperties.type", "number"},
+			{"properties.nullField.type", "null"},
+			{"properties.type.type", "string"},
+			{"properties.unionField.anyOf.0.type", "string"},
+			{"properties.unionField.anyOf.1.type", "null"},
+			{"$defs.Tag.type", "string"},
+			{"properties.stringDigitType.type", "1"},
+		} {
+			val := parsed.Get(tc.path)
+			if val.Type != ojson.String || val.String() != tc.want {
+				t.Errorf("%s = %s (type %v), want string %q; output=%s", tc.path, val.Raw, val.Type, tc.want, got)
+			}
+		}
+
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{"properties.strField.default.type", "1"},
+			{"properties.strField.example.type", "2"},
+			{"properties.strField.examples.0.type", "3"},
+			{"properties.strField.const.type", "4"},
+			{"properties.strField.enum.0.type", "5"},
+			{"properties.unspecifiedType.type", "0"},
+			{"properties.outOfRangeType.type", "8"},
+			{"properties.negativeType.type", "-1"},
+			{"properties.floatType.type", "1.5"},
+			{"x-metadata.type", "6"},
+		} {
+			val := parsed.Get(tc.path)
+			if val.Type != ojson.Number || val.Raw != tc.want {
+				t.Errorf("%s = %s (type %v), want preserved number %s; output=%s", tc.path, val.Raw, val.Type, tc.want, got)
+			}
+		}
+	})
+
+	t.Run("normalizes unicode-escaped type keyword", func(t *testing.T) {
+		input := `{"\u0074ype":6,"\u0070roperties":{"q":{"\u0074ype":1}}}`
+		got := NormalizeJSONSchemaNumericConstraints(input)
+		parsed := ojson.Parse(got)
+		if val := parsed.Get("type"); val.Type != ojson.String || val.String() != "object" {
+			t.Fatalf("type = %s (type %v), want string \"object\"; output=%s", val.Raw, val.Type, got)
+		}
+		if val := parsed.Get("properties.q.type"); val.Type != ojson.String || val.String() != "string" {
+			t.Fatalf("properties.q.type = %s (type %v), want string \"string\"; output=%s", val.Raw, val.Type, got)
+		}
+	})
+
+	t.Run("CleanJSONSchemaForAntigravity preserves array items and adds empty object placeholder", func(t *testing.T) {
+		input := `{
+			"type": 6,
+			"properties": {
+				"query": {"type": 1},
+				"tags": {"type": 5, "items": {"type": 1}},
+				"emptyObj": {"type": 6}
+			},
+			"required": ["query"]
+		}`
+		got := CleanJSONSchemaForAntigravity(input)
+		parsed := ojson.Parse(got)
+		if val := parsed.Get("type"); val.Type != ojson.String || val.String() != "object" {
+			t.Fatalf("type = %s, want string object; output=%s", val.Raw, got)
+		}
+		if val := parsed.Get("properties.query.type"); val.Type != ojson.String || val.String() != "string" {
+			t.Fatalf("properties.query.type = %s, want string; output=%s", val.Raw, got)
+		}
+		if val := parsed.Get("properties.tags.type"); val.Type != ojson.String || val.String() != "array" {
+			t.Fatalf("properties.tags.type = %s, want array; output=%s", val.Raw, got)
+		}
+		if val := parsed.Get("properties.tags.items.type"); val.Type != ojson.String || val.String() != "string" {
+			t.Fatalf("properties.tags.items.type = %s, want string (items must not be deleted); output=%s", val.Raw, got)
+		}
+		if val := parsed.Get("properties.emptyObj.type"); val.Type != ojson.String || val.String() != "object" {
+			t.Fatalf("properties.emptyObj.type = %s, want object; output=%s", val.Raw, got)
+		}
+		if val := parsed.Get("properties.emptyObj.properties.reason.type"); val.Type != ojson.String || val.String() != "string" {
+			t.Fatalf("properties.emptyObj.properties.reason.type = %s, want placeholder string; output=%s", val.Raw, got)
+		}
+		if req := parsed.Get("properties.emptyObj.required.0").String(); req != "reason" {
+			t.Fatalf("properties.emptyObj.required.0 = %q, want reason; output=%s", req, got)
+		}
+	})
+
+	t.Run("CleanJSONSchemaForAntigravityResponse normalizes numeric types without tool placeholders", func(t *testing.T) {
+		input := `{
+			"type": 6,
+			"properties": {
+				"tags": {"type": 5, "items": {"type": 1}},
+				"emptyObj": {"type": 6}
+			}
+		}`
+		got := CleanJSONSchemaForAntigravityResponse(input)
+		parsed := ojson.Parse(got)
+		if val := parsed.Get("properties.tags.items.type"); val.Type != ojson.String || val.String() != "string" {
+			t.Fatalf("properties.tags.items.type = %s, want string; output=%s", val.Raw, got)
+		}
+		if val := parsed.Get("properties.emptyObj.type"); val.Type != ojson.String || val.String() != "object" {
+			t.Fatalf("properties.emptyObj.type = %s, want object; output=%s", val.Raw, got)
+		}
+		if parsed.Get("properties.emptyObj.properties.reason").Exists() {
+			t.Fatalf("response schema must not gain tool placeholder: %s", got)
+		}
+	})
+
+	t.Run("normalizes numeric proto types under special property keys via ojson.Doc", func(t *testing.T) {
+		input := `{"type":6,"properties":{"a\\b":{"type":1,"minLength":"2"},"a.b":{"type":3},"a*b?c|d#e@f":{"type":4},":colon":{"type":2},"[bracket]":{"type":5,"items":{"type":1}}},"patternProperties":{"^\\d+$":{"type":1,"maxLength":"4"}}}`
+		got := NormalizeJSONSchemaNumericConstraints(input)
+		parsed := ojson.Parse(got)
+		props := parsed.Get("properties").Map()
+		if v := props[`a\b`].Get("type"); v.Type != ojson.String || v.String() != "string" {
+			t.Fatalf(`properties["a\\b"].type = %s, want string; output=%s`, v.Raw, got)
+		}
+		if v := props[`a\b`].Get("minLength"); v.Type != ojson.Number || v.Int() != 2 {
+			t.Fatalf(`properties["a\\b"].minLength = %s, want 2; output=%s`, v.Raw, got)
+		}
+		if _, bogus := props["ab"]; bogus {
+			t.Fatalf(`unexpected fabricated property "ab": %s`, got)
+		}
+		if v := props["a.b"].Get("type"); v.Type != ojson.String || v.String() != "integer" {
+			t.Fatalf(`properties["a.b"].type = %s, want integer; output=%s`, v.Raw, got)
+		}
+		if v := props["a*b?c|d#e@f"].Get("type"); v.Type != ojson.String || v.String() != "boolean" {
+			t.Fatalf(`properties["a*b?c|d#e@f"].type = %s, want boolean; output=%s`, v.Raw, got)
+		}
+		if v := props[":colon"].Get("type"); v.Type != ojson.String || v.String() != "number" {
+			t.Fatalf(`properties[":colon"].type = %s, want number; output=%s`, v.Raw, got)
+		}
+		if v := props["[bracket]"].Get("items.type"); v.Type != ojson.String || v.String() != "string" {
+			t.Fatalf(`properties["[bracket]"].items.type = %s, want string; output=%s`, v.Raw, got)
+		}
+		pat := parsed.Get("patternProperties").Map()[`^\d+$`]
+		if v := pat.Get("type"); v.Type != ojson.String || v.String() != "string" {
+			t.Fatalf(`patternProperties["^\\d+$"].type = %s, want string; output=%s`, v.Raw, got)
+		}
+		if v := pat.Get("maxLength"); v.Type != ojson.Number || v.Int() != 4 {
+			t.Fatalf(`patternProperties["^\\d+$"].maxLength = %s, want 4; output=%s`, v.Raw, got)
+		}
+	})
+
+	t.Run("normalizeMalformedSchemaObjects respects non-object numeric proto types", func(t *testing.T) {
+		input := `{"type": 1, "customNested": {"k": "v"}}`
+		got := CleanJSONSchemaForGemini(input)
+		parsed := ojson.Parse(got)
+		if val := parsed.Get("type"); val.Type != ojson.String || val.String() != "string" {
+			t.Fatalf("type = %s, want string; output=%s", val.Raw, got)
+		}
+		if parsed.Get("properties").Exists() {
+			t.Fatalf("non-object numeric type must not wrap unknown nested map into properties: %s", got)
+		}
+	})
+}
+
+func TestIssue8571_EmptyEnumValuesStripped(t *testing.T) {
+	geminiCleaners := map[string]func(string) string{
+		"Gemini":              CleanJSONSchemaForGemini,
+		"GeminiJSONSchema":    CleanJSONSchemaForGeminiJSONSchema,
+		"AntigravityResponse": CleanJSONSchemaForAntigravityResponse,
+	}
+	allCleaners := map[string]func(string) string{
+		"Gemini":                CleanJSONSchemaForGemini,
+		"GeminiJSONSchema":      CleanJSONSchemaForGeminiJSONSchema,
+		"AntigravityResponse":   CleanJSONSchemaForAntigravityResponse,
+		"Antigravity":           CleanJSONSchemaForAntigravity,
+		"AntigravityTool":       func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) },
+		"AntigravityClaudeTool": func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, true) },
+	}
+
+	t.Run("mixed empty string and valid values stripped with idempotent hints", func(t *testing.T) {
+		input := `{
+			"type": "object",
+			"properties": {
+				"target": {"type": "string"},
+				"style": {"type": "string", "enum": ["", "llm", "dossier"]},
+				"described": {"type": "string", "description": "Output style", "enum": ["", "llm", "dossier"]}
+			},
+			"required": ["target"]
+		}`
+
+		for name, clean := range allCleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				parsed := ojson.Parse(got)
+
+				for _, field := range []string{"style", "described"} {
+					prop := parsed.Get("properties." + field)
+					desc := prop.Get("description").String()
+					if strings.Contains(desc, "Allowed: ,") {
+						t.Errorf("%s: malformed enum hint in %s description: %q", name, field, desc)
+					}
+					if !strings.Contains(desc, "Allowed: llm, dossier") {
+						t.Errorf("%s: %s description missing Allowed values: %q", name, field, desc)
+					}
+					if !strings.Contains(desc, emptyStringEnumAllowedHint) {
+						t.Errorf("%s: %s description missing empty-string hint: %q", name, field, desc)
+					}
+					if _, keepsEnum := geminiCleaners[name]; keepsEnum {
+						gotEnum := getStrings(got, "properties."+field+".enum")
+						if !reflect.DeepEqual(gotEnum, []string{"llm", "dossier"}) {
+							t.Errorf("%s: %s enum = %v, want [llm dossier]; output=%s", name, field, gotEnum, got)
+						}
+					} else if prop.Get("enum").Exists() {
+						t.Errorf("%s: %s enum should be dropped; output=%s", name, field, got)
+					}
+				}
+
+				// Re-cleaning must be idempotent without duplicating Allowed or empty-string hints.
+				second := clean(got)
+				compareJSON(t, got, second)
+			})
+		}
+
+		// Translator (GeminiJSONSchema) -> Executor (AntigravityTool) chained cleaning must not duplicate hints.
+		translated := CleanJSONSchemaForGeminiJSONSchema(input)
+		executorCleaned := CleanJSONSchemaForAntigravityTool(translated, false)
+		executorRecleaned := CleanJSONSchemaForAntigravityTool(executorCleaned, false)
+		compareJSON(t, executorCleaned, executorRecleaned)
+		for _, field := range []string{"style", "described"} {
+			desc := ojson.Get(executorCleaned, "properties."+field+".description").String()
+			if strings.Count(desc, "Allowed:") != 1 {
+				t.Errorf("chained %s description duplicated Allowed hint: %q", field, desc)
+			}
+			if strings.Count(desc, emptyStringEnumAllowedHint) != 1 {
+				t.Errorf("chained %s description duplicated empty-string hint: %q", field, desc)
+			}
+		}
+	})
+
+	t.Run("whitespace-only member stripped leaving single valid value", func(t *testing.T) {
+		input := `{"type":"object","properties":{"mode":{"type":"string","enum":["   ","a"]}}}`
+
+		for name, clean := range geminiCleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				gotEnum := getStrings(got, "properties.mode.enum")
+				if !reflect.DeepEqual(gotEnum, []string{"a"}) {
+					t.Fatalf("%s: enum = %v, want [a]; output=%s", name, gotEnum, got)
+				}
+				desc := ojson.Get(got, "properties.mode.description").String()
+				if desc != emptyStringEnumAllowedHint {
+					t.Fatalf("%s: description = %q, want %q; output=%s", name, desc, emptyStringEnumAllowedHint, got)
+				}
+				compareJSON(t, got, clean(got))
+			})
+		}
+
+		// Antigravity tool path drops the remaining single enum into an Allowed hint too.
+		agyGot := CleanJSONSchemaForAntigravityTool(input, false)
+		if ojson.Get(agyGot, "properties.mode.enum").Exists() {
+			t.Fatalf("AntigravityTool should drop enum; output=%s", agyGot)
+		}
+		agyDesc := ojson.Get(agyGot, "properties.mode.description").String()
+		if !strings.Contains(agyDesc, "Allowed: a") || !strings.Contains(agyDesc, emptyStringEnumAllowedHint) {
+			t.Fatalf("AntigravityTool description = %q, want Allowed: a and empty-string hint", agyDesc)
+		}
+		compareJSON(t, agyGot, CleanJSONSchemaForAntigravityTool(agyGot, false))
+	})
+
+	t.Run("empty-only enum and empty const delete enum and keep string type with hint", func(t *testing.T) {
+		cases := map[string]string{
+			"enumEmptyString":      `{"type":"object","properties":{"v":{"type":"string","enum":[""]}}}`,
+			"enumWhitespaceOnly":   `{"type":"object","properties":{"v":{"type":"string","enum":["   ","	"]}}}`,
+			"constEmptyWithType":   `{"type":"object","properties":{"v":{"type":"string","const":""}}}`,
+			"constEmptyNoType":     `{"type":"object","properties":{"v":{"const":""}}}`,
+			"constWhitespaceNoTyp": `{"type":"object","properties":{"v":{"const":"   "}}}`,
+		}
+
+		for caseName, input := range cases {
+			for cleanerName, clean := range allCleaners {
+				t.Run(caseName+"/"+cleanerName, func(t *testing.T) {
+					got := clean(input)
+					prop := ojson.Get(got, "properties.v")
+					if prop.Get("enum").Exists() {
+						t.Fatalf("enum must be deleted, got: %s", got)
+					}
+					if prop.Get("const").Exists() {
+						t.Fatalf("const must be deleted, got: %s", got)
+					}
+					if gotType := prop.Get("type").String(); gotType != "string" {
+						t.Fatalf("type = %q, want string; output=%s", gotType, got)
+					}
+					if gotDesc := prop.Get("description").String(); gotDesc != emptyStringEnumOnlyHint {
+						t.Fatalf("description = %q, want %q; output=%s", gotDesc, emptyStringEnumOnlyHint, got)
+					}
+					compareJSON(t, got, clean(got))
+				})
+			}
+		}
+	})
+
+	t.Run("null enum members and const null do not emit empty strings", func(t *testing.T) {
+		mixedNullInputs := map[string]string{
+			"typeArrayNull":  `{"type":"object","properties":{"status":{"type":["string","null"],"enum":["open","closed",null]}}}`,
+			"scalarTypeNull": `{"type":"object","properties":{"status":{"type":"string","enum":["open","closed",null]}}}`,
+		}
+		for caseName, input := range mixedNullInputs {
+			for name, clean := range geminiCleaners {
+				t.Run(caseName+"/"+name, func(t *testing.T) {
+					got := clean(input)
+					prop := ojson.Get(got, "properties.status")
+					gotEnum := getStrings(got, "properties.status.enum")
+					if !reflect.DeepEqual(gotEnum, []string{"open", "closed"}) {
+						t.Fatalf("%s: enum = %v, want [open closed]; output=%s", name, gotEnum, got)
+					}
+					desc := prop.Get("description").String()
+					if strings.Contains(desc, emptyStringEnumAllowedHint) {
+						t.Fatalf("%s: null member must not produce empty-string hint: %q", name, desc)
+					}
+					if !strings.Contains(desc, "(nullable)") {
+						t.Fatalf("%s: null member should preserve nullable hint: %q", name, desc)
+					}
+					if name == "AntigravityResponse" {
+						if !prop.Get("nullable").Bool() {
+							t.Fatalf("%s: null enum member must set native nullable:true; output=%s", name, got)
+						}
+					} else if prop.Get("nullable").Exists() {
+						t.Fatalf("%s: Gemini cleaners must not retain nullable metadata; output=%s", name, got)
+					}
+					compareJSON(t, got, clean(got))
+				})
+			}
+		}
+
+		constNullInput := `{"type":"object","properties":{"nothing":{"const":null}}}`
+		for name, clean := range geminiCleaners {
+			t.Run("constNull/"+name, func(t *testing.T) {
+				got := clean(constNullInput)
+				prop := ojson.Get(got, "properties.nothing")
+				if prop.Get("enum").Exists() {
+					t.Fatalf("%s: const null must not leave enum; output=%s", name, got)
+				}
+				if gotType := prop.Get("type").String(); gotType != "null" {
+					t.Fatalf("%s: const null type = %q, want null; output=%s", name, gotType, got)
+				}
+				if !strings.Contains(prop.Get("description").String(), "(nullable)") {
+					t.Fatalf("%s: const null should record nullable hint; output=%s", name, got)
+				}
+				if strings.Contains(prop.Get("description").String(), emptyStringEnumOnlyHint) {
+					t.Fatalf("%s: const null must not emit empty-string hint; output=%s", name, got)
+				}
+				if name == "AntigravityResponse" && !prop.Get("nullable").Bool() {
+					t.Fatalf("%s: const null must set native nullable:true; output=%s", name, got)
+				}
+				compareJSON(t, got, clean(got))
+			})
+		}
+	})
+
+	t.Run("initially empty enum array stays empty array rather than null", func(t *testing.T) {
+		input := `{"type":"object","properties":{"tag":{"type":"string","enum":[]}}}`
+		for name, clean := range geminiCleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				enumVal := ojson.Get(got, "properties.tag.enum")
+				if !enumVal.IsArray() || len(enumVal.Array()) != 0 {
+					t.Fatalf("%s: enum = %s, want []; output=%s", name, enumVal.Raw, got)
+				}
+				compareJSON(t, got, clean(got))
+			})
+		}
+	})
+
+	t.Run("large enum with empty string preserves empty-string hint even when Allowed list is omitted", func(t *testing.T) {
+		input := `{"type":"object","properties":{"code":{"type":"string","enum":["","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11"]}}}`
+		for name, clean := range geminiCleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				gotEnum := getStrings(got, "properties.code.enum")
+				if len(gotEnum) != 11 || gotEnum[0] != "v1" {
+					t.Fatalf("%s: enum = %v, want 11 non-empty values starting with v1", name, gotEnum)
+				}
+				if gotDesc := ojson.Get(got, "properties.code.description").String(); gotDesc != emptyStringEnumAllowedHint {
+					t.Fatalf("%s: description = %q, want %q", name, gotDesc, emptyStringEnumAllowedHint)
+				}
+				compareJSON(t, got, clean(got))
+			})
+		}
+	})
+
+	t.Run("root-level empty const and enum", func(t *testing.T) {
+		gotConst := CleanJSONSchemaForGemini(`{"const":""}`)
+		if ojson.Get(gotConst, "enum").Exists() || ojson.Get(gotConst, "type").String() != "string" || ojson.Get(gotConst, "description").String() != emptyStringEnumOnlyHint {
+			t.Fatalf("root const empty got: %s", gotConst)
+		}
+		compareJSON(t, gotConst, CleanJSONSchemaForGemini(gotConst))
+
+		gotEnum := CleanJSONSchemaForGeminiJSONSchema(`{"type":"string","enum":["","a","b"]}`)
+		if !reflect.DeepEqual(getStrings(gotEnum, "enum"), []string{"a", "b"}) {
+			t.Fatalf("root enum got: %s", gotEnum)
+		}
+		if desc := ojson.Get(gotEnum, "description").String(); !strings.Contains(desc, "Allowed: a, b") || !strings.Contains(desc, emptyStringEnumAllowedHint) {
+			t.Fatalf("root enum description = %q", desc)
+		}
+		compareJSON(t, gotEnum, CleanJSONSchemaForGeminiJSONSchema(gotEnum))
+	})
+
+	t.Run("property literally named enum remains untouched", func(t *testing.T) {
+		input := `{"type":"object","properties":{"enum":{"type":"string","description":"Enum identifier","enum":["","alpha","beta"]}},"required":["enum"]}`
+		for name, clean := range geminiCleaners {
+			t.Run(name, func(t *testing.T) {
+				got := clean(input)
+				prop := ojson.Get(got, "properties.enum")
+				if prop.Get("type").String() != "string" {
+					t.Fatalf("%s: properties.enum lost type: %s", name, got)
+				}
+				if !reflect.DeepEqual(getStrings(got, "properties.enum.enum"), []string{"alpha", "beta"}) {
+					t.Fatalf("%s: properties.enum.enum = %v, want [alpha beta]; output=%s", name, getStrings(got, "properties.enum.enum"), got)
+				}
+				if ojson.Get(got, "enum").Exists() {
+					t.Fatalf("%s: unexpected root enum fabricated: %s", name, got)
+				}
+				compareJSON(t, got, clean(got))
+			})
+		}
+	})
+}
+
+func TestIssue8850_SchemaCleaningEdgeCases(t *testing.T) {
+	allCleaners := map[string]struct {
+		clean            func(string) string
+		preserveNullable bool
+	}{
+		"Antigravity":           {clean: CleanJSONSchemaForAntigravity, preserveNullable: true},
+		"AntigravityTool":       {clean: func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) }, preserveNullable: true},
+		"AntigravityClaudeTool": {clean: func(s string) string { return CleanJSONSchemaForAntigravityClaudeTool(s, false) }, preserveNullable: true},
+		"AntigravityResponse":   {clean: CleanJSONSchemaForAntigravityResponse, preserveNullable: true},
+		"Gemini":                {clean: CleanJSONSchemaForGemini, preserveNullable: false},
+		"GeminiJSONSchema":      {clean: CleanJSONSchemaForGeminiJSONSchema, preserveNullable: false},
+	}
+
+	t.Run("anyOf with array-typed null branch does not corrupt Accepts hint", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			input    string
+			wantDesc string
+		}{
+			{
+				name:     "string_then_array_null",
+				input:    `{"type":"object","properties":{"v":{"anyOf":[{"type":"string"},{"type":["null"]}]}}}`,
+				wantDesc: "Accepts: string | null",
+			},
+			{
+				name:     "array_null_then_string",
+				input:    `{"type":"object","properties":{"v":{"anyOf":[{"type":["null"]},{"type":"string"}]}}}`,
+				wantDesc: "Accepts: null | string",
+			},
+			{
+				name:     "duplicate_null_branches",
+				input:    `{"type":"object","properties":{"v":{"anyOf":[{"type":"string"},{"type":["null"]},{"type":"null"}]}}}`,
+				wantDesc: "Accepts: string | null",
+			},
+		}
+
+		for _, tc := range cases {
+			for name, spec := range allCleaners {
+				t.Run(tc.name+"/"+name, func(t *testing.T) {
+					got := spec.clean(tc.input)
+					prop := ojson.Get(got, "properties.v")
+					if prop.Get("anyOf").Exists() {
+						t.Fatalf("%s: expected anyOf to be flattened, got: %s", name, got)
+					}
+					if gotType := prop.Get("type").String(); gotType != "string" {
+						t.Fatalf("%s: type = %q, want string; output=%s", name, gotType, got)
+					}
+					if gotDesc := prop.Get("description").String(); gotDesc != tc.wantDesc {
+						t.Fatalf("%s: description = %q, want %q; output=%s", name, gotDesc, tc.wantDesc, got)
+					}
+					if spec.preserveNullable {
+						if !prop.Get("nullable").Bool() {
+							t.Fatalf("%s: expected nullable=true; output=%s", name, got)
+						}
+					} else if prop.Get("nullable").Exists() {
+						t.Fatalf("%s: Gemini cleaner must not retain nullable; output=%s", name, got)
+					}
+					compareJSON(t, got, spec.clean(got))
+				})
+			}
+		}
+
+		// Flattening a multi-branch union where a branch uses a type array should score and format element types cleanly.
+		multiInput := `{"type":"object","properties":{"v":{"anyOf":[{"type":["object","null"]},{"type":"string"}]}}}`
+		gotClaude := CleanJSONSchemaForAntigravityClaudeTool(multiInput, false)
+		prop := ojson.Get(gotClaude, "properties.v")
+		if gotType := prop.Get("type").String(); gotType != "object" {
+			t.Fatalf("ClaudeTool: type = %q, want object; output=%s", gotType, gotClaude)
+		}
+		desc := prop.Get("description").String()
+		if strings.Contains(desc, `["`) || !strings.Contains(desc, "object") || !strings.Contains(desc, "string") {
+			t.Fatalf("ClaudeTool: description = %q, want clean type list without raw JSON array; output=%s", desc, gotClaude)
+		}
+		compareJSON(t, gotClaude, CleanJSONSchemaForAntigravityClaudeTool(gotClaude, false))
+
+		// Type-array scoring must match flattenTypeArrays projection: ["string","object"] without properties
+		// projects to "string" (score 1), so an array branch (score 2) must win.
+		projInput := `{"type":"object","properties":{"v":{"anyOf":[{"type":["string","object"]},{"type":"array","items":{"type":"integer"}}]}}}`
+		gotProj := CleanJSONSchemaForAntigravityClaudeTool(projInput, false)
+		projProp := ojson.Get(gotProj, "properties.v")
+		if gotType := projProp.Get("type").String(); gotType != "array" {
+			t.Fatalf("ClaudeTool projected scoring: type = %q, want array; output=%s", gotType, gotProj)
+		}
+		if gotItemsType := projProp.Get("items.type").String(); gotItemsType != "integer" {
+			t.Fatalf("ClaudeTool projected scoring: items.type = %q, want integer; output=%s", gotItemsType, gotProj)
+		}
+		if gotDesc := projProp.Get("description").String(); gotDesc != "Accepts: string | object | array" {
+			t.Fatalf("ClaudeTool projected scoring: description = %q, want %q; output=%s", gotDesc, "Accepts: string | object | array", gotProj)
+		}
+		compareJSON(t, gotProj, CleanJSONSchemaForAntigravityClaudeTool(gotProj, false))
+
+		// When properties exist alongside ["string","object"], flattenTypeArrays projects to "object" (score 3), so it wins.
+		projObjInput := `{"type":"object","properties":{"v":{"anyOf":[{"type":["string","object"],"properties":{"k":{"type":"string"}}},{"type":"array","items":{"type":"integer"}}]}}}`
+		gotProjObj := CleanJSONSchemaForAntigravityClaudeTool(projObjInput, false)
+		if gotType := ojson.Get(gotProjObj, "properties.v.type").String(); gotType != "object" {
+			t.Fatalf("ClaudeTool object projection: type = %q, want object; output=%s", gotType, gotProjObj)
+		}
+		compareJSON(t, gotProjObj, CleanJSONSchemaForAntigravityClaudeTool(gotProjObj, false))
+
+		// Extraneous items on a type array that does not include "array" (e.g. ["string","object"])
+		// is dropped by flattenTypeArrays and must not inflate the branch score to array (2).
+		extraneousItemsInput := `{"type":"object","properties":{"v":{"anyOf":[{"type":["string","object"],"items":{}},{"type":"array","items":{"type":"integer"}}]}}}`
+		gotExtraneous := CleanJSONSchemaForAntigravityClaudeTool(extraneousItemsInput, false)
+		extraneousProp := ojson.Get(gotExtraneous, "properties.v")
+		if gotType := extraneousProp.Get("type").String(); gotType != "array" {
+			t.Fatalf("ClaudeTool extraneous items projection: type = %q, want array; output=%s", gotType, gotExtraneous)
+		}
+		if gotItemsType := extraneousProp.Get("items.type").String(); gotItemsType != "integer" {
+			t.Fatalf("ClaudeTool extraneous items projection: items.type = %q, want integer; output=%s", gotItemsType, gotExtraneous)
+		}
+		compareJSON(t, gotExtraneous, CleanJSONSchemaForAntigravityClaudeTool(gotExtraneous, false))
+	})
+
+	t.Run("sanitizeArrayItems preserves items and synthesizes missing items for numeric TYPE_ARRAY", func(t *testing.T) {
+		withItems := sanitizeArrayItems(`{"type":5,"items":{"type":"integer"}}`, jsonSchemaCleanOptions{addMissingArrayItems: true})
+		parsedWithItems := ojson.Parse(withItems)
+		if gotType := parsedWithItems.Get("type").String(); gotType != "array" {
+			t.Fatalf("sanitizeArrayItems(withItems) type = %q, want array; output=%s", gotType, withItems)
+		}
+		if gotItemsType := parsedWithItems.Get("items.type").String(); gotItemsType != "integer" {
+			t.Fatalf("sanitizeArrayItems(withItems) items.type = %q, want integer; output=%s", gotItemsType, withItems)
+		}
+
+		missingItems := sanitizeArrayItems(`{"type":5}`, jsonSchemaCleanOptions{addMissingArrayItems: true})
+		parsedMissing := ojson.Parse(missingItems)
+		if gotType := parsedMissing.Get("type").String(); gotType != "array" {
+			t.Fatalf("sanitizeArrayItems(missingItems) type = %q, want array; output=%s", gotType, missingItems)
+		}
+		if gotItemsType := parsedMissing.Get("items.type").String(); gotItemsType != "string" {
+			t.Fatalf("sanitizeArrayItems(missingItems) items.type = %q, want string; output=%s", gotItemsType, missingItems)
+		}
+
+		// End-to-end edge case: numeric TYPE_ARRAY inlined from an extension $ref container after Phase 0.
+		refInput := `{"type":"object","properties":{"tags":{"$ref":"#/x-defs/Tags"}},"x-defs":{"Tags":{"type":5,"items":{"type":"integer"}}}}`
+		for name, spec := range allCleaners {
+			t.Run("x_defs_ref/"+name, func(t *testing.T) {
+				got := spec.clean(refInput)
+				tags := ojson.Get(got, "properties.tags")
+				if gotType := tags.Get("type").String(); gotType != "array" {
+					t.Fatalf("%s: properties.tags.type = %q, want array; output=%s", name, gotType, got)
+				}
+				if gotItemsType := tags.Get("items.type").String(); gotItemsType != "integer" {
+					t.Fatalf("%s: properties.tags.items.type = %q, want integer; output=%s", name, gotItemsType, got)
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+	})
+
+	t.Run("cleanupRequiredFields drops non-string entries and deduplicates required names", func(t *testing.T) {
+		input := `{"type":"object","properties":{"a":{"type":"string"},"1":{"type":"string"}},"required":["a",1,"a",null,"a"]}`
+		for name, spec := range allCleaners {
+			t.Run(name, func(t *testing.T) {
+				got := spec.clean(input)
+				gotReq := getStrings(got, "required")
+				if !reflect.DeepEqual(gotReq, []string{"a"}) {
+					t.Fatalf("%s: required = %v, want [a]; output=%s", name, gotReq, got)
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+
+		// Nullable field pruning in flattenTypeArrays must not coerce non-string required entries (e.g. 1 -> "1").
+		nullableMixedInput := `{"type":"object","properties":{"a":{"type":"string"},"1":{"type":"string"},"n":{"type":["string","null"]}},"required":["a",1,"a","n"]}`
+		for _, name := range []string{"Gemini", "GeminiJSONSchema"} {
+			spec := allCleaners[name]
+			t.Run("nullable_mixed/"+name, func(t *testing.T) {
+				got := spec.clean(nullableMixedInput)
+				gotReq := getStrings(got, "required")
+				if !reflect.DeepEqual(gotReq, []string{"a"}) {
+					t.Fatalf("%s: required = %v, want [a]; output=%s", name, gotReq, got)
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+
+		// Conjunction-preserving GeminiJSONSchema skips cleanupRequiredFields, so required must still be filtered
+		// and deduplicated without dropping valid names defined in sibling allOf branches.
+		allOfMixedInput := `{"type":"object","allOf":[{"properties":{"a":{"type":"string"}}},{"required":["a",1,"a"]}],"required":["a",1,"a"]}`
+		gotAllOf := CleanJSONSchemaForGeminiJSONSchema(allOfMixedInput)
+		if gotRootReq := getStrings(gotAllOf, "required"); !reflect.DeepEqual(gotRootReq, []string{"a"}) {
+			t.Fatalf("GeminiJSONSchema allOf root required = %v, want [a]; output=%s", gotRootReq, gotAllOf)
+		}
+		if gotBranchReq := getStrings(gotAllOf, "allOf.1.required"); !reflect.DeepEqual(gotBranchReq, []string{"a"}) {
+			t.Fatalf("GeminiJSONSchema allOf.1.required = %v, want [a]; output=%s", gotBranchReq, gotAllOf)
+		}
+		compareJSON(t, gotAllOf, CleanJSONSchemaForGeminiJSONSchema(gotAllOf))
+
+		// Mixed/duplicate required inlined from an extension $ref container inside allOf must also be sanitized.
+		allOfRefInput := `{"allOf":[{"$ref":"#/x-defs/R"}],"x-defs":{"R":{"required":["a",1,"a"]}}}`
+		gotAllOfRef := CleanJSONSchemaForGeminiJSONSchema(allOfRefInput)
+		if gotRefReq := getStrings(gotAllOfRef, "allOf.0.required"); !reflect.DeepEqual(gotRefReq, []string{"a"}) {
+			t.Fatalf("GeminiJSONSchema allOf x-defs ref required = %v, want [a]; output=%s", gotRefReq, gotAllOfRef)
+		}
+		compareJSON(t, gotAllOfRef, CleanJSONSchemaForGeminiJSONSchema(gotAllOfRef))
+	})
+
+	t.Run("flattenTypeArrays preserves null type for pure-null type array", func(t *testing.T) {
+		propInput := `{"type":"object","properties":{"empty":{"type":["null"]}},"required":["empty"]}`
+		for name, spec := range allCleaners {
+			t.Run("property/"+name, func(t *testing.T) {
+				got := spec.clean(propInput)
+				prop := ojson.Get(got, "properties.empty")
+				if gotType := prop.Get("type").String(); gotType != "null" {
+					t.Fatalf("%s: properties.empty.type = %q, want null; output=%s", name, gotType, got)
+				}
+				if !strings.Contains(prop.Get("description").String(), "(nullable)") {
+					t.Fatalf("%s: properties.empty.description missing (nullable); output=%s", name, got)
+				}
+				if spec.preserveNullable {
+					if !prop.Get("nullable").Bool() {
+						t.Fatalf("%s: expected nullable=true; output=%s", name, got)
+					}
+					if !reflect.DeepEqual(getStrings(got, "required"), []string{"empty"}) {
+						t.Fatalf("%s: expected required=[empty]; output=%s", name, got)
+					}
+				} else {
+					if prop.Get("nullable").Exists() {
+						t.Fatalf("%s: Gemini cleaner must not retain nullable; output=%s", name, got)
+					}
+					if ojson.Get(got, "required").Exists() {
+						t.Fatalf("%s: Gemini cleaner should drop nullable required field; output=%s", name, got)
+					}
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+
+		rootInput := `{"type":["null"]}`
+		for name, spec := range allCleaners {
+			t.Run("root/"+name, func(t *testing.T) {
+				got := spec.clean(rootInput)
+				if gotType := ojson.Get(got, "type").String(); gotType != "null" {
+					t.Fatalf("%s: root type = %q, want null; output=%s", name, gotType, got)
+				}
+				compareJSON(t, got, spec.clean(got))
+			})
+		}
+	})
 }

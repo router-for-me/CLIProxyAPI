@@ -3,20 +3,19 @@ package executor
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 type kimiThinkingReplayScope struct {
@@ -76,11 +75,32 @@ func prepareKimiThinkingReplayRequest(ctx context.Context, req cliproxyexecutor.
 	return req, scope
 }
 
+func prepareKimiThinkingReplayRequestDoc(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) kimiThinkingReplayScope {
+	scope := kimiThinkingReplayScopeFromRequest(ctx, req, opts)
+	if !scope.valid() || doc == nil {
+		return scope
+	}
+	content, snapshot, found, errGet := internalcache.GetKimiThinkingReplayWithSnapshotRequired(ctx, scope.modelFamily, scope.sessionKey)
+	scope.snapshot = snapshot
+	scope.cacheReady = errGet == nil
+	if errGet != nil {
+		log.Warnf("kimi thinking replay cache read failed: %v", errGet)
+		return scope
+	}
+	if !found {
+		return scope
+	}
+	if restoreKimiThinkingReplayContentDoc(doc, content) {
+		scope.replayApplied = true
+	}
+	return scope
+}
+
 func cacheKimiThinkingReplayResponse(ctx context.Context, scope kimiThinkingReplayScope, response []byte) {
 	if !scope.valid() || !scope.cacheReady {
 		return
 	}
-	content := gjson.GetBytes(response, "content")
+	content := ojson.GetBytesNoCopy(response, "content")
 	if !content.IsArray() {
 		return
 	}
@@ -122,7 +142,7 @@ func clearKimiThinkingReplayContent(ctx context.Context, scope kimiThinkingRepla
 }
 
 func kimiThinkingReplayContentIsReplayable(content []byte) bool {
-	root := gjson.ParseBytes(content)
+	root := util.ParseGJSONBytesNoCopy(content)
 	if !root.IsArray() {
 		return false
 	}
@@ -144,13 +164,24 @@ func kimiThinkingReplayContentIsReplayable(content []byte) bool {
 }
 
 func restoreKimiThinkingReplayContent(body, cachedContent []byte) ([]byte, bool) {
-	cachedParts, cachedOK := kimiNonThinkingContentParts(gjson.ParseBytes(cachedContent))
-	if !cachedOK {
+	doc := ojson.NewDoc(body)
+	if !restoreKimiThinkingReplayContentDoc(doc, cachedContent) {
 		return body, false
 	}
-	messages := gjson.GetBytes(body, "messages")
+	return doc.Bytes(), true
+}
+
+func restoreKimiThinkingReplayContentDoc(doc *ojson.Doc, cachedContent []byte) bool {
+	if doc == nil {
+		return false
+	}
+	cachedParts, cachedOK := kimiNonThinkingContentParts(util.ParseGJSONBytesNoCopy(cachedContent))
+	if !cachedOK {
+		return false
+	}
+	messages := doc.Get("messages")
 	if !messages.IsArray() {
-		return body, false
+		return false
 	}
 	messageItems := messages.Array()
 	for index := len(messageItems) - 1; index >= 0; index-- {
@@ -160,7 +191,7 @@ func restoreKimiThinkingReplayContent(body, cachedContent []byte) ([]byte, bool)
 		}
 		currentContent := message.Get("content")
 		if kimiJSONEqual([]byte(currentContent.Raw), cachedContent) {
-			return body, false
+			return false
 		}
 		if kimiContentHasThinking(currentContent) {
 			continue
@@ -169,16 +200,12 @@ func restoreKimiThinkingReplayContent(body, cachedContent []byte) ([]byte, bool)
 		if !currentOK || !kimiCanonicalPartsEqual(currentParts, cachedParts) {
 			continue
 		}
-		updated, errSet := sjson.SetRawBytes(body, fmt.Sprintf("messages.%d.content", index), cachedContent)
-		if errSet != nil {
-			return body, false
-		}
-		return updated, true
+		return doc.SetRawBytes(fmt.Sprintf("messages.%d.content", index), cachedContent) == nil
 	}
-	return body, false
+	return false
 }
 
-func kimiContentHasThinking(content gjson.Result) bool {
+func kimiContentHasThinking(content ojson.Result) bool {
 	if !content.IsArray() {
 		return false
 	}
@@ -191,7 +218,7 @@ func kimiContentHasThinking(content gjson.Result) bool {
 	return false
 }
 
-func kimiNonThinkingContentParts(content gjson.Result) ([][]byte, bool) {
+func kimiNonThinkingContentParts(content ojson.Result) ([][]byte, bool) {
 	if !content.IsArray() {
 		return nil, false
 	}
@@ -248,201 +275,6 @@ func kimiCanonicalJSON(raw []byte) ([]byte, bool) {
 	return canonical, true
 }
 
-type kimiThinkingReplayStreamBlock struct {
-	raw                  []byte
-	text                 strings.Builder
-	thinking             strings.Builder
-	signature            strings.Builder
-	input                strings.Builder
-	textInitialized      bool
-	thinkingInitialized  bool
-	signatureInitialized bool
-	hasInputDelta        bool
-	finished             bool
-}
-
-type kimiThinkingReplayStreamAccumulator struct {
-	blocks        map[int]*kimiThinkingReplayStreamBlock
-	observed      bool
-	complete      bool
-	upstreamError bool
-	abandoned     bool
-	bytesUsed     int
-}
-
-func newKimiThinkingReplayStreamAccumulator() *kimiThinkingReplayStreamAccumulator {
-	return &kimiThinkingReplayStreamAccumulator{blocks: make(map[int]*kimiThinkingReplayStreamBlock)}
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) observe(chunk []byte) {
-	for _, line := range bytes.Split(chunk, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-		payload := bytes.TrimSpace(line[len("data:"):])
-		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
-			continue
-		}
-		if !gjson.ValidBytes(payload) {
-			a.abandon()
-			continue
-		}
-		root := gjson.ParseBytes(payload)
-		switch root.Get("type").String() {
-		case "message_start":
-			a.observed = true
-		case "content_block_start":
-			if !a.abandoned {
-				a.observeBlockStart(root)
-			}
-		case "content_block_delta":
-			if !a.abandoned {
-				a.observeBlockDelta(root)
-			}
-		case "content_block_stop":
-			if !a.abandoned {
-				a.finishBlock(int(root.Get("index").Int()))
-			}
-		case "message_stop":
-			a.complete = true
-		case "error":
-			a.upstreamError = true
-			a.abandon()
-		}
-	}
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) observeBlockStart(root gjson.Result) {
-	index := int(root.Get("index").Int())
-	block := root.Get("content_block")
-	if !block.IsObject() || len(a.blocks) >= internalcache.KimiThinkingReplayCacheMaxBlocksPerEntry {
-		a.abandon()
-		return
-	}
-	if _, exists := a.blocks[index]; exists {
-		a.abandon()
-		return
-	}
-	raw := []byte(block.Raw)
-	if !a.reserveBytes(len(raw)) {
-		return
-	}
-	a.blocks[index] = &kimiThinkingReplayStreamBlock{raw: append([]byte(nil), raw...)}
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) observeBlockDelta(root gjson.Result) {
-	index := int(root.Get("index").Int())
-	block, ok := a.blocks[index]
-	if !ok {
-		a.abandon()
-		return
-	}
-	delta := root.Get("delta")
-	switch delta.Get("type").String() {
-	case "text_delta":
-		a.appendBlockText(block, &block.text, &block.textInitialized, "text", delta.Get("text").String())
-	case "thinking_delta":
-		a.appendBlockText(block, &block.thinking, &block.thinkingInitialized, "thinking", delta.Get("thinking").String())
-	case "signature_delta":
-		a.appendBlockText(block, &block.signature, &block.signatureInitialized, "signature", delta.Get("signature").String())
-	case "input_json_delta":
-		suffix := delta.Get("partial_json").String()
-		if a.reserveBytes(len(suffix)) {
-			block.input.WriteString(suffix)
-			block.hasInputDelta = true
-		}
-	default:
-		a.abandon()
-	}
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) appendBlockText(block *kimiThinkingReplayStreamBlock, builder *strings.Builder, initialized *bool, path, suffix string) {
-	if !*initialized {
-		initial := gjson.GetBytes(block.raw, path).String()
-		if !a.reserveBytes(len(initial)) {
-			return
-		}
-		builder.WriteString(initial)
-		*initialized = true
-	}
-	if a.reserveBytes(len(suffix)) {
-		builder.WriteString(suffix)
-	}
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) finishBlock(index int) {
-	block, ok := a.blocks[index]
-	if !ok {
-		a.abandon()
-		return
-	}
-	if block.hasInputDelta && !gjson.Valid(block.input.String()) {
-		a.abandon()
-		return
-	}
-	block.finished = true
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) reserveBytes(count int) bool {
-	if count < 0 || a.bytesUsed > internalcache.KimiThinkingReplayCacheMaxBytesPerEntry-count {
-		a.abandon()
-		return false
-	}
-	a.bytesUsed += count
-	return true
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) abandon() {
-	a.abandoned = true
-	a.blocks = nil
-	a.bytesUsed = 0
-}
-
-func (a *kimiThinkingReplayStreamAccumulator) content() ([]byte, bool) {
-	if !a.observed || !a.complete || a.upstreamError || a.abandoned {
-		return nil, false
-	}
-	indexes := make([]int, 0, len(a.blocks))
-	for index := range a.blocks {
-		indexes = append(indexes, index)
-	}
-	sort.Ints(indexes)
-	parts := make([][]byte, 0, len(indexes))
-	for _, index := range indexes {
-		block := a.blocks[index]
-		if !block.finished {
-			a.abandon()
-			return nil, false
-		}
-		raw := append([]byte(nil), block.raw...)
-		var errSet error
-		if block.textInitialized {
-			raw, errSet = sjson.SetBytes(raw, "text", block.text.String())
-		}
-		if errSet == nil && block.thinkingInitialized {
-			raw, errSet = sjson.SetBytes(raw, "thinking", block.thinking.String())
-		}
-		if errSet == nil && block.signatureInitialized {
-			raw, errSet = sjson.SetBytes(raw, "signature", block.signature.String())
-		}
-		if errSet == nil && block.hasInputDelta {
-			raw, errSet = sjson.SetRawBytes(raw, "input", []byte(block.input.String()))
-		}
-		if errSet != nil {
-			a.abandon()
-			return nil, false
-		}
-		parts = append(parts, raw)
-	}
-	content := helps.JoinRawJSONArray(parts)
-	if len(content) > internalcache.KimiThinkingReplayCacheMaxBytesPerEntry {
-		a.abandon()
-		return nil, false
-	}
-	return content, true
-}
-
 type thinkingReplayContentCacheFunc func(context.Context, kimiThinkingReplayScope, []byte)
 type thinkingReplayContentClearFunc func(context.Context, kimiThinkingReplayScope)
 
@@ -453,13 +285,13 @@ func wrapThinkingReplayStream(ctx context.Context, result *cliproxyexecutor.Stre
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
-		accumulator := newKimiThinkingReplayStreamAccumulator()
+		var accumulator helps.ClaudeContentStream
 		hasError := false
 		for chunk := range result.Chunks {
 			if chunk.Err != nil {
 				hasError = true
 			} else {
-				accumulator.observe(chunk.Payload)
+				accumulator.ObserveSSE(chunk.Payload)
 			}
 			select {
 			case out <- chunk:
@@ -470,11 +302,11 @@ func wrapThinkingReplayStream(ctx context.Context, result *cliproxyexecutor.Stre
 		if hasError {
 			return
 		}
-		if content, completed := accumulator.content(); completed {
+		if content, completed := accumulator.Content(); completed {
 			cacheContent(ctx, scope, content)
 			return
 		}
-		if accumulator.upstreamError && scope.replayApplied {
+		if accumulator.UpstreamError && scope.replayApplied {
 			clearContent(ctx, scope)
 		}
 	}()

@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	tls "github.com/refraction-networking/utls"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -213,26 +215,30 @@ type claudeCodeTLSFingerprintFixture struct {
 	KeyShareGroups      []uint16
 }
 
-func TestClaudeCodeTLSClientHelloSpecMatches220Capture(t *testing.T) {
+// TestClaudeCodeTLSClientHelloSpecMatches334Capture pins the ClientHello of the
+// native Claude Code 2.1.334 build (Bun 1.4.6) sent to api.anthropic.com. The
+// X25519MLKEM768 key share puts the hello past BoringSSL's padding window, so
+// unlike the 2.1.220 capture it carries no padding extension.
+func TestClaudeCodeTLSClientHelloSpecMatches334Capture(t *testing.T) {
 	t.Parallel()
 
 	fixture := claudeCodeTLSFingerprintFixture{
-		ClientHelloLength: 508,
-		JA3:               "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-21,29-23-24,0",
-		JA3MD5:            "d871d02cecbde59abbf8f4806134addf",
+		ClientHelloLength: 1499,
+		JA3:               "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43,4588-29-23-24,0",
+		JA3MD5:            "1523504b38f0fae0d881d4b6554aac1b",
 		ALPN:              []string{"http/1.1"},
 		HTTPVersion:       "HTTP/1.1",
 		CipherSuites:      []uint16{4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53},
-		ExtensionTypes:    []uint16{0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 21},
+		ExtensionTypes:    []uint16{0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43},
 		ExtensionLengths: [][2]int{
-			{0, 22}, {23, 0}, {65281, 1}, {10, 8}, {11, 2}, {35, 0}, {16, 11},
-			{5, 5}, {13, 20}, {18, 0}, {51, 38}, {45, 2}, {43, 5}, {21, 231},
+			{0, 22}, {23, 0}, {65281, 1}, {10, 10}, {11, 2}, {35, 0}, {16, 11},
+			{5, 5}, {13, 24}, {18, 0}, {51, 1258}, {45, 2}, {43, 5},
 		},
-		SupportedGroups:     []uint16{29, 23, 24},
+		SupportedGroups:     []uint16{4588, 29, 23, 24},
 		PointFormats:        []uint8{0},
-		SignatureAlgorithms: []uint16{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 513},
+		SignatureAlgorithms: []uint16{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 2055, 1539, 513},
 		SupportedVersions:   []uint16{772, 771},
-		KeyShareGroups:      []uint16{29},
+		KeyShareGroups:      []uint16{4588, 29},
 	}
 
 	record := captureClaudeCodeClientHello(t)
@@ -288,6 +294,39 @@ func TestClaudeCodeTLSClientHelloSpecMatches220Capture(t *testing.T) {
 	}
 }
 
+// TestClaudeCodeTLSKeySharesUseIndependentX25519Keys checks that the X25519
+// half of the X25519MLKEM768 share differs from the separate X25519 share.
+// BoringSSL draws the two keys independently; reusing one key, as Go's
+// crypto/tls does, would make the hello distinguishable from the native client.
+func TestClaudeCodeTLSKeySharesUseIndependentX25519Keys(t *testing.T) {
+	t.Parallel()
+
+	tlsConn := tls.UClient(nil, newClaudeCodeTLSConfig("api.anthropic.com", nil), tls.HelloCustom)
+	if errPreset := tlsConn.ApplyPreset(claudeCodeTLSClientHelloSpec()); errPreset != nil {
+		t.Fatal(errPreset)
+	}
+	if errBuild := tlsConn.BuildHandshakeState(); errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	var hybrid, classical []byte
+	for _, keyShare := range tlsConn.HandshakeState.Hello.KeyShares {
+		switch keyShare.Group {
+		case tls.X25519MLKEM768:
+			hybrid = keyShare.Data
+		case tls.X25519:
+			classical = keyShare.Data
+		}
+	}
+	// X25519MLKEM768 key_exchange is the ML-KEM-768 encapsulation key (1184
+	// bytes) followed by the X25519 public key (32 bytes).
+	if len(hybrid) != 1216 || len(classical) != 32 {
+		t.Fatalf("key share lengths = %d and %d, want 1216 and 32", len(hybrid), len(classical))
+	}
+	if bytes.Equal(hybrid[1184:], classical) {
+		t.Fatal("X25519MLKEM768 and X25519 key shares reuse one X25519 key")
+	}
+}
+
 func TestClaudeCodeTLSResumptionIsWireSafe(t *testing.T) {
 	t.Parallel()
 
@@ -329,6 +368,134 @@ func TestClaudeCodeRequestHeaderOrderMatchesNative220Capture(t *testing.T) {
 		if name == "X-Stainless-Timeout" {
 			t.Fatal("count_tokens header order unexpectedly contains X-Stainless-Timeout")
 		}
+	}
+}
+
+func TestClaudeCodeMessagesHeaderOrder_Issue8842_LowercaseAfterXApp(t *testing.T) {
+	t.Parallel()
+
+	wantOrder := []string{
+		"Accept",
+		"Authorization",
+		"Content-Type",
+		"User-Agent",
+		"X-Claude-Code-Session-Id",
+		"X-Stainless-Arch",
+		"X-Stainless-Lang",
+		"X-Stainless-OS",
+		"X-Stainless-Package-Version",
+		"X-Stainless-Retry-Count",
+		"X-Stainless-Runtime",
+		"X-Stainless-Runtime-Version",
+		"X-Stainless-Timeout",
+		"anthropic-beta",
+		"anthropic-dangerous-direct-browser-access",
+		"anthropic-version",
+		"x-app",
+		"x-claude-code-prompt-id",
+		"x-claude-code-request-class",
+		"x-claude-code-sandy-plover",
+		"x-client-request-id",
+		"Connection",
+		"Host",
+		"Accept-Encoding",
+		"Content-Length",
+	}
+
+	if got := claudeCodeRequestHeaderOrder(http.MethodPost, "/v1/messages?beta=true"); !reflect.DeepEqual(got, wantOrder) {
+		t.Fatalf("claudeCodeRequestHeaderOrder(/v1/messages?beta=true) =\n got: %v\nwant: %v", got, wantOrder)
+	}
+
+	// Verify the httpwire ordered connection emits the exact wire names and order
+	// even if incoming header lines arrive in Go-canonical Title-Case.
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		if errClose := client.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			t.Errorf("close client pipe: %v", errClose)
+		}
+		if errClose := server.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			t.Errorf("close server pipe: %v", errClose)
+		}
+	})
+
+	orderedConn := httpwire.NewOrderedRequestConn(client, claudeCodeRequestHeaderOrder)
+	rawReq := strings.Join([]string{
+		"POST /v1/messages?beta=true HTTP/1.1",
+		"Host: api.anthropic.com",
+		"User-Agent: claude-cli/2.1.321 (external, sdk-cli)",
+		"Content-Length: 2",
+		"Accept: application/json",
+		"Authorization: Bearer test-token",
+		"Content-Type: application/json",
+		"X-Claude-Code-Prompt-Id: 11111111-2222-4333-8444-555555555555",
+		"X-Claude-Code-Request-Class: main",
+		"X-Claude-Code-Sandy-Plover: []",
+		"X-Claude-Code-Session-Id: 22222222-3333-4444-8555-666666666666",
+		"X-Stainless-Arch: arm64",
+		"X-Stainless-Lang: js",
+		"X-Stainless-Os: MacOS",
+		"X-Stainless-Package-Version: 0.128.0",
+		"X-Stainless-Retry-Count: 0",
+		"X-Stainless-Runtime: node",
+		"X-Stainless-Runtime-Version: v26.12.1",
+		"X-Stainless-Timeout: 600",
+		"Anthropic-Beta: claude-code-20250219",
+		"Anthropic-Dangerous-Direct-Browser-Access: true",
+		"Anthropic-Version: 2023-06-01",
+		"X-App: cli",
+		"X-Client-Request-Id: 33333333-4444-4555-8666-777777777777",
+		"Connection: keep-alive",
+		"Accept-Encoding: gzip, deflate, br, zstd",
+		"",
+		"{}",
+	}, "\r\n")
+
+	type readResult struct {
+		names []string
+		err   error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		reader := bufio.NewReader(server)
+		if _, errLine := reader.ReadString('\n'); errLine != nil {
+			done <- readResult{err: errLine}
+			return
+		}
+		var names []string
+		for {
+			line, errLine := reader.ReadString('\n')
+			if errLine != nil {
+				done <- readResult{err: errLine}
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			name, _, ok := strings.Cut(line, ":")
+			if !ok {
+				done <- readResult{err: fmt.Errorf("malformed header line %q", line)}
+				return
+			}
+			names = append(names, name)
+		}
+		body := make([]byte, 2)
+		if _, errBody := io.ReadFull(reader, body); errBody != nil {
+			done <- readResult{err: errBody}
+			return
+		}
+		done <- readResult{names: names}
+	}()
+
+	if _, errWrite := orderedConn.Write([]byte(rawReq)); errWrite != nil {
+		t.Fatalf("orderedConn.Write() error = %v", errWrite)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("read ordered wire headers error = %v", res.err)
+	}
+	if !reflect.DeepEqual(res.names, wantOrder) {
+		t.Fatalf("ordered wire header names =\n got: %v\nwant: %v", res.names, wantOrder)
 	}
 }
 

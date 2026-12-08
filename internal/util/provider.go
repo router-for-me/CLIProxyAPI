@@ -79,15 +79,20 @@ func GetProviderName(modelName string) []string {
 }
 
 // ResolveAutoModel resolves the "auto" model name to an actual available model.
-// It uses an empty handler type to get any available model from the registry.
+// If "auto" is explicitly registered by any provider in the global registry,
+// it is preserved so requests route to that provider instead of the global fallback.
+// Otherwise it uses an empty handler type to get any available model from the registry.
 //
 // Parameters:
 //   - modelName: The model name to check (should be "auto")
 //
 // Returns:
-//   - string: The resolved model name, or the original if not "auto" or resolution fails
+//   - string: The resolved model name, or the original if not "auto", explicitly registered, or resolution fails
 func ResolveAutoModel(modelName string) string {
 	if modelName != "auto" {
+		return modelName
+	}
+	if len(GetProviderName(modelName)) > 0 {
 		return modelName
 	}
 
@@ -215,7 +220,7 @@ func MaskAuthorizationHeader(value string) string {
 //
 // Behavior by header key (case-insensitive):
 //   - "Authorization": Preserve the auth type prefix (e.g., "Bearer ") and mask only the credential part.
-//   - Headers containing "api-key": Mask the entire value using HideAPIKey.
+//   - Headers containing "api-key", "apikey", "token", "secret", or "cookie": Mask the entire value using HideAPIKey.
 //   - Others: Return the original value unchanged.
 //
 // Parameters:
@@ -227,12 +232,15 @@ func MaskAuthorizationHeader(value string) string {
 func MaskSensitiveHeaderValue(key, value string) string {
 	lowerKey := strings.ToLower(strings.TrimSpace(key))
 	switch {
+	case lowerKey == "copilot-session-token":
+		return "[REDACTED]"
 	case strings.Contains(lowerKey, "authorization"):
 		return MaskAuthorizationHeader(value)
 	case strings.Contains(lowerKey, "api-key"),
 		strings.Contains(lowerKey, "apikey"),
 		strings.Contains(lowerKey, "token"),
-		strings.Contains(lowerKey, "secret"):
+		strings.Contains(lowerKey, "secret"),
+		strings.Contains(lowerKey, "cookie"):
 		return HideAPIKey(value)
 	default:
 		return value

@@ -1,24 +1,19 @@
 // Package antigravity implements thinking configuration for Antigravity API format.
-//
-// Antigravity uses request.generationConfig.thinkingConfig.* path.
-// but requires additional normalization for Claude models:
-//   - Ensure thinking budget < max_tokens
-//   - Remove thinkingConfig if budget < minimum allowed
 package antigravity
 
 import (
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // Applier applies thinking configuration for Antigravity API format.
 type Applier struct{}
 
-var _ thinking.ProviderApplier = (*Applier)(nil)
+var _ thinking.ProviderDocApplier = (*Applier)(nil)
 
 // NewApplier creates a new Antigravity thinking applier.
 func NewApplier() *Applier {
@@ -30,188 +25,333 @@ func init() {
 }
 
 // Apply applies thinking configuration to Antigravity request body.
-//
-// For Claude models, additional constraints are applied:
-//   - Ensure thinking budget < max_tokens
-//   - Remove thinkingConfig if budget < minimum allowed
 func (a *Applier) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) ([]byte, error) {
+	if !thinking.IsUserDefinedModel(modelInfo) && modelInfo.Thinking == nil {
+		return body, nil
+	}
+	if config.Mode != thinking.ModeBudget && config.Mode != thinking.ModeLevel && config.Mode != thinking.ModeNone && config.Mode != thinking.ModeAuto {
+		return body, nil
+	}
+	if len(body) == 0 || !ojson.ValidBytes(body) {
+		body = []byte("{}")
+	}
+	doc := ojson.NewDoc(body)
+	if errApply := a.ApplyDoc(doc, config, modelInfo); errApply != nil {
+		return body, errApply
+	}
+	return doc.Bytes(), nil
+}
+
+// ApplyDoc applies thinking configuration onto doc in place.
+func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) error {
+	if doc == nil {
+		return nil
+	}
 	if thinking.IsUserDefinedModel(modelInfo) {
-		return a.applyCompatible(body, config, modelInfo)
+		return a.applyCompatibleDoc(doc, config, modelInfo)
 	}
 	if modelInfo.Thinking == nil {
-		return body, nil
+		return nil
 	}
-
 	if config.Mode != thinking.ModeBudget && config.Mode != thinking.ModeLevel && config.Mode != thinking.ModeNone && config.Mode != thinking.ModeAuto {
-		return body, nil
+		return nil
 	}
 
-	if len(body) == 0 || !gjson.ValidBytes(body) {
-		body = []byte(`{}`)
+	isClaude := isAntigravityAnthropicModel(modelInfo.ID)
+	if config.Mode == thinking.ModeAuto || config.Mode == thinking.ModeBudget {
+		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 	}
 
-	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
-
-	// ModeAuto: Always use Budget format with thinkingBudget=-1
-	if config.Mode == thinking.ModeAuto {
-		return a.applyBudgetFormat(body, config, modelInfo, isClaude)
+	if len(modelInfo.Thinking.Levels) > 0 {
+		return a.applyLevelFormatDoc(doc, config)
 	}
-	if config.Mode == thinking.ModeBudget {
-		return a.applyBudgetFormat(body, config, modelInfo, isClaude)
-	}
-
-	// For non-auto modes, choose format based on model capabilities
-	support := modelInfo.Thinking
-	if len(support.Levels) > 0 {
-		return a.applyLevelFormat(body, config)
-	}
-	return a.applyBudgetFormat(body, config, modelInfo, isClaude)
+	return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 }
 
-func (a *Applier) applyCompatible(body []byte, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) ([]byte, error) {
+func (a *Applier) applyCompatibleDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) error {
 	if config.Mode != thinking.ModeBudget && config.Mode != thinking.ModeLevel && config.Mode != thinking.ModeNone && config.Mode != thinking.ModeAuto {
-		return body, nil
+		return nil
 	}
-
-	if len(body) == 0 || !gjson.ValidBytes(body) {
-		body = []byte(`{}`)
-	}
-
 	isClaude := false
 	if modelInfo != nil {
-		isClaude = strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+		isClaude = isAntigravityAnthropicModel(modelInfo.ID)
 	}
-
 	if config.Mode == thinking.ModeAuto {
-		return a.applyBudgetFormat(body, config, modelInfo, isClaude)
+		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 	}
-
 	if config.Mode == thinking.ModeLevel || (config.Mode == thinking.ModeNone && config.Level != "") {
-		return a.applyLevelFormat(body, config)
+		return a.applyLevelFormatDoc(doc, config)
 	}
-
-	return a.applyBudgetFormat(body, config, modelInfo, isClaude)
+	return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 }
 
-func (a *Applier) applyLevelFormat(body []byte, config thinking.ThinkingConfig) ([]byte, error) {
-	// Remove conflicting fields to avoid both thinkingLevel and thinkingBudget in output
-	result, _ := sjson.DeleteBytes(body, "request.generationConfig.thinkingConfig.thinkingBudget")
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.thinking_budget")
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.thinking_level")
-	// Normalize includeThoughts field name and retain only documented booleans.
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.includeThoughts")
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.include_thoughts")
+func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingConfig) error {
+	includeThoughts, hasIncludeThoughts := extractAntigravityIncludeThoughtsDoc(doc)
+	includeRawThoughts, hasIncludeRawThoughts := extractAntigravityThinkingBoolFieldDoc(doc, "includeRawThoughts", "include_raw_thoughts")
+	enableThinking, hasEnableThinking := extractAntigravityThinkingBoolFieldDoc(doc, "enableThinking", "enable_thinking")
+	stripAntigravityNonCanonicalThinkingDoc(doc)
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinkingBudget")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_budget")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_level")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.includeThoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_raw_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.enable_thinking")
 
 	if config.Mode == thinking.ModeNone {
-		if config.Budget == 0 && config.Level == "" {
-			// With the amount fully disabled, visibility is irrelevant. Restoring
-			// includeThoughts alone would recreate thinkingConfig and let a
-			// default-on model think again.
-			result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig")
-			return result, nil
+		level := formatAntigravityThinkingLevel(config.Level)
+		if config.Budget == 0 && level == "" {
+			_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig")
+			return nil
 		}
-		if config.Level != "" {
-			result, _ = sjson.SetBytes(result, "request.generationConfig.thinkingConfig.thinkingLevel", string(config.Level))
+		if level != "" {
+			_ = doc.Set("request.generationConfig.thinkingConfig.thinkingLevel", level)
 		}
-		return applyAntigravityIncludeThoughts(result, body), nil
+		if hasIncludeThoughts {
+			_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
+		}
+		if hasIncludeRawThoughts {
+			_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+		}
+		if hasEnableThinking {
+			_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+		}
+		return nil
 	}
 
-	// Only handle ModeLevel - budget conversion should be done by upper layer
 	if config.Mode != thinking.ModeLevel {
-		return body, nil
+		return nil
 	}
 
-	level := string(config.Level)
-	result, _ = sjson.SetBytes(result, "request.generationConfig.thinkingConfig.thinkingLevel", level)
-	return applyAntigravityIncludeThoughts(result, body), nil
+	_ = doc.Set("request.generationConfig.thinkingConfig.thinkingLevel", formatAntigravityThinkingLevel(config.Level))
+	if hasIncludeThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
+	}
+	if hasIncludeRawThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+	}
+	if hasEnableThinking {
+		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+	}
+	return nil
 }
 
-func (a *Applier) applyBudgetFormat(body []byte, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo, isClaude bool) ([]byte, error) {
-	// Remove conflicting fields to avoid both thinkingLevel and thinkingBudget in output
-	result, _ := sjson.DeleteBytes(body, "request.generationConfig.thinkingConfig.thinkingLevel")
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.thinking_level")
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.thinking_budget")
-	// Normalize includeThoughts field name and retain only documented booleans.
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.includeThoughts")
-	result, _ = sjson.DeleteBytes(result, "request.generationConfig.thinkingConfig.include_thoughts")
+func isAntigravityAnthropicModel(modelID string) bool {
+	base := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(modelID)).ModelName))
+	if base == "" {
+		return false
+	}
+	if strings.Contains(base, "claude") ||
+		strings.HasPrefix(base, "anthropic/") ||
+		strings.Contains(base, "/anthropic/") {
+		return true
+	}
+	name := base
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		name = base[idx+1:]
+	}
+	return strings.HasPrefix(name, "fable-") ||
+		strings.HasPrefix(name, "opus-") ||
+		strings.HasPrefix(name, "sonnet-") ||
+		strings.HasPrefix(name, "haiku-")
+}
+
+func formatAntigravityThinkingLevel(level thinking.ThinkingLevel) string {
+	return strings.ToUpper(strings.TrimSpace(string(level)))
+}
+
+func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo, isClaude bool) error {
+	includeThoughts, hasIncludeThoughts := extractAntigravityIncludeThoughtsDoc(doc)
+	includeRawThoughts, hasIncludeRawThoughts := extractAntigravityThinkingBoolFieldDoc(doc, "includeRawThoughts", "include_raw_thoughts")
+	enableThinking, hasEnableThinking := extractAntigravityThinkingBoolFieldDoc(doc, "enableThinking", "enable_thinking")
+	stripAntigravityNonCanonicalThinkingDoc(doc)
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinkingLevel")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_level")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_budget")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.includeThoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_raw_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.enable_thinking")
 
 	budget := config.Budget
-
-	// Apply Claude-specific constraints first to get the final budget value
 	if isClaude && modelInfo != nil {
-		budget, result = a.normalizeClaudeBudget(budget, result, modelInfo)
-		// Check if the thinking amount was removed entirely. Summary visibility is
-		// independent, so retain an explicit includeThoughts control if present.
+		budget = a.normalizeClaudeBudgetDoc(budget, doc, modelInfo)
 		if budget == -2 {
-			return applyAntigravityIncludeThoughts(result, body), nil
+			return nil
 		}
 	}
 
-	result, _ = sjson.SetBytes(result, "request.generationConfig.thinkingConfig.thinkingBudget", budget)
-	return applyAntigravityIncludeThoughts(result, body), nil
+	_ = doc.Set("request.generationConfig.thinkingConfig.thinkingBudget", budget)
+	if hasIncludeThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
+	}
+	if hasIncludeRawThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+	}
+	if hasEnableThinking {
+		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+	}
+	return nil
 }
 
-func applyAntigravityIncludeThoughts(result, original []byte) []byte {
-	for _, path := range []string{
-		"request.generationConfig.thinkingConfig.includeThoughts",
-		"request.generationConfig.thinkingConfig.include_thoughts",
-	} {
-		switch value := gjson.GetBytes(original, path); value.Type {
-		case gjson.True:
-			result, _ = sjson.SetBytes(result, "request.generationConfig.thinkingConfig.includeThoughts", true)
-			return result
-		case gjson.False:
-			result, _ = sjson.SetBytes(result, "request.generationConfig.thinkingConfig.includeThoughts", false)
-			return result
+func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+	const canonical = "request.generationConfig"
+	const alias = "request.generation_config"
+	if current := doc.Get(canonical); current.Exists() && !current.IsObject() {
+		_ = doc.SetRaw(canonical, "{}")
+	}
+	const maxOutputTokens = canonical + ".maxOutputTokens"
+	const snakeMaxOutputTokens = canonical + ".max_output_tokens"
+	if current, alternate := doc.Get(maxOutputTokens), doc.Get(snakeMaxOutputTokens); current.Exists() && alternate.Exists() {
+		if stricterAntigravityMaxTokens(alternate, current) {
+			_ = doc.SetRaw(maxOutputTokens, alternate.Raw)
+		}
+		_ = util.DeleteJSONDocIfExists(doc, snakeMaxOutputTokens)
+	}
+	snake := doc.Get(alias)
+	if !snake.Exists() {
+		return
+	}
+	mergeFailed := false
+	if snake.IsObject() {
+		// Keep non-thinking siblings and prefer the canonical container when
+		// both spellings supply the same proto field.
+		protoKey := func(key string) string {
+			return strings.ReplaceAll(strings.ToLower(key), "_", "")
+		}
+		seen := make(map[string]string)
+		canonicalReady := false
+		if current := doc.Get(canonical); current.IsObject() {
+			canonicalReady = true
+			current.ForEach(func(key, _ ojson.Result) bool {
+				seen[protoKey(key.String())] = key.String()
+				return true
+			})
+		}
+		ensureCanonicalObject := func() bool {
+			if canonicalReady {
+				return true
+			}
+			if errSet := doc.SetRaw(canonical, "{}"); errSet != nil {
+				return false
+			}
+			canonicalReady = true
+			return true
+		}
+		snake.ForEach(func(key, value ojson.Result) bool {
+			normalized := protoKey(key.String())
+			if normalized == "thinkingconfig" {
+				return true
+			}
+			existing, duplicate := seen[normalized]
+			if !duplicate {
+				if !ensureCanonicalObject() {
+					mergeFailed = true
+					return true
+				}
+				if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+					mergeFailed = true
+					return true
+				}
+				seen[normalized] = key.String()
+			} else if normalized == "maxoutputtokens" {
+				path := canonical + "." + ojson.Escape(existing)
+				if stricterAntigravityMaxTokens(value, doc.Get(path)) {
+					if errSet := doc.SetRaw(path, value.Raw); errSet != nil {
+						mergeFailed = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !mergeFailed {
+		_ = util.DeleteJSONDocIfExists(doc, alias)
+	}
+}
+
+// stricterAntigravityMaxTokens prefers the lower positive caller limit.
+func stricterAntigravityMaxTokens(candidate, current ojson.Result) bool {
+	return candidate.Type == ojson.Number && candidate.Int() > 0 &&
+		(current.Type != ojson.Number || current.Int() <= 0 || candidate.Int() < current.Int())
+}
+
+func extractAntigravityIncludeThoughtsDoc(doc *ojson.Doc) (bool, bool) {
+	return extractAntigravityThinkingBoolFieldDoc(doc, "includeThoughts", "include_thoughts")
+}
+
+func extractAntigravityThinkingBoolFieldDoc(doc *ojson.Doc, camelKey, snakeKey string) (bool, bool) {
+	containers := []string{
+		"request.generationConfig.thinkingConfig",
+		"request.generationConfig.thinking_config",
+		"request.generation_config.thinkingConfig",
+		"request.generation_config.thinking_config",
+	}
+	for _, container := range containers {
+		for _, key := range []string{camelKey, snakeKey} {
+			if key == "" {
+				continue
+			}
+			switch value := doc.Get(container + "." + key); value.Type {
+			case ojson.True:
+				return true, true
+			case ojson.False:
+				return false, true
+			}
 		}
 	}
-	return result
+	return false, false
 }
 
-// normalizeClaudeBudget applies Claude-specific constraints to thinking budget.
-//
-// It handles:
-//   - Ensuring thinking budget < max_tokens
-//   - Removing thinkingConfig if budget < minimum allowed
-//
-// Returns the normalized budget and updated payload.
-// Returns budget=-2 as a sentinel indicating thinkingConfig was removed entirely.
-func (a *Applier) normalizeClaudeBudget(budget int, payload []byte, modelInfo *registry.ModelInfo) (int, []byte) {
+func (a *Applier) normalizeClaudeBudgetDoc(budget int, doc *ojson.Doc, modelInfo *registry.ModelInfo) int {
 	if modelInfo == nil {
-		return budget, payload
+		return budget
 	}
 
-	// Get effective max tokens
-	effectiveMax, setDefaultMax := a.effectiveMaxTokens(payload, modelInfo)
+	effectiveMax, setDefaultMax := a.effectiveMaxTokensDoc(doc, modelInfo)
 	if effectiveMax > 0 && budget >= effectiveMax {
 		budget = effectiveMax - 1
 	}
 
-	// Check minimum budget
 	minBudget := 0
 	if modelInfo.Thinking != nil {
 		minBudget = modelInfo.Thinking.Min
 	}
 	if minBudget > 0 && budget >= 0 && budget < minBudget {
-		// Budget is below minimum, remove thinking config entirely
-		payload, _ = sjson.DeleteBytes(payload, "request.generationConfig.thinkingConfig")
-		return -2, payload
+		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig")
+		stripAntigravityNonCanonicalThinkingDoc(doc)
+		return -2
 	}
 
-	// Set default max tokens if needed
 	if setDefaultMax && effectiveMax > 0 {
-		payload, _ = sjson.SetBytes(payload, "request.generationConfig.maxOutputTokens", effectiveMax)
+		_ = doc.Set("request.generationConfig.maxOutputTokens", effectiveMax)
 	}
 
-	return budget, payload
+	return budget
 }
 
-// effectiveMaxTokens returns the max tokens to cap thinking:
-// prefer request-provided maxOutputTokens; otherwise fall back to model default.
-// The boolean indicates whether the value came from the model default (and thus should be written back).
-func (a *Applier) effectiveMaxTokens(payload []byte, modelInfo *registry.ModelInfo) (max int, fromModel bool) {
-	if maxTok := gjson.GetBytes(payload, "request.generationConfig.maxOutputTokens"); maxTok.Exists() && maxTok.Int() > 0 {
-		return int(maxTok.Int()), false
+func (a *Applier) effectiveMaxTokensDoc(doc *ojson.Doc, modelInfo *registry.ModelInfo) (max int, fromModel bool) {
+	callerMax := 0
+	for _, path := range []string{
+		"request.generationConfig.maxOutputTokens",
+		"request.generationConfig.max_output_tokens",
+		"request.generation_config.maxOutputTokens",
+		"request.generation_config.max_output_tokens",
+	} {
+		maxTok := doc.Get(path)
+		if maxTok.Exists() && maxTok.Type == ojson.Number && maxTok.Int() > 0 {
+			val := int(maxTok.Int())
+			if callerMax == 0 || val < callerMax {
+				callerMax = val
+			}
+		}
+	}
+	if callerMax > 0 {
+		if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 && callerMax > modelInfo.MaxCompletionTokens {
+			return modelInfo.MaxCompletionTokens, false
+		}
+		return callerMax, false
 	}
 	if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 {
 		return modelInfo.MaxCompletionTokens, true

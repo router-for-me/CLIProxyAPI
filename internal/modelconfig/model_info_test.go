@@ -3,10 +3,10 @@ package modelconfig
 import (
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
-	"github.com/tidwall/gjson"
 )
 
 func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
@@ -19,6 +19,18 @@ func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
 	}
 	if info.UserDefined {
 		t.Fatal("resolved capability snapshot must not be user-defined")
+	}
+}
+
+func TestResolveModelInfoDecisionsUsesProviderCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{{"copilot", true}, {"openai-compatibility", false}, {"codex", false}} {
+		info := ResolveModelInfo("gpt-6-luna-decisions(high)", tc.provider, nil)
+		if info.SupportsDecisions != tc.want {
+			t.Errorf("%s supports_decisions = %t, want %t", tc.provider, info.SupportsDecisions, tc.want)
+		}
 	}
 }
 
@@ -70,7 +82,7 @@ func TestResolveModelInfoConfiguredThinkingKeepsCatalogDisableType(t *testing.T)
 	if err != nil {
 		t.Fatalf("ApplyThinkingWithModelInfo: %v", err)
 	}
-	if got := gjson.GetBytes(out, "thinking").Raw; got != `{"type":"between_tools"}` {
+	if got := ojson.GetBytesNoCopy(out, "thinking").Raw; got != `{"type":"between_tools"}` {
 		t.Fatalf("thinking = %s, want {\"type\":\"between_tools\"}; body=%s", got, out)
 	}
 

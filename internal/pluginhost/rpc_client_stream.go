@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -13,7 +14,7 @@ func (a *rpcPluginAdapter) ExecuteStream(ctx context.Context, req pluginapi.Exec
 	if a == nil || a.host == nil || a.host.streams == nil {
 		return pluginapi.ExecutorStreamResponse{}, fmt.Errorf("plugin stream bridge is unavailable")
 	}
-	streamID, chunks, cleanupStream := a.host.streams.open(ctx)
+	streamID, chunks, cleanupStream := a.host.streams.openWithMeasurements(ctx, a.id, a.instance, helps.PluginUsageMeasurementCollectorFromContext(ctx))
 	callbackID, closeCallback := a.openHostCallbackContext(ctx)
 	cleanup := combinedCleanup(cleanupStream, closeCallback)
 	rpcReq := rpcExecutorRequest{
@@ -33,12 +34,19 @@ func (a *rpcPluginAdapter) ExecuteStream(ctx context.Context, req pluginapi.Exec
 			out <- chunk
 		}
 		close(out)
-		return pluginapi.ExecutorStreamResponse{Headers: resp.Headers, Chunks: out}, nil
+		return pluginapi.ExecutorStreamResponse{
+			Headers:           resp.Headers,
+			Chunks:            out,
+			Attribution:       resp.Attribution,
+			UsageMeasurements: clonePluginUsageMeasurements(resp.UsageMeasurements),
+		}, nil
 	}
 	// Async streaming plugins can return before they finish emitting chunks, so keep callbacks alive until the stream ends.
 	return pluginapi.ExecutorStreamResponse{
-		Headers: resp.Headers,
-		Chunks:  cleanupWhenStreamDone(ctx, chunks, cleanup),
+		Headers:           resp.Headers,
+		Chunks:            cleanupWhenStreamDone(ctx, chunks, cleanup),
+		Attribution:       resp.Attribution,
+		UsageMeasurements: clonePluginUsageMeasurements(resp.UsageMeasurements),
 	}, nil
 }
 

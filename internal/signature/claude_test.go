@@ -1,11 +1,11 @@
 package signature
 
 import (
-	"encoding/base64"
+	"github.com/MoeForge/moego/base64"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -21,7 +21,7 @@ func TestStripInvalidClaudeThinkingBlocks_RemovesGPTEncryptedContent(t *testing.
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocks(input)
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 1 {
 		t.Fatalf("messages.0.content length = %d, want 1: %s", len(content), string(out))
 	}
@@ -44,7 +44,7 @@ func TestStripInvalidClaudeThinkingBlocksAndEmptyMessages_DropsMessagesLeftEmpty
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocksAndEmptyMessages(input)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	if len(messages) != 1 {
 		t.Fatalf("messages length = %d, want 1: %s", len(messages), string(out))
 	}
@@ -53,6 +53,27 @@ func TestStripInvalidClaudeThinkingBlocksAndEmptyMessages_DropsMessagesLeftEmpty
 	}
 	if strings.Contains(string(out), "gAAAAABopenai-encrypted-content") || strings.Contains(string(out), "codex reasoning") {
 		t.Fatalf("invalid thinking block was preserved: %s", string(out))
+	}
+}
+
+func TestStripInvalidClaudeThinkingBlocksAndEmptyMessages_DropsPreExistingAndNewlyEmptyMessages(t *testing.T) {
+	input := []byte(`{
+		"messages": [
+			{"role":"assistant","content":[]},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"codex reasoning","signature":"gAAAAABopenai-encrypted-content"}
+			]},
+			{"role":"user","content":[{"type":"text","text":"next"}]}
+		]
+	}`)
+
+	out := StripInvalidClaudeThinkingBlocksAndEmptyMessages(input)
+	messages := ojson.GetBytesNoCopy(out, "messages").Array()
+	if len(messages) != 1 {
+		t.Fatalf("messages length = %d, want 1: %s", len(messages), string(out))
+	}
+	if got := messages[0].Get("role").String(); got != "user" {
+		t.Fatalf("remaining role = %q, want user", got)
 	}
 }
 
@@ -65,7 +86,7 @@ func TestStripInvalidClaudeThinkingBlocks_RemovesMalformedEPrefix(t *testing.T) 
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocks(input)
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 1 {
 		t.Fatalf("content length = %d, want 1: %s", len(content), string(out))
 	}
@@ -83,7 +104,7 @@ func TestStripInvalidClaudeThinkingBlocks_Base64OnlyKeepsDecodableEPrefix(t *tes
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocks(input, ClaudeSignatureValidationOptions{Base64Only: true})
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 2 {
 		t.Fatalf("content length = %d, want 2: %s", len(content), string(out))
 	}
@@ -98,7 +119,7 @@ func TestStripInvalidClaudeThinkingBlocks_Base64OnlyRemovesInvalidBase64(t *test
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocks(input, ClaudeSignatureValidationOptions{Base64Only: true})
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 1 {
 		t.Fatalf("content length = %d, want 1: %s", len(content), string(out))
 	}
@@ -119,9 +140,89 @@ func TestStripInvalidClaudeThinkingBlocks_AllowsEmptySignatureEmptyTextPlacehold
 		Base64Only:                       true,
 		AllowEmptySignatureWithEmptyText: true,
 	})
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 2 {
 		t.Fatalf("content length = %d, want 2: %s", len(content), string(out))
+	}
+}
+
+func TestClaudeThinkingBlockText_EmptyTextFallsThroughToThinking(t *testing.T) {
+	cases := []struct {
+		name            string
+		raw             string
+		wantText        string
+		wantPlaceholder bool
+	}{
+		{
+			name:            "empty_text_with_non_empty_thinking",
+			raw:             `{"type":"thinking","text":"","thinking":"step 1","signature":""}`,
+			wantText:        "step 1",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "whitespace_text_with_non_empty_thinking",
+			raw:             `{"type":"thinking","text":"   ","thinking":"step 1","signature":""}`,
+			wantText:        "step 1",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "nested_object_empty_text_falls_through_to_thinking",
+			raw:             `{"type":"thinking","thinking":{"text":"","thinking":"nested step"},"signature":""}`,
+			wantText:        "nested step",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "nested_object_whitespace_text_falls_through_to_thinking",
+			raw:             `{"type":"thinking","text":"","thinking":{"text":"  ","thinking":"nested step"},"signature":""}`,
+			wantText:        "nested step",
+			wantPlaceholder: false,
+		},
+		{
+			name:            "both_empty_remains_placeholder",
+			raw:             `{"type":"thinking","text":"","thinking":"","signature":""}`,
+			wantText:        "",
+			wantPlaceholder: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			part := ojson.Parse(tc.raw)
+			if got := claudeThinkingBlockText(part); got != tc.wantText {
+				t.Fatalf("claudeThinkingBlockText(%s) = %q, want %q", tc.raw, got, tc.wantText)
+			}
+			if got := isEmptyClaudeThinkingPlaceholder(part); got != tc.wantPlaceholder {
+				t.Fatalf("isEmptyClaudeThinkingPlaceholder(%s) = %v, want %v", tc.raw, got, tc.wantPlaceholder)
+			}
+		})
+	}
+}
+
+func TestStripInvalidClaudeThinkingBlocks_EmptyTextWithNonEmptyThinkingIsStripped(t *testing.T) {
+	input := []byte(`{
+		"messages": [{"role":"assistant","content":[
+			{"type":"thinking","text":"","thinking":"step 1","signature":""},
+			{"type":"thinking","thinking":{"text":"   ","thinking":"nested step"},"signature":""},
+			{"type":"text","text":"Answer"}
+		]}]
+	}`)
+
+	out := StripInvalidClaudeThinkingBlocks(input, ClaudeSignatureValidationOptions{
+		Base64Only:                       true,
+		AllowEmptySignatureWithEmptyText: true,
+	})
+	content := ojson.GetBytes(out, "messages.0.content").Array()
+	if len(content) != 1 || content[0].Get("text").String() != "Answer" {
+		t.Fatalf("expected unsigned non-empty thinking blocks to be stripped, got: %s", string(out))
+	}
+
+	sanitized, report := SanitizeClaudeMessagesSignaturesForModel(input, "claude-sonnet-4-6")
+	if report.DroppedBlocks != 2 {
+		t.Fatalf("report.DroppedBlocks = %d, want 2: %+v", report.DroppedBlocks, report)
+	}
+	sanitizedContent := ojson.GetBytes(sanitized, "messages.0.content").Array()
+	if len(sanitizedContent) != 1 || sanitizedContent[0].Get("text").String() != "Answer" {
+		t.Fatalf("expected SanitizeClaudeMessagesSignaturesForModel to drop unsigned non-empty thinking blocks, got: %s", string(sanitized))
 	}
 }
 
@@ -135,7 +236,7 @@ func TestStripInvalidClaudeThinkingBlocks_StrictRemovesMalformedClaudeTree(t *te
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocks(input, ClaudeSignatureValidationOptions{Strict: true})
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 1 {
 		t.Fatalf("content length = %d, want 1: %s", len(content), string(out))
 	}
@@ -155,7 +256,7 @@ func TestStripInvalidClaudeThinkingBlocks_KeepsClaudeSignaturePrefixes(t *testin
 	}`)
 
 	out := StripInvalidClaudeThinkingBlocks(input)
-	content := gjson.GetBytes(out, "messages.0.content").Array()
+	content := ojson.GetBytes(out, "messages.0.content").Array()
 	if len(content) != 2 {
 		t.Fatalf("content length = %d, want 2: %s", len(content), string(out))
 	}
@@ -485,7 +586,7 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_ClaudeCAIS(t *testing.T) {
 	if reportSame.Preserved != 1 || reportSame.DroppedBlocks != 0 {
 		t.Fatalf("unexpected report for same model: %+v", reportSame)
 	}
-	if got := gjson.GetBytes(outputSame, "messages.0.content.0.signature").String(); got != observedFable5Sample {
+	if got := ojson.GetBytes(outputSame, "messages.0.content.0.signature").String(); got != observedFable5Sample {
 		t.Fatalf("signature = %q, want preserved %q", got, observedFable5Sample)
 	}
 
@@ -494,7 +595,7 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_ClaudeCAIS(t *testing.T) {
 	if reportTool.Preserved != 1 {
 		t.Fatalf("unexpected report for tool input: %+v", reportTool)
 	}
-	partsTool := gjson.GetBytes(outputTool, "messages.0.content").Array()
+	partsTool := ojson.GetBytes(outputTool, "messages.0.content").Array()
 	if len(partsTool) != 3 {
 		t.Fatalf("content len = %d, want 3", len(partsTool))
 	}
@@ -510,7 +611,7 @@ func TestSanitizeClaudeMessagesForClaudeUpstream_ClaudeCAIS(t *testing.T) {
 	if reportDiff.Preserved != 1 || reportDiff.DroppedBlocks != 0 {
 		t.Fatalf("unexpected report for cross model: %+v", reportDiff)
 	}
-	partsDiff := gjson.GetBytes(outputDiff, "messages.0.content").Array()
+	partsDiff := ojson.GetBytes(outputDiff, "messages.0.content").Array()
 	if len(partsDiff) != 2 {
 		t.Fatalf("content len = %d, want 2: %s", len(partsDiff), outputDiff)
 	}
@@ -594,7 +695,7 @@ func TestClaudeCAISSignature_ToleratesUpstreamFieldDrift(t *testing.T) {
 			if report.Preserved != 1 || report.DroppedBlocks != 0 {
 				t.Fatalf("report = %+v, want preserved thinking block", report)
 			}
-			if got := gjson.GetBytes(output, "messages.0.content.0.signature").String(); got != sig {
+			if got := ojson.GetBytes(output, "messages.0.content.0.signature").String(); got != sig {
 				t.Fatalf("signature = %q, want preserved %q", got, sig)
 			}
 		})
@@ -700,7 +801,7 @@ func TestClaudeCAISSignature_DoesNotShadowClassicClaudeSignature(t *testing.T) {
 	if report.Preserved != 1 || report.DroppedBlocks != 0 {
 		t.Fatalf("report = %+v, want preserved classic thinking block", report)
 	}
-	if got := gjson.GetBytes(output, "messages.0.content.0.signature").String(); got != classic {
+	if got := ojson.GetBytes(output, "messages.0.content.0.signature").String(); got != classic {
 		t.Fatalf("signature = %q, want provider-native E-form %q", got, classic)
 	}
 }
@@ -718,7 +819,7 @@ func TestClaudeCAISSignature_CachePrefixSurvivesClaudeUpstreamSanitize(t *testin
 			if report.Preserved != 1 || report.DroppedBlocks != 0 {
 				t.Fatalf("report = %+v, want preserved thinking block", report)
 			}
-			if got := gjson.GetBytes(output, "messages.0.content.0.signature").String(); got != observedFable5Sample {
+			if got := ojson.GetBytes(output, "messages.0.content.0.signature").String(); got != observedFable5Sample {
 				t.Fatalf("signature = %q, want unprefixed %q", got, observedFable5Sample)
 			}
 		})

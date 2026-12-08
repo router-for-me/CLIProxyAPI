@@ -2,10 +2,10 @@ package config
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	"gopkg.in/yaml.v3"
 )
 
@@ -128,6 +128,15 @@ func parseDisableImageGenerationJSON(data []byte) (DisableImageGenerationMode, e
 		return DisableImageGenerationOff, fmt.Errorf("invalid disable-image-generation value")
 	}
 	return parseDisableImageGenerationString(s)
+}
+
+// ParseDisableImageGenerationMode parses a non-empty disable-image-generation mode string.
+func ParseDisableImageGenerationMode(s string) (DisableImageGenerationMode, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return DisableImageGenerationOff, fmt.Errorf("empty disable-image-generation value")
+	}
+	return parseDisableImageGenerationString(trimmed)
 }
 
 func parseDisableImageGenerationString(s string) (DisableImageGenerationMode, error) {

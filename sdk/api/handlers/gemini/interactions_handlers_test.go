@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -20,7 +22,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
-	"github.com/tidwall/gjson"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestParseInteractionsRequestTarget(t *testing.T) {
@@ -67,7 +69,7 @@ func TestPrepareInteractionsExecutionTargetNormalizesModelResourceName(t *testin
 	if model != "gemini-3.5-flash" {
 		t.Fatalf("model = %q, want gemini-3.5-flash", model)
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "gemini-3.5-flash" {
+	if got := ojson.GetBytesNoCopy(body, "model").String(); got != "gemini-3.5-flash" {
 		t.Fatalf("body model = %q, want gemini-3.5-flash. Body: %s", got, string(body))
 	}
 }
@@ -81,7 +83,7 @@ func TestPrepareInteractionsExecutionTargetPreservesBareModel(t *testing.T) {
 	if model != "gemini-3.5-flash" {
 		t.Fatalf("model = %q, want gemini-3.5-flash", model)
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "gemini-3.5-flash" {
+	if got := ojson.GetBytesNoCopy(body, "model").String(); got != "gemini-3.5-flash" {
 		t.Fatalf("body model = %q, want gemini-3.5-flash. Body: %s", got, string(body))
 	}
 }
@@ -101,7 +103,7 @@ func TestBuildInteractionsExecutionRequestUsesAgentAuthSelectionModel(t *testing
 	if req.Model != "agents/test-agent" {
 		t.Fatalf("Model = %q, want agents/test-agent", req.Model)
 	}
-	if got := gjson.GetBytes(req.Body, "agent").String(); got != "agents/test-agent" {
+	if got := ojson.GetBytesNoCopy(req.Body, "agent").String(); got != "agents/test-agent" {
 		t.Fatalf("body agent = %q, want agents/test-agent", got)
 	}
 }
@@ -224,10 +226,10 @@ func TestInteractionsAgentUsesNativeInteractionsEndpoint(t *testing.T) {
 	if gotPath != "/v1beta/interactions" {
 		t.Fatalf("path = %q, want /v1beta/interactions", gotPath)
 	}
-	if got := gjson.GetBytes(upstreamBody, "agent").String(); got != "agents/test-agent" {
+	if got := ojson.GetBytesNoCopy(upstreamBody, "agent").String(); got != "agents/test-agent" {
 		t.Fatalf("upstream agent = %q, want agents/test-agent. Body: %s", got, string(upstreamBody))
 	}
-	if got := gjson.GetBytes(rec.Body.Bytes(), "id").String(); got != "interaction_1" {
+	if got := ojson.GetBytesNoCopy(rec.Body.Bytes(), "id").String(); got != "interaction_1" {
 		t.Fatalf("response id = %q, want interaction_1. Body: %s", got, rec.Body.String())
 	}
 }
@@ -285,19 +287,19 @@ func TestInteractionsAntigravityModelUsesTranslatorBridge(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
 	}
-	if gjson.GetBytes(upstreamBody, "input").Exists() {
+	if ojson.GetBytesNoCopy(upstreamBody, "input").Exists() {
 		t.Fatalf("upstream body still contains raw interactions input: %s", string(upstreamBody))
 	}
-	if got := gjson.GetBytes(upstreamBody, "request.contents.0.parts.0.text").String(); got != "hi" {
+	if got := ojson.GetBytesNoCopy(upstreamBody, "request.contents.0.parts.0.text").String(); got != "hi" {
 		t.Fatalf("upstream request text = %q, want hi. Body: %s", got, string(upstreamBody))
 	}
-	if got := gjson.GetBytes(upstreamBody, "request.generationConfig.topP").Float(); got != 0.8 {
+	if got := ojson.GetBytesNoCopy(upstreamBody, "request.generationConfig.topP").Float(); got != 0.8 {
 		t.Fatalf("upstream topP = %v, want 0.8. Body: %s", got, string(upstreamBody))
 	}
-	if got := gjson.GetBytes(rec.Body.Bytes(), "steps.0.content.0.text").String(); got != "translated-ok" {
+	if got := ojson.GetBytesNoCopy(rec.Body.Bytes(), "steps.0.content.0.text").String(); got != "translated-ok" {
 		t.Fatalf("response text = %q, want translated-ok. Body: %s", got, rec.Body.String())
 	}
-	if gjson.GetBytes(rec.Body.Bytes(), "response").Exists() {
+	if ojson.GetBytesNoCopy(rec.Body.Bytes(), "response").Exists() {
 		t.Fatalf("response still contains raw antigravity response wrapper: %s", rec.Body.String())
 	}
 }
@@ -353,10 +355,10 @@ func TestInteractionsVertexModelUsesNativeInteractionsEndpoint(t *testing.T) {
 	if !strings.HasSuffix(gotPath, "interactions") {
 		t.Fatalf("upstream path = %q, want path ending with interactions", gotPath)
 	}
-	if got := gjson.GetBytes(upstreamBody, "input").String(); got != "hi vertex" {
+	if got := ojson.GetBytesNoCopy(upstreamBody, "input").String(); got != "hi vertex" {
 		t.Fatalf("upstream input = %q, want hi vertex. Body: %s", got, string(upstreamBody))
 	}
-	if got := gjson.GetBytes(rec.Body.Bytes(), "steps.0.content.0.text").String(); got != "vertex-ok" {
+	if got := ojson.GetBytesNoCopy(rec.Body.Bytes(), "steps.0.content.0.text").String(); got != "vertex-ok" {
 		t.Fatalf("response text = %q, want vertex-ok. Body: %s", got, rec.Body.String())
 	}
 }
@@ -429,10 +431,326 @@ func TestInteractionsStreamSendKeepAliveBeforeFTWritesSSEErrorOnFailure(t *testi
 		t.Fatalf("status = %d, want 200 after keepalive commits SSE; body=%q", recorder.Code, recorder.Body.String())
 	}
 	body := recorder.Body.String()
-	if !strings.Contains(body, ": keep-alive\n\n") {
-		t.Fatalf("missing keep-alive comment: %q", body)
+	if strings.Contains(body, ": keep-alive") {
+		t.Fatalf("unexpected SSE keep-alive comment: %q", body)
+	}
+	if !strings.HasPrefix(body, "\n\n") {
+		t.Fatalf("missing empty SSE keep-alive frame: %q", body)
 	}
 	if !strings.Contains(body, "event: error\ndata: ") || !strings.Contains(body, "interactions upstream failed after keepalive") {
 		t.Fatalf("missing Interactions SSE JSON error event after keepalive: %q", body)
+	}
+}
+
+type interactionsDropFirstChunkInterceptor struct {
+	onDrop func()
+}
+
+func (h *interactionsDropFirstChunkInterceptor) InterceptRequestBeforeAuth(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{}
+}
+
+func (h *interactionsDropFirstChunkInterceptor) InterceptRequestAfterAuth(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{}
+}
+
+func (h *interactionsDropFirstChunkInterceptor) InterceptResponse(context.Context, pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
+	return pluginapi.ResponseInterceptResponse{}
+}
+
+func (h *interactionsDropFirstChunkInterceptor) InterceptStreamChunk(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+	if req.ChunkIndex == 0 {
+		if h.onDrop != nil {
+			h.onDrop()
+		}
+		return pluginapi.StreamChunkInterceptResponse{DropChunk: true}
+	}
+	return pluginapi.StreamChunkInterceptResponse{}
+}
+
+func TestInteractionsStreamCanceledBeforeFirstByteReturns499(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	droppedFirst := make(chan struct{})
+	producerExited := make(chan struct{})
+	exec := &interactionsLeakTestExecutor{
+		id: "interactions-cancel-before-first-byte-executor",
+		streamFunc: func(ctx context.Context) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"interaction.ignored"}`)}
+			go func() {
+				defer close(producerExited)
+				defer close(chunks)
+				<-ctx.Done()
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(exec)
+	model := "interactions-cancel-before-first-byte-model"
+	auth := &coreauth.Auth{ID: "interactions-cancel-before-first-byte-auth", Provider: exec.Identifier(), Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("manager.Register(): %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	base.SetPluginHost(&interactionsDropFirstChunkInterceptor{
+		onDrop: func() {
+			close(droppedFirst)
+		},
+	})
+	h := NewGeminiAPIHandler(base)
+	router := gin.New()
+	router.POST("/v1beta/interactions", h.Interactions)
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"`+model+`","input":"hi","stream":true}`)).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	go func() {
+		<-droppedFirst
+		reqCancel()
+	}()
+
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != clienterror.StatusClientClosedRequest {
+		t.Fatalf("status = %d, want %d; content-type=%q body=%q", rec.Code, clienterror.StatusClientClosedRequest, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	if strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected SSE Content-Type on canceled startup: %q", rec.Header().Get("Content-Type"))
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-producerExited:
+	case <-timer.C:
+		t.Fatal("stream producer goroutine did not exit after client cancellation")
+	}
+}
+
+func TestInteractionsStreamSendKeepAliveBeforeFTCanceledAfterCommitDoesNotWriteErrorEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tickChan := make(chan time.Time)
+	restore := handlers.SetStreamingKeepAliveTickerFactoryForTest(func(time.Duration) (<-chan time.Time, func()) {
+		return tickChan, func() {}
+	})
+	defer restore()
+
+	droppedFirst := make(chan struct{})
+	producerExited := make(chan struct{})
+	exec := &interactionsLeakTestExecutor{
+		id: "interactions-keepalive-cancel-executor",
+		streamFunc: func(ctx context.Context) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"interaction.ignored"}`)}
+			go func() {
+				defer close(producerExited)
+				defer close(chunks)
+				<-ctx.Done()
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(exec)
+	model := "interactions-keepalive-cancel-model"
+	auth := &coreauth.Auth{ID: "interactions-keepalive-cancel-auth", Provider: exec.Identifier(), Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("manager.Register(): %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{
+			KeepAliveSeconds:      10,
+			SendKeepAliveBeforeFT: true,
+		},
+	}, manager)
+	base.SetPluginHost(&interactionsDropFirstChunkInterceptor{
+		onDrop: func() {
+			close(droppedFirst)
+		},
+	})
+	h := NewGeminiAPIHandler(base)
+	router := gin.New()
+	router.POST("/v1beta/interactions", h.Interactions)
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"`+model+`","input":"hi","stream":true}`)).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	go func() {
+		<-droppedFirst
+		tickChan <- time.Unix(1, 0)
+		tickChan <- time.Unix(2, 0)
+		reqCancel()
+	}()
+
+	router.ServeHTTP(rec, req)
+
+	if strings.Contains(rec.Body.String(), "event: error") {
+		t.Fatalf("unexpected SSE error event written on client cancellation after keepalive: %q", rec.Body.String())
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-producerExited:
+	case <-timer.C:
+		t.Fatal("stream producer goroutine did not exit after client cancellation")
+	}
+}
+
+type interactionsStatusError struct {
+	status int
+	msg    string
+}
+
+func (e interactionsStatusError) Error() string   { return e.msg }
+func (e interactionsStatusError) StatusCode() int { return e.status }
+
+func TestInteractionsStreamSendKeepAliveBeforeFTCanceledBeforeFirstTickReturns499(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Ticker channel never fires so committed remains false when the client cancels.
+	tickChan := make(chan time.Time)
+	restore := handlers.SetStreamingKeepAliveTickerFactoryForTest(func(time.Duration) (<-chan time.Time, func()) {
+		return tickChan, func() {}
+	})
+	defer restore()
+
+	droppedFirst := make(chan struct{})
+	producerExited := make(chan struct{})
+	exec := &interactionsLeakTestExecutor{
+		id: "interactions-keepalive-pretick-cancel-executor",
+		streamFunc: func(ctx context.Context) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"interaction.ignored"}`)}
+			go func() {
+				defer close(producerExited)
+				defer close(chunks)
+				<-ctx.Done()
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(exec)
+	model := "interactions-keepalive-pretick-cancel-model"
+	auth := &coreauth.Auth{ID: "interactions-keepalive-pretick-cancel-auth", Provider: exec.Identifier(), Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("manager.Register(): %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{
+			KeepAliveSeconds:      10,
+			SendKeepAliveBeforeFT: true,
+		},
+	}, manager)
+	base.SetPluginHost(&interactionsDropFirstChunkInterceptor{
+		onDrop: func() {
+			close(droppedFirst)
+		},
+	})
+	h := NewGeminiAPIHandler(base)
+	router := gin.New()
+	router.POST("/v1beta/interactions", h.Interactions)
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"`+model+`","input":"hi","stream":true}`)).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	go func() {
+		<-droppedFirst
+		reqCancel()
+	}()
+
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != clienterror.StatusClientClosedRequest {
+		t.Fatalf("status = %d, want %d; content-type=%q body=%q", rec.Code, clienterror.StatusClientClosedRequest, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	if strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected SSE Content-Type on pre-tick cancellation: %q", rec.Header().Get("Content-Type"))
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-producerExited:
+	case <-timer.C:
+		t.Fatal("stream producer goroutine did not exit after client cancellation")
+	}
+}
+
+func TestInteractionsStreamSendKeepAliveBeforeFTUpstream499StillWritesSSEErrorWhenClientOnline(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tickChan := make(chan time.Time)
+	restore := handlers.SetStreamingKeepAliveTickerFactoryForTest(func(time.Duration) (<-chan time.Time, func()) {
+		return tickChan, func() {}
+	})
+	defer restore()
+
+	chunks := make(chan coreexecutor.StreamChunk, 1)
+	exec := &preFTKeepAliveGeminiExecutor{chunks: chunks}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(exec)
+	model := "pre-ft-keepalive-interactions-upstream-499-model"
+	auth := &coreauth.Auth{ID: "pre-ft-keepalive-interactions-upstream-499-auth", Provider: exec.Identifier(), Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	go func() {
+		tickChan <- time.Unix(1, 0)
+		tickChan <- time.Unix(2, 0)
+		chunks <- coreexecutor.StreamChunk{Err: interactionsStatusError{status: clienterror.StatusClientClosedRequest, msg: "upstream returned 499"}}
+		close(chunks)
+	}()
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{
+			KeepAliveSeconds:      10,
+			SendKeepAliveBeforeFT: true,
+		},
+	}, manager)
+	h := NewGeminiAPIHandler(base)
+	router := gin.New()
+	router.POST("/v1beta/interactions", h.Interactions)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"`+model+`","input":"hi","stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after keepalive commits SSE; body=%q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "event: error\ndata: ") || !strings.Contains(rec.Body.String(), "upstream returned 499") {
+		t.Fatalf("missing SSE error event for upstream 499 while client is online: %q", rec.Body.String())
 	}
 }

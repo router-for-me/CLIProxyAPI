@@ -6,6 +6,24 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+func TestVertexDefaultLocation(t *testing.T) {
+	if got := VertexOpenAPILocation(nil, ""); got != "global" {
+		t.Fatalf("default location = %q, want global", got)
+	}
+	for _, location := range []string{"", "   ", "global"} {
+		if got := VertexOpenAPIHostBaseURL(location); got != "https://aiplatform.googleapis.com" {
+			t.Errorf("host for %q = %q", location, got)
+		}
+		if got := VertexServiceAccountOpenAPIBaseURL("", "v1", "project", location); got != "https://aiplatform.googleapis.com/v1/projects/project/locations/global/endpoints/openapi" {
+			t.Errorf("base URL for %q = %q", location, got)
+		}
+	}
+	auth := &cliproxyauth.Auth{Metadata: map[string]any{"location": "us-central1"}}
+	if got := VertexOpenAPILocation(auth, ""); got != "us-central1" {
+		t.Fatalf("explicit location = %q", got)
+	}
+}
+
 func TestIsVertexOpenAPIModel(t *testing.T) {
 	tests := []struct {
 		model string
@@ -103,6 +121,18 @@ func TestVertexOpenAPIBaseURLBuilders(t *testing.T) {
 	}
 	if got := VertexAPIKeyOpenAPIBaseURL("https://example.com/api", "v1", "", ""); got != "https://example.com/api/v1/endpoints/openapi" {
 		t.Fatalf("VertexAPIKeyOpenAPIBaseURL(relay URL) = %q", got)
+	}
+	if got := VertexAPIKeyOpenAPIBaseURL("http://vertex1", "v1", "", ""); got != "http://vertex1/v1/endpoints/openapi" {
+		t.Fatalf("VertexAPIKeyOpenAPIBaseURL(bare version-like host) = %q", got)
+	}
+	if got := VertexAPIKeyOpenAPIBaseURL("http://v1-gateway", "v1", "", ""); got != "http://v1-gateway/v1/endpoints/openapi" {
+		t.Fatalf("VertexAPIKeyOpenAPIBaseURL(bare hyphenated version-like host) = %q", got)
+	}
+	if got := VertexAPIKeyOpenAPIBaseURL("http://vertex1:8080/v1", "v1", "", ""); got != "http://vertex1:8080/v1/endpoints/openapi" {
+		t.Fatalf("VertexAPIKeyOpenAPIBaseURL(host with port and /v1) = %q", got)
+	}
+	if got := VertexServiceAccountOpenAPIBaseURL("http://vertex1", "v1", "my-proj", "global"); got != "http://vertex1/v1/projects/my-proj/locations/global/endpoints/openapi" {
+		t.Fatalf("VertexServiceAccountOpenAPIBaseURL(bare version-like host) = %q", got)
 	}
 	if !IsGoogleVertexHost("") || !IsGoogleVertexHost("https://aiplatform.googleapis.com/v1") || !IsGoogleVertexHost("https://us-central1-aiplatform.googleapis.com") || !IsGoogleVertexHost("https://aiplatform.us.rep.googleapis.com") || !IsGoogleVertexHost("https://aiplatform.eu.rep.googleapis.com/v1") || !IsGoogleVertexHost("aiplatform.us.rep.googleapis.com/v1") {
 		t.Fatal("expected Google Vertex hosts to be detected")

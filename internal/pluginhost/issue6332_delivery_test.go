@@ -2,7 +2,8 @@ package pluginhost
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -22,8 +25,6 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 type issue6332NestedLifecycle struct {
@@ -41,6 +42,8 @@ func (h *issue6332NestedLifecycle) CompleteRequest(_ context.Context, c pluginap
 func TestIssue6332PluginNestedDelivery(t *testing.T) {
 	for _, mode := range []string{"complete", "cancel_partial", "cancel_complete"} {
 		t.Run(mode, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 			cancelStream := mode != "complete"
 			const model = "gemini-3.7-flash"
 			signature := strings.Repeat("s", 128)
@@ -127,7 +130,7 @@ func TestIssue6332PluginNestedDelivery(t *testing.T) {
 				}
 				var callID string
 				for _, line := range strings.Split(output, "\n") {
-					event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+					event := ojson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 					for _, item := range event.Get("response.output").Array() {
 						if item.Get("type").String() == "function_call" {
 							callID = item.Get("call_id").String()
@@ -138,8 +141,10 @@ func TestIssue6332PluginNestedDelivery(t *testing.T) {
 					result <- fmt.Errorf("missing function call: %s", output)
 					return
 				}
-				second, _ := sjson.Set(first, "input.-1", map[string]any{"type": "function_call", "call_id": callID, "name": "lookup", "arguments": `{"key":"value"}`})
-				second, _ = sjson.Set(second, "input.-1", map[string]any{"type": "function_call_output", "call_id": callID, "output": "found"})
+				doc := ojson.NewDocString(first)
+				_ = doc.Set("input.-1", map[string]any{"type": "function_call", "call_id": callID, "name": "lookup", "arguments": `{"key":"value"}`})
+				_ = doc.Set("input.-1", map[string]any{"type": "function_call_output", "call_id": callID, "output": "found"})
+				second := doc.String()
 				_, errCall = call(second)
 				result <- errCall
 			}()
@@ -184,7 +189,11 @@ func TestIssue6332PluginNestedDelivery(t *testing.T) {
 			} else {
 				readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancelRead()
-				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, "responses:"+t.Name())
+				grantSum := sha256.Sum256([]byte("\x00token"))
+				sigScope := "id:" + auth.ID + "\x00grant:" + hex.EncodeToString(grantSum[:8]) + "\x00project"
+				scopeSum := sha256.Sum256([]byte(sigScope))
+				replayKey := "auth:" + hex.EncodeToString(scopeSum[:]) + ":responses:" + t.Name()
+				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, replayKey)
 				if errGet != nil || (len(items) > 0) != (mode == "cancel_complete") {
 					t.Errorf("replay must follow upstream completeness, not delivery: %v, %v", items, errGet)
 				}

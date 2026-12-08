@@ -2,11 +2,12 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -1254,5 +1255,436 @@ func TestDevinRefresh_RestoredKeepsUnrelatedModelCooldown(t *testing.T) {
 	}
 	if blocked, _, _ := isAuthBlockedForModel(stored, sibling, time.Now()); blocked {
 		t.Fatal("propagated sibling block must be released after quota restoration")
+	}
+}
+
+func TestDevinModelLevelCooling_HotReloadRescopesExistingCredentialQuota(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m := NewManager(nil, nil, nil)
+	metered := "devin-metered-hotreload-8682"
+	freeModel := "devin-free-hotreload-8682"
+	shadowSibling := "devin-shadow-hotreload-8682"
+	auth := &Auth{ID: "devin-hotreload-8682", Provider: "devin", Status: StatusActive}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{
+		{ID: metered},
+		{ID: freeModel},
+		{ID: shadowSibling},
+	})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Pre-seed an independent transient cooldown on shadowSibling before credential_quota wraps it.
+	shortDelay := 5 * time.Minute
+	m.MarkResult(context.Background(), Result{
+		AuthID:     auth.ID,
+		Provider:   "devin",
+		Model:      shadowSibling,
+		Success:    false,
+		Error:      &Error{Code: "rate_limit", Message: "We are experiencing high demand.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter: &shortDelay,
+	})
+
+	// Trigger credential-wide weekly quota exhaustion on metered model while model-level-cooling is false.
+	weeklyDelay := 72 * time.Hour
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           metered,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: true,
+	})
+
+	now := time.Now()
+	before, _ := m.GetByID(auth.ID)
+	if blocked, _, _ := isAuthBlockedForModel(before, freeModel, now); !blocked {
+		t.Fatal("expected freeModel to be blocked by credential_quota before enabling model-level-cooling")
+	}
+
+	// Hot-reload devin.model-level-cooling = true.
+	m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+
+	after, _ := m.GetByID(auth.ID)
+	if after.Quota.Reason == "credential_quota" {
+		t.Fatalf("auth.Quota.Reason = %q, want credential_quota released on hot-reload", after.Quota.Reason)
+	}
+	if blocked, _, _ := isAuthBlockedForModel(after, freeModel, time.Now()); blocked {
+		t.Fatal("freeModel must be immediately unblocked after enabling devin.model-level-cooling")
+	}
+	if blocked, _, next := isAuthBlockedForModel(after, metered, time.Now()); !blocked || time.Until(next) < 70*time.Hour {
+		t.Fatalf("metered model must stay cooled down until weekly reset, got blocked=%v next=%v", blocked, next)
+	}
+	if blocked, _, next := isAuthBlockedForModel(after, shadowSibling, time.Now()); !blocked || time.Until(next) > 10*time.Minute {
+		t.Fatalf("shadowSibling must reinstate its independent 5m shadow cooldown, got blocked=%v next=%v", blocked, next)
+	}
+	listed := map[string]bool{}
+	for _, item := range registry.GetGlobalRegistry().GetAvailableModels("openai") {
+		id, _ := item["id"].(string)
+		listed[id] = true
+	}
+	if !listed[freeModel] {
+		t.Fatalf("freeModel %q must be un-suspended in global registry after hot-reload rescope", freeModel)
+	}
+}
+
+func TestDevinModelLevelCooling_RestoreCooldownStatesRescopesPersistedCredentialQuota(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	store := &recordingCooldownStateStore{}
+	metered := "swe-2"
+	freeModel := "swe-2-1"
+	authID := "devin-restore-8682"
+
+	// First manager persists credential_quota while model-level-cooling is false.
+	m1 := NewManager(nil, nil, nil)
+	m1.SetCooldownStateStore(store)
+	auth1 := &Auth{ID: authID, Provider: "devin", Status: StatusActive}
+	registry.GetGlobalRegistry().RegisterClient(authID, "devin", []*registry.ModelInfo{{ID: metered}, {ID: freeModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	if _, err := m1.Register(context.Background(), auth1); err != nil {
+		t.Fatalf("register m1: %v", err)
+	}
+	weeklyDelay := 72 * time.Hour
+	m1.MarkResult(context.Background(), Result{
+		AuthID:          authID,
+		Provider:        "devin",
+		Model:           metered,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: true,
+	})
+	saved := store.savedRecords()
+	if len(saved) == 0 {
+		t.Fatal("expected persisted cooldown records")
+	}
+
+	// Second manager starts with devin.model-level-cooling = true and restores saved cooldowns.
+	restoreStore := &recordingCooldownStateStore{load: saved}
+	m2 := NewManager(nil, nil, nil)
+	m2.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+	m2.SetCooldownStateStore(restoreStore)
+	auth2 := &Auth{ID: authID, Provider: "devin", Status: StatusActive}
+	if _, err := m2.Register(context.Background(), auth2); err != nil {
+		t.Fatalf("register m2: %v", err)
+	}
+	if err := m2.RestoreCooldownStates(context.Background()); err != nil {
+		t.Fatalf("RestoreCooldownStates: %v", err)
+	}
+
+	stored, _ := m2.GetByID(authID)
+	if stored.Quota.Reason == "credential_quota" {
+		t.Fatalf("restored auth.Quota.Reason = %q, want credential_quota rescoped", stored.Quota.Reason)
+	}
+	if blocked, _, _ := isAuthBlockedForModel(stored, freeModel, time.Now()); blocked {
+		t.Fatal("freeModel must be unblocked after RestoreCooldownStates with devin.model-level-cooling=true")
+	}
+	if blocked, _, next := isAuthBlockedForModel(stored, metered, time.Now()); !blocked || time.Until(next) < 70*time.Hour {
+		t.Fatalf("metered model must stay cooled down until weekly reset after restore, got blocked=%v next=%v", blocked, next)
+	}
+	for _, rec := range restoreStore.savedRecords() {
+		if rec.Model == "" && rec.Quota.Reason == "credential_quota" {
+			t.Fatalf("persisted records must not keep auth-level credential_quota after rescope: %+v", rec)
+		}
+	}
+}
+
+func TestDevinModelLevelCooling_ModelScopedQuotaRevalidatesAndRestoresEarly(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+	metered := "swe-2"
+	freeModel := "swe-2-1"
+	unrelated := "kimi-k2-7"
+	auth := &Auth{ID: "devin-model-revalidate-8682", Provider: "devin", Status: StatusActive}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{
+		{ID: metered},
+		{ID: freeModel},
+		{ID: unrelated},
+	})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	weeklyDelay := 72 * time.Hour
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           metered,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: false,
+	})
+	unrelatedDelay := 10 * time.Minute
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           unrelated,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: "We are experiencing high demand.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &unrelatedDelay,
+		CredentialScope: false,
+	})
+
+	base, _ := m.GetByID(auth.ID)
+	if blocked, _, _ := isAuthBlockedForModel(base, freeModel, time.Now()); blocked {
+		t.Fatal("freeModel must remain selectable under model-level Devin quota exhaustion")
+	}
+	if _, due := devinQuotaRevalidateAt(base, time.Now()); !due {
+		t.Fatal("devinQuotaRevalidateAt must schedule revalidation for active model-scoped Devin quota exhaustion")
+	}
+
+	updated := devinRefreshedObservation(base, "80%", "55%", time.Time{}, time.Time{})
+	if _, err := m.UpdateRefreshedAuth(context.Background(), base, updated); err != nil {
+		t.Fatalf("UpdateRefreshedAuth: %v", err)
+	}
+
+	stored, _ := m.GetByID(auth.ID)
+	if blocked, _, _ := isAuthBlockedForModel(stored, metered, time.Now()); blocked {
+		t.Fatal("model-scoped Devin quota exhaustion must release early after confirmed quota restoration")
+	}
+	if blocked, _, _ := isAuthBlockedForModel(stored, unrelated, time.Now()); !blocked {
+		t.Fatal("unrelated transient model cooldown must survive Devin quota restoration")
+	}
+}
+
+func TestDevinModelLevelCooling_InFlightStaleCredentialScopedResultDemotedAfterHotReload(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m := NewManager(nil, nil, nil)
+	metered := "swe-2"
+	freeModel := "swe-2-1"
+	auth := &Auth{ID: "devin-inflight-reload-8682", Provider: "devin", Status: StatusActive}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{{ID: metered}, {ID: freeModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Stream starts under default model-level-cooling=false, then operator hot-reloads
+	// devin.model-level-cooling=true before the in-flight stream finishes with a
+	// credential-scoped weekly quota error.
+	m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+
+	weeklyDelay := 72 * time.Hour
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           metered,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: true,
+	})
+
+	stored, _ := m.GetByID(auth.ID)
+	if stored.Quota.Reason == "credential_quota" {
+		t.Fatalf("in-flight result after hot-reload must not re-arm credential_quota, got %+v", stored.Quota)
+	}
+	if blocked, _, _ := isAuthBlockedForModel(stored, freeModel, time.Now()); blocked {
+		t.Fatal("freeModel must stay selectable when an in-flight stale credential-scoped quota error lands after hot-reload")
+	}
+	if blocked, _, next := isAuthBlockedForModel(stored, metered, time.Now()); !blocked || time.Until(next) < 70*time.Hour {
+		t.Fatalf("metered model must still cool down until weekly reset, got blocked=%v next=%v", blocked, next)
+	}
+}
+
+func TestDevinModelLevelCooling_HotReloadPreservesAllReportingMeteredModels(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m := NewManager(nil, nil, nil)
+	meteredA := "swe-2"
+	meteredB := "claude-opus-5-5"
+	freeModel := "swe-2-1"
+	auth := &Auth{ID: "devin-two-metered-reload-8682", Provider: "devin", Status: StatusActive}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{
+		{ID: meteredA},
+		{ID: meteredB},
+		{ID: freeModel},
+	})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	weeklyDelay := 72 * time.Hour
+	quotaMsg := "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted."
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           meteredA,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: quotaMsg, HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: true,
+	})
+	// Second metered model also reports weekly quota exhaustion (rewriting meteredA's reason to credential_quota).
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           meteredB,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: quotaMsg, HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: true,
+	})
+
+	m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+
+	after, _ := m.GetByID(auth.ID)
+	if after.Quota.Reason == "credential_quota" {
+		t.Fatalf("auth.Quota.Reason = %q, want credential_quota released", after.Quota.Reason)
+	}
+	if blocked, _, _ := isAuthBlockedForModel(after, freeModel, time.Now()); blocked {
+		t.Fatal("freeModel must be unblocked after enabling model-level-cooling")
+	}
+	for _, model := range []string{meteredA, meteredB} {
+		if blocked, _, next := isAuthBlockedForModel(after, model, time.Now()); !blocked || time.Until(next) < 70*time.Hour {
+			t.Fatalf("reporting metered model %q must stay cooled down until weekly reset, got blocked=%v next=%v", model, blocked, next)
+		}
+		if state := after.ModelStates[model]; state == nil || state.Quota.Reason != "quota" {
+			t.Fatalf("reporting metered model %q Quota.Reason = %v, want quota", model, state)
+		}
+	}
+}
+
+func TestDevinModelLevelCooling_EarlyRestorationPreservesIndependentShadowOnSameModel(t *testing.T) {
+	for _, viaHotReload := range []bool{false, true} {
+		name := "direct_model_scoped"
+		if viaHotReload {
+			name = "rescoped_from_credential_quota"
+		}
+		t.Run(name, func(t *testing.T) {
+			withQuotaCooldownEnabled(t)
+			m := NewManager(nil, nil, nil)
+			if !viaHotReload {
+				m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+			}
+			metered := "swe-2"
+			freeModel := "swe-2-1"
+			auth := &Auth{ID: "devin-shadow-same-model-" + name + "-8682", Provider: "devin", Status: StatusActive}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{{ID: metered}, {ID: freeModel}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			if _, err := m.Register(context.Background(), auth); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+
+			// 1. Model first receives an independent 10m rate limit.
+			indepDelay := 10 * time.Minute
+			m.MarkResult(context.Background(), Result{
+				AuthID:     auth.ID,
+				Provider:   "devin",
+				Model:      metered,
+				Success:    false,
+				Error:      &Error{Code: "rate_limit", Message: "We are experiencing high demand.", HTTPStatus: http.StatusTooManyRequests},
+				RetryAfter: &indepDelay,
+			})
+
+			// 2. An in-flight request on the same model reports weekly quota exhaustion.
+			weeklyDelay := 72 * time.Hour
+			m.MarkResult(context.Background(), Result{
+				AuthID:          auth.ID,
+				Provider:        "devin",
+				Model:           metered,
+				Success:         false,
+				Error:           &Error{Code: "rate_limit", Message: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted.", HTTPStatus: http.StatusTooManyRequests},
+				RetryAfter:      &weeklyDelay,
+				CredentialScope: viaHotReload,
+			})
+
+			if viaHotReload {
+				m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+			}
+
+			// 3. Quota refresh confirms daily & weekly quota are restored.
+			base, _ := m.GetByID(auth.ID)
+			updated := devinRefreshedObservation(base, "80%", "55%", time.Time{}, time.Time{})
+			if _, err := m.UpdateRefreshedAuth(context.Background(), base, updated); err != nil {
+				t.Fatalf("UpdateRefreshedAuth: %v", err)
+			}
+
+			stored, _ := m.GetByID(auth.ID)
+			blocked, _, next := isAuthBlockedForModel(stored, metered, time.Now())
+			if !blocked || time.Until(next) < 8*time.Minute || time.Until(next) > 12*time.Minute {
+				t.Fatalf("independent 10m cooldown on same model must be reinstated after quota restoration, got blocked=%v next=%v", blocked, next)
+			}
+		})
+	}
+}
+
+func TestDevinModelLevelCooling_FreeModelSuccessDoesNotBlockRestorationAndClearsAuthQuotaStage(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{Devin: internalconfig.DevinConfig{ModelLevelCooling: true}})
+	metered := "swe-2"
+	freeModel := "swe-2-1"
+	auth := &Auth{ID: "devin-free-success-restore-8682", Provider: "devin", Status: StatusActive}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "devin", []*registry.ModelInfo{{ID: metered}, {ID: freeModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	weeklyDelay := 72 * time.Hour
+	m.MarkResult(context.Background(), Result{
+		AuthID:          auth.ID,
+		Provider:        "devin",
+		Model:           metered,
+		Success:         false,
+		Error:           &Error{Code: "rate_limit", Message: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted.", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter:      &weeklyDelay,
+		CredentialScope: false,
+	})
+
+	// Anchor timestamps strictly in the past (metered failure < observedAt < free-model success <= now)
+	// without wall-clock sleeps.
+	anchor := time.Now()
+	meteredFailedAt := anchor.Add(-10 * time.Second)
+	observedAt := anchor.Add(-5 * time.Second)
+	freeSuccessAt := anchor.Add(-1 * time.Second)
+
+	m.mu.Lock()
+	if storedAuth := m.auths[auth.ID]; storedAuth != nil {
+		storedAuth.UpdatedAt = meteredFailedAt
+		storedAuth.ModelStates[metered].UpdatedAt = meteredFailedAt
+	}
+	m.mu.Unlock()
+
+	// Capture refresh observation after metered failed.
+	base, _ := m.GetByID(auth.ID)
+	updated := devinRefreshedObservation(base, "80%", "55%", time.Time{}, time.Time{})
+	updated.Quota.ObservedAt = observedAt
+
+	// Before the refresh commits, a free-model request succeeds and advances auth.UpdatedAt
+	// strictly past observedAt.
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: "devin",
+		Model:    freeModel,
+		Success:  true,
+	})
+	m.mu.Lock()
+	if storedAuth := m.auths[auth.ID]; storedAuth != nil {
+		storedAuth.UpdatedAt = freeSuccessAt
+		storedAuth.ModelStates[metered].UpdatedAt = meteredFailedAt
+	}
+	m.mu.Unlock()
+
+	if _, err := m.UpdateRefreshedAuth(context.Background(), base, updated); err != nil {
+		t.Fatalf("UpdateRefreshedAuth: %v", err)
+	}
+
+	now := time.Now()
+	stored, _ := m.GetByID(auth.ID)
+	if blocked, _, _ := isAuthBlockedForModel(stored, metered, now); blocked {
+		t.Fatal("metered model must still restore early even when a free-model request updated auth.UpdatedAt after ObservedAt")
+	}
+	if stored.Quota.Exceeded || !stored.Quota.NextRecoverAt.IsZero() {
+		t.Fatalf("top-level auth.Quota must be cleared after last quota-blocked model restores, got %+v", stored.Quota)
+	}
+	if stage := stored.RecoveryStageAt(now); stage == RecoveryStageQuotaBlocked {
+		t.Fatalf("RecoveryStageAt() = %q, want non-quota_blocked after last model restores", stage)
 	}
 }

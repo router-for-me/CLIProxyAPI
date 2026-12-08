@@ -115,3 +115,65 @@ func TestExecuteStreamQuotaFailurePreservesCooldownAndScope(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteStreamCanceledRecordsCredentialScopedQuotaWithoutRetryAfter(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(1, 0, 0)
+	const model = "gpt-5.4"
+	const highID = "stream-cancel-sharing-high"
+	const lowID = "stream-cancel-sharing-low"
+	for _, candidate := range []*Auth{
+		{ID: highID, Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "4"}},
+		{ID: lowID, Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "3"}},
+	} {
+		registry.GetGlobalRegistry().RegisterClient(candidate.ID, "codex", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(candidate.ID) })
+		if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+
+	quotaErr := streamQuotaError{
+		customStatusError: customStatusError{
+			code: http.StatusTooManyRequests,
+			msg:  `{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
+		},
+		credentialScoped: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.RegisterExecutor(&customStreamMockExecutor{
+		identifier: "codex",
+		streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			chunks := make(chan cliproxyexecutor.StreamChunk, 2)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.created"}` + "\n\n")}
+			chunks <- cliproxyexecutor.StreamChunk{Err: quotaErr}
+			close(chunks)
+			// Cancel the request context right as the stream hands off buffered
+			// chunks (simulating a downstream disconnect racing with error delivery).
+			cancel()
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+
+	result, errStream := manager.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if errStream != nil && result == nil {
+		// If ExecuteStream itself observed cancellation after recording, proceed to inspect cooldown.
+	} else if result != nil {
+		for range result.Chunks {
+		}
+	}
+
+	high, _ := manager.GetByID(highID)
+	if !high.Quota.Exceeded || high.Quota.Reason != "credential_quota" {
+		t.Fatalf("expected credential_quota cooldown after canceled stream without RetryAfter, got %+v", high.Quota)
+	}
+	selected, _, _, errSelect := manager.pickNextMixed(context.Background(), []string{"codex"}, model, cliproxyexecutor.Options{}, nil)
+	if errSelect != nil {
+		t.Fatalf("pickNextMixed error = %v", errSelect)
+	}
+	if selected.ID != lowID {
+		t.Fatalf("selected = %s, want %s after cooling exhausted credential", selected.ID, lowID)
+	}
+}

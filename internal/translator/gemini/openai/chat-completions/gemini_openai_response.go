@@ -14,11 +14,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
+	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	geminicommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // convertGeminiResponseToOpenAIChatParams holds parameters for response conversion.
@@ -34,10 +35,89 @@ type convertGeminiResponseToOpenAIChatParams struct {
 	PendingUsageMetadata     []byte
 	SanitizedNameMap         map[string]string
 	SanitizedNameMapResolved bool
+	ActiveToolCall           map[int]*translatorcommon.VertexStreamingToolCall
+	HasIncompleteToolCall    map[int]bool
+	LastToolCallIndex        map[int]int
 }
 
 // functionCallIDCounter provides a process-wide unique counter for function call identifiers.
 var functionCallIDCounter uint64
+
+func geminiOpenAIToolThoughtSignature(raw string) string {
+	signature := strings.TrimSpace(raw)
+	if sigcompat.IsGeminiThoughtSignatureBypass(sigcompat.SignaturePayloadWithoutProviderPrefix(signature)) {
+		return ""
+	}
+	return signature
+}
+
+// geminiOpenAISanitizedToolNameMap builds the sanitized-name -> original-name map
+// matching the effective function tool declarations emitted by ConvertOpenAIRequestToGemini
+// (including tool_choice.allowed_tools filtering and collision exclusion), while also
+// accepting legacy top-level tool declarations without a type field.
+func geminiOpenAISanitizedToolNameMap(rawJSON []byte) map[string]string {
+	if len(rawJSON) == 0 || !ojson.ValidBytes(rawJSON) {
+		return nil
+	}
+	tools := ojson.GetBytesNoCopy(rawJSON, "tools")
+	if !tools.IsArray() {
+		return nil
+	}
+
+	allowedToolNames, isAllowedTools, _ := parseGeminiOpenAIAllowedTools(rawJSON)
+	sanitizedToOriginal := make(map[string]string)
+	collided := make(map[string]bool)
+
+	recordName := func(originalName string) {
+		if originalName == "" {
+			return
+		}
+		if isAllowedTools {
+			if _, ok := allowedToolNames[originalName]; !ok {
+				return
+			}
+		}
+		sanitizedName := util.SanitizeFunctionName(originalName)
+		if sanitizedName == "" {
+			return
+		}
+		if existing, exists := sanitizedToOriginal[sanitizedName]; exists {
+			if existing != originalName {
+				collided[sanitizedName] = true
+			}
+			return
+		}
+		sanitizedToOriginal[strings.Clone(sanitizedName)] = strings.Clone(originalName)
+	}
+
+	tools.ForEach(func(_, t ojson.Result) bool {
+		toolType := t.Get("type").String()
+		if toolType == "function" {
+			if fn := t.Get("function"); fn.Exists() && fn.IsObject() {
+				recordName(fn.Get("name").String())
+			}
+			return true
+		}
+		if toolType == "" {
+			if name := strings.TrimSpace(t.Get("name").String()); name != "" {
+				recordName(name)
+			}
+		}
+		return true
+	})
+
+	var out map[string]string
+	for sanitizedName, originalName := range sanitizedToOriginal {
+		if collided[sanitizedName] || sanitizedName == originalName {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[sanitizedName] = originalName
+	}
+	return out
+}
 
 // ConvertGeminiResponseToOpenAI translates a single chunk of a streaming response from the
 // Gemini API format to the OpenAI Chat Completions streaming format.
@@ -62,7 +142,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 			SawToolCall:              make(map[int]bool),
 			SawFinishReason:          make(map[int]bool),
 			UpstreamFinishReason:     make(map[int]string),
-			SanitizedNameMap:         util.SanitizedToolNameMap(originalRequestRawJSON),
+			SanitizedNameMap:         geminiOpenAISanitizedToolNameMap(originalRequestRawJSON),
 			SanitizedNameMapResolved: true,
 		}
 	}
@@ -81,9 +161,18 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	if p.UpstreamFinishReason == nil {
 		p.UpstreamFinishReason = make(map[int]string)
 	}
+	if p.ActiveToolCall == nil {
+		p.ActiveToolCall = make(map[int]*translatorcommon.VertexStreamingToolCall)
+	}
+	if p.HasIncompleteToolCall == nil {
+		p.HasIncompleteToolCall = make(map[int]bool)
+	}
+	if p.LastToolCallIndex == nil {
+		p.LastToolCallIndex = make(map[int]int)
+	}
 	if !p.SanitizedNameMapResolved {
 		if p.SanitizedNameMap == nil {
-			p.SanitizedNameMap = util.SanitizedToolNameMap(originalRequestRawJSON)
+			p.SanitizedNameMap = geminiOpenAISanitizedToolNameMap(originalRequestRawJSON)
 		}
 		p.SanitizedNameMapResolved = true
 	}
@@ -95,7 +184,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
 		var indices []int
 		for idx, reason := range p.UpstreamFinishReason {
-			if reason != "" && !p.SawFinishReason[idx] {
+			if reason != "" && !p.SawFinishReason[idx] && p.ActiveToolCall[idx] == nil && !p.HasIncompleteToolCall[idx] {
 				indices = append(indices, idx)
 			}
 		}
@@ -107,96 +196,128 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 		for _, idx := range indices {
 			p.SawFinishReason[idx] = true
 			finishReason, nativeFinishReason := resolveGeminiOpenAIFinishReason(p.UpstreamFinishReason[idx], p.SawToolCall[idx])
-			template := []byte(`{"id":"","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}]}`)
-			template, _ = sjson.SetBytes(template, "created", p.UnixTimestamp)
-			if p.ModelVersion != "" {
-				template, _ = sjson.SetBytes(template, "model", p.ModelVersion)
-			}
-			if p.ResponseID != "" {
-				template, _ = sjson.SetBytes(template, "id", p.ResponseID)
-			}
+			var pendingUsage ojson.Result
 			if len(p.PendingUsageMetadata) > 0 {
-				template = applyGeminiOpenAIUsageMetadata(template, gjson.ParseBytes(p.PendingUsageMetadata))
+				pendingUsage = util.ParseGJSONBytesNoCopy(p.PendingUsageMetadata)
 			}
-			template, _ = sjson.SetBytes(template, "choices.0.index", idx)
-			template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-			template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
-			doneChunks = append(doneChunks, template)
+			terminalDoc := buildGeminiOpenAITerminalChunkDoc(p, idx, finishReason, nativeFinishReason, pendingUsage)
+			doneChunks = append(doneChunks, terminalDoc.Bytes())
 		}
 		return doneChunks
 	}
 
 	// Initialize the OpenAI SSE base template.
 	// We use a base template and clone it for each candidate to support multiple candidates.
-	baseTemplate := []byte(`{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}]}`)
+	baseDoc := ojson.NewDocString(`{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}]}`)
 
 	// Extract and set the model version.
-	if modelVersionResult := gjson.GetBytes(rawJSON, "modelVersion"); modelVersionResult.Exists() {
-		p.ModelVersion = modelVersionResult.String()
-		baseTemplate, _ = sjson.SetBytes(baseTemplate, "model", p.ModelVersion)
+	if modelVersionResult := ojson.GetBytesNoCopy(rawJSON, "modelVersion"); modelVersionResult.Exists() {
+		p.ModelVersion = strings.Clone(modelVersionResult.String())
+		_ = baseDoc.Set("model", p.ModelVersion)
 	} else if p.ModelVersion != "" {
-		baseTemplate, _ = sjson.SetBytes(baseTemplate, "model", p.ModelVersion)
+		_ = baseDoc.Set("model", p.ModelVersion)
 	}
 
 	// Extract and set the creation timestamp.
-	if createTimeResult := gjson.GetBytes(rawJSON, "createTime"); createTimeResult.Exists() {
+	if createTimeResult := ojson.GetBytesNoCopy(rawJSON, "createTime"); createTimeResult.Exists() {
 		t, err := time.Parse(time.RFC3339Nano, createTimeResult.String())
 		if err == nil {
 			p.UnixTimestamp = t.Unix()
 		}
-		baseTemplate, _ = sjson.SetBytes(baseTemplate, "created", p.UnixTimestamp)
+		_ = baseDoc.Set("created", p.UnixTimestamp)
 	} else {
-		baseTemplate, _ = sjson.SetBytes(baseTemplate, "created", p.UnixTimestamp)
+		_ = baseDoc.Set("created", p.UnixTimestamp)
 	}
 
 	// Extract and set the response ID.
-	if responseIDResult := gjson.GetBytes(rawJSON, "responseId"); responseIDResult.Exists() {
-		p.ResponseID = responseIDResult.String()
-		baseTemplate, _ = sjson.SetBytes(baseTemplate, "id", p.ResponseID)
+	if responseIDResult := ojson.GetBytesNoCopy(rawJSON, "responseId"); responseIDResult.Exists() {
+		p.ResponseID = strings.Clone(responseIDResult.String())
+		_ = baseDoc.Set("id", p.ResponseID)
 	} else if p.ResponseID != "" {
-		baseTemplate, _ = sjson.SetBytes(baseTemplate, "id", p.ResponseID)
+		_ = baseDoc.Set("id", p.ResponseID)
 	}
 
-	// Extract and set usage metadata (token counts).
-	// Usage is applied to the base template so it appears in the chunks.
-	if usageResult := gjson.GetBytes(rawJSON, "usageMetadata"); usageResult.Exists() {
-		baseTemplate = applyGeminiOpenAIUsageMetadata(baseTemplate, usageResult)
+	// Extract usage metadata (token counts). Apply it per emitted chunk below so
+	// split terminal frames attach usage only to the final chunk.
+	usageResult := ojson.GetBytesNoCopy(rawJSON, "usageMetadata")
+	usageExists := usageResult.Exists()
+	if usageExists {
 		p.PendingUsageMetadata = nil
-	} else if pendingUsage := gjson.GetBytes(rawJSON, "cpaUsageMetadata"); pendingUsage.Exists() {
+	} else if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "cpaUsageMetadata"); pendingUsage.Exists() {
 		p.PendingUsageMetadata = append(p.PendingUsageMetadata[:0], pendingUsage.Raw...)
 	}
 
+	baseTemplate := baseDoc.Bytes()
+
 	var responseStrings [][]byte
-	candidates := gjson.GetBytes(rawJSON, "candidates")
+	candidates := ojson.GetBytesNoCopy(rawJSON, "candidates")
 
 	// Iterate over all candidates to support candidate_count > 1.
 	if candidates.IsArray() {
-		candidates.ForEach(func(_, candidate gjson.Result) bool {
-			// Clone the template for the current candidate.
-			template := append([]byte(nil), baseTemplate...)
+		candidates.ForEach(func(_, candidate ojson.Result) bool {
+			// Create a Doc from baseTemplate for the current candidate.
+			templateDoc := ojson.NewDoc(baseTemplate)
 
 			// Set the specific index for this candidate.
 			candidateIndex := int(candidate.Get("index").Int())
-			template, _ = sjson.SetBytes(template, "choices.0.index", candidateIndex)
+			_ = templateDoc.Set("choices.0.index", candidateIndex)
 
-			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-				p.UpstreamFinishReason[candidateIndex] = strings.ToUpper(finishReasonResult.String())
+			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Type == ojson.String {
+				if reason := strings.TrimSpace(finishReasonResult.String()); reason != "" {
+					p.UpstreamFinishReason[candidateIndex] = strings.Clone(strings.ToUpper(reason))
+				}
 			}
 
 			partsResult := candidate.Get("content.parts")
 			assistantRoleSet := false
+			sawNoopFunctionCall := false
+			toolCallsInitialized := false
+			imagesCount := 0
+			hasNonEmptyDelta := false
 			setAssistantRole := func() {
 				if assistantRoleSet {
 					return
 				}
-				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
+				_ = templateDoc.Set("choices.0.delta.role", "assistant")
 				assistantRoleSet = true
+			}
+			ensureToolCallsArray := func() {
+				if !toolCallsInitialized {
+					_ = templateDoc.SetRaw("choices.0.delta.tool_calls", `[]`)
+					toolCallsInitialized = true
+				}
+			}
+
+			appendToolSignature := func(signature string) {
+				index, exists := p.LastToolCallIndex[candidateIndex]
+				if signature == "" || !exists {
+					return
+				}
+				ensureToolCallsArray()
+				fcDoc := ojson.NewDocString(`{"index":0}`)
+				_ = fcDoc.Set("index", index)
+				_ = fcDoc.Set("extra_content.google.thought_signature", signature)
+				setAssistantRole()
+				_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls.-1", fcDoc.Bytes())
 			}
 
 			if partsResult.IsArray() {
 				partResults := partsResult.Array()
+				var textContent strings.Builder
+				var reasoningContent strings.Builder
+				hasTextContent := false
+				hasReasoningContent := false
 				for i := 0; i < len(partResults); i++ {
 					partResult := partResults[i]
+					if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall", "inlineData", "inline_data", "audioTranscription", "audio_transcription") {
+						delete(p.LastToolCallIndex, candidateIndex)
+						if p.ActiveToolCall[candidateIndex] != nil {
+							p.HasIncompleteToolCall[candidateIndex] = true
+							p.ActiveToolCall[candidateIndex] = nil
+						}
+						sawNoopFunctionCall = true
+						continue
+					}
 					partTextResult := partResult.Get("text")
 					functionCallResult := partResult.Get("functionCall")
 					inlineDataResult := partResult.Get("inlineData")
@@ -211,57 +332,173 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 					// Speech-to-text models (gemini-3.5-transcribe) deliver the
 					// transcript in an audioTranscription part instead of text.
 					audioTranscriptionResult := partResult.Get("audioTranscription")
+					if !audioTranscriptionResult.Exists() {
+						audioTranscriptionResult = partResult.Get("audio_transcription")
+					}
 					if audioTranscriptionResult.Exists() && !partTextResult.Exists() {
 						partTextResult = audioTranscriptionResult.Get("text")
 					}
 
 					hasThoughtSignature := thoughtSignatureResult.Exists() && thoughtSignatureResult.String() != ""
-					hasContentPayload := partTextResult.Exists() || functionCallResult.Exists() || inlineDataResult.Exists()
+					hasTextPayload := partTextResult.Exists() && partTextResult.String() != ""
+					hasContentPayload := hasTextPayload || functionCallResult.Exists() || inlineDataResult.Exists()
 
-					// Skip pure thoughtSignature parts but keep any actual payload in the same part.
+					thoughtSignature := geminiOpenAIToolThoughtSignature(thoughtSignatureResult.String())
+					// A late signature is still a tool delta even without argument bytes.
 					if hasThoughtSignature && !hasContentPayload {
+						appendToolSignature(thoughtSignature)
+						if p.ActiveToolCall[candidateIndex] != nil {
+							sawNoopFunctionCall = true
+						}
 						continue
 					}
 
 					if partTextResult.Exists() {
 						text := partTextResult.String()
+						if text != "" {
+							delete(p.LastToolCallIndex, candidateIndex)
+						}
+						if p.ActiveToolCall[candidateIndex] != nil {
+							if text == "" {
+								sawNoopFunctionCall = true
+								continue
+							}
+							p.HasIncompleteToolCall[candidateIndex] = true
+							p.ActiveToolCall[candidateIndex] = nil
+						}
 						setAssistantRole()
 						// Handle text content, distinguishing between regular content and reasoning/thoughts.
 						if partResult.Get("thought").Bool() {
-							template, _ = sjson.SetBytes(template, "choices.0.delta.reasoning_content", text)
+							hasReasoningContent = true
+							reasoningContent.WriteString(text)
 						} else {
-							template, _ = sjson.SetBytes(template, "choices.0.delta.content", text)
+							hasTextContent = true
+							textContent.WriteString(text)
 						}
 					} else if functionCallResult.Exists() {
 						// Handle function call content.
-						p.SawToolCall[candidateIndex] = true
-						toolCallsResult := gjson.GetBytes(template, "choices.0.delta.tool_calls")
+						if active := p.ActiveToolCall[candidateIndex]; active != nil && active.CanContinueWith(functionCallResult) {
+							p.SawToolCall[candidateIndex] = true
+							delta, done := active.Assembler.PushFunctionCall(functionCallResult)
+							if active.Assembler.Err() != nil {
+								p.HasIncompleteToolCall[candidateIndex] = true
+								p.ActiveToolCall[candidateIndex] = nil
+								sawNoopFunctionCall = true
+								continue
+							}
+							if done {
+								p.ActiveToolCall[candidateIndex] = nil
+							}
+							if delta != "" || thoughtSignature != "" {
+								ensureToolCallsArray()
+								fcDoc := ojson.NewDocString(`{"index":0}`)
+								_ = fcDoc.Set("index", active.Index)
+								if delta != "" {
+									_ = translatorcommon.SetStringWithoutHTMLEscapeDoc(fcDoc, "function.arguments", delta)
+								}
+								if thoughtSignature != "" {
+									_ = fcDoc.Set("extra_content.google.thought_signature", thoughtSignature)
+								}
+								setAssistantRole()
+								_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls.-1", fcDoc.Bytes())
+							} else {
+								sawNoopFunctionCall = true
+							}
+						} else if translatorcommon.IsVertexStreamingFunctionCall(functionCallResult) {
+							if p.ActiveToolCall[candidateIndex] != nil {
+								p.HasIncompleteToolCall[candidateIndex] = true
+								p.ActiveToolCall[candidateIndex] = nil
+							}
+							rawName := strings.Clone(strings.TrimSpace(functionCallResult.Get("name").String()))
+							if rawName == "" {
+								p.HasIncompleteToolCall[candidateIndex] = true
+								sawNoopFunctionCall = true
+								continue
+							}
+							fcName := strings.Clone(util.RestoreSanitizedToolName(p.SanitizedNameMap, rawName))
+							upstreamID := strings.Clone(strings.TrimSpace(functionCallResult.Get("id").String()))
+							fcID := upstreamID
+							if fcID == "" {
+								fcID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1))
+							}
+							functionCallIndex := p.FunctionIndex[candidateIndex]
+							active := translatorcommon.NewVertexStreamingToolCall(rawName, fcName, upstreamID, fcID, functionCallIndex)
+							delta, done := active.Assembler.PushFunctionCall(functionCallResult)
+							if active.Assembler.Err() != nil {
+								p.HasIncompleteToolCall[candidateIndex] = true
+								sawNoopFunctionCall = true
+								continue
+							}
+							p.SawToolCall[candidateIndex] = true
+							p.FunctionIndex[candidateIndex]++
+							p.LastToolCallIndex[candidateIndex] = functionCallIndex
+							if !done {
+								p.ActiveToolCall[candidateIndex] = active
+							}
 
-						// Retrieve the function index for this specific candidate.
-						functionCallIndex := p.FunctionIndex[candidateIndex]
-						p.FunctionIndex[candidateIndex]++
+							ensureToolCallsArray()
 
-						if !toolCallsResult.Exists() || !toolCallsResult.IsArray() {
-							template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
-						}
+							fcDoc := ojson.NewDocString(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}}`)
+							_ = fcDoc.Set("id", fcID)
+							_ = fcDoc.Set("index", functionCallIndex)
+							_ = fcDoc.Set("function.name", fcName)
+							_ = translatorcommon.SetStringWithoutHTMLEscapeDoc(fcDoc, "function.arguments", delta)
+							if thoughtSignature != "" {
+								_ = fcDoc.Set("extra_content.google.thought_signature", thoughtSignature)
+							}
+							setAssistantRole()
+							_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls.-1", fcDoc.Bytes())
+						} else {
+							if p.ActiveToolCall[candidateIndex] != nil {
+								p.HasIncompleteToolCall[candidateIndex] = true
+								p.ActiveToolCall[candidateIndex] = nil
+							}
+							rawName := strings.TrimSpace(functionCallResult.Get("name").String())
+							if rawName == "" && !functionCallResult.Get("args").IsObject() {
+								appendToolSignature(thoughtSignature)
+								sawNoopFunctionCall = true
+								continue
+							}
+							p.SawToolCall[candidateIndex] = true
 
-						functionCallTemplate := []byte(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}}`)
-						fcName := util.RestoreSanitizedToolName(p.SanitizedNameMap, functionCallResult.Get("name").String())
-						fcID := strings.TrimSpace(functionCallResult.Get("id").String())
-						if fcID == "" {
-							fcID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1))
+							// Retrieve the function index for this specific candidate.
+							functionCallIndex := p.FunctionIndex[candidateIndex]
+							p.FunctionIndex[candidateIndex]++
+							p.LastToolCallIndex[candidateIndex] = functionCallIndex
+
+							ensureToolCallsArray()
+
+							fcDoc := ojson.NewDocString(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":"{}"}}`)
+							fcName := util.RestoreSanitizedToolName(p.SanitizedNameMap, rawName)
+							fcID := strings.TrimSpace(functionCallResult.Get("id").String())
+							if fcID == "" {
+								fcID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1))
+							}
+							_ = fcDoc.Set("id", fcID)
+							_ = fcDoc.Set("index", functionCallIndex)
+							_ = fcDoc.Set("function.name", fcName)
+							if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.IsObject() {
+								_ = fcDoc.Set("function.arguments", fcArgsResult.Raw)
+							}
+							if thoughtSignature != "" {
+								_ = fcDoc.Set("extra_content.google.thought_signature", thoughtSignature)
+							}
+							setAssistantRole()
+							_ = templateDoc.SetRawBytes("choices.0.delta.tool_calls.-1", fcDoc.Bytes())
 						}
-						functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", fcID)
-						functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
-						functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", fcName)
-						if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-							functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.arguments", fcArgsResult.Raw)
-						}
-						setAssistantRole()
-						template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallTemplate)
 					} else if inlineDataResult.Exists() {
+						delete(p.LastToolCallIndex, candidateIndex)
+						if p.ActiveToolCall[candidateIndex] != nil {
+							p.HasIncompleteToolCall[candidateIndex] = true
+							p.ActiveToolCall[candidateIndex] = nil
+						}
+						if partResult.Get("thought").Bool() {
+							sawNoopFunctionCall = true
+							continue
+						}
 						data := inlineDataResult.Get("data").String()
 						if data == "" {
+							sawNoopFunctionCall = true
 							continue
 						}
 						mimeType := inlineDataResult.Get("mimeType").String()
@@ -272,50 +509,95 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 							mimeType = "image/png"
 						}
 						imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
-						imagesResult := gjson.GetBytes(template, "choices.0.delta.images")
-						if !imagesResult.Exists() || !imagesResult.IsArray() {
-							template, _ = sjson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
+						if imagesCount == 0 {
+							_ = templateDoc.SetRaw("choices.0.delta.images", `[]`)
 						}
-						imageIndex := len(gjson.GetBytes(template, "choices.0.delta.images").Array())
-						imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-						imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-						imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
+						imageIndex := imagesCount
+						imagesCount++
+						imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
+						_ = imageDoc.Set("index", imageIndex)
+						_ = imageDoc.Set("image_url.url", imageURL)
 						setAssistantRole()
-						template, _ = sjson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
+						_ = templateDoc.SetRawBytes("choices.0.delta.images.-1", imageDoc.Bytes())
 					}
 				}
+				if hasTextContent {
+					_ = templateDoc.Set("choices.0.delta.content", textContent.String())
+				}
+				if hasReasoningContent {
+					_ = templateDoc.Set("choices.0.delta.reasoning_content", reasoningContent.String())
+				}
+				hasNonEmptyDelta = textContent.Len() > 0 || reasoningContent.Len() > 0 || toolCallsInitialized || imagesCount > 0
 			}
 
 			upstreamFinishReason := p.UpstreamFinishReason[candidateIndex]
 			sawToolCall := p.SawToolCall[candidateIndex]
-			usageExists := gjson.GetBytes(rawJSON, "usageMetadata").Exists()
-			isFinalChunk := upstreamFinishReason != "" && usageExists
+			isFinalChunk := !p.SawFinishReason[candidateIndex] && upstreamFinishReason != "" && usageExists && p.ActiveToolCall[candidateIndex] == nil && !p.HasIncompleteToolCall[candidateIndex]
 
 			if isFinalChunk {
 				p.SawFinishReason[candidateIndex] = true
 				finishReason, nativeFinishReason := resolveGeminiOpenAIFinishReason(upstreamFinishReason, sawToolCall)
-				template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-				template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
+				terminalDoc := buildGeminiOpenAITerminalChunkDoc(p, candidateIndex, finishReason, nativeFinishReason, usageResult)
+				if hasNonEmptyDelta {
+					// Strict Chat Completions parsers reject chunks that combine a delta payload
+					// with a non-null finish_reason, so emit the payload chunk first and finish
+					// the choice in a dedicated terminal chunk.
+					responseStrings = append(responseStrings, templateDoc.Bytes())
+				}
+				responseStrings = append(responseStrings, terminalDoc.Bytes())
+				return true
 			}
 
-			responseStrings = append(responseStrings, template)
+			if p.SawFinishReason[candidateIndex] && !hasNonEmptyDelta {
+				return true
+			}
+
+			if sawNoopFunctionCall && !assistantRoleSet && !usageExists {
+				return true
+			}
+
+			if usageExists {
+				applyGeminiOpenAIUsageMetadataDoc(templateDoc, usageResult)
+			}
+
+			responseStrings = append(responseStrings, templateDoc.Bytes())
 			return true // continue loop
 		})
 	} else {
 		// If there are no candidates (e.g., a pure usageMetadata chunk), return the usage chunk if present.
-		if gjson.GetBytes(rawJSON, "usageMetadata").Exists() && len(responseStrings) == 0 {
-			chunk := append([]byte(nil), baseTemplate...)
-			if upstreamFinishReason := p.UpstreamFinishReason[0]; upstreamFinishReason != "" && !p.SawFinishReason[0] {
+		if usageExists && len(responseStrings) == 0 {
+			if upstreamFinishReason := p.UpstreamFinishReason[0]; upstreamFinishReason != "" && !p.SawFinishReason[0] && p.ActiveToolCall[0] == nil && !p.HasIncompleteToolCall[0] {
 				p.SawFinishReason[0] = true
 				finishReason, nativeFinishReason := resolveGeminiOpenAIFinishReason(upstreamFinishReason, p.SawToolCall[0])
-				chunk, _ = sjson.SetBytes(chunk, "choices.0.finish_reason", finishReason)
-				chunk, _ = sjson.SetBytes(chunk, "choices.0.native_finish_reason", nativeFinishReason)
+				terminalDoc := buildGeminiOpenAITerminalChunkDoc(p, 0, finishReason, nativeFinishReason, usageResult)
+				responseStrings = append(responseStrings, terminalDoc.Bytes())
+			} else if !p.SawFinishReason[0] {
+				chunkDoc := ojson.NewDoc(baseTemplate)
+				applyGeminiOpenAIUsageMetadataDoc(chunkDoc, usageResult)
+				responseStrings = append(responseStrings, chunkDoc.Bytes())
 			}
-			responseStrings = append(responseStrings, chunk)
 		}
 	}
 
 	return responseStrings
+}
+
+func buildGeminiOpenAITerminalChunkDoc(p *convertGeminiResponseToOpenAIChatParams, candidateIndex int, finishReason, nativeFinishReason string, usageResult ojson.Result) *ojson.Doc {
+	terminalDoc := ojson.NewDocString(`{"id":"","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":null,"native_finish_reason":null}]}`)
+	_ = terminalDoc.Set("created", p.UnixTimestamp)
+	if p.ModelVersion != "" {
+		_ = terminalDoc.Set("model", p.ModelVersion)
+	}
+	if p.ResponseID != "" {
+		_ = terminalDoc.Set("id", p.ResponseID)
+	}
+	if usageResult.Exists() {
+		applyGeminiOpenAIUsageMetadataDoc(terminalDoc, usageResult)
+	}
+	_ = terminalDoc.Set("choices.0.index", candidateIndex)
+	_ = terminalDoc.Set("choices.0.finish_reason", finishReason)
+	_ = terminalDoc.Set("choices.0.native_finish_reason", nativeFinishReason)
+	return terminalDoc
 }
 
 // ConvertGeminiResponseToOpenAINonStream converts a non-streaming Gemini response to a non-streaming OpenAI response.
@@ -332,77 +614,86 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
 func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
-	sanitizedNameMap := util.SanitizedToolNameMap(originalRequestRawJSON)
+	return ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON, nil)
+}
+
+// ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType allows the upstream
+// adapter to resolve inline media without changing other Gemini callers.
+func ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON []byte, mediaMIMEType func(ojson.Result) string) []byte {
+	sanitizedNameMap := geminiOpenAISanitizedToolNameMap(originalRequestRawJSON)
 	var unixTimestamp int64
 	// Initialize template with an empty choices array to support multiple candidates.
-	template := []byte(`{"id":"","object":"chat.completion","created":123456,"model":"model","choices":[]}`)
+	templateDoc := ojson.NewDocString(`{"id":"","object":"chat.completion","created":123456,"model":"model","choices":[]}`)
 
-	if modelVersionResult := gjson.GetBytes(rawJSON, "modelVersion"); modelVersionResult.Exists() {
-		template, _ = sjson.SetBytes(template, "model", modelVersionResult.String())
+	if modelVersionResult := ojson.GetBytesNoCopy(rawJSON, "modelVersion"); modelVersionResult.Exists() {
+		_ = templateDoc.Set("model", modelVersionResult.String())
 	}
 
-	if createTimeResult := gjson.GetBytes(rawJSON, "createTime"); createTimeResult.Exists() {
+	if createTimeResult := ojson.GetBytesNoCopy(rawJSON, "createTime"); createTimeResult.Exists() {
 		t, err := time.Parse(time.RFC3339Nano, createTimeResult.String())
 		if err == nil {
 			unixTimestamp = t.Unix()
 		}
-		template, _ = sjson.SetBytes(template, "created", unixTimestamp)
+		_ = templateDoc.Set("created", unixTimestamp)
 	} else {
-		template, _ = sjson.SetBytes(template, "created", unixTimestamp)
+		_ = templateDoc.Set("created", unixTimestamp)
 	}
 
-	if responseIDResult := gjson.GetBytes(rawJSON, "responseId"); responseIDResult.Exists() {
-		template, _ = sjson.SetBytes(template, "id", responseIDResult.String())
+	if responseIDResult := ojson.GetBytesNoCopy(rawJSON, "responseId"); responseIDResult.Exists() {
+		_ = templateDoc.Set("id", responseIDResult.String())
 	}
 
-	if usageResult := gjson.GetBytes(rawJSON, "usageMetadata"); usageResult.Exists() {
-		template, _ = sjson.SetBytes(template, "usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
+	if usageResult := ojson.GetBytesNoCopy(rawJSON, "usageMetadata"); usageResult.Exists() {
+		_ = templateDoc.Set("usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
 		if totalTokenCountResult := usageResult.Get("totalTokenCount"); totalTokenCountResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokenCountResult.Int())
+			_ = templateDoc.Set("usage.total_tokens", totalTokenCountResult.Int())
 		}
 		promptTokenCount := usageResult.Get("promptTokenCount").Int()
 		thoughtsTokenCount := usageResult.Get("thoughtsTokenCount").Int()
 		cachedTokenCount := usageResult.Get("cachedContentTokenCount").Int()
-		template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokenCount)
+		_ = templateDoc.Set("usage.prompt_tokens", promptTokenCount)
 		if thoughtsTokenCount > 0 {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
+			_ = templateDoc.Set("usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
 		}
 		// Include cached token count if present (indicates prompt caching is working)
 		if cachedTokenCount > 0 {
-			var err error
-			template, err = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokenCount)
-			if err != nil {
+			if err := templateDoc.Set("usage.prompt_tokens_details.cached_tokens", cachedTokenCount); err != nil {
 				log.Warnf("gemini openai response: failed to set cached_tokens in non-streaming: %v", err)
 			}
 		}
 	}
 
 	// Process the main content part of the response for all candidates.
-	candidates := gjson.GetBytes(rawJSON, "candidates")
+	candidates := ojson.GetBytesNoCopy(rawJSON, "candidates")
 	if candidates.IsArray() {
 		var choicesList [][]byte
-		candidates.ForEach(func(_, candidate gjson.Result) bool {
+		candidates.ForEach(func(_, candidate ojson.Result) bool {
 			// Construct a single Choice object.
-			choiceTemplate := []byte(`{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}`)
+			choiceDoc := ojson.NewDocString(`{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null}`)
 
 			// Set the index for this choice.
-			choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "index", candidate.Get("index").Int())
+			_ = choiceDoc.Set("index", candidate.Get("index").Int())
 
 			// Set finish reason.
-			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-				finishReason := strings.ToLower(finishReasonResult.String())
-				if isGeminiContentFilterFinishReason(finishReasonResult.String()) {
-					finishReason = "content_filter"
+			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Type == ojson.String {
+				if rawReason := strings.TrimSpace(finishReasonResult.String()); rawReason != "" {
+					finishReason := strings.ToLower(rawReason)
+					if strings.EqualFold(rawReason, "MAX_TOKENS") {
+						finishReason = "length"
+					} else if isGeminiContentFilterFinishReason(rawReason) {
+						finishReason = "content_filter"
+					}
+					_ = choiceDoc.Set("finish_reason", finishReason)
+					_ = choiceDoc.Set("native_finish_reason", strings.ToLower(rawReason))
 				}
-				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", finishReason)
-				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "native_finish_reason", strings.ToLower(finishReasonResult.String()))
 			}
 
 			partsResult := candidate.Get("content.parts")
 			hasFunctionCall := false
 			if partsResult.IsArray() {
 				partsResults := partsResult.Array()
-				var toolCalls [][]byte
+				var toolCallDocs []*ojson.Doc
+				var lastToolCall *ojson.Doc
 				var images [][]byte
 				var textContent strings.Builder
 				var reasoningContent strings.Builder
@@ -411,21 +702,47 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 
 				for i := 0; i < len(partsResults); i++ {
 					partResult := partsResults[i]
+					if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall", "inlineData", "inline_data", "audioTranscription", "audio_transcription") {
+						lastToolCall = nil
+						continue
+					}
 					partTextResult := partResult.Get("text")
 					functionCallResult := partResult.Get("functionCall")
 					inlineDataResult := partResult.Get("inlineData")
 					if !inlineDataResult.Exists() {
 						inlineDataResult = partResult.Get("inline_data")
 					}
+					thoughtSignatureResult := partResult.Get("thoughtSignature")
+					if !thoughtSignatureResult.Exists() {
+						thoughtSignatureResult = partResult.Get("thought_signature")
+					}
 
 					// Speech-to-text models (gemini-3.5-transcribe) deliver the
 					// transcript in an audioTranscription part instead of text.
 					audioTranscriptionResult := partResult.Get("audioTranscription")
+					if !audioTranscriptionResult.Exists() {
+						audioTranscriptionResult = partResult.Get("audio_transcription")
+					}
 					if audioTranscriptionResult.Exists() && !partTextResult.Exists() {
 						partTextResult = audioTranscriptionResult.Get("text")
 					}
 
+					hasThoughtSignature := thoughtSignatureResult.Exists() && thoughtSignatureResult.String() != ""
+					hasTextPayload := partTextResult.Exists() && partTextResult.String() != ""
+					hasContentPayload := hasTextPayload || functionCallResult.Exists() || inlineDataResult.Exists()
+
+					// Keep a detached signature on its preceding tool, not across text or images.
+					if hasThoughtSignature && !hasContentPayload {
+						if signature := geminiOpenAIToolThoughtSignature(thoughtSignatureResult.String()); signature != "" && lastToolCall != nil {
+							_ = lastToolCall.Set("extra_content.google.thought_signature", signature)
+						}
+						continue
+					}
+
 					if partTextResult.Exists() {
+						if partTextResult.String() != "" {
+							lastToolCall = nil
+						}
 						// Append text content, distinguishing between regular content and reasoning.
 						if partResult.Get("thought").Bool() {
 							hasReasoningContent = true
@@ -437,66 +754,89 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 					} else if functionCallResult.Exists() {
 						// Append function call content to the tool_calls array.
 						hasFunctionCall = true
-						functionCallItemTemplate := []byte(`{"id":"","type":"function","function":{"name":"","arguments":""}}`)
+						fcItemDoc := ojson.NewDocString(`{"id":"","type":"function","function":{"name":"","arguments":"{}"}}`)
 						fcName := util.RestoreSanitizedToolName(sanitizedNameMap, functionCallResult.Get("name").String())
 						fcID := strings.TrimSpace(functionCallResult.Get("id").String())
 						if fcID == "" {
 							fcID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1))
 						}
-						functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "id", fcID)
-						functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.name", fcName)
-						if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-							functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.arguments", fcArgsResult.Raw)
+						_ = fcItemDoc.Set("id", fcID)
+						_ = fcItemDoc.Set("function.name", fcName)
+						if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.IsObject() {
+							_ = fcItemDoc.Set("function.arguments", fcArgsResult.Raw)
 						}
-						toolCalls = append(toolCalls, functionCallItemTemplate)
+						if signature := geminiOpenAIToolThoughtSignature(thoughtSignatureResult.String()); signature != "" {
+							_ = fcItemDoc.Set("extra_content.google.thought_signature", signature)
+						}
+						toolCallDocs = append(toolCallDocs, fcItemDoc)
+						lastToolCall = fcItemDoc
 					} else if inlineDataResult.Exists() {
+						lastToolCall = nil
+						if partResult.Get("thought").Bool() {
+							continue
+						}
 						data := inlineDataResult.Get("data").String()
-						if data != "" {
-							mimeType := inlineDataResult.Get("mimeType").String()
-							if mimeType == "" {
-								mimeType = inlineDataResult.Get("mime_type").String()
+						var mimeType string
+						if mediaMIMEType != nil {
+							data = inlineDataResult.Get("data").Str
+							mimeType = mediaMIMEType(inlineDataResult)
+							if data == "" || mimeType == "" {
+								translatorcommon.SetInlineMediaWarning(templateDoc)
+								continue
 							}
-							if mimeType == "" {
-								mimeType = "image/png"
+						}
+						if data != "" {
+							if mediaMIMEType == nil {
+								mimeType = inlineDataResult.Get("mimeType").String()
+								if mimeType == "" {
+									mimeType = inlineDataResult.Get("mime_type").String()
+								}
+								if mimeType == "" {
+									mimeType = "image/png"
+								}
 							}
 							imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
-							imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-							imagePayload, _ = sjson.SetBytes(imagePayload, "index", len(images))
-							imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
-							images = append(images, imagePayload)
+							imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
+							_ = imageDoc.Set("index", len(images))
+							_ = imageDoc.Set("image_url.url", imageURL)
+							images = append(images, imageDoc.Bytes())
 						}
 					}
 				}
 
 				if hasTextContent {
-					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "message.content", textContent.String())
+					_ = choiceDoc.Set("message.content", textContent.String())
 				}
 				if hasReasoningContent {
-					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "message.reasoning_content", reasoningContent.String())
+					_ = choiceDoc.Set("message.reasoning_content", reasoningContent.String())
 				}
-				if len(toolCalls) > 0 {
-					choiceTemplate, _ = sjson.SetRawBytes(choiceTemplate, "message.tool_calls", translatorcommon.JoinRawArray(toolCalls))
+				if len(toolCallDocs) > 0 {
+					toolCalls := make([][]byte, len(toolCallDocs))
+					for i, toolCallDoc := range toolCallDocs {
+						toolCalls[i] = toolCallDoc.Bytes()
+					}
+					_ = choiceDoc.SetRawBytes("message.tool_calls", translatorcommon.JoinRawArray(toolCalls))
 				}
 				if len(images) > 0 {
-					choiceTemplate, _ = sjson.SetRawBytes(choiceTemplate, "message.images", translatorcommon.JoinRawArray(images))
+					_ = choiceDoc.SetRawBytes("message.images", translatorcommon.JoinRawArray(images))
 				}
 			}
 
 			if hasFunctionCall {
-				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", "tool_calls")
-				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "native_finish_reason", "tool_calls")
+				_ = choiceDoc.Set("finish_reason", "tool_calls")
+				_ = choiceDoc.Set("native_finish_reason", "tool_calls")
 			}
 
 			// Append the constructed choice to the main choices array.
-			choicesList = append(choicesList, choiceTemplate)
+			choicesList = append(choicesList, choiceDoc.Bytes())
 			return true
 		})
 		if len(choicesList) > 0 {
-			template = translatorcommon.SetRawArrayItems(template, "choices", choicesList)
+			translatorcommon.SetRawArrayItemsDoc(templateDoc, "choices", choicesList)
 		}
 	}
 
-	return template
+	return templateDoc.Bytes()
 }
 
 func resolveGeminiOpenAIFinishReason(upstreamFinishReason string, sawToolCall bool) (finishReason, nativeFinishReason string) {
@@ -504,7 +844,7 @@ func resolveGeminiOpenAIFinishReason(upstreamFinishReason string, sawToolCall bo
 	case sawToolCall:
 		finishReason = "tool_calls"
 	case upstreamFinishReason == "MAX_TOKENS":
-		finishReason = "max_tokens"
+		finishReason = "length"
 	case isGeminiContentFilterFinishReason(upstreamFinishReason):
 		finishReason = "content_filter"
 	default:
@@ -517,26 +857,23 @@ func resolveGeminiOpenAIFinishReason(upstreamFinishReason string, sawToolCall bo
 	return finishReason, nativeFinishReason
 }
 
-func applyGeminiOpenAIUsageMetadata(template []byte, usageResult gjson.Result) []byte {
+func applyGeminiOpenAIUsageMetadataDoc(templateDoc *ojson.Doc, usageResult ojson.Result) {
 	cachedTokenCount := usageResult.Get("cachedContentTokenCount").Int()
-	template, _ = sjson.SetBytes(template, "usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
+	_ = templateDoc.Set("usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
 	if totalTokenCountResult := usageResult.Get("totalTokenCount"); totalTokenCountResult.Exists() {
-		template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokenCountResult.Int())
+		_ = templateDoc.Set("usage.total_tokens", totalTokenCountResult.Int())
 	}
 	promptTokenCount := usageResult.Get("promptTokenCount").Int()
 	thoughtsTokenCount := usageResult.Get("thoughtsTokenCount").Int()
-	template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokenCount)
+	_ = templateDoc.Set("usage.prompt_tokens", promptTokenCount)
 	if thoughtsTokenCount > 0 {
-		template, _ = sjson.SetBytes(template, "usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
+		_ = templateDoc.Set("usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
 	}
 	if cachedTokenCount > 0 {
-		var err error
-		template, err = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokenCount)
-		if err != nil {
+		if err := templateDoc.Set("usage.prompt_tokens_details.cached_tokens", cachedTokenCount); err != nil {
 			log.Warnf("gemini openai response: failed to set cached_tokens in streaming: %v", err)
 		}
 	}
-	return template
 }
 
 func isGeminiContentFilterFinishReason(reason string) bool {

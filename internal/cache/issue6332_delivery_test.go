@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
@@ -22,15 +23,14 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 func TestIssue6332ReplayCommitPrecedesCompletion(t *testing.T) {
 	for _, mode := range []string{"held_open", "clean_eof", "internal_eof"} {
 		t.Run(mode, func(t *testing.T) {
 			const model = "gemini-3.7-flash"
-			signature := strings.Repeat("s", 128)
+			// The mocked accounts are independent, so each upstream issues its own signature.
+			signature := strings.Repeat(mode[:1], 128)
 			session := t.Name()
 			cache.ClearAntigravityReasoningReplayCache()
 			t.Cleanup(cache.ClearAntigravityReasoningReplayCache)
@@ -93,11 +93,23 @@ func TestIssue6332ReplayCommitPrecedesCompletion(t *testing.T) {
 				return writer.Body.String()
 			}
 			first := `{"model":"gemini-3.7-flash","input":[{"role":"user","content":"hello"}],"stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}]}`
-			first, _ = sjson.Set(first, "metadata.session_id", session)
+			first, _ = ojson.Set(first, "metadata.session_id", session)
 			firstDone := make(chan string, 1)
 			go func() { firstDone <- call(first) }()
-			<-requests
-			<-entered
+			select {
+			case <-requests:
+			case downstream := <-firstDone:
+				t.Fatalf("first turn did not reach upstream: %s", downstream)
+			case <-time.After(5 * time.Second):
+				t.Fatal("waiting for first upstream request")
+			}
+			select {
+			case <-entered:
+			case downstream := <-firstDone:
+				t.Fatalf("first turn completed without replay commit: %s", downstream)
+			case <-time.After(5 * time.Second):
+				t.Fatal("waiting for first replay commit")
+			}
 			select {
 			case <-firstDone:
 				t.Fatal("completion escaped before replay commit")
@@ -105,12 +117,12 @@ func TestIssue6332ReplayCommitPrecedesCompletion(t *testing.T) {
 			}
 			unblock()
 			downstream := <-firstDone
-			var functionCall gjson.Result
+			var functionCall ojson.Result
 			for _, line := range strings.Split(downstream, "\n") {
 				if !strings.HasPrefix(line, "data:") {
 					continue
 				}
-				event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+				event := ojson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 				if event.Get("type").String() == "response.completed" {
 					for _, item := range event.Get("response.output").Array() {
 						if item.Get("type").String() == "function_call" {
@@ -123,12 +135,17 @@ func TestIssue6332ReplayCommitPrecedesCompletion(t *testing.T) {
 				t.Fatalf("no completed tool call: %s", downstream)
 			}
 			// Deliberately omit encrypted reasoning: restoration must come from the session ledger.
-			second, _ := sjson.Set(first, "input.-1", map[string]any{"type": "function_call", "call_id": functionCall.Get("call_id").String(), "name": "lookup", "arguments": `{"key":"value"}`})
-			second, _ = sjson.Set(second, "input.-1", map[string]any{"type": "function_call_output", "call_id": functionCall.Get("call_id").String(), "output": "found"})
-			call(second)
-			upstream := <-requests
+			second, _ := ojson.Set(first, "input.-1", map[string]any{"type": "function_call", "call_id": functionCall.Get("call_id").String(), "name": "lookup", "arguments": `{"key":"value"}`})
+			second, _ = ojson.Set(second, "input.-1", map[string]any{"type": "function_call_output", "call_id": functionCall.Get("call_id").String(), "output": "found"})
+			downstream = call(second)
+			var upstream []byte
+			select {
+			case upstream = <-requests:
+			default:
+				t.Fatalf("second turn did not reach upstream: %s", downstream)
+			}
 			restored := false
-			for _, content := range gjson.GetBytes(upstream, "request.contents").Array() {
+			for _, content := range ojson.GetBytes(upstream, "request.contents").Array() {
 				for _, part := range content.Get("parts").Array() {
 					if part.Get("functionCall.name").String() == "lookup" && part.Get("thoughtSignature").String() == signature {
 						restored = true

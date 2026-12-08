@@ -2,6 +2,8 @@ package openai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
@@ -25,8 +28,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 type issue6332Capture struct {
@@ -288,6 +289,8 @@ func TestIssue6332ReasoningReplayTwoTurns(t *testing.T) {
 			session := t.Name()
 			cache.ClearAntigravityReasoningReplayCache()
 			t.Cleanup(cache.ClearAntigravityReasoningReplayCache)
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 			capture := &issue6332Capture{records: make(chan usage.Record, 8), authID: t.Name()}
 			usage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() { usage.RegisterNamedPlugin(t.Name(), responsesUsageNop{}) })
@@ -347,17 +350,21 @@ func TestIssue6332ReasoningReplayTwoTurns(t *testing.T) {
 			first := `{"model":"gemini-3.7-flash","input":[{"role":"user","content":"hello"}],"stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}]}`
 			downstream := call(first)
 			<-requests
-			items, ok := cache.GetAntigravityReasoningReplayItems(model, "responses:"+session)
+			grantSum := sha256.Sum256([]byte("\x00token"))
+			sigScope := "id:" + auth.ID + "\x00grant:" + hex.EncodeToString(grantSum[:8]) + "\x00project"
+			scopeSum := sha256.Sum256([]byte(sigScope))
+			replayKey := "auth:" + hex.EncodeToString(scopeSum[:]) + ":responses:" + session
+			items, ok := cache.GetAntigravityReasoningReplayItems(model, replayKey)
 
 			if !ok || len(items) == 0 {
 				t.Error("complete upstream output did not commit reasoning replay")
 			}
-			var functionCall gjson.Result
+			var functionCall ojson.Result
 			for _, line := range strings.Split(downstream, "\n") {
 				if !strings.HasPrefix(line, "data:") {
 					continue
 				}
-				event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+				event := ojson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 				if event.Get("type").String() == "response.completed" {
 					for _, item := range event.Get("response.output").Array() {
 						if item.Get("type").String() == "function_call" {
@@ -370,12 +377,19 @@ func TestIssue6332ReasoningReplayTwoTurns(t *testing.T) {
 				t.Fatalf("no completed tool call: %s", downstream)
 			}
 			// Deliberately omit encrypted reasoning: restoration must come from the session ledger.
-			second, _ := sjson.Set(first, "input.-1", map[string]any{"type": "function_call", "call_id": functionCall.Get("call_id").String(), "name": "lookup", "arguments": `{"key":"value"}`})
-			second, _ = sjson.Set(second, "input.-1", map[string]any{"type": "function_call_output", "call_id": functionCall.Get("call_id").String(), "output": "found"})
-			call(second)
-			upstream := <-requests
+			secondDoc := ojson.NewDocString(first)
+			_ = secondDoc.Set("input.-1", map[string]any{"type": "function_call", "call_id": functionCall.Get("call_id").String(), "name": "lookup", "arguments": `{"key":"value"}`})
+			_ = secondDoc.Set("input.-1", map[string]any{"type": "function_call_output", "call_id": functionCall.Get("call_id").String(), "output": "found"})
+			second := secondDoc.String()
+			downstreamSecond := call(second)
+			var upstream []byte
+			select {
+			case upstream = <-requests:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("second turn did not reach upstream: %s", downstreamSecond)
+			}
 			restored := false
-			for _, content := range gjson.GetBytes(upstream, "request.contents").Array() {
+			for _, content := range ojson.GetBytesNoCopy(upstream, "request.contents").Array() {
 				for _, part := range content.Get("parts").Array() {
 					if part.Get("functionCall.name").String() == "lookup" && part.Get("thoughtSignature").String() == signature {
 						restored = true

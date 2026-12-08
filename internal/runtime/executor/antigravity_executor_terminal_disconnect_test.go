@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -8,12 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	"github.com/tidwall/gjson"
 )
 
 // TestAntigravityStream_ClientDisconnectAfterTerminalChunkDoesNotReportFailure
@@ -86,7 +87,7 @@ func TestAntigravityStream_ClientDisconnectAfterTerminalChunkDoesNotReportFailur
 		if chunk.Err != nil {
 			break
 		}
-		if gjson.GetBytes(chunk.Payload, "type").String() == "response.completed" {
+		if ojson.GetBytes(chunk.Payload, "type").String() == "response.completed" {
 			terminalReceived = true
 			// Client received completed response and terminates connection
 			finishDelivery(context.Canceled)
@@ -176,7 +177,7 @@ func TestAntigravityStream_ClientDisconnectPlainContextAfterTerminalChunkDoesNot
 		if chunk.Err != nil {
 			break
 		}
-		if gjson.GetBytes(chunk.Payload, "type").String() == "response.completed" {
+		if ojson.GetBytes(chunk.Payload, "type").String() == "response.completed" {
 			terminalReceived = true
 			cancel()
 			break
@@ -264,7 +265,7 @@ func TestAntigravityStream_OpenAIChatCompletions_ClientDisconnectAfterStopChunkD
 		if chunk.Err != nil {
 			break
 		}
-		if gjson.GetBytes(chunk.Payload, "choices.0.finish_reason").String() != "" {
+		if ojson.GetBytes(chunk.Payload, "choices.0.finish_reason").String() != "" {
 			terminalReceived = true
 			cancel()
 			break
@@ -285,5 +286,53 @@ func TestAntigravityStream_OpenAIChatCompletions_ClientDisconnectAfterStopChunkD
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for usage record")
+	}
+}
+
+func TestAntigravityStreamNativeContinuationCancellationPublishesUsage(t *testing.T) {
+	capture := &antigravityUsageCapture{authID: t.Name(), records: make(chan usage.Record, 2)}
+	usage.RegisterNamedPlugin(t.Name(), capture)
+	t.Cleanup(func() { usage.RegisterNamedPlugin(t.Name(), antigravityUsageNoop{}) })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial answer"}]},"finishReason":"CONTINUATION","continuationToken":"native-usage-boundary"}],"usage_metadata":{"prompt_token_count":10,"candidates_token_count":5,"total_token_count":15}}}`+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, finishDelivery := usage.WithStreamDelivery(context.Background())
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	executor := NewAntigravityExecutor(&config.Config{})
+	auth := newIssue7882Auth(t.Name(), server.URL)
+	request := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: []byte(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, Stream: true}
+	result, errExecute := executor.ExecuteStream(ctx, auth, request, opts)
+	if errExecute != nil {
+		t.Fatal(errExecute)
+	}
+	boundaryDelivered := false
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+		if bytes.Contains(chunk.Payload, []byte(`"native-usage-boundary"`)) {
+			boundaryDelivered = true
+			finishDelivery(context.Canceled)
+			cancel()
+			break
+		}
+	}
+	if !boundaryDelivered {
+		t.Fatal("native continuation boundary was not delivered")
+	}
+	select {
+	case record := <-capture.records:
+		if record.Failed || record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 5 || record.Detail.TotalTokens != 15 {
+			t.Fatalf("unexpected usage after boundary cancellation: %+v", record)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for continuation usage")
 	}
 }

@@ -3,7 +3,6 @@ package pluginhost
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -494,6 +494,9 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 				if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 					setter.SetMetadata(auth.Metadata)
 				}
+			}
+			if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
+				coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
 			}
 			coreauth.ApplyCustomHeadersFromMetadata(auth)
 			if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {

@@ -2,15 +2,14 @@ package executor
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"math/rand"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 func TestNormalizeAntigravityGeminiFunctionResponseRolesMatchesLegacy(t *testing.T) {
@@ -224,7 +223,7 @@ func TestRepairAntigravityGeminiFunctionResponseNames(t *testing.T) {
 				t.Fatalf("payload changed: got=%s", got)
 			}
 			for path, wantName := range test.wantName {
-				if gotName := gjson.GetBytes(got, path).String(); gotName != wantName {
+				if gotName := ojson.GetBytes(got, path).String(); gotName != wantName {
 					t.Fatalf("%s = %q, want %q; output=%s", path, gotName, wantName, got)
 				}
 			}
@@ -241,7 +240,7 @@ func TestApplyAntigravityIndexedEditsFallsBackWhenOffsetsInvalid(t *testing.T) {
 		end:         -1,
 		replacement: replacement,
 	}}
-	want, errSet := sjson.SetRawBytes(payload, "request.contents.0.parts.0", replacement)
+	want, errSet := ojson.SetRawBytes(payload, "request.contents.0.parts.0", replacement)
 	if errSet != nil {
 		t.Fatal(errSet)
 	}
@@ -260,7 +259,7 @@ func TestApplyAntigravityContentEditsWithSJSONFallback(t *testing.T) {
 		end:         -1,
 		replacement: replacement,
 	}}
-	want, errSet := sjson.SetRawBytes(payload, "request.contents.0", replacement)
+	want, errSet := ojson.SetRawBytes(payload, "request.contents.0", replacement)
 	if errSet != nil {
 		t.Fatal(errSet)
 	}
@@ -299,7 +298,6 @@ func TestSanitizeAntigravityRequestSchemasMatchesLegacy(t *testing.T) {
 	fixtures := []string{
 		sanitizeTestPayload,
 		"{\r\n  \"request\" : {\r\n    \"contents\" : [{\"role\":\"user\",\"parts\":[{\"text\":\"keep formatting\"}]}],\r\n    \"tools\" : [{\"functionDeclarations\":[{\"name\":\"t\",\"parametersJsonSchema\":{\"type\":\"object\",\"title\":\"drop\",\"properties\":{\"x\":{\"type\":\"string\",\"minLength\":1}}}}]}]\r\n  }\r\n}",
-		`{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","$id":"drop"},"parametersJsonSchema":{"type":"object","properties":{"x":{"type":"string"}}}}]}]}}`,
 		`{"request":{"tools":[{"function_declarations":[{"name":"t","parameters_json_schema":{"type":"object","title":"drop","properties":{"x":{"type":"string"}}},"responseJsonSchema":{"type":"object","$comment":"drop"}}]}]}}`,
 		`{"request":{"generationConfig":{"responseSchema":{"type":"object","$id":"drop-a"},"response_schema":{"type":"object","$id":"drop-b"}},"generation_config":{"responseJsonSchema":{"type":"object","$comment":"drop-c"}}}}`,
 		`{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","title":"drop"}}]}],"tools":[{"functionDeclarations":[{"name":"duplicate","parameters":{"type":"object","title":"drop-too"}}]}]}}`,
@@ -328,6 +326,28 @@ func TestSanitizeAntigravityRequestSchemasMatchesLegacy(t *testing.T) {
 	}
 	if changed == 0 {
 		t.Fatal("degenerate schema fixtures: no rewrite occurred")
+	}
+
+	// Issue #8847 intentionally diverges from the frozen legacy oracle when both
+	// canonical parameters and parametersJsonSchema are present: canonical
+	// parameters is preserved and cleaned while parametersJsonSchema is stripped.
+	collisionFixture := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","$id":"drop"},"parametersJsonSchema":{"type":"object","properties":{"x":{"type":"string"}}}}]}]}}`
+	for _, tc := range []struct {
+		useAntigravitySchema bool
+		want                 string
+	}{
+		{
+			useAntigravitySchema: false,
+			want:                 `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object"}}]}]}}`,
+		},
+		{
+			useAntigravitySchema: true,
+			want:                 `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","properties":{"reason":{"type":"string","description":"Brief explanation of why you are calling this tool"}},"required":["reason"]}}]}]}}`,
+		},
+	} {
+		if got := sanitizeAntigravityRequestSchemas(collisionFixture, tc.useAntigravitySchema); got != tc.want {
+			t.Fatalf("collision fixture antigravity=%t:\ngot:  %s\nwant: %s", tc.useAntigravitySchema, got, tc.want)
+		}
 	}
 }
 

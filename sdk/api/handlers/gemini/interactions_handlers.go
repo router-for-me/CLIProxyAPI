@@ -7,13 +7,13 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 const interactionsAgentAuthSelectionModel = "gemini-2.5-flash"
@@ -25,12 +25,12 @@ type interactionsRequestTarget struct {
 }
 
 func parseInteractionsRequestTarget(rawJSON []byte) (interactionsRequestTarget, error) {
-	if !gjson.ValidBytes(rawJSON) {
+	if !ojson.ValidBytes(rawJSON) {
 		return interactionsRequestTarget{}, fmt.Errorf("invalid JSON body")
 	}
-	root := gjson.ParseBytes(rawJSON)
-	model := strings.TrimSpace(root.Get("model").String())
-	agent := strings.TrimSpace(root.Get("agent").String())
+	root := util.ParseGJSONBytesNoCopy(rawJSON)
+	model := strings.Clone(strings.TrimSpace(root.Get("model").String()))
+	agent := strings.Clone(strings.TrimSpace(root.Get("agent").String()))
 	if model == "" && agent == "" {
 		return interactionsRequestTarget{}, fmt.Errorf("request requires exactly one of model or agent")
 	}
@@ -56,7 +56,7 @@ func prepareInteractionsExecutionTarget(rawJSON []byte, target interactionsReque
 	if model == target.Model {
 		return model, rawJSON
 	}
-	updatedRawJSON, errSet := sjson.SetBytes(rawJSON, "model", model)
+	updatedRawJSON, errSet := ojson.SetBytes(rawJSON, "model", model)
 	if errSet != nil {
 		return model, rawJSON
 	}
@@ -92,7 +92,7 @@ func buildInteractionsExecutionRequest(target interactionsRequestTarget, modelNa
 
 // Interactions handles POST /v1beta/interactions.
 func (h *GeminiAPIHandler) Interactions(c *gin.Context) {
-	rawJSON, errRead := c.GetRawData()
+	rawJSON, errRead := handlers.ReadRawRequestBody(c)
 	if errRead != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), handlers.ErrorResponse{Error: handlers.ErrorDetail{Message: errRead.Error(), Type: "invalid_request_error"}})
 		return
@@ -171,15 +171,20 @@ func (h *GeminiAPIHandler) handleInteractionsStream(c *gin.Context, cliCtx conte
 		for waiting := true; waiting; {
 			select {
 			case <-c.Request.Context().Done():
-				cliCancel(c.Request.Context().Err())
+				reqErr := c.Request.Context().Err()
+				cliCancel(reqErr)
 				<-resultChan
+				if !committed {
+					h.WriteErrorResponse(c, handlers.ExecutionErrorMessage(reqErr))
+					cliCancel(reqErr)
+				}
 				return
 			case res := <-resultChan:
 				stream, errMsg = res.stream, res.errMsg
 				waiting = false
 			case <-keepAliveC:
 				commitSSE()
-				_, _ = c.Writer.Write([]byte(": keep-alive\n\n"))
+				_, _ = c.Writer.Write(geminiSSEKeepAliveFrame)
 				flusher.Flush()
 			}
 		}
@@ -187,6 +192,10 @@ func (h *GeminiAPIHandler) handleInteractionsStream(c *gin.Context, cliCtx conte
 	stopKeepAlive()
 	if errMsg != nil {
 		if committed {
+			if c.Request != nil && c.Request.Context().Err() != nil {
+				cliCancel(c.Request.Context().Err())
+				return
+			}
 			pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 			pendingErrors <- errMsg
 			close(pendingErrors)
@@ -199,26 +208,60 @@ func (h *GeminiAPIHandler) handleInteractionsStream(c *gin.Context, cliCtx conte
 	}
 	upstreamHeaders = stream.Headers
 	commitSSE()
+	done := make(chan struct{})
+	defer close(done)
+	data, errs := forwardInteractionsChunks(cliCtx, stream.Chunks, done)
+	h.forwardInteractionsStream(c, flusher, func(err error) { cliCancel(err) }, data, errs)
+}
+
+func forwardInteractionsChunks(cliCtx context.Context, chunks <-chan handlers.ModelExecutionChunk, done <-chan struct{}) (<-chan []byte, <-chan *interfaces.ErrorMessage) {
 	data := make(chan []byte)
 	errs := make(chan *interfaces.ErrorMessage, 1)
+	var cliDone <-chan struct{}
+	if cliCtx != nil {
+		cliDone = cliCtx.Done()
+	}
 	go func() {
 		defer close(data)
 		defer close(errs)
-		for chunk := range stream.Chunks {
-			if chunk.Err != nil {
-				errs <- &interfaces.ErrorMessage{StatusCode: chunk.Err.StatusCode, Error: chunk.Err}
+		for {
+			select {
+			case <-done:
 				return
-			}
-			if len(chunk.Payload) > 0 {
-				data <- chunk.Payload
+			case <-cliDone:
+				return
+			case chunk, okChunk := <-chunks:
+				if !okChunk {
+					return
+				}
+				if chunk.Err != nil {
+					select {
+					case errs <- &interfaces.ErrorMessage{StatusCode: chunk.Err.StatusCode, Error: chunk.Err}:
+					case <-done:
+					case <-cliDone:
+					}
+					return
+				}
+				if len(chunk.Payload) > 0 {
+					select {
+					case data <- chunk.Payload:
+					case <-done:
+						return
+					case <-cliDone:
+						return
+					}
+				}
 			}
 		}
 	}()
-	h.forwardInteractionsStream(c, flusher, func(err error) { cliCancel(err) }, data, errs)
+	return data, errs
 }
 
 func (h *GeminiAPIHandler) forwardInteractionsStream(c *gin.Context, flusher http.Flusher, cancel func(error), data <-chan []byte, errs <-chan *interfaces.ErrorMessage) {
 	h.ForwardStream(c, flusher, cancel, data, errs, handlers.StreamForwardOptions{
+		WriteKeepAlive: func() {
+			_, _ = c.Writer.Write(geminiSSEKeepAliveFrame)
+		},
 		WriteChunk: func(chunk []byte) {
 			if len(chunk) == 0 {
 				return
@@ -238,6 +281,7 @@ func (h *GeminiAPIHandler) forwardInteractionsStream(c *gin.Context, flusher htt
 			if errMsg == nil {
 				return
 			}
+			h.LoggingAPIResponseError(c, errMsg)
 			status := http.StatusInternalServerError
 			if errMsg.StatusCode > 0 {
 				status = errMsg.StatusCode
