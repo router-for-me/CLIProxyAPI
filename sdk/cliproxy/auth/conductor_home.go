@@ -1892,9 +1892,9 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	refusedAuths := requestRefusedAuthsFromContext(ctx)
 	attempts := requestAttemptedAuthsFromContext(ctx)
 	// When credential ownership is locked (bound request material such as
-	// thoughtSignature/continuation/keepalive, or explicit tracking without
-	// ordinary failover), a post-failure credits attempt may only reuse the
-	// sole credential already attempted by this request.
+	// continuation/keepalive, or explicit tracking without ordinary failover),
+	// a post-failure credits attempt may only reuse the sole credential already
+	// attempted by this request.
 	if attempts != nil && !attempts.ordinaryFailoverAllowed() {
 		attemptedID := attempts.soleID()
 		_, refused := refusedAuths[attemptedID]
@@ -1935,6 +1935,13 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
 			continue
 		}
+		// Requests carrying historical thought signatures may fail over across
+		// healthy pool credentials (where foreign signatures are scrubbed), but
+		// post-failure credits fallback must only consider credentials that
+		// actually executed a business upstream attempt for this request.
+		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasExecuted(auth.ID) {
+			continue
+		}
 		if !eligibility.allows(auth, selectionModel) {
 			continue
 		}
@@ -1970,6 +1977,9 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	var unknown []creditsCandidateEntry
 	for _, candidate := range candidates {
 		if !antigravityCreditsAllowsCandidateModel(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
+			continue
+		}
+		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasCreditsEligible(candidate.auth.ID) {
 			continue
 		}
 		if attempts != nil && attempts.ordinaryFailoverAllowed() &&
