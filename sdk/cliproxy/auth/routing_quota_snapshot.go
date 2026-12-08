@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -120,16 +121,55 @@ func RoutingQuotaFromPlugin(response pluginapi.QuotaFetchResponse, observedAt ti
 	return snapshot
 }
 
-func passiveRoutingQuota(auth *Auth) *RoutingQuotaSnapshot {
+// Select the namespace for the requested model, rather than combining independent
+// main-plan and additional-model windows. Unknown side pools remain unknown.
+func codexRoutingQuotaPrefix(auth *Auth, models ...string) string {
+	model := ""
+	if len(models) > 0 {
+		model = strings.ToLower(canonicalModelKey(models[0]))
+	}
+	active := strings.ToLower(quotaSignal(auth, "X-Codex-Active-Limit"))
+	wantSpark := strings.Contains(model, "spark") || model == "" && (strings.Contains(active, "spark") || strings.Contains(active, "bengalfox"))
+	keys := make([]string, 0, len(auth.Quota.Signals))
+	for key := range auth.Quota.Signals {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		lower := strings.ToLower(key)
+		if !strings.HasPrefix(lower, "x-codex-") || !strings.HasSuffix(lower, "-limit-name") {
+			continue
+		}
+		name := strings.ToLower(auth.Quota.Signals[key])
+		if model != "" && name == model || wantSpark && strings.Contains(name, "spark") || model == "" && active != "" && name == active {
+			return key[:len(key)-len("Limit-Name")]
+		}
+	}
+	if wantSpark {
+		for _, key := range keys {
+			if strings.HasPrefix(strings.ToLower(key), "x-codex-bengalfox-") {
+				return "X-Codex-Bengalfox-"
+			}
+		}
+		return ""
+	}
+	return "X-Codex-"
+}
+
+func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 	if auth == nil || auth.Quota.ObservedAt.IsZero() {
 		return nil
 	}
 	snapshot := &RoutingQuotaSnapshot{ObservedAt: auth.Quota.ObservedAt}
 	switch strings.ToLower(auth.Provider) {
 	case "codex":
-		snapshot.Denied = strings.EqualFold(quotaSignal(auth, "X-Codex-Allowed"), "false") || strings.EqualFold(quotaSignal(auth, "X-Codex-Limit-Reached"), "true")
+		pool := codexRoutingQuotaPrefix(auth, models...)
+		if pool == "" {
+			return nil
+		}
+		snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
 		for _, name := range []string{"Primary", "Secondary"} {
-			prefix := "X-Codex-" + name + "-"
+			prefix := pool + name + "-"
 			minutes, err := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
 			if err != nil || minutes <= 0 || minutes > 365*24*60 {
 				continue
@@ -199,7 +239,7 @@ func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *Routing
 	if freshRoutingSnapshot(auth.Quota.Routing, now) {
 		snapshot = auth.Quota.Routing
 	}
-	if passive := passiveRoutingQuota(routingQuotaAuthForModel(auth, model...)); freshRoutingSnapshot(passive, now) && (snapshot == nil || !passive.ObservedAt.Before(snapshot.ObservedAt)) {
+	if passive := passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...); freshRoutingSnapshot(passive, now) && (snapshot == nil || !passive.ObservedAt.Before(snapshot.ObservedAt)) {
 		snapshot = passive
 	}
 	return snapshot

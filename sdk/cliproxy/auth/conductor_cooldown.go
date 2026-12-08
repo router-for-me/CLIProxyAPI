@@ -3052,14 +3052,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if !result.SkipQuotaObservation {
 			if auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now) {
 				cfg := m.runtimeConfigSnapshot()
-				if strings.EqualFold(result.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling && !result.CredentialScope && modelKey != "" {
+				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
 					auth.Quota.observationModel = modelKey
 					auth.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}
 			}
 			if modelState != nil && modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now) {
 				cfg := m.runtimeConfigSnapshot()
-				if strings.EqualFold(result.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling && !result.CredentialScope && modelKey != "" {
+				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
 					modelState.Quota.observationModel = modelKey
 					modelState.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}

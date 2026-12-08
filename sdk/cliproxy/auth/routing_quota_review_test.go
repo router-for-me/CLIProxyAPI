@@ -341,3 +341,99 @@ func TestEarliestResetResolvesAllAliasesForScopedQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestEarliestResetClaudeObservationModelScope(t *testing.T) {
+	for _, affinityEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(affinityEnabled), func(t *testing.T) {
+			var selector Selector = &EarliestResetSelector{}
+			if affinityEnabled {
+				a := NewSessionAffinitySelector(selector)
+				t.Cleanup(a.Stop)
+				selector = a
+			}
+			m := NewManager(nil, selector, nil)
+			cfg := &internalconfig.Config{}
+			cfg.Claude.ModelLevelCooling = true
+			m.SetConfig(cfg)
+			a := &Auth{ID: "claude-scoped-" + t.Name(), Provider: "claude", Status: StatusActive}
+			registry.GetGlobalRegistry().RegisterClient(a.ID, "claude", []*registry.ModelInfo{{ID: "claude-a"}, {ID: "claude-b"}, {ID: "claude-alias"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+			m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"claude": {{Name: "claude-a", Alias: "claude-alias", Fork: true}}})
+			m.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+			if _, err := m.Register(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			ctx := internallogging.WithResponseHeadersHolder(context.Background())
+			internallogging.SetResponseHeaders(ctx, http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(time.Now().Add(time.Hour).Unix())}})
+			m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "claude", Model: "claude-a", Success: true})
+			for _, model := range []string{"claude-a", "claude-alias", "claude-b"} {
+				_, err := m.SelectAuth(context.Background(), "claude", model, cliproxyexecutor.Options{})
+				if (err == nil) != (model == "claude-b") {
+					t.Fatalf("model=%s err=%v", model, err)
+				}
+			}
+		})
+	}
+}
+
+func TestEarliestResetCodexIndependentPoolNamespaces(t *testing.T) {
+	for _, prefix := range []string{"X-Codex-Bengalfox-", "X-Codex-Additional-GPT-5.3-Codex-Spark-"} {
+		for _, sparkExhausted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%v", prefix, sparkExhausted), func(t *testing.T) {
+				now := time.Now()
+				mainUsed, sparkUsed := "100", "20"
+				mainAllowed := "false"
+				if sparkExhausted {
+					mainUsed, sparkUsed = "20", "100"
+					mainAllowed = "true"
+				}
+				a := &Auth{ID: "pool-a-" + t.Name(), Provider: "codex", Status: StatusActive}
+				b := &Auth{ID: "pool-b-" + t.Name(), Provider: "codex", Status: StatusActive}
+				headers := http.Header{}
+				for key, value := range map[string]string{"X-Codex-Active-Limit": "codex_bengalfox", "X-Codex-Allowed": mainAllowed, "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Used-Percent": mainUsed, "X-Codex-Primary-Reset-At": fmt.Sprint(now.Add(48 * time.Hour).Unix()), prefix + "Limit-Name": "GPT-5.3-Codex-Spark", prefix + "Primary-Window-Minutes": "10080", prefix + "Primary-Used-Percent": sparkUsed, prefix + "Primary-Reset-At": fmt.Sprint(now.Add(time.Hour).Unix())} {
+					headers.Set(key, value)
+				}
+				a.Quota.ObserveResponseHeadersForProvider("codex", headers, now)
+				headers.Set("X-Codex-Allowed", "true")
+				headers.Set("X-Codex-Primary-Used-Percent", "40")
+				headers.Set(prefix+"Primary-Used-Percent", "40")
+				headers.Set(prefix+"Primary-Reset-At", fmt.Sprint(now.Add(24*time.Hour).Unix()))
+				b.Quota.ObserveResponseHeadersForProvider("codex", headers, now)
+				if got := routingResetForAuth(a, now, "gpt-5.3-codex-spark").at; got.Unix() != now.Add(time.Hour).Unix() {
+					t.Fatalf("Spark uses wrong reset: %v", got)
+				}
+				if got := routingQuotaExhausted(a, now, "gpt-5.3-codex-spark"); got != sparkExhausted {
+					t.Fatalf("Spark exhaustion=%v want %v", got, sparkExhausted)
+				}
+				if got := routingQuotaExhausted(a, now, "gpt-6.1-sol"); got == sparkExhausted {
+					t.Fatalf("main pool exhaustion=%v; Spark exhaustion=%v", got, sparkExhausted)
+				}
+				m := NewManager(nil, &EarliestResetSelector{}, nil)
+				m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+				for _, a := range []*Auth{a, b} {
+					registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.3-codex-spark"}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+					if _, err := m.Register(context.Background(), a); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := a.ID
+				if sparkExhausted {
+					want = b.ID
+				}
+				for _, selectDirect := range []bool{false, true} {
+					var got *Auth
+					var err error
+					if selectDirect {
+						got, err = (&EarliestResetSelector{}).Pick(context.Background(), "codex", "gpt-5.3-codex-spark", cliproxyexecutor.Options{}, []*Auth{a, b})
+					} else {
+						got, err = m.SelectAuth(context.Background(), "codex", "gpt-5.3-codex-spark", cliproxyexecutor.Options{})
+					}
+					if err != nil || got == nil || got.ID != want {
+						t.Fatalf("direct=%v got=%v err=%v want=%s", selectDirect, got, err, want)
+					}
+				}
+			})
+		}
+	}
+}
