@@ -3,6 +3,7 @@ package executor
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -445,7 +446,7 @@ func verifyOpenAICompatRawURL(baseURL, finalURL string) error {
 // payload rules run exactly once on the final body - the same ordering the
 // translated paths use. Multipart bodies cannot be described by payload rules,
 // so only their "model" form field is rewritten.
-func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel, endpoint string) ([]byte, string) {
+func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel, endpoint string) ([]byte, string, error) {
 	original := req.Payload
 	contentType := strings.TrimSpace(opts.Headers.Get("Content-Type"))
 	if openAICompatIsMultipart(contentType) {
@@ -455,18 +456,28 @@ func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Reque
 		}
 		// Multipart is projected to a business JSON view by the repository's
 		// media helper, so operator payload rules run exactly once here too.
+		// Without configured rules there is nothing to apply, and decoding is
+		// best-effort: an unusual body must not fail just for being unusual.
+		if !openAICompatHasPayloadRules(e.cfg) {
+			return body, contentType, nil
+		}
 		finalBody, finalType, errMedia := helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), baseModel, "openai", body, contentType, req, opts)
-		if errMedia != nil || len(finalBody) == 0 {
-			return body, contentType
+		if errMedia != nil {
+			// Sending the pre-rule body would restore fields a matching filter
+			// removed and drop applied overrides, so fail the request instead.
+			return nil, "", fmt.Errorf("finalize multipart payload: %w", errMedia)
+		}
+		if len(finalBody) == 0 {
+			return body, contentType, nil
 		}
 		if strings.TrimSpace(finalType) != "" {
-			return finalBody, finalType
+			return finalBody, finalType, nil
 		}
-		return finalBody, contentType
+		return finalBody, contentType, nil
 	}
 	trimmed := bytes.TrimLeft(original, " \t\r\n")
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
-		return original, contentType
+		return original, contentType, nil
 	}
 	doc := ojson.NewDoc(original)
 	if trimmed[0] == '{' {
@@ -476,7 +487,7 @@ func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Reque
 	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai", opts.SourceFormat.String(), "", doc, original, requestedModel, endpoint, opts.Headers)
-	return doc.Bytes(), contentType
+	return doc.Bytes(), contentType, nil
 }
 
 // openAICompatIsMultipart reports whether contentType describes a multipart body.
@@ -569,7 +580,11 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
-	payload, rawContentType := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
+	payload, rawContentType, errPayload := e.openAICompatRawPayload(req, opts, baseModel, endpoint)
+	if errPayload != nil {
+		err = statusErr{code: http.StatusBadRequest, msg: errPayload.Error()}
+		return resp, err
+	}
 
 	url := strings.TrimSuffix(baseURL, "/") + endpoint
 	if errURL := verifyOpenAICompatRawURL(baseURL, url); errURL != nil {
@@ -648,8 +663,32 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		err = statusErr{code: http.StatusBadGateway, msg: "upstream response exceeds the raw path limit"}
 		return resp, err
 	}
+	// When the credential asked for an encoding explicitly, Go hands back the
+	// still-encoded bytes, while the response-header filter drops
+	// Content-Encoding. Decode here so the plugin forwards a self-consistent body.
+	if strings.EqualFold(strings.TrimSpace(httpResp.Header.Get("Content-Encoding")), "gzip") {
+		zr, errGzip := gzip.NewReader(bytes.NewReader(body))
+		if errGzip == nil {
+			decoded, errDecode := io.ReadAll(io.LimitReader(zr, maxRawResponseBytes+1))
+			if errClose := zr.Close(); errClose != nil {
+				log.Warnf("openai compat executor: close gzip reader: %v", errClose)
+			}
+			if errDecode == nil && int64(len(decoded)) <= maxRawResponseBytes {
+				body = decoded
+				httpResp.Header.Del("Content-Encoding")
+				httpResp.Header.Del("Content-Length")
+			}
+		}
+	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
+		// A provider that does not serve the declared endpoint answers 404/405
+		// for every credential; a model-wide cooldown would disable working
+		// native calls for the same model, so keep it request-scoped.
+		if httpResp.StatusCode == http.StatusNotFound || httpResp.StatusCode == http.StatusMethodNotAllowed {
+			err = cliproxyauth.NewRequestScopedError(string(body), httpResp.StatusCode)
+			return resp, err
+		}
 		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, body)
 		return resp, err
 	}
@@ -1910,3 +1949,15 @@ func openAICompatRetryAfter(status int, headers http.Header, body []byte, now ti
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *OpenAICompatExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// openAICompatHasPayloadRules reports whether the operator configured any
+// payload rule at all.
+func openAICompatHasPayloadRules(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	payload := cfg.Payload
+	return len(payload.Default) > 0 || len(payload.DefaultRaw) > 0 ||
+		len(payload.Override) > 0 || len(payload.OverrideRaw) > 0 ||
+		len(payload.Replace) > 0 || len(payload.Filter) > 0
+}
