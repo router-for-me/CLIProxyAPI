@@ -3,8 +3,6 @@ package executor
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -462,7 +460,11 @@ func (e *OpenAICompatExecutor) openAICompatRawPayload(req cliproxyexecutor.Reque
 		if !openAICompatHasPayloadRules(e.cfg) {
 			return body, contentType, nil
 		}
-		finalBody, finalType, errMedia := helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), baseModel, "openai", body, contentType, req, opts)
+		mediaOpts := opts
+		if strings.TrimSpace(endpoint) != "" {
+			mediaOpts.Metadata = openAICompatMetadataWithRequestPath(opts.Metadata, endpoint)
+		}
+		finalBody, finalType, errMedia := helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), baseModel, "openai", body, contentType, req, mediaOpts)
 		if errMedia != nil {
 			// Sending the pre-rule body would restore fields a matching filter
 			// removed and drop applied overrides, so fail the request instead.
@@ -581,13 +583,27 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
-	decodedPayload, errDecode := openAICompatDecodeRawRequestBody(req.Payload, opts.Headers.Get("Content-Encoding"))
+	decodedPayload, errDecode := openAICompatDecodeRawRequestBody(req.Payload, opts.Headers)
 	if errDecode != nil {
-		err = statusErr{code: http.StatusUnsupportedMediaType, msg: errDecode.Error()}
+		// A rejected client payload must not rotate credentials or cool down the
+		// model: no upstream request was made.
+		code := http.StatusUnsupportedMediaType
+		if errors.Is(errDecode, errRawBodyTooLarge) {
+			code = http.StatusRequestEntityTooLarge
+		}
+		err = cliproxyauth.NewRequestScopedError(errDecode.Error(), code)
 		return resp, err
 	}
 	decodedReq := req
 	decodedReq.Payload = decodedPayload
+	if len(opts.OriginalRequest) > 0 {
+		decodedOriginal, errOriginal := openAICompatDecodeRawRequestBody(opts.OriginalRequest, opts.Headers)
+		if errOriginal != nil {
+			err = cliproxyauth.NewRequestScopedError(errOriginal.Error(), http.StatusUnsupportedMediaType)
+			return resp, err
+		}
+		opts.OriginalRequest = decodedOriginal
+	}
 	payload, rawContentType, errPayload := e.openAICompatRawPayload(decodedReq, opts, baseModel, endpoint)
 	if errPayload != nil {
 		err = statusErr{code: http.StatusBadRequest, msg: errPayload.Error()}
@@ -674,26 +690,22 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 	// When the credential asked for an encoding explicitly, Go hands back the
 	// still-encoded bytes, while the response-header filter drops
 	// Content-Encoding. Decode here so the plugin forwards a self-consistent body.
-	if strings.EqualFold(strings.TrimSpace(httpResp.Header.Get("Content-Encoding")), "gzip") {
-		zr, errGzip := gzip.NewReader(bytes.NewReader(body))
-		if errGzip == nil {
-			decoded, errDecode := io.ReadAll(io.LimitReader(zr, maxRawResponseBytes+1))
-			if errClose := zr.Close(); errClose != nil {
-				log.Warnf("openai compat executor: close gzip reader: %v", errClose)
-			}
-			if errDecode == nil && int64(len(decoded)) <= maxRawResponseBytes {
-				body = decoded
-				httpResp.Header.Del("Content-Encoding")
-				httpResp.Header.Del("Content-Length")
-			}
+	if len(httpResp.Header.Values("Content-Encoding")) > 0 {
+		decoded, errDecode := openAICompatDecodeRawResponseBody(body, httpResp.Header)
+		if errDecode != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errDecode.Error()}
+			return resp, err
 		}
+		body = decoded
+		httpResp.Header.Del("Content-Encoding")
+		httpResp.Header.Del("Content-Length")
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
 		// A provider that does not serve the declared endpoint answers 404/405
 		// for every credential; a model-wide cooldown would disable working
 		// native calls for the same model, so keep it request-scoped.
-		if httpResp.StatusCode == http.StatusNotFound || httpResp.StatusCode == http.StatusMethodNotAllowed {
+		if openAICompatRequestScopedUpstreamStatus(httpResp.StatusCode) {
 			err = cliproxyauth.NewRequestScopedError(string(body), httpResp.StatusCode)
 			return resp, err
 		}
@@ -1966,7 +1978,9 @@ func openAICompatUpstreamQuery(query neturl.Values) neturl.Values {
 	}
 	out := make(neturl.Values, len(query))
 	for key, values := range query {
-		switch strings.ToLower(strings.TrimSpace(key)) {
+		// Match exactly: the host only consumes these spellings, so a provider
+		// parameter such as "Key" or "key " must be forwarded untouched.
+		switch key {
 		case "key", "auth_token":
 			continue
 		}
@@ -1987,49 +2001,75 @@ func openAICompatHasPayloadRules(cfg *config.Config) bool {
 		len(payload.Replace) > 0 || len(payload.Filter) > 0
 }
 
+// errRawBodyTooLarge marks a decoded body that exceeds the limit.
+var errRawBodyTooLarge = errors.New("decoded body exceeds the limit")
+
+// openAICompatRequestScopedUpstreamStatus lists upstream statuses caused by the
+// caller's request rather than the credential, so they must not cool it down.
+func openAICompatRequestScopedUpstreamStatus(status int) bool {
+	switch status {
+	case http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusNotAcceptable, http.StatusLengthRequired,
+		http.StatusRequestURITooLong, http.StatusUnsupportedMediaType,
+		http.StatusRequestHeaderFieldsTooLarge:
+		return true
+	}
+	return false
+}
+
 // openAICompatDecodeRawRequestBody decodes a compressed inbound body. The raw
 // path forwards the payload before translating it, so an encoded body would
 // otherwise skip alias resolution and payload rules and reach the provider
-// without its Content-Encoding.
-func openAICompatDecodeRawRequestBody(body []byte, contentEncoding string) ([]byte, error) {
-	encoding := strings.ToLower(strings.TrimSpace(contentEncoding))
-	if encoding == "" || encoding == "identity" {
+// without its Content-Encoding. Stacked encodings are decoded outermost first.
+func openAICompatDecodeRawRequestBody(body []byte, headers http.Header) ([]byte, error) {
+	encoding := strings.Join(headers.Values("Content-Encoding"), ",")
+	if strings.TrimSpace(encoding) == "" {
 		return body, nil
 	}
-	var reader io.Reader
-	switch encoding {
-	case "gzip":
-		zr, err := gzip.NewReader(bytes.NewReader(body))
-		if err != nil {
-			return nil, fmt.Errorf("decode gzip request body: %w", err)
-		}
-		defer func() {
-			if errClose := zr.Close(); errClose != nil {
-				log.Warnf("openai compat executor: close request gzip reader: %v", errClose)
-			}
-		}()
-		reader = zr
-	case "deflate":
-		zr, err := zlib.NewReader(bytes.NewReader(body))
-		if err != nil {
-			return nil, fmt.Errorf("decode deflate request body: %w", err)
-		}
-		defer func() {
-			if errClose := zr.Close(); errClose != nil {
-				log.Warnf("openai compat executor: close request zlib reader: %v", errClose)
-			}
-		}()
-		reader = zr
-	default:
-		return nil, fmt.Errorf("unsupported content encoding %q on a declared upstream path", encoding)
-	}
-	const maxDecodedRequestBytes = 32 << 20
-	decoded, err := io.ReadAll(io.LimitReader(reader, maxDecodedRequestBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("decode request body: %w", err)
-	}
-	if len(decoded) > maxDecodedRequestBytes {
-		return nil, fmt.Errorf("decoded request body exceeds the limit")
+	decoded, errDecode := openAICompatDecodeRawBody(body, encoding, 32<<20)
+	if errDecode != nil {
+		return nil, errDecode
 	}
 	return decoded, nil
+}
+
+// openAICompatDecodeRawResponseBody decodes a compressed upstream response.
+func openAICompatDecodeRawResponseBody(body []byte, headers http.Header) ([]byte, error) {
+	encoding := strings.Join(headers.Values("Content-Encoding"), ",")
+	if strings.TrimSpace(encoding) == "" {
+		return body, nil
+	}
+	return openAICompatDecodeRawBody(body, encoding, 64<<20)
+}
+
+func openAICompatDecodeRawBody(body []byte, encoding string, limit int64) ([]byte, error) {
+	decoded, errDecode := helps.DecodeResponseBody(io.NopCloser(bytes.NewReader(body)), http.Header{"Content-Encoding": []string{encoding}})
+	if errDecode != nil {
+		return nil, errDecode
+	}
+	defer func() {
+		if errClose := decoded.Close(); errClose != nil {
+			log.Warnf("openai compat executor: close body decoder: %v", errClose)
+		}
+	}()
+	out, errRead := io.ReadAll(io.LimitReader(decoded, limit+1))
+	if errRead != nil {
+		return nil, fmt.Errorf("decode body: %w", errRead)
+	}
+	if int64(len(out)) > limit {
+		return nil, errRawBodyTooLarge
+	}
+	return out, nil
+}
+
+// openAICompatMetadataWithRequestPath copies metadata with the request path set
+// to the declared endpoint, matching the JSON raw path so endpoint-scoped rules
+// apply to multipart bodies too.
+func openAICompatMetadataWithRequestPath(metadata map[string]any, requestPath string) map[string]any {
+	out := make(map[string]any, len(metadata)+1)
+	for key, value := range metadata {
+		out[key] = value
+	}
+	out[cliproxyexecutor.RequestPathMetadataKey] = requestPath
+	return out
 }
