@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type endpointKey struct{}
@@ -30,8 +31,9 @@ type responseStatusHolder struct {
 }
 
 type responseHeadersHolder struct {
-	mu      sync.RWMutex
-	headers http.Header
+	mu       sync.RWMutex
+	headers  http.Header
+	observed map[string]time.Time
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -123,6 +125,11 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
+	holder.observed = make(map[string]time.Time, len(headers))
+	now := time.Now()
+	for key := range headers {
+		holder.observed[http.CanonicalHeaderKey(key)] = now
+	}
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
@@ -140,12 +147,17 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if holder.headers == nil {
 		holder.headers = make(http.Header, len(headers))
 	}
+	if holder.observed == nil {
+		holder.observed = make(map[string]time.Time)
+	}
+	now := time.Now()
 	for key, values := range headers {
 		canonicalKey := http.CanonicalHeaderKey(key)
 		if canonicalKey == "" {
 			continue
 		}
 		holder.headers[canonicalKey] = append([]string(nil), values...)
+		holder.observed[canonicalKey] = now
 	}
 }
 
@@ -182,4 +194,23 @@ func cloneHTTPHeader(src http.Header) http.Header {
 		dst[key] = append([]string(nil), values...)
 	}
 	return dst
+}
+
+// GetResponseHeaderObservations returns an atomic snapshot of values and their
+// receipt times. Merge events update timestamps only for the headers they carry.
+func GetResponseHeaderObservations(ctx context.Context) (http.Header, map[string]time.Time) {
+	if ctx == nil {
+		return nil, nil
+	}
+	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
+	if !ok || holder == nil {
+		return nil, nil
+	}
+	holder.mu.RLock()
+	defer holder.mu.RUnlock()
+	observed := make(map[string]time.Time, len(holder.observed))
+	for key, at := range holder.observed {
+		observed[key] = at
+	}
+	return cloneHTTPHeader(holder.headers), observed
 }

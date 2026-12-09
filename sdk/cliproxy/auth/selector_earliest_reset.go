@@ -91,30 +91,33 @@ func routingSnapshotExhausted(snapshot *RoutingQuotaSnapshot, now time.Time, mod
 	if snapshot == nil {
 		return false
 	}
-	expired := false
-	for _, w := range applicableRoutingWindows(snapshot, model...) {
-		if w.RemainingFraction == nil || *w.RemainingFraction != 0 {
-			continue
-		}
+	windows := routingBlockingWindows(snapshot, model...)
+	if len(windows) == 0 {
+		return snapshot.Denied
+	}
+	for _, w := range windows {
 		if w.ResetAt.IsZero() || w.ResetAt.After(now) {
 			return true
 		}
-		expired = true
 	}
-	return !expired && snapshot.Denied
+	return false
 }
 
 // Devin refresh observations describe the metered pool, not every model. Under
 // model-level cooling, actual model cooldowns remain authoritative; normalized
 // sources may still explicitly supply scoped windows.
 func routingQuotaExhaustedForRequest(ctx context.Context, auth *Auth, now time.Time, model string) bool {
+	return routingSnapshotExhausted(routingSnapshotForRequest(ctx, auth, now, model), now, model)
+}
+
+func routingSnapshotForRequest(ctx context.Context, auth *Auth, now time.Time, model string) *RoutingQuotaSnapshot {
 	if auth != nil && strings.EqualFold(auth.Provider, "devin") && ctx != nil && ctx.Value(routingQuotaDevinModelCoolingKey{}) == true {
 		if freshRoutingSnapshot(auth.Quota.Routing, now) {
-			return routingSnapshotExhausted(auth.Quota.Routing, now, model)
+			return auth.Quota.Routing
 		}
-		return false
+		return nil
 	}
-	return routingQuotaExhausted(auth, now, model)
+	return routingSnapshotForAuth(auth, now, model)
 }
 
 func filterRoutingQuotaAuths(ctx context.Context, auths []*Auth, now time.Time, model string) []*Auth {
@@ -215,7 +218,7 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	rootApplies := auth.Quota.observationModel == "" || sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel)
 	if codex {
 		prefix := codexRoutingQuotaPrefix(auth, model)
-		rootApplies = prefix != "" && (rootApplies || prefix != "X-Codex-")
+		rootApplies = codexRoutingObservationHasPool(auth, model) && (rootApplies || prefix != "X-Codex-")
 	}
 	var selected *Auth
 	if rootApplies {
@@ -230,7 +233,7 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		copyAuth.Quota = state.Quota
 		if codex {
 			prefix := codexRoutingQuotaPrefix(&copyAuth, model)
-			scoped = scoped || prefix != "" && prefix != "X-Codex-"
+			scoped = codexRoutingObservationHasPool(&copyAuth, model) && (scoped || prefix != "X-Codex-" || state.Quota.observationModel == "")
 		}
 		if !scoped {
 			continue
@@ -256,21 +259,10 @@ func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model stri
 	if !routingQuotaExhaustedForRequest(ctx, a, now, model) {
 		return time.Time{}
 	}
-	snapshot := routingSnapshotForAuth(a, now, model)
+	snapshot := routingSnapshotForRequest(ctx, a, now, model)
 	var next time.Time
-	windows := applicableRoutingWindows(snapshot, model)
-	exhausted, unknown := false, false
-	for _, w := range windows {
-		exhausted = exhausted || w.RemainingFraction != nil && *w.RemainingFraction == 0
-		unknown = unknown || w.RemainingFraction == nil
-	}
-	for _, w := range windows {
-		blocks := w.RemainingFraction != nil && *w.RemainingFraction == 0
-		// Blanket denial only supplies a deadline when no exhausted window is known.
-		if !exhausted && snapshot.Denied {
-			blocks = !unknown || w.RemainingFraction == nil
-		}
-		if blocks && w.ResetAt.After(next) && w.ResetAt.After(now) {
+	for _, w := range routingBlockingWindows(snapshot, model) {
+		if w.ResetAt.After(next) && w.ResetAt.After(now) {
 			next = w.ResetAt
 		}
 	}
@@ -343,4 +335,46 @@ func (m *Manager) IsAuthAvailableForModel(auth *Auth, model string, now time.Tim
 	}
 	ctx := m.withRoutingQuotaResolver(context.Background())
 	return !routingQuotaExhaustedForRequest(ctx, auth, now, model)
+}
+
+// Availability and retry hints must use exactly the same blocking windows.
+func routingBlockingWindows(snapshot *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
+	if snapshot == nil {
+		return nil
+	}
+	windows := applicableRoutingWindows(snapshot, models...)
+	blocked := make([]RoutingQuotaWindow, 0, len(windows))
+	unknown := false
+	for _, w := range windows {
+		if w.RemainingFraction == nil {
+			unknown = true
+		}
+		if w.RemainingFraction != nil && *w.RemainingFraction == 0 {
+			blocked = append(blocked, w)
+		}
+	}
+	if len(blocked) > 0 || !snapshot.Denied {
+		return blocked
+	}
+	for _, w := range windows {
+		if !unknown || w.RemainingFraction == nil {
+			blocked = append(blocked, w)
+		}
+	}
+	return blocked
+}
+
+func codexRoutingObservationHasPool(auth *Auth, model string) bool {
+	prefix := codexRoutingQuotaPrefix(auth, model)
+	if prefix == "" {
+		return false
+	}
+	for key := range auth.Quota.Signals {
+		k := strings.ToLower(key)
+		p := strings.ToLower(prefix)
+		if k == p+"allowed" || k == p+"limit-reached" || strings.HasPrefix(k, p+"primary-") || strings.HasPrefix(k, p+"secondary-") {
+			return true
+		}
+	}
+	return false
 }

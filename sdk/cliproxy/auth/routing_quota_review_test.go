@@ -839,7 +839,89 @@ func TestEarliestResetUnscopedMainResponseRetainsSparkObservation(t *testing.T) 
 			if !routingQuotaExhausted(current, time.Now(), spark) {
 				t.Fatal("explicit Spark pool reported by another model was lost")
 			}
+			record(a.ID, main, 100)
+			record(a.ID, spark, 20)
+			current, _ = m.GetByID(a.ID)
+			if !routingQuotaExhausted(current, time.Now(), main) {
+				t.Fatal("Spark-only response erased main quota")
+			}
+			got, err = m.SelectAuth(context.Background(), "codex", main, cliproxyexecutor.Options{})
+			if err != nil || got == nil || got.ID != b.ID {
+				t.Fatalf("picked exhausted main pool: %v %v", got, err)
+			}
+			record(a.ID, main, 20)
+			current, _ = m.GetByID(a.ID)
+			if routingQuotaExhausted(current, time.Now(), main) {
+				t.Fatal("newer main observation ignored")
+			}
 
 		})
+	}
+}
+
+func TestRoutingBlanketDenialExpiresAtBlockingReset(t *testing.T) {
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	remaining := 0.5
+	for _, windows := range [][]RoutingQuotaWindow{
+		{{PeriodSeconds: 18000, ResetAt: now.Add(5 * time.Second)}},
+		{{PeriodSeconds: 18000, ResetAt: now.Add(5 * time.Second)}, {PeriodSeconds: 604800, ResetAt: now.Add(time.Hour), RemainingFraction: &remaining}},
+		{{PeriodSeconds: 18000, ResetAt: now.Add(3 * time.Second)}, {PeriodSeconds: 604800, ResetAt: now.Add(5 * time.Second)}},
+	} {
+		a := &Auth{Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Denied: true, Windows: windows}}}
+		if !routingQuotaExhausted(a, now) || !routingQuotaRetryAt(context.Background(), a, now, "model").Equal(now.Add(5*time.Second)) {
+			t.Fatal("unexpected initial denial deadline")
+		}
+		if routingQuotaExhausted(a, now.Add(5*time.Second)) {
+			t.Fatal("denial survived its advertised reset")
+		}
+	}
+}
+
+func TestRoutingRelativeResetUsesHeaderReceipt(t *testing.T) {
+	received := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	for _, prefix := range []string{"X-Codex-", "X-Codex-Bengalfox-", "X-Codex-Additional-GPT-5.3-Codex-Spark-"} {
+		relative, absolute := prefix+"Primary-Reset-After-Seconds", prefix+"Primary-Reset-At"
+		h := http.Header{}
+		h.Set(relative, "5")
+		times := map[string]time.Time{http.CanonicalHeaderKey(relative): received}
+		normalized := routingAbsoluteResetHeaders(h, times)
+		if normalized.Get(absolute) != fmt.Sprint(received.Add(5*time.Second).Unix()) || h.Get(absolute) != "" {
+			t.Fatal("relative reset was not anchored without mutating headers")
+		}
+		// Stream completion is a minute later; the five-second reset has already passed.
+		a := &Auth{Quota: QuotaState{ObservedAt: received.Add(time.Minute), Signals: map[string]string{http.CanonicalHeaderKey(absolute): normalized.Get(absolute), http.CanonicalHeaderKey(relative): "5"}}}
+		if codexWindowReset(a, prefix+"Primary-").After(a.Quota.ObservedAt) {
+			t.Fatal("completion time postponed the reset")
+		}
+		h.Set(absolute, fmt.Sprint(received.Add(time.Hour).Unix()))
+		times[http.CanonicalHeaderKey(absolute)] = received
+		if routingAbsoluteResetHeaders(h, times).Get(absolute) != h.Get(absolute) {
+			t.Fatal("explicit absolute reset was overwritten")
+		}
+		times[http.CanonicalHeaderKey(relative)] = received.Add(time.Second)
+		if routingAbsoluteResetHeaders(h, times).Get(absolute) != fmt.Sprint(received.Add(6*time.Second).Unix()) {
+			t.Fatal("new relative event failed to replace older absolute reset")
+		}
+	}
+}
+
+func TestRoutingDevinScopedRetryUsesSameSnapshotAsSelection(t *testing.T) {
+	now := time.Now()
+	zero := 0.0
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	cfg := &internalconfig.Config{}
+	cfg.Devin.ModelLevelCooling = true
+	m.SetConfig(cfg)
+	a := &Auth{Provider: "devin", Status: StatusActive}
+	a.Quota.ObservedAt = now
+	a.Quota.Signals = map[string]string{"daily_quota_remaining_percent": "100", "daily_quota_reset_at": now.Add(time.Hour).Format(time.RFC3339)}
+	a.Quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now.Add(-time.Second), Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: now.Add(5 * time.Second), RemainingFraction: &zero, Models: []string{"model"}}}}
+
+	ctx := m.withRoutingQuotaResolver(context.Background())
+	if !routingQuotaExhaustedForRequest(ctx, a, now, "model") || !routingQuotaRetryAt(ctx, a, now, "model").Equal(now.Add(5*time.Second)) {
+		t.Fatal("selection and retry used different observations")
+	}
+	if routingQuotaExhaustedForRequest(ctx, a, now, "sibling") {
+		t.Fatal("scoped snapshot blocked sibling")
 	}
 }

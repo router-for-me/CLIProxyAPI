@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"math"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -311,4 +312,33 @@ func routingResetForAuth(auth *Auth, now time.Time, model ...string) routingRese
 		}
 	}
 	return choice
+}
+
+func routingAbsoluteResetHeaders(headers http.Header, received map[string]time.Time) http.Header {
+	out := headers.Clone()
+	for key := range headers {
+		lower := strings.ToLower(key)
+		if !strings.HasPrefix(lower, "x-codex-") || !strings.HasSuffix(lower, "-reset-after-seconds") {
+			continue
+		}
+		at := received[http.CanonicalHeaderKey(key)]
+		if at.IsZero() {
+			continue
+		}
+		seconds, err := strconv.ParseInt(headers.Get(key), 10, 64)
+		if err != nil || seconds < 0 || seconds > 31*24*3600 {
+			continue
+		}
+		absoluteKey := key[:len(key)-len("Reset-After-Seconds")] + "Reset-At"
+		if absolute, err := strconv.ParseInt(headers.Get(absoluteKey), 10, 64); err == nil && absolute > 0 && !received[http.CanonicalHeaderKey(absoluteKey)].Before(at) {
+			continue
+		}
+		reset := at.Add(time.Duration(seconds) * time.Second)
+		epoch := reset.Unix()
+		if reset.Nanosecond() > 0 {
+			epoch++
+		}
+		out.Set(absoluteKey, strconv.FormatInt(epoch, 10))
+	}
+	return out
 }

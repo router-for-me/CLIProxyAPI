@@ -2267,7 +2267,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		responseHeaders, headerReceipt := internallogging.GetResponseHeaderObservations(ctx)
+		if strings.EqualFold(result.Provider, "codex") {
+			responseHeaders = routingAbsoluteResetHeaders(responseHeaders, headerReceipt)
+		}
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
