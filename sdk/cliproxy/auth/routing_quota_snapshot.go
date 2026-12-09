@@ -172,6 +172,9 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 		}
 		snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
 		snapshot.deniedAt = codexQuotaComponentAt(auth.Quota, pool)
+		if auth.Quota.poolObservedAt[pool+"Denial-Recovered"].After(snapshot.deniedAt) {
+			snapshot.Denied = false
+		}
 		for _, name := range []string{"Primary", "Secondary"} {
 			prefix := pool + name + "-"
 			minutes, err := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)

@@ -3,6 +3,7 @@ package auth
 import (
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -10,7 +11,7 @@ import (
 // retainCodexRoutingPools keeps independent pools across partial responses. The
 // public Signals field remains a single response snapshot. Pool observations are
 // runtime-only and carry their own receipt time and model scope.
-func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[string]time.Time, fallback time.Time, model, route string) bool {
+func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[string]time.Time, fallback time.Time, model, route string, successful ...bool) bool {
 	pools := make(map[string]map[string]string)
 	for key, value := range collectQuotaSignals("codex", headers) {
 		prefix := codexQuotaPoolPrefix(key)
@@ -30,6 +31,9 @@ func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[s
 		}
 		incoming := QuotaState{ObservedAt: fallback, Signals: signals, observationModel: scope, observationRouteModel: routeScope}
 		incoming.recordCodexPoolReceipts(received)
+		if len(successful) > 0 && successful[0] {
+			incoming.recordCodexSuccessfulWindows()
+		}
 		key := prefix + "\x00" + scope
 		previous, exists := q.routingPools[key]
 		merged, updated := mergeCodexPoolObservation(previous, incoming, prefix, q.routingResetAt)
@@ -195,6 +199,11 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			}
 		}
 		dst.poolObservedAt[component] = at
+		successKey := component + "Confirmed-Success"
+		delete(dst.poolObservedAt, successKey)
+		if successAt := src.poolObservedAt[successKey]; successAt.Equal(at) {
+			dst.poolObservedAt[successKey] = successAt
+		}
 		if at.After(dst.ObservedAt) {
 			dst.ObservedAt = at
 		}
@@ -206,6 +215,15 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			dst.Signals[prefix+"Limit-Name"] = name
 		}
 	}
+	clearedKey := prefix + "Denial-Recovered"
+	if at := src.poolObservedAt[clearedKey]; at.After(dst.poolObservedAt[clearedKey]) && (resetAt.IsZero() || at.After(resetAt)) {
+		if dst.poolObservedAt == nil {
+			dst.poolObservedAt = make(map[string]time.Time)
+		}
+		dst.poolObservedAt[clearedKey] = at
+		changed = true
+	}
+	changed = dst.retireCodexDenial(prefix) || changed
 	return dst, changed
 }
 
@@ -271,4 +289,57 @@ func codexRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
 	out := *auth
 	out.Quota = merged
 	return &out
+}
+
+// Success is tied to each window's receipt, never to turn completion or a
+// different pool's later event. Probes alone do not prove inference recovery.
+func (q *QuotaState) recordCodexSuccessfulWindows() {
+	if q.poolObservedAt == nil {
+		q.poolObservedAt = make(map[string]time.Time)
+	}
+	for key, value := range q.Signals {
+		if !strings.HasSuffix(key, "Used-Percent") {
+			continue
+		}
+		component := codexQuotaComponentPrefix(key)
+		minutes, err := strconv.ParseInt(q.Signals[component+"Window-Minutes"], 10, 64)
+		used, errUsed := strconv.ParseFloat(value, 64)
+		if component != "" && err == nil && minutes > 0 && errUsed == nil && used >= 0 && used < 100 {
+			q.poolObservedAt[component+"Confirmed-Success"] = codexQuotaComponentAt(*q, component)
+		}
+	}
+}
+
+// A fresh successful window can retire an older blanket denial once all known
+// windows have usable usage data. Explicit exhausted windows still block on
+// their own, and unknown siblings keep the conservative blanket denial.
+func (q *QuotaState) retireCodexDenial(prefix string) bool {
+	if !strings.EqualFold(q.Signals[prefix+"Allowed"], "false") && !strings.EqualFold(q.Signals[prefix+"Limit-Reached"], "true") {
+		return false
+	}
+	statusAt := codexQuotaComponentAt(*q, prefix)
+	clearedKey := prefix + "Denial-Recovered"
+	clearedAt := q.poolObservedAt[clearedKey]
+	reported := false
+	for _, name := range []string{"Primary-", "Secondary-"} {
+		component := prefix + name
+		minutesRaw, usedRaw := q.Signals[component+"Window-Minutes"], q.Signals[component+"Used-Percent"]
+		if minutesRaw == "" && usedRaw == "" {
+			continue
+		}
+		reported = true
+		minutes, err := strconv.ParseInt(minutesRaw, 10, 64)
+		used, errUsed := strconv.ParseFloat(usedRaw, 64)
+		if err != nil || minutes <= 0 || errUsed != nil || !(used >= 0 && used <= 100) {
+			return false
+		}
+		if at := q.poolObservedAt[component+"Confirmed-Success"]; used < 100 && at.After(statusAt) && at.After(clearedAt) {
+			clearedAt = at
+		}
+	}
+	if reported && clearedAt.After(statusAt) && clearedAt.After(q.poolObservedAt[clearedKey]) {
+		q.poolObservedAt[clearedKey] = clearedAt
+		return true
+	}
+	return false
 }

@@ -323,9 +323,6 @@ func routingQuotaAvailabilityAuths(ctx context.Context, auths []*Auth, now time.
 			continue
 		}
 		copyAuth := a.Clone()
-		if copyAuth.Quota.NextRecoverAt.After(next) {
-			next = copyAuth.Quota.NextRecoverAt
-		}
 		copyAuth.Quota.Exceeded = true
 		copyAuth.Quota.Reason = "credential_quota"
 		copyAuth.Quota.NextRecoverAt = next

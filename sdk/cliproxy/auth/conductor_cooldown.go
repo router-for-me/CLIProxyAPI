@@ -3064,13 +3064,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				route = canonicalModelKey(result.RouteModel)
 			}
 			if codex {
-				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route)
+				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
 			}
 			observe := func(quota *QuotaState) {
 				if quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
 					quota.observationModel, quota.observationRouteModel = scope, route
 					if codex {
 						quota.recordCodexPoolReceipts(headerReceipt)
+						if result.Success {
+							quota.recordCodexSuccessfulWindows()
+						}
 					}
 				}
 			}
