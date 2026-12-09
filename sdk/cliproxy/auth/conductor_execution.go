@@ -1225,6 +1225,16 @@ func (s *requestAuthIDSet) hasDispatchedOtherLocked(authID string) (hasOther boo
 	return hasOther, incompatible
 }
 
+func (s *requestAuthIDSet) hasDispatchedAntigravityOtherLocked(authID string) bool {
+	authID = strings.TrimSpace(authID)
+	for id, info := range s.dispatched {
+		if id != "" && id != authID && info.provider == "antigravity" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *requestAuthIDSet) hasDispatchedOtherThan(authID string) bool {
 	if s == nil {
 		return false
@@ -1480,7 +1490,8 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 			targetScrubbing = true
 		}
 	}
-	if hasPriorOther && (provider == "antigravity" || attempts.provider == "antigravity" || attempts.signedRequestMaterial) {
+	agHop := provider == "antigravity" || attempts.provider == "antigravity" || attempts.hasDispatchedAntigravityOtherLocked(auth.ID)
+	if hasPriorOther && agHop {
 		if !attempts.allowOrdinaryFailover {
 			return antigravityCredentialReplayError()
 		}
