@@ -1,0 +1,166 @@
+# Keeps this fork on the latest upstream release with our changes on top.
+#
+# Every 12 hours (or by hand) it merges the newest router-for-me/CLIProxyAPI
+# release tag into main, refreshes the prox panel's data layer from the
+# upstream Management Center, then builds and tests both. Only when everything
+# merges cleanly and passes does it push main and tag <upstream-tag>-prox.<n>.
+# That tag push starts release.yaml, which builds the binaries; this workflow
+# then attaches the panel as management.html.
+#
+# A merge conflict or a failing build or test stops the run before anything
+# is pushed. GitHub emails the failure; the run summary lists what broke.
+#
+# SYNC_TOKEN: fine-grained token for this repo with Contents and Workflows
+# read/write. GITHUB_TOKEN can neither push upstream workflow changes nor
+# trigger release.yaml with a tag push.
+name: prox sync
+
+on:
+  schedule:
+    - cron: "23 */12 * * *"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish a release even if upstream has no new release (e.g. after merging our own change)
+        type: boolean
+        default: false
+
+concurrency:
+  group: prox-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: router-for-me/CLIProxyAPI
+  PANEL_UPSTREAM: router-for-me/Cli-Proxy-API-Management-Center
+  GO_VERSION: "1.26.10"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Merge the latest upstream release
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "prox-sync"
+          git config user.email "prox-sync@users.noreply.github.com"
+          upstream_tag="$(gh api "repos/${UPSTREAM}/releases/latest" --jq .tag_name)"
+          echo "upstream_tag=${upstream_tag}" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags "https://github.com/${UPSTREAM}.git" "refs/tags/${upstream_tag}:refs/remotes/upstream/release"
+          if git merge-base --is-ancestor upstream/release HEAD; then
+            echo "Already on ${upstream_tag}." >> "$GITHUB_STEP_SUMMARY"
+          elif ! git merge --no-edit -m "Merge upstream ${upstream_tag}" upstream/release; then
+            {
+              echo "## ${upstream_tag} conflicts with our changes"
+              echo
+              echo "Nothing was pushed. Resolve these files by hand, then run this workflow again:"
+              echo
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            git merge --abort
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Refresh the panel's data layer
+        working-directory: prox-ui
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          git clone --quiet --depth 1 "https://github.com/${PANEL_UPSTREAM}.git" "$RUNNER_TEMP/panel-upstream"
+          cp -r src/core "$RUNNER_TEMP/core-previous"
+          node scripts/vendor.mjs "$RUNNER_TEMP/panel-upstream"
+          if git diff --quiet -- src/core && [ -z "$(git ls-files --others --exclude-standard src/core)" ]; then
+            exit 0
+          fi
+          if bun run type-check && bun test; then
+            git add -A src/core
+            git commit -m "chore(prox-ui): vendor data layer from $(cat src/core/ORIGINAL_REF)"
+          else
+            # The panel keeps working on the previous data layer; the backend sync goes on.
+            rm -rf src/core && cp -r "$RUNNER_TEMP/core-previous" src/core
+            echo "## Panel upstream skipped: its new data layer breaks prox-ui. The previous one is kept." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build and test the backend
+        run: |
+          set -euo pipefail
+          go build ./...
+          go test ./sdk/... ./test/...
+
+      - name: Build the panel
+        working-directory: prox-ui
+        run: |
+          set -euo pipefail
+          bun run type-check
+          bun test
+          bun run build
+          cp dist/index.html "$RUNNER_TEMP/management.html"
+
+      - name: Decide whether to release
+        id: plan
+        env:
+          UPSTREAM_TAG: ${{ steps.merge.outputs.upstream_tag }}
+          FORCE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --tags origin
+          last="$(git tag --list "${UPSTREAM_TAG}-prox.*" --sort=-v:refname | head -n 1)"
+          if [ -z "$last" ]; then
+            next="${UPSTREAM_TAG}-prox.1"
+          elif [ "$FORCE" = "true" ] && [ -n "$(git rev-list "${last}..HEAD")" ]; then
+            next="${UPSTREAM_TAG}-prox.$(( ${last##*-prox.} + 1 ))"
+          else
+            next=""
+          fi
+          echo "tag=${next}" >> "$GITHUB_OUTPUT"
+          echo "Release: ${next:-none (latest is ${last})}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push main and tag the release
+        if: steps.plan.outputs.tag != ''
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+          git tag -a "$TAG" -m "$TAG"
+          git push origin "$TAG"
+
+      - name: Push main
+        if: steps.plan.outputs.tag == ''
+        run: git push origin HEAD:main
+
+      - name: Attach the panel to the release
+        if: steps.plan.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # release.yaml creates the release a few seconds after the tag push.
+          for _ in $(seq 1 60); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$RUNNER_TEMP/management.html" --clobber
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "release ${TAG} was not created by release.yaml" >&2
+          exit 1
