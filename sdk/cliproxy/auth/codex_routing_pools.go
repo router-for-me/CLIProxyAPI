@@ -125,6 +125,16 @@ func (q *QuotaState) recordCodexPoolReceipts(received map[string]time.Time) {
 		if _, ok := q.poolObservedAt[prefix]; !ok {
 			q.poolObservedAt[prefix] = time.Time{}
 		}
+		if key == prefix+"Allowed" || key == prefix+"Limit-Reached" {
+			at := received[key]
+			if at.IsZero() {
+				at = q.ObservedAt
+			}
+			q.poolObservedAt[key] = at
+			if at.After(q.poolObservedAt[prefix]) {
+				q.poolObservedAt[prefix] = at
+			}
+		}
 		if at := received[key]; at.After(q.poolObservedAt[prefix]) {
 			q.poolObservedAt[prefix] = at
 		}
@@ -191,10 +201,24 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		for key := range dst.Signals {
 			if codexQuotaComponentPrefix(key) == component {
 				delete(dst.Signals, key)
+				if component == prefix {
+					delete(dst.poolObservedAt, key)
+				}
 			}
 		}
 		for key, value := range src.Signals {
 			if codexQuotaComponentPrefix(key) == component {
+				if component == prefix {
+					// A partial status event supersedes older sibling boolean fields.
+					flagAt, ok := src.poolObservedAt[key]
+					if !ok {
+						flagAt = at
+					}
+					if !flagAt.Equal(at) {
+						continue
+					}
+					dst.poolObservedAt[key] = flagAt
+				}
 				dst.Signals[key] = value
 			}
 		}
