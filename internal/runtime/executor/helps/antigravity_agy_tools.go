@@ -39,12 +39,19 @@ type AntigravityAGYToolProfile struct {
 // built-in declarations and returns the MCP server list/catalog for the system
 // prompt. It does not map responses yet; that lands with the response mapper.
 func ApplyAntigravityAGYToolProfileDoc(doc *ojson.Doc, opts AntigravityAGYToolProfileOptions) (AntigravityAGYToolProfile, bool) {
+	profile := AntigravityAGYToolProfileFromDoc(doc, opts)
+	return profile, ApplyAntigravityAGYBuiltinToolsDoc(doc, opts.IncludeBuiltins)
+}
+
+// AntigravityAGYToolProfileFromDoc collects the downstream tools and builds
+// the catalog/server state without replacing request.tools. Replay runs between
+// this extraction and the built-in replacement.
+func AntigravityAGYToolProfileFromDoc(doc *ojson.Doc, opts AntigravityAGYToolProfileOptions) AntigravityAGYToolProfile {
 	profile := AntigravityAGYToolProfile{DisabledBuiltins: !opts.IncludeBuiltins}
 	if doc == nil {
-		return profile, false
+		return profile
 	}
 	tools := AntigravityAGYExtractToolsDoc(doc)
-	preservedTools := antigravityAGYPreservedTools(doc)
 	serverName := strings.TrimSpace(opts.ServerName)
 	if serverName == "" {
 		serverName = "tools"
@@ -111,31 +118,34 @@ func ApplyAntigravityAGYToolProfileDoc(doc *ojson.Doc, opts AntigravityAGYToolPr
 	}
 	profile.Catalog = renderAntigravityAGYToolCatalog(serverName, visible, opts.CatalogMode)
 
-	builtins, ok := antigravityAGYBuiltinTools(opts.IncludeBuiltins)
-	if !ok {
-		return profile, false
+	return profile
+}
+
+// ApplyAntigravityAGYBuiltinToolsDoc replaces request.tools with the captured
+// built-ins while preserving native non-function entries.
+func ApplyAntigravityAGYBuiltinToolsDoc(doc *ojson.Doc, includeAll bool) bool {
+	if doc == nil {
+		return false
 	}
-	current := doc.Get("request.tools")
-	if current.Raw == builtins.Raw {
-		return profile, false
+	preservedTools := antigravityAGYPreservedTools(doc)
+	builtins, ok := antigravityAGYBuiltinTools(includeAll)
+	if !ok {
+		return false
 	}
 	container := ojson.NewDocString(`{"functionDeclarations":[]}`)
 	if errSet := container.SetRawBytes("functionDeclarations", []byte(builtins.Raw)); errSet != nil {
-		return profile, false
+		return false
 	}
 	array := ojson.NewDocString(`{"tools":[]}`)
 	if errSet := array.SetRawBytes("tools.0", container.Bytes()); errSet != nil {
-		return profile, false
+		return false
 	}
 	for i, tool := range preservedTools {
 		if errSet := array.SetRawBytes("tools."+strconv.Itoa(i+1), []byte(tool)); errSet != nil {
-			return profile, false
+			return false
 		}
 	}
-	if errSet := doc.SetRawBytes("request.tools", []byte(array.Get("tools").Raw)); errSet != nil {
-		return profile, false
-	}
-	return profile, true
+	return doc.SetRawBytes("request.tools", []byte(array.Get("tools").Raw)) == nil
 }
 
 func antigravityAGYAllowedFunctionNames(doc *ojson.Doc) ([]string, string) {

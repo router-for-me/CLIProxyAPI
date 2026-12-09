@@ -712,6 +712,11 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	helps.CanonicalizeAntigravityLabelsDoc(doc)
 	cliClientProfile := antigravityCLIProfileActive(auth, e.cfg)
 	isAgent := geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, cliClientProfile, antigravityContentProfileIsAGY(e.cfg), derivedSessionIDs...)
+	var (
+		agyToolProfile   *helps.AntigravityAGYToolProfile
+		agyToolOpts      helps.AntigravityAGYToolProfileOptions
+		agyProfileActive bool
+	)
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -770,15 +775,14 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
 		}
 		if isAgent && antigravityContentProfileIsAGY(e.cfg) && strings.Contains(strings.ToLower(selection.ID), "gemini") {
-			opts := helps.AntigravityAGYToolProfileOptions{
+			agyToolOpts = helps.AntigravityAGYToolProfileOptions{
 				IncludeBuiltins: strings.EqualFold(strings.TrimSpace(e.cfg.Antigravity.AGYBuiltinTools), "client"),
 				ServerName:      e.cfg.Antigravity.AGYMCPServerName,
 				CatalogMode:     e.cfg.Antigravity.AGYToolCatalog,
 			}
-			toolProfile, _ := helps.ApplyAntigravityAGYToolProfileDoc(doc, opts)
-			_ = helps.ApplyAntigravityAGYHistoryDoc(doc, opts.ServerName, toolProfile.Tools)
-			_ = helps.ApplyAntigravityAGYContentsDoc(doc)
-			_ = helps.ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, toolProfile.Servers, helps.AntigravityAGYToolPromptSuffix(toolProfile))
+			profile := helps.AntigravityAGYToolProfileFromDoc(doc, agyToolOpts)
+			agyToolProfile = &profile
+			agyProfileActive = true
 		}
 		if isAntigravityPublicCompaction(ctx) {
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
@@ -808,6 +812,12 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	}
 
 	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
+	if agyProfileActive && agyToolProfile != nil {
+		_ = helps.ApplyAntigravityAGYHistoryDoc(doc, agyToolOpts.ServerName, agyToolProfile.Tools)
+		_ = helps.ApplyAntigravityAGYContentsDoc(doc)
+		_ = helps.ApplyAntigravityAGYBuiltinToolsDoc(doc, agyToolOpts.IncludeBuiltins)
+		_ = helps.ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, agyToolProfile.Servers, helps.AntigravityAGYToolPromptSuffix(*agyToolProfile))
+	}
 	if reqOpts.nativeSafetyCategories {
 		if errSafety := helps.NormalizeAntigravityNativeSafetySettingsDoc(doc); errSafety != nil {
 			return out, statusErr{code: http.StatusBadRequest, msg: errSafety.Error(), requestScoped: true, requestStop: true}

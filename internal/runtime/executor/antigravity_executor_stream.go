@@ -1042,6 +1042,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						workingPayload = helps.InjectAntigravityUsageMetadata(workingPayload, combinedUsage)
 					}
 
+					// Capture the unwrapped call shape so the replay ledger matches the
+					// downstream history (the client sees the unwrapped tool call).
+					if antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
+						workingPayload = helps.RewriteAntigravityAGYToolResponse(workingPayload)
+					}
 					// Capture accounting before the client-facing filter renames usage.
 					streamUsage.ObserveAntigravityStream(workingPayload)
 					helps.ObserveAntigravitySafetySignals(antigravityAuthID(auth), workingPayload)
