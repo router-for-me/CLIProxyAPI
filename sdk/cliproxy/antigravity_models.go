@@ -242,6 +242,37 @@ func shouldSkipAntigravityModelProbe(auth *coreauth.Auth, now time.Time) bool {
 	return isAntigravityTokenTerminallySuppressed(auth)
 }
 
+func hasAntigravityRefreshToken(auth *coreauth.Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if token, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(token) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func canHydratePersistedAntigravityHints(auth *coreauth.Auth, cfg *config.Config, now time.Time) bool {
+	if !shouldSkipAntigravityModelProbe(auth, now) {
+		return true
+	}
+	if cfg == nil || cfg.Antigravity.RefreshMode != "lazy" || auth == nil || isAntigravityAuthDisabled(auth) {
+		return false
+	}
+	if auth.RequiresSignIn || coreauth.HasUnauthorizedAuthFailure(auth) || coreauth.HasAntigravityTOSViolation(auth) {
+		return false
+	}
+	if isAntigravityRefreshTerminallyRejected(auth) || isAntigravityTokenTerminallySuppressed(auth) {
+		return false
+	}
+	if auth.Status == coreauth.StatusError || auth.Unavailable || auth.NextRefreshAfter.After(now) {
+		return false
+	}
+	return hasAntigravityRefreshToken(auth)
+}
+
 func (s *Service) pruneStaleAntigravityTerminalFailures(candidates []antigravityTerminalFailureRef) {
 	if s == nil || s.coreManager == nil || len(candidates) == 0 {
 		return
@@ -1084,7 +1115,7 @@ func seedAntigravityCapabilityCacheLocked(cacheKey string, persisted antigravity
 	entry.hints = seeded
 	entry.snapshotCapabilities = buildCoreModelCatalogCapabilities(seeded)
 	entry.persistedRevision = seeded.revision
-	if persistedAntigravityCatalogNeedsDescriptors(seeded.ModelIDs) ||
+	if persistedAntigravityCatalogNeedsDescriptors(seeded.ModelIDs, seeded.catalogModels) ||
 		(aicodeMode != "" && aicodeMode != internalconfig.AntigravityAICodeEndpointModeV1Internal && !seeded.aicodeFlagsLoaded) {
 		entry.expiresAt = time.Time{}
 	} else {
@@ -1096,9 +1127,9 @@ func seedAntigravityCapabilityCacheLocked(cacheKey string, persisted antigravity
 	return entry
 }
 
-// Persisted hints contain IDs but not their descriptions. A catalog with
-// non-static IDs can seed the allowlist, but must not defer live discovery.
-func persistedAntigravityCatalogNeedsDescriptors(ids map[string]struct{}) bool {
+// Persisted hints without descriptors for non-static IDs can seed the allowlist,
+// but must not defer live discovery.
+func persistedAntigravityCatalogNeedsDescriptors(ids map[string]struct{}, catalog map[string]sdkauth.AntigravityCatalogModel) bool {
 	if len(ids) == 0 {
 		return false
 	}
@@ -1109,15 +1140,26 @@ func persistedAntigravityCatalogNeedsDescriptors(ids map[string]struct{}) bool {
 		}
 	}
 	for id := range ids {
-		if _, ok := known[id]; !ok {
-			return true
+		if _, ok := known[id]; ok {
+			continue
 		}
+		if _, ok := catalog[id]; ok {
+			continue
+		}
+		return true
 	}
 	return false
 }
 
 func (s *Service) persistedAntigravityHintsForAuth(auth *coreauth.Auth, endpoint, expectedRouteFingerprint, aicodeMode string) (antigravityModelCapabilityHints, bool) {
-	if auth == nil || auth.RequiresSignIn || antigravityCatalogScopeDenied(auth, aicodeMode) || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) {
+	var cfg *config.Config
+	if s != nil {
+		s.cfgMu.RLock()
+		cfg = s.cfg
+		s.cfgMu.RUnlock()
+	}
+	now := antigravityNowFunc()
+	if auth == nil || auth.RequiresSignIn || antigravityCatalogScopeDenied(auth, aicodeMode) || !canHydratePersistedAntigravityHints(auth, cfg, now) {
 		return antigravityModelCapabilityHints{}, false
 	}
 	activeGrantFP := coreauth.AntigravityAuthGrantFingerprint(auth)
@@ -1128,7 +1170,7 @@ func (s *Service) persistedAntigravityHintsForAuth(auth *coreauth.Auth, endpoint
 		if !exists || current == nil || isAntigravityAuthDisabled(current) || current.RegistrationEpoch != auth.RegistrationEpoch {
 			return antigravityModelCapabilityHints{}, false
 		}
-		if coreauth.AntigravityAuthGrantFingerprint(current) != activeGrantFP || shouldSkipAntigravityModelProbe(current, antigravityNowFunc()) || current.RequiresSignIn ||
+		if coreauth.AntigravityAuthGrantFingerprint(current) != activeGrantFP || !canHydratePersistedAntigravityHints(current, cfg, now) || current.RequiresSignIn ||
 			s.antigravityCapabilityKey(current) != s.antigravityCapabilityKey(auth) {
 			return antigravityModelCapabilityHints{}, false
 		}
@@ -1203,6 +1245,8 @@ func (s *Service) persistAntigravityCapabilityHints(ctx context.Context, auth *c
 
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
+		CatalogModels:                                hints.catalogModels,
+		UnavailableModelIDs:                          hints.unavailableModelIDs,
 		ModelIDs:                                     hints.ModelIDs,
 		WebSearchModelIDs:                            hints.WebSearchModelIDs,
 		DeprecatedModelReroutes:                      hints.deprecatedModelReroutes,
@@ -1233,6 +1277,8 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		return antigravityModelCapabilityHints{}, false
 	}
 	return antigravityModelCapabilityHints{
+		catalogModels:                                hints.CatalogModels,
+		unavailableModelIDs:                          hints.UnavailableModelIDs,
 		ModelIDs:                                     hints.ModelIDs,
 		WebSearchModelIDs:                            hints.WebSearchModelIDs,
 		deprecatedModelReroutes:                      hints.DeprecatedModelReroutes,

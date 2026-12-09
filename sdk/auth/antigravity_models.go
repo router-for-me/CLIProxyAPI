@@ -1110,6 +1110,12 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 			value["aicode_surface_config"] = persistedSC
 		}
 	}
+	if persistedCatalog := buildPersistedAntigravityCatalogModels(hints.CatalogModels, hints.ModelIDs); len(persistedCatalog) > 0 {
+		value["catalog_models"] = persistedCatalog
+	}
+	if items := buildPersistedAntigravityModelSet(hints.UnavailableModelIDs); len(items) > 0 {
+		value["unavailable_model_ids"] = items
+	}
 	return value
 }
 
@@ -1196,7 +1202,11 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	aicodeFlagsLoaded, _ := rawMap["aicode_flags_loaded"].(bool)
 	aicodeSurfaceConfig := parsePersistedAICodeSurfaceConfig(rawMap["aicode_surface_config"])
 	persistedAICodeCatalogEndpoint, _ := rawMap["aicode_catalog_endpoint"].(string)
+	catalogModels := parsePersistedAntigravityCatalogModels(rawMap["catalog_models"], modelIDs)
+	unavailableModelIDs := parsePersistedOptionalAntigravityModelSet(rawMap, "unavailable_model_ids", "unavailableModelIds")
 	return AntigravityModelCapabilityHints{
+		CatalogModels:                                catalogModels,
+		UnavailableModelIDs:                          unavailableModelIDs,
 		ModelIDs:                                     modelIDs,
 		WebSearchModelIDs:                            webSearchModels,
 		DeprecatedModelReroutes:                      deprecatedReroutes,
@@ -1328,6 +1338,208 @@ func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func buildPersistedAntigravityCatalogModels(catalog map[string]AntigravityCatalogModel, modelIDs map[string]struct{}) map[string]any {
+	if len(catalog) == 0 || len(modelIDs) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(modelIDs))
+	for id := range modelIDs {
+		if normalized := NormalizeAntigravityModelID(id); normalized != "" {
+			allowed[normalized] = struct{}{}
+		}
+	}
+	keys := make([]string, 0, len(catalog))
+	byNorm := make(map[string]AntigravityCatalogModel, len(catalog))
+	for id, model := range catalog {
+		normID := NormalizeAntigravityModelID(id)
+		if normID == "" || !validAntigravityCatalogID(normID) {
+			continue
+		}
+		if _, ok := allowed[normID]; !ok {
+			continue
+		}
+		if _, exists := byNorm[normID]; !exists {
+			keys = append(keys, normID)
+		}
+		byNorm[normID] = model
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	if len(keys) > antigravityMaxCatalogModels {
+		keys = keys[:antigravityMaxCatalogModels]
+	}
+	out := make(map[string]any, len(keys))
+	for _, id := range keys {
+		model := byNorm[id]
+		entry := make(map[string]any)
+		if displayName := catalogText(model.DisplayName); displayName != "" {
+			entry["display_name"] = displayName
+		}
+		if description := catalogText(model.Description); description != "" {
+			entry["description"] = description
+		}
+		if limit := catalogLimit(int64(model.InputTokenLimit)); limit > 0 {
+			entry["input_token_limit"] = limit
+		}
+		if limit := catalogLimit(int64(model.OutputTokenLimit)); limit > 0 {
+			entry["output_token_limit"] = limit
+		}
+		if modalities := sanitizePersistedCatalogModalities(model.InputModalities); len(modalities) > 0 {
+			entry["input_modalities"] = stringsToAnySlice(modalities)
+		}
+		if modalities := sanitizePersistedCatalogModalities(model.OutputModalities); len(modalities) > 0 {
+			entry["output_modalities"] = stringsToAnySlice(modalities)
+		}
+		if levels := sanitizePersistedCatalogThinkingLevels(model.ThinkingLevels); len(levels) > 0 {
+			entry["thinking_levels"] = stringsToAnySlice(levels)
+		}
+		out[id] = entry
+	}
+	return out
+}
+
+func parsePersistedAntigravityCatalogModels(raw any, modelIDs map[string]struct{}) map[string]AntigravityCatalogModel {
+	if raw == nil || len(modelIDs) == 0 {
+		return nil
+	}
+	rawMap, ok := raw.(map[string]any)
+	if !ok || len(rawMap) == 0 || len(rawMap) > antigravityMaxCatalogModels {
+		return nil
+	}
+	var out map[string]AntigravityCatalogModel
+	for id, rawEntry := range rawMap {
+		normID := NormalizeAntigravityModelID(id)
+		if normID == "" || !validAntigravityCatalogID(normID) {
+			continue
+		}
+		if _, ok := modelIDs[normID]; !ok {
+			continue
+		}
+		entryMap, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		displayName, _ := entryMap["display_name"].(string)
+		description, _ := entryMap["description"].(string)
+		inLimit, _ := parsePersistedAntigravityInt64(entryMap["input_token_limit"])
+		outLimit, _ := parsePersistedAntigravityInt64(entryMap["output_token_limit"])
+		model := AntigravityCatalogModel{
+			DisplayName:      catalogText(displayName),
+			Description:      catalogText(description),
+			InputTokenLimit:  catalogLimit(inLimit),
+			OutputTokenLimit: catalogLimit(outLimit),
+			InputModalities:  sanitizePersistedCatalogModalities(parsePersistedAntigravityStringSlice(entryMap["input_modalities"])),
+			OutputModalities: sanitizePersistedCatalogModalities(parsePersistedAntigravityStringSlice(entryMap["output_modalities"])),
+			ThinkingLevels:   sanitizePersistedCatalogThinkingLevels(parsePersistedAntigravityStringSlice(entryMap["thinking_levels"])),
+		}
+		if out == nil {
+			out = make(map[string]AntigravityCatalogModel, len(rawMap))
+		}
+		out[normID] = model
+	}
+	return out
+}
+
+func parsePersistedAntigravityInt64(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case int32:
+		return int64(v), true
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < math.MinInt64 || v > float64(math.MaxInt64) {
+			return 0, false
+		}
+		return int64(v), true
+	case string:
+		parsed, errParse := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if errParse != nil {
+			return 0, false
+		}
+		return parsed, true
+	case interface{ Int64() (int64, error) }:
+		parsed, errParse := v.Int64()
+		if errParse != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+func stringsToAnySlice(items []string) []any {
+	out := make([]any, len(items))
+	for i, item := range items {
+		out[i] = item
+	}
+	return out
+}
+
+func parsePersistedAntigravityStringSlice(raw any) []string {
+	switch items := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return items
+	default:
+		return nil
+	}
+}
+
+func sanitizePersistedCatalogModalities(modalities []string) []string {
+	if len(modalities) == 0 {
+		return nil
+	}
+	var out []string
+	for _, raw := range modalities {
+		kind := strings.ToLower(strings.TrimSpace(raw))
+		switch kind {
+		case "image", "audio", "video", "text", "document":
+		default:
+			continue
+		}
+		if !slices.Contains(out, kind) {
+			out = append(out, kind)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func sanitizePersistedCatalogThinkingLevels(levels []string) []string {
+	if len(levels) == 0 {
+		return nil
+	}
+	var out []string
+	for _, raw := range levels {
+		if level := NormalizeAntigravityThinkingLevel(raw); level != "" && !slices.Contains(out, level) {
+			out = append(out, level)
+		}
+	}
+	return out
 }
 
 // AICodeProbeRequest configures a single-shot GET /v1alpha:fetch* control-plane probe
