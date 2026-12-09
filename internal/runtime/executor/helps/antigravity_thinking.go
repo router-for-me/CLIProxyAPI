@@ -192,7 +192,7 @@ func escapeAntigravityOJSONKey(key string) string {
 func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
 	from := opts.SourceFormat.String()
 	level := strings.TrimSpace(string(model.Level))
-	if model.MaxOutputTokens <= 0 || level == "" {
+	if model.MaxOutputTokens <= 0 || level == "" || !strings.HasSuffix(strings.ToLower(model.ID), "-"+strings.ToLower(level)) {
 		return ApplyRequestThinkingDoc(doc, req, opts, from, "antigravity", "antigravity")
 	}
 	if from == "" {

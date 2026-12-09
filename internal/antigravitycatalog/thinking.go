@@ -1,6 +1,67 @@
 package antigravitycatalog
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
+
+// PreferredThinkingLevels defines the deterministic fallback order when resolving
+// a base thinking-group model name without an explicit or matched thinking level.
+var PreferredThinkingLevels = []string{"medium", "high", "low", "xhigh", "max", "minimal"}
+
+// SelectDefaultThinkingLevel chooses the preferred eligible level from a thinking
+// group's level-to-max-output-token map. Only levels with limit > 0 are eligible.
+func SelectDefaultThinkingLevel(levels map[string]int, eligible func(level string) bool) string {
+	if len(levels) == 0 {
+		return ""
+	}
+	for _, level := range PreferredThinkingLevels {
+		if limit, ok := levels[level]; ok && limit > 0 && (eligible == nil || eligible(level)) {
+			return level
+		}
+	}
+	remaining := make([]string, 0, len(levels))
+	for level, limit := range levels {
+		if limit > 0 && (eligible == nil || eligible(level)) {
+			remaining = append(remaining, level)
+		}
+	}
+	if len(remaining) == 0 {
+		return ""
+	}
+	slices.Sort(remaining)
+	return remaining[0]
+}
+
+// OrderThinkingLevels returns levels ordered by PreferredThinkingLevels followed
+// by any remaining levels sorted lexicographically.
+func OrderThinkingLevels(levels []string) []string {
+	if len(levels) <= 1 {
+		return slices.Clone(levels)
+	}
+	present := make(map[string]struct{}, len(levels))
+	for _, level := range levels {
+		if level != "" {
+			present[level] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(present))
+	for _, pref := range PreferredThinkingLevels {
+		if _, ok := present[pref]; ok {
+			out = append(out, pref)
+			delete(present, pref)
+		}
+	}
+	if len(present) > 0 {
+		rest := make([]string, 0, len(present))
+		for level := range present {
+			rest = append(rest, level)
+		}
+		slices.Sort(rest)
+		out = append(out, rest...)
+	}
+	return out
+}
 
 // ValidThinkingSuffix reports whether a catalog suffix consists of ASCII
 // alphanumeric segments joined by single hyphens.
