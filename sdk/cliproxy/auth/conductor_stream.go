@@ -260,10 +260,13 @@ func isConfirmedCanceledTerminalCredentialError(provider string, err error) bool
 }
 
 func shouldRecordCanceledUpstreamError(provider string, err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if retryAfterFromError(err) != nil {
+		return true
+	}
+	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
 		return true
 	}
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
