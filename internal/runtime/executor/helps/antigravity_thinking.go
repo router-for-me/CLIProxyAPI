@@ -33,17 +33,50 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 }
 
 // TranslationModelInfo uses the selected snapshot's explicit search capability
-// when changing models. A missing capability is not a hint to consult the registry.
+// when changing models or when the credential snapshot carries an explicit
+// web search override. A missing capability on a changed model is not a hint to
+// consult the registry.
 func (model AntigravityRequestModel) TranslationModelInfo(req cliproxyexecutor.Request, baseModel string, from sdktranslator.Format) *registry.ModelInfo {
 	if model.ID == baseModel {
-		if from == sdktranslator.FormatClaude {
-			// Keep the legacy Claude capability lookup when no variant was selected.
+		if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil {
+			homeVeto := info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil && !*info.NativeCapabilities.WebSearch
+			if model.WebSearchExplicit {
+				ws := model.WebSearch && !homeVeto
+				if from != sdktranslator.FormatClaude {
+					cloned := *info
+					if cloned.NativeCapabilities != nil {
+						caps := *cloned.NativeCapabilities
+						caps.WebSearch = &ws
+						cloned.NativeCapabilities = &caps
+					} else {
+						cloned.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &ws}
+					}
+					cloned.SupportsWebSearch = ws
+					return &cloned
+				}
+				return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+			}
+			if homeVeto {
+				if from == sdktranslator.FormatClaude {
+					ws := false
+					return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: false, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+				}
+				return info
+			}
+			if from != sdktranslator.FormatClaude {
+				return info
+			}
+			// Keep the legacy Claude capability lookup when neither snapshot nor request vetoes web search.
 			return nil
 		}
-		info, _ := cliproxyauth.ResolvedModelInfo(req)
-		return info
+		if model.WebSearchExplicit {
+			ws := model.WebSearch
+			return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+		}
+		return nil
 	}
-	return &registry.ModelInfo{ID: model.ID, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &model.WebSearch}}
+	ws := model.WebSearch
+	return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
 }
 
 const minClaudeThinkingBudget int64 = 1024

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -346,5 +347,81 @@ func TestApplyAntigravityRequestThinkingDoc_PreservesThinkingConfigFlags(t *test
 				t.Fatalf("enableThinking = %q (type=%v), want %v; body=%s", enableThinking.Raw, enableThinking.Type, tc.wantEnable, doc.String())
 			}
 		})
+	}
+}
+
+func TestAntigravityRequestModelTranslationModelInfoExplicitVetoPrecedence(t *testing.T) {
+	disabled := false
+	enabled := true
+	homeDisabled := &registry.ModelInfo{
+		ID:                 "gemini-4-neon-high",
+		ContextLength:      1048576,
+		SupportsWebSearch:  false,
+		NativeCapabilities: &registry.NativeCapabilities{WebSearch: &disabled},
+	}
+	homeEnabled := &registry.ModelInfo{
+		ID:                 "gemini-4-neon-high",
+		ContextLength:      1048576,
+		SupportsWebSearch:  true,
+		NativeCapabilities: &registry.NativeCapabilities{WebSearch: &enabled},
+	}
+
+	// Snapshot true + Home explicit false on same direct target -> Home veto wins.
+	snapTrue := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-high",
+			WebSearch:         true,
+			WebSearchExplicit: true,
+		},
+	}
+	reqHomeVeto := cliproxyexecutor.Request{
+		Model:    "gemini-4-neon-high",
+		Metadata: map[string]any{"cliproxy.resolved_home_model_info": homeDisabled},
+	}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude} {
+		info := snapTrue.TranslationModelInfo(reqHomeVeto, "gemini-4-neon-high", format)
+		if info == nil || info.SupportsWebSearch || info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil || *info.NativeCapabilities.WebSearch {
+			t.Fatalf("format=%s snapshot=true home=false -> %+v, want explicit false veto", format, info)
+		}
+		if format != sdktranslator.FormatClaude && info.ContextLength != 1048576 {
+			t.Fatalf("format=%s lost preserved ModelInfo fields: %+v", format, info)
+		}
+	}
+
+	// Snapshot explicit false + Home true on same direct target -> Snapshot veto wins.
+	snapFalse := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-high",
+			WebSearch:         false,
+			WebSearchExplicit: true,
+		},
+	}
+	reqHomeEnabled := cliproxyexecutor.Request{
+		Model:    "gemini-4-neon-high",
+		Metadata: map[string]any{"cliproxy.resolved_home_model_info": homeEnabled},
+	}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude} {
+		info := snapFalse.TranslationModelInfo(reqHomeEnabled, "gemini-4-neon-high", format)
+		if info == nil || info.SupportsWebSearch || info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil || *info.NativeCapabilities.WebSearch {
+			t.Fatalf("format=%s snapshot=false home=true -> %+v, want explicit false veto", format, info)
+		}
+	}
+	// Snapshot absent (WebSearchExplicit=false) + Home explicit false on same direct target -> Home veto wins.
+	snapAbsent := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-high",
+			WebSearch:         false,
+			WebSearchExplicit: false,
+		},
+	}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude} {
+		info := snapAbsent.TranslationModelInfo(reqHomeVeto, "gemini-4-neon-high", format)
+		if info == nil || info.SupportsWebSearch || info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil || *info.NativeCapabilities.WebSearch {
+			t.Fatalf("format=%s snapshot=absent home=false -> %+v, want explicit false veto", format, info)
+		}
+	}
+	// Ensure Home ModelInfo was not mutated in place.
+	if !homeEnabled.SupportsWebSearch || !*homeEnabled.NativeCapabilities.WebSearch {
+		t.Fatal("ResolvedModelInfo was mutated in place")
 	}
 }
