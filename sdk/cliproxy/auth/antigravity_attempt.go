@@ -457,25 +457,120 @@ func antigravityRequestedTargetModel(ctx context.Context, auth *Auth, routeModel
 	return selected.ID
 }
 
-func isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx context.Context, auth *Auth, routeModel, checkModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config, now time.Time, clientHeaders ...http.Header) bool {
-	if isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, checkModel, now, clientHeaders...) {
-		return true
-	}
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || len(auth.ModelStates) == 0 {
+func hasRequestedAntigravityThinkingLevel(routeModel string, opts cliproxyexecutor.Options) bool {
+	if len(opts.OriginalRequest) == 0 && !thinking.ParseSuffix(routeModel).HasSuffix {
 		return false
+	}
+	from := strings.TrimSpace(opts.SourceFormat.String())
+	if from == "" {
+		from = "antigravity"
+	}
+	return thinking.RequestedAntigravityThinkingLevel(opts.OriginalRequest, from, strings.TrimSpace(routeModel)) != ""
+}
+
+func hasAntigravityModelStates(auths []*Auth) bool {
+	for _, candidate := range auths {
+		if candidate != nil && len(candidate.ModelStates) > 0 && strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
+			return true
+		}
+	}
+	return false
+}
+
+// isAuthBlockedForAntigravitySelectionModel checks whether auth is blocked for
+// checkModel, and when an Antigravity candidate is blocked on checkModel, re-checks
+// against the resolved thinking variant (if different). Keeping healthy checkModels
+// untouched preserves post-auth variant interceptors while ensuring a cooldown on
+// one tier (e.g. gemini-4-neon-medium) does not block a healthy sibling tier
+// (e.g. gemini-4-neon-high).
+func isAuthBlockedForAntigravitySelectionModel(
+	ctx context.Context,
+	auth *Auth,
+	routeModel, checkModel string,
+	opts cliproxyexecutor.Options,
+	cfg *internalconfig.Config,
+	now time.Time,
+) (bool, blockReason, time.Time, string) {
+	blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, checkModel, now, opts.Headers)
+	if !blocked || auth == nil || len(auth.ModelStates) == 0 || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return blocked, reason, next, checkModel
+	}
+	requestedTarget := antigravityRequestedTargetModel(ctx, auth, routeModel, checkModel, opts, cfg)
+	if requestedTarget == "" {
+		return blocked, reason, next, checkModel
+	}
+	targetBlocked, targetReason, targetNext := isAuthBlockedForModelForRequest(ctx, auth, requestedTarget, now, opts.Headers)
+	return targetBlocked, targetReason, targetNext, requestedTarget
+}
+
+// antigravityPostInterceptTargetBlockedError revalidates model availability after
+// RequestAfterAuthInterceptor may have rewritten the request body (for example,
+// removing thinkingLevel HIGH or changing it back to a cooled base/sibling tier).
+func antigravityPostInterceptTargetBlockedError(
+	ctx context.Context,
+	auth *Auth,
+	routeModel, checkModel string,
+	reqPayload []byte,
+	opts cliproxyexecutor.Options,
+	cfg *internalconfig.Config,
+	now time.Time,
+) error {
+	if opts.RequestAfterAuthInterceptor == nil || auth == nil || len(auth.ModelStates) == 0 || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return nil
+	}
+	checkOpts := opts
+	if len(checkOpts.OriginalRequest) == 0 && len(reqPayload) > 0 {
+		checkOpts.OriginalRequest = reqPayload
+	}
+	if AntigravityCreditsRequested(ctx) {
+		requestedTarget := antigravityRequestedTargetModel(ctx, auth, routeModel, checkModel, checkOpts, cfg)
+		switched := requestedTarget != "" && !sameCanonicalModelKey(requestedTarget, checkModel)
+		effectiveModel := checkModel
+		if switched {
+			effectiveModel = requestedTarget
+		}
+		allowed := !hasActiveAntigravityCredentialLockout(auth, now)
+		if allowed {
+			state := existingModelState(auth, effectiveModel)
+			if switched {
+				allowed = antigravityCreditsAllowsSwitchedModelState(auth, state, now)
+			} else {
+				allowed = antigravityCreditsAllowsModelState(auth, state, now)
+			}
+		}
+		if allowed {
+			return nil
+		}
+		_, _, next := isAuthBlockedForModelForRequest(ctx, auth, effectiveModel, now, checkOpts.Headers)
+		resetIn := next.Sub(now)
+		if resetIn < 0 {
+			resetIn = 0
+		}
+		return RejectAntigravityTarget(newModelCooldownError(effectiveModel, "antigravity", resetIn))
+	}
+	blocked, _, next, effectiveModel := isAuthBlockedForAntigravitySelectionModel(ctx, auth, routeModel, checkModel, checkOpts, cfg, now)
+	if !blocked {
+		return nil
+	}
+	resetIn := next.Sub(now)
+	if resetIn < 0 {
+		resetIn = 0
+	}
+	return RejectAntigravityTarget(newModelCooldownError(effectiveModel, "antigravity", resetIn))
+}
+
+func isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx context.Context, auth *Auth, routeModel, checkModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config, now time.Time, clientHeaders ...http.Header) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || len(auth.ModelStates) == 0 {
+		return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, checkModel, now, clientHeaders...)
 	}
 	// Prefer the actual target model observed on this request over inferring from
 	// the pre-interceptor request body so a cooldown on a different variant cannot
 	// override the executed variant's classification.
 	if observedModel := antigravityAttemptedModelForAuth(ctx, auth.ID); observedModel != "" {
-		if sameCanonicalModelKey(observedModel, checkModel) {
-			return false
-		}
 		return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, observedModel, now, clientHeaders...)
 	}
-	requestedModel := antigravityRequestedTargetModel(ctx, auth, routeModel, checkModel, opts, cfg)
-	if requestedModel != "" && !sameCanonicalModelKey(requestedModel, checkModel) {
+	if requestedModel := antigravityRequestedTargetModel(ctx, auth, routeModel, checkModel, opts, cfg); requestedModel != "" {
 		return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, requestedModel, now, clientHeaders...)
 	}
-	return false
+	return isAuthBlockedByQuotaOrAuthForModelForRequest(ctx, auth, checkModel, now, clientHeaders...)
 }
