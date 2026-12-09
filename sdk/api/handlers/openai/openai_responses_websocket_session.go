@@ -200,7 +200,7 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	}
 	if (providerKey == "copilot" || providerKey == "devin") && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
 		source := h.AuthManager.ResolveExecutionModel(auth, resolvedModelName)
-		return source != "" && h.responsesWebsocketAuthAvailableForModel(auth, source, now)
+		return source != "" && h.responsesWebsocketAuthAvailableForModel(auth, resolvedModelName, now)
 	}
 	exactModel := strings.TrimSpace(resolvedModelName)
 	if exactModel != "" && exactModel != modelKey && registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, exactModel) {

@@ -44,6 +44,27 @@ func TestEarliestResetAuthoritativeResultQuotaScope(t *testing.T) {
 			if _, err := m.SelectAuth(context.Background(), "codex", "scope-alias2", cliproxyexecutor.Options{}); err != nil {
 				t.Fatalf("blocked unrelated alias: %v", err)
 			}
+			// Route scope-a resolves to scope-b, while scope-alias resolves to
+			// upstream scope-a. A public route must not match an upstream scope.
+			recordRoutingQuota(t, m, a.ID, "scope-a", "scope-alias", "main", 20, time.Now().Add(time.Hour), false)
+			recordRoutingQuota(t, m, a.ID, "scope-b", "scope-a", "main", 100, time.Now().Add(time.Hour), false)
+			current, _ = m.GetByID(a.ID)
+			if !m.IsAuthAvailableForModel(current, "scope-alias", time.Now()) {
+				t.Fatal("route alias leaked another upstream model's exhaustion")
+			}
+			raw := current.Clone()
+			raw.Quota.routingPools = nil
+			if !m.IsAuthAvailableForModel(raw, "scope-alias", time.Now()) {
+				t.Fatal("raw route alias matched resolved upstream scope")
+			}
+
+			if _, err := m.SelectAuth(context.Background(), "codex", "scope-alias", cliproxyexecutor.Options{}); err != nil {
+				t.Fatalf("healthy chained source excluded: %v", err)
+			}
+			if m.IsAuthAvailableForModel(current, "scope-a", time.Now()) {
+				t.Fatal("actual exhausted upstream scope available")
+			}
+
 		})
 	}
 }

@@ -229,7 +229,8 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	}
 	// Explicit side-pool namespaces remain applicable even when the main pool is
 	// scoped to another model or unmapped. Compare applicable observations by age.
-	rootApplies := auth.Quota.observationModel == "" || sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel)
+	// model is already resolved: public route names must never match upstream scopes.
+	rootApplies := auth.Quota.observationModel == "" || sameCanonicalModelKey(model, auth.Quota.observationModel)
 	if codex {
 		prefix := codexRoutingQuotaPrefix(auth, model)
 		rootApplies = codexRoutingObservationHasPool(auth, model) && (rootApplies || prefix != "X-Codex-")
@@ -263,7 +264,7 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		for _, pool := range auth.Quota.routingPools {
 			candidate := *auth
 			candidate.Quota = pool
-			scoped := pool.observationModel == "" || sameCanonicalModelKey(model, pool.observationModel) || pool.observationRouteModel != "" && sameCanonicalModelKey(model, pool.observationRouteModel)
+			scoped := pool.observationModel == "" || sameCanonicalModelKey(model, pool.observationModel)
 			if codexRoutingObservationHasPool(&candidate, model) && scoped && (cached == nil || pool.ObservedAt.After(cached.Quota.ObservedAt)) {
 				cached = &candidate
 			}
