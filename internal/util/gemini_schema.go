@@ -43,6 +43,9 @@ type jsonSchemaCleanOptions struct {
 	preserveAdditionalPropertiesFalse bool
 	preserveAllAdditionalProperties   bool
 	preserveStandardConstraints       bool
+	// keepProtoSchemaConstraints leaves Gemini Schema proto fields in place
+	// (minLength, pattern, format, ...) so they can be protojson-encoded.
+	keepProtoSchemaConstraints bool
 }
 
 // CleanJSONSchemaForAntigravity transforms a tool schema to be compatible with Antigravity API.
@@ -68,6 +71,24 @@ func CleanJSONSchemaForAntigravityTool(jsonStr string, requirePlaceholder bool) 
 // backends accept preserved unions (see Issue 3662 and its regression follow-up).
 func CleanJSONSchemaForAntigravityClaudeTool(jsonStr string, requirePlaceholder bool) string {
 	return cleanJSONSchemaForAntigravityTool(jsonStr, requirePlaceholder, true)
+}
+
+// CleanJSONSchemaForAntigravityGeminiProtoTool is the Antigravity Gemini tool
+// cleaner. It keeps proto Schema constraints and enums that AGY sends, then
+// encodes the document as Gemini protojson (uppercase types, string int64s).
+// Claude VALIDATED continues to use CleanJSONSchemaForAntigravityClaudeTool.
+func CleanJSONSchemaForAntigravityGeminiProtoTool(jsonStr string, requirePlaceholder bool) string {
+	cleaned := cleanJSONSchema(jsonStr, jsonSchemaCleanOptions{
+		addPlaceholder:             requirePlaceholder,
+		addMissingArrayItems:       true,
+		antigravitySemantics:       true,
+		removeToolTitle:            !requirePlaceholder,
+		flattenUnions:              true,
+		flattenMultiBranchUnions:   false,
+		dropAllEnums:               false,
+		keepProtoSchemaConstraints: true,
+	})
+	return EncodeJSONSchemaAsGeminiProtoJSON(cleaned)
 }
 
 func cleanJSONSchemaForAntigravityTool(jsonStr string, requirePlaceholder, flattenMultiBranchUnions bool) string {
@@ -182,7 +203,11 @@ func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	jsonStr = convertConstToEnum(jsonStr)
 	var strippedEnumHints []strippedEnumHint
 	jsonStr, strippedEnumHints = convertEnumValuesToStringsAndCollectHints(jsonStr, options.forceEnumStringType, options.antigravitySemantics)
-	jsonStr = addEnumHints(jsonStr)
+	if !options.keepProtoSchemaConstraints {
+		// AGY keeps enum on Gemini proto Schema and does not duplicate the
+		// values into description. Hints exist to replace dropped enums.
+		jsonStr = addEnumHints(jsonStr)
+	}
 	jsonStr = dropIgnoredEnumsToHints(jsonStr, options)
 	jsonStr = applyStrippedEnumHints(jsonStr, strippedEnumHints)
 	if !options.preserveAdditionalPropertiesFalse && !options.preserveAllAdditionalProperties {
@@ -2035,7 +2060,33 @@ func constraintKeywords(options jsonSchemaCleanOptions) []string {
 	if options.antigravitySemantics {
 		keywords = append(keywords, "minimum", "maximum", "multipleOf")
 	}
+	if options.keepProtoSchemaConstraints {
+		filtered := make([]string, 0, len(keywords))
+		for _, key := range keywords {
+			if _, keep := geminiProtoSchemaConstraintKeywords[key]; keep {
+				continue
+			}
+			filtered = append(filtered, key)
+		}
+		return filtered
+	}
 	return keywords
+}
+
+// geminiProtoSchemaConstraintKeywords are fields on Google's Schema proto.
+// AGY keeps minLength/enum/pattern on Gemini function declarations; stripping
+// them is a Claude VALIDATED workaround, not a Gemini wire requirement.
+var geminiProtoSchemaConstraintKeywords = map[string]struct{}{
+	"minLength":     {},
+	"maxLength":     {},
+	"minItems":      {},
+	"maxItems":      {},
+	"minProperties": {},
+	"maxProperties": {},
+	"pattern":       {},
+	"format":        {},
+	"minimum":       {},
+	"maximum":       {},
 }
 
 func moveConstraintsToDescription(jsonStr string, options jsonSchemaCleanOptions) string {

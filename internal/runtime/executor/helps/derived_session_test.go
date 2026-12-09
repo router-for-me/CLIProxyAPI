@@ -210,3 +210,17 @@ func TestHashAntigravitySessionIDMatchesFNV1a64AndIncludesBothSigns(t *testing.T
 		t.Fatalf("ScopeAntigravitySessionIDForAuth produced skewed signs: pos=%d neg=%d", scopePos, scopeNeg)
 	}
 }
+
+func TestPositiveAntigravitySessionID(t *testing.T) {
+	for input, want := range map[string]string{
+		"-1":                   "9223372036854775807",
+		"-9223372036854775808": "1",
+		"0":                    "0",
+		"123":                  "123",
+		"not-a-number":         "not-a-number",
+	} {
+		if got := PositiveAntigravitySessionID(input); got != want {
+			t.Errorf("PositiveAntigravitySessionID(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

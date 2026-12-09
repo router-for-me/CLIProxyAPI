@@ -1361,6 +1361,11 @@ oauth:
       # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
       # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames
       # user-agent-platform: darwin/arm64       # host or an explicit Go OS/architecture pair
+      # client-profile: hub                      # upstream client family: hub (default) or cli (imitate agy)
+      # content-profile: off                     # off (default) or agy (CLI custom-agent prompt + MCP wrapper; requires client-profile: cli, Gemini only)
+      # agy-builtin-tools: omit                  # omit (default) or client (declare the four captured built-ins; downstream must answer)
+      # agy-mcp-server-name: tools               # generated MCP server name
+      # agy-tool-catalog: compact                # compact (default), off, or full
       # strict-hub-envelope: false              # generate session-scoped Hub request IDs
       # Set connection-pool.reuse-within-turn to true to reuse one connection across legs without cross-turn pooling.
       # Set connection-pool.share-with-probes to true to share an enabled credential pool with discovery.

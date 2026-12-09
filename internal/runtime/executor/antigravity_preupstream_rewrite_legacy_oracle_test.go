@@ -206,13 +206,22 @@ func legacySanitizeAntigravityRequestSchemas(payloadStr string, useAntigravitySc
 		payloadStr = renamed
 	}
 
-	toolSchemaCleaner := util.CleanJSONSchemaForGemini
-	if useAntigravitySchema {
-		toolSchemaCleaner = util.CleanJSONSchemaForAntigravity
-	}
 	responseSchemaCleaner := util.CleanJSONSchemaForAntigravityResponse
-	cleanNestedToolSchema := func(schemaRaw string) string {
-		return cleanNestedSchema(toolSchemaCleaner, schemaRaw)
+	cleanNestedToolSchema := func(schemaPath, schemaRaw string) string {
+		key := schemaPath
+		if idx := strings.LastIndex(schemaPath, "."); idx >= 0 {
+			key = schemaPath[idx+1:]
+		}
+		cleaner := util.CleanJSONSchemaForGemini
+		switch {
+		case key == "parameters" || key == "response":
+			cleaner = func(schema string) string {
+				return util.CleanJSONSchemaForAntigravityGeminiProtoTool(schema, useAntigravitySchema)
+			}
+		case useAntigravitySchema:
+			cleaner = util.CleanJSONSchemaForAntigravity
+		}
+		return cleanNestedSchema(cleaner, schemaRaw)
 	}
 	payloadStr = legacyCleanAntigravitySchemasAtPaths(
 		payloadStr,
@@ -222,17 +231,19 @@ func legacySanitizeAntigravityRequestSchemas(payloadStr string, useAntigravitySc
 	return legacyCleanAntigravitySchemasAtPaths(
 		payloadStr,
 		antigravityGenerationSchemaPaths(payloadStr),
-		responseSchemaCleaner,
+		func(_ string, schemaRaw string) string {
+			return responseSchemaCleaner(schemaRaw)
+		},
 	)
 }
 
-func legacyCleanAntigravitySchemasAtPaths(payloadStr string, schemaPaths []string, clean func(string) string) string {
+func legacyCleanAntigravitySchemasAtPaths(payloadStr string, schemaPaths []string, clean func(schemaPath, schemaRaw string) string) string {
 	for _, schemaPath := range schemaPaths {
 		schema := ojson.Get(payloadStr, schemaPath)
 		if !schema.Exists() {
 			continue
 		}
-		updated, errSet := ojson.SetRawBytes([]byte(payloadStr), schemaPath, []byte(clean(schema.Raw)))
+		updated, errSet := ojson.SetRawBytes([]byte(payloadStr), schemaPath, []byte(clean(schemaPath, schema.Raw)))
 		if errSet != nil {
 			continue
 		}

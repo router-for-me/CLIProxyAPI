@@ -864,11 +864,20 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 					}
 					session.aliasKeys[aliasKey] = struct{}{}
 				}
+				positiveSessionID := PositiveAntigravitySessionID(fnvSessionID)
 				bindAliasLocked(fnvSessionID)
 				bindAliasLocked("session:" + fnvSessionID)
 				bindAliasLocked(ScopeAntigravitySessionIDForAuth(ownerScope.authID, fnvSessionID))
 				bindAliasLocked(formatAntigravitySessionIDForAuth("canonical-session", ownerScope.authID, fnvSessionID))
 				bindAliasLocked(formatAntigravitySessionIDForAuth("canonical-session", ownerScope.authID, "session:"+fnvSessionID))
+				// The CLI profile emits a positive signed 64-bit sessionId. Bind
+				// that wire form and its scoped aliases too, otherwise a follow-up
+				// carrying only the emitted value starts a new cascade.
+				bindAliasLocked(positiveSessionID)
+				bindAliasLocked("session:" + positiveSessionID)
+				bindAliasLocked(ScopeAntigravitySessionIDForAuth(ownerScope.authID, positiveSessionID))
+				bindAliasLocked(formatAntigravitySessionIDForAuth("canonical-session", ownerScope.authID, positiveSessionID))
+				bindAliasLocked(formatAntigravitySessionIDForAuth("canonical-session", ownerScope.authID, "session:"+positiveSessionID))
 			}
 		}
 	}
