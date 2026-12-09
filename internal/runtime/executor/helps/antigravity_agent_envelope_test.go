@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -1546,5 +1547,42 @@ func TestAntigravityAgentEnvelopeScrubsForbiddenInternalTelemetryLabels(t *testi
 	}
 	if got := nonAgentDoc.Get("request.labels.custom_ok").String(); got != "yes" {
 		t.Fatalf("custom_ok = %q, want yes", got)
+	}
+}
+
+func TestAntigravityAgentEnvelopeStableIDsAreDeterministic(t *testing.T) {
+	auth := &cliproxyauth.Auth{ID: "stable-auth", RegistrationEpoch: 1, Metadata: map[string]any{"project_id": "p"}}
+	grant := cliproxyauth.AntigravityAuthGrantFingerprint(auth)
+	if grant == "" {
+		grant = antigravityAgentGrantScope(auth)
+	}
+	wantID := func(kind string) string {
+		identity := fmt.Sprintf("%q/%q/%q/%q/%q", auth.ID, "", grant, "stable-session", kind)
+		return uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
+	}
+	build := func() ojson.Result {
+		doc := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithStableIDs(doc, auth, "stable-session", "gemini-3-flash", "", false, false, true)
+		return doc.Get("request.labels")
+	}
+	first := build()
+	if got := first.Get("cascade_id").String(); got != wantID("cascade") {
+		t.Fatalf("stable cascade = %q, want %q", got, wantID("cascade"))
+	}
+	if got := first.Get("trajectory_id").String(); got != wantID("trajectory") {
+		t.Fatalf("stable trajectory = %q, want %q", got, wantID("trajectory"))
+	}
+	second := build()
+	if second.Get("cascade_id").String() != first.Get("cascade_id").String() || second.Get("trajectory_id").String() != first.Get("trajectory_id").String() {
+		t.Fatalf("stable IDs changed between calls: %s vs %s", first.Raw, second.Raw)
+	}
+	// Simulate a CPA restart or session-cache eviction: drop the session and
+	// the wire-key alias, then rebuild from the same downstream session.
+	key := antigravityAgentSessionKey{sessionID: "stable-session", authID: auth.ID, epoch: auth.RegistrationEpoch, grantScope: grant}
+	antigravityAgentSessions.Delete(key)
+	antigravityAgentSessionAliases.Delete(key)
+	third := build()
+	if third.Get("cascade_id").String() != first.Get("cascade_id").String() || third.Get("trajectory_id").String() != first.Get("trajectory_id").String() {
+		t.Fatalf("stable IDs changed after eviction: %s vs %s", first.Raw, third.Raw)
 	}
 }

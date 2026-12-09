@@ -711,7 +711,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	helps.CanonicalizeAntigravitySessionIDDoc(doc)
 	helps.CanonicalizeAntigravityLabelsDoc(doc)
 	cliClientProfile := antigravityCLIProfileActive(auth, e.cfg)
-	isAgent := geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, cliClientProfile, derivedSessionIDs...)
+	isAgent := geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, cliClientProfile, antigravityContentProfileIsAGY(e.cfg), derivedSessionIDs...)
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -1986,10 +1986,10 @@ func geminiToAntigravityDocForAuthWithOptions(doc *ojson.Doc, selection cliproxy
 }
 
 func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, derivedSessionIDs ...string) bool {
-	return geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, false, derivedSessionIDs...)
+	return geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, false, false, derivedSessionIDs...)
 }
 
-func geminiToAntigravityDocForAuthWithClientProfile(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict, cliClientProfile bool, derivedSessionIDs ...string) bool {
+func geminiToAntigravityDocForAuthWithClientProfile(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict, cliClientProfile, stableSessionIDs bool, derivedSessionIDs ...string) bool {
 	if doc == nil {
 		return false
 	}
@@ -2112,10 +2112,40 @@ func geminiToAntigravityDocForAuthWithClientProfile(doc *ojson.Doc, selection cl
 				sessionID = generateStableSessionIDDocForAuth(doc, authID)
 			}
 		}
+		if stableSessionIDs {
+			// Use a wire sessionId that is itself the deterministic session key:
+			// a follow-up carrying only this value rebuilds the same key after a
+			// restart or cache eviction, without relying on alias state.
+			// Canonical/derived session identity wins over a generic body value.
+			switch {
+			case derivedSessionID != "":
+				// session.Enrich canonicalizes an explicit body request.sessionId
+				// into canonical metadata; that derived value is a hash of our own
+				// wire ID, so hashing it again would move the key on every follow-up.
+				// Recognize the body-derived case and keep the incoming wire value;
+				// a header/execution-derived canonical session still wins.
+				fromBody := false
+				if incomingSessionID != "" {
+					if info, okInfo := cliproxysession.ExtractSessionInfo(nil, doc.Bytes(), nil); okInfo && info.SessionID != "" {
+						canonical := cliproxysession.BoundSessionIdentity(info.SessionID)
+						fromBody = canonical != "" && helps.AntigravitySessionIDForCanonicalSession(authID, canonical) == derivedSessionID
+					}
+				}
+				if fromBody {
+					sessionID = helps.PositiveAntigravitySessionID(incomingSessionID)
+				} else {
+					sessionID = helps.PositiveAntigravitySessionID(helps.HashAntigravitySessionID([]byte("agy-content:" + derivedSessionID)))
+				}
+			case incomingSessionID != "":
+				sessionID = helps.PositiveAntigravitySessionID(incomingSessionID)
+			case sessionID != "":
+				sessionID = helps.PositiveAntigravitySessionID(helps.HashAntigravitySessionID([]byte("agy-content:" + sessionID)))
+			}
+		}
 		_ = doc.Set("request.sessionId", sessionID)
 		if isAntigravityAgentRequestType(reqType) {
-			helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict)
-			if authID != "" {
+			helps.ApplyAntigravityAgentEnvelopeWithStableIDs(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict, stableSessionIDs)
+			if authID != "" && !stableSessionIDs {
 				if effectiveCascade := strings.TrimSpace(doc.Get("request.labels.cascade_id").String()); effectiveCascade != "" {
 					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
 				}

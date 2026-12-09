@@ -477,15 +477,23 @@ func IsAntigravityPromptCacheKeepaliveDoc(doc *ojson.Doc) bool {
 // active credential-scoped session, remapping foreign native cascade/trajectory IDs on
 // cross-account failover and enforcing request.sessionId == HashAntigravitySessionID(effectiveCascade).
 func ApplyAntigravityAgentEnvelopeWithOptions(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover bool, strict ...bool) {
-	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover, len(strict) > 0 && strict[0])
+	isStrict := len(strict) > 0 && strict[0]
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover, isStrict, isStrict)
+}
+
+// ApplyAntigravityAgentEnvelopeWithStableIDs derives session IDs deterministically
+// from the credential and downstream session, so a CPA restart does not change
+// the cascade/trajectory of an ongoing conversation.
+func ApplyAntigravityAgentEnvelopeWithStableIDs(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover, strict, stable bool) {
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, forceFailover, strict, stable)
 }
 
 // ApplyAntigravityAgentEnvelope preserves the default cold-turn identity behavior.
 func ApplyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailoverOpt ...bool) {
-	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, len(forceFailoverOpt) > 0 && forceFailoverOpt[0], false)
+	applyAntigravityAgentEnvelope(doc, auth, sessionID, modelName, modelEnum, len(forceFailoverOpt) > 0 && forceFailoverOpt[0], false, false)
 }
 
-func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover, strict bool) {
+func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sessionID, modelName, modelEnum string, forceFailover, strict, stable bool) {
 	if doc == nil {
 		return
 	}
@@ -504,16 +512,16 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 			}
 		}
 	}
-	if strict && key.authID != "" {
+	if (strict || stable) && key.authID != "" {
 		key.grantScope = cliproxyauth.AntigravityAuthGrantFingerprint(auth)
 		if key.grantScope == "" {
 			key.grantScope = antigravityAgentGrantScope(auth)
 		}
 	}
 	newSessionID := func(kind string) string {
-		if strict && key.authID != "" && key.sessionID != "" && !forceFailover {
+		if (strict || stable) && key.authID != "" && key.sessionID != "" && !forceFailover {
 			grant := key.grantScope
-			if grant == "" && key.homeScope == "" {
+			if grant == "" && key.homeScope == "" && strict && !stable {
 				return uuid.NewString()
 			}
 			identity := fmt.Sprintf("%q/%q/%q/%q/%q", key.authID, key.homeScope, grant, key.sessionID, kind)
