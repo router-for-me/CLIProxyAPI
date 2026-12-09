@@ -181,21 +181,28 @@ func TestAntigravityThinkingGroupsReviewClaudeSearchUsesTarget(t *testing.T) {
 	withSearch := strings.Repeat("a", 64)
 	withoutSearch := strings.Repeat("b", 64)
 	cfg := &config.Config{Home: config.HomeConfig{Enabled: true}}
-	check := func(credential *cliproxyauth.Auth, wantSearch bool) {
+	check := func(credential *cliproxyauth.Auth, wantModel string) {
 		t.Helper()
 		got := captureAntigravityThinkingGroupRequest(t, cfg, credential, reviewHigh, sdktranslator.FormatClaude, payload, antigravityGeneratePath)
-		if got.Get("model").Str != reviewLow || (got.Get("requestType").Str == "web_search") != wantSearch || got.Get("request.tools.0.googleSearch").Exists() != wantSearch {
-			t.Errorf("web search should be %v for selected low: %s", wantSearch, got.Raw)
+		if got.Get("model").Str != wantModel || got.Get("requestType").Str != "web_search" || !got.Get("request.tools.0.googleSearch").Exists() {
+			t.Errorf("web search should run on %s: %s", wantModel, got.Raw)
 		}
 	}
 	setReviewThinkingGroupSnapshot(t, client, auth, withSearch, map[string]bool{reviewLow: true})
-	check(auth, true)
+	check(auth, reviewLow)
 	replacement := auth.Clone()
 	setReviewThinkingGroupSnapshot(t, client, replacement, withoutSearch, nil)
-	check(replacement, false)
-	check(auth, true)
+	// A variant that does not advertise search never runs the search, and the
+	// search-only request keeps its tool by staying on the requested model.
+	check(replacement, reviewHigh)
+	check(auth, reviewLow)
 	setReviewThinkingGroupSnapshot(t, client, replacement, withoutSearch, map[string]bool{reviewHigh: true, reviewLow: false})
-	check(replacement, false)
+	check(replacement, reviewHigh)
+	// A request with other tools is not a search request and follows the level.
+	const mixed = `{"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"web_search","type":"web_search_20250305"},{"name":"lookup","description":"Look up a value","input_schema":{"type":"object","properties":{}}}]}`
+	if got := captureAntigravityThinkingGroupRequest(t, cfg, replacement, reviewHigh, sdktranslator.FormatClaude, mixed, antigravityGeneratePath); got.Get("model").Str != reviewLow || got.Get("requestType").Str == "web_search" {
+		t.Errorf("a request with other tools should follow the requested level: %s", got.Raw)
+	}
 }
 
 func TestAntigravityThinkingGroupsReviewLocalSearchCredentialReplacement(t *testing.T) {

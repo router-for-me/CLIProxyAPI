@@ -348,3 +348,32 @@ func TestApplyAntigravityRequestThinkingDoc_PreservesThinkingConfigFlags(t *test
 		})
 	}
 }
+
+func TestIsClaudeWebSearchOnlyRequest(t *testing.T) {
+	const search = `{"type":"web_search_20250305","name":"web_search","max_uses":8}`
+	const function = `{"name":"lookup","input_schema":{"type":"object"}}`
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"search only", `{"tools":[` + search + `]}`, true},
+		{"newer search type", `{"tools":[{"type":"web_search_20260209","name":"web_search"}]}`, true},
+		{"auto choice", `{"tools":[` + search + `],"tool_choice":{"type":"auto"}}`, true},
+		{"forced search", `{"tools":[` + search + `],"tool_choice":{"type":"tool","name":"web_search"}}`, true},
+		{"string choice", `{"tools":[` + search + `],"tool_choice":"any"}`, true},
+		{"none choice", `{"tools":[` + search + `],"tool_choice":{"type":"none"}}`, false},
+		{"another tool forced", `{"tools":[` + search + `],"tool_choice":{"type":"tool","name":"lookup"}}`, false},
+		{"with a function tool", `{"tools":[` + search + `,` + function + `]}`, false},
+		{"function tool only", `{"tools":[` + function + `]}`, false},
+		{"no tools", `{"messages":[]}`, false},
+		{"empty tools", `{"tools":[]}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isClaudeWebSearchOnlyRequest([]byte(tt.payload)); got != tt.want {
+				t.Fatalf("isClaudeWebSearchOnlyRequest(%s) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}

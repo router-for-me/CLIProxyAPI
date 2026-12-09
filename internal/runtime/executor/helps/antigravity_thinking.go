@@ -29,7 +29,55 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 	}
 	level := thinking.RequestedAntigravityThinkingLevel(source, from, model)
 	selection := cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
+	if selection.ID != baseModel && !selection.WebSearch && from == sdktranslator.FormatClaude.String() &&
+		isClaudeWebSearchOnlyRequest(source) && registry.AntigravityWebSearchModelFor(baseModel) != "" {
+		// A search-only request becomes requestType web_search, which carries no
+		// thinking config, so a thinking variant changes nothing about it. A variant
+		// without advertised search would only have the tool dropped, leaving the
+		// model to answer that it cannot search. Keep the requested model instead.
+		level = ""
+		selection = cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, "", cfg)
+	}
 	return AntigravityRequestModel{AntigravityModelSelection: selection, Level: level}
+}
+
+// isClaudeWebSearchOnlyRequest mirrors the Claude translator's condition for
+// building an Antigravity web_search request: every declared tool is a typed
+// web search tool and tool_choice does not rule it out.
+func isClaudeWebSearchOnlyRequest(payload []byte) bool {
+	tools := ojson.GetBytesNoCopy(payload, "tools")
+	if !tools.IsArray() {
+		return false
+	}
+	items := tools.Array()
+	if len(items) == 0 {
+		return false
+	}
+	for _, tool := range items {
+		switch tool.Get("type").String() {
+		case "web_search_20250305", "web_search_20260209":
+		default:
+			return false
+		}
+	}
+	toolChoice := ojson.GetBytesNoCopy(payload, "tool_choice")
+	if !toolChoice.Exists() {
+		return true
+	}
+	choiceType := toolChoice.String()
+	if toolChoice.IsObject() {
+		choiceType = toolChoice.Get("type").String()
+	} else if toolChoice.Type != ojson.String {
+		return false
+	}
+	switch choiceType {
+	case "", "auto", "any":
+		return true
+	case "tool":
+		return toolChoice.IsObject() && toolChoice.Get("name").String() == "web_search"
+	default:
+		return false
+	}
 }
 
 // TranslationModelInfo uses the selected snapshot's explicit search capability
