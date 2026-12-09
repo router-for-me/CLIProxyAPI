@@ -761,7 +761,7 @@ func TestResponsesSSEFramer_FiltersDataOnlyPrivateEventsAndNonJSON(t *testing.T)
 	}
 }
 
-func TestResponsesSSEFramer_CodexClientFiltersRateLimitsAndTiming(t *testing.T) {
+func TestResponsesSSEFramer_CodexClientPreservesRateLimitsAndFiltersTiming(t *testing.T) {
 	var output bytes.Buffer
 	framer := &responsesSSEFramer{failureEvent: "response.failed", isCodexClient: true}
 
@@ -784,8 +784,8 @@ func TestResponsesSSEFramer_CodexClientFiltersRateLimitsAndTiming(t *testing.T) 
 	framer.WriteChunk(&output, completedFrame)
 
 	got := output.String()
-	if strings.Contains(got, "codex.rate_limits") {
-		t.Fatalf("expected codex.rate_limits to be stripped for Codex client, got: %q", got)
+	if !strings.Contains(got, string(rateLimitsFrame)) {
+		t.Fatalf("expected codex.rate_limits to be preserved for Codex client, got: %q", got)
 	}
 	if strings.Contains(got, "responsesapi.websocket_timing") {
 		t.Fatalf("expected responsesapi.websocket_timing to be stripped for Codex client, got: %q", got)
@@ -801,5 +801,37 @@ func TestResponsesSSEFramer_CodexClientFiltersRateLimitsAndTiming(t *testing.T) 
 	}
 	if !strings.Contains(got, "event: response.completed") {
 		t.Fatalf("expected response.completed in output, got: %q", got)
+	}
+}
+
+// Custom originators such as app-server hosts still identify themselves through
+// Codex headers. Their quota events must survive the HTTP streaming handler.
+func TestForwardResponsesStream_PreservesRateLimitsForCodexHeaders(t *testing.T) {
+	for _, header := range []string{"X-Codex-Window-Id", "X-Codex-Turn-Metadata"} {
+		t.Run(header, func(t *testing.T) {
+			h, recorder, c, flusher := newResponsesStreamTestHandler(t)
+			c.Request.Header.Set("Originator", "t3code")
+			c.Request.Header.Set(header, "test-codex-client")
+
+			const quotaPayload = `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":42,"window_minutes":300,"reset_after_seconds":60}}}`
+			data := make(chan []byte, 3)
+			errs := make(chan *interfaces.ErrorMessage)
+			// Split a data-only frame to cover framing before private-event filtering.
+			data <- []byte("data: " + quotaPayload[:40])
+			data <- []byte(quotaPayload[40:] + "\n\n")
+			data <- []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"status\":\"completed\"}}\n\n")
+			close(data)
+			close(errs)
+
+			h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
+
+			got := recorder.Body.String()
+			if !strings.Contains(got, quotaPayload) {
+				t.Fatalf("expected intact rate-limit event for Codex client, got: %q", got)
+			}
+			if !strings.Contains(got, "event: response.completed") {
+				t.Fatalf("expected completed response after quota event, got: %q", got)
+			}
+		})
 	}
 }
