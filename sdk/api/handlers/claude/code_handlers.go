@@ -621,9 +621,16 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 	if msg != nil && msg.StatusCode > 0 {
 		status = msg.StatusCode
 	}
+	var poolReset string
 	if status == http.StatusTooManyRequests && !c.Writer.Written() && c.Request.URL.Path == "/v1/messages" {
-		if value := coreauth.CodeModePoolResetHeaderValue(c.Request.Context(), msg.Error, time.Now()); value != "" {
-			c.Header(codemodelease.PoolResetHeader, value)
+		poolReset = coreauth.CodeModePoolResetHeaderValue(c.Request.Context(), msg.Error, time.Now())
+	}
+	applyPoolReset := func() {
+		if poolReset != "" {
+			c.Header(codemodelease.PoolResetHeader, poolReset)
+			// Claude's SDK should surface this terminal failure, not retry an
+			// already exhausted approved pool before its subscription resets.
+			c.Header("X-Should-Retry", "false")
 		}
 	}
 
@@ -637,6 +644,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 				c.Writer.Header().Add(key, value)
 			}
 		}
+		applyPoolReset()
 		body := bytes.Clone(msg.Body)
 		if clienterror.IsClaudeThreadNotFound(status, errors.New(string(body))) {
 			if markedBody, errMarshal := json.Marshal(h.toClaudeError(&interfaces.ErrorMessage{
@@ -679,6 +687,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		}
 	}
 
+	applyPoolReset()
 	body, err := json.Marshal(h.toClaudeErrorWithRetryAfter(msg, retryAfter))
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
