@@ -252,6 +252,7 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 // unioning signals captured at different times, so merging an older snapshot
 // can never resurrect a stale watermark.
 func mergeQuotaObservation(target, source QuotaState) QuotaState {
+	target = mergeRoutingPools(target, source)
 	target.Routing = mergeRoutingQuotaSnapshot(target.Routing, source.Routing)
 	if source.ObservedAt.IsZero() || source.ObservedAt.Before(target.ObservedAt) {
 		return target

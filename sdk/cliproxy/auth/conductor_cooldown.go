@@ -3056,6 +3056,15 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.UpdatedAt = now
 
 		if !result.SkipQuotaObservation {
+			if strings.EqualFold(result.Provider, "codex") {
+				scope, route := "", ""
+				cfg := m.runtimeConfigSnapshot()
+				if cfg != nil && cfg.Codex.ModelLevelCooling && !result.CredentialScope && modelKey != "" {
+					scope = canonicalModelKey(m.routingQuotaModelForAuth(auth, modelKey))
+					route = canonicalModelKey(result.RouteModel)
+				}
+				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route)
+			}
 			if auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
 				cfg := m.runtimeConfigSnapshot()
 				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {

@@ -246,6 +246,26 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 			selected = &copyAuth
 		}
 	}
+	if codex {
+		var cached *Auth
+		for _, pool := range auth.Quota.routingPools {
+			candidate := *auth
+			candidate.Quota = pool
+			scoped := pool.observationModel == "" || sameCanonicalModelKey(model, pool.observationModel) || pool.observationRouteModel != "" && sameCanonicalModelKey(model, pool.observationRouteModel)
+			if codexRoutingObservationHasPool(&candidate, model) && scoped && (cached == nil || pool.ObservedAt.After(cached.Quota.ObservedAt)) {
+				cached = &candidate
+			}
+		}
+		if cached != nil {
+			// A model observation may come from an external/runtime update without
+			// a retained root pool. Keep that newer observation usable. For the root,
+			// pool receipt times take precedence over a mixed response's global time.
+			if selected != nil && selected != auth && selected.Quota.ObservedAt.After(cached.Quota.ObservedAt) {
+				return selected
+			}
+			return cached
+		}
+	}
 	return selected
 }
 
@@ -320,6 +340,8 @@ func routingQuotaErrorContext(ctx context.Context, strategy schedulerStrategy) c
 // watermark so a probe started before the reset cannot publish stale results.
 func invalidateResetQuotaObservation(quota *QuotaState, now time.Time) {
 	quota.ClearObservationSignals()
+	quota.routingPools = nil
+	quota.routingResetAt = now
 	quota.ObservedAt = now
 	quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now}
 }

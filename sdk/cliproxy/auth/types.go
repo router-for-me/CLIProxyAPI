@@ -379,6 +379,10 @@ type QuotaState struct {
 	// Observation scope is runtime-only; model-scoped watermarks cannot block siblings.
 	observationModel      string
 	observationRouteModel string
+	// routingPools retains bounded independent Codex pools across partial responses.
+	routingPools map[string]QuotaState
+	// routingResetAt rejects pool observations captured before a manual reset.
+	routingResetAt time.Time
 	// cooldownSignals retains rejected quota headers captured when the active
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
@@ -388,6 +392,12 @@ type QuotaState struct {
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
+	if q.routingPools != nil {
+		copyQuota.routingPools = make(map[string]QuotaState, len(q.routingPools))
+	}
+	for key, pool := range q.routingPools {
+		copyQuota.routingPools[key] = pool.Clone()
+	}
 	copyQuota.Routing = q.Routing.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
 	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)

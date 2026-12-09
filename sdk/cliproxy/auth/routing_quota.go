@@ -178,14 +178,24 @@ func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt 
 	var snapshot *Auth
 	m.mu.Lock()
 	current := m.auths[base.ID]
-	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion &&
-		!current.Quota.ObservedAt.After(observedAt) && current.Quota.ObserveResponseHeadersForProvider(current.Provider, headers, observedAt) {
+	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion {
+		scope := ""
 		cfg := m.runtimeConfigSnapshot()
 		if strings.EqualFold(current.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling {
-			current.Quota.observationModel = routingQuotaUnmappedPool
+			scope = routingQuotaUnmappedPool
 		}
-		current.Generation++
-		snapshot = current.Clone()
+		changed := false
+		if strings.EqualFold(current.Provider, "codex") {
+			changed = current.Quota.retainCodexRoutingPools(headers, nil, observedAt, scope, "")
+		}
+		if current.Quota.ObserveResponseHeadersForProvider(current.Provider, headers, observedAt) {
+			current.Quota.observationModel = scope
+			changed = true
+		}
+		if changed {
+			current.Generation++
+			snapshot = current.Clone()
+		}
 	}
 	m.mu.Unlock()
 	if snapshot != nil && m.scheduler != nil {
