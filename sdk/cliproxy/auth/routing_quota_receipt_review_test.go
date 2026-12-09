@@ -126,3 +126,31 @@ func TestRoutingQuotaPoolReceiptsCloneMergeAndExpiry(t *testing.T) {
 		t.Fatal("clear retained receipt map")
 	}
 }
+
+func TestRoutingQuotaMixedTurnCannotRevivePreResetPool(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	turn := internallogging.WithResponseHeadersHolder(context.Background())
+	internallogging.SetResponseHeadersAt(turn, poolTestHeaders("X-Codex-Bengalfox-", 100, now.Add(time.Hour)), now.Add(-3*time.Minute))
+	result := Result{AuthID: a.ID, Provider: "codex", Model: "gpt-5.3-codex-spark", Success: true}
+	m.MarkResult(turn, result)
+	if _, _, err := m.ResetQuota(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	internallogging.MergeResponseHeaders(turn, poolTestHeaders("X-Codex-", 20, now.Add(time.Hour)))
+	m.MarkResult(turn, result)
+	current, _ := m.GetByID(a.ID)
+	if routingQuotaExhausted(current, time.Now(), "gpt-5.3-codex-spark") {
+		t.Fatal("post-reset main event revived pre-reset Spark exhaustion")
+	}
+	internallogging.MergeResponseHeaders(turn, poolTestHeaders("X-Codex-Bengalfox-", 100, now.Add(time.Hour)))
+	m.MarkResult(turn, result)
+	current, _ = m.GetByID(a.ID)
+	if !routingQuotaExhausted(current, time.Now(), "gpt-5.3-codex-spark") {
+		t.Fatal("fresh post-reset Spark observation was ignored")
+	}
+}
