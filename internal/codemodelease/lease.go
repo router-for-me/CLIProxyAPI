@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
-	"github.com/MoeForge/moego/base64"
 	"io"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/base64"
 )
 
 const (
@@ -68,6 +70,18 @@ func Fingerprint(accessToken string) TokenFingerprint {
 type Scope struct {
 	Organization OrganizationID
 	Policy       PolicyDigest
+}
+
+// PoolResetHeader carries a locally proven quota reset for this lease scope.
+const PoolResetHeader = "X-Cliproxy-Code-Mode-Pool-Reset"
+
+// Label identifies the scope on the wire without disclosing the organization ID.
+func (s Scope) Label() string {
+	h := sha256.New()
+	h.Write([]byte(s.Organization))
+	h.Write([]byte{0})
+	h.Write(s.Policy[:])
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Credential is a server-verified Claude credential snapshot. Populate it from

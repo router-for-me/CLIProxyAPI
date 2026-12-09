@@ -145,14 +145,6 @@ func codeModeCaller(c *gin.Context) codemodelease.CallerID {
 	return codemodelease.CallerID(hex.EncodeToString(hash[:]))
 }
 
-func codeModeScopeLabel(scope codemodelease.Scope) string {
-	h := sha256.New()
-	h.Write([]byte(scope.Organization))
-	h.Write([]byte{0})
-	h.Write(scope.Policy[:])
-	return hex.EncodeToString(h.Sum(nil))
-}
-
 func codeModeReplyError(c *gin.Context, status int, code, message string) {
 	c.Header("Cache-Control", "no-store")
 	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": code, "message": message}})
@@ -195,7 +187,7 @@ func (b *codeModeBroker) lease(c *gin.Context) {
 	pending := b.filling
 	ready := slices.ContainsFunc(b.proofs, func(p codeModeProof) bool {
 		return time.Now().Add(time.Second).Before(p.proof.ExpiresAt) &&
-			(requested == "" || requested == codeModeScopeLabel(p.member.Scope))
+			(requested == "" || requested == p.member.Scope.Label())
 	})
 	b.mu.Unlock()
 	if !ready {
@@ -224,7 +216,7 @@ func (b *codeModeBroker) lease(c *gin.Context) {
 			!b.manager.CodeModeSupportsModel(a, model) {
 			continue
 		}
-		scope := codeModeScopeLabel(candidate.member.Scope)
+		scope := candidate.member.Scope.Label()
 		if requested != "" && scope != requested {
 			continue
 		}

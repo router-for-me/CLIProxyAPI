@@ -2,12 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codemodelease"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type codeModeScopeKey struct{}
@@ -110,4 +113,84 @@ func codeModeApprovalUnavailable() *Error {
 	return &Error{Code: "code_mode_approval_unavailable",
 		Message:    "No current Code Mode approval covers this Claude credential.",
 		HTTPStatus: http.StatusServiceUnavailable}
+}
+
+// A pool reset is stronger than a 429 or a generic Retry-After: every eligible
+// account in the exact leased pool must be blocked by a known subscription limit.
+type codeModePoolExhausted struct {
+	cause error
+	scope codemodelease.Scope
+	reset time.Time
+}
+
+func (e *codeModePoolExhausted) Error() string   { return e.cause.Error() }
+func (e *codeModePoolExhausted) Unwrap() error   { return e.cause }
+func (e *codeModePoolExhausted) StatusCode() int { return http.StatusTooManyRequests }
+
+// CodeModePoolResetHeaderValue only authenticates typed scheduler evidence for
+// the exact request scope. It must not be used for errors sent inside an SSE stream.
+func CodeModePoolResetHeaderValue(ctx context.Context, err error, now time.Time) string {
+	scope, ok := codeModeApproval(ctx)
+	var exhausted *codeModePoolExhausted
+	if !ok || !errors.As(err, &exhausted) || exhausted.scope != scope.approval.Scope() || !exhausted.reset.After(now) {
+		return ""
+	}
+	reset := exhausted.reset.Truncate(time.Second)
+	if reset.Before(exhausted.reset) {
+		reset = reset.Add(time.Second)
+	}
+	return "v1;" + exhausted.scope.Label() + ";" + strconv.FormatInt(reset.Unix(), 10)
+}
+
+// codeModeSubscriptionReset uses only observed Anthropic subscription-window
+// headers. A synthetic backoff, generic Retry-After or an overage billing
+// boundary cannot authorize an automated turn recovery.
+func codeModeSubscriptionReset(signals map[string]string, now, next time.Time) time.Time {
+	const prefix = "Anthropic-Ratelimit-Unified-"
+	switch signals[prefix+"Overage-Status"] {
+	case "", "rejected":
+	default:
+		return time.Time{}
+	}
+	if strings.Contains(strings.ToLower(signals[prefix+"Representative-Claim"]), "overage") ||
+		signals[prefix+"7d_oi-Status"] == "rejected" {
+		return time.Time{}
+	}
+	var reset time.Time
+	for _, window := range []string{"5h", "7d"} {
+		if signals[prefix+window+"-Status"] != "rejected" {
+			continue
+		}
+		raw := signals[prefix+window+"-Reset"]
+		epoch, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return time.Time{}
+		}
+		limit := time.Unix(epoch, 0)
+		if !limit.After(now) || limit.Sub(now) > 7*24*time.Hour+time.Hour {
+			return time.Time{}
+		}
+		if limit.After(reset) {
+			reset = limit
+		}
+	}
+	// Wake only when the scheduler will actually release the account. The
+	// bounded difference permits existing Anthropic cooldown jitter without
+	// silently accepting an unrelated backoff as a subscription reset.
+	if reset.IsZero() || next.Before(reset) || next.Sub(reset) > 31*time.Second {
+		return time.Time{}
+	}
+	return next
+}
+
+func (m *Manager) annotateCodeModePoolExhaustion(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, err error, now time.Time) error {
+	scope, leased := codeModeApproval(ctx)
+	if !leased || statusCodeFromError(err) != http.StatusTooManyRequests {
+		return err
+	}
+	snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, nil, false)
+	if snap.hasUnblocked || snap.totalCandidates == 0 || snap.codeModeQuotaCount != snap.totalCandidates {
+		return err
+	}
+	return &codeModePoolExhausted{cause: err, scope: scope.approval.Scope(), reset: snap.codeModeQuotaReset}
 }
