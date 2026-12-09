@@ -383,7 +383,7 @@ type QuotaState struct {
 	routingPools map[string]QuotaState
 	// routingResetAt rejects pool observations captured before a manual reset.
 	routingResetAt time.Time
-	// poolObservedAt timestamps each pool in the current raw response snapshot.
+	// poolObservedAt timestamps each window/status component of the raw response.
 	poolObservedAt map[string]time.Time
 	// cooldownSignals retains rejected quota headers captured when the active
 	// cooldown was recorded so out-of-order completions cannot overwrite them.

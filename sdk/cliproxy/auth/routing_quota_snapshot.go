@@ -15,8 +15,9 @@ import (
 // RoutingQuotaSnapshot is an immutable provider-neutral quota observation.
 // It is runtime data, independent of cooldowns and token expiration.
 type RoutingQuotaSnapshot struct {
-	ObservedAt time.Time            `json:"observed_at"`
-	Denied     bool                 `json:"denied,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+	Denied     bool      `json:"denied,omitempty"`
+	deniedAt   time.Time
 	Windows    []RoutingQuotaWindow `json:"windows,omitempty"`
 }
 
@@ -26,6 +27,7 @@ type RoutingQuotaWindow struct {
 	ResetAt           time.Time `json:"reset_at,omitempty"`
 	RemainingFraction *float64  `json:"remaining_fraction,omitempty"`
 	Models            []string  `json:"models,omitempty"`
+	observedAt        time.Time
 }
 
 // RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
@@ -169,6 +171,7 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 			return nil
 		}
 		snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
+		snapshot.deniedAt = codexQuotaComponentAt(auth.Quota, pool)
 		for _, name := range []string{"Primary", "Secondary"} {
 			prefix := pool + name + "-"
 			minutes, err := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
@@ -180,7 +183,7 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 			if err == nil {
 				remaining = validRoutingFraction(1 - used/100)
 			}
-			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: minutes * 60, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining})
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: minutes * 60, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaComponentAt(auth.Quota, prefix)})
 		}
 	case "claude":
 		for _, window := range []struct {
@@ -232,15 +235,60 @@ func freshRoutingSnapshot(s *RoutingQuotaSnapshot, now time.Time) bool {
 	return s != nil && !s.ObservedAt.IsZero() && !s.ObservedAt.After(now) && now.Sub(s.ObservedAt) < routingQuotaMaxAge
 }
 
+// Native partial updates carry independent window/status freshness. Normalized
+// plugin snapshots continue to use their common ObservedAt timestamp.
+func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time) *RoutingQuotaSnapshot {
+	if s == nil {
+		return nil
+	}
+	// Empty snapshots are intentional tombstones (for example after a reset).
+	if len(s.Windows) == 0 && !s.Denied {
+		if freshRoutingSnapshot(s, now) {
+			return s
+		}
+		return nil
+	}
+	out := *s
+	out.Windows = nil
+	out.ObservedAt = time.Time{}
+	fresh := func(at time.Time) bool { return !at.IsZero() && !at.After(now) && now.Sub(at) < routingQuotaMaxAge }
+	for _, w := range s.Windows {
+		at := w.observedAt
+		if at.IsZero() {
+			at = s.ObservedAt
+		}
+		if fresh(at) {
+			out.Windows = append(out.Windows, w)
+			if at.After(out.ObservedAt) {
+				out.ObservedAt = at
+			}
+		}
+	}
+	if s.Denied {
+		at := s.deniedAt
+		if at.IsZero() {
+			at = s.ObservedAt
+		}
+		out.Denied = fresh(at)
+		if out.Denied && at.After(out.ObservedAt) {
+			out.ObservedAt = at
+		}
+	}
+	if len(out.Windows) == 0 && !out.Denied {
+		return nil
+	}
+	return &out
+}
+
 func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *RoutingQuotaSnapshot {
 	if auth == nil {
 		return nil
 	}
 	var snapshot *RoutingQuotaSnapshot
-	if freshRoutingSnapshot(auth.Quota.Routing, now) {
-		snapshot = auth.Quota.Routing
+	if normalized := freshRoutingSnapshotWindows(auth.Quota.Routing, now); normalized != nil {
+		snapshot = normalized
 	}
-	if passive := passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...); freshRoutingSnapshot(passive, now) && (snapshot == nil || !passive.ObservedAt.Before(snapshot.ObservedAt)) {
+	if passive := freshRoutingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now); freshRoutingSnapshot(passive, now) && (snapshot == nil || !passive.ObservedAt.Before(snapshot.ObservedAt)) {
 		snapshot = passive
 	}
 	return snapshot

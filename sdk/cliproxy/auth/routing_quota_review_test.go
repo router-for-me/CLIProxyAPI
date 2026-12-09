@@ -483,17 +483,26 @@ func TestEarliestResetExhaustedSnapshotsKeepRetryDeadline(t *testing.T) {
 	}
 }
 
-func TestRoutingQuotaUnknownResetPreservesExistingCooldown(t *testing.T) {
+func TestRoutingQuotaUnknownResetIncludesExpiryAndExistingCooldown(t *testing.T) {
 	now := time.Now()
 	zero := 0.0
-	deadline := now.Add(3 * time.Second)
-	a := &Auth{ID: "unknown-reset", Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, RemainingFraction: &zero}}}}, ModelStates: map[string]*ModelState{"model": {Unavailable: true, NextRetryAfter: deadline, Quota: QuotaState{Exceeded: true, NextRecoverAt: deadline}}}}
-	if got := routingQuotaRetryAt(context.Background(), a, now, "model"); !got.Equal(deadline) {
-		t.Fatalf("deadline=%v want %v", got, deadline)
-	}
-	candidates := routingQuotaAvailabilityAuths(context.Background(), []*Auth{a}, now, "model")
-	if len(candidates) != 1 || !candidates[0].Quota.NextRecoverAt.Equal(deadline) {
-		t.Fatal("existing cooldown was removed from availability accounting")
+	for _, duration := range []time.Duration{3 * time.Second, time.Hour} {
+		deadline := now.Add(duration)
+		expected := now.Add(routingQuotaMaxAge)
+		if deadline.After(expected) {
+			expected = deadline
+		}
+		a := &Auth{ID: "unknown-reset", Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, RemainingFraction: &zero}}}}, ModelStates: map[string]*ModelState{"model": {Unavailable: true, NextRetryAfter: deadline, Quota: QuotaState{Exceeded: true, NextRecoverAt: deadline}}}}
+		if got := routingQuotaRetryAt(context.Background(), a, now, "model"); !got.Equal(expected) {
+			t.Fatalf("deadline=%v want %v", got, expected)
+		}
+		candidates := routingQuotaAvailabilityAuths(context.Background(), []*Auth{a}, now, "model")
+		if len(candidates) != 1 || !candidates[0].Quota.NextRecoverAt.Equal(expected) {
+			t.Fatal("availability deadline ignored snapshot expiry or actual cooldown")
+		}
+		if !a.ModelStates["model"].NextRetryAfter.Equal(deadline) || a.Quota.Exceeded {
+			t.Fatal("quota deadline mutated actual cooldown state")
+		}
 	}
 }
 
@@ -643,10 +652,10 @@ func TestRoutingQuotaDeniedUsesBlockingWindowsForRetry(t *testing.T) {
 		want            time.Time
 	}{
 		{"short exhausted", &zero, &remaining, now.Add(5 * time.Second), now.Add(5 * time.Second)},
-		{"both exhausted", &zero, &zero, now.Add(5 * time.Second), now.Add(24 * time.Hour)},
-		{"denial without usage", nil, nil, now.Add(5 * time.Second), now.Add(24 * time.Hour)},
-		{"only unknown usage blocks", &remaining, nil, now.Add(48 * time.Hour), now.Add(24 * time.Hour)},
-		{"unknown short reset", &zero, &remaining, time.Time{}, time.Time{}},
+		{"both exhausted", &zero, &zero, now.Add(5 * time.Second), now.Add(routingQuotaMaxAge)},
+		{"denial without usage", nil, nil, now.Add(5 * time.Second), now.Add(routingQuotaMaxAge)},
+		{"only unknown usage blocks", &remaining, nil, now.Add(48 * time.Hour), now.Add(routingQuotaMaxAge)},
+		{"unknown short reset", &zero, &remaining, time.Time{}, now.Add(routingQuotaMaxAge)},
 		{"expired short reset", &zero, &remaining, now.Add(-time.Second), time.Time{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

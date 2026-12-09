@@ -105,15 +105,15 @@ func TestRoutingQuotaPoolReceiptsCloneMergeAndExpiry(t *testing.T) {
 	}
 	q.recordCodexPoolReceipts(received)
 	cloned := q.Clone()
-	cloned.poolObservedAt["X-Codex-Bengalfox-"] = now
-	if q.poolObservedAt["X-Codex-Bengalfox-"].Equal(now) {
+	cloned.poolObservedAt["X-Codex-Bengalfox-Primary-"] = now
+	if q.poolObservedAt["X-Codex-Bengalfox-Primary-"].Equal(now) {
 		t.Fatal("clone shared receipt map")
 	}
 	if samePassiveQuotaObservation(q, cloned) {
 		t.Fatal("scheduler ignored changed pool receipts")
 	}
 	merged := mergeQuotaObservation(QuotaState{}, q)
-	delete(merged.poolObservedAt, "X-Codex-Bengalfox-")
+	delete(merged.poolObservedAt, "X-Codex-Bengalfox-Primary-")
 	if len(q.poolObservedAt) != 1 {
 		t.Fatal("merge shared receipt map")
 	}

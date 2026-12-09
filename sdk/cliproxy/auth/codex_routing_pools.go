@@ -24,25 +24,16 @@ func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[s
 	}
 	changed := false
 	for prefix, signals := range pools {
-		at := time.Time{}
-		for key := range signals {
-			if receipt := received[key]; receipt.After(at) {
-				at = receipt
-			}
-		}
-		if at.IsZero() {
-			at = fallback
-		}
-		if !q.routingResetAt.IsZero() && !at.After(q.routingResetAt) {
-			continue
-		}
 		scope, routeScope := model, route
 		if prefix != "X-Codex-" {
 			scope, routeScope = "", ""
 		}
+		incoming := QuotaState{ObservedAt: fallback, Signals: signals, observationModel: scope, observationRouteModel: routeScope}
+		incoming.recordCodexPoolReceipts(received)
 		key := prefix + "\x00" + scope
 		previous, exists := q.routingPools[key]
-		if exists && at.Before(previous.ObservedAt) {
+		merged, updated := mergeCodexPoolObservation(previous, incoming, prefix, q.routingResetAt)
+		if !updated {
 			continue
 		}
 		if q.routingPools == nil {
@@ -55,12 +46,12 @@ func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[s
 					oldest = k
 				}
 			}
-			if !q.routingPools[oldest].ObservedAt.Before(at) {
+			if !q.routingPools[oldest].ObservedAt.Before(merged.ObservedAt) {
 				continue
 			}
 			delete(q.routingPools, oldest)
 		}
-		q.routingPools[key] = QuotaState{ObservedAt: at, Signals: signals, observationModel: scope, observationRouteModel: routeScope}
+		q.routingPools[key] = merged
 		changed = true
 	}
 	return changed
@@ -73,15 +64,13 @@ func mergeRoutingPools(target, source QuotaState) QuotaState {
 	var pools map[string]QuotaState
 	for _, state := range []QuotaState{target, source} {
 		for key, pool := range state.routingPools {
-			if !target.routingResetAt.IsZero() && !pool.ObservedAt.After(target.routingResetAt) {
-				continue
-			}
-			old, exists := pools[key]
-			if !exists || pool.ObservedAt.After(old.ObservedAt) {
+			prefix := strings.SplitN(key, "\x00", 2)[0]
+			merged, changed := mergeCodexPoolObservation(pools[key], pool, prefix, target.routingResetAt)
+			if changed {
 				if pools == nil {
 					pools = make(map[string]QuotaState)
 				}
-				pools[key] = pool.Clone()
+				pools[key] = merged
 			}
 		}
 	}
@@ -104,7 +93,7 @@ func sameRoutingPools(a, b QuotaState) bool {
 	}
 	for key, pool := range a.routingPools {
 		other, ok := b.routingPools[key]
-		if !ok || !pool.ObservedAt.Equal(other.ObservedAt) || !maps.Equal(pool.Signals, other.Signals) {
+		if !ok || !pool.ObservedAt.Equal(other.ObservedAt) || !maps.Equal(pool.Signals, other.Signals) || !maps.EqualFunc(pool.poolObservedAt, other.poolObservedAt, time.Time.Equal) {
 			return false
 		}
 	}
@@ -125,7 +114,7 @@ func codexQuotaPoolPrefix(key string) string {
 func (q *QuotaState) recordCodexPoolReceipts(received map[string]time.Time) {
 	q.poolObservedAt = make(map[string]time.Time)
 	for key := range q.Signals {
-		prefix := codexQuotaPoolPrefix(key)
+		prefix := codexQuotaComponentPrefix(key)
 		if !strings.HasPrefix(prefix, "X-Codex-") {
 			continue
 		}
@@ -141,4 +130,145 @@ func (q *QuotaState) recordCodexPoolReceipts(received map[string]time.Time) {
 			q.poolObservedAt[prefix] = q.ObservedAt
 		}
 	}
+}
+
+// Components are updated atomically, but omitted sibling windows retain their
+// own observation times. Limit-Name is metadata, never a freshness watermark.
+func codexQuotaComponentPrefix(key string) string {
+	pool := codexQuotaPoolPrefix(key)
+	if pool == "" {
+		return ""
+	}
+	for _, name := range []string{"Primary-", "Secondary-"} {
+		if strings.HasPrefix(key, pool+name) {
+			return pool + name
+		}
+	}
+	if key == pool+"Allowed" || key == pool+"Limit-Reached" {
+		return pool
+	}
+	return ""
+}
+
+func codexQuotaComponentAt(q QuotaState, component string) time.Time {
+	if at, ok := q.poolObservedAt[component]; ok {
+		return at
+	}
+	return q.ObservedAt
+}
+
+func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.Time) (QuotaState, bool) {
+	dst = dst.Clone()
+	changed := false
+	for _, component := range []string{prefix + "Primary-", prefix + "Secondary-", prefix} {
+		present := false
+		for key := range src.Signals {
+			if codexQuotaComponentPrefix(key) == component {
+				present = true
+				break
+			}
+		}
+		if !present {
+			continue
+		}
+		at := codexQuotaComponentAt(src, component)
+		if at.IsZero() || !resetAt.IsZero() && !at.After(resetAt) {
+			continue
+		}
+		if previous, ok := dst.poolObservedAt[component]; ok && at.Before(previous) {
+			continue
+		}
+		if dst.Signals == nil {
+			dst.Signals = make(map[string]string)
+		}
+		if dst.poolObservedAt == nil {
+			dst.poolObservedAt = make(map[string]time.Time)
+		}
+		for key := range dst.Signals {
+			if codexQuotaComponentPrefix(key) == component {
+				delete(dst.Signals, key)
+			}
+		}
+		for key, value := range src.Signals {
+			if codexQuotaComponentPrefix(key) == component {
+				dst.Signals[key] = value
+			}
+		}
+		dst.poolObservedAt[component] = at
+		if at.After(dst.ObservedAt) {
+			dst.ObservedAt = at
+		}
+		dst.observationModel, dst.observationRouteModel = src.observationModel, src.observationRouteModel
+		changed = true
+	}
+	if changed {
+		if name, ok := src.Signals[prefix+"Limit-Name"]; ok {
+			dst.Signals[prefix+"Limit-Name"] = name
+		}
+	}
+	return dst, changed
+}
+
+func codexRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
+	type observation struct {
+		quota  QuotaState
+		prefix string
+	}
+	sources := make([]observation, 0, len(auth.ModelStates)+len(auth.Quota.routingPools)+1)
+	side := false
+	collect := func(q QuotaState) {
+		candidate := *auth
+		candidate.Quota = q
+		prefix := codexRoutingQuotaPrefix(&candidate, model)
+		scoped := q.observationModel == "" || sameCanonicalModelKey(q.observationModel, model)
+		if !codexRoutingObservationHasPool(&candidate, model) || !scoped && prefix == "X-Codex-" {
+			return
+		}
+		sources = append(sources, observation{q, prefix})
+		side = side || prefix != "X-Codex-"
+	}
+	collect(auth.Quota)
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			collect(state.Quota)
+		}
+	}
+	for _, pool := range auth.Quota.routingPools {
+		collect(pool)
+	}
+	prefix := ""
+	var merged QuotaState
+	for _, source := range sources {
+		if side && source.prefix == "X-Codex-" {
+			continue
+		}
+		if prefix == "" {
+			prefix = source.prefix
+		}
+		mapped := QuotaState{ObservedAt: source.quota.ObservedAt, Signals: make(map[string]string), poolObservedAt: make(map[string]time.Time), observationModel: model}
+		for key, value := range source.quota.Signals {
+			if strings.HasPrefix(key, source.prefix) {
+				mapped.Signals[prefix+strings.TrimPrefix(key, source.prefix)] = value
+			}
+		}
+		for component, at := range source.quota.poolObservedAt {
+			if strings.HasPrefix(component, source.prefix) {
+				mapped.poolObservedAt[prefix+strings.TrimPrefix(component, source.prefix)] = at
+			}
+		}
+		resetAt := auth.Quota.routingResetAt
+		if source.quota.routingResetAt.After(resetAt) {
+			resetAt = source.quota.routingResetAt
+		}
+		merged, _ = mergeCodexPoolObservation(merged, mapped, prefix, resetAt)
+	}
+	if merged.ObservedAt.IsZero() {
+		return nil
+	}
+	if prefix != "X-Codex-" {
+		merged.Signals[prefix+"Limit-Name"] = model
+	}
+	out := *auth
+	out.Quota = merged
+	return &out
 }

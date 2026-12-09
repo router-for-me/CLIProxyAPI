@@ -72,7 +72,7 @@ func codexWindowReset(auth *Auth, prefix string) time.Time {
 		return time.Unix(seconds, 0)
 	}
 	if seconds, err := strconv.ParseInt(quotaSignal(auth, prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 31*24*60*60 {
-		return auth.Quota.ObservedAt.Add(time.Duration(seconds) * time.Second)
+		return codexQuotaComponentAt(auth.Quota, prefix).Add(time.Duration(seconds) * time.Second)
 	}
 	return time.Time{}
 }
@@ -227,32 +227,18 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		}
 		return nil
 	}
-	// Compare only upstream scopes. Public aliases are not upstream IDs.
-	var selected *Auth
-	consider := func(quota QuotaState, root bool) {
-		scoped := sameCanonicalModelKey(model, quota.observationModel) || root && quota.observationModel == ""
-		candidate := *auth
-		candidate.Quota = quota
-		if codex {
-			prefix := codexRoutingQuotaPrefix(&candidate, model)
-			scoped = codexRoutingObservationHasPool(&candidate, model) && (quota.observationModel == "" || scoped || prefix != "X-Codex-")
-			if at, ok := quota.poolObservedAt[prefix]; ok {
-				candidate.Quota.ObservedAt = at
-			}
-		}
-		if scoped && (selected == nil || candidate.Quota.ObservedAt.After(selected.Quota.ObservedAt)) {
-			selected = &candidate
-		}
-	}
-	consider(auth.Quota, true)
-	for _, state := range auth.ModelStates {
-		if state != nil {
-			consider(state.Quota, false)
-		}
-	}
 	if codex {
-		for _, pool := range auth.Quota.routingPools {
-			consider(pool, true)
+		return codexRoutingQuotaAuthForModel(auth, model)
+	}
+	var selected *Auth
+	if sameCanonicalModelKey(auth.Quota.observationModel, model) {
+		selected = auth
+	}
+	for _, state := range auth.ModelStates {
+		if state != nil && sameCanonicalModelKey(state.Quota.observationModel, model) && (selected == nil || state.Quota.ObservedAt.After(selected.Quota.ObservedAt)) {
+			candidate := *auth
+			candidate.Quota = state.Quota
+			selected = &candidate
 		}
 	}
 
@@ -277,10 +263,42 @@ func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model stri
 	}
 	snapshot := routingSnapshotForRequest(ctx, a, now, model)
 	var next time.Time
-	for _, w := range routingBlockingWindows(snapshot, model) {
-		if w.ResetAt.After(next) && w.ResetAt.After(now) {
-			next = w.ResetAt
+	windows := routingBlockingWindows(snapshot, model)
+	explicit := false
+	for _, w := range windows {
+		explicit = explicit || w.RemainingFraction != nil && *w.RemainingFraction == 0
+	}
+	for _, w := range windows {
+		if !w.ResetAt.IsZero() && !w.ResetAt.After(now) {
+			continue
 		}
+		at := w.observedAt
+		if at.IsZero() {
+			at = snapshot.ObservedAt
+		}
+		release := at.Add(routingQuotaMaxAge)
+		if !w.ResetAt.IsZero() && w.ResetAt.Before(release) {
+			release = w.ResetAt
+		}
+		if snapshot.Denied && !explicit {
+			at := snapshot.deniedAt
+			if at.IsZero() {
+				at = snapshot.ObservedAt
+			}
+			if expiry := at.Add(routingQuotaMaxAge); expiry.Before(release) {
+				release = expiry
+			}
+		}
+		if release.After(next) {
+			next = release
+		}
+	}
+	if len(windows) == 0 && snapshot.Denied {
+		at := snapshot.deniedAt
+		if at.IsZero() {
+			at = snapshot.ObservedAt
+		}
+		next = at.Add(routingQuotaMaxAge)
 	}
 	if blockedUntil.After(next) {
 		next = blockedUntil
