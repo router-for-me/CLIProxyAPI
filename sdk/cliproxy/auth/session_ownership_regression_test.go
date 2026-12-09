@@ -143,15 +143,48 @@ func TestAntigravityRequestRejectsOtherAccountBeforeRoutePlanning(t *testing.T) 
 func TestAntigravityRequestAllowsOrdinaryFailoverButLocksOnUnauthorized(t *testing.T) {
 	a := &Auth{ID: "a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
 	b := &Auth{ID: "b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b"}}
-	plain := cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"user","parts":[{"functionCall":{"args":{"signature":"ordinary tool data"}}}]}]}`)}
-	signed := cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"private"}]}]}`)}
-	for _, req := range []cliproxyexecutor.Request{plain, signed} {
-		ctx := withAntigravityRequestCredentialTracking(t.Context(), req, cliproxyexecutor.Options{})
-		if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
-			t.Fatal(err)
+	openaiAuth := &Auth{ID: "o", Provider: "openai"}
+	scrubbingExec := &issue8943Executor{id: "antigravity", scrubbing: true}
+	nonScrubbingExec := &issue8943Executor{id: "antigravity", scrubbing: false}
+	cases := []struct {
+		name                      string
+		req                       cliproxyexecutor.Request
+		wantBlockWithScrubExec    bool
+		wantBlockWithoutScrubExec bool
+		wantBlockCrossProvider    bool
+	}{
+		{
+			name: "plain",
+			req:  cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"user","parts":[{"functionCall":{"args":{"signature":"ordinary tool data"}}}]}]}`)},
+		},
+		{
+			name:                      "thought_signature_allows_only_scrubbing_antigravity_failover",
+			req:                       cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"private"}]}]}`)},
+			wantBlockWithScrubExec:    false,
+			wantBlockWithoutScrubExec: true,
+			wantBlockCrossProvider:    true,
+		},
+		{
+			name:                      "continuation_token_blocks_ordinary_failover",
+			req:                       cliproxyexecutor.Request{Payload: []byte(`{"request":{"aicode":{"continuationToken":"cont-private"}}}`)},
+			wantBlockWithScrubExec:    true,
+			wantBlockWithoutScrubExec: true,
+			wantBlockCrossProvider:    true,
+		},
+	}
+	for _, tc := range cases {
+		ctx := withAntigravityRequestCredentialTracking(t.Context(), tc.req, cliproxyexecutor.Options{})
+		if err := verifyAntigravityRequestCredentialForExecutor(ctx, a.Provider, scrubbingExec, a, true); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); (err != nil) != (string(req.Payload) == string(signed.Payload)) {
-			t.Fatalf("unexpected retry decision: %v", err)
+		if err := verifyAntigravityRequestCredentialForExecutor(ctx, b.Provider, scrubbingExec, b, false); (err != nil) != tc.wantBlockWithScrubExec {
+			t.Fatalf("%s (scrubbing exec): unexpected retry decision: %v", tc.name, err)
+		}
+		if err := verifyAntigravityRequestCredentialForExecutor(ctx, b.Provider, nonScrubbingExec, b, false); (err != nil) != tc.wantBlockWithoutScrubExec {
+			t.Fatalf("%s (non-scrubbing exec): unexpected retry decision: %v", tc.name, err)
+		}
+		if err := verifyAntigravityRequestCredentialForExecutor(ctx, openaiAuth.Provider, scrubbingExec, openaiAuth, false); (err != nil) != tc.wantBlockCrossProvider {
+			t.Fatalf("%s (cross-provider): unexpected retry decision: %v", tc.name, err)
 		}
 		lockAntigravityRequestAfterUnauthorized(ctx, a.Provider, &Error{HTTPStatus: http.StatusUnauthorized})
 		if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
@@ -613,6 +646,9 @@ func TestHasAntigravityBoundRequestMaterialRejectsNonStrings(t *testing.T) {
 			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
 				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
 			}
+			if hasAntigravitySignedRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravitySignedRequestMaterial(%s) = true, want false", tc.payload)
+			}
 			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
 			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
 				t.Fatalf("initial credential commit failed: %v", err)
@@ -623,13 +659,22 @@ func TestHasAntigravityBoundRequestMaterialRejectsNonStrings(t *testing.T) {
 		})
 	}
 
-	mixedPayload := []byte(`{"contents":[{"parts":[{"thoughtSignature":false,"signature":"real-bound-sig"}]}]}`)
-	if !hasAntigravityBoundRequestMaterial(mixedPayload) {
-		t.Fatal("expected valid string signature beside non-string thoughtSignature to remain bound")
+	mixedBoundPayload := []byte(`{"contents":[{"parts":[{"thoughtSignature":false,"signature":"real-bound-sig"}]}]}`)
+	if !hasAntigravityBoundRequestMaterial(mixedBoundPayload) {
+		t.Fatal("expected valid string part signature beside non-string thoughtSignature to remain bound")
+	}
+	mixedSignedPayload := []byte(`{"contents":[{"parts":[{"thoughtSignature":false,"thought_signature":"real-scrubbable-sig"}]}]}`)
+	if !hasAntigravitySignedRequestMaterial(mixedSignedPayload) {
+		t.Fatal("expected valid string thought_signature beside non-string thoughtSignature to be detected as signed")
+	}
+	if hasAntigravityBoundRequestMaterial(mixedSignedPayload) {
+		t.Fatal("expected scrubbable thought_signature payload not to be marked non-transferable bound material")
 	}
 }
 
 func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testing.T) {
+	// Unscrubbed containers (aicode, non-canonical signature keys on parts/tools,
+	// nested tool_response.extra_content, continuationToken) MUST stay bound.
 	boundCases := []struct {
 		name    string
 		payload string
@@ -637,14 +682,31 @@ func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testi
 		{name: "aicode_direct_thoughtSignature", payload: `{"aicode":{"thoughtSignature":"bound-aicode-sig"}}`},
 		{name: "aicode_nested_contents_sig", payload: `{"aicode":{"contents":[{"parts":[{"thoughtSignature":"bound-aicode-content-sig"}]}]}}`},
 		{name: "request_aicode_continuation", payload: `{"request":{"aicode":{"continuationToken":"aicode-cont-tok"}}}`},
-		{name: "toolCall_thoughtSignature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","thoughtSignature":"bound-toolcall-sig"}}]}]}`},
-		{name: "tool_call_thought_signature", payload: `{"contents":[{"role":"model","parts":[{"tool_call":{"thought_signature":"bound-tool-call-sig"}}]}]}`},
 		{name: "toolResponse_signature", payload: `{"contents":[{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","signature":"bound-toolresp-sig"}}]}]}`},
 		{name: "tool_response_extra_content_sig", payload: `{"contents":[{"role":"model","parts":[{"tool_response":{"extra_content":{"google":{"thought_signature":"bound-tool-resp-ec-sig"}}}}]}]}`},
+		{name: "part_raw_signature", payload: `{"contents":[{"role":"model","parts":[{"signature":"bound-part-sig"}]}]}`},
+		{name: "raw_messages_signature_without_translated_format", payload: `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"bound-raw-msg-sig"}]}]}`},
+	}
+
+	// Only signature structures guaranteed to be scrubbed and ownership-verified
+	// by AntigravityExecutor may fail over across scrubbing Antigravity credentials.
+	scrubbableSignedCases := []struct {
+		name         string
+		sourceFormat sdktranslator.Format
+		payload      string
+	}{
+		{name: "contents_thoughtSignature", payload: `{"contents":[{"role":"model","parts":[{"thoughtSignature":"scrubbable-part-sig"}]}]}`},
+		{name: "toolCall_thoughtSignature", payload: `{"contents":[{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","thoughtSignature":"scrubbable-toolcall-sig"}}]}]}`},
+		{name: "tool_call_thought_signature", payload: `{"contents":[{"role":"model","parts":[{"tool_call":{"thought_signature":"scrubbable-tool-call-sig"}}]}]}`},
+		{name: "part_extra_content_google_sig", payload: `{"contents":[{"role":"model","parts":[{"extra_content":{"google":{"thought_signature":"scrubbable-ec-sig"}}}]}]}`},
+		{name: "claude_messages_thinking_signature", sourceFormat: sdktranslator.FormatClaude, payload: `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"scrubbable-claude-sig"}]}]}`},
+		{name: "openai_responses_encrypted_content", sourceFormat: sdktranslator.FormatOpenAIResponse, payload: `{"input":[{"type":"reasoning","encrypted_content":"scrubbable-resp-sig"}]}`},
 	}
 
 	a := &Auth{ID: "ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
 	b := &Auth{ID: "ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b", "access_token": "access-b"}}
+	scrubbingExec := &issue8943Executor{id: "antigravity", scrubbing: true}
+	nonScrubbingExec := &issue8943Executor{id: "antigravity", scrubbing: false}
 
 	for _, tc := range boundCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -652,11 +714,30 @@ func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testi
 				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = false, want true", tc.payload)
 			}
 			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{})
-			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+			if err := verifyAntigravityRequestCredentialForExecutor(ctx, a.Provider, scrubbingExec, a, true); err != nil {
 				t.Fatalf("initial credential commit failed: %v", err)
 			}
-			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
+			if err := verifyAntigravityRequestCredentialForExecutor(ctx, b.Provider, scrubbingExec, b, false); !isRequestStopError(err) {
 				t.Fatalf("bound container did not block cross-account failover: %v", err)
+			}
+		})
+	}
+
+	for _, tc := range scrubbableSignedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, signed := classifyAntigravityRequestMaterialForFormat(tc.sourceFormat, []byte(tc.payload))
+			if bound || !signed {
+				t.Fatalf("classifyAntigravityRequestMaterialForFormat(%q, %s) = (bound=%v, signed=%v), want (false, true)", tc.sourceFormat, tc.payload, bound, signed)
+			}
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), cliproxyexecutor.Request{Payload: []byte(tc.payload)}, cliproxyexecutor.Options{SourceFormat: tc.sourceFormat})
+			if err := verifyAntigravityRequestCredentialForExecutor(ctx, a.Provider, scrubbingExec, a, true); err != nil {
+				t.Fatalf("initial credential commit failed: %v", err)
+			}
+			if err := verifyAntigravityRequestCredentialForExecutor(ctx, b.Provider, scrubbingExec, b, false); err != nil {
+				t.Fatalf("scrubbable signature container unexpectedly blocked scrubbing Antigravity failover: %v", err)
+			}
+			if err := verifyAntigravityRequestCredentialForExecutor(ctx, b.Provider, nonScrubbingExec, b, false); !isRequestStopError(err) {
+				t.Fatalf("scrubbable signature container did not block non-scrubbing executor failover: %v", err)
 			}
 		})
 	}
@@ -675,6 +756,9 @@ func TestHasAntigravityBoundRequestMaterialScansAICodeAndToolContainers(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			if hasAntigravityBoundRequestMaterial([]byte(tc.payload)) {
 				t.Fatalf("hasAntigravityBoundRequestMaterial(%s) = true, want false", tc.payload)
+			}
+			if hasAntigravitySignedRequestMaterial([]byte(tc.payload)) {
+				t.Fatalf("hasAntigravitySignedRequestMaterial(%s) = true, want false", tc.payload)
 			}
 		})
 	}

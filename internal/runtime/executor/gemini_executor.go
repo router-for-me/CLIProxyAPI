@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -522,55 +525,84 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				return filterAndEmitPayload(raw)
 			}
 		}
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			if replayAccumulator != nil {
-				replayAccumulator.ObserveSSELine(line)
+		sseJSON := helps.NewSSEJSONAssembler(streamScannerBuffer)
+		eofDrained := false
+		for {
+			var frames [][]byte
+			if !eofDrained && scanner.Scan() {
+				line := scanner.Bytes()
+				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+				frames = sseJSON.PushFrames(line)
+			} else if !eofDrained && scanner.Err() == nil {
+				eofDrained = true
+				frames = sseJSON.Drain()
+			} else {
+				break
 			}
-			reporter.ObserveResponseModel(line)
-			rawPayload := helps.JSONPayload(line)
-			if len(rawPayload) > 0 && len(pendingFilterPayload) > 0 && !ojson.ValidBytes(rawPayload) {
-				continue
-			}
-			if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(rawPayload); blocked {
-				pendingFilterPayload = bytes.Clone(rawPayload)
-				pendingFilterMsg = filterMsg
-				continue
-			}
-			if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
-				streamUsage.ObserveGeminiStream(rawPayload)
-				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
-				helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
-				if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
-					reporter.PublishFailure(ctx, blockErr)
+			for _, frame := range frames {
+				rawPayload := normalizeGeminiSSEFrame(frame)
+				if len(rawPayload) == 0 {
+					continue
 				}
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
-				case <-ctx.Done():
+				if replayAccumulator != nil {
+					replayAccumulator.ObserveSSELine(rawPayload)
 				}
-				return
-			}
-			if len(rawPayload) > 0 && len(pendingFilterPayload) > 0 {
-				flushed := pendingFilterPayload
-				pendingFilterPayload = nil
-				pendingFilterMsg = ""
-				if !sawFinishReason && geminiStreamHasFinishSignal(flushed) {
-					sawFinishReason = true
+				reporter.ObserveResponseModel(rawPayload)
+				if len(pendingFilterPayload) > 0 && !ojson.ValidBytes(rawPayload) {
+					continue
 				}
-				if !guardAndEmitPayload(flushed) {
+				if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(rawPayload); blocked {
+					pendingFilterPayload = bytes.Clone(rawPayload)
+					pendingFilterMsg = filterMsg
+					continue
+				}
+				if inBandErr, hasInBandErr := geminiInBandError(rawPayload); hasInBandErr {
+					streamUsage.ObserveGeminiStream(rawPayload)
+					helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", inBandErr.code, helps.SummarizeErrorBody("application/json", rawPayload))
+					if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, inBandErr.code, rawPayload); errClear != nil {
+						logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+					}
+					helps.RecordAPIResponseError(ctx, e.cfg, inBandErr)
+					if !streamUsage.PublishFailure(ctx, reporter, inBandErr) {
+						reporter.PublishFailure(ctx, inBandErr)
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: inBandErr}:
+					case <-ctx.Done():
+					}
 					return
 				}
-			}
-			streamUsage.ObserveGeminiStream(rawPayload)
-			if !sawFinishReason && geminiStreamHasFinishSignal(rawPayload) {
-				sawFinishReason = true
-			}
-			if len(rawPayload) == 0 {
-				continue
-			}
-			if !guardAndEmitPayload(rawPayload) {
-				return
+				if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
+					streamUsage.ObserveGeminiStream(rawPayload)
+					blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
+					helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
+					if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
+						reporter.PublishFailure(ctx, blockErr)
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if len(pendingFilterPayload) > 0 {
+					flushed := pendingFilterPayload
+					pendingFilterPayload = nil
+					pendingFilterMsg = ""
+					if !sawFinishReason && geminiStreamHasFinishSignal(flushed) {
+						sawFinishReason = true
+					}
+					if !guardAndEmitPayload(flushed) {
+						return
+					}
+				}
+				streamUsage.ObserveGeminiStream(rawPayload)
+				if !sawFinishReason && geminiStreamHasFinishSignal(rawPayload) {
+					sawFinishReason = true
+				}
+				if !guardAndEmitPayload(rawPayload) {
+					return
+				}
 			}
 		}
 		if pendingFilterMsg != "" && scanner.Err() == nil && !sawFinishReason {
@@ -685,6 +717,92 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+// normalizeGeminiSSEFrame unwraps single-element Google RPC error arrays and
+// compacts multi-line JSON frames onto a single line for downstream SSE handling.
+func normalizeGeminiSSEFrame(frame []byte) []byte {
+	trimmed := bytes.TrimSpace(helps.UnwrapGoogleRPCErrorObjectBytes(frame))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	if bytes.IndexByte(trimmed, '\n') < 0 && bytes.IndexByte(trimmed, '\r') < 0 {
+		return trimmed
+	}
+	var compacted bytes.Buffer
+	if errCompact := json.Compact(&compacted, trimmed); errCompact == nil {
+		return compacted.Bytes()
+	}
+	return trimmed
+}
+
+func parseGeminiInBandErrorInt(res ojson.Result) (int, bool) {
+	if !res.Exists() {
+		return 0, false
+	}
+	var raw string
+	switch res.Type {
+	case ojson.Number:
+		raw = strings.TrimSpace(res.Raw)
+	case ojson.String:
+		raw = strings.TrimSpace(res.String())
+	default:
+		return 0, false
+	}
+	if raw == "" {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	val, errParse := strconv.ParseInt(raw, 10, 64)
+	if errParse != nil || val <= 0 || val > math.MaxInt {
+		return 0, false
+	}
+	return int(val), true
+}
+
+// geminiInBandError extracts an in-band JSON error frame (error or response.error)
+// from an HTTP 200 Gemini SSE payload that contains no candidates.
+func geminiInBandError(payload []byte) (statusErr, bool) {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return statusErr{}, false
+	}
+	for _, cPath := range []string{"candidates", "response.candidates"} {
+		if candidates := ojson.GetBytesNoCopy(payload, cPath); candidates.IsArray() && len(candidates.Array()) > 0 {
+			return statusErr{}, false
+		}
+	}
+	var errorResult ojson.Result
+	for _, errPath := range []string{"error", "response.error"} {
+		candidate := ojson.GetBytesNoCopy(payload, errPath)
+		if !candidate.Exists() {
+			continue
+		}
+		if candidate.IsObject() || (candidate.Type == ojson.String && strings.TrimSpace(candidate.String()) != "") {
+			errorResult = candidate
+			break
+		}
+	}
+	if !errorResult.Exists() {
+		return statusErr{}, false
+	}
+	code, hasCode := parseGeminiInBandErrorInt(errorResult.Get("code"))
+	if !hasCode {
+		code, _ = parseGeminiInBandErrorInt(errorResult.Get("status_code"))
+	} else if code < http.StatusBadRequest || code > 599 {
+		if sc, hasSC := parseGeminiInBandErrorInt(errorResult.Get("status_code")); hasSC && sc >= http.StatusBadRequest && sc <= 599 {
+			code = sc
+		}
+	}
+	var status string
+	if statusRes := errorResult.Get("status"); statusRes.Exists() && statusRes.Type == ojson.String {
+		status = statusRes.String()
+	}
+	statusCode := helps.MapGoogleRPCStatusToHTTP(code, status)
+	return newGeminiStatusErr(statusCode, nil, payload), true
 }
 
 func geminiPromptBlockErrorMessage(payload []byte) (string, bool) {
