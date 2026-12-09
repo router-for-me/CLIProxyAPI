@@ -24,6 +24,8 @@ jobs:
           go test ./internal/codemodelease ./internal/codemodepolicy
           go test ./internal/api ./sdk/cliproxy/auth -run '^TestCodeMode'
           go test ./sdk/api/handlers -run "^TestFilterUpstreamHeaders"
+          go test ./sdk/api/handlers/claude -run "^TestCodeModeWirePoolReset"
+
 
       - name: Build
         run: |

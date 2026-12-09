@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codemodelease"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -369,5 +371,79 @@ func TestClaudeCooldownPreservesUpstreamResetTextWhileAppendingRetryAfter(t *tes
 	wantMessage := "Rate limit reached. Your quota will reset after 2h. (retry after 17m4s)"
 	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != wantMessage {
 		t.Fatalf("error.message = %q, want %q", got, wantMessage)
+	}
+}
+
+func TestCodeModeWirePoolResetIsScopedToLeasedMessages(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(&cooldownClaudeTestExecutor{})
+	model := t.Name() + "-model"
+	scope := codemodelease.Scope{Organization: "fixture", Policy: sha256.Sum256([]byte("fixture policy"))}
+	var members []codemodelease.Credential
+	for _, wait := range []time.Duration{time.Hour, 2 * time.Hour} {
+		id := model + wait.String()
+		token := "fixture-" + wait.String()
+		deadline := now.Add(wait)
+		_, err := manager.Register(coreauth.WithSkipPersist(t.Context()), &coreauth.Auth{
+			ID: id, Provider: "claude", Status: coreauth.StatusActive, Unavailable: true, NextRetryAfter: deadline,
+			Metadata: map[string]any{"organization_uuid": "fixture", "access_token": token, "expired": now.Add(3 * time.Hour).Format(time.RFC3339)},
+			Quota: coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: deadline, Signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-5h-Status":      "rejected",
+				"Anthropic-Ratelimit-Unified-5h-Reset":       strconv.FormatInt(deadline.Unix(), 10),
+				"Anthropic-Ratelimit-Unified-Overage-Status": "rejected",
+			}},
+			LastError: &coreauth.Error{Code: "rate_limit_error", Message: "fixture quota", HTTPStatus: http.StatusTooManyRequests},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		members = append(members, codemodelease.Credential{ID: codemodelease.CredentialID(id), Scope: scope, Token: codemodelease.Fingerprint(token)})
+	}
+	leases := codemodelease.NewRegistry()
+	id, err := leases.Issue("fixture-caller", members, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, err := leases.Resolve(id, "fixture-caller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.POST("/v1/messages", handler.ClaudeMessages)
+	for _, tc := range []struct {
+		name           string
+		leased, stream bool
+	}{
+		{"unleased stream", false, true}, {"leased stream", true, true}, {"leased nonstream", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.leased {
+				ctx = manager.WithCodeModeApproval(ctx, approval, func(codemodelease.Credential) bool { return true })
+			}
+			body := `{"model":"` + model + `","messages":[{"role":"user","content":"fixture"}],"stream":` + strconv.FormatBool(tc.stream) + `}`
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusTooManyRequests {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			want, wantRetry := "", ""
+			if tc.leased {
+				want = "v1;" + scope.Label() + ";" + strconv.FormatInt(now.Add(time.Hour).Unix(), 10)
+				wantRetry = "false"
+			}
+			if got := w.Header().Get(codemodelease.PoolResetHeader); got != want {
+				t.Fatalf("reset=%q want %q", got, want)
+			}
+			if got := w.Header().Get("X-Should-Retry"); got != wantRetry {
+				t.Fatalf("retry=%q want %q", got, wantRetry)
+			}
+		})
 	}
 }
