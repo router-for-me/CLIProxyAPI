@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -147,6 +148,19 @@ func isClaudeCooldownProvider(provider string) bool {
 
 func (e *modelCooldownError) IsModelCooldown() bool {
 	return true
+}
+
+// IsQuotaCooldown reports whether the credentials are cooling down because
+// their usage quota is exhausted, as opposed to a transient failure backoff.
+func (e *modelCooldownError) IsQuotaCooldown() bool {
+	if e == nil || e.cause == nil {
+		return false
+	}
+	var resultErr *Error
+	if errors.As(e.cause, &resultErr) && resultErr != nil && isQuotaCooldownResultError(resultErr) {
+		return true
+	}
+	return hasExplicitAntigravityQuotaPhrase(strings.ToLower(e.cause.Error()))
 }
 
 func (e *modelCooldownError) Unwrap() error {

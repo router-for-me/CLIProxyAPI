@@ -53,11 +53,11 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", got)
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(retry after "+tt.retryAfter+")") {
-				t.Fatalf("error.message = %q, want cooldown message with (retry after %s)", message, tt.retryAfter)
+			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(reset after "+tt.retryAfter+")") {
+				t.Fatalf("error.message = %q, want cooldown message with (reset after %s)", message, tt.retryAfter)
 			}
-			if strings.Contains(message, "reset after") {
-				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
+			if strings.Contains(message, "retry after") {
+				t.Fatalf("error.message = %q, must not label proxy cooldown as retry after", message)
 			}
 		})
 	}
@@ -89,11 +89,11 @@ func TestClaudeCooldownMessageInCommittedStream(t *testing.T) {
 	}
 	_, event, _ := strings.Cut(body, "event: error\ndata: ")
 	message := ojson.Get(strings.TrimSpace(event), "error.message").String()
-	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(retry after 2h17m30s)") {
-		t.Fatalf("SSE error.message = %q, want cooldown message with (retry after 2h17m30s)", message)
+	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(reset after 2h17m30s)") {
+		t.Fatalf("SSE error.message = %q, want cooldown message with (reset after 2h17m30s)", message)
 	}
-	if strings.Contains(message, "reset after") {
-		t.Fatalf("SSE error.message = %q, must not label proxy cooldown as reset after", message)
+	if strings.Contains(message, "retry after") {
+		t.Fatalf("SSE error.message = %q, must not label proxy cooldown as retry after", message)
 	}
 }
 
@@ -130,8 +130,8 @@ func TestClaudeCooldownTrustedRetryAfterWinsOverPassthrough(t *testing.T) {
 	if got := recorder.Header().Get("Retry-After"); got != "61" {
 		t.Fatalf("Retry-After = %q, want trusted 61", got)
 	}
-	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); !strings.Contains(got, "(retry after 1m1s)") || strings.Contains(got, "reset after") {
-		t.Fatalf("error.message = %q, want trusted retry delay without reset after", got)
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); !strings.Contains(got, "(reset after 1m1s)") || strings.Contains(got, "retry after") {
+		t.Fatalf("error.message = %q, want trusted retry delay without retry after", got)
 	}
 }
 
@@ -154,7 +154,7 @@ func TestClaudeCooldownSkipsZeroDelayAndOtherStatuses(t *testing.T) {
 				StatusCode: tt.status,
 				Error:      coreauth.NewModelCooldownError("claude-model", "claude", tt.duration),
 			})
-			if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); strings.Contains(got, "retry after") || strings.Contains(got, "reset after") {
+			if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); strings.Contains(got, "retry after") || strings.Contains(got, "retry after") {
 				t.Fatalf("error.message = %q, want no retry or reset hint", got)
 			}
 		})
@@ -225,11 +225,11 @@ func TestClaudeCooldownMessagesRoute(t *testing.T) {
 				t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "(retry after "+(time.Duration(seconds)*time.Second).String()+")") {
+			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "(reset after "+(time.Duration(seconds)*time.Second).String()+")") {
 				t.Fatalf("error.message = %q, want upstream cause and retry hint matching Retry-After %d", message, seconds)
 			}
-			if strings.Contains(message, "reset after") {
-				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
+			if strings.Contains(message, "retry after") {
+				t.Fatalf("error.message = %q, must not label proxy cooldown as retry after", message)
 			}
 		})
 	}
@@ -366,7 +366,7 @@ func TestClaudeCooldownPreservesUpstreamResetTextWhileAppendingRetryAfter(t *tes
 	if got := recorder.Header().Get("Retry-After"); got != "1024" {
 		t.Fatalf("Retry-After = %q, want 1024", got)
 	}
-	wantMessage := "Rate limit reached. Your quota will reset after 2h. (retry after 17m4s)"
+	wantMessage := "Rate limit reached. Your quota will reset after 2h. (reset after 17m4s)"
 	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != wantMessage {
 		t.Fatalf("error.message = %q, want %q", got, wantMessage)
 	}

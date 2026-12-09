@@ -178,6 +178,16 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		}
 	}
 
+	if rateLimitHeaders := UsageLimitRateLimitHeaders(status, body); rateLimitHeaders != nil {
+		for key := range c.Writer.Header() {
+			if IsCodexRateLimitHeader(key) {
+				c.Writer.Header().Del(key)
+			}
+		}
+		for key, values := range rateLimitHeaders {
+			c.Writer.Header()[key] = values
+		}
+	}
 	if !c.Writer.Written() {
 		c.Writer.Header().Set("Content-Type", "application/json")
 	}

@@ -120,9 +120,9 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	if trimmed != "" && json.Valid([]byte(trimmed)) {
 		var compact bytes.Buffer
 		if errCompact := json.Compact(&compact, []byte(trimmed)); errCompact == nil {
-			return compact.Bytes()
+			return alignUsageLimitReset(status, compact.Bytes(), err, time.Now())
 		}
-		return []byte(trimmed)
+		return alignUsageLimitReset(status, []byte(trimmed), err, time.Now())
 	}
 
 	if coreauth.IsTOSViolationError(err) {
