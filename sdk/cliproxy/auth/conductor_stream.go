@@ -1049,6 +1049,13 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 			return nil, errIntercept
 		}
+		if errIntercept == nil {
+			if errBlocked := antigravityPostInterceptTargetBlockedError(execCtx, auth, routeModel, resultModel, execReq.Payload, execOpts, m.runtimeConfigSnapshot(), time.Now()); errBlocked != nil {
+				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, "", errBlocked)
+				lastErr = errBlocked
+				continue
+			}
+		}
 		execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, execModel, executionModel != "")
 		if errCtx := execCtx.Err(); errCtx != nil {
 			return nil, errCtx

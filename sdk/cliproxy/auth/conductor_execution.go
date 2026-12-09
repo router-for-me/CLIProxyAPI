@@ -1948,7 +1948,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			lastAttemptedAuthID = ""
 		}
 		pickOpts := opts
-		if len(pickOpts.OriginalRequest) == 0 && isAntigravityKeepalive {
+		if len(pickOpts.OriginalRequest) == 0 && len(req.Payload) > 0 && (isAntigravityKeepalive || hasAntigravityProvider(providers)) {
 			pickOpts.OriginalRequest = req.Payload
 		}
 		if homeMode {
@@ -1982,7 +1982,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
 		execCtx = m.newUpstreamAttemptContext(execCtx)
 
-		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForRequest(execCtx, auth, routeModel, pickOpts.Headers)
+		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForOptions(execCtx, auth, routeModel, pickOpts)
 		if len(models) == 0 {
 			continue
 		}
@@ -2093,6 +2093,13 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					break
 				}
 				return cliproxyexecutor.Response{}, errIntercept
+			}
+			if errIntercept == nil {
+				if errBlocked := antigravityPostInterceptTargetBlockedError(execCtx, auth, routeModel, m.stateModelForExecution(auth, routeModel, upstreamModel, pooled), execReq.Payload, execOpts, m.runtimeConfigSnapshot(), time.Now()); errBlocked != nil {
+					recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, "", errBlocked)
+					authErr = errBlocked
+					continue
+				}
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
 			var activeAuth atomic.Pointer[Auth]
@@ -2308,7 +2315,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			lastAttemptedAuthID = ""
 		}
 		pickOpts := opts
-		if len(pickOpts.OriginalRequest) == 0 && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(req.Payload) {
+		if len(pickOpts.OriginalRequest) == 0 && len(req.Payload) > 0 && (cliproxysession.IsAntigravityPromptCacheKeepalivePayload(req.Payload) || hasAntigravityProvider(providers)) {
 			pickOpts.OriginalRequest = req.Payload
 		}
 		if homeMode {
@@ -2337,7 +2344,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
 		execCtx = m.newUpstreamAttemptContext(execCtx)
 
-		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForRequest(execCtx, auth, routeModel, pickOpts.Headers)
+		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForOptions(execCtx, auth, routeModel, pickOpts)
 		if len(models) == 0 {
 			continue
 		}
@@ -2447,6 +2454,13 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					break
 				}
 				return cliproxyexecutor.Response{}, errIntercept
+			}
+			if errIntercept == nil {
+				if errBlocked := antigravityPostInterceptTargetBlockedError(execCtx, auth, routeModel, m.stateModelForExecution(auth, routeModel, upstreamModel, pooled), execReq.Payload, execOpts, m.runtimeConfigSnapshot(), time.Now()); errBlocked != nil {
+					recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, "", errBlocked)
+					authErr = errBlocked
+					continue
+				}
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
 			var activeAuth atomic.Pointer[Auth]
@@ -2683,7 +2697,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			lastAttemptedAuthID = ""
 		}
 		pickOpts := opts
-		if len(pickOpts.OriginalRequest) == 0 && isAntigravityKeepalive {
+		if len(pickOpts.OriginalRequest) == 0 && len(req.Payload) > 0 && (isAntigravityKeepalive || hasAntigravityProvider(providers)) {
 			pickOpts.OriginalRequest = req.Payload
 		}
 		if homeMode {
@@ -2859,7 +2873,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(auth, routeModel)
 		// Home owns dispatched credential availability; only local selections need state filtering.
 		if selection == nil {
-			models = m.filterExecutionModelsForRequest(execCtx, auth, routeModel, models, pooled, pickOpts.Headers)
+			models = m.filterExecutionModelsForOptions(execCtx, auth, routeModel, models, pooled, pickOpts)
 		}
 		if selection != nil && aliasResult.ForceMapping && responseAlias != "" {
 			aliasResult.OriginalAlias = responseAlias
