@@ -13,13 +13,7 @@ import (
 func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[string]time.Time, fallback time.Time, model, route string) bool {
 	pools := make(map[string]map[string]string)
 	for key, value := range collectQuotaSignals("codex", headers) {
-		prefix := ""
-		for _, marker := range []string{"Primary-", "Secondary-", "Allowed", "Limit-Reached", "Limit-Name"} {
-			if i := strings.Index(key, marker); i >= 0 {
-				prefix = key[:i]
-				break
-			}
-		}
+		prefix := codexQuotaPoolPrefix(key)
 		if !strings.HasPrefix(prefix, "X-Codex-") {
 			continue
 		}
@@ -115,4 +109,36 @@ func sameRoutingPools(a, b QuotaState) bool {
 		}
 	}
 	return true
+}
+
+func codexQuotaPoolPrefix(key string) string {
+	for _, marker := range []string{"Primary-", "Secondary-", "Allowed", "Limit-Reached", "Limit-Name"} {
+		if i := strings.LastIndex(key, marker); i >= 0 {
+			return key[:i]
+		}
+	}
+	return ""
+}
+
+// A WebSocket holder can combine pools received at different times. Never
+// promote an older pool's freshness to the aggregate response receipt time.
+func (q *QuotaState) recordCodexPoolReceipts(received map[string]time.Time) {
+	q.poolObservedAt = make(map[string]time.Time)
+	for key := range q.Signals {
+		prefix := codexQuotaPoolPrefix(key)
+		if !strings.HasPrefix(prefix, "X-Codex-") {
+			continue
+		}
+		if _, ok := q.poolObservedAt[prefix]; !ok {
+			q.poolObservedAt[prefix] = time.Time{}
+		}
+		if at := received[key]; at.After(q.poolObservedAt[prefix]) {
+			q.poolObservedAt[prefix] = at
+		}
+	}
+	for prefix, at := range q.poolObservedAt {
+		if at.IsZero() {
+			q.poolObservedAt[prefix] = q.ObservedAt
+		}
+	}
 }

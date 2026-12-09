@@ -52,6 +52,7 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	if observedAt.Before(q.ObservedAt) {
 		return false
 	}
+	q.poolObservedAt = nil
 	q.Signals = next
 	q.ObservedAt = observedAt
 	q.observationModel = ""
@@ -65,6 +66,7 @@ func (q *QuotaState) ClearObservationSignals() bool {
 	if q == nil || (len(q.Signals) == 0 && q.ObservedAt.IsZero()) {
 		return false
 	}
+	q.poolObservedAt = nil
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
 	q.observationModel = ""
@@ -259,6 +261,7 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	}
 	target.ObservedAt = source.ObservedAt
 	target.Signals = source.Clone().Signals
+	target.poolObservedAt = maps.Clone(source.poolObservedAt)
 	target.observationModel = source.observationModel
 	target.observationRouteModel = source.observationRouteModel
 	return target

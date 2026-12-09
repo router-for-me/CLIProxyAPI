@@ -227,58 +227,35 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		}
 		return nil
 	}
-	// Explicit side-pool namespaces remain applicable even when the main pool is
-	// scoped to another model or unmapped. Compare applicable observations by age.
-	// model is already resolved: public route names must never match upstream scopes.
-	rootApplies := auth.Quota.observationModel == "" || sameCanonicalModelKey(model, auth.Quota.observationModel)
-	if codex {
-		prefix := codexRoutingQuotaPrefix(auth, model)
-		rootApplies = codexRoutingObservationHasPool(auth, model) && (rootApplies || prefix != "X-Codex-")
-	}
+	// Compare only upstream scopes. Public aliases are not upstream IDs.
 	var selected *Auth
-	if rootApplies {
-		selected = auth
-	}
-	for _, state := range auth.ModelStates {
-		if state == nil {
-			continue
-		}
-		scoped := sameCanonicalModelKey(state.Quota.observationModel, model)
-		copyAuth := *auth
-		copyAuth.Quota = state.Quota
+	consider := func(quota QuotaState, root bool) {
+		scoped := sameCanonicalModelKey(model, quota.observationModel) || root && quota.observationModel == ""
+		candidate := *auth
+		candidate.Quota = quota
 		if codex {
-			prefix := codexRoutingQuotaPrefix(&copyAuth, model)
-			scoped = codexRoutingObservationHasPool(&copyAuth, model) && (scoped || prefix != "X-Codex-" || state.Quota.observationModel == "")
+			prefix := codexRoutingQuotaPrefix(&candidate, model)
+			scoped = codexRoutingObservationHasPool(&candidate, model) && (quota.observationModel == "" || scoped || prefix != "X-Codex-")
+			if at, ok := quota.poolObservedAt[prefix]; ok {
+				candidate.Quota.ObservedAt = at
+			}
 		}
-		if !scoped {
-			continue
+		if scoped && (selected == nil || candidate.Quota.ObservedAt.After(selected.Quota.ObservedAt)) {
+			selected = &candidate
 		}
-		if selected == nil || state.Quota.ObservedAt.After(selected.Quota.ObservedAt) {
-			copyAuth := *auth
-			copyAuth.Quota = state.Quota
-			selected = &copyAuth
+	}
+	consider(auth.Quota, true)
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			consider(state.Quota, false)
 		}
 	}
 	if codex {
-		var cached *Auth
 		for _, pool := range auth.Quota.routingPools {
-			candidate := *auth
-			candidate.Quota = pool
-			scoped := pool.observationModel == "" || sameCanonicalModelKey(model, pool.observationModel)
-			if codexRoutingObservationHasPool(&candidate, model) && scoped && (cached == nil || pool.ObservedAt.After(cached.Quota.ObservedAt)) {
-				cached = &candidate
-			}
-		}
-		if cached != nil {
-			// A model observation may come from an external/runtime update without
-			// a retained root pool. Keep that newer observation usable. For the root,
-			// pool receipt times take precedence over a mixed response's global time.
-			if selected != nil && selected != auth && selected.Quota.ObservedAt.After(cached.Quota.ObservedAt) {
-				return selected
-			}
-			return cached
+			consider(pool, true)
 		}
 	}
+
 	return selected
 }
 
@@ -433,6 +410,21 @@ func (m *Manager) routingQuotaModelForResolvedAuth(auth *Auth, model string) str
 		return model
 	}
 	return m.applyAPIKeyModelAlias(auth, model)
+}
+
+// API-key results retain public routing keys rather than OAuth-resolved model
+// IDs. Their exact route (including suffix/prefix) must survive cooldown canonicalization.
+func (m *Manager) routingQuotaModelForResult(auth *Auth, model string, result Result) string {
+	if auth.AuthKind() == AuthKindAPIKey && !m.usesPublishedModelRoutes(auth) {
+		route := strings.TrimSpace(result.RouteModel)
+		if route == "" {
+			route = strings.TrimSpace(result.Model)
+		}
+		if route != "" {
+			return m.routingQuotaModelForAuth(auth, route)
+		}
+	}
+	return m.routingQuotaModelForResolvedAuth(auth, model)
 }
 
 func routingCooldownModel(ctx context.Context, auth *Auth, route string) string {

@@ -383,6 +383,8 @@ type QuotaState struct {
 	routingPools map[string]QuotaState
 	// routingResetAt rejects pool observations captured before a manual reset.
 	routingResetAt time.Time
+	// poolObservedAt timestamps each pool in the current raw response snapshot.
+	poolObservedAt map[string]time.Time
 	// cooldownSignals retains rejected quota headers captured when the active
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
@@ -400,6 +402,7 @@ func (q QuotaState) Clone() QuotaState {
 	}
 	copyQuota.Routing = q.Routing.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
+	copyQuota.poolObservedAt = maps.Clone(q.poolObservedAt)
 	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota
 }

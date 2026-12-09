@@ -73,6 +73,7 @@ func TestRoutingPoolsReceiptOrderCloneMergeAndReset(t *testing.T) {
 		}
 	}
 	q.ObserveResponseHeadersForProvider("codex", mixed, now.Add(time.Second))
+	q.recordCodexPoolReceipts(receipts)
 	q.observationModel = "main"
 	selected := routingQuotaAuthForModel(&Auth{Provider: "codex", Quota: q}, "main")
 	if selected == nil || !selected.Quota.ObservedAt.Equal(now) {
