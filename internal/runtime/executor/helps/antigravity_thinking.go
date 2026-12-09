@@ -30,7 +30,7 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 	level := thinking.RequestedAntigravityThinkingLevel(source, from, model)
 	selection := cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
 	if selection.ID != baseModel && !selection.WebSearch && from == sdktranslator.FormatClaude.String() &&
-		isClaudeWebSearchOnlyRequest(source) && registry.AntigravityWebSearchModelFor(baseModel) != "" {
+		isClaudeWebSearchOnlyRequest(source) && antigravityCredentialSearches(auth, baseModel) {
 		// A search-only request becomes requestType web_search, which carries no
 		// thinking config, so a thinking variant changes nothing about it. A variant
 		// without advertised search would only have the tool dropped, leaving the
@@ -39,6 +39,15 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 		selection = cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, "", cfg)
 	}
 	return AntigravityRequestModel{AntigravityModelSelection: selection, Level: level}
+}
+
+// antigravityCredentialSearches reports whether a search request on model would
+// run on this credential: the translator enables search from the provider-wide
+// table, which merges credentials, so the credential's own registration has to
+// advertise it too.
+func antigravityCredentialSearches(auth *cliproxyauth.Auth, model string) bool {
+	return auth != nil && registry.AntigravityWebSearchModelForClient(auth.ID, model) != "" &&
+		registry.AntigravityWebSearchModelFor(model) != ""
 }
 
 // isClaudeWebSearchOnlyRequest mirrors the Claude translator's condition for

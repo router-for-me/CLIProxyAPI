@@ -203,6 +203,15 @@ func TestAntigravityThinkingGroupsReviewClaudeSearchUsesTarget(t *testing.T) {
 	if got := captureAntigravityThinkingGroupRequest(t, cfg, replacement, reviewHigh, sdktranslator.FormatClaude, mixed, antigravityGeneratePath); got.Get("model").Str != reviewLow || got.Get("requestType").Str == "web_search" {
 		t.Errorf("a request with other tools should follow the requested level: %s", got.Raw)
 	}
+	// Search advertised only by another credential does not move this one off the
+	// selected variant: the provider-wide table merges credentials.
+	reg.RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: reviewHigh}, {ID: reviewLow}})
+	if registry.AntigravityWebSearchModelFor(reviewHigh) == "" {
+		t.Fatal("the other credential should still advertise search provider-wide")
+	}
+	if got := captureAntigravityThinkingGroupRequest(t, cfg, replacement, reviewHigh, sdktranslator.FormatClaude, payload, antigravityGeneratePath); got.Get("model").Str != reviewLow || got.Get("requestType").Str == "web_search" || got.Get("request.tools.0.googleSearch").Exists() {
+		t.Errorf("a credential that does not advertise search should follow the requested level without searching: %s", got.Raw)
+	}
 }
 
 func TestAntigravityThinkingGroupsReviewLocalSearchCredentialReplacement(t *testing.T) {

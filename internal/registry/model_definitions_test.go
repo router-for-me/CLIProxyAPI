@@ -318,6 +318,32 @@ func TestAntigravityWebSearchModelForRequiresRequestedModelCapability(t *testing
 	}
 }
 
+func TestAntigravityWebSearchModelForClientIgnoresOtherClients(t *testing.T) {
+	registryRef := GetGlobalRegistry()
+	const searching, plain = "test-antigravity-websearch-client-a", "test-antigravity-websearch-client-b"
+	registryRef.RegisterClient(searching, "antigravity", []*ModelInfo{{ID: "gemini-client-search-test", SupportsWebSearch: true}})
+	registryRef.RegisterClient(plain, "antigravity", []*ModelInfo{{ID: "gemini-client-search-test"}})
+	t.Cleanup(func() {
+		registryRef.UnregisterClient(searching)
+		registryRef.UnregisterClient(plain)
+	})
+
+	if got := AntigravityWebSearchModelFor("gemini-client-search-test"); got != "gemini-client-search-test" {
+		t.Fatalf("provider-wide lookup = %q, want the model: one client advertises search", got)
+	}
+	if got := AntigravityWebSearchModelForClient(searching, "gemini-client-search-test(high)"); got != "gemini-client-search-test" {
+		t.Fatalf("client that advertises search = %q, want the model", got)
+	}
+	for _, clientID := range []string{plain, "unknown-client", ""} {
+		if got := AntigravityWebSearchModelForClient(clientID, "gemini-client-search-test"); got != "" {
+			t.Fatalf("client %q does not advertise search, got %q", clientID, got)
+		}
+	}
+	if got := AntigravityWebSearchModelForClient(searching, "unknown-model"); got != "" {
+		t.Fatalf("unknown model should not search, got %q", got)
+	}
+}
+
 func TestValidateModelsCatalog_Meta(t *testing.T) {
 	valid := &staticModelsJSON{
 		Meta: []*ModelInfo{

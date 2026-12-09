@@ -124,6 +124,26 @@ func AntigravityWebSearchModelFor(modelID string) string {
 	return ""
 }
 
+// AntigravityWebSearchModelForClient answers AntigravityWebSearchModelFor from one
+// client's own registration. The provider-wide lookup merges the capability across
+// clients, so it cannot say whether a particular credential searches on the model.
+func AntigravityWebSearchModelForClient(clientID, modelID string) string {
+	modelID = normalizeAntigravityCapabilityModelID(modelID)
+	if clientID == "" || modelID == "" {
+		return ""
+	}
+	for _, model := range GetGlobalRegistry().GetModelsForClient(clientID) {
+		if model == nil || normalizeAntigravityCapabilityModelID(model.ID) != modelID {
+			continue
+		}
+		if model.SupportsWebSearch {
+			return modelID
+		}
+		return ""
+	}
+	return ""
+}
+
 // GetXAIModels returns the standard xAI Grok model definitions.
 func GetXAIModels() []*ModelInfo {
 	return WithXAIBuiltins(cloneModelInfos(getModels().XAI))
