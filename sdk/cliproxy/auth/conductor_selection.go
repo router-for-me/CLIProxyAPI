@@ -116,6 +116,7 @@ type authSelectionEligibility struct {
 	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
+	codeMode                  *codeModeScope
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -178,6 +179,9 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
+		if scope, ok := codeModeApproval(ctx); ok {
+			eligibility.codeMode = &scope
+		}
 	}
 	return eligibility
 }
@@ -194,6 +198,9 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if auth == nil {
+		return false
+	}
+	if e.codeMode != nil && !e.codeMode.allows(auth) {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
