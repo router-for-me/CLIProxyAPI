@@ -2271,6 +2271,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if strings.EqualFold(result.Provider, "codex") {
 			responseHeaders = routingAbsoluteResetHeaders(responseHeaders, headerReceipt)
 		}
+		quotaObservedAt := quotaHeaderObservationTime(result.Provider, responseHeaders, headerReceipt, now)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -3055,17 +3056,17 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.UpdatedAt = now
 
 		if !result.SkipQuotaObservation {
-			if auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now) {
+			if auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
 				cfg := m.runtimeConfigSnapshot()
 				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
-					auth.Quota.observationModel = modelKey
+					auth.Quota.observationModel = canonicalModelKey(m.routingQuotaModelForAuth(auth, modelKey))
 					auth.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}
 			}
-			if modelState != nil && modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now) {
+			if modelState != nil && modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
 				cfg := m.runtimeConfigSnapshot()
 				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
-					modelState.Quota.observationModel = modelKey
+					modelState.Quota.observationModel = canonicalModelKey(m.routingQuotaModelForAuth(auth, modelKey))
 					modelState.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}
 			}

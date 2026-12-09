@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -1211,7 +1212,7 @@ func (s *authScheduler) upsertAuthResultLocked(auth *Auth, targetModels []string
 
 	// Shared quota observations are consumed by every model shard for reset-aware
 	// ranking, even when only the reporting model changed cooldown state.
-	quotaObservationChanged := ProviderSupportsQuotaObservation(providerKey) && (existingMeta == nil || !existingMeta.auth.Quota.ObservedAt.Equal(auth.Quota.ObservedAt))
+	quotaObservationChanged := ProviderSupportsQuotaObservation(providerKey) && (existingMeta == nil || !samePassiveQuotaObservation(existingMeta.auth.Quota, auth.Quota) || modelQuotaObservationsChanged(existingMeta.auth.ModelStates, auth.ModelStates))
 	if modelSetChanged || credentialScoped || credentialAvailabilityChanged || quotaObservationChanged || len(targetModels) == 0 {
 		// Synchronize all shards when model sets change, when failures are credential-scoped,
 		// or when credential-level availability transitioned.
@@ -1776,7 +1777,7 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 		}
 		var quotaNext time.Time
 		if len(contexts) > 0 && contexts[0] != nil {
-			quotaNext = routingQuotaRetryAt(contexts[0], entry.auth, time.Now(), routingSelectionModel(contexts[0], entry.auth, m.modelKey))
+			quotaNext = routingQuotaRetryAt(contexts[0], entry.auth, time.Now(), routingSelectionModel(contexts[0], entry.auth, m.modelKey), routingCooldownModel(contexts[0], entry.auth, m.modelKey))
 		}
 		if quotaNext.After(time.Time{}) {
 			if entry.nextRetryAt.After(quotaNext) {
@@ -2027,4 +2028,32 @@ func pickSmoothWeightedScheduled(entries []*scheduledAuth, current map[string]in
 	}
 	current[picked.auth.ID] = saturatingAddInt64(current[picked.auth.ID], -totalWeight)
 	return picked
+}
+
+func modelQuotaObservationsChanged(previous, current map[string]*ModelState) bool {
+	for model, state := range current {
+		if state == nil {
+			continue
+		}
+		old := previous[model]
+		if old == nil {
+			if !state.Quota.ObservedAt.IsZero() {
+				return true
+			}
+			continue
+		}
+		if !samePassiveQuotaObservation(old.Quota, state.Quota) {
+			return true
+		}
+	}
+	for model, state := range previous {
+		if state != nil && !state.Quota.ObservedAt.IsZero() && current[model] == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func samePassiveQuotaObservation(a, b QuotaState) bool {
+	return a.ObservedAt.Equal(b.ObservedAt) && a.observationModel == b.observationModel && a.observationRouteModel == b.observationRouteModel && maps.Equal(a.Signals, b.Signals)
 }

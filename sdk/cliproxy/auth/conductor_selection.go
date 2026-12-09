@@ -1220,7 +1220,7 @@ func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Conte
 			continue
 		}
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
-		if usesEarliestReset(selector) && routingQuotaExhaustedForRequest(ctx, candidate, now, checkModel) {
+		if usesEarliestReset(selector) && routingQuotaExhaustedForRequest(ctx, candidate, now, m.routingQuotaModelForAuth(candidate, routeModel)) {
 			continue
 		}
 		if !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers) {
@@ -1940,8 +1940,8 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if !retryEligible {
 			continue
 		}
-		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, auth, now, checkModel) {
-			quotaNext := routingQuotaRetryAt(ctx, auth, now, checkModel)
+		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, auth, now, m.routingQuotaModelForAuth(auth, model)) {
+			quotaNext := routingQuotaRetryAt(ctx, auth, now, m.routingQuotaModelForAuth(auth, model), checkModel)
 			if quotaNext.IsZero() {
 				continue
 			}
@@ -3662,8 +3662,8 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
-		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, candidate, now, checkModel) {
-			quotaNext := routingQuotaRetryAt(ctx, candidate, now, checkModel)
+		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, candidate, now, m.routingQuotaModelForAuth(candidate, model)) {
+			quotaNext := routingQuotaRetryAt(ctx, candidate, now, m.routingQuotaModelForAuth(candidate, model), checkModel)
 			if !blocked {
 				blocked = true
 				reason = blockReasonCooldown

@@ -49,6 +49,9 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	if observedAt.IsZero() {
 		observedAt = time.Now()
 	}
+	if observedAt.Before(q.ObservedAt) {
+		return false
+	}
 	q.Signals = next
 	q.ObservedAt = observedAt
 	q.observationModel = ""
@@ -258,4 +261,17 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	target.observationModel = source.observationModel
 	target.observationRouteModel = source.observationRouteModel
 	return target
+}
+
+func quotaHeaderObservationTime(provider string, headers http.Header, received map[string]time.Time, fallback time.Time) time.Time {
+	var newest time.Time
+	for key := range collectQuotaSignals(provider, headers) {
+		if at := received[http.CanonicalHeaderKey(key)]; at.After(newest) {
+			newest = at
+		}
+	}
+	if newest.IsZero() {
+		return fallback
+	}
+	return newest
 }

@@ -115,6 +115,11 @@ func SetResponseStatus(ctx context.Context, status int) {
 }
 
 func SetResponseHeaders(ctx context.Context, headers http.Header) {
+	SetResponseHeadersAt(ctx, headers, time.Now())
+}
+
+// SetResponseHeadersAt records an already received response with its receipt time.
+func SetResponseHeadersAt(ctx context.Context, headers http.Header, observedAt time.Time) {
 	if ctx == nil {
 		return
 	}
@@ -126,9 +131,11 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
 	holder.observed = make(map[string]time.Time, len(headers))
-	now := time.Now()
+	if observedAt.IsZero() {
+		observedAt = time.Now()
+	}
 	for key := range headers {
-		holder.observed[http.CanonicalHeaderKey(key)] = now
+		holder.observed[http.CanonicalHeaderKey(key)] = observedAt
 	}
 }
 

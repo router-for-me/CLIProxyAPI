@@ -169,6 +169,7 @@ type routingQuotaModelKey struct{}
 const routingQuotaUnmappedPool = "__unmapped_quota_pool__"
 
 type routingQuotaResolverKey struct{}
+type routingQuotaCooldownResolverKey struct{}
 type routingQuotaDevinModelCoolingKey struct{}
 type routingQuotaModelResolver func(*Auth, string) string
 
@@ -183,7 +184,8 @@ func (m *Manager) withRoutingQuotaResolver(ctx context.Context) context.Context 
 		return ctx
 	}
 	ctx = context.WithValue(ctx, routingQuotaDevinModelCoolingKey{}, m.devinModelLevelCoolingEnabled())
-	return context.WithValue(ctx, routingQuotaResolverKey{}, routingQuotaModelResolver(m.selectionModelForAuth))
+	ctx = context.WithValue(ctx, routingQuotaCooldownResolverKey{}, routingQuotaModelResolver(m.selectionModelForAuth))
+	return context.WithValue(ctx, routingQuotaResolverKey{}, routingQuotaModelResolver(m.routingQuotaModelForAuth))
 }
 
 func routingSelectionModel(ctx context.Context, auth *Auth, route string) string {
@@ -224,11 +226,11 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	if rootApplies {
 		selected = auth
 	}
-	for name, state := range auth.ModelStates {
+	for _, state := range auth.ModelStates {
 		if state == nil {
 			continue
 		}
-		scoped := sameCanonicalModelKey(name, model) && sameCanonicalModelKey(state.Quota.observationModel, model)
+		scoped := sameCanonicalModelKey(state.Quota.observationModel, model)
 		copyAuth := *auth
 		copyAuth.Quota = state.Quota
 		if codex {
@@ -248,11 +250,15 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 }
 
 // Snapshot deadlines are request-local availability data, never persisted cooldowns.
-func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model string) time.Time {
+func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model string, cooldownModels ...string) time.Time {
+	cooldownModel := model
+	if len(cooldownModels) > 0 {
+		cooldownModel = cooldownModels[0]
+	}
 	if a == nil || a.Disabled || a.Status == StatusDisabled || hasUnauthorizedAuthFailure(a) {
 		return time.Time{}
 	}
-	blocked, _, blockedUntil := isAuthBlockedForModelForRequest(ctx, a, model, now)
+	blocked, _, blockedUntil := isAuthBlockedForModelForRequest(ctx, a, cooldownModel, now)
 	if blocked && blockedUntil.IsZero() {
 		return time.Time{}
 	}
@@ -280,9 +286,10 @@ func routingQuotaAvailabilityAuths(ctx context.Context, auths []*Auth, now time.
 			out = append(out, a)
 			continue
 		}
-		next := routingQuotaRetryAt(ctx, a, now, model)
+		cooldownModel := routingCooldownModel(ctx, a, route)
+		next := routingQuotaRetryAt(ctx, a, now, model, cooldownModel)
 		if next.IsZero() {
-			if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, a, model, now); blocked {
+			if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, a, cooldownModel, now); blocked {
 				out = append(out, a)
 			}
 			continue
@@ -326,7 +333,8 @@ func (m *Manager) IsAuthAvailableForModel(auth *Auth, model string, now time.Tim
 	if m == nil {
 		return IsAuthAvailableForModel(auth, model, now)
 	}
-	model = m.selectionModelForAuth(auth, model)
+	route := model
+	model = m.selectionModelForAuth(auth, route)
 	if !IsAuthAvailableForModel(auth, model, now) {
 		return false
 	}
@@ -334,7 +342,7 @@ func (m *Manager) IsAuthAvailableForModel(auth *Auth, model string, now time.Tim
 		return true
 	}
 	ctx := m.withRoutingQuotaResolver(context.Background())
-	return !routingQuotaExhaustedForRequest(ctx, auth, now, model)
+	return !routingQuotaExhaustedForRequest(ctx, auth, now, m.routingQuotaModelForAuth(auth, route))
 }
 
 // Availability and retry hints must use exactly the same blocking windows.
@@ -377,4 +385,21 @@ func codexRoutingObservationHasPool(auth *Auth, model string) bool {
 		}
 	}
 	return false
+}
+
+func (m *Manager) routingQuotaModelForAuth(auth *Auth, route string) string {
+	model := m.selectionModelForAuth(auth, route)
+	if m.usesPublishedModelRoutes(auth) {
+		return model
+	}
+	return m.applyAPIKeyModelAlias(auth, model)
+}
+
+func routingCooldownModel(ctx context.Context, auth *Auth, route string) string {
+	if ctx != nil {
+		if resolve, ok := ctx.Value(routingQuotaCooldownResolverKey{}).(routingQuotaModelResolver); ok {
+			return resolve(auth, route)
+		}
+	}
+	return route
 }

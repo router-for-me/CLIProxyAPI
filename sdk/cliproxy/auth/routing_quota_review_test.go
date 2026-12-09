@@ -925,3 +925,159 @@ func TestRoutingDevinScopedRetryUsesSameSnapshotAsSelection(t *testing.T) {
 		t.Fatal("scoped snapshot blocked sibling")
 	}
 }
+
+func TestEarliestResetOlderStreamCannotReplaceNewerQuota(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a := resetTestAuth("old-stream-quota", time.Hour)
+	a.Quota.ClearObservationSignals()
+	registerRoutingQuotaModels(t, m, a)
+	old := internallogging.WithResponseHeadersHolder(context.Background())
+	h := http.Header{"X-Codex-Primary-Window-Minutes": {"10080"}, "X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Reset-At": {fmt.Sprint(time.Now().Add(time.Hour).Unix())}}
+	internallogging.SetResponseHeadersAt(old, h, time.Now().Add(-2*time.Minute))
+	_, received := internallogging.GetResponseHeaderObservations(old)
+	oldAt := received["X-Codex-Primary-Used-Percent"]
+	newer := internallogging.WithResponseHeadersHolder(context.Background())
+	h.Set("X-Codex-Primary-Used-Percent", "100")
+	internallogging.SetResponseHeadersAt(newer, h, time.Now().Add(-time.Minute))
+	m.MarkResult(newer, Result{AuthID: a.ID, Provider: "codex", Model: "scope-a", Success: true})
+	current, _ := m.GetByID(a.ID)
+	want := current.Quota.ObservedAt
+	if !want.After(oldAt) {
+		t.Fatal("fixture did not establish observation ordering")
+	}
+	m.MarkResult(old, Result{AuthID: a.ID, Provider: "codex", Model: "scope-a", Success: true})
+	current, _ = m.GetByID(a.ID)
+	if !current.Quota.ObservedAt.Equal(want) || !current.ModelStates["scope-a"].Quota.ObservedAt.Equal(want) || !routingQuotaExhausted(current, time.Now(), "scope-a") {
+		t.Fatal("old completion replaced newer quota")
+	}
+	base, _ := m.GetByID(a.ID)
+	m.applyRoutingQuota(base, h, time.Now())
+	m.MarkResult(old, Result{AuthID: a.ID, Provider: "codex", Model: "scope-b", Success: true})
+	current, _ = m.GetByID(a.ID)
+	if !routingQuotaExhausted(current, time.Now(), "scope-b") {
+		t.Fatal("old completion replaced probe")
+	}
+	if _, _, err := m.ResetQuota(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkResult(old, Result{AuthID: a.ID, Provider: "codex", Model: "scope-a", Success: true})
+	current, _ = m.GetByID(a.ID)
+	if len(current.Quota.Signals) != 0 || len(current.ModelStates["scope-a"].Quota.Signals) != 0 {
+		t.Fatal("pre-reset stream restored old observations")
+	}
+}
+
+func TestEarliestResetAPIKeyAliasesUseUpstreamQuotaPool(t *testing.T) {
+	for _, cooling := range []bool{false, true} {
+		for _, affinity := range []bool{false, true} {
+			t.Run(fmt.Sprintf("cooling=%v/affinity=%v", cooling, affinity), func(t *testing.T) {
+				const upstream = "gpt-5.3-codex-spark"
+				var selector Selector = &EarliestResetSelector{}
+				if affinity {
+					wrapped := NewSessionAffinitySelector(selector)
+					t.Cleanup(wrapped.Stop)
+					selector = wrapped
+				}
+				m := NewManager(nil, selector, nil)
+				cfg := &internalconfig.Config{}
+				cfg.Codex.ModelLevelCooling = cooling
+				cfg.CodexKey = []internalconfig.CodexKey{{APIKey: "a-key", Models: []internalconfig.CodexModel{{Name: upstream, Alias: "fast"}}}, {APIKey: "b-key", Models: []internalconfig.CodexModel{{Name: upstream, Alias: "fast"}}}}
+				m.SetConfig(cfg)
+				m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+				a, b := &Auth{ID: "alias-a-" + t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "a-key"}}, &Auth{ID: "alias-b-" + t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "b-key"}}
+				for _, a := range []*Auth{a, b} {
+					registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "fast"}, {ID: upstream}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+					if _, err := m.Register(context.Background(), a); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if m.selectionModelForAuth(a, "fast") != "fast" || m.routingQuotaModelForAuth(a, "fast") != upstream {
+					t.Fatal("quota and cooldown model keys were not kept separate")
+				}
+				record := func(id string, used int, reset time.Duration) {
+					h := http.Header{"X-Codex-Primary-Window-Minutes": {"10080"}, "X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Reset-At": {fmt.Sprint(time.Now().Add(24 * time.Hour).Unix())}, "X-Codex-Bengalfox-Limit-Name": {upstream}, "X-Codex-Bengalfox-Primary-Window-Minutes": {"10080"}, "X-Codex-Bengalfox-Primary-Used-Percent": {fmt.Sprint(used)}, "X-Codex-Bengalfox-Primary-Reset-At": {fmt.Sprint(time.Now().Add(reset).Unix())}}
+					ctx := internallogging.WithResponseHeadersHolder(context.Background())
+					internallogging.SetResponseHeaders(ctx, h)
+					m.MarkResult(ctx, Result{AuthID: id, Provider: "codex", Model: "fast", RouteModel: "fast", Success: true})
+				}
+				record(b.ID, 40, 8*time.Hour)
+				for _, used := range []int{20, 100, 20} {
+					record(a.ID, used, time.Hour)
+					want := a.ID
+					if used == 100 {
+						want = b.ID
+					}
+					for _, mixed := range []bool{false, true} {
+						var got *Auth
+						var err error
+						if mixed {
+							got, _, _, err = m.pickNextMixed(context.Background(), []string{"codex"}, "fast(high)", cliproxyexecutor.Options{}, nil)
+						} else {
+							got, _, err = m.pickNext(context.Background(), "codex", "fast(high)", cliproxyexecutor.Options{}, nil)
+						}
+						if err != nil || got == nil || got.ID != want {
+							t.Fatalf("used=%d mixed=%v got=%v err=%v want=%s", used, mixed, got, err, want)
+						}
+					}
+				}
+				retry := 30 * time.Second
+				m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: "codex", Model: "fast", RouteModel: "fast", Error: &Error{HTTPStatus: 503, Message: "overload"}, RetryAfter: &retry})
+				current, _ := m.GetByID(a.ID)
+				if m.IsAuthAvailableForModel(current, "fast", time.Now()) {
+					t.Fatal("upstream quota lookup bypassed alias cooldown")
+				}
+			})
+		}
+	}
+}
+
+func TestEarliestResetModelObservationUpdatesSiblingAliasesWhenRootIsNewer(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	cfg := &internalconfig.Config{}
+	cfg.Codex.ModelLevelCooling = true
+	m.SetConfig(cfg)
+	m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"codex": {{Name: "main-pool", Alias: "alias-one", Fork: true}, {Name: "main-pool", Alias: "alias-two", Fork: true}}})
+	m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+	a, b := &Auth{ID: "alias-propagate-a", Provider: "codex", Status: StatusActive}, &Auth{ID: "alias-propagate-b", Provider: "codex", Status: StatusActive}
+	for _, a := range []*Auth{a, b} {
+		registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "main-pool"}, {ID: "alias-one"}, {ID: "alias-two"}, {ID: "gpt-5.3-codex-spark"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+		if _, err := m.Register(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	contextFor := func(used int, reset time.Duration, at time.Time, spark bool) context.Context {
+		prefix := "X-Codex-"
+		if spark {
+			prefix = "X-Codex-Bengalfox-"
+		}
+		h := http.Header{}
+		for k, v := range map[string]string{prefix + "Primary-Window-Minutes": "10080", prefix + "Primary-Used-Percent": fmt.Sprint(used), prefix + "Primary-Reset-At": fmt.Sprint(now.Add(reset).Unix())} {
+			h.Set(k, v)
+		}
+		if spark {
+			h.Set(prefix+"Limit-Name", "gpt-5.3-codex-spark")
+		}
+		ctx := internallogging.WithResponseHeadersHolder(context.Background())
+		internallogging.SetResponseHeadersAt(ctx, h, at)
+		return ctx
+	}
+	m.MarkResult(contextFor(20, time.Hour, now.Add(-3*time.Minute), false), Result{AuthID: a.ID, Provider: "codex", Model: "main-pool", RouteModel: "alias-one", Success: true})
+	m.MarkResult(contextFor(40, 8*time.Hour, now.Add(-3*time.Minute), false), Result{AuthID: b.ID, Provider: "codex", Model: "main-pool", Success: true})
+	if got, err := m.SelectAuth(context.Background(), "codex", "alias-two", cliproxyexecutor.Options{}); err != nil || got.ID != a.ID {
+		t.Fatalf("initial selection: %v %v", got, err)
+	}
+	oldStream := contextFor(100, time.Hour, now.Add(-2*time.Minute), false)
+	m.MarkResult(contextFor(20, time.Hour, now.Add(-time.Minute), true), Result{AuthID: a.ID, Provider: "codex", Model: "gpt-5.3-codex-spark", Success: true})
+	m.MarkResult(oldStream, Result{AuthID: a.ID, Provider: "codex", Model: "main-pool", RouteModel: "alias-one", Success: true})
+	if got, err := m.SelectAuth(context.Background(), "codex", "alias-two", cliproxyexecutor.Options{}); err != nil || got.ID != b.ID {
+		t.Fatalf("sibling alias kept stale model observation: %v %v", got, err)
+	}
+	m.MarkResult(contextFor(20, time.Hour, now.Add(-2*time.Minute), false), Result{AuthID: a.ID, Provider: "codex", Model: "main-pool", RouteModel: "alias-one", Success: true})
+	if got, err := m.SelectAuth(context.Background(), "codex", "alias-two", cliproxyexecutor.Options{}); err != nil || got.ID != a.ID {
+		t.Fatalf("equal-time signal update did not reach sibling alias: %v %v", got, err)
+	}
+
+}
