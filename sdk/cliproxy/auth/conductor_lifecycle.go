@@ -610,7 +610,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	credChanged := CredentialsChanged(existing, auth)
 	if !credChanged {
-		auth.Quota.Routing = mergeRoutingQuotaSnapshot(existing.Quota.Routing, auth.Quota.Routing)
+		// Metadata updates must preserve native observations and independent scopes,
+		// while keeping incoming cooldown fields and equal-time incoming snapshots.
+		incomingQuota := auth.Quota
+		auth.Quota = mergeQuotaObservation(auth.Quota, existing.Quota)
+		auth.Quota = mergeQuotaObservation(auth.Quota, incomingQuota)
 	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
