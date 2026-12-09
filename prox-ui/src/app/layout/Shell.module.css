@@ -1,0 +1,151 @@
+.shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  min-height: 100%;
+}
+.collapsed {
+  --sidebar-w: 72px;
+}
+
+.sidebar {
+  position: sticky;
+  z-index: 25;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 12px 20px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 36px;
+  padding-left: 8px;
+  margin-bottom: 18px;
+}
+.brandName {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+.navGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.navItem {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 35px;
+  padding: 0 11px;
+  border-radius: var(--radius);
+  color: var(--text-2);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.navItem svg {
+  flex: none;
+  color: var(--text-2);
+}
+.navItem:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.navItemActive,
+.navItemActive:hover {
+  background: var(--raised-hover);
+  color: var(--text);
+  font-weight: 500;
+}
+.navItemActive svg {
+  color: var(--text);
+}
+.navLabel {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.navBadge {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.collapsed .navItem {
+  justify-content: center;
+  padding: 0;
+}
+.collapsed .brand {
+  justify-content: center;
+  padding-left: 0;
+}
+
+.collapse {
+  position: absolute;
+  top: 66%;
+  right: -14px;
+  width: 24px;
+  height: 48px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.collapse:hover {
+  color: var(--text);
+  background: var(--raised);
+}
+
+.main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 20px 40px 0;
+  height: 54px;
+  pointer-events: none;
+}
+.topbar > * {
+  pointer-events: auto;
+}
+.content {
+  padding: 10px 46px 48px 48px;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .shell {
+    --sidebar-w: 72px;
+  }
+  .navLabel,
+  .navBadge,
+  .brandName {
+    display: none;
+  }
+  .navItem {
+    justify-content: center;
+    padding: 0;
+  }
+  .content {
+    padding: 10px 16px 40px;
+  }
+  .collapse {
+    display: none;
+  }
+}

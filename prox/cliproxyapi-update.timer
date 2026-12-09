@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a new CLIProxyAPI fork release every hour
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

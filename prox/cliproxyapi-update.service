@@ -1,0 +1,7 @@
+[Unit]
+Description=Install the newest CLIProxyAPI fork release
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/cliproxyapi/update.sh
