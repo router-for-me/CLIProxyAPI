@@ -311,7 +311,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		priorAttempted := requestAttemptedAuthsFromContext(ctx)
 		crossAccountFailover := selection.crossAccount ||
 			isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, priorAttempted, auth.ID) ||
-			(priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
+			(canonicalSchedulingProvider(selection.Provider) == "antigravity" && priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
 		if crossAccountFailover {
 			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
 		}

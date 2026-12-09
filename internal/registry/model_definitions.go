@@ -4,6 +4,8 @@ package registry
 
 import (
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 )
 
 const (
@@ -122,6 +124,127 @@ func AntigravityWebSearchModelFor(modelID string) string {
 		}
 	}
 	return ""
+}
+
+// AntigravityStaticThinkingVariantSupportsWebSearch reports whether a grouped
+// Antigravity thinking variant inherits native web search support from a
+// static Antigravity model definition in the same thinking group.
+// An explicit static native_capabilities.web_search=false on modelID vetoes
+// inheritance.
+func AntigravityStaticThinkingVariantSupportsWebSearch(group, modelID string, memberLevels ...string) bool {
+	return antigravityStaticThinkingVariantSupportsWebSearch(getModels().Antigravity, group, modelID, memberLevels...)
+}
+
+func antigravityStaticThinkingVariantSupportsWebSearch(models []*ModelInfo, group, modelID string, memberLevels ...string) bool {
+	group = normalizeAntigravityCapabilityModelID(group)
+	modelID = normalizeAntigravityCapabilityModelID(modelID)
+	if group == "" {
+		return false
+	}
+	var allowedLevels map[string]struct{}
+	if len(memberLevels) > 0 {
+		allowedLevels = make(map[string]struct{}, len(memberLevels))
+		for _, level := range memberLevels {
+			if norm := strings.ToLower(strings.TrimSpace(level)); norm != "" {
+				allowedLevels[norm] = struct{}{}
+			}
+		}
+	}
+	groupPrefix := group + "-"
+	groupSupported := false
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		id := normalizeAntigravityCapabilityModelID(model.ID)
+		if id == "" {
+			continue
+		}
+		if modelID != "" && id == modelID {
+			if model.NativeCapabilities != nil && model.NativeCapabilities.WebSearch != nil {
+				return *model.NativeCapabilities.WebSearch
+			}
+			if model.SupportsWebSearch {
+				return true
+			}
+		}
+		if id != group {
+			if !strings.HasPrefix(id, groupPrefix) {
+				continue
+			}
+			suffix := id[len(groupPrefix):]
+			if !isCanonicalAntigravityThinkingSuffix(suffix) {
+				if _, listed := allowedLevels[suffix]; !listed {
+					continue
+				}
+			}
+		}
+		if antigravityStaticModelAdvertisesWebSearch(model) {
+			groupSupported = true
+		}
+	}
+	return groupSupported
+}
+
+// AntigravityStaticCatalogVariantSupportsWebSearch reports whether a catalog
+// Antigravity thinking variant ID (for example "gemini-4-neon-high") inherits
+// native web search support from a static Antigravity model definition in the
+// same thinking group.
+func AntigravityStaticCatalogVariantSupportsWebSearch(modelID string) bool {
+	return antigravityStaticCatalogVariantSupportsWebSearch(getModels().Antigravity, modelID)
+}
+
+func antigravityStaticCatalogVariantSupportsWebSearch(models []*ModelInfo, modelID string) bool {
+	norm := normalizeAntigravityCapabilityModelID(modelID)
+	if norm == "" {
+		return false
+	}
+	sep := strings.LastIndexByte(norm, '-')
+	if sep <= 0 || sep >= len(norm)-1 {
+		return false
+	}
+	if !isCanonicalAntigravityThinkingSuffix(norm[sep+1:]) {
+		return false
+	}
+	return antigravityStaticThinkingVariantSupportsWebSearch(models, norm[:sep], norm)
+}
+
+// AntigravityStaticModelOrVariantSupportsWebSearch reports whether modelID
+// advertises native web search directly in the static Antigravity definitions
+// or inherits it as a canonical thinking variant of a web-search-enabled group.
+func AntigravityStaticModelOrVariantSupportsWebSearch(modelID string) bool {
+	return antigravityStaticModelOrVariantSupportsWebSearch(getModels().Antigravity, modelID)
+}
+
+func antigravityStaticModelOrVariantSupportsWebSearch(models []*ModelInfo, modelID string) bool {
+	norm := normalizeAntigravityCapabilityModelID(modelID)
+	if norm == "" {
+		return false
+	}
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		if normalizeAntigravityCapabilityModelID(model.ID) == norm {
+			return antigravityStaticModelAdvertisesWebSearch(model)
+		}
+	}
+	return antigravityStaticCatalogVariantSupportsWebSearch(models, norm)
+}
+
+func isCanonicalAntigravityThinkingSuffix(suffix string) bool {
+	return antigravitycatalog.ValidThinkingSuffix(suffix) &&
+		antigravitycatalog.NormalizeThinkingLevelString(suffix) == suffix
+}
+
+func antigravityStaticModelAdvertisesWebSearch(model *ModelInfo) bool {
+	if model == nil {
+		return false
+	}
+	if model.NativeCapabilities != nil && model.NativeCapabilities.WebSearch != nil {
+		return *model.NativeCapabilities.WebSearch
+	}
+	return model.SupportsWebSearch
 }
 
 // GetXAIModels returns the standard xAI Grok model definitions.
