@@ -264,11 +264,9 @@ func (f *responsesSSEFramer) shouldFilterPrivateEvent(streamEvent, payloadType s
 			return true
 		}
 
-		// If official Codex client, preserve codex.response.metadata but filter rate limits.
+		// Codex clients consume private metadata and rate-limit events to update
+		// turn state and subscription quota displays.
 		if f != nil && f.isCodexClient {
-			if name == "codex.rate_limits" {
-				return true
-			}
 			return false
 		}
 
