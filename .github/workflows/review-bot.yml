@@ -1,0 +1,21 @@
+# Runs the review bot from Nichokas/SDAT, which keeps its only copy and its tests.
+# The bot reads MACROSCOPE_AUTH from this repository's secrets (`secrets: inherit`).
+name: Review bot
+run-name: "Review bot #${{ github.event.pull_request.number || github.event.issue.number }}"
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  review:
+    # A called workflow cannot raise the caller's token, so the caller grants what the bot needs.
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: Nichokas/SDAT/.github/workflows/review-bot.yml@main
+    secrets: inherit
