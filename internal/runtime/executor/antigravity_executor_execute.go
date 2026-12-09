@@ -802,6 +802,9 @@ unaryLegLoop:
 		recordAntigravityResponseThoughtSignatures(ctx, auth, rawResponseBody)
 	}
 	bodyBytes = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, bodyBytes)
+	if antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
+		bodyBytes = helps.RewriteAntigravityAGYToolResponse(bodyBytes)
+	}
 	var param any
 	converted := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bodyBytes, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(converted) == 0 {
@@ -1570,6 +1573,9 @@ claudeLegLoop:
 	resp = cliproxyexecutor.Response{Payload: aggregatedPayload}
 
 	resp.Payload = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, resp.Payload)
+	if antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
+		resp.Payload = helps.RewriteAntigravityAGYToolResponse(resp.Payload)
+	}
 	reporter.ObserveResponseModel(resp.Payload)
 	var param any
 	converted := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, resp.Payload, &param)

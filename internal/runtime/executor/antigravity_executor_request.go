@@ -741,11 +741,6 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if !isContinuationReq {
 		isContinuationReq = helps.HasAntigravityContinuationTokenDoc(doc)
 	}
-	if isAgent && !isContinuationReq && antigravityContentProfileIsAGY(e.cfg) && strings.Contains(strings.ToLower(selection.ID), "gemini") {
-		// Phase 1: render the frozen AGY custom-agent system prompt. MCP tool
-		// wrapping and the generated server list land in a later phase.
-		_ = helps.ApplyAntigravityAGYSystemPromptDoc(doc, nil)
-	}
 	promptStructuredOutput := false
 	if !isContinuationReq {
 		promptStructuredOutput = helps.PrepareAntigravityClaudeStructuredOutputDoc(modelName, doc)
@@ -773,6 +768,16 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		}
 		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
+		}
+		if isAgent && antigravityContentProfileIsAGY(e.cfg) && strings.Contains(strings.ToLower(selection.ID), "gemini") {
+			opts := helps.AntigravityAGYToolProfileOptions{
+				IncludeBuiltins: strings.EqualFold(strings.TrimSpace(e.cfg.Antigravity.AGYBuiltinTools), "client"),
+				ServerName:      e.cfg.Antigravity.AGYMCPServerName,
+				CatalogMode:     e.cfg.Antigravity.AGYToolCatalog,
+			}
+			toolProfile, _ := helps.ApplyAntigravityAGYToolProfileDoc(doc, opts)
+			_ = helps.ApplyAntigravityAGYHistoryDoc(doc, opts.ServerName, toolProfile.Tools)
+			_ = helps.ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, toolProfile.Servers, helps.AntigravityAGYToolPromptSuffix(toolProfile))
 		}
 		if isAntigravityPublicCompaction(ctx) {
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
@@ -1798,6 +1803,20 @@ func isAntigravityCLIClientProfile(cfg *config.Config) bool {
 
 func antigravityContentProfileIsAGY(cfg *config.Config) bool {
 	return cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ContentProfile), "agy")
+}
+
+// antigravityAGYResponseMappingEnabled mirrors the request-side conditions:
+// the profile must be on, the upstream model must be Gemini, and the request
+// must be an agent request whose tools were wrapped.
+func antigravityAGYResponseMappingEnabled(cfg *config.Config, model string, payload []byte) bool {
+	if !antigravityContentProfileIsAGY(cfg) {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(model), "gemini") {
+		return false
+	}
+	requestType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "requestType").String())
+	return isAntigravityAgentRequestType(requestType)
 }
 
 // antigravityCLIProfileActive reports whether this request uses the CLI

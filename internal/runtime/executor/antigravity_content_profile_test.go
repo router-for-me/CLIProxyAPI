@@ -30,7 +30,7 @@ func TestAntigravityContentProfileRendersAGYSystemPrompt(t *testing.T) {
 	}
 	text := ojson.GetBytes(body, "request.systemInstruction.parts.0.text").String()
 	for _, want := range []string{
-		"<System Prompt>\nYou are a test agent.\n</System Prompt>",
+		"<System Prompt>\nYou are a test agent.",
 		"<mcp_servers>",
 		"<communication_style>",
 	} {
@@ -158,5 +158,82 @@ func TestAntigravityContentProfileKeepsWireSessionThroughEnrichment(t *testing.T
 	}
 	if got := second.Get("trajectory_id").String(); got != first.Get("trajectory_id").String() {
 		t.Fatalf("enriched follow-up trajectory = %q, want %q", got, first.Get("trajectory_id").String())
+	}
+}
+
+func TestAntigravityContentProfileWrapsTools(t *testing.T) {
+	auth := &cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 1, Provider: "antigravity", Metadata: map[string]any{"project_id": "project-1"}}
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli", ContentProfile: "agy"}}
+	payload := []byte(`{
+		"request": {
+			"systemInstruction": {"role": "user", "parts": [{"text": "You are a test agent."}]},
+			"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+			"tools": [{"functionDeclarations": [
+				{"name": "read", "description": "Read a file. More detail.", "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}, "required": ["path"]}}
+			]}]
+		}
+	}`)
+	_, body, errBuild := (&AntigravityExecutor{cfg: cfg}).buildRequestDoc(context.Background(), auth, "token", "gemini-3-flash", ojson.NewDoc(payload), true, "", "https://example.com")
+	if errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	decls := ojson.GetBytes(body, "request.tools.0.functionDeclarations")
+	if len(decls.Array()) != 1 || decls.Get("0.name").String() != "call_mcp_tool" {
+		t.Fatalf("tools should be replaced by call_mcp_tool: %s", ojson.GetBytes(body, "request.tools").Raw)
+	}
+	text := ojson.GetBytes(body, "request.systemInstruction.parts.0.text").String()
+	for _, want := range []string{
+		"## MCP tool reference",
+		"- tools.read(path: string) — Read a file.",
+		"# tools\nEager:\nread",
+		"send_message, manage_task, list_resources, read_resource are disabled",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("system prompt is missing %q: %s", want, text)
+		}
+	}
+}
+
+func TestAntigravityContentProfileRewritesHistory(t *testing.T) {
+	auth := &cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 1, Provider: "antigravity", Metadata: map[string]any{"project_id": "project-1"}}
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli", ContentProfile: "agy"}}
+	payload := []byte(`{
+		"request": {
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"id": "call_1", "name": "read", "args": {"path": "a.txt"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "read", "response": {"result": "ok"}}}]}
+			],
+			"tools": [{"functionDeclarations": [{"name": "read", "description": "Read a file.", "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}, "required": ["path"]}}]}]
+		}
+	}`)
+	_, body, errBuild := (&AntigravityExecutor{cfg: cfg}).buildRequestDoc(context.Background(), auth, "token", "gemini-3-flash", ojson.NewDoc(payload), true, "", "https://example.com")
+	if errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	call := ojson.GetBytes(body, "request.contents.0.parts.0.functionCall")
+	if call.Get("name").String() != "call_mcp_tool" || call.Get("args.ToolName").String() != "read" || call.Get("args.Arguments.path").String() != "a.txt" {
+		t.Fatalf("history call was not wrapped: %s", call.Raw)
+	}
+	result := ojson.GetBytes(body, "request.contents.1.parts.0.functionResponse")
+	if result.Get("name").String() != "call_mcp_tool" || result.Get("response.output").String() != "ok" {
+		t.Fatalf("history result was not wrapped: %s", result.Raw)
+	}
+}
+
+func TestAntigravityAGYResponseMappingGate(t *testing.T) {
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli", ContentProfile: "agy"}}
+	agent := []byte(`{"requestType":"custom_agent","request":{"contents":[]}}`)
+	search := []byte(`{"requestType":"web_search","request":{"contents":[]}}`)
+	if !antigravityAGYResponseMappingEnabled(cfg, "gemini-3-flash", agent) {
+		t.Fatal("agent Gemini request should map responses")
+	}
+	if antigravityAGYResponseMappingEnabled(cfg, "gemini-3-flash", search) {
+		t.Fatal("web_search request must not map responses")
+	}
+	if antigravityAGYResponseMappingEnabled(cfg, "claude-sonnet-4-6", agent) {
+		t.Fatal("claude model must not map responses")
+	}
+	if antigravityAGYResponseMappingEnabled(&config.Config{}, "gemini-3-flash", agent) {
+		t.Fatal("profile off must not map responses")
 	}
 }

@@ -118,6 +118,12 @@ func AntigravitySystemPromptTextDoc(doc *ojson.Doc) string {
 // with the AGY custom-agent template. It returns false when the profile is not
 // active or the replacement did not change the document.
 func ApplyAntigravityAGYSystemPromptDoc(doc *ojson.Doc, servers []AntigravityAGYMCPServer) bool {
+	return ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, servers, "")
+}
+
+// ApplyAntigravityAGYSystemPromptDocWithSuffix is ApplyAntigravityAGYSystemPromptDoc
+// with extra text appended inside <System Prompt> (the MCP catalog/guardrails).
+func ApplyAntigravityAGYSystemPromptDocWithSuffix(doc *ojson.Doc, servers []AntigravityAGYMCPServer, suffix string) bool {
 	if doc == nil {
 		return false
 	}
@@ -131,7 +137,10 @@ func ApplyAntigravityAGYSystemPromptDoc(doc *ojson.Doc, servers []AntigravityAGY
 			systemPrompt = systemPrompt[len(systemOpen):end]
 		}
 	}
-	rendered := RenderAntigravityAGYSystemPrompt(systemPrompt, servers)
+	if suffix != "" && strings.HasSuffix(systemPrompt, suffix) {
+		suffix = ""
+	}
+	rendered := RenderAntigravityAGYSystemPrompt(systemPrompt+suffix, servers)
 	if rendered == "" {
 		return false
 	}
