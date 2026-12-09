@@ -95,3 +95,19 @@ func TestRoutingPoolsReceiptOrderCloneMergeAndReset(t *testing.T) {
 		t.Fatal("post-reset observation rejected")
 	}
 }
+
+func TestRoutingPoolsAliasesDoNotEvictIndependentPool(t *testing.T) {
+	now := time.Now()
+	q := QuotaState{}
+	q.retainCodexRoutingPools(poolTestHeaders("X-Codex-Bengalfox-", 100, now.Add(time.Hour)), nil, now, "", "")
+	for i := 0; i < 70; i++ {
+		q.retainCodexRoutingPools(poolTestHeaders("X-Codex-", 20, now.Add(time.Hour)), nil, now.Add(time.Duration(i+1)*time.Second), "main", fmt.Sprintf("alias-%d", i))
+	}
+	a := &Auth{Provider: "codex", Quota: q}
+	if routingQuotaAuthForModel(a, "gpt-5.3-codex-spark") == nil {
+		t.Fatal("aliases of the same upstream evicted independent Spark pool")
+	}
+	if len(q.routingPools) != 2 {
+		t.Fatalf("pool count=%d want 2 independent scopes", len(q.routingPools))
+	}
+}

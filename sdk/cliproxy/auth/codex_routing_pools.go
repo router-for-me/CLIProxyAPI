@@ -46,7 +46,7 @@ func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[s
 		if prefix != "X-Codex-" {
 			scope, routeScope = "", ""
 		}
-		key := prefix + "\x00" + scope + "\x00" + routeScope
+		key := prefix + "\x00" + scope
 		previous, exists := q.routingPools[key]
 		if exists && at.Before(previous.ObservedAt) {
 			continue
