@@ -2000,7 +2000,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
-				if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
+				if result.CredentialScope || isImageGenerationDisabledError(errExec) || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					break
 				}
 				continue
@@ -2563,6 +2563,25 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 						continue
 					}
 				}
+			}
+		}
+
+		if homeMode {
+			if eligibility := authSelectionEligibilityForRequest(ctx, opts); eligibility.disallowsForImageGeneration(auth) {
+				homeExcludedAuthIDs[auth.ID] = struct{}{}
+				tried[auth.ID] = struct{}{}
+				if selection != nil {
+					if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "image_generation_disabled"); errEnd != nil {
+						return nil, errEnd
+					}
+				}
+				lastErr = keepPreferredCandidateError(lastErr, &Error{
+					Code:       ErrorCodeImageGenerationDisabled,
+					Message:    "image generation is disabled for this credential",
+					HTTPStatus: http.StatusNotFound,
+				})
+				homeAuthCount++
+				continue
 			}
 		}
 
@@ -3950,11 +3969,11 @@ func pinnedAuthIDFromMetadata(meta map[string]any) string {
 	}
 }
 
-func disallowFreeAuthFromMetadata(meta map[string]any) bool {
+func metadataBoolFlag(meta map[string]any, key string) bool {
 	if len(meta) == 0 {
 		return false
 	}
-	raw, ok := meta[cliproxyexecutor.DisallowFreeAuthMetadataKey]
+	raw, ok := meta[key]
 	if !ok || raw == nil {
 		return false
 	}
@@ -3970,6 +3989,50 @@ func disallowFreeAuthFromMetadata(meta map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+func disallowFreeAuthFromMetadata(meta map[string]any) bool {
+	return metadataBoolFlag(meta, cliproxyexecutor.DisallowFreeAuthMetadataKey)
+}
+
+func isImagesEndpointRequestPath(requestPath string) bool {
+	path := strings.TrimSpace(requestPath)
+	if path == "" {
+		return false
+	}
+	return path == "/v1/images/generations" ||
+		path == "/v1/images/edits" ||
+		strings.HasSuffix(path, "/v1/images/generations") ||
+		strings.HasSuffix(path, "/v1/images/edits")
+}
+
+func requestPathFromMetadata(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	raw, ok := meta[cliproxyexecutor.RequestPathMetadataKey]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch val := raw.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case []byte:
+		return strings.TrimSpace(string(val))
+	default:
+		return ""
+	}
+}
+
+func requireImageGenerationFromMetadata(meta map[string]any) bool {
+	if metadataBoolFlag(meta, cliproxyexecutor.RequireImageGenerationMetadataKey) {
+		return true
+	}
+	return isImagesEndpointRequestPath(requestPathFromMetadata(meta))
+}
+
+func globalDisableImageGenerationAllFromMetadata(meta map[string]any) bool {
+	return metadataBoolFlag(meta, cliproxyexecutor.GlobalDisableImageGenerationAllMetadataKey)
 }
 
 func isFreeCodexAuth(auth *Auth) bool {
