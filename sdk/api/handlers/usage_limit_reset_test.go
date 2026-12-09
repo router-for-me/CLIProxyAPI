@@ -87,3 +87,32 @@ func TestAlignUsageLimitResetLeavesOtherErrorsAlone(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageLimitRateLimitHeadersDescribePool(t *testing.T) {
+	body := []byte(`{"error":{"type":"usage_limit_reached","resets_at":1800007200,"limit_window_minutes":300}}`)
+	headers := UsageLimitRateLimitHeaders(http.StatusTooManyRequests, body)
+	want := map[string]string{
+		"X-Codex-Primary-Used-Percent":   "100",
+		"X-Codex-Primary-Reset-At":       "1800007200",
+		"X-Codex-Primary-Window-Minutes": "300",
+	}
+	for key, value := range want {
+		if got := headers.Get(key); got != value {
+			t.Fatalf("%s = %q, want %q", key, got, value)
+		}
+	}
+	if headers.Get("X-Codex-Secondary-Used-Percent") != "" {
+		t.Fatal("secondary window must be omitted so a stale one is cleared")
+	}
+	for _, other := range [][]byte{
+		[]byte(`{"error":{"code":"model_cooldown","message":"transient"}}`),
+		[]byte(`{"error":{"type":"usage_limit_reached"}}`),
+	} {
+		if got := UsageLimitRateLimitHeaders(http.StatusTooManyRequests, other); got != nil {
+			t.Fatalf("headers for %s = %v, want none", other, got)
+		}
+	}
+	if got := UsageLimitRateLimitHeaders(http.StatusServiceUnavailable, body); got != nil {
+		t.Fatalf("headers for 503 = %v, want none", got)
+	}
+}

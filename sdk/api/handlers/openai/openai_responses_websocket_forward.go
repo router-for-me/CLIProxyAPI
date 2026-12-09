@@ -1015,10 +1015,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		seenHeaders := make(map[string]struct{})
 		trustedDeadline = coreauth.HasTrustedRetryDeadline(errMsg.Error)
 		safeHeaders = coreauth.SafeResponseHeaders(errMsg.Error)
+		rateLimitHeaders := handlers.UsageLimitRateLimitHeaders(status, body)
 		addHeader := func(key, value string, skipTrustedRetryAfter bool) error {
 			key = strings.TrimSpace(key)
 			value = strings.TrimSpace(value)
 			if key == "" || value == "" {
+				return nil
+			}
+			if rateLimitHeaders != nil && handlers.IsCodexRateLimitHeader(key) && rateLimitHeaders.Get(key) != value {
 				return nil
 			}
 			canonical := http.CanonicalHeaderKey(key)
@@ -1035,6 +1039,11 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 			seenHeaders[canonical] = struct{}{}
 			hasHeaders = true
 			return nil
+		}
+		for key, values := range rateLimitHeaders {
+			if errSet := addHeader(strings.ToLower(key), values[0], false); errSet != nil {
+				return nil, errSet
+			}
 		}
 		for key, values := range safeHeaders {
 			if len(values) == 0 {

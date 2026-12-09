@@ -75,3 +75,42 @@ func isQuotaCooldown(err error) bool {
 	var marker quotaCooldownMarker
 	return errors.As(err, &marker) && marker != nil && marker.IsQuotaCooldown()
 }
+
+// UsageLimitRateLimitHeaders returns the Codex rate-limit snapshot headers for
+// a usage-limit body produced by alignUsageLimitReset, or nil for any other body.
+//
+// Codex turns these headers into its rate-limit snapshot, and clients such as
+// T3 Code prefer that snapshot over the error text when they schedule a resume.
+// Without them Codex reads the limits of whichever ChatGPT account it is logged
+// in with, which is not the pool this proxy serves. The snapshot describes the
+// pool: its limit is used up until the earliest credential recovers. Omitting
+// the secondary window clears a stale one the client may still hold.
+func UsageLimitRateLimitHeaders(status int, body []byte) http.Header {
+	if status != http.StatusTooManyRequests || !ojson.ValidBytes(body) {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.type").String()), "usage_limit_reached") {
+		return nil
+	}
+	resetsAt := ojson.GetBytesNoCopy(body, "error.resets_at").Int()
+	if resetsAt <= 0 {
+		return nil
+	}
+	headers := http.Header{}
+	headers.Set("X-Codex-Primary-Used-Percent", "100")
+	headers.Set("X-Codex-Primary-Reset-At", strconv.FormatInt(resetsAt, 10))
+	if minutes := ojson.GetBytesNoCopy(body, "error.limit_window_minutes").Int(); minutes > 0 {
+		headers.Set("X-Codex-Primary-Window-Minutes", strconv.FormatInt(minutes, 10))
+	}
+	return headers
+}
+
+// IsCodexRateLimitHeader reports whether a header feeds the Codex rate-limit
+// snapshot, so a per-credential upstream copy can be dropped in favour of the
+// pool snapshot from UsageLimitRateLimitHeaders.
+func IsCodexRateLimitHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "x-codex-active-limit" ||
+		strings.HasPrefix(lower, "x-codex-primary-") ||
+		strings.HasPrefix(lower, "x-codex-secondary-")
+}

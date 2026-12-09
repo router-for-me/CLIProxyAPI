@@ -598,7 +598,9 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 				if seconds <= (1<<63-1)/int64(time.Second) {
 					delay = (time.Duration(seconds) * time.Second).String()
 				}
-				message += " (retry after " + delay + ")"
+				// T3 Code reads the resume time from this exact "(reset after <delay>)" text,
+				// because Claude Code API-key sessions carry no rate_limit_info.
+				message += " (reset after " + delay + ")"
 			}
 		}
 	}
