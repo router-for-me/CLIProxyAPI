@@ -56,6 +56,7 @@ type UsageReporter struct {
 	source               string
 	reasoning            string
 	reasoningUpdated     bool
+	reasoningSent        string
 	serviceTier          string
 	effectiveServiceTier string
 	generate             bool
@@ -444,7 +445,13 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	if r == nil {
 		return
 	}
-	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
+	translatedEffort := thinking.ExtractTranslatedReasoningEffort(payload, format)
+	r.reasoning = translatedEffort
+	// The payload here is the one the applier (internal/thinking/apply.go) just
+	// wrote, so this is the post-clamp value actually sent upstream. Keep it in a
+	// separate field: ReasoningEffort can still hold the client-requested value
+	// on executor paths that never call this setter.
+	r.reasoningSent = translatedEffort
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
@@ -843,6 +850,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		AccessTokenSHA256:    r.accessTokenFingerprint(),
 		AuthType:             r.authType,
 		ReasoningEffort:      r.reasoning,
+		ReasoningEffortSent:  r.reasoningSent,
 		ServiceTier:          r.serviceTier,
 		EffectiveServiceTier: r.effectiveServiceTier,
 		ResponseServiceTier:  strings.TrimSpace(detail.ResponseServiceTier),
