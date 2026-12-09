@@ -34,12 +34,7 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 		return nil, unboundKeepaliveError()
 	}
 	now := time.Now()
-	quotaModel := model
-	if ctx != nil {
-		if routeModel, ok := ctx.Value(routingQuotaModelKey{}).(string); ok {
-			quotaModel = routeModel
-		}
-	}
+	quotaModel := routingRequestedModel(ctx, model)
 	available, err := getSelectorAvailableAuths(ctx, routingQuotaAvailabilityAuths(ctx, auths, now, quotaModel), provider, model, now)
 	if err != nil {
 		return nil, err
@@ -144,6 +139,7 @@ func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now t
 	if len(contexts) > 0 {
 		ctx = contexts[0]
 	}
+	model = routingRequestedModel(ctx, model)
 	var earliest routingResetChoice
 	for _, entry := range v.flat {
 		if !predicate(entry) {
@@ -161,9 +157,25 @@ func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now t
 	})
 }
 
-// routingQuotaModelKey retains the route when built-in selectors receive an empty
-// availability model after the manager has already resolved aliases/cooldowns.
+// routingQuotaModelKey retains the original route across canonical scheduler
+// shards and selectors receiving an already-resolved availability model.
 type routingQuotaModelKey struct{}
+
+func routingRequestedModel(ctx context.Context, fallback string) string {
+	if ctx != nil {
+		if route, ok := ctx.Value(routingQuotaModelKey{}).(string); ok {
+			return route
+		}
+	}
+	return fallback
+}
+
+func withRoutingRequestedModel(ctx context.Context, model string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, routingQuotaModelKey{}, model)
+}
 
 // A root usage probe does not identify which model uses the main quota pool.
 const routingQuotaUnmappedPool = "__unmapped_quota_pool__"
@@ -410,7 +422,12 @@ func codexRoutingObservationHasPool(auth *Auth, model string) bool {
 }
 
 func (m *Manager) routingQuotaModelForAuth(auth *Auth, route string) string {
-	model := m.selectionModelForAuth(auth, route)
+	return m.routingQuotaModelForResolvedAuth(auth, m.selectionModelForAuth(auth, route))
+}
+
+// Result model keys have already passed OAuth/published-route resolution. Only
+// API-key execution aliases still need applying before matching quota pools.
+func (m *Manager) routingQuotaModelForResolvedAuth(auth *Auth, model string) string {
 	if m.usesPublishedModelRoutes(auth) {
 		return model
 	}

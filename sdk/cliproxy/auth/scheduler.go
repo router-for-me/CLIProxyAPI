@@ -486,6 +486,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	if strategy == schedulerStrategyCurrent {
 		strategy = s.strategy
 	}
+	if strategy == schedulerStrategyEarliestReset {
+		ctx = withRoutingRequestedModel(ctx, model)
+	}
 	providerState := s.providers[providerKey]
 	if providerState == nil {
 		return nil, eligibility.noCandidateError(tried, false)
@@ -584,6 +587,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	defer s.mu.Unlock()
 	if strategy == schedulerStrategyCurrent {
 		strategy = s.strategy
+	}
+	if strategy == schedulerStrategyEarliestReset {
+		ctx = withRoutingRequestedModel(ctx, model)
 	}
 	if pinnedAuthID != "" && strategy != schedulerStrategyWeightedRoundRobin {
 		providerKey := s.authProviders[pinnedAuthID]
@@ -1777,7 +1783,8 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 		}
 		var quotaNext time.Time
 		if len(contexts) > 0 && contexts[0] != nil {
-			quotaNext = routingQuotaRetryAt(contexts[0], entry.auth, time.Now(), routingSelectionModel(contexts[0], entry.auth, m.modelKey), routingCooldownModel(contexts[0], entry.auth, m.modelKey))
+			route := routingRequestedModel(contexts[0], m.modelKey)
+			quotaNext = routingQuotaRetryAt(contexts[0], entry.auth, time.Now(), routingSelectionModel(contexts[0], entry.auth, route), routingCooldownModel(contexts[0], entry.auth, route))
 		}
 		if quotaNext.After(time.Time{}) {
 			if entry.nextRetryAt.After(quotaNext) {

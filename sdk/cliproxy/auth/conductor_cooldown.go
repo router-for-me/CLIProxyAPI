@@ -3060,7 +3060,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				scope, route := "", ""
 				cfg := m.runtimeConfigSnapshot()
 				if cfg != nil && cfg.Codex.ModelLevelCooling && !result.CredentialScope && modelKey != "" {
-					scope = canonicalModelKey(m.routingQuotaModelForAuth(auth, modelKey))
+					scope = canonicalModelKey(m.routingQuotaModelForResolvedAuth(auth, modelKey))
 					route = canonicalModelKey(result.RouteModel)
 				}
 				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route)
@@ -3068,14 +3068,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			if auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
 				cfg := m.runtimeConfigSnapshot()
 				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
-					auth.Quota.observationModel = canonicalModelKey(m.routingQuotaModelForAuth(auth, modelKey))
+					auth.Quota.observationModel = canonicalModelKey(m.routingQuotaModelForResolvedAuth(auth, modelKey))
 					auth.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}
 			}
 			if modelState != nil && modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
 				cfg := m.runtimeConfigSnapshot()
 				if cfg != nil && (strings.EqualFold(result.Provider, "codex") && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
-					modelState.Quota.observationModel = canonicalModelKey(m.routingQuotaModelForAuth(auth, modelKey))
+					modelState.Quota.observationModel = canonicalModelKey(m.routingQuotaModelForResolvedAuth(auth, modelKey))
 					modelState.Quota.observationRouteModel = canonicalModelKey(result.RouteModel)
 				}
 			}
