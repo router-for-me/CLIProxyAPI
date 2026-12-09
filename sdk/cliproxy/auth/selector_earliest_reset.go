@@ -214,9 +214,6 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		return nil
 	}
 	codex := strings.EqualFold(auth.Provider, "codex")
-	if auth.Quota.observationModel == "" && !codex {
-		return auth
-	}
 	model := ""
 	if len(models) > 0 {
 		model = canonicalModelKey(models[0])
@@ -231,15 +228,22 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		return codexRoutingQuotaAuthForModel(auth, model)
 	}
 	var selected *Auth
-	if sameCanonicalModelKey(auth.Quota.observationModel, model) {
-		selected = auth
-	}
-	for _, state := range auth.ModelStates {
-		if state != nil && sameCanonicalModelKey(state.Quota.observationModel, model) && (selected == nil || state.Quota.ObservedAt.After(selected.Quota.ObservedAt)) {
+	consider := func(quota QuotaState, root bool) {
+		applicable := sameCanonicalModelKey(quota.observationModel, model) || root && quota.observationModel == ""
+		if applicable && (selected == nil || quota.ObservedAt.After(selected.Quota.ObservedAt)) {
 			candidate := *auth
-			candidate.Quota = state.Quota
+			candidate.Quota = quota
 			selected = &candidate
 		}
+	}
+	consider(auth.Quota, true)
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			consider(state.Quota, false)
+		}
+	}
+	for _, scope := range auth.Quota.routingScopes {
+		consider(scope, false)
 	}
 
 	return selected
@@ -346,6 +350,7 @@ func routingQuotaErrorContext(ctx context.Context, strategy schedulerStrategy) c
 func invalidateResetQuotaObservation(quota *QuotaState, now time.Time) {
 	quota.ClearObservationSignals()
 	quota.routingPools = nil
+	quota.routingScopes = nil
 	quota.routingResetAt = now
 	quota.ObservedAt = now
 	quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now}

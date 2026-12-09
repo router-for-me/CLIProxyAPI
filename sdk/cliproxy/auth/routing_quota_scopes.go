@@ -1,0 +1,76 @@
+package auth
+
+import (
+	"maps"
+	"net/http"
+	"time"
+)
+
+// Independent upstream observations must not share the canonical model-state
+// cooldown key: exact public aliases can collapse to the same cooldown shard.
+func (q *QuotaState) retainRoutingScope(provider string, headers http.Header, at time.Time, model, route string) bool {
+	if model == "" || !q.routingResetAt.IsZero() && !at.After(q.routingResetAt) {
+		return false
+	}
+	next := QuotaState{}
+	if !next.ObserveResponseHeadersForProvider(provider, headers, at) {
+		return false
+	}
+	next.observationModel, next.observationRouteModel = model, route
+	key := canonicalModelLookupKey(model)
+	if previous, ok := q.routingScopes[key]; ok && next.ObservedAt.Before(previous.ObservedAt) {
+		return false
+	}
+	if q.routingScopes == nil {
+		q.routingScopes = make(map[string]QuotaState)
+	}
+	q.routingScopes[key] = next
+	trimRoutingScopes(q.routingScopes)
+	return true
+}
+
+func trimRoutingScopes(scopes map[string]QuotaState) {
+	for len(scopes) > 64 {
+		oldest := ""
+		for key, scope := range scopes {
+			if oldest == "" || scope.ObservedAt.Before(scopes[oldest].ObservedAt) {
+				oldest = key
+			}
+		}
+		delete(scopes, oldest)
+	}
+}
+
+func mergeRoutingScopes(target, source QuotaState) QuotaState {
+	var scopes map[string]QuotaState
+	for _, state := range []QuotaState{target, source} {
+		for key, scope := range state.routingScopes {
+			if !target.routingResetAt.IsZero() && !scope.ObservedAt.After(target.routingResetAt) {
+				continue
+			}
+			previous, ok := scopes[key]
+			if !ok || !scope.ObservedAt.Before(previous.ObservedAt) {
+				if scopes == nil {
+					scopes = make(map[string]QuotaState)
+				}
+				scopes[key] = scope.Clone()
+			}
+		}
+	}
+	trimRoutingScopes(scopes)
+	target.routingScopes = scopes
+	return target
+}
+
+func sameRoutingScopes(a, b QuotaState) bool {
+	if len(a.routingScopes) != len(b.routingScopes) {
+		return false
+	}
+	for key, scope := range a.routingScopes {
+		other, ok := b.routingScopes[key]
+		if !ok || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) {
+			return false
+		}
+	}
+	return true
+}

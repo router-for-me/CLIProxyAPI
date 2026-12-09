@@ -255,6 +255,7 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 // can never resurrect a stale watermark.
 func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	target = mergeRoutingPools(target, source)
+	target = mergeRoutingScopes(target, source)
 	target.Routing = mergeRoutingQuotaSnapshot(target.Routing, source.Routing)
 	if source.ObservedAt.IsZero() || source.ObservedAt.Before(target.ObservedAt) {
 		return target

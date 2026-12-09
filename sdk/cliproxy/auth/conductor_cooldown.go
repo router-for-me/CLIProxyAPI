@@ -3065,6 +3065,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 			if codex {
 				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
+			} else if strings.EqualFold(result.Provider, "claude") {
+				auth.Quota.retainRoutingScope(result.Provider, responseHeaders, quotaObservedAt, scope, route)
 			}
 			observe := func(quota *QuotaState) {
 				if quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {

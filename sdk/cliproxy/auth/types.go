@@ -381,6 +381,8 @@ type QuotaState struct {
 	observationRouteModel string
 	// routingPools retains bounded independent Codex pools across partial responses.
 	routingPools map[string]QuotaState
+	// routingScopes retains independent upstream scopes despite shared cooldown keys.
+	routingScopes map[string]QuotaState
 	// routingResetAt rejects pool observations captured before a manual reset.
 	routingResetAt time.Time
 	// poolObservedAt timestamps each window/status component of the raw response.
@@ -399,6 +401,12 @@ func (q QuotaState) Clone() QuotaState {
 	}
 	for key, pool := range q.routingPools {
 		copyQuota.routingPools[key] = pool.Clone()
+	}
+	if q.routingScopes != nil {
+		copyQuota.routingScopes = make(map[string]QuotaState, len(q.routingScopes))
+	}
+	for key, scope := range q.routingScopes {
+		copyQuota.routingScopes[key] = scope.Clone()
 	}
 	copyQuota.Routing = q.Routing.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
