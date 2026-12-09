@@ -576,7 +576,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 				modelEnums[strings.Clone(id)] = strings.Clone(value.Str)
 			}
 		}
-		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, disabledModels)
+		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, modelEnums, disabledModels)
 	}
 
 	deprecatedReroutes, deprecatedEnums, okDeprecated := parseAntigravityDeprecatedModels(top)
@@ -902,7 +902,7 @@ func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojso
 	return supported
 }
 
-func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, disabledModels map[string]struct{}) map[string]map[string]int {
+func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, modelEnums map[string]string, disabledModels map[string]struct{}) map[string]map[string]int {
 	if !groupedModels.IsObject() || len(models) == 0 {
 		return nil
 	}
@@ -934,11 +934,14 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 			if !member.IsObject() || member.Get("disabled").Type == ojson.True {
 				return true
 			}
-			// Zero records a declared member that is not eligible as a switch target.
+			// Zero records a declared member that is not eligible as a switch target
+			// (missing valid model enum or non-positive maxOutputTokens).
 			limit := 0
-			if value := member.Get("maxOutputTokens"); value.Type == ojson.Number {
-				if n, errLimit := strconv.Atoi(value.Raw); errLimit == nil && n > 0 {
-					limit = n
+			if modelEnums[memberID] != "" {
+				if value := member.Get("maxOutputTokens"); value.Type == ojson.Number {
+					if n, errLimit := strconv.Atoi(value.Raw); errLimit == nil && n > 0 {
+						limit = n
+					}
 				}
 			}
 			if levels == nil {
@@ -1110,6 +1113,12 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 			value["aicode_surface_config"] = persistedSC
 		}
 	}
+	if persistedGroups := buildPersistedAntigravityThinkingGroups(hints.ThinkingGroups); len(persistedGroups) > 0 {
+		value["thinking_groups"] = persistedGroups
+	}
+	if persistedThinkingWS := buildPersistedAntigravityBoolMap(hints.ThinkingWebSearch); len(persistedThinkingWS) > 0 {
+		value["thinking_web_search"] = persistedThinkingWS
+	}
 	return value
 }
 
@@ -1196,8 +1205,12 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	aicodeFlagsLoaded, _ := rawMap["aicode_flags_loaded"].(bool)
 	aicodeSurfaceConfig := parsePersistedAICodeSurfaceConfig(rawMap["aicode_surface_config"])
 	persistedAICodeCatalogEndpoint, _ := rawMap["aicode_catalog_endpoint"].(string)
+	thinkingGroups := parsePersistedAntigravityThinkingGroups(rawMap["thinking_groups"])
+	thinkingWebSearch := parsePersistedAntigravityNormalizedBoolMap(rawMap["thinking_web_search"])
 	return AntigravityModelCapabilityHints{
 		ModelIDs:                                     modelIDs,
+		ThinkingGroups:                               thinkingGroups,
+		ThinkingWebSearch:                            thinkingWebSearch,
 		WebSearchModelIDs:                            webSearchModels,
 		DeprecatedModelReroutes:                      deprecatedReroutes,
 		DeprecatedModelEnums:                         deprecatedEnums,
@@ -1328,6 +1341,162 @@ func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func parsePersistedAntigravityInt64(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case int32:
+		return int64(v), true
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < math.MinInt64 || v > float64(math.MaxInt64) {
+			return 0, false
+		}
+		return int64(v), true
+	case string:
+		parsed, errParse := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if errParse != nil {
+			return 0, false
+		}
+		return parsed, true
+	case interface{ Int64() (int64, error) }:
+		parsed, errParse := v.Int64()
+		if errParse != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+func buildPersistedAntigravityThinkingGroups(groups map[string]map[string]int) map[string]any {
+	if len(groups) == 0 {
+		return nil
+	}
+	groupKeys := make([]string, 0, len(groups))
+	byNormGroup := make(map[string]map[string]int, len(groups))
+	for group, levels := range groups {
+		normGroup := NormalizeAntigravityModelID(group)
+		if normGroup == "" || !validAntigravityCatalogID(normGroup) || len(levels) == 0 {
+			continue
+		}
+		if _, exists := byNormGroup[normGroup]; !exists {
+			groupKeys = append(groupKeys, normGroup)
+		}
+		byNormGroup[normGroup] = levels
+	}
+	if len(groupKeys) == 0 {
+		return nil
+	}
+	slices.Sort(groupKeys)
+	if len(groupKeys) > antigravityMaxCatalogModels {
+		groupKeys = groupKeys[:antigravityMaxCatalogModels]
+	}
+	out := make(map[string]any, len(groupKeys))
+	for _, group := range groupKeys {
+		levels := byNormGroup[group]
+		entry := make(map[string]any, len(levels))
+		for level, limit := range levels {
+			normLevel := strings.ToLower(strings.TrimSpace(level))
+			if normLevel == "" || !antigravitycatalog.ValidThinkingSuffix(normLevel) || limit < 0 {
+				continue
+			}
+			entry[normLevel] = catalogLimit(int64(limit))
+		}
+		if len(entry) > 0 {
+			out[group] = entry
+		}
+	}
+	return out
+}
+
+func parsePersistedAntigravityThinkingGroups(raw any) map[string]map[string]int {
+	rawMap, ok := raw.(map[string]any)
+	if !ok || len(rawMap) == 0 || len(rawMap) > antigravityMaxCatalogModels {
+		return nil
+	}
+	var out map[string]map[string]int
+	for group, rawLevels := range rawMap {
+		normGroup := NormalizeAntigravityModelID(group)
+		if normGroup == "" || !validAntigravityCatalogID(normGroup) {
+			continue
+		}
+		levelMap, okLevels := rawLevels.(map[string]any)
+		if !okLevels || len(levelMap) == 0 {
+			continue
+		}
+		var parsedLevels map[string]int
+		for level, rawLimit := range levelMap {
+			normLevel := strings.ToLower(strings.TrimSpace(level))
+			if normLevel == "" || !antigravitycatalog.ValidThinkingSuffix(normLevel) {
+				continue
+			}
+			limit, okLimit := parsePersistedAntigravityInt64(rawLimit)
+			if !okLimit || limit < 0 {
+				continue
+			}
+			if parsedLevels == nil {
+				parsedLevels = make(map[string]int, len(levelMap))
+			}
+			parsedLevels[normLevel] = catalogLimit(limit)
+		}
+		if len(parsedLevels) > 0 {
+			if out == nil {
+				out = make(map[string]map[string]int, len(rawMap))
+			}
+			out[normGroup] = parsedLevels
+		}
+	}
+	return out
+}
+
+func buildPersistedAntigravityBoolMap(values map[string]bool) map[string]any {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(values))
+	for id, flag := range values {
+		normID := NormalizeAntigravityModelID(id)
+		if normID == "" || !flag {
+			continue
+		}
+		out[normID] = true
+	}
+	return out
+}
+
+func parsePersistedAntigravityNormalizedBoolMap(raw any) map[string]bool {
+	rawMap, ok := raw.(map[string]any)
+	if !ok || len(rawMap) == 0 || len(rawMap) > antigravityMaxCatalogModels {
+		return nil
+	}
+	var out map[string]bool
+	for id, v := range rawMap {
+		normID := NormalizeAntigravityModelID(id)
+		flag, okBool := v.(bool)
+		if normID == "" || !okBool || !flag {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool, len(rawMap))
+		}
+		out[normID] = true
+	}
+	return out
 }
 
 // AICodeProbeRequest configures a single-shot GET /v1alpha:fetch* control-plane probe
