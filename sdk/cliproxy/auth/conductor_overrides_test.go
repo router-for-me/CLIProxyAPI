@@ -2015,6 +2015,49 @@ func TestManager_MarkResult_RequestScopedNotFoundDoesNotCooldownAuth(t *testing.
 	}
 }
 
+func TestPlainModelNotFoundPreservesStandaloneDispatch(t *testing.T) {
+	previous := quotaCooldownDisabled.Swap(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	for _, tc := range []struct {
+		name           string
+		status         int
+		count, blocked bool
+	}{
+		{"generate-400", 400, false, false}, {"generate-404", 404, false, true},
+		{"count-400", 400, true, false}, {"count-404", 404, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			a := &Auth{ID: tc.name, Provider: "claude"}
+			const model = "plain-not-found"
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+			executor := &authFallbackExecutor{id: a.Provider}
+			invoke := m.Execute
+			fail := map[string]error{a.ID: &Error{HTTPStatus: tc.status, Message: "model_not_found"}}
+			if tc.count {
+				executor.countTokenErrors, invoke = fail, m.ExecuteCount
+			} else {
+				executor.executeErrors = fail
+			}
+			m.RegisterExecutor(executor)
+			if _, err := m.Register(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			req := cliproxyexecutor.Request{Model: model}
+			if _, err := invoke(t.Context(), []string{a.Provider}, req, cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("expected upstream failure")
+			}
+			delete(fail, a.ID)
+			_, err := m.Execute(t.Context(), []string{a.Provider}, req, cliproxyexecutor.Options{})
+			if (err != nil) != tc.blocked {
+				t.Fatalf("next generation error = %v, want blocked=%t", err, tc.blocked)
+			}
+		})
+	}
+}
+
 func TestManager_ExecuteCount_GenericRouteNotFoundDoesNotSuspendModel(t *testing.T) {
 	previous := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)

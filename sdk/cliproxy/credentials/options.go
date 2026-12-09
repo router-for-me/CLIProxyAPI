@@ -20,11 +20,8 @@ func ApplyGeminiOptions(entry config.GeminiKey, attrs map[string]string) {
 	}
 }
 
-// ApplyClaudeOptions adds the executor options for a configured Claude key.
-func ApplyClaudeOptions(ck config.ClaudeKey, attrs map[string]string, metadata map[string]any) {
-	if ck.ExperimentalCCHSigning {
-		attrs["experimental_cch_signing"] = "true"
-	}
+// ApplyClaudeAttributes adds the attributes used by standalone config synthesis.
+func ApplyClaudeAttributes(ck config.ClaudeKey, attrs map[string]string) {
 	if ck.RebuildMidSystemMessage {
 		attrs["rebuild_mid_system_message"] = "true"
 	}
@@ -33,6 +30,14 @@ func ApplyClaudeOptions(ck config.ClaudeKey, attrs map[string]string, metadata m
 	}
 	if profile := strings.ToLower(strings.TrimSpace(ck.FingerprintProfile)); profile != "" {
 		attrs["fingerprint_profile"] = profile
+	}
+}
+
+// ApplyClaudeOptions also carries settings a dispatched executor cannot read from local config.
+func ApplyClaudeOptions(ck config.ClaudeKey, attrs map[string]string, metadata map[string]any) {
+	ApplyClaudeAttributes(ck, attrs)
+	if ck.ExperimentalCCHSigning {
+		attrs["experimental_cch_signing"] = "true"
 	}
 	projectCloak(ck.Cloak, attrs, metadata)
 }

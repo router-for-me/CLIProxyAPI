@@ -1434,8 +1434,8 @@ func TestDevinModelLevelCooling_ModelScopedQuotaRevalidatesAndRestoresEarly(t *t
 	if blocked, _, _ := isAuthBlockedForModel(base, freeModel, time.Now()); blocked {
 		t.Fatal("freeModel must remain selectable under model-level Devin quota exhaustion")
 	}
-	if _, due := devinQuotaRevalidateAt(base, time.Now()); !due {
-		t.Fatal("devinQuotaRevalidateAt must schedule revalidation for active model-scoped Devin quota exhaustion")
+	if _, due := DevinQuotaRevalidateAt(base, time.Now()); !due {
+		t.Fatal("DevinQuotaRevalidateAt must schedule revalidation for active model-scoped Devin quota exhaustion")
 	}
 
 	updated := devinRefreshedObservation(base, "80%", "55%", time.Time{}, time.Time{})

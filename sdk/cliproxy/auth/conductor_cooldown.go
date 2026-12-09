@@ -374,13 +374,13 @@ func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 	}(snapshot)
 }
 
-// rescopeDevinCredentialQuotaForModelCooling converts an active Devin
+// RescopeDevinCredentialQuotaForModelCooling converts an active Devin
 // credential-wide quota cooldown into model-scoped cooldowns when
 // devin.model-level-cooling is enabled (issue #8682). Models whose own error
 // reported Devin daily/weekly quota exhaustion retain their model-level
 // cooldown; propagated sibling blocks reinstate any live independent shadow or
 // release immediately so unmetered models are not stuck behind a stale wrap.
-func rescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool {
+func RescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") {
 		return false
 	}
@@ -483,7 +483,7 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
 		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
-			cleared = rescopeDevinCredentialQuotaForModelCooling(auth, now)
+			cleared = RescopeDevinCredentialQuotaForModelCooling(auth, now)
 		}
 		if cleared {
 			snapshots = append(snapshots, auth.Clone())
@@ -587,7 +587,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 					snapshotsByID[authID] = auth.Clone()
 				}
 			} else if m.devinModelLevelCoolingEnabled() {
-				if rescopeDevinCredentialQuotaForModelCooling(auth, now) {
+				if RescopeDevinCredentialQuotaForModelCooling(auth, now) {
 					snapshotsByID[authID] = auth.Clone()
 				}
 			}
@@ -619,10 +619,10 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 
 func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRecord, now time.Time, refreshedOrReplaced bool) bool {
 	auth := m.auths[strings.TrimSpace(record.AuthID)]
-	return restoreCredentialCooldown(auth, record, now, refreshedOrReplaced, m.cooldownDisabledForAuth(auth))
+	return restoreCredentialCooldown(auth, record, now, refreshedOrReplaced, m.cooldownDisabledForAuth(auth), false)
 }
 
-func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.Time, refreshedOrReplaced, disableCooling bool) bool {
+func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.Time, refreshedOrReplaced, disableCooling, projected bool) bool {
 	if auth == nil || strings.TrimSpace(record.AuthID) != auth.ID || !record.NextRetryAfter.After(now) || auth.Disabled || auth.Status == StatusDisabled || (disableCooling && !isForceCooldownRecordAt(record, now)) || hasUnauthorizedAuthFailure(auth) {
 		return false
 	}
@@ -1043,7 +1043,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	// A host may already have restored the public fields of this exact record.
 	// The reporting model can be labelled "quota" even though its outer layer
 	// belongs to the account. Only the stored shadow is independent in that case.
-	sameOuter := isWrappedRecord && state.UpdatedAt.Equal(record.UpdatedAt) &&
+	sameOuter := projected && isWrappedRecord && state.UpdatedAt.Equal(record.UpdatedAt) &&
 		state.NextRetryAfter.Equal(record.NextRetryAfter) && cooldownQuotaEqual(state.Quota, record.Quota) &&
 		cooldownErrorEqual(state.LastError, record.LastError)
 	if liveShadow == nil && !sameOuter && !state.credentialQuotaPropagated && state.Quota.Reason != "credential_quota" &&
@@ -1880,9 +1880,6 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 		!a.NonAuthCredentialRebindUntil.Equal(b.NonAuthCredentialRebindUntil) {
 		return false
 	}
-	if !a.QuotaForceCooldownUntil.Equal(b.QuotaForceCooldownUntil) || !a.IndependentQuotaForceCooldownUntil.Equal(b.IndependentQuotaForceCooldownUntil) || !a.NonQuotaCooldownUntil.Equal(b.NonQuotaCooldownUntil) || !a.IndependentNonQuotaCooldownUntil.Equal(b.IndependentNonQuotaCooldownUntil) || !a.NonCapacityCooldownUntil.Equal(b.NonCapacityCooldownUntil) || !a.IndependentNonCapacityCooldownUntil.Equal(b.IndependentNonCapacityCooldownUntil) || !a.NonAuthNonQuotaCooldownUntil.Equal(b.NonAuthNonQuotaCooldownUntil) || !a.IndependentNonAuthNonQuotaCooldownUntil.Equal(b.IndependentNonAuthNonQuotaCooldownUntil) || !a.NonAuthNonCapacityCooldownUntil.Equal(b.NonAuthNonCapacityCooldownUntil) || !a.IndependentNonAuthNonCapacityCooldownUntil.Equal(b.IndependentNonAuthNonCapacityCooldownUntil) {
-		return false
-	}
 	if !maps.Equal(a.CooldownSignals, b.CooldownSignals) || !maps.Equal(a.IndependentCooldownSignals, b.IndependentCooldownSignals) {
 		return false
 	}
@@ -2318,7 +2315,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	// A newly exhausted Devin credential must join the refresh schedule so
 	// quota revalidation can detect early restoration (issue #6690).
 	if authSnapshot != nil {
-		if _, due := devinQuotaRevalidateAt(authSnapshot, now); due {
+		if _, due := DevinQuotaRevalidateAt(authSnapshot, now); due {
 			m.queueRefreshReschedule(result.AuthID)
 		} else if scheduleUnauthorizedRefresh || terminalAntigravityGrant {
 			m.queueRefreshReschedule(result.AuthID)
@@ -5012,8 +5009,7 @@ func antigravityRefreshSettings(cfg *internalconfig.Config) antigravityRefreshPo
 	if cfg == nil {
 		return antigravityRefreshPolicy{}
 	}
-	policy := RefreshPolicyForConfig(cfg)
-	return antigravityRefreshPolicy{policy.mode, cfg.Antigravity.RefreshLead}
+	return antigravityRefreshPolicy{cfg.Antigravity.RefreshMode, cfg.Antigravity.RefreshLead}
 }
 
 func (m *Manager) antigravityRefreshPolicy(auth *Auth) antigravityRefreshPolicy {
@@ -5413,12 +5409,6 @@ func isExplicitModelNotFoundError(err error, requestedModel string) bool {
 	}
 	if isModelNotFoundIdentifier(errorCodeFromError(err)) {
 		return true
-	}
-	if status := statusCodeFromError(err); status == http.StatusBadRequest || status == http.StatusNotFound {
-		// Some upstreams return the machine code as the entire response body.
-		if strings.EqualFold(strings.TrimSpace(extractErrorBody(err)), "model_not_found") {
-			return true
-		}
 	}
 	var authErr *Error
 	if errors.As(err, &authErr) && authErr != nil {
@@ -5924,9 +5914,6 @@ func nextQuotaCooldown(prevLevel int, disableCooling bool) (time.Duration, int) 
 	}
 	if disableCooling {
 		return 0, prevLevel
-	}
-	if prevLevel >= 11 {
-		return quotaBackoffMax, prevLevel
 	}
 	cooldown := quotaBackoffBase * time.Duration(1<<prevLevel)
 	if cooldown < quotaBackoffBase {

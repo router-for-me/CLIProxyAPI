@@ -43,6 +43,41 @@ func TestHomeStateOnlyFailurePublishesCredentialClassification(t *testing.T) {
 	}
 }
 
+type classifiedPreparationTestError struct {
+	credentialScopedStatusError
+	classification string
+}
+
+func (e classifiedPreparationTestError) ErrorCode() string { return e.classification }
+
+func TestHomePreparationReportsClassifiedNonQuotaFailures(t *testing.T) {
+	a := &Auth{ID: t.Name(), Index: "home", Provider: "antigravity", Metadata: map[string]any{"access_token": "test-token"}}
+	ctx := context.WithValue(t.Context(), homeAuthPreparationModelKey{}, "model")
+	reports := make(chan coreusage.Failure, 2)
+	coreusage.RegisterNamedPlugin(t.Name(), homeResultCapture(func(record coreusage.Record) {
+		if record.AuthID == a.ID {
+			reports <- record.Fail
+		}
+	}))
+	t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), homeResultCapture(func(coreusage.Record) {})) })
+	for _, want := range []coreusage.Failure{
+		{StatusCode: http.StatusForbidden, Code: "tos_violation", CredentialScope: true},
+		{StatusCode: http.StatusServiceUnavailable, CredentialScope: true},
+	} {
+		want.Body = "upstream refusal"
+		err := classifiedPreparationTestError{credentialScopedStatusError{code: want.StatusCode, msg: want.Body}, want.Code}
+		ReportHomeAuthPreparationError(ctx, a, err, nil)
+		select {
+		case got := <-reports:
+			if got != want {
+				t.Fatalf("prepared failure = %+v, want %+v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing preparation report")
+		}
+	}
+}
+
 func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 	ctx := t.Context()
 	manager := NewManager(nil, nil, nil)
@@ -59,7 +94,7 @@ func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 		prepareFn: func(ctx context.Context, auth *Auth) (*Auth, error) {
 			close(started)
 			<-release
-			ReportHomeAuthPreparationFailure(ctx, auth, coreusage.Failure{StatusCode: http.StatusTooManyRequests, Body: body, CredentialScope: true})
+			ReportHomeAuthPreparationError(ctx, auth, credentialScopedStatusError{code: http.StatusTooManyRequests, msg: body}, nil)
 			return nil, prepareErr
 		},
 	}
@@ -101,7 +136,7 @@ func TestHomeAuthPreparationReportsCoalescedFailureOnce(t *testing.T) {
 		t.Fatalf("preparation calls = %d, want 1", calls)
 	}
 
-	ReportHomeAuthPreparationFailure(ctx, snapshot, coreusage.Failure{StatusCode: http.StatusTooManyRequests, Body: body})
+	ReportHomeAuthPreparationFailure(ctx, snapshot, http.StatusTooManyRequests, []byte(body))
 	coreusage.PublishRecord(ctx, coreusage.Record{Provider: barrier})
 	select {
 	case <-arrived:
