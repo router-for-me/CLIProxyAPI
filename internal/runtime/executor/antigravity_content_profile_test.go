@@ -237,3 +237,35 @@ func TestAntigravityAGYResponseMappingGate(t *testing.T) {
 		t.Fatal("profile off must not map responses")
 	}
 }
+
+func TestAntigravityContentProfileRewritesContents(t *testing.T) {
+	auth := &cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 1, Provider: "antigravity", Metadata: map[string]any{"project_id": "project-1"}}
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli", ContentProfile: "agy"}}
+	payload := []byte(`{
+		"request": {
+			"contents": [
+				{"role": "user", "parts": [{"text": "hello"}]},
+				{"role": "model", "parts": [{"functionCall": {"id": "call_1", "name": "read", "args": {"path": "a"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "read", "response": {"result": "ok"}}}, {"text": "next"}]}
+			],
+			"tools": [{"functionDeclarations": [{"name": "read", "description": "Read.", "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}, "required": ["path"]}}]}]
+		}
+	}`)
+	_, body, errBuild := (&AntigravityExecutor{cfg: cfg}).buildRequestDoc(context.Background(), auth, "token", "gemini-3-flash", ojson.NewDoc(payload), true, "", "https://example.com")
+	if errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	contents := ojson.GetBytes(body, "request.contents")
+	if len(contents.Array()) != 4 {
+		t.Fatalf("contents length = %d, want 4: %s", len(contents.Array()), contents.Raw)
+	}
+	if got := contents.Get("0.parts.0.text").String(); !strings.HasPrefix(got, "<USER_REQUEST>\n") {
+		t.Fatalf("user text was not wrapped: %q", got)
+	}
+	if got := contents.Get("2.role").String(); got != "model" {
+		t.Fatalf("tool result role = %q, want model", got)
+	}
+	if got := contents.Get("3.parts.0.text").String(); !strings.HasPrefix(got, "<USER_REQUEST>\n") {
+		t.Fatalf("tail user text was not wrapped: %q", got)
+	}
+}
