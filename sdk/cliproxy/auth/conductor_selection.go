@@ -3596,7 +3596,12 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	if m == nil {
 		return poolAvailabilitySnapshot{}
 	}
-	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	selector := m.Selector()
+	snapshotRouting := usesEarliestReset(selector)
+	if snapshotRouting {
+		ctx = m.withRoutingQuotaResolver(ctx)
+	}
+	excludeZeroWeight := selectorExcludesZeroWeight(selector)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -3657,6 +3662,19 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		if snapshotRouting && routingQuotaExhaustedForRequest(ctx, candidate, now, checkModel) {
+			quotaNext := routingQuotaRetryAt(ctx, candidate, now, checkModel)
+			if !blocked {
+				blocked = true
+				reason = blockReasonCooldown
+				next = quotaNext
+			} else if !next.IsZero() && !quotaNext.IsZero() {
+				reason = blockReasonCooldown
+				if quotaNext.After(next) {
+					next = quotaNext
+				}
+			}
+		}
 		if !blocked {
 			snap.hasUnblocked = true
 			if !hasExcluded {

@@ -241,8 +241,19 @@ func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model stri
 	}
 	snapshot := routingSnapshotForAuth(a, now, model)
 	var next time.Time
-	for _, w := range applicableRoutingWindows(snapshot, model) {
-		if (snapshot.Denied || w.RemainingFraction != nil && *w.RemainingFraction == 0) && w.ResetAt.After(next) && w.ResetAt.After(now) {
+	windows := applicableRoutingWindows(snapshot, model)
+	exhausted, unknown := false, false
+	for _, w := range windows {
+		exhausted = exhausted || w.RemainingFraction != nil && *w.RemainingFraction == 0
+		unknown = unknown || w.RemainingFraction == nil
+	}
+	for _, w := range windows {
+		blocks := w.RemainingFraction != nil && *w.RemainingFraction == 0
+		// Blanket denial only supplies a deadline when no exhausted window is known.
+		if !exhausted && snapshot.Denied {
+			blocks = !unknown || w.RemainingFraction == nil
+		}
+		if blocks && w.ResetAt.After(next) && w.ResetAt.After(now) {
 			next = w.ResetAt
 		}
 	}
@@ -287,4 +298,12 @@ func routingQuotaErrorContext(ctx context.Context, strategy schedulerStrategy) c
 		return context.Background()
 	}
 	return ctx
+}
+
+// Empty observations invalidate pre-reset exhaustion and retain a freshness
+// watermark so a probe started before the reset cannot publish stale results.
+func invalidateResetQuotaObservation(quota *QuotaState, now time.Time) {
+	quota.ClearObservationSignals()
+	quota.ObservedAt = now
+	quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now}
 }

@@ -632,3 +632,145 @@ func TestEarliestResetPreservesUpstreamImageEligibilityAndQuotaErrors(t *testing
 		}
 	}
 }
+
+func TestRoutingQuotaDeniedUsesBlockingWindowsForRetry(t *testing.T) {
+	now := time.Now()
+	zero, remaining := 0.0, 0.5
+	for _, test := range []struct {
+		name            string
+		primary, weekly *float64
+		reset           time.Time
+		want            time.Time
+	}{
+		{"short exhausted", &zero, &remaining, now.Add(5 * time.Second), now.Add(5 * time.Second)},
+		{"both exhausted", &zero, &zero, now.Add(5 * time.Second), now.Add(24 * time.Hour)},
+		{"denial without usage", nil, nil, now.Add(5 * time.Second), now.Add(24 * time.Hour)},
+		{"only unknown usage blocks", &remaining, nil, now.Add(48 * time.Hour), now.Add(24 * time.Hour)},
+		{"unknown short reset", &zero, &remaining, time.Time{}, time.Time{}},
+		{"expired short reset", &zero, &remaining, now.Add(-time.Second), time.Time{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a := &Auth{Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Denied: true, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: test.reset, RemainingFraction: test.primary}, {PeriodSeconds: 604800, ResetAt: now.Add(24 * time.Hour), RemainingFraction: test.weekly}}}}}
+			if got := routingQuotaRetryAt(context.Background(), a, now, "model"); !got.Equal(test.want) {
+				t.Fatalf("deadline=%v want %v", got, test.want)
+			}
+			if test.name == "short exhausted" {
+				a.ID = "denied-short-window"
+				m := NewManager(nil, &EarliestResetSelector{}, nil)
+				m.RegisterExecutor(schedulerTestExecutor{provider: "zcode"})
+				registry.GetGlobalRegistry().RegisterClient(a.ID, "zcode", []*registry.ModelInfo{{ID: "model"}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+				if _, err := m.Register(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+				_, _, err := m.pickNext(context.Background(), "zcode", "model", cliproxyexecutor.Options{}, nil)
+				var cooldown *modelCooldownError
+				if !errors.As(err, &cooldown) || cooldown.resetIn <= 0 || cooldown.resetIn > 5*time.Second {
+					t.Fatalf("wrong reported deadline: %v", err)
+				}
+				m.SetRetryConfig(2, 30*time.Second, 0)
+				if wait, ok := m.shouldRetryAfterError(err, 0, []string{"zcode"}, "model", 30*time.Second); !ok || wait <= 0 || wait > 5*time.Second {
+					t.Fatalf("retry wait=%v allowed=%v", wait, ok)
+				}
+			}
+
+		})
+	}
+}
+
+func TestEarliestResetClearsObservationsAfterExplicitReset(t *testing.T) {
+	for _, provider := range []string{"codex", "zcode"} {
+		for _, affinity := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/affinity=%v", provider, affinity), func(t *testing.T) {
+				var selector Selector = &EarliestResetSelector{}
+				if affinity {
+					wrapped := NewSessionAffinitySelector(selector)
+					t.Cleanup(wrapped.Stop)
+					selector = wrapped
+				}
+				m := NewManager(nil, selector, nil)
+				m.RegisterExecutor(schedulerTestExecutor{provider: provider})
+				model := "reset-model"
+				now := time.Now()
+				zero := 0.0
+				a := resetTestAuth("explicit-reset-"+t.Name(), time.Hour)
+				a.Provider = provider
+				a.Quota.ClearObservationSignals()
+				if provider == "codex" {
+					a.Quota.ObserveResponseHeadersForProvider(provider, http.Header{"X-Codex-Allowed": {"false"}}, now)
+				}
+				a.Quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now, Denied: true, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: now.Add(time.Hour), RemainingFraction: &zero}}}
+				a.ModelStates = map[string]*ModelState{model: {Quota: a.Quota}}
+				registry.GetGlobalRegistry().RegisterClient(a.ID, provider, []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+				if _, err := m.Register(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+				before, _ := m.GetByID(a.ID)
+				if _, err := m.SelectAuth(context.Background(), provider, model, cliproxyexecutor.Options{}); err == nil {
+					t.Fatal("exhausted credential was usable before reset")
+				}
+				after, _, err := m.ResetQuota(context.Background(), a.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(after.Quota.Signals) != 0 || len(after.ModelStates[model].Quota.Signals) != 0 || routingQuotaExhausted(after, time.Now(), model) {
+					t.Fatal("pre-reset observations survived")
+				}
+				// Delayed pre-reset probes must not restore stale exhaustion.
+				m.applyRoutingQuotaSnapshot(before, before.Quota.Routing, now)
+				m.applyRoutingQuota(before, http.Header{"X-Codex-Allowed": {"false"}}, now)
+				for _, mixed := range []bool{false, true} {
+					var err error
+					if mixed {
+						_, _, _, err = m.pickNextMixed(context.Background(), []string{provider}, model, cliproxyexecutor.Options{}, nil)
+					} else {
+						_, _, err = m.pickNext(context.Background(), provider, model, cliproxyexecutor.Options{}, nil)
+					}
+					if err != nil {
+						t.Fatalf("post-reset selection mixed=%v: %v", mixed, err)
+					}
+				}
+				fresh, _ := m.GetByID(a.ID)
+				m.applyRoutingQuotaSnapshot(fresh, before.Quota.Routing, time.Now())
+				current, _ := m.GetByID(a.ID)
+				if !routingQuotaExhausted(current, time.Now(), model) {
+					t.Fatal("fresh post-reset observation was ignored")
+				}
+			})
+		}
+	}
+}
+
+func TestEarliestResetOverloadInspectionHonorsSnapshotExhaustion(t *testing.T) {
+	for _, earliest := range []bool{false, true} {
+		t.Run(fmt.Sprint(earliest), func(t *testing.T) {
+			var selector Selector = &RoundRobinSelector{}
+			if earliest {
+				selector = &EarliestResetSelector{}
+			}
+			m := NewManager(nil, selector, nil)
+			a, b := resetTestAuth("overload-a-"+t.Name(), time.Hour), resetTestAuth("overload-b-"+t.Name(), 2*time.Hour)
+			registerRoutingQuotaModels(t, m, a, b)
+			now := time.Now()
+			zero := 0.0
+			base, _ := m.GetByID(b.ID)
+			m.applyRoutingQuotaSnapshot(base, &RoutingQuotaSnapshot{Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: now.Add(5 * time.Second), RemainingFraction: &zero}}}, now)
+			hint := 10 * time.Second
+			err := customStatusError{code: http.StatusServiceUnavailable, msg: "overloaded", retryAfter: &hint}
+			annotated := m.annotateMidStreamOverloadRetryAfterAt(context.Background(), []string{"codex"}, "scope-a", cliproxyexecutor.Options{}, a.ID, err, now)
+			var wrapper *poolRetryAfterError
+			if !errors.As(annotated, &wrapper) {
+				t.Fatalf("missing overload annotation: %v", annotated)
+			}
+			retry := wrapper.RetryAfter()
+			if earliest {
+				if retry == nil || *retry <= 0 || *retry > 5*time.Second {
+					t.Fatalf("snapshot pool recovery hint lost: %v retry=%v", annotated, retry)
+				}
+			} else if retry != nil {
+				t.Fatalf("round-robin should see usable sibling, retry=%v", retry)
+			}
+		})
+	}
+}
