@@ -193,7 +193,11 @@ func routingSelectionModel(ctx context.Context, auth *Auth, route string) string
 }
 
 func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
-	if auth == nil || auth.Quota.observationModel == "" {
+	if auth == nil {
+		return nil
+	}
+	codex := strings.EqualFold(auth.Provider, "codex")
+	if auth.Quota.observationModel == "" && !codex {
 		return auth
 	}
 	model := ""
@@ -201,21 +205,34 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		model = canonicalModelKey(models[0])
 	}
 	if model == "" {
+		if auth.Quota.observationModel == "" {
+			return auth
+		}
 		return nil
 	}
 	// Explicit side-pool namespaces remain applicable even when the main pool is
 	// scoped to another model or unmapped. Compare applicable observations by age.
-	rootApplies := sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel)
-	if strings.EqualFold(auth.Provider, "codex") {
+	rootApplies := auth.Quota.observationModel == "" || sameCanonicalModelKey(model, auth.Quota.observationModel) || auth.Quota.observationRouteModel != "" && sameCanonicalModelKey(model, auth.Quota.observationRouteModel)
+	if codex {
 		prefix := codexRoutingQuotaPrefix(auth, model)
-		rootApplies = rootApplies || prefix != "" && prefix != "X-Codex-"
+		rootApplies = prefix != "" && (rootApplies || prefix != "X-Codex-")
 	}
 	var selected *Auth
 	if rootApplies {
 		selected = auth
 	}
 	for name, state := range auth.ModelStates {
-		if state == nil || !sameCanonicalModelKey(state.Quota.observationModel, model) || !sameCanonicalModelKey(name, model) {
+		if state == nil {
+			continue
+		}
+		scoped := sameCanonicalModelKey(name, model) && sameCanonicalModelKey(state.Quota.observationModel, model)
+		copyAuth := *auth
+		copyAuth.Quota = state.Quota
+		if codex {
+			prefix := codexRoutingQuotaPrefix(&copyAuth, model)
+			scoped = scoped || prefix != "" && prefix != "X-Codex-"
+		}
+		if !scoped {
 			continue
 		}
 		if selected == nil || state.Quota.ObservedAt.After(selected.Quota.ObservedAt) {
@@ -306,4 +323,24 @@ func invalidateResetQuotaObservation(quota *QuotaState, now time.Time) {
 	quota.ClearObservationSignals()
 	quota.ObservedAt = now
 	quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now}
+}
+
+// IsAuthAvailableForModel includes the configured strategy's transient quota
+// observations, for long-lived transports that preflight an existing pin.
+func (m *Manager) IsAuthAvailableForModel(auth *Auth, model string, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	if m == nil {
+		return IsAuthAvailableForModel(auth, model, now)
+	}
+	model = m.selectionModelForAuth(auth, model)
+	if !IsAuthAvailableForModel(auth, model, now) {
+		return false
+	}
+	if m.HomeEnabled() || !usesEarliestReset(m.Selector()) {
+		return true
+	}
+	ctx := m.withRoutingQuotaResolver(context.Background())
+	return !routingQuotaExhaustedForRequest(ctx, auth, now, model)
 }

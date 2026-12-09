@@ -774,3 +774,72 @@ func TestEarliestResetOverloadInspectionHonorsSnapshotExhaustion(t *testing.T) {
 		})
 	}
 }
+
+func TestEarliestResetUnscopedMainResponseRetainsSparkObservation(t *testing.T) {
+	for _, affinity := range []bool{false, true} {
+		t.Run(fmt.Sprint(affinity), func(t *testing.T) {
+			var selector Selector = &EarliestResetSelector{}
+			if affinity {
+				wrapped := NewSessionAffinitySelector(selector)
+				t.Cleanup(wrapped.Stop)
+				selector = wrapped
+			}
+			m := NewManager(nil, selector, nil)
+			m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+			const spark = "gpt-5.3-codex-spark"
+			const main = "gpt-6.1-sol"
+			a, b := &Auth{ID: "retain-a-" + t.Name(), Provider: "codex", Status: StatusActive}, &Auth{ID: "retain-b-" + t.Name(), Provider: "codex", Status: StatusActive}
+			for _, a := range []*Auth{a, b} {
+				registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: spark}, {ID: main}, {ID: "main-other"}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+				if _, err := m.Register(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reset := time.Now().Add(time.Hour)
+			record := func(id, model string, used int, quotaModels ...string) {
+				quotaModel := model
+				if len(quotaModels) > 0 {
+					quotaModel = quotaModels[0]
+				}
+				prefix := "X-Codex-"
+				if quotaModel == spark {
+					prefix = "X-Codex-Bengalfox-"
+				}
+				h := http.Header{}
+				for k, v := range map[string]string{prefix + "Primary-Window-Minutes": "10080", prefix + "Primary-Used-Percent": fmt.Sprint(used), prefix + "Primary-Reset-At": fmt.Sprint(reset.Unix())} {
+					h.Set(k, v)
+				}
+				if quotaModel == spark {
+					h.Set(prefix+"Limit-Name", spark)
+				}
+				ctx := internallogging.WithResponseHeadersHolder(context.Background())
+				internallogging.SetResponseHeaders(ctx, h)
+				m.MarkResult(ctx, Result{AuthID: id, Provider: "codex", Model: model, Success: true})
+			}
+			record(a.ID, spark, 100)
+			record(a.ID, main, 20)
+			record(b.ID, spark, 40)
+			current, _ := m.GetByID(a.ID)
+			if !routingQuotaExhausted(current, time.Now(), spark) || routingResetForAuth(current, time.Now(), spark).at.Unix() != reset.Unix() {
+				t.Fatal("main response erased Spark quota")
+			}
+			got, err := m.SelectAuth(context.Background(), "codex", spark, cliproxyexecutor.Options{})
+			if err != nil || got.ID != b.ID {
+				t.Fatalf("picked exhausted Spark account: %v %v", got, err)
+			}
+			record(a.ID, spark, 20)
+			current, _ = m.GetByID(a.ID)
+			if routingQuotaExhausted(current, time.Now(), spark) {
+				t.Fatal("newer Spark response did not supersede old exhaustion")
+			}
+			record(a.ID, main, 100, spark)
+			record(a.ID, "main-other", 20)
+			current, _ = m.GetByID(a.ID)
+			if !routingQuotaExhausted(current, time.Now(), spark) {
+				t.Fatal("explicit Spark pool reported by another model was lost")
+			}
+
+		})
+	}
+}
