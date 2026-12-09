@@ -437,9 +437,6 @@ func antigravityRequestedTargetModel(ctx context.Context, auth *Auth, routeModel
 		from = "antigravity"
 	}
 	level := thinking.RequestedAntigravityThinkingLevel(opts.OriginalRequest, from, thinkingModel)
-	if level == "" {
-		return ""
-	}
 	baseModel := strings.TrimSpace(thinking.ParseSuffix(checkModel).ModelName)
 	if baseModel == "" {
 		baseModel = strings.TrimSpace(checkModel)
