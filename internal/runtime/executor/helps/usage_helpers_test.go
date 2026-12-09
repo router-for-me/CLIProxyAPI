@@ -23,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/kimi"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -2258,5 +2259,38 @@ func TestUsageReporterIsHierarchyParentExcludesMessageHashAliases(t *testing.T) 
 	reporter.SetSessionHierarchy("msg:1111111111111111", "msg:2222222222222222")
 	if reporter.parentSessionID != "" {
 		t.Fatalf("reporter.parentSessionID = %q, want empty for message-hash alias", reporter.parentSessionID)
+	}
+}
+
+func TestUsageReporterRecordsPostClampSentReasoningEffort(t *testing.T) {
+	models := registry.GetKimiModels()
+	reg := registry.GetGlobalRegistry()
+	clientID := "test-usage-sent-effort"
+	reg.RegisterClient(clientID, "kimi", models)
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	source := []byte(`{"model":"kimi-k2.5","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}`)
+	if requested := thinking.ExtractReasoningEffort(source, "claude", "kimi-k2.5"); requested != "max" {
+		t.Fatalf("requested effort = %q, want max", requested)
+	}
+	sentPayload, errApply := thinking.ApplyThinking(source, "kimi-k2.5", "claude", "claude", "kimi")
+	if errApply != nil {
+		t.Fatalf("ApplyThinking() error = %v", errApply)
+	}
+
+	reporter := NewUsageReporter(context.Background(), "kimi", "kimi-k2.5", nil)
+	reporter.SetTranslatedRequestMetadata(sentPayload, "claude")
+	record := reporter.buildRecordForModel("kimi-k2.5", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffortSent != "high" {
+		t.Fatalf("ReasoningEffortSent = %q, want post-clamp high; payload=%s", record.ReasoningEffortSent, sentPayload)
+	}
+}
+
+func TestUsageReporterLeavesSentReasoningEffortEmptyWithoutThinkingConfig(t *testing.T) {
+	reporter := NewUsageReporter(context.Background(), "openai", "gpt-5.4", nil)
+	reporter.SetTranslatedRequestMetadata([]byte(`{"model":"gpt-5.4","messages":[]}`), "openai")
+	record := reporter.buildRecordForModel("gpt-5.4", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffortSent != "" {
+		t.Fatalf("ReasoningEffortSent = %q, want empty", record.ReasoningEffortSent)
 	}
 }

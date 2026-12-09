@@ -83,6 +83,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if reasoningEffort == "" {
 		reasoningEffort = coreusage.ReasoningEffortFromContext(ctx)
 	}
+	// No context fallback: this field only ever carries the post-clamp sent value.
+	reasoningEffortSent := strings.TrimSpace(record.ReasoningEffortSent)
 	serviceTier := strings.TrimSpace(record.ServiceTier)
 	if serviceTier == "" {
 		serviceTier = strings.TrimSpace(record.RequestServiceTier)
@@ -193,6 +195,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		IsFork:                clientRequestMetadata.IsFork,
 		IsCompaction:          clientRequestMetadata.IsCompaction,
 		ReasoningEffort:       reasoningEffort,
+		ReasoningEffortSent:   reasoningEffortSent,
 		ServiceTier:           serviceTier,
 		EffectiveServiceTier:  effectiveServiceTier,
 		ResponseServiceTier:   responseServiceTier,
@@ -242,6 +245,7 @@ type queuedUsageDetail struct {
 	IsFork                bool                        `json:"is_fork,omitempty"`
 	IsCompaction          bool                        `json:"is_compaction,omitempty"`
 	ReasoningEffort       string                      `json:"reasoning_effort"`
+	ReasoningEffortSent   string                      `json:"reasoning_effort_sent,omitempty"`
 	ServiceTier           string                      `json:"service_tier"`
 	EffectiveServiceTier  string                      `json:"effective_service_tier,omitempty"`
 	ResponseServiceTier   string                      `json:"response_service_tier,omitempty"`

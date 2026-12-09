@@ -42,6 +42,7 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 			AuthType:             "apikey",
 			Source:               "user@example.com",
 			ReasoningEffort:      "medium",
+			ReasoningEffortSent:  "high",
 			ServiceTier:          "auto",
 			EffectiveServiceTier: "priority",
 			ResponseServiceTier:  "default",
@@ -73,6 +74,7 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 		requireStringField(t, payload, "x_forwarded_for", "203.0.113.5, 198.51.100.8")
 		requireStringField(t, payload, "user_agent", "test-client/1.0")
 		requireStringField(t, payload, "reasoning_effort", "medium")
+		requireStringField(t, payload, "reasoning_effort_sent", "high")
 		requireStringField(t, payload, "service_tier", "auto")
 		requireStringField(t, payload, "effective_service_tier", "priority")
 		requireMissingField(t, payload, "request_service_tier")

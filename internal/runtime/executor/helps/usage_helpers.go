@@ -53,6 +53,7 @@ type UsageReporter struct {
 	parentSessionID      string
 	source               string
 	reasoning            string
+	reasoningSent        string
 	serviceTier          string
 	effectiveServiceTier string
 	generate             bool
@@ -428,7 +429,13 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	if r == nil {
 		return
 	}
-	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
+	translatedEffort := thinking.ExtractTranslatedReasoningEffort(payload, format)
+	r.reasoning = translatedEffort
+	// The payload here is the one the applier (internal/thinking/apply.go) just
+	// wrote, so this is the post-clamp value actually sent upstream. Keep it in a
+	// separate field: ReasoningEffort can still hold the client-requested value
+	// on executor paths that never call this setter.
+	r.reasoningSent = translatedEffort
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
@@ -777,6 +784,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		AccessTokenSHA256:    r.accessTokenFingerprint(),
 		AuthType:             r.authType,
 		ReasoningEffort:      r.reasoning,
+		ReasoningEffortSent:  r.reasoningSent,
 		ServiceTier:          r.serviceTier,
 		EffectiveServiceTier: r.effectiveServiceTier,
 		ResponseServiceTier:  strings.TrimSpace(detail.ResponseServiceTier),
@@ -4125,14 +4133,11 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 		finishReason string
 		topUsage     ojson.Result
 		respUsage    ojson.Result
-		topUsageKey  ojson.Result
-		respUsageKey ojson.Result
 	)
 	root.ForEach(func(key, val ojson.Result) bool {
 		switch key.String() {
 		case "usageMetadata":
 			topUsage = val
-			topUsageKey = key
 		case "candidates":
 			if finishReason == "" && val.IsArray() {
 				finishReason = strings.TrimSpace(val.Get("0.finishReason").String())
@@ -4143,7 +4148,6 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 					switch rk.String() {
 					case "usageMetadata":
 						respUsage = rv
-						respUsageKey = rk
 					case "candidates":
 						if finishReason == "" && rv.IsArray() {
 							finishReason = strings.TrimSpace(rv.Get("0.finishReason").String())
@@ -4158,24 +4162,6 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 
 	if finishReason != "" || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
-	}
-
-	// Fast single-allocation key rename when only one usageMetadata exists
-	// (avoids 2 full-buffer sjson copies on multi-MB 4K image chunks).
-	if topUsage.Exists() != respUsage.Exists() {
-		key := topUsageKey
-		if respUsage.Exists() {
-			key = respUsageKey
-		}
-		if key.Raw == string(geminiUsageMetaMarker) && key.Index > 0 &&
-			key.Index+len(key.Raw) <= len(jsonBytes) {
-			keyPos := key.Index + 1 // Right after the selected key's opening quote.
-			out := make([]byte, 0, len(jsonBytes)+3)
-			out = append(out, jsonBytes[:keyPos]...)
-			out = append(out, "cpaUsageMetadata"...)
-			out = append(out, jsonBytes[keyPos+len("usageMetadata"):]...)
-			return out, true
-		}
 	}
 
 	doc := ojson.NewDoc(jsonBytes)
