@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   UPSTREAM: router-for-me/CLIProxyAPI
@@ -137,9 +137,16 @@ jobs:
         if: steps.plan.outputs.tag != ''
         env:
           TAG: ${{ steps.plan.outputs.tag }}
+          UPSTREAM_TAG: ${{ steps.merge.outputs.upstream_tag }}
+          BASE_PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
           set -euo pipefail
           git push origin HEAD:main
+          # release.yaml writes its changelog from the previous tag. Mirror the
+          # upstream tag so the notes list only what changed since it. Pushed
+          # with GITHUB_TOKEN so the mirror does not start a release of its own.
+          git tag -f "$UPSTREAM_TAG" upstream/release
+          git push --force "$BASE_PUSH_URL" "refs/tags/${UPSTREAM_TAG}"
           git tag -a "$TAG" -m "$TAG"
           git push origin "$TAG"
 
