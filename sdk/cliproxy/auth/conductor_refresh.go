@@ -190,7 +190,7 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
 		return evaluator.ShouldRefresh(now, a)
 	}
-	if next, due := devinQuotaRevalidateAt(a, now); due {
+	if next, due := DevinQuotaRevalidateAt(a, now); due {
 		return !next.After(now)
 	}
 
@@ -1083,13 +1083,13 @@ func devinActiveModelQuotaNextRecoverAt(a *Auth, now time.Time) (time.Time, bool
 	return earliest, true
 }
 
-// devinQuotaRevalidateAt returns the next quota revalidation instant for a
+// DevinQuotaRevalidateAt returns the next quota revalidation instant for a
 // Devin auth under an active credential quota or model-scoped Devin quota
 // exhaustion. Devin session tokens never expire, so without this the
 // auto-refresh loop would never re-observe quota and early restoration could
 // never be detected. It is scoped strictly to the exhausted state; healthy
 // credentials are unaffected.
-func devinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
+func DevinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
 	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
 		return time.Time{}, false
 	}
@@ -1173,13 +1173,13 @@ func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	return false
 }
 
-// applyDevinQuotaRestoration releases a Devin credential-wide or model-scoped
+// ApplyDevinQuotaRestoration releases a Devin credential-wide or model-scoped
 // daily/weekly quota cooldown early when the refreshed auth carries an
 // authoritative, newer observation showing both usage quotas available again
 // (issues #6690, #8682). It never touches unauthorized failures, non-quota
 // failure states, independent shadow cooldowns, or unrelated model cooldowns;
 // surviving cooldowns remain governed by aggregated availability recomputation.
-func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
+func ApplyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 	if !devinQuotaObservationRestored(auth, existing, now) {
 		return false
 	}

@@ -10,13 +10,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
-// MaxRetryDelay bounds deadlines accepted from an upstream provider or persisted report.
-const MaxRetryDelay = 60 * 24 * time.Hour
-
 // FailureRetryHints prefers the executor's measured delay, including an explicit zero.
 // Providers may instead supply an absolute reset in their upstream response.
 func FailureRetryHints(provider string, failure usage.Failure) (*time.Duration, *time.Time) {
-	if delay := failure.RetryAfter; delay != nil && *delay >= 0 && *delay <= MaxRetryDelay {
+	if delay := failure.RetryAfter; delay != nil && *delay >= 0 {
 		return delay, nil
 	}
 	return retryHints(provider, failure.Body, failure.StatusCode)
@@ -98,18 +95,4 @@ func parseDurationPointer(value string) *time.Duration {
 		return nil
 	}
 	return &duration
-}
-
-// RetryDelay bounds provider-supplied recovery times and resolves an absolute reset
-// against the observation time, so replay reconstructs the same deadline.
-func RetryDelay(provider string, retryAfter *time.Duration, resetAt *time.Time, observed time.Time) *time.Duration {
-	if resetAt != nil && (strings.EqualFold(strings.TrimSpace(provider), "codex") || strings.EqualFold(strings.TrimSpace(provider), "antigravity")) {
-		if delay := resetAt.Sub(observed); delay > 0 && delay <= MaxRetryDelay {
-			return &delay
-		}
-	}
-	if retryAfter != nil && *retryAfter >= 0 && *retryAfter <= MaxRetryDelay {
-		return retryAfter
-	}
-	return nil
 }

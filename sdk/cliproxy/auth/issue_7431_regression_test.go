@@ -2102,12 +2102,12 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 		}
 
 		evalNow := now.Add(2 * time.Second)
-		if !applyDevinQuotaRestoration(refreshed, existing, evalNow) {
-			t.Fatal("expected applyDevinQuotaRestoration to return true")
+		if !ApplyDevinQuotaRestoration(refreshed, existing, evalNow) {
+			t.Fatal("expected ApplyDevinQuotaRestoration to return true")
 		}
 		if IsAuthAvailableForModel(refreshed, "devin-m1", now.Add(5*time.Minute)) ||
 			IsAuthAvailableForModel(refreshed, "", now.Add(5*time.Minute)) {
-			t.Fatalf("applyDevinQuotaRestoration wiped unrelated 10m independent auth force cooldown: %+v", refreshed)
+			t.Fatalf("ApplyDevinQuotaRestoration wiped unrelated 10m independent auth force cooldown: %+v", refreshed)
 		}
 	})
 

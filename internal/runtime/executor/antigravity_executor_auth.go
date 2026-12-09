@@ -903,8 +903,7 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 		preparedErr := prepareAntigravityProjectIDError(errProject)
 		var upstreamErr *antigravity.HTTPStatusError
 		if errors.As(errProject, &upstreamErr) {
-			rules := cliproxyauth.ResolveRequestScopedErrorRules(updated, e.cfg)
-			cliproxyauth.ReportHomeAuthPreparationFailure(ctx, updated, cliproxyauth.UsageFailureFromError(updated.Provider, preparedErr, rules))
+			cliproxyauth.ReportHomeAuthPreparationError(ctx, updated, preparedErr, e.cfg)
 		}
 		if preparedErr.tosViolation {
 			closeAntigravityAuthIdleTransports(updated)
@@ -1782,8 +1781,7 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 			preparedErr := prepareAntigravityProjectIDError(errProject)
 			var upstreamErr *antigravity.HTTPStatusError
 			if errors.As(errProject, &upstreamErr) {
-				rules := cliproxyauth.ResolveRequestScopedErrorRules(auth, e.cfg)
-				cliproxyauth.ReportHomeAuthPreparationFailure(callCtx, auth, cliproxyauth.UsageFailureFromError(auth.Provider, preparedErr, rules))
+				cliproxyauth.ReportHomeAuthPreparationError(callCtx, auth, preparedErr, e.cfg)
 			}
 			if preparedErr.tosViolation {
 				closeAntigravityAuthIdleTransports(auth)

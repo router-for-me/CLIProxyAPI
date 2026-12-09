@@ -384,7 +384,6 @@ func codexQuotaErrorScope(body []byte, modelLevelCooling bool) (isUsageLimit boo
 }
 
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
-	now := time.Now()
 	errCode := statusCode
 	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(body, modelLevelCooling)
 	if transientCapacity || isUsageLimit || isAccountQuota {
@@ -396,10 +395,10 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 	// the generic Retry-After header. Other 429s and recoverable transient
 	// upstream errors honour the upstream header so capacity rejections cool
 	// until their real deadline.
-	if retryAfter := parseCodexRetryAfter(errCode, body, now); retryAfter != nil {
+	if retryAfter := parseCodexRetryAfter(errCode, body, time.Now()); retryAfter != nil {
 		err.retryAfter = retryAfter
 	} else if shouldParseCodexRetryAfterHeader(errCode) {
-		if retryAfter := parseRetryAfterHeader(headers, now); retryAfter != nil {
+		if retryAfter := parseRetryAfterHeader(headers, time.Now()); retryAfter != nil {
 			err.retryAfter = retryAfter
 		}
 	}

@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -17,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -805,13 +807,36 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 }
 
 func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
+	rules := r.requestScopedErrorRules()
 	for _, err := range errs {
-		if err != nil {
-			if r == nil {
-				return cliproxyauth.UsageFailureFromError("", err, nil)
-			}
-			return cliproxyauth.UsageFailureFromError(r.provider, err, r.requestScopedErrorRules())
+		if err == nil {
+			continue
 		}
+		if r != nil && r.homeSelection != nil {
+			return cliproxyauth.UsageFailureFromError(r.provider, err, rules)
+		}
+		body := strings.TrimSpace(err.Error())
+		type responseBodyProvider interface {
+			ResponseBody() []byte
+		}
+		var responseErr responseBodyProvider
+		if errors.As(err, &responseErr) && responseErr != nil {
+			if responseBody := responseErr.ResponseBody(); len(responseBody) > 0 {
+				body = string(responseBody)
+			}
+		}
+		fail := usage.Failure{
+			Body:       body,
+			StatusCode: clienterror.HTTPStatusFromError(err),
+		}
+		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
+			fail.Code = usage.FailureStreamTruncatedCode
+		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
+			fail.Code = cliproxyauth.RequestScopedActionCode(action)
+		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
+			fail.Code = usage.FailureRequestScopedCode
+		}
+		return fail
 	}
 	return usage.Failure{}
 }

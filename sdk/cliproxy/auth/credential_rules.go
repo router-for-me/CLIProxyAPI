@@ -76,8 +76,12 @@ func UsageFailureFromError(provider string, err error, rules []config.RequestSco
 		CredentialScope: isCredentialScopedError(err),
 		RetryAfter:      retryAfterFromError(err),
 	}
-	action, matched := MatchRequestScopedErrorRules(rules, err)
-	applyRequestScopedActionToResult(err, action, matched, &result)
+	// A locally detected truncation is not an upstream HTTP refusal. Keep its
+	// diagnostic code in usage feedback even when a rule matches the public 502.
+	if !isStreamTruncatedResultError(result.Error) {
+		action, matched := MatchRequestScopedErrorRules(rules, err)
+		applyRequestScopedActionToResult(err, action, matched, &result)
+	}
 	failure := result.UsageFailure()
 	failure.Body = extractErrorBody(err)
 	if failure.StatusCode == 0 {
@@ -102,19 +106,25 @@ func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy Cred
 // RestoreCredentialCooldowns restores the SDK-private layers onto the host's current
 // scheduling projection. Apply model records before the enclosing account record.
 func RestoreCredentialCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled bool) {
-	restoreSelectedCooldowns(auth, records, now, coolingDisabled, nil)
+	restoreSelectedCooldowns(auth, records, now, coolingDisabled, false, nil)
 }
 
-func restoreSelectedCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled bool, matches func(string) bool) {
+// RestoreRefreshedCredentialCooldowns reinstates only layers that survive a
+// successful grant rotation, including independent model and account forces.
+func RestoreRefreshedCredentialCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time) {
+	restoreSelectedCooldowns(auth, records, now, false, true, nil)
+}
+
+func restoreSelectedCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled, refreshed bool, matches func(string) bool) {
 	for i := range records {
 		record := &records[i]
 		if record.Model != "" && (matches == nil || matches(record.Model)) {
-			restoreCredentialCooldown(auth, *record, now, false, coolingDisabled)
+			restoreCredentialCooldown(auth, *record, now, refreshed, coolingDisabled, true)
 		}
 	}
 	for i := range records {
 		if records[i].Model == "" {
-			restoreCredentialCooldown(auth, records[i], now, false, coolingDisabled)
+			restoreCredentialCooldown(auth, records[i], now, refreshed, coolingDisabled, true)
 		}
 	}
 }
@@ -163,7 +173,7 @@ func ProjectedModelAvailability[T any](base *Auth, states map[string]*T, records
 	if all {
 		matches = nil
 	}
-	restoreSelectedCooldowns(base, records, now, false, matches)
+	restoreSelectedCooldowns(base, records, now, false, false, matches)
 	return ModelAvailability(base, model, now)
 }
 
@@ -180,7 +190,17 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 			c.UpdatedAt = right.IndependentState.UpdatedAt
 			left.IndependentState = &c
 		}
-		if !cooldownStateRecordEqual(left, right) {
+		if !cooldownStateRecordEqual(left, right) ||
+			!left.QuotaForceCooldownUntil.Equal(right.QuotaForceCooldownUntil) ||
+			!left.IndependentQuotaForceCooldownUntil.Equal(right.IndependentQuotaForceCooldownUntil) ||
+			!left.NonQuotaCooldownUntil.Equal(right.NonQuotaCooldownUntil) ||
+			!left.IndependentNonQuotaCooldownUntil.Equal(right.IndependentNonQuotaCooldownUntil) ||
+			!left.NonCapacityCooldownUntil.Equal(right.NonCapacityCooldownUntil) ||
+			!left.IndependentNonCapacityCooldownUntil.Equal(right.IndependentNonCapacityCooldownUntil) ||
+			!left.NonAuthNonQuotaCooldownUntil.Equal(right.NonAuthNonQuotaCooldownUntil) ||
+			!left.IndependentNonAuthNonQuotaCooldownUntil.Equal(right.IndependentNonAuthNonQuotaCooldownUntil) ||
+			!left.NonAuthNonCapacityCooldownUntil.Equal(right.NonAuthNonCapacityCooldownUntil) ||
+			!left.IndependentNonAuthNonCapacityCooldownUntil.Equal(right.IndependentNonAuthNonCapacityCooldownUntil) {
 			return false
 		}
 	}

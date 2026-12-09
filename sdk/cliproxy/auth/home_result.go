@@ -8,24 +8,38 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 const homeResultExecutorType = "home-result"
 
 type homeAuthPreparationModelKey struct{}
 
-// ReportHomeAuthPreparationFailure publishes an upstream 401 or 429 using the
-// credential snapshot used for that call. Report from the preparer, not from each
-// request waiting on a shared preparation.
-func ReportHomeAuthPreparationFailure(ctx context.Context, auth *Auth, failure coreusage.Failure) {
-	if ctx == nil || (failure.StatusCode != http.StatusUnauthorized && failure.StatusCode != http.StatusTooManyRequests) {
+// ReportHomeAuthPreparationFailure reports a raw upstream 401 or 429 from a
+// preparer which does not expose a typed error.
+func ReportHomeAuthPreparationFailure(ctx context.Context, auth *Auth, status int, body []byte) {
+	if ctx == nil || auth == nil || (status != http.StatusUnauthorized && status != http.StatusTooManyRequests) {
+		return
+	}
+	if model, _ := ctx.Value(homeAuthPreparationModelKey{}).(string); model != "" {
+		publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), coreusage.Failure{StatusCode: status, Body: string(body)})
+	}
+}
+
+// ReportHomeAuthPreparationError classifies the upstream error only for a Home
+// selection, once in the preparer rather than once per waiting request.
+func ReportHomeAuthPreparationError(ctx context.Context, auth *Auth, err error, cfg *config.Config) {
+	if ctx == nil || auth == nil || err == nil {
 		return
 	}
 	model, _ := ctx.Value(homeAuthPreparationModelKey{}).(string)
-	if model == "" || auth == nil {
+	if model == "" {
 		return
 	}
-	publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), failure)
+	failure := UsageFailureFromError(auth.Provider, err, ResolveRequestScopedErrorRules(auth, cfg))
+	if failure.StatusCode >= http.StatusBadRequest && failure.StatusCode <= 599 {
+		publishHomeCredentialFailure(ctx, auth, auth.Provider, model, AccessTokenSHA256(auth), failure)
+	}
 }
 
 // ReportHomeUnauthorized publishes a result-only zero-token usage record for an

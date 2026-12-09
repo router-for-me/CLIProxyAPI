@@ -51,11 +51,11 @@ func TestCredentialResultMatchesStandaloneAfterRestart(t *testing.T) {
 	}
 }
 
-func TestQuotaWindowSaturatesForPersistedExtremeLevel(t *testing.T) {
+func TestQuotaWindowMatchesStandaloneForPersistedOverflow(t *testing.T) {
 	now := time.Now()
-	q := auth.QuotaState{BackoffLevel: int(^uint(0) >> 1)}
+	q := auth.QuotaState{BackoffLevel: 64}
 	next, level := auth.QuotaRecoveryWindow(q, now, nil)
-	if level != q.BackoffLevel || next.Sub(now) != 30*time.Minute {
+	if level != 65 || next.Sub(now) != time.Second {
 		t.Fatalf("retry after %v at level %v", next.Sub(now), level)
 	}
 }

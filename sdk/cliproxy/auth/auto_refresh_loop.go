@@ -427,7 +427,7 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 	// otherwise an evaluator veto would reschedule an immediately-due entry.
 	if _, hasEvaluator := auth.Runtime.(RefreshEvaluator); hasEvaluator {
 		// Fall through to the evaluator branch below.
-	} else if next, due := devinQuotaRevalidateAt(auth, now); due {
+	} else if next, due := DevinQuotaRevalidateAt(auth, now); due {
 		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(next) {
 			next = auth.NextRefreshAfter
 		}
