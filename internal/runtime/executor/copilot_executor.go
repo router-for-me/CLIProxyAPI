@@ -466,6 +466,8 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		}
 	}
 	if to == sdktranslator.FormatOpenAIResponse {
+		// Normalize Codex agent tasks before replay preparation and user payload rules.
+		helps.RewriteCodexMultiAgentV2CompatInputDoc(doc, ctx, opts.Headers, e.cfg)
 		helps.NormalizeCopilotSystemPrompt(doc, route, from, source)
 		if (draft || route.GrokResponses) && resolved.auto != nil && !publicInput.Exists() {
 			// previous_response_id must expand to the public transcript on the next turn.
