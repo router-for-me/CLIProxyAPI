@@ -2232,6 +2232,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	scheduleUnauthorizedRefresh := false
 	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
+	supersededRoutingQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
@@ -2317,18 +2318,27 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
 			auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 
+		routingQuotaVerification := result.OperatorVerify && !m.HomeEnabled()
+		verifiedQuotaModel := ""
+		verificationStarted := now
+		retainRoutingQuota := false
+		if routingQuotaVerification {
+			verifiedQuotaModel = m.routingQuotaModelForResult(auth, modelKey, result)
+			verificationStarted = routingQuotaVerifyStartedAt(ctx, now)
+			retainRoutingQuota = usesEarliestReset(m.selector) && newerRoutingQuotaBlocksVerify(auth, verifiedQuotaModel, verificationStarted, now)
+		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
 		if result.Success {
 			if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
 				!isDisabled && !wasTerminalUnauthorized &&
-				!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
+				!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota && !retainRoutingQuota &&
 				auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 				// A completed, operator-triggered account-pinned verify dispatched after the
 				// credential_quota cooldown was recorded proves the quota is available again.
 				releaseCredentialQuota(auth, auth.Clone(), now, false)
 				releasedCredentialQuota = true
 			}
-			if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
+			if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota && !retainRoutingQuota {
 				auth.InferenceVerified = true
 				auth.LastInferenceVerifiedAt = now
 				appliedVerification = true
@@ -3084,6 +3094,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				observe(&modelState.Quota)
 			}
 		}
+		if appliedVerification && routingQuotaVerification {
+			supersededRoutingQuota = supersedeVerifiedRoutingQuota(auth, verifiedQuotaModel, verificationStarted, now)
+		}
 
 		_ = m.persistLocked(ctx, auth)
 		authSnapshot = auth.Clone()
@@ -3095,7 +3108,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	m.mu.Unlock()
 	releaseMutation()
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || supersededRoutingQuota || terminalAntigravityGrant
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
