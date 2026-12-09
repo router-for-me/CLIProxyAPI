@@ -199,8 +199,8 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 				continue
 			}
 			var remaining *float64
-			if used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Utilization"), 64); err == nil {
-				remaining = validRoutingFraction(1 - used)
+			if used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Utilization"), 64); err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 {
+				remaining = validRoutingFraction(1 - math.Min(used, 1))
 			}
 			if strings.EqualFold(quotaSignal(auth, prefix+"Status"), "rejected") {
 				value := 0.0

@@ -144,6 +144,22 @@ func (q *QuotaState) recordCodexPoolReceipts(received map[string]time.Time) {
 			q.poolObservedAt[prefix] = q.ObservedAt
 		}
 	}
+	// Raw error frames can update individual fields in the response holder.
+	// Mixed receipts are not a new atomic window: a reset-only update must not
+	// make retained usage newer than another response's exhaustion evidence.
+	for key := range q.Signals {
+		component := codexQuotaComponentPrefix(key)
+		if component == "" || component == codexQuotaPoolPrefix(key) {
+			continue
+		}
+		at := received[key]
+		if at.IsZero() {
+			at = q.ObservedAt
+		}
+		if !at.Equal(q.poolObservedAt[component]) {
+			q.poolObservedAt[component] = time.Time{}
+		}
+	}
 }
 
 // Components are updated atomically, but omitted sibling windows retain their
@@ -183,6 +199,9 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			}
 		}
 		if !present {
+			continue
+		}
+		if component != prefix && src.Signals[component+"Window-Minutes"] == "" {
 			continue
 		}
 		at := codexQuotaComponentAt(src, component)
