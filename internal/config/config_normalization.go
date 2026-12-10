@@ -565,6 +565,25 @@ func (cfg AntigravityConfig) Validate() error {
 	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)
 }
 
+// Validate checks Meta provider settings before they are applied.
+func (cfg MetaConfig) Validate() error {
+	const prefix = "upstream.meta."
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return nil
+}
+
+// SanitizeMeta normalizes Meta provider settings.
+func (cfg *Config) SanitizeMeta() {
+	if cfg == nil {
+		return
+	}
+	cfg.Meta.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Meta.ConnectionPool.IdleConnTimeout)
+}
+
 // SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
