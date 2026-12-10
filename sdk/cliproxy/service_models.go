@@ -1008,7 +1008,24 @@ func buildOpenAICompatibilityConfigModels(compat *config.OpenAICompatibility) []
 		}
 		thinkingSupport := model.Thinking
 		if thinkingSupport == nil && !model.Image {
-			thinkingSupport = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+			// Preserve the built-in catalog capabilities for known models
+			// (including OpenRouter variants such as
+			// "meta/muse-ember-1.1:free"); the low/medium/high default only
+			// applies to unknown models. The catalog context length is
+			// inherited the same way so Codex clients do not fall back to a
+			// template window when no explicit max-context-length is set.
+			if resolved := modelconfig.ResolveModelInfo(model.Name, modelType, nil); resolved == nil || resolved.Thinking == nil {
+				thinkingSupport = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+			} else {
+				thinkingSupport = resolved.Thinking
+				if info.ContextLength <= 0 && resolved.ContextLength > 0 {
+					info.ContextLength = resolved.ContextLength
+				}
+			}
+		} else if info.ContextLength <= 0 && !model.Image {
+			if resolved := modelconfig.ResolveModelInfo(model.Name, modelType, nil); resolved != nil && resolved.ContextLength > 0 {
+				info.ContextLength = resolved.ContextLength
+			}
 		}
 		if model.Thinking != nil {
 			info.ExplicitThinking = true

@@ -110,3 +110,48 @@ func TestResolveModelInfoUnknownModelKeepsMissingCapability(t *testing.T) {
 		t.Fatal("unknown configured model must use its exact bound capability")
 	}
 }
+
+func TestResolveModelInfoOpenRouterVariantsInheritCatalog(t *testing.T) {
+	wantLevels := []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+	for _, id := range []string{
+		"meta/muse-ember-1.1:free",
+		"meta/muse-ember-1.1.free",
+		"meta/muse-ember-1.1",
+		"muse-ember-1.1",
+		"meta/muse-ember-1.1:free(high)",
+	} {
+		info := ResolveModelInfo(id, "openai-compatibility", nil)
+		if info == nil || info.Thinking == nil {
+			t.Fatalf("%q: ResolveModelInfo() = %+v, want inherited thinking support", id, info)
+		}
+		if got := info.Thinking.Levels; len(got) != len(wantLevels) {
+			t.Fatalf("%q: levels = %v, want %v", id, got, wantLevels)
+		} else {
+			for i, want := range wantLevels {
+				if got[i] != want {
+					t.Fatalf("%q: levels = %v, want %v", id, got, wantLevels)
+				}
+			}
+		}
+		if info.ID != id {
+			t.Fatalf("%q: model ID = %q, want configured upstream name", id, info.ID)
+		}
+		if info.ContextLength != 1048576 || info.MaxCompletionTokens != 524288 {
+			t.Fatalf("%q: context/output = %d/%d, want 1048576/524288", id, info.ContextLength, info.MaxCompletionTokens)
+		}
+	}
+	// Other OpenRouter variants inherit their own catalog levels.
+	spark := ResolveModelInfo("meta/muse-spark-1.1:free", "openai-compatibility", nil)
+	if spark == nil || spark.Thinking == nil || len(spark.Thinking.Levels) != 4 || spark.Thinking.Levels[3] != "xhigh" {
+		t.Fatalf("muse-spark-1.1:free = %+v, want [low medium high xhigh]", spark)
+	}
+	// Unknown models still resolve to no capability here; the compat default
+	// is applied by the caller.
+	unknown := ResolveModelInfo("meta/unknown-model-9:free", "openai-compatibility", nil)
+	if unknown == nil || unknown.Thinking != nil {
+		t.Fatalf("unknown variant = %+v, want nil thinking", unknown)
+	}
+	if unknown.ContextLength != 0 {
+		t.Fatalf("unknown variant context = %d, want 0", unknown.ContextLength)
+	}
+}
