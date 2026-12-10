@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -343,14 +344,19 @@ func (h *Host) InterceptResponseExcept(ctx context.Context, req pluginapi.Respon
 		nextReq := req
 		nextReq.RequestHeaders = cloneHeader(req.RequestHeaders)
 		nextReq.ResponseHeaders = cloneHeader(current.Headers)
-		nextReq.OriginalRequest = bytes.Clone(req.OriginalRequest)
-		nextReq.RequestBody = bytes.Clone(req.RequestBody)
-		nextReq.Body = bytes.Clone(current.Body)
+		if responseInterceptorOmitsRequestBodies(record) {
+			nextReq.OriginalRequest = nil
+			nextReq.RequestBody = nil
+		} else {
+			nextReq.OriginalRequest = responseInterceptorInputBytes(interceptor, req.OriginalRequest)
+			nextReq.RequestBody = responseInterceptorInputBytes(interceptor, req.RequestBody)
+		}
+		nextReq.Body = responseInterceptorInputBytes(interceptor, current.Body)
 		nextReq.Metadata = cloneInterceptorMetadata(req.Metadata)
 		if resp, ok := h.callResponseInterceptor(ctx, record, interceptor, nextReq); ok {
 			current.Headers = mergeHeaders(current.Headers, resp.Headers, resp.ClearHeaders)
 			if len(resp.Body) > 0 {
-				current.Body = bytes.Clone(resp.Body)
+				current.Body = responseInterceptorOutputBytes(interceptor, resp.Body)
 			}
 		}
 	}
@@ -372,19 +378,30 @@ func (h *Host) InterceptStreamChunkExcept(ctx context.Context, req pluginapi.Str
 		if h.isPluginFused(record.id) || interceptor == nil || current.DropChunk || record.id == skipPluginID {
 			continue
 		}
+		// Legacy (< v3) stream interceptors require OriginalRequest/RequestBody on payload
+		// chunks. If this stream started without snapshotting request bodies (all initial
+		// interceptors omitted them), defer late-reloaded legacy plugins to the next stream
+		// rather than invoking them with missing bodies.
+		if req.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex &&
+			!streamChunkOmitsRequestBodies(record.plugin.SchemaVersion) &&
+			handlers.StreamChunkPayloadRequestBodiesUnavailable(ctx) {
+			continue
+		}
 		nextReq := req
 		nextReq.RequestHeaders = cloneHeader(req.RequestHeaders)
 		nextReq.ResponseHeaders = cloneHeader(current.Headers)
-		// Schema v3+ omits request bodies on payload chunks to avoid re-sending multi-MB
-		// prompts across cgo/JSON for every frame. Legacy plugins still receive them.
-		if req.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex && streamChunkOmitsRequestBodies(record.plugin.SchemaVersion) {
+		// Schema v3+ omits request bodies on payload chunks; schema v13+ plugins may also
+		// opt out on StreamChunkHeaderInitIndex via stream_chunk_omit_request_bodies_on_header_init.
+		omitRequestBodies := (req.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex && streamChunkOmitsRequestBodies(record.plugin.SchemaVersion)) ||
+			(req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex && streamChunkHeaderInitOmitsRequestBodies(record))
+		if omitRequestBodies {
 			nextReq.OriginalRequest = nil
 			nextReq.RequestBody = nil
 		} else {
-			nextReq.OriginalRequest = bytes.Clone(req.OriginalRequest)
-			nextReq.RequestBody = bytes.Clone(req.RequestBody)
+			nextReq.OriginalRequest = streamChunkInterceptorInputBytes(interceptor, req.OriginalRequest)
+			nextReq.RequestBody = streamChunkInterceptorInputBytes(interceptor, req.RequestBody)
 		}
-		nextReq.Body = bytes.Clone(current.Body)
+		nextReq.Body = streamChunkInterceptorInputBytes(interceptor, current.Body)
 		// Schema v5+ omits HistoryChunks on payload chunks to avoid cloning and re-encoding
 		// recent chunk windows across cgo/JSON for every frame. Legacy plugins still receive them.
 		if req.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex && streamChunkOmitsHistory(record.plugin.SchemaVersion) {
@@ -396,7 +413,7 @@ func (h *Host) InterceptStreamChunkExcept(ctx context.Context, req pluginapi.Str
 		if resp, ok := h.callStreamChunkInterceptor(ctx, record, interceptor, nextReq); ok {
 			current.Headers = mergeHeaders(current.Headers, resp.Headers, resp.ClearHeaders)
 			if len(resp.Body) > 0 {
-				current.Body = bytes.Clone(resp.Body)
+				current.Body = streamChunkInterceptorOutputBytes(interceptor, resp.Body)
 			}
 			if resp.DropChunk {
 				current.DropChunk = true
@@ -406,12 +423,98 @@ func (h *Host) InterceptStreamChunkExcept(ctx context.Context, req pluginapi.Str
 	return current
 }
 
-func (h *Host) HasStreamInterceptors() bool {
+// IsolatesInterceptorRequestBodies reports that Host never mutates caller-owned
+// OriginalRequest/RequestBody slices and resolves per-plugin omission, skipping,
+// and in-process clone isolation atomically against a single active plugin snapshot
+// inside InterceptResponseExcept and InterceptStreamChunkExcept.
+func (h *Host) IsolatesInterceptorRequestBodies() bool {
+	return h != nil
+}
+
+func (h *Host) HasResponseInterceptors() bool {
+	return h.HasResponseInterceptorsExcept("")
+}
+
+// HasResponseInterceptorsExcept reports whether any active, non-fused response
+// interceptor other than skipPluginID is registered.
+func (h *Host) HasResponseInterceptorsExcept(skipPluginID string) bool {
 	if h == nil {
 		return false
 	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
 	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) {
+		if h.isPluginFused(record.id) || record.id == skipPluginID {
+			continue
+		}
+		if record.plugin.Capabilities.ResponseInterceptor != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ResponseInterceptorIncludesRequestBody reports whether any active response
+// interceptor requires OriginalRequest/RequestBody (did not opt out on schema v13+).
+func (h *Host) ResponseInterceptorIncludesRequestBody() bool {
+	return h.ResponseInterceptorIncludesRequestBodyExcept("")
+}
+
+// ResponseInterceptorIncludesRequestBodyExcept reports whether any active response
+// interceptor other than skipPluginID requires OriginalRequest/RequestBody.
+func (h *Host) ResponseInterceptorIncludesRequestBodyExcept(skipPluginID string) bool {
+	if h == nil {
+		return false
+	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	for _, record := range h.activeRecords() {
+		if h.isPluginFused(record.id) || record.id == skipPluginID || record.plugin.Capabilities.ResponseInterceptor == nil {
+			continue
+		}
+		if !responseInterceptorOmitsRequestBodies(record) {
+			return true
+		}
+	}
+	return false
+}
+
+// StreamChunkHeaderInitIncludesRequestBody reports whether any active stream chunk
+// interceptor requires OriginalRequest/RequestBody on StreamChunkHeaderInitIndex
+// (did not opt out via stream_chunk_omit_request_bodies_on_header_init on schema v13+).
+func (h *Host) StreamChunkHeaderInitIncludesRequestBody() bool {
+	return h.StreamChunkHeaderInitIncludesRequestBodyExcept("")
+}
+
+// StreamChunkHeaderInitIncludesRequestBodyExcept reports whether any active stream
+// chunk interceptor other than skipPluginID requires request bodies on header-init.
+func (h *Host) StreamChunkHeaderInitIncludesRequestBodyExcept(skipPluginID string) bool {
+	if h == nil {
+		return false
+	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	for _, record := range h.activeRecords() {
+		if h.isPluginFused(record.id) || record.id == skipPluginID || record.plugin.Capabilities.StreamChunkInterceptor == nil {
+			continue
+		}
+		if !streamChunkHeaderInitOmitsRequestBodies(record) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) HasStreamInterceptors() bool {
+	return h.HasStreamInterceptorsExcept("")
+}
+
+// HasStreamInterceptorsExcept reports whether any active, non-fused stream chunk
+// interceptor other than skipPluginID is registered.
+func (h *Host) HasStreamInterceptorsExcept(skipPluginID string) bool {
+	if h == nil {
+		return false
+	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	for _, record := range h.activeRecords() {
+		if h.isPluginFused(record.id) || record.id == skipPluginID {
 			continue
 		}
 		if record.plugin.Capabilities.StreamChunkInterceptor != nil {
@@ -425,11 +528,18 @@ func (h *Host) HasStreamInterceptors() bool {
 // interceptor still requires OriginalRequest/RequestBody on payload chunks
 // (schema_version < SchemaVersionStreamChunkOmitRequestBody).
 func (h *Host) StreamChunkPayloadIncludesRequestBody() bool {
+	return h.StreamChunkPayloadIncludesRequestBodyExcept("")
+}
+
+// StreamChunkPayloadIncludesRequestBodyExcept reports whether any active stream
+// chunk interceptor other than skipPluginID requires request bodies on payload chunks.
+func (h *Host) StreamChunkPayloadIncludesRequestBodyExcept(skipPluginID string) bool {
 	if h == nil {
 		return false
 	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
 	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) || record.plugin.Capabilities.StreamChunkInterceptor == nil {
+		if h.isPluginFused(record.id) || record.id == skipPluginID || record.plugin.Capabilities.StreamChunkInterceptor == nil {
 			continue
 		}
 		if !streamChunkOmitsRequestBodies(record.plugin.SchemaVersion) {
@@ -437,6 +547,28 @@ func (h *Host) StreamChunkPayloadIncludesRequestBody() bool {
 		}
 	}
 	return false
+}
+
+func responseInterceptorOmitsRequestBodies(record capabilityRecord) bool {
+	if record.plugin.SchemaVersion < pluginabi.SchemaVersionResponseInterceptorOmitRequestBodies {
+		return false
+	}
+	caps := record.plugin.Capabilities
+	if caps.ResponseInterceptor == nil {
+		return false
+	}
+	return responseInterceptorWantsOmitRequestBodies(caps)
+}
+
+func streamChunkHeaderInitOmitsRequestBodies(record capabilityRecord) bool {
+	if record.plugin.SchemaVersion < pluginabi.SchemaVersionStreamChunkHeaderInitOmitRequestBodies {
+		return false
+	}
+	caps := record.plugin.Capabilities
+	if caps.StreamChunkInterceptor == nil {
+		return false
+	}
+	return streamChunkInterceptorWantsOmitRequestBodiesOnHeaderInit(caps)
 }
 
 func streamChunkOmitsRequestBodies(schemaVersion uint32) bool {
@@ -557,6 +689,34 @@ func requestInterceptorInputBody(interceptor pluginapi.RequestInterceptor, body 
 }
 
 func requestInterceptorOutputBody(interceptor pluginapi.RequestInterceptor, body []byte) []byte {
+	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
+		return body
+	}
+	return bytes.Clone(body)
+}
+
+func responseInterceptorInputBytes(interceptor pluginapi.ResponseInterceptor, body []byte) []byte {
+	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
+		return body
+	}
+	return bytes.Clone(body)
+}
+
+func responseInterceptorOutputBytes(interceptor pluginapi.ResponseInterceptor, body []byte) []byte {
+	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
+		return body
+	}
+	return bytes.Clone(body)
+}
+
+func streamChunkInterceptorInputBytes(interceptor pluginapi.StreamChunkInterceptor, body []byte) []byte {
+	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
+		return body
+	}
+	return bytes.Clone(body)
+}
+
+func streamChunkInterceptorOutputBytes(interceptor pluginapi.StreamChunkInterceptor, body []byte) []byte {
 	if _, isRPC := interceptor.(*rpcPluginAdapter); isRPC {
 		return body
 	}
