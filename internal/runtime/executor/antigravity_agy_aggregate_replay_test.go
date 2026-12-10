@@ -63,8 +63,13 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 			if (len(kept) == 1) != tt.allow || strings.Contains(string(out), sig) != tt.allow {
 				t.Fatalf("restored=%t, want %t", len(kept) == 1, tt.allow)
 			}
-			if ojson.GetBytes(out, callPath).Raw != doc.Get(callPath).Raw || ojson.GetBytes(out, resultPath).Raw != doc.Get(resultPath).Raw {
-				t.Fatal("opaque replay rewrote a caller call or result")
+			want := ojson.NewDoc(doc.Bytes())
+			if tt.allow {
+				_ = want.Set(callPath+".id", id)
+				_ = want.Set(resultPath+".id", id)
+			}
+			if ojson.GetBytes(out, callPath).Raw != want.Get(callPath).Raw || ojson.GetBytes(out, resultPath).Raw != want.Get(resultPath).Raw {
+				t.Fatal("opaque replay changed the call/result beyond authorized native-ID correlation")
 			}
 		})
 	}

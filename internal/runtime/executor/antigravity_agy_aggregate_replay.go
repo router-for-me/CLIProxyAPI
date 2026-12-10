@@ -16,8 +16,8 @@ const antigravityAGYAggregateCall = internalcache.AntigravityAGYAggregateCallIte
 
 type antigravityAGYAggregateReplayKey struct{}
 
-// applyAntigravityAGYAggregateReplay only restores the opaque marker. The
-// original item stays raw, and normal request construction wraps the verified
+// applyAntigravityAGYAggregateReplay restores the opaque marker and its native
+// call/result correlation. The original item stays raw, and normal request construction wraps the verified
 // caller call before sending it. Do not use permissive replay fallbacks for
 // these entries: missing, changed and ambiguous pairs are not replayable.
 func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, envelope []byte, items [][]byte) ([]byte, [][]byte) {
@@ -92,15 +92,21 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, env
 		}
 		path := fmt.Sprintf("request.contents.%d.parts.%d", loc.contentIndex, loc.partIndex)
 		part := out.Get(path)
-		if existing := antigravityNativePartThoughtSignature(part); antigravityHasNativeThoughtSignature(existing) {
-			if existing == sig {
-				retained = append(retained, raw)
-			}
+		if existing := antigravityNativePartThoughtSignature(part); antigravityHasNativeThoughtSignature(existing) && existing != sig {
 			continue
 		}
-		if out.Set(path+".thoughtSignature", sig) == nil {
-			retained = append(retained, raw)
+		// The existing caller ID is a local provenance ID. If it survives
+		// replay, the upstream guard correctly degrades it and removes the
+		// signature. Restore the verified raw ID on both sides atomically;
+		// leave the caller-visible call and the supplied result bytes alone.
+		staged := ojson.NewDoc(out.Bytes())
+		responsePath := fmt.Sprintf("request.contents.%d.parts.%d.functionResponse.id", resultKey.contentIndex, resultKey.partIndex)
+		if staged.Set(path+".thoughtSignature", sig) != nil ||
+			(key != id && (staged.Set(path+".functionCall.id", id) != nil || staged.Set(responsePath, id) != nil)) {
+			continue
 		}
+		out = staged
+		retained = append(retained, raw)
 	}
 	if out == nil {
 		return envelope, nil
