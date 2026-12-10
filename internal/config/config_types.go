@@ -249,6 +249,19 @@ type SensitivePatternRule struct {
 	Replacement string `yaml:"replacement" json:"replacement"`
 }
 
+// GoogleUltraConfig configures provider-wide Google AI Ultra OAuth credentials and client attribution.
+// Google AI Ultra login and inference remain disabled until client-id, client-secret, and client-version are all set.
+type GoogleUltraConfig struct {
+	// ClientID is the Google OAuth client ID configured by the user for Google AI Ultra sign-in.
+	ClientID string `yaml:"client-id,omitempty" json:"client-id,omitempty"`
+
+	// ClientSecret is the Google OAuth client secret configured by the user for Google AI Ultra sign-in.
+	ClientSecret string `yaml:"client-secret,omitempty" json:"client-secret,omitempty"`
+
+	// ClientVersion is the client attribution version sent in x-goog-api-client and User-Agent headers.
+	ClientVersion string `yaml:"client-version,omitempty" json:"client-version,omitempty"`
+}
+
 // DevinConfig configures provider-wide Devin request behavior.
 type DevinConfig struct {
 	// ModelLevelCooling scopes Devin daily/weekly usage quota cooldowns to the requested model

@@ -1212,17 +1212,20 @@ func (s *requestAuthIDSet) addDispatched(provider string, scrubbing bool, authID
 	s.mu.Unlock()
 }
 
-func (s *requestAuthIDSet) hasDispatchedOtherLocked(authID string) (hasOther bool, incompatible bool) {
+func (s *requestAuthIDSet) hasDispatchedOtherLocked(authID string) (hasOther bool, hasAntigravity bool, incompatible bool) {
 	authID = strings.TrimSpace(authID)
 	for id, info := range s.dispatched {
 		if id != "" && id != authID {
 			hasOther = true
+			if info.provider == "antigravity" {
+				hasAntigravity = true
+			}
 			if info.provider != "antigravity" || !info.scrubbing {
 				incompatible = true
 			}
 		}
 	}
-	return hasOther, incompatible
+	return hasOther, hasAntigravity, incompatible
 }
 
 func (s *requestAuthIDSet) hasDispatchedOtherThan(authID string) bool {
@@ -1231,7 +1234,7 @@ func (s *requestAuthIDSet) hasDispatchedOtherThan(authID string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	hasOther, _ := s.hasDispatchedOtherLocked(authID)
+	hasOther, _, _ := s.hasDispatchedOtherLocked(authID)
 	return hasOther
 }
 
@@ -1464,11 +1467,12 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 	attempts.mu.Lock()
 	defer attempts.mu.Unlock()
 	var hasPriorOther bool
+	var priorDispatchedAntigravity bool
 	var priorDispatchedIncompatible bool
 	if attempts.credential != nil {
 		hasPriorOther = attempts.provider != provider || attempts.credential.ID != auth.ID
 	} else if attempts.signedRequestMaterial {
-		hasPriorOther, priorDispatchedIncompatible = attempts.hasDispatchedOtherLocked(auth.ID)
+		hasPriorOther, priorDispatchedAntigravity, priorDispatchedIncompatible = attempts.hasDispatchedOtherLocked(auth.ID)
 	}
 	authID := strings.TrimSpace(auth.ID)
 	targetScrubbing := executorSupportsAntigravitySignatureScrubbing(executor)
@@ -1480,7 +1484,7 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 			targetScrubbing = true
 		}
 	}
-	if hasPriorOther && (provider == "antigravity" || attempts.provider == "antigravity" || attempts.signedRequestMaterial) {
+	if hasPriorOther && (provider == "antigravity" || attempts.provider == "antigravity" || priorDispatchedAntigravity) {
 		if !attempts.allowOrdinaryFailover {
 			return antigravityCredentialReplayError()
 		}
@@ -1694,7 +1698,7 @@ func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexe
 		return sdktranslator.FormatCodex
 	case "antigravity":
 		return sdktranslator.FormatAntigravity
-	case "devin":
+	case "devin", "google-ultra":
 		return sdktranslator.FormatInteractions
 	default:
 		return sdktranslator.FormatOpenAI
@@ -2881,7 +2885,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			priorAttempted := requestAttemptedAuthsFromContext(ctx)
 			crossAccountFailover = selection.crossAccount ||
 				isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, priorAttempted, auth.ID) ||
-				(priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
+				(canonicalSchedulingProvider(selection.Provider) == "antigravity" && priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
 			var scrubExec ProviderExecutor
 			if strings.TrimSpace(selection.ExecutorPlugin) == "" {
 				scrubExec = selection.Executor
