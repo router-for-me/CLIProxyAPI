@@ -2163,6 +2163,12 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 }
 
 func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
+	return acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, antigravity.AICodeScope, userAgents...)
+}
+
+// acquireAntigravityAICodeAccessTokenForScope mints the downscoped token an
+// AICode route accepts (see antigravity.AICodeTokenScope).
+func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, refreshToken, proxyURL, tokenScope string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
 	now := antigravityNowFunc()
 	if isAntigravityAICodeScopeCooldown(credKey, now) {
 		return "", sdkauth.AntigravityProbeStatusScopeInsufficient, fmt.Errorf("aicode scope cooldown active")
@@ -2203,7 +2209,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		form.Set("refresh_token", refreshToken)
 		form.Set("client_id", antigravity.ClientID)
 		form.Set("client_secret", antigravity.ClientSecret)
-		form.Set("scope", antigravity.AICodeScope)
+		form.Set("scope", tokenScope)
 
 		// Detach caller cancellation so one caller timing out or canceling does not
 		// abort other singleflight waiters sharing this credential acquisition.
@@ -2258,7 +2264,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			}
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("aicode token exchange in-band error: %s", rpcErr.Summary())
 		}
-		accessToken, expiresIn, errGrant := antigravity.ParseAICodeTokenGrant(bodyBytes)
+		accessToken, expiresIn, errGrant := antigravity.ParseAICodeTokenGrantForScope(bodyBytes, tokenScope)
 		if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
 			markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, errGrant
@@ -2331,7 +2337,10 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
 		tokenUA = userAgent
 	}
-	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
+	// Business AICode rejects the AICode-only token the consumer hosts require.
+	tokenScope := antigravity.AICodeTokenScope(helps.IsAntigravityBusinessAICodeHost(baseURL))
+	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, tokenScope, tokenUA)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {
 		case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2346,17 +2355,18 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 	}
 
-	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
 	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
 
 	probeReq := sdkauth.AICodeProbeRequest{
-		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth),
-		BaseURL:      baseURL,
-		ProxyURL:     proxyURL,
-		AccessToken:  aicodeToken,
-		QuotaProject: quotaProject,
-		UserAgent:    userAgent,
-		AuthMode:     helps.AntigravityAuthMode(auth),
+		HTTPClient:      s.antigravitySharedProbeClient(ctx, cfg, auth),
+		BaseURL:         baseURL,
+		ProxyURL:        proxyURL,
+		AccessToken:     aicodeToken,
+		QuotaProject:    quotaProject,
+		UserAgent:       userAgent,
+		AuthMode:        helps.AntigravityAuthMode(auth),
+		UserTier:        helps.AntigravityAICodeUserTier(auth),
+		LicenseLocation: coreauth.AntigravityLicenseLocation(auth),
 	}
 	classifyConfigFailure := func(stage string, cfgStatus sdkauth.AntigravityProbeStatus, errCfg error, flags map[string]bool) antigravityAICodeProbeOutcome {
 		switch cfgStatus {
@@ -2396,7 +2406,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 		retried401 = true
 		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
-		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, tokenScope, tokenUA)
 		if errFresh != nil || freshStatus != sdkauth.AntigravityProbeStatusSuccess || freshToken == "" {
 			switch freshStatus {
 			case sdkauth.AntigravityProbeStatusScopeInsufficient:

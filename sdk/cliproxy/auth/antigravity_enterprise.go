@@ -32,6 +32,26 @@ func IsAntigravityEnterpriseAuth(auth *Auth) bool {
 	return strings.EqualFold(AntigravityAuthMode(auth), antigravity.AuthModeBusinessLicensedEnterprise)
 }
 
+// AntigravityLicenseLocation returns the location of the credential's enterprise
+// licence from attributes first, then metadata, defaulting to the global
+// location. Business AICode binds it in the request path.
+func AntigravityLicenseLocation(auth *Auth) string {
+	if auth == nil {
+		return antigravity.DefaultBusinessLicenseLocation
+	}
+	for _, key := range []string{"license_location", "licenseLocation"} {
+		if location := strings.TrimSpace(auth.Attributes[key]); location != "" {
+			return antigravity.NormalizeBusinessLicenseLocation(location)
+		}
+	}
+	for _, key := range []string{"license_location", "licenseLocation"} {
+		if location, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(location) != "" {
+			return antigravity.NormalizeBusinessLicenseLocation(location)
+		}
+	}
+	return antigravity.DefaultBusinessLicenseLocation
+}
+
 // AntigravityUsesEnterpriseAICodeRoute reports whether an enterprise credential
 // is routed to Business AICode by default. A login-created enterprise credential
 // carries only auth_mode and a project, so without this it would follow the

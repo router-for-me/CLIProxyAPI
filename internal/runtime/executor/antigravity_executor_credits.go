@@ -2120,12 +2120,14 @@ func (e *AntigravityExecutor) fetchAntigravityAICodeQuotaStatus(
 	tracedClient := helps.WithAntigravityHTTPClientTrace(quotaClient, auth, "credits_query")
 
 	quotaResp, status, errFetch := sdkAuth.FetchAICodeQuotaStatus(probeCtx, sdkAuth.AICodeProbeRequest{
-		BaseURL:      aicodeBaseURL,
-		AccessToken:  aicodeToken,
-		QuotaProject: quotaProject,
-		UserAgent:    resolveLoadCodeAssistUserAgent(auth, e.cfg),
-		AuthMode:     helps.AntigravityAuthMode(auth),
-		HTTPClient:   tracedClient,
+		BaseURL:         aicodeBaseURL,
+		AccessToken:     aicodeToken,
+		QuotaProject:    quotaProject,
+		UserAgent:       resolveLoadCodeAssistUserAgent(auth, e.cfg),
+		AuthMode:        helps.AntigravityAuthMode(auth),
+		UserTier:        userTier,
+		LicenseLocation: cliproxyauth.AntigravityLicenseLocation(auth),
+		HTTPClient:      tracedClient,
 	})
 	return quotaResp, userTier, aicodeToken, status, errFetch
 }

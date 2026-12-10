@@ -1228,9 +1228,9 @@ func TestAntigravityAICodeBusinessParentFinalizeBarrierAndFallbackIsolation(t *t
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`)),
 				}, nil
-			case "https://businessaicode.googleapis.com/v1alpha:generateContent":
+			case "https://businessaicode.googleapis.com/v1beta/projects/biz-proj-42/locations/global:generateContent":
 				mu.Lock()
 				seenBizBody = append([]byte(nil), body...)
 				seenQuotaHdr = req.Header.Get("X-Goog-User-Project")
@@ -1626,7 +1626,7 @@ func TestAntigravityAICodeCreditsRefreshViaQuotaStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("businessaicode fetchQuotaStatus sends ?parent= and parses overageInfo", func(t *testing.T) {
+	t.Run("businessaicode fetchQuotaStatus binds the project and location in the path and parses overageInfo", func(t *testing.T) {
 		resetAntigravityAICodeCaches()
 		t.Cleanup(resetAntigravityAICodeCaches)
 		t.Setenv("USE_AICODE", "")
@@ -1639,9 +1639,9 @@ func TestAntigravityAICodeCreditsRefreshViaQuotaStatus(t *testing.T) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"access_token":"biz-quota-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"biz-quota-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`)),
 				}, nil
-			case "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus?parent=projects%2Fbiz-q-1":
+			case "https://businessaicode.googleapis.com/v1beta/projects/biz-q-1/locations/europe:fetchQuotaStatus?entitlement.userTier=enterprise-tier":
 				if got := req.Header.Get("X-Goog-User-Project"); got != "biz-q-1" {
 					t.Fatalf("X-Goog-User-Project = %q, want biz-q-1", got)
 				}
@@ -1663,9 +1663,11 @@ func TestAntigravityAICodeCreditsRefreshViaQuotaStatus(t *testing.T) {
 		exec := NewAntigravityExecutor(cfg)
 		auth := makeCreditsAuth("quota-biz")
 		auth.Attributes = map[string]string{
-			"base_url":      "https://businessaicode.googleapis.com",
-			"auth_mode":     "business_licensed_enterprise",
-			"quota_project": "projects/biz-q-1",
+			"base_url":         "https://businessaicode.googleapis.com",
+			"auth_mode":        "business_licensed_enterprise",
+			"quota_project":    "projects/biz-q-1",
+			"paid_tier":        "enterprise-tier",
+			"license_location": "europe",
 		}
 		t.Cleanup(func() { cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{}) })
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
@@ -8215,7 +8217,7 @@ func TestAntigravityAICodeIgnoresInboundUserProjectHeader(t *testing.T) {
 				"auth_mode": "business_licensed_enterprise",
 			},
 			metadata:        map[string]any{"project_id": "acct-b-biz"},
-			expectedURL:     "https://businessaicode.googleapis.com/v1alpha:generateContent",
+			expectedURL:     "https://businessaicode.googleapis.com/v1beta/projects/acct-b-biz/locations/global:generateContent",
 			wantHeader:      "acct-b-biz",
 			wantParent:      "projects/acct-b-biz",
 			wantParentExist: true,
@@ -8227,7 +8229,7 @@ func TestAntigravityAICodeIgnoresInboundUserProjectHeader(t *testing.T) {
 				"auth_mode": "business_agent_platform_paygo",
 			},
 			metadata:        map[string]any{"project_id": "acct-b-paygo"},
-			expectedURL:     "https://businessaicode.googleapis.com/v1alpha:generateContent",
+			expectedURL:     "https://businessaicode.googleapis.com/v1beta/projects/acct-b-paygo/locations/global:generateContent",
 			wantHeader:      "",
 			wantParent:      "projects/acct-b-paygo",
 			wantParentExist: true,
@@ -8245,7 +8247,7 @@ func TestAntigravityAICodeIgnoresInboundUserProjectHeader(t *testing.T) {
 				"auth_mode": "business_licensed_enterprise",
 			},
 			metadata:        map[string]any{},
-			expectedURL:     "https://businessaicode.googleapis.com/v1alpha:generateContent",
+			expectedURL:     "https://businessaicode.googleapis.com/v1beta:generateContent",
 			wantHeader:      "",
 			wantParentExist: false,
 		},
@@ -8278,7 +8280,7 @@ func TestAntigravityAICodeIgnoresInboundUserProjectHeader(t *testing.T) {
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     http.Header{"Content-Type": []string{"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"access_token":"downscoped-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+						Body:       io.NopCloser(strings.NewReader(aicodeTokenGrantEcho(body, "downscoped-aicode-tok"))),
 					}, nil
 				case tc.expectedURL:
 					mu.Lock()

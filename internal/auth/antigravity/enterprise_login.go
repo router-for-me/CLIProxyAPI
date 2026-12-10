@@ -19,8 +19,6 @@ const (
 	// AuthModeBusinessLicensedEnterprise is the auth_mode of a Google enterprise
 	// subscription whose licence is bound to a customer Google Cloud project.
 	AuthModeBusinessLicensedEnterprise = "business_licensed_enterprise"
-	// AICodeFetchLicensesPath is the AICode path that lists the account licences.
-	AICodeFetchLicensesPath = "/v1alpha:fetchLicenses"
 )
 
 // NormalizeLoginAuthMode validates the auth_mode requested for a login.
@@ -37,26 +35,32 @@ func NormalizeLoginAuthMode(raw string) (string, bool) {
 // FetchEnterpriseLoginProject verifies that the account holds an enterprise
 // licence usable with projectID. Enterprise accounts are not onboarded through
 // loadCodeAssist: the project is supplied by the administrator and the licence
-// is read from Business AICode with a downscoped token.
+// is read from Business AICode with the downscoped token that host accepts.
 func (o *AntigravityAuth) FetchEnterpriseLoginProject(ctx context.Context, refreshToken, projectID string) (LoginProject, error) {
 	projectID = NormalizeQuotaProjectID(projectID)
 	if !ValidLoginProjectID(projectID) {
 		return LoginProject{}, fmt.Errorf("antigravity: invalid enterprise project ID")
 	}
-	aicodeToken, errToken := o.ExchangeAICodeAccessToken(ctx, refreshToken)
+	businessToken, errToken := o.exchangeBusinessAICodeAccessToken(ctx, refreshToken)
 	if errToken != nil {
 		return LoginProject{}, errToken
 	}
-	tier, errLicense := o.fetchEnterpriseLicenseTier(ctx, aicodeToken, projectID)
+	tier, location, errLicense := o.fetchEnterpriseLicense(ctx, businessToken, projectID)
 	if errLicense != nil {
 		return LoginProject{}, errLicense
 	}
-	return LoginProject{ID: projectID, PaidTier: tier, AuthMode: AuthModeBusinessLicensedEnterprise, AICodeScopeVerified: true}, nil
+	return LoginProject{
+		ID:                  projectID,
+		PaidTier:            tier,
+		AuthMode:            AuthModeBusinessLicensedEnterprise,
+		AICodeGrantVerified: true,
+		LicenseLocation:     location,
+	}, nil
 }
 
-// ExchangeAICodeAccessToken exchanges a refresh token for an access token that
-// carries only the AICode scope, the only token AICode hosts accept.
-func (o *AntigravityAuth) ExchangeAICodeAccessToken(ctx context.Context, refreshToken string) (string, error) {
+// exchangeBusinessAICodeAccessToken exchanges a refresh token for an access
+// token limited to BusinessAICodeScope, the scope Business AICode requires.
+func (o *AntigravityAuth) exchangeBusinessAICodeAccessToken(ctx context.Context, refreshToken string) (string, error) {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return "", fmt.Errorf("antigravity aicode token exchange: missing refresh token")
@@ -66,7 +70,7 @@ func (o *AntigravityAuth) ExchangeAICodeAccessToken(ctx context.Context, refresh
 	form.Set("refresh_token", refreshToken)
 	form.Set("client_id", ClientID)
 	form.Set("client_secret", ClientSecret)
-	form.Set("scope", AICodeScope)
+	form.Set("scope", BusinessAICodeScope)
 
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, TokenEndpoint, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -103,20 +107,20 @@ func (o *AntigravityAuth) ExchangeAICodeAccessToken(ctx context.Context, refresh
 	if errRead != nil {
 		return "", fmt.Errorf("antigravity aicode token exchange: read response: %w", errRead)
 	}
-	token, _, errGrant := ParseAICodeTokenGrant(body)
+	token, _, errGrant := ParseAICodeTokenGrantForScope(body, BusinessAICodeScope)
 	if errGrant != nil {
 		return "", fmt.Errorf("antigravity aicode token exchange: %w", errGrant)
 	}
 	return token, nil
 }
 
-func (o *AntigravityAuth) fetchEnterpriseLicenseTier(ctx context.Context, aicodeToken, projectID string) (string, error) {
-	endpointURL := BusinessAICodeAPIEndpoint + AICodeFetchLicensesPath
+func (o *AntigravityAuth) fetchEnterpriseLicense(ctx context.Context, businessToken, projectID string) (tier, location string, err error) {
+	endpointURL := BusinessAICodeAPIEndpoint + BusinessAICodeFetchLicensesPath
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, endpointURL, nil)
 	if errReq != nil {
-		return "", fmt.Errorf("antigravity enterprise licence: create request: %w", errReq)
+		return "", "", fmt.Errorf("antigravity enterprise licence: create request: %w", errReq)
 	}
-	req.Header.Set("Authorization", "Bearer "+aicodeToken)
+	req.Header.Set("Authorization", "Bearer "+businessToken)
 	req.Header.Set("User-Agent", o.shortUserAgent())
 	if !ShouldOmitAntigravityUserProjectHeader(AuthModeBusinessLicensedEnterprise, endpointURL) {
 		req.Header.Set("X-Goog-User-Project", projectID)
@@ -124,7 +128,7 @@ func (o *AntigravityAuth) fetchEnterpriseLicenseTier(ctx context.Context, aicode
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {
-		return "", fmt.Errorf("antigravity enterprise licence: execute request: %w", errDo)
+		return "", "", fmt.Errorf("antigravity enterprise licence: execute request: %w", errDo)
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -135,10 +139,10 @@ func (o *AntigravityAuth) fetchEnterpriseLicenseTier(ctx context.Context, aicode
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, maxAntigravityAuthErrorBodyBytes))
 		if errRead != nil {
-			return "", fmt.Errorf("antigravity enterprise licence: read response: %w", errRead)
+			return "", "", fmt.Errorf("antigravity enterprise licence: read response: %w", errRead)
 		}
 		detail := truncateUTF8Bytes(strings.TrimSpace(util.RedactCredentialSecrets(string(bodyBytes))), maxAntigravityAuthErrorMessageBytes)
-		return "", &HTTPStatusError{
+		return "", "", &HTTPStatusError{
 			StatusCodeValue: resp.StatusCode,
 			Message:         fmt.Sprintf("antigravity enterprise licence: request failed with status %d: %s", resp.StatusCode, detail),
 			RetryAfterValue: retryAfterFromHeaders(resp.Header),
@@ -148,46 +152,71 @@ func (o *AntigravityAuth) fetchEnterpriseLicenseTier(ctx context.Context, aicode
 
 	body, errRead := readBoundedResponseBody(resp.Body, maxAntigravityAuthResponseBytes)
 	if errRead != nil {
-		return "", fmt.Errorf("antigravity enterprise licence: read response: %w", errRead)
+		return "", "", fmt.Errorf("antigravity enterprise licence: read response: %w", errRead)
 	}
 	if rpcErr, hasErr := ParseGoogleInBandRPCError(body); hasErr {
-		return "", &HTTPStatusError{
+		return "", "", &HTTPStatusError{
 			StatusCodeValue: MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient),
 			Message:         fmt.Sprintf("antigravity enterprise licence: in-band RPC error (%s)", rpcErr.Summary()),
 			RetryAfterValue: retryAfterFromHeaders(resp.Header),
 			Body:            append([]byte(nil), body...),
 		}
 	}
-	tier := enterpriseLicenseTier(body)
+	tier, location = enterpriseLicense(body, projectID)
 	if tier == "" {
-		return "", fmt.Errorf("antigravity enterprise licence: no licence returned for the account")
+		return "", "", fmt.Errorf("antigravity enterprise licence: no licence returned for the account")
 	}
-	return tier, nil
+	return tier, location, nil
 }
 
-// enterpriseLicenseTier returns the first licence userTier, falling back to the
-// top-level userTier. A free tier is not an enterprise licence.
-func enterpriseLicenseTier(body []byte) string {
+// enterpriseLicense returns the userTier and location of the account licence.
+// A licence bound to projectID is preferred over the first usable licence, and
+// the top-level userTier is the last resort. A free tier is not an enterprise
+// licence.
+func enterpriseLicense(body []byte, projectID string) (tier, location string) {
 	if !ojson.ValidBytes(body) {
-		return ""
+		return "", ""
 	}
 	root := ojson.ParseBytes(body)
 	if !root.IsObject() {
-		return ""
+		return "", ""
 	}
-	candidates := make([]ojson.Result, 0, 4)
-	if licenses := root.Get("licenses"); licenses.IsArray() {
-		candidates = append(candidates, licenses.Array()...)
-	}
-	candidates = append(candidates, root)
-	for _, candidate := range candidates {
+	usableTier := func(candidate ojson.Result) string {
 		for _, field := range []string{"userTier", "user_tier"} {
-			tier := strings.TrimSpace(candidate.Get(field).String())
-			if tier == "" || strings.EqualFold(tier, "free-tier") || !loginMetadataIDPattern.MatchString(tier) {
+			value := strings.TrimSpace(candidate.Get(field).String())
+			if value == "" || strings.EqualFold(value, "free-tier") || !loginMetadataIDPattern.MatchString(value) {
 				continue
 			}
-			return tier
+			return value
 		}
+		return ""
 	}
-	return ""
+	var licenses []ojson.Result
+	if node := root.Get("licenses"); node.IsArray() {
+		licenses = node.Array()
+	}
+	matched := false
+	for _, license := range licenses {
+		licenseTier := usableTier(license)
+		if licenseTier == "" {
+			continue
+		}
+		licenseProject := license.Get("projectId").String()
+		if licenseProject == "" {
+			licenseProject = license.Get("project_id").String()
+		}
+		bound := NormalizeQuotaProjectID(licenseProject) == projectID
+		if tier != "" && (matched || !bound) {
+			continue
+		}
+		tier, matched = licenseTier, bound
+		location = NormalizeBusinessLicenseLocation(license.Get("location").String())
+	}
+	if tier == "" {
+		tier, location = usableTier(root), DefaultBusinessLicenseLocation
+	}
+	if tier == "" {
+		return "", ""
+	}
+	return tier, location
 }

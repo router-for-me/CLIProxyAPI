@@ -37,10 +37,11 @@ func TestFetchEnterpriseLoginProjectVerifiesLicenceOnBusinessAICode(t *testing.T
 		case TokenEndpoint:
 			body, _ := io.ReadAll(req.Body)
 			tokenForm, _ = url.ParseQuery(string(body))
-			return jsonResponse(`{"access_token":"aicode-only","expires_in":3600,"scope":"` + AICodeScope + `"}`), nil
-		case BusinessAICodeAPIEndpoint + AICodeFetchLicensesPath:
+			return jsonResponse(`{"access_token":"business-token","expires_in":3600,"scope":"` + BusinessAICodeScope + `"}`), nil
+		case "https://businessaicode.googleapis.com/v1beta:fetchLicenses":
 			licenceReq = req
-			return jsonResponse(`{"licenses":[{"userTier":"enterprise-tier","tierDisplayName":"Enterprise"}]}`), nil
+			// Shape returned by the live service for a licensed account.
+			return jsonResponse(`{"licenses":[{"userTier":"gcp-ge-plus-tier","tierDisplayName":"Gemini Enterprise Plus","projectId":"acme-gemini-prod","location":"europe","source":"GEMINI_ENTERPRISE_CLASSIC"}]}`), nil
 		}
 		t.Fatalf("unexpected request to %s", req.URL)
 		return nil, nil
@@ -50,18 +51,19 @@ func TestFetchEnterpriseLoginProjectVerifiesLicenceOnBusinessAICode(t *testing.T
 	if err != nil {
 		t.Fatalf("FetchEnterpriseLoginProject error = %v", err)
 	}
-	want := LoginProject{ID: "acme-gemini-prod", PaidTier: "enterprise-tier", AuthMode: AuthModeBusinessLicensedEnterprise, AICodeScopeVerified: true}
+	want := LoginProject{ID: "acme-gemini-prod", PaidTier: "gcp-ge-plus-tier", AuthMode: AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true, LicenseLocation: "europe"}
 	if project != want {
 		t.Fatalf("project = %+v, want %+v", project, want)
 	}
-	if tokenForm.Get("grant_type") != "refresh_token" || tokenForm.Get("refresh_token") != "refresh-1" || tokenForm.Get("scope") != AICodeScope {
-		t.Fatalf("token exchange form = %v, want a refresh grant limited to the AICode scope", tokenForm)
+	// Business AICode answers an AICode-only token with ACCESS_TOKEN_SCOPE_INSUFFICIENT.
+	if tokenForm.Get("grant_type") != "refresh_token" || tokenForm.Get("refresh_token") != "refresh-1" || tokenForm.Get("scope") != "https://www.googleapis.com/auth/cloud-platform" {
+		t.Fatalf("token exchange form = %v, want a refresh grant limited to the cloud-platform scope", tokenForm)
 	}
 	if licenceReq == nil {
 		t.Fatal("licence endpoint was not called")
 	}
-	if got := licenceReq.Header.Get("Authorization"); got != "Bearer aicode-only" {
-		t.Fatalf("licence Authorization = %q, want the AICode-scoped token", got)
+	if got := licenceReq.Header.Get("Authorization"); got != "Bearer business-token" {
+		t.Fatalf("licence Authorization = %q, want the Business AICode token", got)
 	}
 	if got := licenceReq.Header.Get("X-Goog-User-Project"); got != "acme-gemini-prod" {
 		t.Fatalf("licence X-Goog-User-Project = %q, want acme-gemini-prod", got)
@@ -88,7 +90,7 @@ func TestFetchEnterpriseLoginProjectFailsClosed(t *testing.T) {
 		licenceBody   string
 		wantStatus    int
 	}{
-		{name: "token without aicode scope", tokenBody: `{"access_token":"broad","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`},
+		{name: "token with an unusable scope", tokenBody: `{"access_token":"aicode-only","expires_in":3600,"scope":"` + AICodeScope + `"}`},
 		{name: "licence denied", licenceStatus: http.StatusForbidden, licenceBody: `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`, wantStatus: http.StatusForbidden},
 		{name: "in-band licence error", licenceStatus: http.StatusOK, licenceBody: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`, wantStatus: http.StatusForbidden},
 		{name: "no licence", licenceStatus: http.StatusOK, licenceBody: `{"licenses":[]}`},
@@ -101,7 +103,7 @@ func TestFetchEnterpriseLoginProjectFailsClosed(t *testing.T) {
 				if req.URL.String() == TokenEndpoint {
 					body := tc.tokenBody
 					if body == "" {
-						body = `{"access_token":"aicode-only","expires_in":3600,"scope":"` + AICodeScope + `"}`
+						body = `{"access_token":"business-token","expires_in":3600,"scope":"` + BusinessAICodeScope + `"}`
 					}
 					return jsonResponse(body), nil
 				}
@@ -122,9 +124,83 @@ func TestFetchEnterpriseLoginProjectFailsClosed(t *testing.T) {
 			if tc.wantStatus != 0 && (!errors.As(err, &statusErr) || statusErr.StatusCode() != tc.wantStatus) {
 				t.Fatalf("error = %v, want HTTPStatusError with status %d", err, tc.wantStatus)
 			}
-			if strings.Contains(err.Error(), "refresh-1") || strings.Contains(err.Error(), "aicode-only") {
+			if strings.Contains(err.Error(), "refresh-1") || strings.Contains(err.Error(), "aicode-only") || strings.Contains(err.Error(), "business-token") {
 				t.Fatalf("error leaks a token: %v", err)
 			}
 		})
+	}
+}
+
+func TestEnterpriseLicensePrefersTheRequestedProject(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantTier, wantLocation string
+	}{
+		{"licence bound to the project wins",
+			`{"licenses":[{"userTier":"other-tier","projectId":"other-project","location":"us"},{"userTier":"gcp-ge-plus-tier","projectId":"projects/acme-gemini-prod","location":"europe"}]}`,
+			"gcp-ge-plus-tier", "europe"},
+		{"first usable licence when none is bound",
+			`{"licenses":[{"userTier":"free-tier"},{"userTier":"first-tier","location":"us"},{"userTier":"second-tier","location":"europe"}]}`,
+			"first-tier", "us"},
+		{"missing location defaults to global", `{"licenses":[{"userTier":"gcp-ge-plus-tier","projectId":"acme-gemini-prod"}]}`, "gcp-ge-plus-tier", "global"},
+		{"unsafe location defaults to global", `{"licenses":[{"userTier":"gcp-ge-plus-tier","location":"us/../x"}]}`, "gcp-ge-plus-tier", "global"},
+		{"top-level tier is the last resort", `{"userTier":"top-tier","licenses":[{"userTier":"free-tier"}]}`, "top-tier", "global"},
+		{"no usable licence", `{"licenses":[{"userTier":"free-tier"},{"userTier":"bad tier"}]}`, "", ""},
+		{"not an object", `[]`, "", ""},
+	} {
+		tier, location := enterpriseLicense([]byte(tc.body), "acme-gemini-prod")
+		if tier != tc.wantTier || location != tc.wantLocation {
+			t.Errorf("%s: enterpriseLicense = (%q, %q), want (%q, %q)", tc.name, tier, location, tc.wantTier, tc.wantLocation)
+		}
+	}
+}
+
+// Paths and scopes confirmed against the live Business AICode service: the flat
+// /v1alpha:<method> form used by consumer AICode does not exist there.
+func TestAICodeMethodPathAndTokenScopeByRoute(t *testing.T) {
+	for _, tc := range []struct {
+		business                        bool
+		method, project, location, want string
+	}{
+		{false, "generateContent", "acme-gemini-prod", "europe", "/v1alpha:generateContent"},
+		{true, "generateContent", "acme-gemini-prod", "global", "/v1beta/projects/acme-gemini-prod/locations/global:generateContent"},
+		{true, "streamGenerateContent", "projects/acme-gemini-prod", "Europe", "/v1beta/projects/acme-gemini-prod/locations/europe:streamGenerateContent"},
+		{true, "fetchQuotaStatus", "acme-gemini-prod", "", "/v1beta/projects/acme-gemini-prod/locations/global:fetchQuotaStatus"},
+		{true, "fetchConfig", "acme-gemini-prod", "../other", "/v1beta/projects/acme-gemini-prod/locations/global:fetchConfig"},
+		{true, "fetchConfig", "", "global", "/v1beta:fetchConfig"},
+	} {
+		if got := AICodeMethodPath(tc.business, tc.method, tc.project, tc.location); got != tc.want {
+			t.Errorf("AICodeMethodPath(%v, %q, %q, %q) = %q, want %q", tc.business, tc.method, tc.project, tc.location, got, tc.want)
+		}
+	}
+	if got := AICodeTokenScope(false); got != AICodeScope {
+		t.Errorf("consumer token scope = %q, want %q", got, AICodeScope)
+	}
+	if got := AICodeTokenScope(true); got != "https://www.googleapis.com/auth/cloud-platform" {
+		t.Errorf("business token scope = %q, want the cloud-platform scope", got)
+	}
+	for rawURL, want := range map[string]bool{
+		"https://businessaicode.googleapis.com":              true,
+		"https://businessaicode.googleapis.com/v1beta":       true,
+		"https://aicode.googleapis.com":                      false,
+		"https://daily-cloudcode-pa.googleapis.com":          false,
+		"https://businessaicode.googleapis.com.evil.example": false,
+	} {
+		if got := IsBusinessAICodeBaseURL(rawURL); got != want {
+			t.Errorf("IsBusinessAICodeBaseURL(%q) = %v, want %v", rawURL, got, want)
+		}
+	}
+}
+
+func TestParseAICodeTokenGrantForScopeRequiresTheExactScope(t *testing.T) {
+	business := []byte(`{"access_token":"tok","expires_in":3600,"scope":"` + BusinessAICodeScope + `"}`)
+	if token, _, err := ParseAICodeTokenGrantForScope(business, BusinessAICodeScope); err != nil || token != "tok" {
+		t.Fatalf("business grant = (%q, %v), want the token", token, err)
+	}
+	if _, _, err := ParseAICodeTokenGrant(business); !errors.Is(err, ErrUnusableAICodeTokenGrant) {
+		t.Fatalf("consumer parse of a business grant error = %v, want ErrUnusableAICodeTokenGrant", err)
+	}
+	broad := []byte(`{"access_token":"tok","expires_in":3600,"scope":"` + BusinessAICodeScope + ` ` + AICodeScope + `"}`)
+	if _, _, err := ParseAICodeTokenGrantForScope(broad, BusinessAICodeScope); !errors.Is(err, ErrUnusableAICodeTokenGrant) {
+		t.Fatalf("multi-scope grant error = %v, want ErrUnusableAICodeTokenGrant", err)
 	}
 }

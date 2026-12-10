@@ -42,7 +42,7 @@ func (s *stubAntigravityEnterpriseOAuthService) FetchEnterpriseLoginProject(_ co
 	if s.licenceErr != nil {
 		return antigravity.LoginProject{}, s.licenceErr
 	}
-	return antigravity.LoginProject{ID: projectID, PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeScopeVerified: true}, nil
+	return antigravity.LoginProject{ID: projectID, PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true, LicenseLocation: "europe"}, nil
 }
 
 func newAntigravityEnterpriseLoginRouter(t *testing.T, stub antigravityOAuthService) (*gin.Engine, *coreauth.Manager, string) {
@@ -475,30 +475,5 @@ func TestListAuthFilesExposesAntigravityAuthModeOnV8Only(t *testing.T) {
 	}
 	if _, present := listFiles(false)["enterprise.json"]["auth_mode"]; present {
 		t.Fatal("the frozen v0 listing must not gain auth_mode")
-	}
-}
-
-func TestIsAntigravityAICodeAPICall(t *testing.T) {
-	antigravityAuth := &coreauth.Auth{Provider: "antigravity"}
-	for _, tc := range []struct {
-		auth *coreauth.Auth
-		url  string
-		want bool
-	}{
-		{antigravityAuth, "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus?parent=projects/acme", true},
-		{antigravityAuth, "https://aicode.googleapis.com/v1alpha:fetchLicenses", true},
-		{antigravityAuth, "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", false},
-		{antigravityAuth, "http://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus", false},
-		{antigravityAuth, "https://businessaicode.googleapis.com.evil.example/v1alpha:fetchQuotaStatus", false},
-		{&coreauth.Auth{Provider: "codex"}, "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus", false},
-		{nil, "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus", false},
-	} {
-		target, errParse := url.Parse(tc.url)
-		if errParse != nil {
-			t.Fatalf("parse %s: %v", tc.url, errParse)
-		}
-		if got := isAntigravityAICodeAPICall(tc.auth, target); got != tc.want {
-			t.Errorf("isAntigravityAICodeAPICall(%v, %s) = %v, want %v", tc.auth != nil, tc.url, got, tc.want)
-		}
 	}
 }

@@ -391,10 +391,11 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 				var sawHeader bool
 				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 					if req.URL.String() == "https://oauth2.googleapis.com/token" {
+						form, _ := io.ReadAll(req.Body)
 						return &http.Response{
 							StatusCode: http.StatusOK,
 							Header:     http.Header{"Content-Type": []string{"application/json"}},
-							Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-authmode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+							Body:       io.NopCloser(strings.NewReader(aicodeTokenGrantEcho(form, "aicode-authmode-tok"))),
 						}, nil
 					}
 					_, sawHeader = req.Header["X-Goog-User-Project"]

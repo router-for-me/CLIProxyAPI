@@ -98,3 +98,25 @@ func TestAntigravityAuthModeReadsAttributesBeforeMetadata(t *testing.T) {
 		t.Fatal("metadata auth_mode should mark the credential as enterprise")
 	}
 }
+
+func TestAntigravityLicenseLocationReadsAttributesBeforeMetadata(t *testing.T) {
+	if got := AntigravityLicenseLocation(nil); got != antigravity.DefaultBusinessLicenseLocation {
+		t.Fatalf("AntigravityLicenseLocation(nil) = %q, want %q", got, antigravity.DefaultBusinessLicenseLocation)
+	}
+	auth := &Auth{
+		Attributes: map[string]string{"license_location": " us "},
+		Metadata:   map[string]any{"license_location": "europe"},
+	}
+	if got := AntigravityLicenseLocation(auth); got != "us" {
+		t.Fatalf("AntigravityLicenseLocation = %q, want the attribute value", got)
+	}
+	auth.Attributes = nil
+	if got := AntigravityLicenseLocation(auth); got != "europe" {
+		t.Fatalf("AntigravityLicenseLocation = %q, want the metadata value", got)
+	}
+	// The location is a path segment, so anything else falls back to the default.
+	auth.Metadata["license_location"] = "europe/../../v1internal"
+	if got := AntigravityLicenseLocation(auth); got != antigravity.DefaultBusinessLicenseLocation {
+		t.Fatalf("AntigravityLicenseLocation = %q, want %q for an unsafe value", got, antigravity.DefaultBusinessLicenseLocation)
+	}
+}

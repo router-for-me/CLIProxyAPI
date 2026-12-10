@@ -673,7 +673,9 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	form.Set("refresh_token", refreshToken)
 	form.Set("client_id", antigravityClientID)
 	form.Set("client_secret", antigravityClientSecret)
-	form.Set("scope", antigravity.AICodeScope)
+	// Business AICode rejects the AICode-only token the consumer hosts require.
+	tokenScope := antigravityAICodeTokenScopeForAuth(auth)
+	form.Set("scope", tokenScope)
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, antigravity.TokenEndpoint, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -723,7 +725,7 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 		fallbackMsg := fmt.Sprintf("antigravity aicode token exchange failed with status %d", mappedCode)
 		return nil, newAntigravityOAuthStatusErr(mappedCode, httpResp.Header, bodyBytes, fallbackMsg)
 	}
-	token, expiresIn, errGrant := antigravity.ParseAICodeTokenGrant(bodyBytes)
+	token, expiresIn, errGrant := antigravity.ParseAICodeTokenGrantForScope(bodyBytes, tokenScope)
 	if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
 		e.markAICodeScopeMissingWithContext(ctx, auth, antigravityAICodeCacheKey(auth), flags, antigravityNow())
 		return nil, errAICodeScopeMissing

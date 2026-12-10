@@ -262,8 +262,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocWithBase(ctx context.Contex
 }
 
 const (
-	antigravityAICodeStreamPath   = "/v1alpha:streamGenerateContent"
-	antigravityAICodeGeneratePath = "/v1alpha:generateContent"
+	antigravityAICodeStreamMethod   = "streamGenerateContent"
+	antigravityAICodeGenerateMethod = "generateContent"
 )
 
 type antigravityBuiltRequest struct {
@@ -354,6 +354,13 @@ func resolveAntigravityAICodeTarget(cfg *config.Config, auth *cliproxyauth.Auth,
 
 func resolveAntigravityAICodeBaseURL(auth *cliproxyauth.Auth) (string, bool) {
 	return helps.ResolveAntigravityAICodeBaseURLForAuth(os.Getenv("AICODE_ENDPOINT_URL"), auth)
+}
+
+// antigravityAICodeTokenScopeForAuth returns the scope of the downscoped token
+// the credential's AICode route accepts.
+func antigravityAICodeTokenScopeForAuth(auth *cliproxyauth.Auth) string {
+	_, business := resolveAntigravityAICodeBaseURL(auth)
+	return antigravity.AICodeTokenScope(business)
 }
 
 func resolveAntigravityAICodeBaseURLWithPreprod(auth *cliproxyauth.Auth, usePreprod bool) (string, bool) {
@@ -972,10 +979,12 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	v1alphaAllowedPaidCredits := helps.AntigravityAICodeDocHasPaidCredits(aicodeDoc)
 	aicodePayload := helps.SerializeAntigravityPayload(aicodeDoc, false)
 
-	aicodePath := antigravityAICodeGeneratePath
+	aicodeMethod := antigravityAICodeGenerateMethod
 	if stream {
-		aicodePath = antigravityAICodeStreamPath
+		aicodeMethod = antigravityAICodeStreamMethod
 	}
+	// Business AICode binds the licence project and location in the path.
+	aicodePath := antigravity.AICodeMethodPath(businessMode, aicodeMethod, quotaProject, cliproxyauth.AntigravityLicenseLocation(auth))
 	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
 		ctx, auth, aicodeBaseURL, aicodePath, stream, alt, aicodeToken, aicodePayload, reqOpts, quotaProject, extraHeaders,
 	)

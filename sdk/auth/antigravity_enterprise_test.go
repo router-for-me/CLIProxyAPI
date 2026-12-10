@@ -1,6 +1,11 @@
 package auth
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -37,8 +42,9 @@ func TestBuildAntigravityLoginAuthRecordsAuthMode(t *testing.T) {
 	}
 }
 
-// The authorization response may omit scope. Enterprise verification mints an
-// AICode-scoped token, so the saved credential must not be marked scope-denied.
+// The authorization response may omit scope. Enterprise verification mints the
+// token the Business AICode route requires, so the saved credential must not be
+// marked scope-denied.
 func TestBuildAntigravityLoginAuthRecordsVerifiedAICodeGrant(t *testing.T) {
 	scopeless := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
 	for _, tc := range []struct {
@@ -46,7 +52,7 @@ func TestBuildAntigravityLoginAuthRecordsVerifiedAICodeGrant(t *testing.T) {
 		project antigravity.LoginProject
 		want    bool
 	}{
-		{"verified enterprise grant", antigravity.LoginProject{ID: "acme-gemini-prod", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeScopeVerified: true}, true},
+		{"verified enterprise grant", antigravity.LoginProject{ID: "acme-gemini-prod", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true}, true},
 		{"unverified login without scope", antigravity.LoginProject{ID: "consumer-proj-1"}, false},
 	} {
 		record := BuildAntigravityLoginAuth(scopeless, "admin@acme.example", "10001", tc.project)
@@ -76,5 +82,71 @@ func TestBuildAntigravityLoginAuthClearsStaleEnterpriseQuotaProject(t *testing.T
 	}
 	if got, _ := record.Metadata["priority"].(float64); got != 4 {
 		t.Fatalf("priority = %v, want operator metadata preserved", record.Metadata["priority"])
+	}
+}
+
+// Business AICode binds the licence location in the request path, so the login
+// must keep the location the licence check returned.
+func TestBuildAntigravityLoginAuthRecordsLicenseLocation(t *testing.T) {
+	token := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
+	for _, tc := range []struct {
+		name     string
+		location string
+		want     string
+	}{
+		{"licence location", "europe", "europe"},
+		{"missing location", "", antigravity.DefaultBusinessLicenseLocation},
+		{"unsafe location", "../v1internal", antigravity.DefaultBusinessLicenseLocation},
+	} {
+		record := BuildAntigravityLoginAuth(token, "admin@acme.example", "10001", antigravity.LoginProject{
+			ID:              "acme-gemini-prod",
+			AuthMode:        antigravity.AuthModeBusinessLicensedEnterprise,
+			LicenseLocation: tc.location,
+		})
+		if record == nil {
+			t.Fatalf("%s: BuildAntigravityLoginAuth() returned nil", tc.name)
+		}
+		if got, _ := record.Metadata["license_location"].(string); got != tc.want {
+			t.Errorf("%s: license_location = %q, want %q", tc.name, got, tc.want)
+		}
+		if got := coreauth.AntigravityLicenseLocation(record); got != tc.want {
+			t.Errorf("%s: AntigravityLicenseLocation = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	consumer := BuildAntigravityLoginAuth(token, "user@example.com", "10002", antigravity.LoginProject{ID: "consumer-proj-1"})
+	if _, present := consumer.Metadata["license_location"]; present {
+		t.Fatal("a consumer login must not write license_location")
+	}
+}
+
+// The licence and config probes must use the paths Business AICode serves.
+func TestAICodeProbesUseBusinessPaths(t *testing.T) {
+	var seenURLs []string
+	client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+		seenURLs = append(seenURLs, req.URL.String())
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+		}, nil
+	})}
+	req := AICodeProbeRequest{
+		BaseURL:         antigravity.BusinessAICodeAPIEndpoint,
+		AuthMode:        antigravity.AuthModeBusinessLicensedEnterprise,
+		AccessToken:     "business-tok",
+		QuotaProject:    "projects/acme-gemini-prod",
+		UserTier:        "enterprise-tier",
+		LicenseLocation: "europe",
+		HTTPClient:      client,
+	}
+	_, _, _ = FetchAICodeLicenses(context.Background(), req)
+	_, _, _ = FetchAICodeConfig(context.Background(), req)
+	want := []string{
+		"https://businessaicode.googleapis.com/v1beta:fetchLicenses",
+		"https://businessaicode.googleapis.com/v1beta/projects/acme-gemini-prod/locations/europe:fetchConfig?entitlement.userTier=enterprise-tier",
+	}
+	if !slices.Equal(seenURLs, want) {
+		t.Fatalf("probe URLs = %q, want %q", seenURLs, want)
 	}
 }
