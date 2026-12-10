@@ -336,6 +336,15 @@ func (h *Handler) lookupAuthFile(name string, authIndex string) (*coreauth.Auth,
 
 // GetAuthFileModels returns the models supported by a specific auth file
 func (h *Handler) GetAuthFileModels(c *gin.Context) {
+	h.getAuthFileModels(c, false)
+}
+
+// GetCredentialModelsV8 adds family metadata only on the v8 credential route.
+func (h *Handler) GetCredentialModelsV8(c *gin.Context) {
+	h.getAuthFileModels(c, true)
+}
+
+func (h *Handler) getAuthFileModels(c *gin.Context, includeFamilies bool) {
 	name := c.Query("name")
 	if name == "" {
 		c.JSON(400, gin.H{"error": "name is required"})
@@ -344,11 +353,13 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 
 	// Try to find auth ID via authManager
 	var authID string
+	var credential *coreauth.Auth
 	if h.authManager != nil {
 		auths := h.authManager.List()
 		for _, auth := range auths {
 			if auth.FileName == name || auth.ID == name {
 				authID = auth.ID
+				credential = auth
 				break
 			}
 		}
@@ -360,7 +371,7 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 
 	// Get models from registry
 	reg := registry.GetGlobalRegistry()
-	models := reg.GetModelsForClient(authID)
+	models, epoch := reg.GetModelsAndEpochForClient(authID)
 
 	result := make([]gin.H, 0, len(models))
 	for _, m := range models {
@@ -378,8 +389,11 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 		}
 		result = append(result, entry)
 	}
-
-	c.JSON(200, gin.H{"models": result})
+	response := gin.H{"models": result}
+	if includeFamilies && credential != nil && strings.EqualFold(credential.Provider, "antigravity") {
+		h.addCredentialModelFamilies(response, credential, epoch, models, result)
+	}
+	c.JSON(200, response)
 }
 
 // List auth files from disk when the auth manager is unavailable.

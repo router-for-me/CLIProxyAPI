@@ -315,6 +315,87 @@ func mergeAICodeThinkingGroups(out *AntigravityModelCapabilityHints, cfg *AICode
 	}
 }
 
+// aicodeFamilyInputsObserved is deliberately stricter than the execution fallback:
+// a base ID alone cannot establish that a word in the member's ID is a level.
+func aicodeFamilyInputsObserved(cfg *AICodeConfigResponse, out AntigravityModelCapabilityHints) bool {
+	observed, consistent := false, true
+	declared := make(map[string]bool)
+	bases, levels, enums := map[string]string{}, map[string]string{}, map[string]string{}
+	record := func(values map[string]string, id, value string) {
+		if value == "" {
+			return
+		}
+		if prior := values[id]; prior != "" && prior != value {
+			consistent = false
+		}
+		values[id] = value
+	}
+	visit := func(m AICodeConfigModel, enum string) {
+		id := aicodeCatalogModelID(m)
+		if _, denied := out.UnavailableModelIDs[id]; denied {
+			return
+		}
+		if !validAntigravityCatalogID(id) {
+			consistent = false
+			return
+		}
+		if !strings.HasPrefix(id, "gemini-") {
+			return
+		}
+		base := NormalizeAntigravityModelID(m.BaseModelID)
+		record(bases, id, base)
+		record(enums, id, strings.TrimSpace(enum))
+		if m.hasSupportedThinkingLevels || len(m.SupportedThinkingLevels) > 0 {
+			observed = true
+		}
+		for _, raw := range m.SupportedThinkingLevels {
+			level := NormalizeAntigravityThinkingLevel(raw)
+			if level == "" {
+				consistent = false
+				continue
+			}
+			declared[id+"-"+level] = true
+		}
+		if m.GenerationConfig != nil {
+			record(levels, id, m.GenerationConfig.ThinkingLevel)
+		}
+	}
+	for _, m := range cfg.AvailableModels {
+		visit(m, m.ClientModelEnumName)
+	}
+	for _, e := range cfg.AvailableExperiences {
+		visit(e.Model, e.ClientModelEnumName)
+	}
+	for id, base := range bases {
+		if base == id {
+			continue
+		}
+		if level := levels[id]; level != "" && id == base+"-"+level {
+			observed = true
+			declared[id] = true
+		} else if level != "" || (strings.HasPrefix(id, base+"-") && !declared[id]) {
+			consistent = false
+		}
+	}
+	// A descriptor can advertise levels on a single variable-level model. It
+	// creates no concrete sibling unless that ID actually exists in the catalog.
+	for id := range declared {
+		if _, offered := out.ModelIDs[id]; offered && (out.ModelEnums[id] == "" || out.CatalogModels[id].OutputTokenLimit <= 0) {
+			consistent = false
+		}
+	}
+	for group, variants := range out.ThinkingGroups {
+		if strings.HasPrefix(group, "gemini-") {
+			for level := range variants {
+				if !declared[group+"-"+level] {
+					consistent = false
+				}
+			}
+		}
+	}
+	return observed && consistent
+}
+
 // parseCatalogEnum deliberately rejects values from other enum domains.
 func parseCatalogEnum(v ojson.Result, values ...string) string {
 	if n, ok := parseOJSONInt64(v); ok && n >= 0 && n < int64(len(values)) {

@@ -53,6 +53,7 @@ type Handler struct {
 	envSecret               string
 	logDir                  string
 	postAuthHook            coreauth.PostAuthHook
+	credentialModelMetadata CredentialModelMetadataReader
 	postAuthPersistHook     coreauth.PostAuthHook
 	pluginHost              *pluginhost.Host
 	configReloadHook        func(context.Context, *config.Config)

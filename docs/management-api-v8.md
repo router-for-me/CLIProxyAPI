@@ -180,7 +180,7 @@ retain the corresponding business operation's fields.
 | `/observability/usage/api-keys` | GET | Get API-key usage. |
 | `/observability/usage/queue` | GET | Get queued usage events. |
 | `/credentials` | GET, POST, DELETE | List, upload, or delete credential files. |
-| `/credentials/models` | GET | Get credential models. |
+| `/credentials/models` | GET | Get credential models; see [credential-scoped family metadata](#credential-scoped-family-metadata). |
 | `/credentials/download` | GET | Download a credential file. |
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
@@ -198,6 +198,20 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+### Credential-scoped family metadata
+
+`GET /v8/management/credentials/models?name=...` may add Gemini family metadata for an Antigravity credential. The v0 compatibility route is unchanged: it returns only `models`, without consulting the family catalog. In both versions `models` remains the ordered list of registered route IDs. Nothing in this projection registers a new route. Read `model_family_status` before interpreting optional metadata:
+
+- `complete`: the registered inventory and the corresponding live provider grouping input were observed together. `model_families` is an array, including `[]` when there are no selectable families in this inventory.
+- `unavailable`: evidence is missing, incomplete, stale, or outside the current credential scope. There are no family projections. Keep using exact `models` rows.
+- Absent: legacy or unsupported listing, not evidence of an empty catalog. Other provider listings are unchanged.
+
+Each `model_families` entry has `id` and ordered `members` of the form `{"id":"local/gemini-demo-low","level":"low"}`. Each member ID exactly equals an offered `models[].id` in this response. Its row also carries the matching `family_id` and `thinking_level`. An independent row can have an explicitly declared `thinking_level` or a `tier_roles` list (`flash_lite`, `flash`, `pro`) without belonging to a family. Neither implies membership. The currently decoded provider data does not identify a family default, so `default_member_id` is omitted. Neither list order nor a tier role is a default.
+
+Family IDs use the **same route address convention as the member rows**: for that example `family_id` is `local/gemini-demo`. When both addressed and unaddressed copies are registered, each spelling has its own matching family entry. Avibe can validate links by exact ID first, then remove only this credential's local prefix from both sides. Do not combine credentials or generations, strip arbitrary path components, or identify families by suffix. Aliases, independent models and collisions with a real listed name retain their own exact identity.
+
+A family ID is a selection key, not a callable model. Send the selected offered member ID plus its effort. Without a declared default or independently registered exact route, do not guess what to send for a new no-effort selection. Previously saved concrete selections remain valid as before. Treat malformed or inconsistent envelopes as unavailable, not as proof of an empty family list. For qualification, retain the first candidate observation (including status) separately from subsequent discovery snapshots.
 
 ## OAuth
 

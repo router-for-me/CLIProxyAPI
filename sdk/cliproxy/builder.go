@@ -354,6 +354,7 @@ func (b *Builder) Build() (*Service, error) {
 		service.serverOptions = append(service.serverOptions, api.WithPluginInterceptorHost(b.pluginInterceptorHost))
 	}
 	service.serverOptions = append(service.serverOptions,
+		api.WithCredentialModelMetadata(service.credentialModelMetadata),
 		api.WithPostAuthPersistHook(service.runtimeAuthSyncHook()),
 		api.WithPluginHost(pluginHost),
 		api.WithConfigReloadHook(func(_ context.Context, _ *config.Config) {
