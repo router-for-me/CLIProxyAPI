@@ -218,7 +218,8 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	if len(models) > 0 {
 		model = canonicalModelKey(models[0])
 	}
-	if model == "" {
+	claude := strings.EqualFold(auth.Provider, "claude")
+	if model == "" && !claude {
 		if auth.Quota.observationModel == "" {
 			return auth
 		}
@@ -229,6 +230,9 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	}
 	var selected *Auth
 	consider := func(quota QuotaState, root bool) {
+		if claude && !hasRoutingWindowObservation(auth.Provider, quota) {
+			return
+		}
 		applicable := sameCanonicalModelKey(quota.observationModel, model) || root && quota.observationModel == ""
 		if applicable && (selected == nil || quota.ObservedAt.After(selected.Quota.ObservedAt)) {
 			candidate := *auth
@@ -243,7 +247,7 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		}
 	}
 	for _, scope := range auth.Quota.routingScopes {
-		consider(scope, false)
+		consider(scope, scope.observationModel == "")
 	}
 
 	return selected

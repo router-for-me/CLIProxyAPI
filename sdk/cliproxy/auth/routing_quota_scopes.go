@@ -9,11 +9,11 @@ import (
 // Independent upstream observations must not share the canonical model-state
 // cooldown key: exact public aliases can collapse to the same cooldown shard.
 func (q *QuotaState) retainRoutingScope(provider string, headers http.Header, at time.Time, model, route string) bool {
-	if model == "" || !q.routingResetAt.IsZero() && !at.After(q.routingResetAt) {
+	if !q.routingResetAt.IsZero() && !at.After(q.routingResetAt) {
 		return false
 	}
 	next := QuotaState{}
-	if !next.ObserveResponseHeadersForProvider(provider, headers, at) {
+	if !next.ObserveResponseHeadersForProvider(provider, headers, at) || !hasRoutingWindowObservation(provider, next) {
 		return false
 	}
 	next.observationModel, next.observationRouteModel = model, route
@@ -73,4 +73,11 @@ func sameRoutingScopes(a, b QuotaState) bool {
 		}
 	}
 	return true
+}
+
+// Retry metadata is a raw response observation, not evidence that supersedes a
+// recurring quota window. Keep routing data separately without extending its age.
+func hasRoutingWindowObservation(provider string, quota QuotaState) bool {
+	snapshot := passiveRoutingQuota(&Auth{Provider: provider, Quota: quota})
+	return snapshot != nil && len(snapshot.Windows) > 0
 }

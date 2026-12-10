@@ -208,7 +208,16 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		if at.IsZero() || !resetAt.IsZero() && !at.After(resetAt) {
 			continue
 		}
-		if previous, ok := dst.poolObservedAt[component]; ok && at.Before(previous) {
+		window := component != prefix
+		completeSource := window && completeCodexRoutingWindow(src, component)
+		completeTarget := window && completeCodexRoutingWindow(dst, component)
+		// An incomplete window is useful when usage is wholly unknown, but it
+		// cannot replace known usage. Apply this preference in either merge order:
+		// root/model snapshots may be visited before retained pool observations.
+		if window && !completeSource && completeTarget {
+			continue
+		}
+		if previous, ok := dst.poolObservedAt[component]; ok && at.Before(previous) && !(completeSource && !completeTarget) {
 			continue
 		}
 		if dst.Signals == nil {
@@ -385,4 +394,10 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 		return true
 	}
 	return false
+}
+
+func completeCodexRoutingWindow(quota QuotaState, component string) bool {
+	minutes, errMinutes := strconv.ParseInt(quota.Signals[component+"Window-Minutes"], 10, 64)
+	used, errUsed := strconv.ParseFloat(quota.Signals[component+"Used-Percent"], 64)
+	return errMinutes == nil && minutes > 0 && minutes <= 365*24*60 && errUsed == nil && used >= 0 && used <= 100
 }
