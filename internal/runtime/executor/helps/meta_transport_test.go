@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -269,4 +271,109 @@ func TestNewMetaHTTPClient_ExplicitDirectProxyTracksDefaultTransportReplacement(
 		t.Fatalf("secondClient.Do() failed after http.DefaultTransport CA rotation: %v", errDo)
 	}
 	_ = resp.Body.Close()
+}
+
+func TestNewMetaHTTPClient_PreservesCustomH2DialTLSContext(t *testing.T) {
+	ResetMetaTransports()
+	t.Cleanup(ResetMetaTransports)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	newH2DialTLSTransport := func() *http.Transport {
+		d := &net.Dialer{}
+		return &http.Transport{
+			ForceAttemptHTTP2: true,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				raw, errDial := d.DialContext(ctx, network, addr)
+				if errDial != nil {
+					return nil, errDial
+				}
+				tlsConn := tls.Client(raw, &tls.Config{
+					ServerName: "127.0.0.1",
+					RootCAs:    pool,
+					NextProtos: []string{"h2"},
+				})
+				if errHS := tlsConn.HandshakeContext(ctx); errHS != nil {
+					_ = raw.Close()
+					return nil, errHS
+				}
+				return tlsConn, nil
+			},
+		}
+	}
+
+	assertH2OK := func(t *testing.T, client *http.Client) {
+		t.Helper()
+		req, errReq := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+		if errReq != nil {
+			t.Fatalf("NewRequest: %v", errReq)
+		}
+		resp, errDo := client.Do(req)
+		if errDo != nil {
+			t.Fatalf("client.Do() with custom h2 DialTLSContext failed: %v", errDo)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "HTTP/2.0" {
+			t.Fatalf("got status=%d proto=%q, want 200 HTTP/2.0", resp.StatusCode, string(body))
+		}
+	}
+
+	for _, enabled := range []bool{false, true} {
+		flag := enabled
+		cfg := &config.Config{
+			Meta: config.MetaConfig{
+				ConnectionPool: config.MetaConnectionPoolConfig{Enabled: &flag},
+			},
+		}
+
+		t.Run(fmt.Sprintf("context_transport_enabled_%v", enabled), func(t *testing.T) {
+			ResetMetaTransports()
+			customTR := newH2DialTLSTransport()
+			defer customTR.CloseIdleConnections()
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(customTR))
+			client := NewMetaHTTPClient(ctx, cfg, &cliproxyauth.Auth{ID: "meta-h2-ctx"}, "LLM|tok", MetaTransportLaneResponses, 0)
+			if client.Transport != customTR {
+				t.Fatalf("expected custom DialTLSContext transport from context to be preserved directly")
+			}
+			assertH2OK(t, client)
+		})
+
+		t.Run(fmt.Sprintf("default_transport_enabled_%v", enabled), func(t *testing.T) {
+			ResetMetaTransports()
+			oldDefault := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldDefault })
+			customTR := newH2DialTLSTransport()
+			defer customTR.CloseIdleConnections()
+			http.DefaultTransport = customTR
+
+			client := NewMetaHTTPClient(context.Background(), cfg, &cliproxyauth.Auth{ID: "meta-h2-default"}, "LLM|tok", MetaTransportLaneResponses, 0)
+			if client.Transport != nil {
+				t.Fatalf("client.Transport = %T, want nil so http.Client uses custom DialTLSContext http.DefaultTransport", client.Transport)
+			}
+			assertH2OK(t, client)
+		})
+
+		t.Run(fmt.Sprintf("direct_proxy_with_default_h2_dialer_enabled_%v", enabled), func(t *testing.T) {
+			ResetMetaTransports()
+			oldDefault := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldDefault })
+			customTR := newH2DialTLSTransport()
+			defer customTR.CloseIdleConnections()
+			http.DefaultTransport = customTR
+
+			auth := &cliproxyauth.Auth{ID: "meta-h2-direct", ProxyURL: "direct"}
+			client := NewMetaHTTPClient(context.Background(), cfg, auth, "LLM|tok", MetaTransportLaneResponses, 0)
+			assertH2OK(t, client)
+		})
+	}
 }

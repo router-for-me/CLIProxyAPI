@@ -255,25 +255,31 @@ func stampMetaKeepAlive(conn net.Conn) net.Conn {
 	return conn
 }
 
-func cloneMetaTransportWithHTTP11(base *http.Transport, settings metaPoolSettings) *http.Transport {
+func hasCustomTLSDialer(tr *http.Transport) bool {
+	return tr != nil && (tr.DialTLSContext != nil || tr.DialTLS != nil)
+}
+
+func cloneMetaTransportWithHTTP11(base *http.Transport, settings metaPoolSettings, enforceHTTP11 bool) *http.Transport {
 	if base == nil {
 		return nil
 	}
 	clone := base.Clone()
 
-	// Enforce HTTP/1.1-only transport and explicitly advertise ALPN=["http/1.1"]
-	// in TLS ClientHello, matching the official Muse Code CLI (reqwest without http2).
-	var protocols http.Protocols
-	protocols.SetHTTP1(true)
-	clone.Protocols = &protocols
-	clone.ForceAttemptHTTP2 = false
-	clone.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
-	if clone.TLSClientConfig == nil {
-		clone.TLSClientConfig = &tls.Config{}
-	} else {
-		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
+	if enforceHTTP11 {
+		// Enforce HTTP/1.1-only transport and explicitly advertise ALPN=["http/1.1"]
+		// in TLS ClientHello, matching the official Muse Code CLI (reqwest without http2).
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		clone.Protocols = &protocols
+		clone.ForceAttemptHTTP2 = false
+		clone.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		if clone.TLSClientConfig == nil {
+			clone.TLSClientConfig = &tls.Config{}
+		} else {
+			clone.TLSClientConfig = clone.TLSClientConfig.Clone()
+		}
+		clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	}
-	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
 
 	if settings.shortMode {
 		// Short-lived connections: close idle sockets immediately after completion
@@ -316,12 +322,13 @@ func metaHTTP11Transport(auth *cliproxyauth.Auth, secret string, lane MetaTransp
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
 	}
+	enforceHTTP11 := !hasCustomTLSDialer(base)
 	transport, errGet := metaTransports.Get(key, func() (*http.Transport, error) {
-		return cloneMetaTransportWithHTTP11(base, settings), nil
+		return cloneMetaTransportWithHTTP11(base, settings, enforceHTTP11), nil
 	})
 	if errGet != nil {
 		log.Debugf("meta transport: cache HTTP/1.1 transport failed: %v", errGet)
-		return cloneMetaTransportWithHTTP11(base, settings)
+		return cloneMetaTransportWithHTTP11(base, settings, enforceHTTP11)
 	}
 	return transport
 }
@@ -366,7 +373,14 @@ func metaProxiedHTTP11Transport(auth *cliproxyauth.Auth, secret string, lane Met
 		if base == nil {
 			return nil, fmt.Errorf("meta transport: proxy setting produced no transport")
 		}
-		return cloneMetaTransportWithHTTP11(base, settings), nil
+		// For http/https proxies Go negotiates target TLS via TLSClientConfig (and proxyutil's
+		// https-proxy DialTLSContext already forces http/1.1). For direct/socks5 modes, an
+		// external DialTLSContext/DialTLS inherited from http.DefaultTransport bypasses
+		// TLSClientConfig; avoid stripping HTTP/2 in that case to prevent protocol mismatch.
+		isHTTPConnectProxy := setting.Mode == proxyutil.ModeProxy && setting.URL != nil &&
+			(setting.URL.Scheme == "http" || setting.URL.Scheme == "https")
+		enforceHTTP11 := isHTTPConnectProxy || !hasCustomTLSDialer(base)
+		return cloneMetaTransportWithHTTP11(base, settings, enforceHTTP11), nil
 	})
 	if errGet != nil {
 		log.Debugf("meta transport: proxy HTTP/1.1 transport setup failed for %s: %v", proxyutil.Redact(proxyURL), errGet)
@@ -413,10 +427,12 @@ func NewMetaHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 	}
 
 	// Priority 3: Context-injected RoundTripper (e.g. tests or SDK embedders).
+	// Transports with a custom DialTLSContext/DialTLS bypass TLSClientConfig in net/http,
+	// so preserve them untouched instead of stripping HTTP/2.
 	if ctx != nil {
 		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
 			tr, isStdTransport := rt.(*http.Transport)
-			if !isStdTransport {
+			if !isStdTransport || hasCustomTLSDialer(tr) {
 				client.Transport = rt
 				return client
 			}
@@ -429,12 +445,12 @@ func NewMetaHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 
 	// Priority 4: Read the current http.DefaultTransport dynamically so host-installed
 	// enterprise CA / mTLS *http.Transport configurations are preserved (cloned with
-	// HTTP/1.1 + ALPN=["http/1.1"]), and non-*http.Transport custom default round
-	// trippers are left untouched for http.Client to use directly.
+	// HTTP/1.1 + ALPN=["http/1.1"]), while non-*http.Transport defaults or transports
+	// with custom DialTLSContext/DialTLS are left untouched for http.Client to use directly.
 	defaultRT := http.DefaultTransport
 	if defaultRT != nil {
 		tr, isStdTransport := defaultRT.(*http.Transport)
-		if !isStdTransport {
+		if !isStdTransport || hasCustomTLSDialer(tr) {
 			return client
 		}
 		if tr != nil {
