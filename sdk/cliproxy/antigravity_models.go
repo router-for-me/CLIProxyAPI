@@ -872,10 +872,44 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth, cfgs ...*config.Confi
 	if configured != "" {
 		return misc.AntigravityRequestUserAgent(configured)
 	}
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	if cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), "cli") {
+		// Catalog and capability probes are model requests: under the CLI
+		// profile they must carry the same identity as generate and stream.
+		if cfg.Antigravity.UserAgentPlatform != "" {
+			return misc.AntigravityCLIUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
+		}
+		return misc.AntigravityCLIUserAgent()
+	}
+	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
+		return misc.AntigravityUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
 	}
 	return antigravityModelUserAgent()
+}
+
+// resolveAntigravityTokenUserAgent preserves the pre-CLI-profile token
+// acquisition identity; the model probe UA must not leak into OAuth refresh.
+// The old call forwarded a credential UA only when a platform was configured.
+func resolveAntigravityTokenUserAgent(auth *coreauth.Auth, cfg *config.Config) string {
+	if cfg == nil || cfg.Antigravity.UserAgentPlatform == "" {
+		return ""
+	}
+	if auth != nil {
+		if auth.Attributes != nil {
+			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
+				return misc.AntigravityRequestUserAgent(ua)
+			}
+		}
+		if auth.Metadata != nil {
+			if ua, ok := auth.Metadata["user_agent"].(string); ok && strings.TrimSpace(ua) != "" {
+				return misc.AntigravityRequestUserAgent(strings.TrimSpace(ua))
+			}
+		}
+	}
+	return misc.AntigravityUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
 }
 
 func resolveAntigravityAICodeModeWithConfig(cfg *config.Config) string {
@@ -2320,10 +2354,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		return nil, nil, "", antigravityAICodeProbeScopeCooldown, antigravityAICodeLicenseNotAttempted
 	}
 
-	tokenUA := ""
-	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
-		tokenUA = userAgent
-	}
+	tokenUA := resolveAntigravityTokenUserAgent(auth, cfg)
 	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {

@@ -1987,14 +1987,21 @@ func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 }
 
 func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	// Account/project negotiation stays on the Hub identity even under the CLI
-	// profile: it decides entitlement, and no CLI capture covers it yet.
 	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
 		return misc.AntigravityLoadCodeAssistUserAgent(configured)
 	}
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
 	platform := ""
-	if len(cfgs) > 0 && cfgs[0] != nil {
-		platform = cfgs[0].Antigravity.UserAgentPlatform
+	if cfg != nil {
+		platform = cfg.Antigravity.UserAgentPlatform
+	}
+	if isAntigravityCLIClientProfile(cfg) {
+		// Official CLI 1.5.27/1.5.28 sends loadCodeAssist with the CLI UA;
+		// entitlement negotiation is not a Hub-only path.
+		return misc.AntigravityCLIUserAgentForPlatform(platform)
 	}
 	return misc.AntigravityLoadCodeAssistUserAgent(misc.AntigravityUserAgentForPlatform(platform))
 }

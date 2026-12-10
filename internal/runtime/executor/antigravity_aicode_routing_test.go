@@ -1732,7 +1732,7 @@ func TestAntigravityAICodeCreditsRefreshViaQuotaStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("v1internal mode makes zero v1alpha calls and sends FULL_ELIGIBILITY_CHECK to loadCodeAssist", func(t *testing.T) {
+	t.Run("v1internal mode makes zero v1alpha calls and sends the Hub eligibility loadCodeAssist", func(t *testing.T) {
 		resetAntigravityAICodeCaches()
 		t.Cleanup(resetAntigravityAICodeCaches)
 		t.Setenv("USE_AICODE", "")

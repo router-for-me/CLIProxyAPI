@@ -9,8 +9,8 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-//go:embed fixtures/antigravity_agy_builtin_tools_1_5_25.json
-var antigravityAGYBuiltinToolsJSON string
+//go:embed fixtures/antigravity_agy_client_tools_1_5_28.json
+var antigravityAGYClientToolsJSON string
 
 // AntigravityAGYTool is one downstream tool recovered from the request.
 type AntigravityAGYTool struct {
@@ -283,7 +283,7 @@ func AntigravityAGYExtractToolsDoc(doc *ojson.Doc) []AntigravityAGYTool {
 }
 
 func antigravityAGYBuiltinTools(includeAll bool) (ojson.Result, bool) {
-	decls := ojson.Parse(antigravityAGYBuiltinToolsJSON)
+	decls := ojson.Parse(antigravityAGYClientToolsJSON)
 	if !decls.IsArray() {
 		return ojson.Result{}, false
 	}

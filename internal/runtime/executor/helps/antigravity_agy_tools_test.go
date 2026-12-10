@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -41,8 +42,13 @@ func TestAntigravityAGYToolProfileClientModeKeepsBuiltins(t *testing.T) {
 	doc := antigravityAGYToolDoc()
 	profile, _ := ApplyAntigravityAGYToolProfileDoc(doc, AntigravityAGYToolProfileOptions{IncludeBuiltins: true, ServerName: "tools", CatalogMode: "compact"})
 	decls := doc.Get("request.tools.0.functionDeclarations")
-	if len(decls.Array()) != 5 {
-		t.Fatalf("client mode should declare five built-ins: %s", doc.String())
+	if len(decls.Array()) != 4 {
+		t.Fatalf("client mode should declare the four official MCP tools: %s", doc.String())
+	}
+	for i, want := range []string{"call_mcp_tool", "list_resources", "read_resource", "manage_task"} {
+		if got := decls.Get(strconv.Itoa(i) + ".name").String(); got != want {
+			t.Fatalf("client tool %d = %q, want %q: %s", i, got, want, doc.String())
+		}
 	}
 	if profile.DisabledBuiltins {
 		t.Fatal("client mode should not mark built-ins disabled")

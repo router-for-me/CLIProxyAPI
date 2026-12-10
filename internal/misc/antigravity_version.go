@@ -250,8 +250,8 @@ func antigravityEffectiveVersion() string {
 // with the agy release Avibe tracks; an explicit credential user_agent still
 // takes precedence over both profiles.
 const (
-	AntigravityCLIVersion    = "1.5.25"
-	AntigravityCLIChangelist = "1036773067"
+	AntigravityCLIVersion    = "1.5.28"
+	AntigravityCLIChangelist = "1040625269"
 	AntigravityCLIAuthMethod = "consumer"
 )
 
