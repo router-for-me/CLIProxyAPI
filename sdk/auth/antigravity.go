@@ -466,5 +466,9 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	}
 	record.Metadata["current_tier"] = project.CurrentTier
 	record.Metadata["region"] = project.Region
+	// An unspecified mode keeps whatever the stored credential already has.
+	if authMode := strings.TrimSpace(project.AuthMode); authMode != "" {
+		record.Metadata["auth_mode"] = authMode
+	}
 	return record
 }

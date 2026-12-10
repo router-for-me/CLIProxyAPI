@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -148,7 +149,11 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	resolveToken := func() error {
 		if !tokenResolved {
-			token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
+			if c.GetBool(ConfigV8ContextKey) && isAntigravityAICodeAPICall(auth, parsedURL) {
+				token, tokenErr = h.antigravityAICodeTokenForAPICall(c.Request.Context(), auth, requestProxyURL)
+			} else {
+				token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
+			}
 			tokenResolved = true
 		}
 		if token == "" {
@@ -268,6 +273,29 @@ func tokenValueForAuth(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+// isAntigravityAICodeAPICall reports whether the call targets a Google AICode
+// host with an Antigravity credential. Those hosts accept only a token limited
+// to the AICode scope, never the broad OAuth access token.
+func isAntigravityAICodeAPICall(auth *coreauth.Auth, target *url.URL) bool {
+	if auth == nil || target == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return false
+	}
+	_, ok := antigravity.ValidateAntigravityCustomAICodeBaseURL(target.Scheme + "://" + target.Host)
+	return ok
+}
+
+func (h *Handler) antigravityAICodeTokenForAPICall(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
+	refreshToken := stringValue(auth.Metadata, "refresh_token")
+	if refreshToken == "" {
+		return "", fmt.Errorf("antigravity refresh token missing")
+	}
+	httpClient := &http.Client{
+		Timeout:   defaultAPICallTimeout,
+		Transport: h.apiCallTransport(auth, requestProxyURL),
+	}
+	return antigravity.NewAntigravityAuth(nil, httpClient).ExchangeAICodeAccessToken(ctx, refreshToken)
 }
 
 func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {

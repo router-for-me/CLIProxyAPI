@@ -322,7 +322,7 @@ func (b antigravityBuiltRequest) canonicalPayload() []byte {
 // "auto" mode is gated by Mendel flags (use-aicode-jetski-endpoint,
 // enable-inference-traffic-migration, and use-aicode-preprod-endpoint) loaded
 // into selection.
-func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
+func resolveAntigravityAICodeTarget(cfg *config.Config, auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
 	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
 		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
 			if b {
@@ -330,6 +330,10 @@ func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, se
 			}
 			return config.AntigravityAICodeEndpointModeV1Internal, false, false
 		}
+	}
+	// Enterprise subscriptions use Business AICode whatever the service-wide mode is.
+	if cliproxyauth.AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
 	}
 	if cfg != nil {
 		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {

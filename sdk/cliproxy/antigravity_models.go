@@ -892,6 +892,20 @@ func resolveAntigravityAICodeModeWithConfig(cfg *config.Config) string {
 	return internalconfig.AntigravityAICodeEndpointModeV1Internal
 }
 
+// resolveAntigravityAICodeModeForAuth resolves the AICode endpoint mode for one
+// credential: enterprise subscriptions use v1alpha whatever the service-wide mode is.
+func resolveAntigravityAICodeModeForAuth(auth *coreauth.Auth, cfg *config.Config) string {
+	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
+		if _, errParse := strconv.ParseBool(envVal); errParse == nil {
+			return resolveAntigravityAICodeModeWithConfig(cfg)
+		}
+	}
+	if coreauth.AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return internalconfig.AntigravityAICodeEndpointModeV1Alpha
+	}
+	return resolveAntigravityAICodeModeWithConfig(cfg)
+}
+
 func resolveAntigravityAICodeProbeBaseURL(auth *coreauth.Auth) (baseURL string, hasExplicitBaseURL bool) {
 	if trimmedEnv := coreauth.NormalizeAntigravityAdminEndpoint(os.Getenv("AICODE_ENDPOINT_URL")); trimmedEnv != "" {
 		return trimmedEnv, true
@@ -926,7 +940,7 @@ func antigravityCapabilityKeyWithConfig(auth *coreauth.Auth, cfg *config.Config)
 		effectiveAntigravityV1InternalEndpoint(auth),
 		antigravityModelFetchProxyURLWithConfig(auth, cfg),
 		resolveAntigravityModelUserAgent(auth, cfg),
-		resolveAntigravityAICodeModeWithConfig(cfg),
+		resolveAntigravityAICodeModeForAuth(auth, cfg),
 	)
 }
 
@@ -945,7 +959,7 @@ func (s *Service) antigravitySnapshotRouteFingerprint(auth *coreauth.Auth) strin
 		cfg = s.cfg
 		s.cfgMu.RUnlock()
 	}
-	return antigravitySnapshotRouteFingerprint(auth, resolveAntigravityAICodeModeWithConfig(cfg))
+	return antigravitySnapshotRouteFingerprint(auth, resolveAntigravityAICodeModeForAuth(auth, cfg))
 }
 
 func antigravityCapabilityKeyForRouteWithAICode(auth *coreauth.Auth, endpoint, proxy, userAgent, aicodeMode string) string {
@@ -990,7 +1004,7 @@ func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCa
 	endpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	userAgent := resolveAntigravityModelUserAgent(auth, cfg)
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
+	aicodeMode := resolveAntigravityAICodeModeForAuth(auth, cfg)
 	key := antigravityCapabilityKeyForRouteWithAICode(auth, endpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
 	return s.cachedAntigravityHintsForKey(auth, endpoint, routeFingerprint, key, aicodeMode)
@@ -1289,7 +1303,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 	effectiveEndpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	userAgent := resolveAntigravityModelUserAgent(auth, cfg)
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
+	aicodeMode := resolveAntigravityAICodeModeForAuth(auth, cfg)
 	cacheKey := antigravityCapabilityKeyForRouteWithAICode(auth, effectiveEndpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
 	snapshotRouteFingerprint := antigravitySnapshotRouteFingerprint(auth, aicodeMode)
@@ -3328,7 +3342,7 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 					if hasNonEmptyModels(models) {
 						pub.registered = true
 						pub.registeredCacheKey = expectedKey
-						pub.registeredRouteFingerprint = antigravitySnapshotRouteFingerprint(current, resolveAntigravityAICodeModeWithConfig(s.cfg))
+						pub.registeredRouteFingerprint = antigravitySnapshotRouteFingerprint(current, resolveAntigravityAICodeModeForAuth(current, s.cfg))
 						pub.registeredRegistration = current.RegistrationEpoch
 						pub.registeredGeneration = current.Generation
 					} else {
@@ -3398,7 +3412,7 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 	// queuing successors so a stalled old request cannot hold its account worker.
 	s.cancelStaleAntigravityProbes("")
 	s.cfgMu.RLock()
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(s.cfg)
+	modeCfg := s.cfg
 	s.cfgMu.RUnlock()
 	for _, auth := range s.coreManager.List() {
 		if ctx.Err() != nil {
@@ -3420,7 +3434,7 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		needsPublish := s.antigravitySnapshotNeedsPublishLocked(snapshot, key, entry, routeFP)
 		seededStale := s.antigravitySeededSnapshotStaleLocked(snapshot, entry, routeFP)
 		staleRevoke := entry.hints.ModelIDs == nil && s.antigravityPublishedSnapshotStaleForRouteLocked(snapshot.ID, key, routeFP)
-		scopeRevoked := antigravityCatalogScopeDenied(snapshot, aicodeMode) && !entry.hints.strictAICodeDenial
+		scopeRevoked := antigravityCatalogScopeDenied(snapshot, resolveAntigravityAICodeModeForAuth(snapshot, modeCfg)) && !entry.hints.strictAICodeDenial
 		fresh := !needsPublish && !entry.checkSeededEnums && !seededStale && !staleRevoke && !scopeRevoked && ((antigravityNowFunc().Before(entry.expiresAt) && registered && persisted) || antigravityNowFunc().Before(antigravityFailureNextRetryLocked(key, failureKey)))
 		antigravityCapabilityMu.RUnlock()
 		if fresh {
