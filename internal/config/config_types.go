@@ -162,6 +162,10 @@ type ClaudeCloakDefaults struct {
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Mirrors native CLAUDE_CODE_PROMPT_CACHE_TTL.
 	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+	// CallerSystemAsReminder places cloaked caller system prompts inside the first user message
+	// as <system-reminder> blocks instead of a mid-conversation role=system turn.
+	// This keeps the first-turn prefix stable for prompt caching across turns 1 and 2.
+	CallerSystemAsReminder bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // OAuthIncludeCreateAPIKeyEnabled reports whether Claude OAuth authorization
@@ -1058,6 +1062,11 @@ type CloakConfig struct {
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Overrides upstream.claude.cloak.cache-ttl for this credential.
 	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+
+	// CallerSystemAsReminder optionally overrides upstream.claude.cloak.caller-system-as-reminder
+	// for this credential. When true, cloaked caller system prompts are prepended to the first user
+	// message as <system-reminder> blocks instead of a mid-conversation role=system turn.
+	CallerSystemAsReminder *bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,
