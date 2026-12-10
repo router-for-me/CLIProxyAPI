@@ -6668,5 +6668,181 @@
         "text"
       ]
     }
+  ],
+  "google-ultra": [
+    {
+      "id": "gemini-4-hydrogen",
+      "object": "model",
+      "created": 1784000000,
+      "owned_by": "google",
+      "type": "google-ultra",
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "models/gemini-4-hydrogen",
+      "version": "4.0",
+      "description": "Gemini 4 Hydrogen (Google AI Ultra plan)",
+      "context_length": 1048576,
+      "inputTokenLimit": 1048576,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "gemini-4-neon",
+      "object": "model",
+      "created": 1784000000,
+      "owned_by": "google",
+      "type": "google-ultra",
+      "display_name": "Gemini 4 Neon",
+      "name": "models/gemini-4-neon",
+      "version": "4.0",
+      "description": "Gemini 4 Neon (Google AI Ultra plan)",
+      "context_length": 1048576,
+      "inputTokenLimit": 1048576,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "gemini-4-carbon",
+      "object": "model",
+      "created": 1784000000,
+      "owned_by": "google",
+      "type": "google-ultra",
+      "display_name": "Gemini 4 Carbon",
+      "name": "models/gemini-4-carbon",
+      "version": "4.0",
+      "description": "Gemini 4 Carbon (Google AI Ultra plan)",
+      "context_length": 1048576,
+      "inputTokenLimit": 1048576,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "object": "model",
+      "created": 1782864000,
+      "owned_by": "google",
+      "type": "google-ultra",
+      "display_name": "Gemini 3.5 Flash Lite",
+      "name": "models/gemini-3.5-flash-lite",
+      "version": "3.5",
+      "description": "Gemini 3.5 Flash Lite (Google AI Ultra plan)",
+      "context_length": 1048576,
+      "inputTokenLimit": 1048576,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 32768,
+        "dynamic_allowed": true,
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "gemini-flash-lite-latest",
+      "object": "model",
+      "created": 1782864000,
+      "owned_by": "google",
+      "type": "google-ultra",
+      "display_name": "Gemini Flash-Lite Latest",
+      "name": "models/gemini-flash-lite-latest",
+      "version": "3.5",
+      "description": "Gemini Flash-Lite Latest (Google AI Ultra plan)",
+      "context_length": 1048576,
+      "inputTokenLimit": 1048576,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 32768,
+        "dynamic_allowed": true,
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    }
   ]
 }

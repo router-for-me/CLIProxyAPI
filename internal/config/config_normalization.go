@@ -581,6 +581,16 @@ func (cfg *Config) SanitizeAntigravity() {
 	}
 }
 
+// SanitizeGoogleUltra trims Google AI Ultra OAuth configuration fields.
+func (cfg *Config) SanitizeGoogleUltra() {
+	if cfg == nil {
+		return
+	}
+	cfg.GoogleUltra.ClientID = strings.TrimSpace(cfg.GoogleUltra.ClientID)
+	cfg.GoogleUltra.ClientSecret = strings.TrimSpace(cfg.GoogleUltra.ClientSecret)
+	cfg.GoogleUltra.ClientVersion = strings.TrimSpace(cfg.GoogleUltra.ClientVersion)
+}
+
 // SanitizeDevin normalizes Devin sensitive-word settings.
 func (cfg *Config) SanitizeDevin() {
 	if cfg == nil {

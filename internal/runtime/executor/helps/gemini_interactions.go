@@ -141,7 +141,7 @@ func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojs
 				changed = true
 			}
 		}
-		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature"} {
+		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature", "signature_type"} {
 			if item.Get(unsupportedField).Exists() {
 				if errDel := doc.Delete(itemPath + "." + unsupportedField); errDel == nil {
 					changed = true

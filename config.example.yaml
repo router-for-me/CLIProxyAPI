@@ -1393,6 +1393,13 @@ oauth:
       # When false (default), only checks R/E prefix + base64 + first byte 0x12.
       # signature-bypass-strict: false
 
+    # Google AI Ultra OAuth settings.
+    # Disabled until client-id, client-secret, and client-version are all configured.
+    # google-ultra:
+    #   client-id: ""
+    #   client-secret: ""
+    #   client-version: ""
+
     # Devin provider behavior.
     # devin:
     #   # When true, scope Devin daily/weekly usage quota cooldowns to the requested model rather

@@ -1698,7 +1698,7 @@ func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexe
 		return sdktranslator.FormatCodex
 	case "antigravity":
 		return sdktranslator.FormatAntigravity
-	case "devin":
+	case "devin", "google-ultra":
 		return sdktranslator.FormatInteractions
 	default:
 		return sdktranslator.FormatOpenAI

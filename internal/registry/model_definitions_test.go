@@ -572,3 +572,41 @@ func TestGetDevinModelsFallback(t *testing.T) {
 		t.Errorf("info.DisplayName = %q, want SWE-2", info.DisplayName)
 	}
 }
+
+func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
+	wantByID := map[string][]string{
+		"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+		"gemini-4-neon":     {"low", "medium", "high", "xhigh"},
+		"gemini-4-carbon":   {"low", "medium", "high"},
+	}
+	for _, suite := range []struct {
+		name   string
+		models []*ModelInfo
+	}{
+		{name: "catalog", models: GetGoogleUltraModels()},
+		{name: "fallback", models: defaultGoogleUltraModels()},
+	} {
+		t.Run(suite.name, func(t *testing.T) {
+			byID := make(map[string]*ModelInfo, len(suite.models))
+			for _, m := range suite.models {
+				if m != nil {
+					byID[m.ID] = m
+				}
+			}
+			for id, wantLevels := range wantByID {
+				model := byID[id]
+				if model == nil || model.Thinking == nil {
+					t.Fatalf("missing google-ultra model or thinking metadata for %s", id)
+				}
+				if len(model.Thinking.Levels) != len(wantLevels) {
+					t.Fatalf("%s levels = %v, want %v", id, model.Thinking.Levels, wantLevels)
+				}
+				for i, wantLevel := range wantLevels {
+					if model.Thinking.Levels[i] != wantLevel {
+						t.Fatalf("%s levels[%d] = %q, want %q (all=%v)", id, i, model.Thinking.Levels[i], wantLevel, model.Thinking.Levels)
+					}
+				}
+			}
+		})
+	}
+}
