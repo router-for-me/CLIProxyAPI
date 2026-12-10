@@ -15,10 +15,14 @@ func RestoreAntigravityAGYReplayPairDoc(doc *ojson.Doc, callPath, resultPath, id
 		(signature != "" && nextCall.Set("thoughtSignature", signature) != nil) {
 		return false
 	}
-	if doc.SetRawBytes(callPath, nextCall.Bytes()) != nil {
+	nextCallRaw, nextResultRaw := nextCall.Bytes(), nextResult.Bytes()
+	if string(nextCallRaw) == call.Raw && string(nextResultRaw) == result.Raw {
 		return false
 	}
-	if doc.SetRawBytes(resultPath, nextResult.Bytes()) != nil {
+	if doc.SetRawBytes(callPath, nextCallRaw) != nil {
+		return false
+	}
+	if doc.SetRawBytes(resultPath, nextResultRaw) != nil {
 		_ = doc.SetRaw(callPath, call.Raw)
 		return false
 	}

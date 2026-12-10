@@ -1045,21 +1045,38 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	if opts.SourceFormat.String() == "claude" {
 		toolSchemas = antigravityReplayToolSchemasFromRequests(opts.OriginalRequest, req.Payload)
 	}
-	wrapped, ok := antigravityReplayRequestEnvelopeFromDoc(doc)
-	if !ok {
-		return scope, false, nil
-	}
-	updated, changed := applyAntigravityReasoningReplayItemsWithOptions(wrapped, items, toolSchemas, compactionLookup)
-	if changed {
-		updatedContents := util.GetGJSONBytesNoCopy(updated, "request.contents")
-		if updatedContents.Exists() {
-			_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
+	// Ordinary and aggregate records can each restore an ID the other pass's
+	// context hash was recorded against (built-in then MCP, or MCP then a
+	// context-gated built-in). Run to a bounded fixpoint, preserving the union
+	// of aggregate restorations so later accumulator lookups stay stable.
+	changed := false
+	projected := make([]antigravityAGYRestoredItem, 0)
+	seenRestored := make(map[antigravityReplayPartKey]struct{}, len(items))
+	for pass := 0; pass < len(items)+2; pass++ {
+		wrapped, ok := antigravityReplayRequestEnvelopeFromDoc(doc)
+		if !ok {
+			break
+		}
+		updated, ordinaryChanged := applyAntigravityReasoningReplayItemsWithOptions(wrapped, items, toolSchemas, compactionLookup)
+		if ordinaryChanged {
+			changed = true
+			updatedContents := util.GetGJSONBytesNoCopy(updated, "request.contents")
+			if updatedContents.Exists() {
+				_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
+			}
+		}
+		passProjected := applyAntigravityAGYAggregateReplay(ctx, doc, items)
+		for _, item := range passProjected {
+			if _, exists := seenRestored[item.location]; exists {
+				continue
+			}
+			seenRestored[item.location] = struct{}{}
+			projected = append(projected, item)
+		}
+		if !ordinaryChanged && len(passProjected) == 0 {
+			break
 		}
 	}
-	// Ordinary function-call records can restore a native built-in ID that the
-	// aggregate context hash was recorded against. Apply them first so the
-	// aggregate pass sees the same restored prefix on mixed built-in/MCP turns.
-	projected := applyAntigravityAGYAggregateReplay(ctx, doc, items)
 	scope.agyRestored = projected
 	if reservedBefore > 0 {
 		log.Debugf("antigravity replay: ledger items=%d reserved before=%d after=%d applied=%t (session=%s)",
