@@ -2841,6 +2841,8 @@ var allowedProtoSchemaKeywords = map[string]struct{}{
 	"additionalProperties":  {},
 	"additional_properties": {},
 	"prefixItems":           {},
+	"ref":                   {},
+	"defs":                  {},
 }
 
 func isProtoSchemaObject(node ojson.Result) bool {
@@ -2858,6 +2860,29 @@ func isProtoSchemaObject(node ojson.Result) bool {
 	return found
 }
 
+func isSingleSchemaWrapper(node ojson.Result) bool {
+	keyCount := 0
+	node.ForEach(func(_, _ ojson.Result) bool {
+		keyCount++
+		return keyCount < 2
+	})
+	return keyCount == 1 && node.Get("schema").IsObject()
+}
+
+var protoSchemaEnvelopeKeys = []string{
+	"request", "tools", "functionDeclarations", "function_declarations",
+	"generationConfig", "generation_config", "parameters", "response", "responseSchema", "response_schema",
+}
+
+func hasEnvelopeKey(node ojson.Result) bool {
+	for _, key := range protoSchemaEnvelopeKeys {
+		if node.Get(key).Exists() {
+			return true
+		}
+	}
+	return false
+}
+
 // removeUnknownProtoSchemaFields strips any schema-level key that is not a valid Google protobuf
 // Schema field (such as vendor/MCP annotations like "embed"). Property names inside "properties"
 // maps and literal data inside "default"/"example"/"enum" are preserved untouched.
@@ -2868,23 +2893,15 @@ func removeUnknownProtoSchemaFields(jsonStr string) string {
 	}
 
 	var paths []string
-	if isProtoSchemaObject(root) {
+	switch {
+	case isProtoSchemaObject(root):
 		collectUnknownProtoSchemaPaths(root, "", &paths)
-	} else {
-		keyCount := 0
-		var onlyKey string
-		var onlyVal ojson.Result
-		root.ForEach(func(k, v ojson.Result) bool {
-			keyCount++
-			onlyKey = k.String()
-			onlyVal = v
-			return keyCount < 2
-		})
-		if keyCount == 1 && onlyKey == "schema" && onlyVal.IsObject() {
-			collectUnknownProtoSchemaPaths(onlyVal, "schema", &paths)
-		} else {
-			collectUnknownProtoSchemaPathsInEnvelope(root, "", &paths)
-		}
+	case isSingleSchemaWrapper(root):
+		collectUnknownProtoSchemaPaths(root.Get("schema"), "schema", &paths)
+	case hasEnvelopeKey(root):
+		collectUnknownProtoSchemaPathsInEnvelope(root, "", &paths)
+	default:
+		collectUnknownProtoSchemaPaths(root, "", &paths)
 	}
 	if len(paths) == 0 {
 		return jsonStr
@@ -2940,7 +2957,7 @@ func collectUnknownProtoSchemaPaths(node ojson.Result, prefix string, paths *[]s
 			return true
 		}
 		switch name {
-		case "properties":
+		case "properties", "defs":
 			if val.IsObject() {
 				val.ForEach(func(propKey, propVal ojson.Result) bool {
 					collectUnknownProtoSchemaPaths(propVal, joinOJSONSetPath(childPath, escapeOJSONSetPathKey(propKey.String())), paths)

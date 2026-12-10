@@ -5967,3 +5967,25 @@ func TestCleanJSONSchemaStripsUnknownProtoSchemaFields(t *testing.T) {
 		}
 	})
 }
+
+func TestCleanJSONSchemaKeepsNativeRefDefs(t *testing.T) {
+	input := `{"type":"array","items":{"ref":"#/defs/Name"},"defs":{"Name":{"type":"string","embed":true}}}`
+	got := CleanJSONSchemaForAntigravityResponse(input)
+	parsed := ojson.Parse(got)
+	if parsed.Get("items.ref").String() != "#/defs/Name" {
+		t.Fatalf("native ref was dropped: %s", got)
+	}
+	if parsed.Get("defs.Name.type").String() != "string" {
+		t.Fatalf("native defs entry was dropped: %s", got)
+	}
+	if parsed.Get("defs.Name.embed").Exists() {
+		t.Fatalf("unknown key inside defs survived: %s", got)
+	}
+}
+
+func TestCleanJSONSchemaStripsAnnotationOnlyRoot(t *testing.T) {
+	got := CleanJSONSchemaForAntigravityResponse(`{"embed":true}`)
+	if ojson.Get(got, "embed").Exists() {
+		t.Fatalf("annotation-only root kept embed: %s", got)
+	}
+}
