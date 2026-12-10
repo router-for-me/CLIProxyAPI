@@ -16,6 +16,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -30,6 +33,7 @@ import (
 
 type metaProxyTestUpstream struct {
 	addr      string
+	caPEM     []byte
 	caPool    *x509.CertPool
 	closeFn   func()
 	mu        sync.Mutex
@@ -121,7 +125,7 @@ func newMetaProxyTestUpstream(t *testing.T) *metaProxyTestUpstream {
 		t.Fatalf("X509KeyPair: %v", err)
 	}
 
-	u := &metaProxyTestUpstream{caPool: caPool}
+	u := &metaProxyTestUpstream{caPEM: caPEM, caPool: caPool}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		u.mu.Lock()
@@ -656,39 +660,97 @@ func TestNewMetaHTTPClient_ProxyPrecedenceAndEnvProxyAndDirectBypass(t *testing.
 	}
 
 	// 4. ModeInherit respects HTTPS_PROXY env var, while explicit "direct" bypasses it.
-	ResetMetaTransports()
+	// Run in a fresh subprocess so net/http's package-global http.ProxyFromEnvironment
+	// sync.Once cache is initialized cleanly and never leaks across repeated/shuffled runs.
 	resetGlobal()
 	resetReq()
 	up.reset()
-	t.Setenv("HTTPS_PROXY", "http://"+globalProxyAddr)
-	t.Setenv("NO_PROXY", "")
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if errWrite := os.WriteFile(caFile, up.caPEM, 0o600); errWrite != nil {
+		t.Fatalf("WriteFile(ca.pem): %v", errWrite)
+	}
 
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMetaHTTPClientEnvProxyHelper$")
+	var childEnv []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "HTTP_PROXY=") ||
+			strings.HasPrefix(upper, "HTTPS_PROXY=") ||
+			strings.HasPrefix(upper, "ALL_PROXY=") ||
+			strings.HasPrefix(upper, "NO_PROXY=") {
+			continue
+		}
+		childEnv = append(childEnv, kv)
+	}
+	childEnv = append(childEnv,
+		"META_ENV_PROXY_HELPER=1",
+		"META_ENV_PROXY_CA="+caFile,
+		"META_ENV_PROXY_UPSTREAM="+up.addr,
+		"HTTPS_PROXY=http://"+globalProxyAddr,
+		"https_proxy=http://"+globalProxyAddr,
+		"NO_PROXY=",
+		"no_proxy=",
+	)
+	cmd.Env = childEnv
+	if output, errRun := cmd.CombinedOutput(); errRun != nil {
+		t.Fatalf("env proxy subprocess failed: %v\n%s", errRun, string(output))
+	}
+
+	if len(getGlobal()) != 1 {
+		t.Fatalf("env HTTPS_PROXY CONNECT count = %d, want 1 (2 inherited requests reused + direct bypassed)", len(getGlobal()))
+	}
+	_, alpn, protos, _, addrs := up.snapshot()
+	if len(alpn) != 2 || len(protos) != 3 || len(addrs) != 3 {
+		t.Fatalf("env+direct unexpected counts: handshakes=%d protos=%v addrs=%v", len(alpn), protos, addrs)
+	}
+	for i, a := range alpn {
+		if !reflect.DeepEqual(a, []string{"http/1.1"}) {
+			t.Fatalf("ALPN[%d] = %v, want [http/1.1]", i, a)
+		}
+	}
+	for i, p := range protos {
+		if p != "HTTP/1.1" {
+			t.Fatalf("Proto[%d] = %q, want HTTP/1.1", i, p)
+		}
+	}
+	if addrs[0] != addrs[1] {
+		t.Fatalf("env HTTPS_PROXY did not reuse CONNECT tunnel: %s vs %s", addrs[0], addrs[1])
+	}
+	if addrs[2] == addrs[0] {
+		t.Fatalf("direct bypass unexpectedly reused proxied socket %s", addrs[0])
+	}
+}
+
+func TestMetaHTTPClientEnvProxyHelper(t *testing.T) {
+	if os.Getenv("META_ENV_PROXY_HELPER") != "1" {
+		return
+	}
+	ResetMetaTransports()
+	t.Cleanup(ResetMetaTransports)
+
+	caPEM, errRead := os.ReadFile(os.Getenv("META_ENV_PROXY_CA"))
+	if errRead != nil {
+		t.Fatalf("ReadFile(CA): %v", errRead)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("AppendCertsFromPEM failed")
+	}
+	installTestDefaultTransportWithCA(t, pool)
+
+	enabled := true
 	cfgInherit := &config.Config{
 		Meta: config.MetaConfig{
 			ConnectionPool: config.MetaConnectionPoolConfig{Enabled: &enabled},
 		},
 	}
+
+	// Two requests with ModeInherit should route through HTTPS_PROXY and reuse 1 CONNECT tunnel.
 	authInherit := &cliproxyauth.Auth{ID: "meta-env-proxy", Provider: "meta"}
 	doMetaProxyReq(t, NewMetaHTTPClient(context.Background(), cfgInherit, authInherit, "LLM|env", MetaTransportLaneResponses, 0), "https://api.meta.ai/v1/responses")
 	doMetaProxyReq(t, NewMetaHTTPClient(context.Background(), cfgInherit, authInherit, "LLM|env", MetaTransportLaneResponses, 0), "https://api.meta.ai/v1/responses")
-	if len(getGlobal()) != 1 {
-		t.Fatalf("env HTTPS_PROXY CONNECT count = %d, want 1 (reused)", len(getGlobal()))
-	}
-	_, alpn, protos, _, _ := up.snapshot()
-	if len(alpn) != 1 || !reflect.DeepEqual(alpn[0], []string{"http/1.1"}) || len(protos) != 2 || protos[0] != "HTTP/1.1" || protos[1] != "HTTP/1.1" {
-		t.Fatalf("env HTTPS_PROXY unexpected ALPN/proto: alpn=%v protos=%v", alpn, protos)
-	}
 
-	// Direct mode bypasses HTTPS_PROXY and hits the local TLS server directly.
-	resetGlobal()
-	up.reset()
+	// Direct mode bypasses HTTPS_PROXY and hits the local TLS upstream directly.
 	authDirect := &cliproxyauth.Auth{ID: "meta-direct-bypass", Provider: "meta", ProxyURL: "direct"}
-	doMetaProxyReq(t, NewMetaHTTPClient(context.Background(), cfgInherit, authDirect, "LLM|dir", MetaTransportLaneResponses, 0), "https://"+up.addr+"/v1/responses")
-	if len(getGlobal()) != 0 {
-		t.Fatalf("direct mode should bypass HTTPS_PROXY, got %d CONNECTs", len(getGlobal()))
-	}
-	_, alpnDirect, protosDirect, _, _ := up.snapshot()
-	if len(alpnDirect) != 1 || !reflect.DeepEqual(alpnDirect[0], []string{"http/1.1"}) || len(protosDirect) != 1 || protosDirect[0] != "HTTP/1.1" {
-		t.Fatalf("direct bypass unexpected ALPN/proto: alpn=%v protos=%v", alpnDirect, protosDirect)
-	}
+	doMetaProxyReq(t, NewMetaHTTPClient(context.Background(), cfgInherit, authDirect, "LLM|dir", MetaTransportLaneResponses, 0), "https://"+os.Getenv("META_ENV_PROXY_UPSTREAM")+"/v1/responses")
 }
