@@ -75,7 +75,7 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 				internalcache.ClearAntigravityCredentialSignatures()
 				defer internalcache.RecordAntigravityCredentialSignatureContext(ctx, "fixture-owner", sig)
 			}
-			kept := applyAntigravityAGYAggregateReplay(ctx, doc, [][]byte{raw.Bytes()})
+			kept, _ := applyAntigravityAGYAggregateReplay(ctx, doc, [][]byte{raw.Bytes()})
 			if (len(kept) == 1) != tt.allow || strings.Contains(doc.String(), sig) != tt.allow {
 				t.Fatalf("restored=%t, want %t", len(kept) == 1, tt.allow)
 			}
@@ -121,7 +121,7 @@ func TestAGYScopedReplayRejectsReorderedParallelCalls(t *testing.T) {
 	}
 	const first, second = "request.contents.1.parts.0", "request.contents.1.parts.1"
 	positive := ojson.NewDoc(doc.Bytes())
-	if retained := applyAntigravityAGYAggregateReplay(ctx, positive, rawCalls); len(retained) != 2 ||
+	if retained, _ := applyAntigravityAGYAggregateReplay(ctx, positive, rawCalls); len(retained) != 2 ||
 		positive.Get(first+".thoughtSignature").String() != sig || positive.Get(second+".thoughtSignature").Exists() {
 		t.Fatal("unaltered layout must recover both calls without signing the sibling")
 	}
@@ -129,7 +129,7 @@ func TestAGYScopedReplayRejectsReorderedParallelCalls(t *testing.T) {
 	_ = doc.SetRaw(first, b)
 	_ = doc.SetRaw(second, a)
 	before := doc.String()
-	if retained := applyAntigravityAGYAggregateReplay(ctx, doc, rawCalls); len(retained) != 0 || doc.String() != before {
+	if retained, _ := applyAntigravityAGYAggregateReplay(ctx, doc, rawCalls); len(retained) != 0 || doc.String() != before {
 		t.Fatal("reordered calls must not restore either native ID or the signature")
 	}
 }

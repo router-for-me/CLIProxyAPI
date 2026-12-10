@@ -1065,7 +1065,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 				_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
 			}
 		}
-		passProjected := applyAntigravityAGYAggregateReplay(ctx, doc, items)
+		passProjected, aggregateChanged := applyAntigravityAGYAggregateReplay(ctx, doc, items)
 		for _, item := range passProjected {
 			if _, exists := seenRestored[item.location]; exists {
 				continue
@@ -1073,7 +1073,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 			seenRestored[item.location] = struct{}{}
 			projected = append(projected, item)
 		}
-		if !ordinaryChanged && len(passProjected) == 0 {
+		if !ordinaryChanged && !aggregateChanged {
 			break
 		}
 	}
@@ -1205,16 +1205,16 @@ func antigravityAGYReplayLayoutAnchors(index *antigravityReplayRequestIndex, con
 
 // applyAntigravityAGYAggregateReplay restores only positively owned, exact
 // pairs. Replay the prefix in history order so later entries see restored IDs.
-func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, items [][]byte) []antigravityAGYRestoredItem {
+func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, items [][]byte) ([]antigravityAGYRestoredItem, bool) {
 	server, enabled := ctx.Value(antigravityAGYAggregateReplayKey{}).(string)
 	owner, scoped := internalcache.SignatureCacheScope(ctx)
 	if !enabled || !scoped || owner == "" {
-		return nil
+		return nil, false
 	}
 	for _, key := range []string{"requestType", "request_type"} {
 		v := doc.Get(key)
 		if v.Exists() && (v.Type != ojson.String || (strings.TrimSpace(v.String()) != "" && !isAntigravityAgentRequestType(v.String()))) {
-			return nil
+			return nil, false
 		}
 	}
 	type record struct {
@@ -1240,7 +1240,7 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 		nativeIDs[item.Get("call_id").String()]++
 	}
 	if len(ledger) == 0 {
-		return nil
+		return nil, false
 	}
 	sort.SliceStable(ledger, func(i, j int) bool {
 		return ledger[i].content < ledger[j].content || (ledger[i].content == ledger[j].content && ledger[i].part < ledger[j].part)
@@ -1251,6 +1251,7 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 	}
 	index := newAntigravityReplayRequestIndexFromFields(doc.Get, nil, false)
 	var retained []antigravityAGYRestoredItem
+	mutated := false
 	anchors := make(map[int]map[int]string)
 	last := antigravityReplayPartKey{-1, -1}
 	lastLocation := last
@@ -1319,9 +1320,11 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 		}
 		callPath := fmt.Sprintf("request.contents.%d.parts.%d", loc.contentIndex, loc.partIndex)
 		resultPath := fmt.Sprintf("request.contents.%d.parts.%d", resultKey.contentIndex, resultKey.partIndex)
-		if !helps.RestoreAntigravityAGYReplayPairDoc(doc, callPath, resultPath, id, sig) {
+		changed, ok := helps.RestoreAntigravityAGYReplayPairDoc(doc, callPath, resultPath, id, sig)
+		if !ok {
 			continue
 		}
+		mutated = mutated || changed
 		last, anchorSignature = antigravityReplayPartKey{entry.content, entry.part}, ownedSignature
 		lastLocation = antigravityReplayPartKey{loc.contentIndex, loc.partIndex}
 		retained = append(retained, antigravityAGYRestoredItem{raw: entry.raw, location: lastLocation})
@@ -1329,7 +1332,7 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 			index = newAntigravityReplayRequestIndexFromFields(doc.Get, nil, false)
 		}
 	}
-	return retained
+	return retained, mutated
 }
 
 func antigravityReplayRequestEnvelopeFromDoc(doc *ojson.Doc) ([]byte, bool) {
