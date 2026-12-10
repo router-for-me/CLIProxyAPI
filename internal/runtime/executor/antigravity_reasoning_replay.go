@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -3847,7 +3846,8 @@ func (a *antigravityReasoningReplayAccumulator) hasAGYAggregateItem() bool {
 		return false
 	}
 	for _, raw := range a.items {
-		if util.ParseGJSONBytesNoCopy(raw).Get("type").String() == antigravityAGYAggregateCall {
+		item := util.ParseGJSONBytesNoCopy(raw)
+		if item.Get("type").String() == antigravityAGYAggregateCall && item.Get("contentIndex").Int() == int64(a.contentIndex) {
 			return true
 		}
 	}
@@ -3881,6 +3881,9 @@ func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFun
 	}
 	for itemIndex := len(a.items) - 1; itemIndex >= 0; itemIndex-- {
 		item := util.ParseGJSONBytesNoCopy(a.items[itemIndex])
+		if a.agyProjectedCalls && item.Get("contentIndex").Int() != int64(a.contentIndex) {
+			continue
+		}
 		switch item.Get("type").String() {
 		case "function_call_part", antigravityAGYAggregateCall:
 		default:
@@ -4273,7 +4276,9 @@ func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi i
 			}
 		} else if a.agyProjectedCalls && fc.Get("id").String() == "" {
 			if name, args, projected := helps.AntigravityAGYReplayProjection(fc); projected {
-				projectedFC := ojson.NewDocString(`{"name":` + strconv.Quote(name) + `,"args":` + args + `}`)
+				projectedFC := ojson.NewDocString("{}")
+				_ = projectedFC.Set("name", name)
+				_ = projectedFC.SetRaw("args", args)
 				item = buildAntigravityFunctionCallPartItem(a.contentIndex, pi, occurrence, ojson.ParseBytes(projectedFC.Bytes()), signature)
 			}
 		}
