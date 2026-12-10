@@ -38,7 +38,7 @@ func TestPluginSchedulerRecoversAfterBadGateway(t *testing.T) {
 	}
 	manager.SetPluginScheduler(scheduler)
 
-	retryAfter := 25 * time.Millisecond
+	retryAfter := time.Hour
 	manager.MarkResult(ctx, Result{
 		AuthID: authID, Provider: "codex", Model: model, RetryAfter: &retryAfter,
 		Error: &Error{HTTPStatus: http.StatusBadGateway},
@@ -51,10 +51,16 @@ func TestPluginSchedulerRecoversAfterBadGateway(t *testing.T) {
 	if snapshot.Status != StatusError || state == nil || state.NextRetryAfter.IsZero() {
 		t.Fatalf("expected a recorded bad gateway and retry deadline, got status %q", snapshot.Status)
 	}
-	if _, _, err := manager.availableAuthsForSelector(ctx, manager.Selector(), []*Auth{snapshot}, "codex", model, state.NextRetryAfter.Add(-time.Nanosecond), false); err == nil {
-		t.Fatal("active cooldown should make the auth ineligible")
+	if _, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, cliproxyexecutor.Options{}, nil); err == nil || scheduler.calls != 0 {
+		t.Fatalf("active cooldown should block before plugin: error=%v calls=%d", err, scheduler.calls)
 	}
-	time.Sleep(time.Until(state.NextRetryAfter))
+
+	expired := time.Now().Add(-time.Hour)
+	snapshot.NextRetryAfter = expired
+	state.NextRetryAfter = expired
+	if _, err := manager.Update(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
 	selected, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, cliproxyexecutor.Options{}, nil)
 	if err != nil || selected == nil || selected.ID != authID {
 		t.Fatalf("eligible auth should be selectable after cooldown: auth=%v error=%v", selected, err)
