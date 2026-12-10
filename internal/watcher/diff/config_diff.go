@@ -247,6 +247,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if strings.TrimSpace(oldCfg.Claude.Cloak.CacheTTL) != strings.TrimSpace(newCfg.Claude.Cloak.CacheTTL) {
 		changes = append(changes, fmt.Sprintf("claude.cloak.cache-ttl: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.CacheTTL), displayOptionalValue(newCfg.Claude.Cloak.CacheTTL)))
 	}
+	if oldCfg.Claude.Cloak.CallerSystemAsReminder != newCfg.Claude.Cloak.CallerSystemAsReminder {
+		changes = append(changes, fmt.Sprintf("claude.cloak.caller-system-as-reminder: %t -> %t", oldCfg.Claude.Cloak.CallerSystemAsReminder, newCfg.Claude.Cloak.CallerSystemAsReminder))
+	}
 	if oldCfg.XAI.InjectXSearch != newCfg.XAI.InjectXSearch {
 		changes = append(changes, fmt.Sprintf("xai.inject-x-search: %t -> %t", oldCfg.XAI.InjectXSearch, newCfg.XAI.InjectXSearch))
 	}
@@ -444,6 +447,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				if strings.TrimSpace(o.Cloak.CacheTTL) != strings.TrimSpace(n.Cloak.CacheTTL) {
 					changes = append(changes, fmt.Sprintf("claude[%d].cloak.cache-ttl: %s -> %s", i, displayOptionalValue(o.Cloak.CacheTTL), displayOptionalValue(n.Cloak.CacheTTL)))
 				}
+				changes = appendOptionalBoolChange(changes, fmt.Sprintf("claude[%d].cloak.caller-system-as-reminder", i), o.Cloak.CallerSystemAsReminder, n.Cloak.CallerSystemAsReminder)
 			}
 		}
 	}
