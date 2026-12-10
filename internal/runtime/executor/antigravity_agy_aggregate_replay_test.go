@@ -36,12 +36,17 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 	_ = raw.Set("type", antigravityAGYAggregateCall)
 	_ = raw.Set("contextHash", newAntigravityReplayRequestIndex(original.Bytes()).contextFingerprint(1))
 	ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "fixture-owner"), antigravityAGYAggregateReplayKey{}, "tools")
+	internalcache.ClearAntigravityCredentialSignatures()
+	internalcache.RecordAntigravityCredentialSignatureContext(ctx, "fixture-owner", sig)
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
 	for _, tt := range []struct {
-		name  string
-		edit  func(*ojson.Doc)
-		allow bool
+		name    string
+		edit    func(*ojson.Doc)
+		unowned bool
+		allow   bool
 	}{
 		{name: "exact pair", allow: true},
+		{name: "evicted ownership", unowned: true},
 		{name: "changed args", edit: func(d *ojson.Doc) { _ = d.Set(callPath+".args.priority", 2) }},
 		{name: "changed call ID", edit: func(d *ojson.Doc) { _ = d.Set(callPath+".id", "other-call") }},
 		{name: "wrong result ID", edit: func(d *ojson.Doc) { _ = d.Set(resultPath+".id", "other-call") }},
@@ -59,16 +64,20 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 			if tt.edit != nil {
 				tt.edit(doc)
 			}
-			out, kept := applyAntigravityAGYAggregateReplay(ctx, doc, doc.Bytes(), [][]byte{raw.Bytes()})
-			if (len(kept) == 1) != tt.allow || strings.Contains(string(out), sig) != tt.allow {
+			want := ojson.NewDoc(doc.Bytes())
+			if tt.unowned {
+				internalcache.ClearAntigravityCredentialSignatures()
+				defer internalcache.RecordAntigravityCredentialSignatureContext(ctx, "fixture-owner", sig)
+			}
+			kept := applyAntigravityAGYAggregateReplay(ctx, doc, [][]byte{raw.Bytes()})
+			if (len(kept) == 1) != tt.allow || strings.Contains(doc.String(), sig) != tt.allow {
 				t.Fatalf("restored=%t, want %t", len(kept) == 1, tt.allow)
 			}
-			want := ojson.NewDoc(doc.Bytes())
 			if tt.allow {
 				_ = want.Set(callPath+".id", id)
 				_ = want.Set(resultPath+".id", id)
 			}
-			if ojson.GetBytes(out, callPath).Raw != want.Get(callPath).Raw || ojson.GetBytes(out, resultPath).Raw != want.Get(resultPath).Raw {
+			if doc.Get(callPath).Raw != want.Get(callPath).Raw || doc.Get(resultPath).Raw != want.Get(resultPath).Raw {
 				t.Fatal("opaque replay changed the call/result beyond authorized native-ID correlation")
 			}
 		})
@@ -195,7 +204,20 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 			foreignWire, foreign := turn("phase2-foreign-control", "other-owner", conversation, next, textSSE)
 			otherSessionWire, otherSession := turn("phase2-other-session-control", "owner", "fixture-unrelated-conversation", next, textSSE)
 			wire2, second := turn("phase2-same-owner", "owner", conversation, next, textSSE)
-			extra := len(dispatch(second)) + len(dispatch(foreign)) + len(dispatch(otherSession))
+			internalcache.ClearAntigravityCredentialSignatures()
+			evictedWire, evicted := turn("phase2-evicted-lease-control", "owner", conversation, next, textSSE)
+			if profile == "agy" {
+				for i, rejectedWire := range [][]byte{foreignWire, otherSessionWire, evictedWire} {
+					for _, row := range ojson.GetBytes(rejectedWire, "request.contents").Array() {
+						for _, part := range row.Get("parts").Array() {
+							if part.Get("functionCall.id").String() == callID || part.Get("functionResponse.id").String() == callID || part.Get("thoughtSignature").String() == sig {
+								t.Fatalf("denied control %d restored native correlation or opaque marker", i)
+							}
+						}
+					}
+				}
+			}
+			extra := len(dispatch(second)) + len(dispatch(foreign)) + len(dispatch(otherSession)) + len(dispatch(evicted))
 			ledger, ledgerErr := os.ReadFile(file)
 			executions := len(strings.Fields(string(ledger)))
 			wireText := string(wire2)

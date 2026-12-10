@@ -256,6 +256,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	if selection.ID != baseModel {
 		reporter.SetAttemptModel(selection.ID)
 	}
+	ctx = e.withAntigravityAGYScopedReplay(ctx, req, opts, selection.ID)
 	doc := ojson.NewDoc(translated)
 	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
 	isContinuationReq := incomingContToken != ""
@@ -792,19 +793,17 @@ unaryLegLoop:
 		cliproxysession.RememberAntigravityContinuationAuth(callerScope, contTok, antigravityAuthID(auth))
 	}
 	agyResponseMapping := antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
+	replayScope.agyCapture = replayScope.agyCapture && agyResponseMapping
 	if !isKeepalive {
 		if multiLeg {
-			for i, rawChunk := range rawPayloads {
-				if agyResponseMapping {
-					rawPayloads[i] = helps.RewriteAntigravityAGYToolResponse(rawChunk)
-				}
-				recordAntigravityResponseThoughtSignatures(ctx, auth, rawPayloads[i])
+			for _, rawChunk := range rawPayloads {
+				recordAntigravityResponseThoughtSignatures(ctx, auth, rawChunk)
 			}
 		}
-		if agyResponseMapping {
+		recordAntigravityResponseThoughtSignatures(ctx, auth, rawResponseBody)
+		if agyResponseMapping && !replayScope.agyCapture {
 			rawResponseBody = helps.RewriteAntigravityAGYToolResponse(rawResponseBody)
 		}
-		recordAntigravityResponseThoughtSignatures(ctx, auth, rawResponseBody)
 	}
 	bodyBytes = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, bodyBytes)
 	if agyResponseMapping {
@@ -975,13 +974,6 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	if antigravityContentProfileIsAGY(e.cfg) {
-		server := strings.TrimSpace(e.cfg.Antigravity.AGYMCPServerName)
-		if server == "" {
-			server = "tools"
-		}
-		ctx = context.WithValue(ctx, antigravityAGYAggregateReplayKey{}, server)
-	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
 		return resp, newAntigravityTOSPauseStatusErr()
@@ -1011,6 +1003,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	if selection.ID != baseModel {
 		reporter.SetAttemptModel(selection.ID)
 	}
+	ctx = e.withAntigravityAGYScopedReplay(ctx, req, opts, selection.ID)
 	doc := ojson.NewDoc(translated)
 	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
 	isContinuationReq := incomingContToken != ""
@@ -1102,10 +1095,8 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		}
 	}
 	if replayAccumulator == nil {
+		replayScope.agyCapture = replayScope.agyCapture && antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
 		replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
-	}
-	if replayAccumulator != nil {
-		replayAccumulator.agyProjectedCalls = antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
 	}
 	var (
 		httpResp          *http.Response

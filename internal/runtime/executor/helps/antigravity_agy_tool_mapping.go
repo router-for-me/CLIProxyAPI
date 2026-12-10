@@ -63,9 +63,21 @@ func rewriteAntigravityAGYSSE(payload []byte) []byte {
 	return bytes.Join(lines, []byte("\n"))
 }
 
-// AntigravityAGYProjectedToolCall returns exactly the name and arguments
-// exposed by local response projection, without changing the original call.
-func AntigravityAGYProjectedToolCall(call ojson.Result) (name, arguments string, ok bool) {
+// AntigravityAGYReplayProjection is the strict, replay-only subset of the
+// caller projection. Omitted Arguments means an empty object; malformed or
+// fragmented argument values do not establish an exact replay match.
+func AntigravityAGYReplayProjection(call ojson.Result) (name, arguments string, ok bool) {
+	args := call.Get("args")
+	if !args.IsObject() || args.Get("ToolName").Type != ojson.String {
+		return "", "", false
+	}
+	if value := args.Get("Arguments"); value.Exists() && !value.IsObject() {
+		return "", "", false
+	}
+	return antigravityAGYProjectedToolCall(call)
+}
+
+func antigravityAGYProjectedToolCall(call ojson.Result) (name, arguments string, ok bool) {
 	if call.Get("name").String() != "call_mcp_tool" {
 		return "", "", false
 	}
@@ -97,7 +109,7 @@ func rewriteAntigravityAGYResponseJSON(payload []byte) ([]byte, bool) {
 			}
 			for j := range parts.Array() {
 				callPath := partsPath + "." + strconv.Itoa(j) + ".functionCall"
-				toolName, argsRaw, ok := AntigravityAGYProjectedToolCall(doc.Get(callPath))
+				toolName, argsRaw, ok := antigravityAGYProjectedToolCall(doc.Get(callPath))
 				if !ok {
 					continue
 				}

@@ -644,7 +644,9 @@ func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
 			return nil, false
 		}
 		doc := ojson.NewDoc(normalized)
-		if doc.Get("name").String() != "call_mcp_tool" || doc.Get("call_id").String() == "" || !doc.Get("args.Arguments").IsObject() ||
+		args := doc.Get("args")
+		if doc.Get("name").String() != "call_mcp_tool" || doc.Get("call_id").String() == "" || !args.IsObject() ||
+			(args.Get("Arguments").Exists() && !args.Get("Arguments").IsObject()) ||
 			doc.Get("contentIndex").Type != ojson.Number || doc.Get("partIndex").Type != ojson.Number || doc.Get("contextHash").String() == "" {
 			return nil, false
 		}

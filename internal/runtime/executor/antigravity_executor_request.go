@@ -1940,6 +1940,25 @@ func antigravityContentProfileIsAGY(cfg *config.Config) bool {
 	return cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ContentProfile), "agy")
 }
 
+func (e *AntigravityExecutor) withAntigravityAGYScopedReplay(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model string) context.Context {
+	// Reuse the authenticated scope and the existing Claude-facing replay
+	// identity. Do not opt other caller projections into this strict ledger.
+	owner, bound := cache.SignatureCacheScope(ctx)
+	if !bound || owner == "" || !antigravityContentProfileIsAGY(e.cfg) || !strings.Contains(strings.ToLower(model), "gemini") ||
+		opts.SourceFormat != sdktranslator.FormatClaude || cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatClaude {
+		return ctx
+	}
+	sessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
+	if sessionKey == "" || strings.HasPrefix(sessionKey, "derived:") || strings.HasPrefix(sessionKey, "prompt-cache:") || strings.HasPrefix(sessionKey, "pck:") {
+		return ctx
+	}
+	server := strings.TrimSpace(e.cfg.Antigravity.AGYMCPServerName)
+	if server == "" {
+		server = "tools"
+	}
+	return context.WithValue(ctx, antigravityAGYAggregateReplayKey{}, server)
+}
+
 // antigravityAGYResponseMappingEnabled mirrors the request-side conditions:
 // the profile must be on, the upstream model must be Gemini, and the request
 // must be an agent request whose tools were wrapped.

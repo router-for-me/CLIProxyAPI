@@ -94,6 +94,14 @@ func TestAntigravityAGYAggregateRawRecordSurvivesNormalization(t *testing.T) {
 		t.Fatal("raw tagged call or its existing marker was lost at the ledger boundary")
 	}
 	bad := ojson.NewDocString(data)
+	_ = bad.SetRaw("args.Arguments", `null`)
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
+		t.Fatal("present non-object arguments were accepted as a replayable call")
+	}
+	_ = bad.Delete("args.Arguments")
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); !accepted {
+		t.Fatal("omitted arguments should remain replayable as zero arguments")
+	}
 	_ = bad.Delete("contextHash")
 	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
 		t.Fatal("tagged call without context binding was accepted")
