@@ -573,10 +573,20 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 
 func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if opts.Alt == "responses/compact" {
+		if opts.CompactionHooks != nil {
+			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "kimi"); errExpand != nil {
+				return resp, compactionExpandError(errExpand)
+			}
+			baseModel := thinking.ParseSuffix(req.Model).ModelName
+			decision := helps.EvaluatePluginCompaction(ctx, "kimi", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+			if decision.Handled {
+				return e.executeKimiResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+			}
+		}
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "kimi"); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "kimi"); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompaction(ctx, auth, req, opts)
@@ -709,8 +719,8 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "kimi"); errExpand != nil {
-		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "kimi"); errExpand != nil {
+		return nil, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompactionStream(ctx, auth, req, opts)
@@ -866,6 +876,8 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 		emitTranslatedLine := func(line []byte) bool {
 			trimmedLine := bytes.TrimSpace(line)
 			isBlankLine := len(trimmedLine) == 0
+			// Expanded apply_patch SSE frames carry their own trailing blank line inside the data chunk.
+			endsFrame := !isBlankLine && (bytes.HasSuffix(line, []byte("\n\n")) || bytes.HasSuffix(line, []byte("\r\n\r\n")))
 			isTerminalFrame := false
 			isFailureFrame := false
 			var failErr statusErr
@@ -895,13 +907,18 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunkPayload}:
 					if isTerminalFrame {
-						pendingTerminalFrame = true
+						if endsFrame {
+							terminalDelivered = true
+							pendingTerminalFrame = false
+						} else {
+							pendingTerminalFrame = true
+						}
 						pendingFailureFrame = false
 						terminalFailureErr = nil
 					} else if isFailureFrame {
-						pendingFailureFrame = true
+						pendingFailureFrame = !endsFrame
 						terminalFailureErr = failErr
-					} else if isBlankLine {
+					} else if isBlankLine || endsFrame {
 						if pendingTerminalFrame {
 							terminalDelivered = true
 							pendingTerminalFrame = false
@@ -910,6 +927,8 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 						} else if len(frameData) == 0 && openAICompatErrorEvent(frameEvent) && terminalFailureErr == nil {
 							terminalFailureErr = statusErr{code: http.StatusBadGateway, msg: "upstream error event ended without data"}
 						}
+					}
+					if isBlankLine || endsFrame {
 						frameEvent = ""
 						frameData = nil
 					}
@@ -938,10 +957,12 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 				terminalFailureErr = nil
 			} else if isFailureFrame {
 				terminalFailureErr = failErr
-			} else if isBlankLine {
+			} else if isBlankLine || endsFrame {
 				if len(frameData) == 0 && openAICompatErrorEvent(frameEvent) && terminalFailureErr == nil {
 					terminalFailureErr = statusErr{code: http.StatusBadGateway, msg: "upstream error event ended without data"}
 				}
+			}
+			if isBlankLine || endsFrame {
 				frameEvent = ""
 				frameData = nil
 			}
@@ -1124,9 +1145,24 @@ func kimiStreamChunkIsTerminal(chunk []byte) bool {
 }
 
 func (e *KimiExecutor) executeKimiResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	decision := helps.EvaluatePluginCompaction(ctx, "kimi", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+	return e.executeKimiResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+}
+
+func (e *KimiExecutor) executeKimiResponsesCompactionWithDecision(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) (cliproxyexecutor.Response, error) {
 	var resp cliproxyexecutor.Response
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "kimi", req, opts, baseModel, decision)
+	}
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,
 		Payload:  summaryPayload,
@@ -1138,18 +1174,19 @@ func (e *KimiExecutor) executeKimiResponsesCompaction(ctx context.Context, auth 
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
 	summaryResp, errSummary := e.executeResponses(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
+	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "kimi", req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
 		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
 	}
 	return cliproxyexecutor.Response{
 		Payload: respPayload,
-		Headers: summaryResp.Headers,
+		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
 }
 
@@ -1180,8 +1217,8 @@ func (e *KimiExecutor) executeKimiResponsesCompactionStream(ctx context.Context,
 // CountTokens estimates token count for Kimi requests.
 func (e *KimiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
-		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "kimi"); errExpand != nil {
-			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "kimi"); errExpand != nil {
+			return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
 		}
 		var errNormalize error
 		req.Payload, errNormalize = helps.NormalizeApplyPatchResponsesRequest(req.Payload)

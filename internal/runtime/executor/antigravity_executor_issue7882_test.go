@@ -313,7 +313,7 @@ func TestAntigravityIssue7882_ExecuteInBandErrorPayloads(t *testing.T) {
 			Payload: payload,
 		}, cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
-			ResponseFormat: sdktranslator.FormatAntigravity,
+			ResponseFormat: sdktranslator.FormatOpenAI,
 		})
 
 		var sErr statusErr

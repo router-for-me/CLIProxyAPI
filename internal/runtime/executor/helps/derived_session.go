@@ -98,8 +98,9 @@ func AntigravitySessionIDForAuth(authID string, metadataSets ...map[string]any) 
 
 // ScopeAntigravitySessionIDForAuth deterministically scopes an explicit
 // incoming request.sessionId to a specific credential in Antigravity's signed
-// 64-bit decimal sessionId format. When authID is empty, the trimmed incoming
-// sessionId is returned unchanged.
+// 64-bit decimal sessionId format. When authID is empty, a canonical signed
+// 64-bit decimal sessionId is returned unchanged; any other non-empty value is
+// hashed via HashAntigravitySessionID.
 func ScopeAntigravitySessionIDForAuth(authID, sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -107,9 +108,17 @@ func ScopeAntigravitySessionIDForAuth(authID, sessionID string) string {
 	}
 	authID = strings.TrimSpace(authID)
 	if authID == "" {
-		return sessionID
+		if isCanonicalSignedInt64Decimal(sessionID) {
+			return sessionID
+		}
+		return HashAntigravitySessionID([]byte(sessionID))
 	}
 	return formatAntigravitySessionIDForAuth("explicit-session", authID, sessionID)
+}
+
+func isCanonicalSignedInt64Decimal(value string) bool {
+	n, errParse := strconv.ParseInt(value, 10, 64)
+	return errParse == nil && strconv.FormatInt(n, 10) == value
 }
 
 func formatAntigravitySessionIDForAuth(kind, authID, identityValue string) string {

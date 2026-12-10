@@ -110,6 +110,8 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 		return nil, errAntigravity
 	}
 	cfg.KVStore.ThoughtSignatureTTL = strings.TrimSpace(cfg.KVStore.ThoughtSignatureTTL)
+	cfg.KVStore.SyncMode = strings.ToLower(strings.TrimSpace(cfg.KVStore.SyncMode))
+	cfg.KVStore.SyncInterval = strings.TrimSpace(cfg.KVStore.SyncInterval)
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return nil, errKVStore
 	}
@@ -177,6 +179,7 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeClaudeKeys()
 	cfg.SanitizeAntigravity()
 	cfg.SanitizeDevin()
+	cfg.SanitizeGoogleUltra()
 	cfg.SanitizeOpenAICompatibility()
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 	cfg.SanitizeOAuthModelAlias()

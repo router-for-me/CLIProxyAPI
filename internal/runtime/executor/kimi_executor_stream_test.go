@@ -1053,3 +1053,60 @@ func TestKimiExecutorExecuteResponsesStream_ResponseFailedCleanEOFPreservesUpstr
 		t.Fatalf("expected usage failure body to preserve upstream failure message, got %q", record.Fail.Body)
 	}
 }
+
+func TestKimiExecutorExecuteResponsesStream_ApplyPatchExpandedTerminalFrameSucceeds(t *testing.T) {
+	// Late-identity apply_patch events are buffered until response.completed and flushed as
+	// multiple complete SSE frames with embedded "\n\n" terminators and no event: headers.
+	source := applyPatchIdentitySource(false, "neither", "terminal", false)
+	sse := task6RepairSSE(source)
+
+	tests := []struct {
+		name           string
+		responseFormat sdktranslator.Format
+	}{
+		{name: "passthrough", responseFormat: sdktranslator.FormatOpenAIResponse},
+		{name: "translated_openai", responseFormat: sdktranslator.FormatOpenAI},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, sse)
+			}))
+			defer server.Close()
+
+			exec := NewKimiExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{
+				ID:       "kimi-apply-patch-terminal-" + tc.name,
+				Provider: "kimi",
+				Attributes: map[string]string{
+					"api_key":  "test-key",
+					"base_url": server.URL,
+				},
+			}
+			result, errExecute := exec.ExecuteStream(t.Context(), auth, cliproxyexecutor.Request{
+				Model:   "kimi-k2.5",
+				Payload: []byte(task6PatchRequest),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatOpenAIResponse,
+				ResponseFormat: tc.responseFormat,
+				Stream:         true,
+			})
+			if errExecute != nil {
+				t.Fatalf("ExecuteStream() error = %v", errExecute)
+			}
+
+			var output bytes.Buffer
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatalf("unexpected stream error: %v", chunk.Err)
+				}
+				output.Write(chunk.Payload)
+			}
+			if output.Len() == 0 {
+				t.Fatal("expected non-empty stream output")
+			}
+		})
+	}
+}

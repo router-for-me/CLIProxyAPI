@@ -8,6 +8,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -32,17 +33,50 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 }
 
 // TranslationModelInfo uses the selected snapshot's explicit search capability
-// when changing models. A missing capability is not a hint to consult the registry.
+// when changing models or when the credential snapshot carries an explicit
+// web search override. A missing capability on a changed model is not a hint to
+// consult the registry.
 func (model AntigravityRequestModel) TranslationModelInfo(req cliproxyexecutor.Request, baseModel string, from sdktranslator.Format) *registry.ModelInfo {
 	if model.ID == baseModel {
-		if from == sdktranslator.FormatClaude {
-			// Keep the legacy Claude capability lookup when no variant was selected.
+		if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil {
+			homeVeto := info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil && !*info.NativeCapabilities.WebSearch
+			if model.WebSearchExplicit {
+				ws := model.WebSearch && !homeVeto
+				if from != sdktranslator.FormatClaude {
+					cloned := *info
+					if cloned.NativeCapabilities != nil {
+						caps := *cloned.NativeCapabilities
+						caps.WebSearch = &ws
+						cloned.NativeCapabilities = &caps
+					} else {
+						cloned.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &ws}
+					}
+					cloned.SupportsWebSearch = ws
+					return &cloned
+				}
+				return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+			}
+			if homeVeto {
+				if from == sdktranslator.FormatClaude {
+					ws := false
+					return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: false, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+				}
+				return info
+			}
+			if from != sdktranslator.FormatClaude {
+				return info
+			}
+			// Keep the legacy Claude capability lookup when neither snapshot nor request vetoes web search.
 			return nil
 		}
-		info, _ := cliproxyauth.ResolvedModelInfo(req)
-		return info
+		if model.WebSearchExplicit {
+			ws := model.WebSearch
+			return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+		}
+		return nil
 	}
-	return &registry.ModelInfo{ID: model.ID, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &model.WebSearch}}
+	ws := model.WebSearch
+	return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
 }
 
 const minClaudeThinkingBudget int64 = 1024
@@ -190,19 +224,22 @@ func escapeAntigravityOJSONKey(key string) string {
 // provider applier while leaving unmatched requests on the original path.
 func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
 	from := opts.SourceFormat.String()
-	if model.MaxOutputTokens == 0 {
+	level := strings.TrimSpace(string(model.Level))
+	if model.MaxOutputTokens <= 0 || level == "" {
 		return ApplyRequestThinkingDoc(doc, req, opts, from, "antigravity", "antigravity")
 	}
 	if from == "" {
 		from = "antigravity"
 	}
-	level := string(model.Level)
 	modelInfo := &registry.ModelInfo{ID: model.ID, Thinking: &registry.ThinkingSupport{Levels: []string{level}}}
 	originalSource := opts.OriginalRequest
 	if len(originalSource) == 0 {
 		originalSource = req.Payload
 	}
 	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
-	_ = doc.Delete("request.generationConfig.thinking_config")
-	return thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+level+")", from, "antigravity", "antigravity", modelInfo, summary)
+	errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+level+")", from, "antigravity", "antigravity", modelInfo, summary)
+	if errApply == nil {
+		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+	}
+	return errApply
 }

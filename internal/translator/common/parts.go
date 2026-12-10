@@ -145,15 +145,25 @@ func InteractionsAttachmentType(part ojson.Result) string {
 }
 
 // GeminiPartIsSendable reports whether a Gemini part gives the model something to
-// read. A text part that is empty or only whitespace does not.
+// read: non-whitespace text or a tool, media, or code-execution object payload.
 func GeminiPartIsSendable(part []byte) bool {
 	parsed := util.ParseGJSONBytesNoCopy(part)
+	if !parsed.IsObject() {
+		return false
+	}
 	text := parsed.Get("text")
-	if !text.Exists() || strings.TrimSpace(text.String()) != "" {
+	if text.Type == ojson.String && strings.TrimSpace(text.String()) != "" {
 		return true
 	}
-	for _, key := range []string{"functionCall", "functionResponse", "inlineData", "inline_data", "fileData", "file_data"} {
-		if parsed.Get(key).Exists() {
+	for _, key := range []string{
+		"functionCall", "function_call",
+		"functionResponse", "function_response",
+		"inlineData", "inline_data",
+		"fileData", "file_data",
+		"executableCode", "executable_code",
+		"codeExecutionResult", "code_execution_result",
+	} {
+		if parsed.Get(key).IsObject() {
 			return true
 		}
 	}

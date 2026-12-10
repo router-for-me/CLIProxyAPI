@@ -25,8 +25,24 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	if streamValue, ok := requestStreamValue(root, stream); ok {
 		_ = outDoc.Set("stream", streamValue)
 	}
-	if instructions := root.Get("instructions"); instructions.Exists() {
-		_ = outDoc.Set("system_instruction", responsesInstructionsText(instructions))
+	input := root.Get("input")
+	leadingSystemTexts, preservedLeadingSteps, skipLeadingInput := extractLeadingResponsesSystemInstructions(input)
+	instructions := root.Get("instructions")
+	if instructions.Exists() || len(leadingSystemTexts) > 0 {
+		var systemParts []string
+		baseInstructions := ""
+		if instructions.Exists() {
+			baseInstructions = responsesInstructionsText(instructions)
+			if strings.TrimSpace(baseInstructions) != "" {
+				systemParts = append(systemParts, baseInstructions)
+			}
+		}
+		systemParts = append(systemParts, leadingSystemTexts...)
+		if len(systemParts) > 0 {
+			_ = outDoc.Set("system_instruction", strings.Join(systemParts, "\n\n"))
+		} else if instructions.Exists() {
+			_ = outDoc.Set("system_instruction", baseInstructions)
+		}
 	}
 	if previousResponseID := firstNonEmpty(root.Get("previous_response_id").String(), root.Get("previous_interaction_id").String()); previousResponseID != "" {
 		_ = outDoc.Set("previous_interaction_id", previousResponseID)
@@ -38,9 +54,10 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 		_ = outDoc.SetRaw("agent_config", agentConfig.Raw)
 	}
 	forAntigravity := isAntigravityModel(model)
-	forDevin := isDevinModel(model) || !forAntigravity
-	if input := root.Get("input"); input.Exists() {
-		setResponsesInputOnInteractionsDoc(outDoc, input, forAntigravity, replayDevin, &drops)
+	devinModel := isDevinModel(model)
+	forDevin := devinModel || !forAntigravity
+	if input.Exists() {
+		setResponsesInputOnInteractionsDoc(outDoc, input, skipLeadingInput, preservedLeadingSteps, forAntigravity, replayDevin, devinModel, &drops)
 	}
 	appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
@@ -237,21 +254,142 @@ func interactionsThinkingEffort(root ojson.Result) string {
 	return ""
 }
 
-func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, forAntigravity, replayDevin bool, drops *translatorcommon.UserTurnDrops) {
+func isResponsesSystemMessageItem(item ojson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+	if itemType != "" && itemType != "message" {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	return role == "system" || role == "developer"
+}
+
+// splitResponsesSystemContent extracts text parts to hoist into system_instruction
+// and preserves any forwardable non-text parts (such as images, inline documents, or audio)
+// so leading system/developer items never silently drop media attachments.
+func splitResponsesSystemContent(content ojson.Result) (string, [][]byte) {
+	if !content.Exists() {
+		return "", nil
+	}
+	if content.Type == ojson.String {
+		return content.String(), nil
+	}
+	var texts []string
+	var nonTextParts [][]byte
+	inspectPart := func(part ojson.Result) {
+		if part.Type == ojson.String {
+			if text := part.String(); text != "" {
+				texts = append(texts, text)
+			}
+			return
+		}
+		if !part.IsObject() {
+			return
+		}
+		partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
+		if partType == "" || partType == "input_text" || partType == "output_text" || partType == "text" {
+			if text := part.Get("text"); text.Exists() && text.Type == ojson.String {
+				if text.String() != "" {
+					texts = append(texts, text.String())
+				}
+				return
+			}
+		}
+		if converted, ok := responsesContentPartToInteractions(part); ok {
+			if ojson.GetBytesNoCopy(converted, "type").String() == "text" {
+				if text := ojson.GetBytesNoCopy(converted, "text").String(); text != "" {
+					texts = append(texts, text)
+				}
+				return
+			}
+			nonTextParts = append(nonTextParts, converted)
+		}
+	}
+	if content.IsObject() {
+		inspectPart(content)
+	} else if content.IsArray() {
+		content.ForEach(func(_, part ojson.Result) bool {
+			inspectPart(part)
+			return true
+		})
+	}
+	return strings.Join(texts, "\n"), nonTextParts
+}
+
+func buildResponsesUserInputStep(contentItems [][]byte) []byte {
+	stepDoc := ojson.NewDocString(`{"type":"user_input","content":[]}`)
+	translatorcommon.SetRawArrayItemsDoc(stepDoc, "content", contentItems)
+	return stepDoc.Bytes()
+}
+
+func extractLeadingResponsesSystemInstructions(input ojson.Result) ([]string, [][]byte, int) {
+	if !input.Exists() {
+		return nil, nil, 0
+	}
+	if input.IsObject() {
+		if !isResponsesSystemMessageItem(input) {
+			return nil, nil, 0
+		}
+		text, nonTextParts := splitResponsesSystemContent(input.Get("content"))
+		var texts []string
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+		var preservedSteps [][]byte
+		if len(nonTextParts) > 0 {
+			preservedSteps = append(preservedSteps, buildResponsesUserInputStep(nonTextParts))
+		}
+		return texts, preservedSteps, 1
+	}
+	if !input.IsArray() {
+		return nil, nil, 0
+	}
+	var texts []string
+	var preservedSteps [][]byte
+	consumed := 0
+	input.ForEach(func(_, item ojson.Result) bool {
+		if !isResponsesSystemMessageItem(item) {
+			return false
+		}
+		consumed++
+		text, nonTextParts := splitResponsesSystemContent(item.Get("content"))
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+		if len(nonTextParts) > 0 {
+			preservedSteps = append(preservedSteps, buildResponsesUserInputStep(nonTextParts))
+		}
+		return true
+	})
+	return texts, preservedSteps, consumed
+}
+
+func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, skipLeading int, preservedLeadingSteps [][]byte, forAntigravity, replayDevin, devinModel bool, drops *translatorcommon.UserTurnDrops) {
 	functionNamesByCallID := make(map[string]string)
-	items := make([][]byte, 0)
+	items := make([][]byte, 0, len(preservedLeadingSteps))
+	items = append(items, preservedLeadingSteps...)
 	if input.Type == ojson.String {
 		items = append(items, interactionsTextStep("user_input", input.String()))
 	} else if input.IsArray() {
+		idx := 0
 		input.ForEach(func(_, item ojson.Result) bool {
-			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayDevin, drops); converted != nil {
+			if idx < skipLeading {
+				idx++
+				return true
+			}
+			idx++
+			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayDevin, devinModel, drops); converted != nil {
 				items = append(items, converted)
 			}
 			return true
 		})
 	} else if input.IsObject() {
-		if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity, replayDevin, drops); converted != nil {
-			items = append(items, converted)
+		if skipLeading == 0 {
+			if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity, replayDevin, devinModel, drops); converted != nil {
+				items = append(items, converted)
+			}
 		}
 	}
 	if len(items) > 0 {
@@ -260,20 +398,25 @@ func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, f
 }
 
 // responsesUserTurnDrops returns drops when the item is a real user turn. A
-// system or developer message is also sent as a user_input step, but it is not
-// the user's own turn and must never be refused or hide an emptied one.
+// mid-conversation system or developer message is sent as a user_input step,
+// but it is not the user's own turn and must never be refused or hide an emptied one.
 func responsesUserTurnDrops(role string, drops *translatorcommon.UserTurnDrops) *translatorcommon.UserTurnDrops {
+	role = strings.ToLower(strings.TrimSpace(role))
 	if role == "" || role == "user" {
 		return drops
 	}
 	return nil
 }
 
-func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID map[string]string, forAntigravity, replayDevin bool, drops *translatorcommon.UserTurnDrops) []byte {
-	switch item.Get("type").String() {
+func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID map[string]string, forAntigravity, replayDevin, devinModel bool, drops *translatorcommon.UserTurnDrops) []byte {
+	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	if itemType == "" && role != "" {
+		itemType = "message"
+	}
+	switch itemType {
 	case "message":
 		stepType := "user_input"
-		role := item.Get("role").String()
 		turnDrops := responsesUserTurnDrops(role, drops)
 		if role == "assistant" || role == "model" {
 			stepType = "model_output"
@@ -306,17 +449,17 @@ func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID m
 	case "function_call_output", "custom_tool_call_output":
 		return responsesFunctionOutputToInteractions(item, functionNamesByCallID, forAntigravity)
 	case "reasoning":
-		return responsesReasoningToInteractions(item, replayDevin)
+		return responsesReasoningToInteractions(item, replayDevin, devinModel)
 	case "input_text", "output_text", "text":
 		stepType := "user_input"
-		if item.Get("type").String() == "output_text" {
+		if itemType == "output_text" {
 			stepType = "model_output"
 		}
 		return interactionsTextStep(stepType, item.Get("text").String())
 	case "input_image", "output_image", "input_file", "input_audio", "input_video":
 		stepType := "user_input"
 		var turnDrops *translatorcommon.UserTurnDrops
-		if item.Get("type").String() == "output_image" {
+		if itemType == "output_image" {
 			stepType = "model_output"
 		} else {
 			turnDrops = drops
@@ -328,7 +471,7 @@ func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID m
 	default:
 		if content := item.Get("content"); content.Exists() {
 			stepDoc := ojson.NewDocString(`{"type":"user_input","content":[]}`)
-			appendResponsesContentToInteractionsDoc(stepDoc, content, responsesUserTurnDrops(item.Get("role").String(), drops))
+			appendResponsesContentToInteractionsDoc(stepDoc, content, responsesUserTurnDrops(role, drops))
 			return stepDoc.Bytes()
 		}
 	}
@@ -551,18 +694,14 @@ func responsesFunctionOutputToInteractions(item ojson.Result, functionNamesByCal
 }
 
 // responsesReasoningToInteractions restores supported signatures on tool-call turns.
-func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byte {
+func responsesReasoningToInteractions(item ojson.Result, replayDevin, devinModel bool) []byte {
 	content := item.Get("encrypted_content")
 	if content.Type != ojson.String {
 		return nil
 	}
 	raw := content.String()
 	sig := strings.TrimSpace(raw)
-	openAI := replayDevin && signature.IsDevinOpenAIReasoningSignature(raw)
-	// Devin issues Gemini thought signatures in the unprefixed Vertex bare-Tink envelope.
-	// Replay only that shape: Devin rejects a request whose signature it cannot verify.
-	gemini := replayDevin && !strings.Contains(sig, "#") && signature.IsGeminiVertexBareTinkSignature(sig)
-	if !openAI && !gemini && !strings.HasPrefix(sig, "sealed.v1.") {
+	if sig == "" {
 		return nil
 	}
 	var texts []string
@@ -572,15 +711,57 @@ func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byt
 		}
 		return true
 	})
-	stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
-	_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
-	if openAI {
-		sig = raw
-		_ = stepDoc.Set("signature_type", "openai")
-	} else if gemini {
-		_ = stepDoc.Set("signature_type", "gemini")
+	if replayDevin {
+		openAI := signature.IsDevinOpenAIReasoningSignature(raw)
+		// Devin issues Gemini thought signatures in the unprefixed Vertex bare-Tink envelope.
+		// Replay only that shape: Devin rejects a request whose signature it cannot verify.
+		gemini := !strings.Contains(sig, "#") && signature.IsGeminiVertexBareTinkSignature(sig)
+		if !openAI && !gemini && !strings.HasPrefix(sig, "sealed.v1.") {
+			return nil
+		}
+		stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
+		_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
+		if openAI {
+			sig = raw
+			_ = stepDoc.Set("signature_type", "openai")
+		} else if gemini {
+			_ = stepDoc.Set("signature_type", "gemini")
+		}
+		_ = stepDoc.Set("signature", sig)
+		return stepDoc.Bytes()
 	}
+	if strings.HasPrefix(sig, "sealed.v1.") {
+		stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
+		_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
+		_ = stepDoc.Set("signature", sig)
+		return stepDoc.Bytes()
+	}
+	if devinModel || strings.Contains(sig, "#") {
+		return nil
+	}
+	info, errInspect := signature.InspectGeminiThoughtSignature(sig, signature.GeminiThoughtSignatureValidationOptions{
+		RequireKnownEnvelope: true,
+	})
+	if errInspect != nil || info == nil || info.IsBypassSentinel {
+		return nil
+	}
+	// Only replay Google AI Studio / Google AI Ultra protobuf-field-2 Gemini thought
+	// signatures outside the Devin route; bare Tink signatures belong to Devin/Vertex
+	// and must not cross routes.
+	if info.Envelope != signature.GeminiThoughtSignatureEnvelopeProtobufField2 {
+		return nil
+	}
+	stepDoc := ojson.NewDocString(`{"type":"thought","signature":""}`)
 	_ = stepDoc.Set("signature", sig)
+	if len(texts) > 0 {
+		summaryItems := make([][]byte, 0, len(texts))
+		for _, text := range texts {
+			partDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = partDoc.Set("text", text)
+			summaryItems = append(summaryItems, partDoc.Bytes())
+		}
+		translatorcommon.SetRawArrayItemsDoc(stepDoc, "summary", summaryItems)
+	}
 	return stepDoc.Bytes()
 }
 

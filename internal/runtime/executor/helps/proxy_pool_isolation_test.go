@@ -247,3 +247,86 @@ func TestProxyPoolDropsUnexpectedlyClosedConnection(t *testing.T) {
 		t.Fatalf("connections = %d, want a fresh dial after the peer closed", got)
 	}
 }
+
+func TestProxyPoolCredentialSecretScope_CamelCaseAndNestedLayouts(t *testing.T) {
+	ResetProxyTransports()
+	t.Cleanup(ResetProxyTransports)
+	cfg := enabledPoolConfig()
+
+	camelRefreshA := poolAuth("", poolEnabled())
+	camelRefreshA.Metadata = map[string]any{"refreshToken": "rt-alpha"}
+	camelRefreshB := poolAuth("", poolEnabled())
+	camelRefreshB.Metadata = map[string]any{"refreshToken": "rt-beta"}
+	snakeRefreshA := poolAuth("", poolEnabled())
+	snakeRefreshA.Metadata = map[string]any{"refresh_token": "rt-alpha"}
+
+	if got := proxyPoolCredentialSecretScope(camelRefreshA); got == "" {
+		t.Fatal("proxyPoolCredentialSecretScope returned empty for camelCase refreshToken")
+	}
+	if proxyPoolScope(camelRefreshA) == proxyPoolAnonymousScope {
+		t.Fatal("camelCase refreshToken fell back to anonymous scope")
+	}
+	if proxyPoolScope(camelRefreshA) != proxyPoolScope(snakeRefreshA) {
+		t.Fatalf("camelCase refreshToken scope %q != snake_case scope %q", proxyPoolScope(camelRefreshA), proxyPoolScope(snakeRefreshA))
+	}
+	if pooledProxyTransport("direct", cfg, camelRefreshA) == pooledProxyTransport("direct", cfg, camelRefreshB) {
+		t.Fatal("distinct camelCase refreshToken credentials shared one pooled transport")
+	}
+
+	camelAccessA := poolAuth("", poolEnabled())
+	camelAccessA.Metadata = map[string]any{"accessToken": "at-alpha"}
+	camelAccessB := poolAuth("", poolEnabled())
+	camelAccessB.Metadata = map[string]any{"accessToken": "at-beta"}
+	snakeAccessA := poolAuth("", poolEnabled())
+	snakeAccessA.Metadata = map[string]any{"access_token": "at-alpha"}
+
+	if proxyPoolScope(camelAccessA) != proxyPoolScope(snakeAccessA) {
+		t.Fatalf("camelCase accessToken scope %q != snake_case scope %q", proxyPoolScope(camelAccessA), proxyPoolScope(snakeAccessA))
+	}
+	if pooledProxyTransport("direct", cfg, camelAccessA) == pooledProxyTransport("direct", cfg, camelAccessB) {
+		t.Fatal("distinct camelCase accessToken credentials shared one pooled transport")
+	}
+
+	nestedRefreshAny := poolAuth("", poolEnabled())
+	nestedRefreshAny.Metadata = map[string]any{"token": map[string]any{"refreshToken": "rt-alpha", "accessToken": "at-ignored"}}
+	if proxyPoolScope(nestedRefreshAny) != proxyPoolScope(snakeRefreshA) {
+		t.Fatalf("nested token.refreshToken scope %q != snake_case refresh scope %q", proxyPoolScope(nestedRefreshAny), proxyPoolScope(snakeRefreshA))
+	}
+
+	nestedAccessMapStr := poolAuth("", poolEnabled())
+	nestedAccessMapStr.Metadata = map[string]any{"token": map[string]string{"access_token": "at-alpha"}}
+	if proxyPoolScope(nestedAccessMapStr) != proxyPoolScope(snakeAccessA) {
+		t.Fatalf("nested token map[string]string access_token scope %q != snake_case access scope %q", proxyPoolScope(nestedAccessMapStr), proxyPoolScope(snakeAccessA))
+	}
+
+	nestedTokenCap := poolAuth("", poolEnabled())
+	nestedTokenCap.Metadata = map[string]any{"Token": map[string]any{"accessToken": "at-beta"}}
+	if proxyPoolScope(nestedTokenCap) != proxyPoolScope(camelAccessB) {
+		t.Fatalf("nested Token.accessToken scope %q != access scope %q", proxyPoolScope(nestedTokenCap), proxyPoolScope(camelAccessB))
+	}
+
+	nestedSIWC := poolAuth("", poolEnabled())
+	nestedSIWC.Metadata = map[string]any{"siwc": map[string]any{"refresh_token": "rt-siwc"}}
+	if proxyPoolScope(nestedSIWC) == proxyPoolAnonymousScope {
+		t.Fatal("nested siwc.refresh_token fell back to anonymous scope")
+	}
+
+	// Refresh token in nested map still takes precedence over top-level access token.
+	mixedPriority := poolAuth("", poolEnabled())
+	mixedPriority.Metadata = map[string]any{
+		"accessToken": "at-alpha",
+		"token":       map[string]any{"refreshToken": "rt-alpha"},
+	}
+	if proxyPoolScope(mixedPriority) != proxyPoolScope(snakeRefreshA) {
+		t.Fatalf("nested refreshToken should win over top-level accessToken: got %q, want %q", proxyPoolScope(mixedPriority), proxyPoolScope(snakeRefreshA))
+	}
+
+	// Rotating a camelCase token in-place under a stable Auth.ID switches pools.
+	rotatedBefore := poolAuth("stable-camel", poolEnabled())
+	rotatedBefore.Metadata = map[string]any{"accessToken": "at-old"}
+	rotatedAfter := poolAuth("stable-camel", poolEnabled())
+	rotatedAfter.Metadata = map[string]any{"accessToken": "at-new"}
+	if pooledProxyTransport("direct", cfg, rotatedBefore) == pooledProxyTransport("direct", cfg, rotatedAfter) {
+		t.Fatal("rotating camelCase accessToken under stable Auth.ID reused old pool")
+	}
+}

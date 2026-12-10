@@ -198,6 +198,9 @@ func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
 	const canonical = "request.generationConfig"
 	const alias = "request.generation_config"
+	if current := doc.Get(canonical); current.Exists() && !current.IsObject() {
+		_ = doc.SetRaw(canonical, "{}")
+	}
 	const maxOutputTokens = canonical + ".maxOutputTokens"
 	const snakeMaxOutputTokens = canonical + ".max_output_tokens"
 	if current, alternate := doc.Get(maxOutputTokens), doc.Get(snakeMaxOutputTokens); current.Exists() && alternate.Exists() {
@@ -210,6 +213,7 @@ func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 	if !snake.Exists() {
 		return
 	}
+	mergeFailed := false
 	if snake.IsObject() {
 		// Keep non-thinking siblings and prefer the canonical container when
 		// both spellings supply the same proto field.
@@ -217,11 +221,23 @@ func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 			return strings.ReplaceAll(strings.ToLower(key), "_", "")
 		}
 		seen := make(map[string]string)
+		canonicalReady := false
 		if current := doc.Get(canonical); current.IsObject() {
+			canonicalReady = true
 			current.ForEach(func(key, _ ojson.Result) bool {
 				seen[protoKey(key.String())] = key.String()
 				return true
 			})
+		}
+		ensureCanonicalObject := func() bool {
+			if canonicalReady {
+				return true
+			}
+			if errSet := doc.SetRaw(canonical, "{}"); errSet != nil {
+				return false
+			}
+			canonicalReady = true
+			return true
 		}
 		snake.ForEach(func(key, value ojson.Result) bool {
 			normalized := protoKey(key.String())
@@ -230,18 +246,29 @@ func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
 			}
 			existing, duplicate := seen[normalized]
 			if !duplicate {
-				_ = doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw)
+				if !ensureCanonicalObject() {
+					mergeFailed = true
+					return true
+				}
+				if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+					mergeFailed = true
+					return true
+				}
 				seen[normalized] = key.String()
 			} else if normalized == "maxoutputtokens" {
 				path := canonical + "." + ojson.Escape(existing)
 				if stricterAntigravityMaxTokens(value, doc.Get(path)) {
-					_ = doc.SetRaw(path, value.Raw)
+					if errSet := doc.SetRaw(path, value.Raw); errSet != nil {
+						mergeFailed = true
+					}
 				}
 			}
 			return true
 		})
 	}
-	_ = util.DeleteJSONDocIfExists(doc, alias)
+	if !mergeFailed {
+		_ = util.DeleteJSONDocIfExists(doc, alias)
+	}
 }
 
 // stricterAntigravityMaxTokens prefers the lower positive caller limit.

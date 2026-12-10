@@ -59,6 +59,7 @@ func (h *Host) HandleUsage(ctx context.Context, usage pluginapi.UsageRecord) err
 			delivery.Detail.TextOutputTokens = coreusage.CloneInt64Ptr(usage.Detail.TextOutputTokens)
 			delivery.Detail.ImageOutputTokens = coreusage.CloneInt64Ptr(usage.Detail.ImageOutputTokens)
 			delivery.Detail.AudioOutputTokens = coreusage.CloneInt64Ptr(usage.Detail.AudioOutputTokens)
+			delivery.Detail.Measurements = pluginapi.UsageMeasurementsPtr(usage.Detail.MeasurementSlice())
 			if errDelivery := h.deliverExternalUsageRecord(ctx, record.id, delivery); errDelivery != nil {
 				return errDelivery
 			}

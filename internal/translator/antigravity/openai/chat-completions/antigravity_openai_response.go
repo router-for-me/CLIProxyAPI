@@ -145,18 +145,20 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 	}
 
 	// Cache the finish reason - do NOT set it in output yet (will be set on final chunk)
-	if finishReasonResult := ojson.GetBytesNoCopy(rawJSON, "response.candidates.0.finishReason"); finishReasonResult.Type == ojson.String {
-		if reason := strings.TrimSpace(finishReasonResult.String()); reason != "" {
-			params.UpstreamFinishReason = strings.Clone(strings.ToUpper(reason))
-		}
+	if reason, ok := translatorcommon.AntigravityTerminalFinishReason(rawJSON); ok {
+		params.UpstreamFinishReason = strings.Clone(reason)
 	}
 
 	// Extract usage metadata (token counts). FilterSSEUsageMetadata renames
 	// non-terminal usage to cpaUsageMetadata, so retain the latest copy for [DONE]
 	// instead of treating an intermediate chunk as terminal.
 	usageResult := ojson.GetBytesNoCopy(rawJSON, "response.usageMetadata")
-	if !usageResult.Exists() {
-		if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "response.cpaUsageMetadata"); pendingUsage.Exists() {
+	if !usageResult.IsObject() {
+		usageResult = ojson.GetBytesNoCopy(rawJSON, "response.usage_metadata")
+	}
+	hasUsage := usageResult.IsObject()
+	if !hasUsage {
+		if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "response.cpaUsageMetadata"); pendingUsage.IsObject() {
 			params.PendingUsageMetadata = append(params.PendingUsageMetadata[:0], pendingUsage.Raw...)
 		}
 	}
@@ -424,7 +426,7 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 		hasNonEmptyDelta = textContent.Len() > 0 || reasoningContent.Len() > 0 || hasToolCallsArray || imageCount > 0 || unsupportedMedia
 	}
 
-	if !params.SawFinishReason && params.UpstreamFinishReason != "" && usageResult.Exists() && appendAntigravityOpenAIToolCallCloses(templateDoc, params) {
+	if !params.SawFinishReason && params.UpstreamFinishReason != "" && hasUsage && appendAntigravityOpenAIToolCallCloses(templateDoc, params) {
 		hasDeltaContent = true
 		hasNonEmptyDelta = true
 		params.ActiveToolCall = nil
@@ -436,7 +438,7 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 	// across chunks and keep streaming afterwards, and finalizing early would make
 	// strict clients drop the remaining content. When upstream never sends
 	// finishReason at all, the [DONE] branch synthesizes the terminal chunk.
-	isFinalChunk := !params.SawFinishReason && params.UpstreamFinishReason != "" && usageResult.Exists()
+	isFinalChunk := !params.SawFinishReason && params.UpstreamFinishReason != "" && hasUsage
 
 	if isFinalChunk {
 		finishReason, nativeFinishReason := resolveOpenAIFinishReason(params)
@@ -455,11 +457,11 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 		return [][]byte{}
 	}
 
-	if usageResult.Exists() {
+	if hasUsage {
 		setOpenAIUsageMetadataDoc(templateDoc, usageResult)
 	}
 
-	if !hasDeltaContent && !usageResult.Exists() {
+	if !hasDeltaContent && !hasUsage {
 		return [][]byte{}
 	}
 
@@ -475,7 +477,7 @@ func buildAntigravityOpenAITerminalChunkDoc(params *convertCliResponseToOpenAICh
 	if params.ResponseID != "" {
 		_ = terminalDoc.Set("id", params.ResponseID)
 	}
-	if usageResult.Exists() {
+	if usageResult.IsObject() {
 		setOpenAIUsageMetadataDoc(terminalDoc, usageResult)
 	}
 	_ = terminalDoc.Set("choices.0.finish_reason", finishReason)
@@ -674,14 +676,25 @@ func isAntigravityContentFilterFinishReason(reason string) bool {
 	}
 }
 
+func antigravityUsageField(usageResult ojson.Result, camel, snake string) ojson.Result {
+	if v := usageResult.Get(camel); v.Exists() && v.Type != ojson.Null {
+		return v
+	}
+	if v := usageResult.Get(snake); v.Exists() && v.Type != ojson.Null {
+		return v
+	}
+	return ojson.Result{}
+}
+
 func setOpenAIUsageMetadataDoc(templateDoc *ojson.Doc, usageResult ojson.Result) {
-	cachedTokenCount := usageResult.Get("cachedContentTokenCount").Int()
-	_ = templateDoc.Set("usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
-	if totalTokenCountResult := usageResult.Get("totalTokenCount"); totalTokenCountResult.Exists() {
+	cachedTokenCount := antigravityUsageField(usageResult, "cachedContentTokenCount", "cached_content_token_count").Int()
+	candidatesTokenCount := antigravityUsageField(usageResult, "candidatesTokenCount", "candidates_token_count").Int()
+	thoughtsTokenCount := antigravityUsageField(usageResult, "thoughtsTokenCount", "thoughts_token_count").Int()
+	_ = templateDoc.Set("usage.completion_tokens", candidatesTokenCount+thoughtsTokenCount)
+	if totalTokenCountResult := antigravityUsageField(usageResult, "totalTokenCount", "total_token_count"); totalTokenCountResult.Exists() {
 		_ = templateDoc.Set("usage.total_tokens", totalTokenCountResult.Int())
 	}
-	promptTokenCount := usageResult.Get("promptTokenCount").Int()
-	thoughtsTokenCount := usageResult.Get("thoughtsTokenCount").Int()
+	promptTokenCount := antigravityUsageField(usageResult, "promptTokenCount", "prompt_token_count").Int()
 	_ = templateDoc.Set("usage.prompt_tokens", promptTokenCount)
 	if thoughtsTokenCount > 0 {
 		_ = templateDoc.Set("usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)

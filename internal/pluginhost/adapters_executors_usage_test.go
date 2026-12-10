@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -19,6 +20,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -1883,4 +1885,977 @@ func TestExecutorAdapterExecuteStreamDeliveryErrorAfterTerminalChunkPublishesFai
 	if !rec.Failed {
 		t.Fatal("rec.Failed = false, want true on non-canceled delivery error")
 	}
+}
+
+func TestExecutorAdapterEmptyStreamReleasesDeliverySupportBeforeConsumerAck(t *testing.T) {
+	const provider = "plugin-empty-release-support"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-empty-release-support", plugin)
+
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "executor-empty-release-support"})
+	host := newHostWithRecords(executorRecord)
+
+	streamChunks := make(chan pluginapi.ExecutorStreamChunk)
+	close(streamChunks)
+
+	exec := &fakeExecutor{
+		identifier: provider,
+		executeStream: func(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			return pluginapi.ExecutorStreamResponse{Chunks: streamChunks}, nil
+		},
+	}
+
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "auth-empty-release-support", Provider: provider}
+	deliveryCtx, finishDelivery := coreusage.WithStreamDelivery(context.Background())
+	defer finishDelivery(nil)
+
+	streamRes, err := adapter.ExecuteStream(deliveryCtx, auth, coreexecutor.Request{
+		Model:   "test-model",
+		Payload: []byte("{\"model\":\"test-model\",\"stream\":true}"),
+	}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:         true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+
+	for range streamRes.Chunks {
+	}
+
+	// Before downstream acknowledges delivery (e.g., while AuthManager retries onto
+	// another executor), the abandoned empty attempt must already have released
+	// StreamDeliverySupported.
+	if coreusage.StreamDeliverySupported(deliveryCtx) {
+		t.Fatal("StreamDeliverySupported(deliveryCtx) = true after abandoned empty stream closed, want false")
+	}
+	finishDelivery(nil)
+	_ = plugin.waitRecord(t, 2*time.Second)
+}
+
+func TestExecutorAdapterErrorChunkReleasesDeliverySupportBeforeChunkRead(t *testing.T) {
+	const provider = "plugin-errchunk-release-support"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-errchunk-release-support", plugin)
+
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "executor-errchunk-release-support"})
+	host := newHostWithRecords(executorRecord)
+
+	streamChunks := make(chan pluginapi.ExecutorStreamChunk, 1)
+	streamChunks <- pluginapi.ExecutorStreamChunk{Err: errors.New("bootstrap failed")}
+
+	exec := &fakeExecutor{
+		identifier: provider,
+		executeStream: func(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			return pluginapi.ExecutorStreamResponse{Chunks: streamChunks}, nil
+		},
+	}
+
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+		[]sdktranslator.Format{sdktranslator.FormatGemini},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "auth-errchunk-release-support", Provider: provider}
+	deliveryCtx, finishDelivery := coreusage.WithStreamDelivery(context.Background())
+	defer finishDelivery(nil)
+
+	streamRes, err := adapter.ExecuteStream(deliveryCtx, auth, coreexecutor.Request{
+		Model:   "test-model",
+		Payload: []byte("{\"model\":\"test-model\",\"stream\":true}"),
+	}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:         true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+
+	chunk, ok := <-streamRes.Chunks
+	if !ok || chunk.Err == nil {
+		t.Fatalf("first chunk = (%+v, ok=%v), want error chunk", chunk, ok)
+	}
+	// Before streamChunks even closes or downstream acknowledges delivery, reading
+	// the error chunk must already observe StreamDeliverySupported == false so an
+	// immediate AuthManager retry cannot inherit early-cancel support.
+	if coreusage.StreamDeliverySupported(deliveryCtx) {
+		t.Fatal("StreamDeliverySupported(deliveryCtx) = true after error chunk read, want false")
+	}
+
+	close(streamChunks)
+	for range streamRes.Chunks {
+	}
+	finishDelivery(nil)
+	_ = plugin.waitRecord(t, 2*time.Second)
+}
+
+func TestExecutorAdapterPropagatesUsageMeasurementsNonStreamAndStream(t *testing.T) {
+	const provider = "plugin-metered-usage"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-metered-usage", plugin)
+
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+	host := newHostWithRecords(executorRecord)
+
+	credits := 0.01
+	zeroVal := 0.0
+	exec := &fakeExecutor{
+		identifier: provider,
+		execute: func(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+			return pluginapi.ExecutorResponse{
+				Payload: []byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"credit":0.01}}`),
+				UsageMeasurements: []pluginapi.UsageMeasurement{
+					{Name: "credits", Value: &credits, Unit: "credits"},
+					{Name: "zero_check", Value: &zeroVal, Unit: "credits"},
+					{Name: "missing_value", Value: nil, Unit: "credits"},
+				},
+			}, nil
+		},
+		executeStream: func(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			ch := make(chan pluginapi.ExecutorStreamChunk, 3)
+			ch <- pluginapi.ExecutorStreamChunk{Payload: []byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")}
+			ch <- pluginapi.ExecutorStreamChunk{
+				Payload: []byte("data: {\"choices\":[],\"usage\":{\"credit\":0.01}}\n\n"),
+				UsageMeasurements: []pluginapi.UsageMeasurement{
+					{Name: "credits", Value: &credits, Unit: "credits"},
+				},
+			}
+			ch <- pluginapi.ExecutorStreamChunk{Payload: []byte("data: [DONE]\n\n")}
+			close(ch)
+			return pluginapi.ExecutorStreamResponse{
+				Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
+				Chunks:  ch,
+			}, nil
+		},
+	}
+
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "auth-workbuddy-1", Provider: provider}
+	req := coreexecutor.Request{
+		Model:   "workbuddy-model",
+		Payload: []byte(`{"model":"workbuddy-model","messages":[{"role":"user","content":"hi"}]}`),
+	}
+	opts := coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+	}
+
+	if _, errExec := adapter.Execute(context.Background(), auth, req, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v", errExec)
+	}
+	nonStreamRec := plugin.waitRecord(t, 2*time.Second)
+	if nonStreamRec.Detail.InputTokens != 10 || nonStreamRec.Detail.OutputTokens != 5 || nonStreamRec.Detail.TotalTokens != 15 {
+		t.Fatalf("non-stream tokens = %+v, want 10/5/15", nonStreamRec.Detail)
+	}
+	nonStreamMeasurements := nonStreamRec.Detail.MeasurementSlice()
+	if len(nonStreamMeasurements) != 2 {
+		t.Fatalf("non-stream measurements = %+v, want 2 entries", nonStreamMeasurements)
+	}
+	if nonStreamMeasurements[0].Name != "workbuddy:credits" ||
+		nonStreamMeasurements[0].Value == nil ||
+		*nonStreamMeasurements[0].Value != 0.01 ||
+		nonStreamMeasurements[0].Unit != "credits" {
+		t.Fatalf("non-stream measurement[0] = %+v", nonStreamMeasurements[0])
+	}
+	if nonStreamMeasurements[1].Name != "workbuddy:zero_check" ||
+		nonStreamMeasurements[1].Value == nil ||
+		*nonStreamMeasurements[1].Value != 0 {
+		t.Fatalf("non-stream measurement[1] = %+v, want explicit 0", nonStreamMeasurements[1])
+	}
+
+	streamRes, errStream := adapter.ExecuteStream(context.Background(), auth, req, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         true,
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	for range streamRes.Chunks {
+	}
+	streamRec := plugin.waitRecord(t, 2*time.Second)
+	if streamRec.Detail.InputTokens != 0 || streamRec.Detail.OutputTokens != 0 || streamRec.Detail.TotalTokens != 0 {
+		t.Fatalf("stream tokens = %+v, want untouched zero tokens", streamRec.Detail)
+	}
+	streamMeasurements := streamRec.Detail.MeasurementSlice()
+	if len(streamMeasurements) != 1 ||
+		streamMeasurements[0].Name != "workbuddy:credits" ||
+		streamMeasurements[0].Value == nil ||
+		*streamMeasurements[0].Value != 0.01 ||
+		streamMeasurements[0].Unit != "credits" {
+		t.Fatalf("stream measurements = %+v, want workbuddy:credits=0.01", streamMeasurements)
+	}
+}
+
+func TestExecutorAdapterStreamUsageMeasurementsCoexistWithTokensAndFilterEmptyChunks(t *testing.T) {
+	provider := "workbuddy-coexist"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-executor-usage-measurements-coexist", plugin)
+
+	credit := 0.015
+	zero := 0.0
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy-plugin"})
+	host := newHostWithRecords(executorRecord)
+	exec := &fakeExecutor{
+		identifier: provider,
+		executeStream: func(_ context.Context, _ pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			chunks := make(chan pluginapi.ExecutorStreamChunk, 4)
+			chunks <- pluginapi.ExecutorStreamChunk{
+				Payload: []byte("data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"),
+			}
+			chunks <- pluginapi.ExecutorStreamChunk{
+				Payload: []byte("data: {\"id\":\"chatcmpl-2\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n"),
+			}
+			chunks <- pluginapi.ExecutorStreamChunk{
+				Payload: []byte("data: [DONE]\n\n"),
+			}
+			// End-of-stream measurement-only chunk (as emitted by host.stream.close).
+			chunks <- pluginapi.ExecutorStreamChunk{
+				UsageMeasurements: []pluginapi.UsageMeasurement{
+					{Name: "credits", Value: &credit, Unit: "credits"},
+					{Name: "workbuddy.zero", Value: &zero},
+					{Name: "omitted_value", Value: nil},
+				},
+			}
+			close(chunks)
+			return pluginapi.ExecutorStreamResponse{
+				Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
+				Chunks:  chunks,
+			}, nil
+		},
+	}
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "wb-auth-2", Provider: provider}
+	req := coreexecutor.Request{Model: "wb-model", Payload: []byte(`{"model":"wb-model","stream":true}`)}
+	streamRes, errStream := adapter.ExecuteStream(context.Background(), auth, req, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         true,
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+
+	var receivedPayloads int
+	for chunk := range streamRes.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("unexpected chunk error: %v", chunk.Err)
+		}
+		if len(chunk.Payload) == 0 {
+			t.Fatalf("empty measurement-only chunk leaked downstream")
+		}
+		receivedPayloads++
+	}
+	if receivedPayloads != 2 {
+		t.Fatalf("receivedPayloads = %d, want 2 data chunks (measurement-only close chunk must be filtered)", receivedPayloads)
+	}
+
+	rec := plugin.waitRecord(t, 2*time.Second)
+	if rec.Detail.InputTokens != 10 || rec.Detail.OutputTokens != 4 || rec.Detail.TotalTokens != 14 {
+		t.Fatalf("tokens = %+v, want 10/4/14 untouched", rec.Detail)
+	}
+	gotMeasurements := rec.Detail.MeasurementSlice()
+	if len(gotMeasurements) != 2 {
+		t.Fatalf("measurements = %+v, want 2 valid measurements", gotMeasurements)
+	}
+	if gotMeasurements[0].Name != "workbuddy-plugin:credits" || *gotMeasurements[0].Value != 0.015 || gotMeasurements[0].Unit != "credits" {
+		t.Fatalf("measurement[0] = %+v, want workbuddy-plugin:credits=0.015", gotMeasurements[0])
+	}
+	if gotMeasurements[1].Name != "workbuddy-plugin:workbuddy.zero" || gotMeasurements[1].Value == nil || *gotMeasurements[1].Value != 0 {
+		t.Fatalf("measurement[1] = %+v, want workbuddy-plugin:workbuddy.zero=0", gotMeasurements[1])
+	}
+}
+
+func TestExecutorAdapterStreamFailurePreservesUsageMeasurements(t *testing.T) {
+	provider := "workbuddy-fail"
+	plugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-plugin-executor-usage-measurements-fail", plugin)
+
+	credit := 0.005
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+	host := newHostWithRecords(executorRecord)
+	exec := &fakeExecutor{
+		identifier: provider,
+		executeStream: func(_ context.Context, _ pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			chunks := make(chan pluginapi.ExecutorStreamChunk, 2)
+			chunks <- pluginapi.ExecutorStreamChunk{
+				Payload: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"),
+			}
+			chunks <- pluginapi.ExecutorStreamChunk{
+				Err: errors.New("upstream interrupted"),
+				UsageMeasurements: []pluginapi.UsageMeasurement{
+					{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+				},
+			}
+			close(chunks)
+			return pluginapi.ExecutorStreamResponse{Chunks: chunks}, nil
+		},
+	}
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+	)
+	adapter.provider = provider
+
+	auth := &coreauth.Auth{ID: "wb-auth-fail", Provider: provider}
+	streamRes, errStream := adapter.ExecuteStream(context.Background(), auth, coreexecutor.Request{Model: "wb-model"}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         true,
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	var gotErr error
+	for chunk := range streamRes.Chunks {
+		if chunk.Err != nil {
+			gotErr = chunk.Err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected stream chunk error")
+	}
+
+	rec := plugin.waitRecord(t, 2*time.Second)
+	if !rec.Failed {
+		t.Fatalf("rec.Failed = false, want true")
+	}
+	failedMeasurements := rec.Detail.MeasurementSlice()
+	if len(failedMeasurements) != 1 || *failedMeasurements[0].Value != 0.005 {
+		t.Fatalf("failed record measurements = %+v, want 0.005", failedMeasurements)
+	}
+}
+
+func TestExecutorAdapterDirectCollectorCapturesMeasurementsAndFiltersEmptyChunks(t *testing.T) {
+	credit := 0.04
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+	host := newHostWithRecords(executorRecord)
+	exec := &fakeExecutor{
+		identifier: "workbuddy",
+		execute: func(_ context.Context, _ pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+			return pluginapi.ExecutorResponse{
+				Payload: []byte(`{"id":"resp-direct"}`),
+				UsageMeasurements: []pluginapi.UsageMeasurement{
+					{Name: "credits", Value: &credit, Unit: "credits"},
+				},
+			}, nil
+		},
+		executeStream: func(_ context.Context, _ pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			chunks := make(chan pluginapi.ExecutorStreamChunk, 3)
+			chunks <- pluginapi.ExecutorStreamChunk{
+				Payload: []byte("data: {\"id\":\"chatcmpl-direct\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+			}
+			chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte("data: [DONE]\n\n")}
+			chunks <- pluginapi.ExecutorStreamChunk{
+				UsageMeasurements: []pluginapi.UsageMeasurement{
+					{Name: "credits", Value: &credit, Unit: "credits"},
+				},
+			}
+			close(chunks)
+			return pluginapi.ExecutorStreamResponse{Chunks: chunks}, nil
+		},
+	}
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, exec,
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+	)
+	adapter.provider = "workbuddy"
+
+	nonStreamCtx, nonStreamCollector := helps.WithPluginUsageMeasurementCollector(context.Background())
+	if _, errExec := adapter.Execute(nonStreamCtx, nil, coreexecutor.Request{Model: "wb-model"}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+	}); errExec != nil {
+		t.Fatalf("Execute() error = %v", errExec)
+	}
+	nonStreamGot := nonStreamCollector.Snapshot()
+	if len(nonStreamGot) != 1 || nonStreamGot[0].Name != "workbuddy:credits" || *nonStreamGot[0].Value != 0.04 {
+		t.Fatalf("non-stream collector = %+v, want workbuddy:credits=0.04", nonStreamGot)
+	}
+
+	streamCtx, streamCollector := helps.WithPluginUsageMeasurementCollector(context.Background())
+	streamRes, errStream := adapter.ExecuteStream(streamCtx, nil, coreexecutor.Request{Model: "wb-model"}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         true,
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	count := 0
+	for chunk := range streamRes.Chunks {
+		if len(chunk.Payload) == 0 {
+			t.Fatal("empty measurement-only chunk leaked on direct path")
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("stream payload count = %d, want 1", count)
+	}
+	streamGot := streamCollector.Snapshot()
+	if len(streamGot) != 1 || streamGot[0].Name != "workbuddy:credits" || *streamGot[0].Value != 0.04 {
+		t.Fatalf("stream collector = %+v, want workbuddy:credits=0.04", streamGot)
+	}
+}
+
+type mutatingUsageConsumer struct {
+	mu      sync.Mutex
+	records []pluginapi.UsageRecord
+	mutate  bool
+}
+
+func (c *mutatingUsageConsumer) HandleUsage(_ context.Context, record pluginapi.UsageRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.records = append(c.records, record)
+	if c.mutate && record.Detail.Measurements != nil && len(*record.Detail.Measurements) > 0 {
+		items := *record.Detail.Measurements
+		if items[0].Value != nil {
+			*items[0].Value = 999
+		}
+	}
+}
+
+func TestUsageAdapterAndExternalDeliveryDeepCloneMeasurements(t *testing.T) {
+	first := &mutatingUsageConsumer{mutate: true}
+	second := &mutatingUsageConsumer{}
+
+	host := newHostWithRecords(
+		capabilityRecord{
+			id: "consumer-1",
+			plugin: pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{UsagePlugin: first},
+			},
+		},
+		capabilityRecord{
+			id: "consumer-2",
+			plugin: pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{UsagePlugin: second},
+			},
+		},
+	)
+
+	credit := 0.01
+	externalMeasurements := []pluginapi.UsageMeasurement{
+		{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
+	}
+	externalRecord := pluginapi.UsageRecord{
+		Provider: "workbuddy",
+		Detail: pluginapi.UsageDetail{
+			Measurements: &externalMeasurements,
+		},
+	}
+	if errHandle := host.HandleUsage(context.Background(), externalRecord); errHandle != nil {
+		t.Fatalf("Host.HandleUsage() error = %v", errHandle)
+	}
+	if credit != 0.01 {
+		t.Fatalf("caller measurement mutated to %v, want 0.01", credit)
+	}
+	if len(second.records) != 1 {
+		t.Fatalf("second consumer records = %d, want 1", len(second.records))
+	}
+	secondMeasurements := second.records[0].Detail.MeasurementSlice()
+	if len(secondMeasurements) != 1 || secondMeasurements[0].Value == nil || *secondMeasurements[0].Value != 0.01 {
+		t.Fatalf("second consumer saw mutated value: %+v", secondMeasurements)
+	}
+
+	// Verify local usageAdapter deep-clones coreusage.Record.Detail.Measurements.
+	coreVal := 0.02
+	adapter := &usageAdapter{host: host, pluginID: "consumer-1", plugin: first}
+	adapter.HandleUsage(context.Background(), coreusage.Record{
+		Provider: "workbuddy",
+		Detail: coreusage.Detail{
+			Measurements: coreusage.MeasurementsPtr([]coreusage.Measurement{
+				{Name: "workbuddy.credits", Value: &coreVal, Unit: "credits"},
+			}),
+		},
+	})
+	if coreVal != 0.02 {
+		t.Fatalf("core usage record measurement mutated to %v, want 0.02", coreVal)
+	}
+}
+
+func TestStreamBridgeCloseMeasurementsSurvivePostTerminalCancel(t *testing.T) {
+	credit := 0.01
+	terminalPayload := []byte("data: {\"id\":\"chatcmpl-term\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n")
+	secondPayload := []byte("data: {\"id\":\"chatcmpl-term\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n")
+	queuedPayload := []byte("data: {\"id\":\"chatcmpl-term\",\"choices\":[{\"delta\":{\"content\":\"unread\"}}]}\n\n")
+
+	ownerCtx := withHostCallbackPluginID(context.Background(), "workbuddy")
+	emitChunk := func(t *testing.T, host *Host, streamID string, payload []byte) {
+		t.Helper()
+		raw, errMarshal := json.Marshal(rpcStreamEmitRequest{
+			StreamID: streamID,
+			Payload:  payload,
+		})
+		if errMarshal != nil {
+			t.Fatalf("marshal emit: %v", errMarshal)
+		}
+		if _, errEmit := host.callHostStreamEmit(ownerCtx, raw); errEmit != nil {
+			t.Fatalf("callHostStreamEmit: %v", errEmit)
+		}
+	}
+
+	closeWithMeasurement := func(t *testing.T, host *Host, streamID string) {
+		t.Helper()
+		raw, errMarshal := json.Marshal(rpcStreamCloseRequest{
+			StreamID: streamID,
+			UsageMeasurements: []pluginapi.UsageMeasurement{
+				{Name: "credits", Value: &credit, Unit: "credits"},
+			},
+		})
+		if errMarshal != nil {
+			t.Fatalf("marshal close: %v", errMarshal)
+		}
+		if _, errClose := host.callHostStreamClose(ownerCtx, raw); errClose != nil {
+			t.Fatalf("callHostStreamClose: %v", errClose)
+		}
+	}
+
+	t.Run("auth_backed", func(t *testing.T) {
+		const provider = "workbuddy-post-terminal-auth"
+		usagePlugin := newTestUsageCapturePlugin(provider)
+		registerTestUsagePlugin(t, "test-stream-bridge-close-post-terminal-auth", usagePlugin)
+
+		executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+		host := newHostWithRecords(executorRecord)
+		rpcClient := newStreamCallbackPluginClient()
+		rpcExec := &rpcPluginAdapter{
+			id:     "workbuddy",
+			host:   host,
+			client: rpcClient,
+		}
+		adapter := newExecutorAdapterForRecordForTest(host, executorRecord, &fakeExecutor{
+			identifier:    provider,
+			executeStream: rpcExec.ExecuteStream,
+		},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		)
+		adapter.provider = provider
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		streamRes, errStream := adapter.ExecuteStream(ctx, &coreauth.Auth{ID: "wb-auth-pt", Provider: provider}, coreexecutor.Request{
+			Model:   "wb-model",
+			Payload: []byte(`{"model":"wb-model","stream":true}`),
+		}, coreexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		waitForStreamCallbackPlugin(t, rpcClient)
+
+		emitChunk(t, host, rpcClient.streamID, terminalPayload)
+		emitChunk(t, host, rpcClient.streamID, secondPayload)
+		emitChunk(t, host, rpcClient.streamID, queuedPayload)
+
+		// Reading both the terminal frame and second frame guarantees terminalDelivered is set
+		// before cancellation while leaving queuedPayload unread in the streamBridge queue.
+		for i := 0; i < 2; i++ {
+			select {
+			case chunk, ok := <-streamRes.Chunks:
+				if !ok || chunk.Err != nil {
+					t.Fatalf("chunk[%d] = (%+v, ok=%v), want valid payload", i, chunk, ok)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for chunk[%d]", i)
+			}
+		}
+
+		// Close is acknowledged by host before client cancels.
+		closeWithMeasurement(t, host, rpcClient.streamID)
+		cancel()
+		for range streamRes.Chunks {
+		}
+
+		rec := usagePlugin.waitRecord(t, 2*time.Second)
+		if rec.Failed {
+			t.Fatalf("rec.Failed = true, want false after post-terminal disconnect")
+		}
+		got := rec.Detail.MeasurementSlice()
+		if len(got) != 1 || got[0].Name != "workbuddy:credits" || got[0].Value == nil || *got[0].Value != 0.01 || got[0].Unit != "credits" {
+			t.Fatalf("measurements = %+v, want workbuddy:credits=0.01 credits", got)
+		}
+	})
+
+	t.Run("direct_routed", func(t *testing.T) {
+		executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+		host := newHostWithRecords(executorRecord)
+		rpcClient := newStreamCallbackPluginClient()
+		rpcExec := &rpcPluginAdapter{
+			id:     "workbuddy",
+			host:   host,
+			client: rpcClient,
+		}
+		adapter := newExecutorAdapterForRecordForTest(host, executorRecord, &fakeExecutor{
+			identifier:    "workbuddy",
+			executeStream: rpcExec.ExecuteStream,
+		},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		)
+		adapter.provider = "workbuddy"
+
+		baseCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		execCtx, collector := helps.WithPluginUsageMeasurementCollector(baseCtx)
+		streamRes, errStream := adapter.ExecuteStream(execCtx, nil, coreexecutor.Request{
+			Model:   "wb-model",
+			Payload: []byte(`{"model":"wb-model","stream":true}`),
+		}, coreexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		waitForStreamCallbackPlugin(t, rpcClient)
+
+		emitChunk(t, host, rpcClient.streamID, terminalPayload)
+		emitChunk(t, host, rpcClient.streamID, secondPayload)
+		emitChunk(t, host, rpcClient.streamID, queuedPayload)
+
+		for i := 0; i < 2; i++ {
+			select {
+			case chunk, ok := <-streamRes.Chunks:
+				if !ok || chunk.Err != nil {
+					t.Fatalf("chunk[%d] = (%+v, ok=%v), want valid payload", i, chunk, ok)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for chunk[%d]", i)
+			}
+		}
+
+		// Close is acknowledged while queuedPayload is still unread, then ctx is canceled immediately.
+		closeWithMeasurement(t, host, rpcClient.streamID)
+		cancel()
+		for range streamRes.Chunks {
+		}
+
+		got := collector.Snapshot()
+		if len(got) != 1 || got[0].Name != "workbuddy:credits" || got[0].Value == nil || *got[0].Value != 0.01 || got[0].Unit != "credits" {
+			t.Fatalf("direct collector measurements = %+v, want workbuddy:credits=0.01 credits", got)
+		}
+	})
+}
+
+type callbackDuringExecuteStreamClient struct {
+	fn func(ctx context.Context, req rpcExecutorRequest) ([]byte, error)
+}
+
+func (c *callbackDuringExecuteStreamClient) Call(ctx context.Context, method string, request []byte) ([]byte, error) {
+	var req rpcExecutorRequest
+	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+		return nil, errUnmarshal
+	}
+	return c.fn(ctx, req)
+}
+
+func (c *callbackDuringExecuteStreamClient) Shutdown() {}
+
+func TestStreamInitialMeasurementsDoNotOverwriteEarlierCloseCallback(t *testing.T) {
+	initialZero := 0.0
+	finalCredit := 0.01
+	requestsVal := 1.0
+	ownerCtx := withHostCallbackPluginID(context.Background(), "workbuddy")
+
+	newSyncCloseRPCClient := func(t *testing.T, host *Host) *callbackDuringExecuteStreamClient {
+		t.Helper()
+		return &callbackDuringExecuteStreamClient{
+			fn: func(_ context.Context, req rpcExecutorRequest) ([]byte, error) {
+				emitRaw, errMarshalEmit := json.Marshal(rpcStreamEmitRequest{
+					StreamID: req.StreamID,
+					Payload:  []byte("data: {\"id\":\"chatcmpl-sync\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"),
+				})
+				if errMarshalEmit != nil {
+					return nil, errMarshalEmit
+				}
+				if _, errEmit := host.callHostStreamEmit(ownerCtx, emitRaw); errEmit != nil {
+					return nil, errEmit
+				}
+				closeRaw, errMarshalClose := json.Marshal(rpcStreamCloseRequest{
+					StreamID: req.StreamID,
+					UsageMeasurements: []pluginapi.UsageMeasurement{
+						{Name: "credits", Value: &finalCredit, Unit: "credits"},
+					},
+				})
+				if errMarshalClose != nil {
+					return nil, errMarshalClose
+				}
+				if _, errClose := host.callHostStreamClose(ownerCtx, closeRaw); errClose != nil {
+					return nil, errClose
+				}
+				return marshalRPCResult(rpcExecutorStreamResponse{
+					Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
+					UsageMeasurements: []pluginapi.UsageMeasurement{
+						{Name: "credits", Value: &initialZero, Unit: "credits"},
+						{Name: "requests", Value: &requestsVal, Unit: "requests"},
+					},
+				})
+			},
+		}
+	}
+
+	t.Run("auth_backed", func(t *testing.T) {
+		const provider = "workbuddy-sync-close-auth"
+		usagePlugin := newTestUsageCapturePlugin(provider)
+		registerTestUsagePlugin(t, "test-stream-sync-close-initial-baseline-auth", usagePlugin)
+
+		executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+		host := newHostWithRecords(executorRecord)
+		rpcExec := &rpcPluginAdapter{
+			id:     "workbuddy",
+			host:   host,
+			client: newSyncCloseRPCClient(t, host),
+		}
+		adapter := newExecutorAdapterForRecordForTest(host, executorRecord, &fakeExecutor{
+			identifier:    provider,
+			executeStream: rpcExec.ExecuteStream,
+		},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		)
+		adapter.provider = provider
+
+		streamRes, errStream := adapter.ExecuteStream(context.Background(), &coreauth.Auth{ID: "wb-sync", Provider: provider}, coreexecutor.Request{
+			Model:   "wb-model",
+			Payload: []byte(`{"model":"wb-model","stream":true}`),
+		}, coreexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		for range streamRes.Chunks {
+		}
+
+		rec := usagePlugin.waitRecord(t, 2*time.Second)
+		got := rec.Detail.MeasurementSlice()
+		if len(got) != 2 {
+			t.Fatalf("measurements = %+v, want 2 entries", got)
+		}
+		if got[0].Name != "workbuddy:credits" || *got[0].Value != 0.01 {
+			t.Fatalf("measurement[0] = %+v, want workbuddy:credits=0.01 (close value must win over initial 0)", got[0])
+		}
+		if got[1].Name != "workbuddy:requests" || *got[1].Value != 1.0 {
+			t.Fatalf("measurement[1] = %+v, want workbuddy:requests=1", got[1])
+		}
+	})
+
+	t.Run("direct_routed", func(t *testing.T) {
+		executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+		host := newHostWithRecords(executorRecord)
+		rpcExec := &rpcPluginAdapter{
+			id:     "workbuddy",
+			host:   host,
+			client: newSyncCloseRPCClient(t, host),
+		}
+		adapter := newExecutorAdapterForRecordForTest(host, executorRecord, &fakeExecutor{
+			identifier:    "workbuddy",
+			executeStream: rpcExec.ExecuteStream,
+		},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+			[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		)
+		adapter.provider = "workbuddy"
+
+		execCtx, collector := helps.WithPluginUsageMeasurementCollector(context.Background())
+		streamRes, errStream := adapter.ExecuteStream(execCtx, nil, coreexecutor.Request{
+			Model:   "wb-model",
+			Payload: []byte(`{"model":"wb-model","stream":true}`),
+		}, coreexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAI,
+			ResponseFormat: sdktranslator.FormatOpenAI,
+			Stream:         true,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		for range streamRes.Chunks {
+		}
+
+		got := collector.Snapshot()
+		if len(got) != 2 {
+			t.Fatalf("direct collector = %+v, want 2 entries", got)
+		}
+		if got[0].Name != "workbuddy:credits" || *got[0].Value != 0.01 {
+			t.Fatalf("direct measurement[0] = %+v, want workbuddy:credits=0.01", got[0])
+		}
+		if got[1].Name != "workbuddy:requests" || *got[1].Value != 1.0 {
+			t.Fatalf("direct measurement[1] = %+v, want workbuddy:requests=1", got[1])
+		}
+	})
+}
+
+func TestExecutorAdapterStreamSetupFailurePreservesAcceptedMeasurements(t *testing.T) {
+	const provider = "workbuddy-setup-fail"
+	usagePlugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-stream-setup-failure-measurements", usagePlugin)
+
+	credit := 0.01
+	ownerCtx := withHostCallbackPluginID(context.Background(), "workbuddy")
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+	host := newHostWithRecords(executorRecord)
+	rpcExec := &rpcPluginAdapter{
+		id:   "workbuddy",
+		host: host,
+		client: &callbackDuringExecuteStreamClient{
+			fn: func(_ context.Context, req rpcExecutorRequest) ([]byte, error) {
+				emitRaw, errMarshalEmit := json.Marshal(rpcStreamEmitRequest{
+					StreamID: req.StreamID,
+					UsageMeasurements: []pluginapi.UsageMeasurement{
+						{Name: "credits", Value: &credit, Unit: "credits"},
+					},
+				})
+				if errMarshalEmit != nil {
+					return nil, errMarshalEmit
+				}
+				if _, errEmit := host.callHostStreamEmit(ownerCtx, emitRaw); errEmit != nil {
+					return nil, errEmit
+				}
+				return nil, errors.New("stream setup failed after charge")
+			},
+		},
+	}
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, &fakeExecutor{
+		identifier:    provider,
+		executeStream: rpcExec.ExecuteStream,
+	},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+	)
+	adapter.provider = provider
+
+	_, errStream := adapter.ExecuteStream(context.Background(), &coreauth.Auth{ID: "wb-setup-fail", Provider: provider}, coreexecutor.Request{
+		Model:   "wb-model",
+		Payload: []byte(`{"model":"wb-model","stream":true}`),
+	}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         true,
+	})
+	if errStream == nil {
+		t.Fatal("ExecuteStream() error = nil, want setup failure")
+	}
+
+	rec := usagePlugin.waitRecord(t, 2*time.Second)
+	if !rec.Failed {
+		t.Fatal("rec.Failed = false, want true")
+	}
+	got := rec.Detail.MeasurementSlice()
+	if len(got) != 1 || got[0].Name != "workbuddy:credits" || *got[0].Value != 0.01 {
+		t.Fatalf("failed setup measurements = %+v, want workbuddy:credits=0.01", got)
+	}
+	usagePlugin.assertNoRecord(t, 50*time.Millisecond)
+}
+
+func TestStreamCloseMeasurementsRejectedAfterFailurePublication(t *testing.T) {
+	const provider = "workbuddy-post-failure-close"
+	usagePlugin := newTestUsageCapturePlugin(provider)
+	registerTestUsagePlugin(t, "test-stream-close-after-failure-publication", usagePlugin)
+
+	executorRecord := normalizeTestCapabilityRecord(capabilityRecord{id: "workbuddy"})
+	host := newHostWithRecords(executorRecord)
+	rpcClient := newStreamCallbackPluginClient()
+	rpcExec := &rpcPluginAdapter{
+		id:     "workbuddy",
+		host:   host,
+		client: rpcClient,
+	}
+	adapter := newExecutorAdapterForRecordForTest(host, executorRecord, &fakeExecutor{
+		identifier:    provider,
+		executeStream: rpcExec.ExecuteStream,
+	},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+		[]sdktranslator.Format{sdktranslator.FormatOpenAI},
+	)
+	adapter.provider = provider
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	streamRes, errStream := adapter.ExecuteStream(ctx, &coreauth.Auth{ID: "wb-post-fail", Provider: provider}, coreexecutor.Request{
+		Model:   "wb-model",
+		Payload: []byte(`{"model":"wb-model","stream":true}`),
+	}, coreexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         true,
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	waitForStreamCallbackPlugin(t, rpcClient)
+
+	ownerCtx := withHostCallbackPluginID(context.Background(), "workbuddy")
+	errEmitReq, errMarshalErr := json.Marshal(rpcStreamEmitRequest{
+		StreamID: rpcClient.streamID,
+		Error:    "upstream failed mid-stream",
+	})
+	if errMarshalErr != nil {
+		t.Fatalf("marshal error emit: %v", errMarshalErr)
+	}
+	if _, errEmit := host.callFromPlugin(ownerCtx, pluginabi.MethodHostStreamEmit, errEmitReq); errEmit != nil {
+		t.Fatalf("error emit failed: %v", errEmit)
+	}
+
+	// Receiving the error chunk guarantees publishFailure already finalized the collector.
+	select {
+	case chunk, ok := <-streamRes.Chunks:
+		if !ok || chunk.Err == nil {
+			t.Fatalf("chunk = (%+v, ok=%v), want error chunk", chunk, ok)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for error chunk")
+	}
+
+	lateCredit := 0.01
+	lateCloseReq, errMarshalClose := json.Marshal(rpcStreamCloseRequest{
+		StreamID: rpcClient.streamID,
+		UsageMeasurements: []pluginapi.UsageMeasurement{
+			{Name: "credits", Value: &lateCredit, Unit: "credits"},
+		},
+	})
+	if errMarshalClose != nil {
+		t.Fatalf("marshal late close: %v", errMarshalClose)
+	}
+	if _, errClose := host.callFromPlugin(ownerCtx, pluginabi.MethodHostStreamClose, lateCloseReq); errClose == nil {
+		t.Fatal("close with measurements after failure publication succeeded, want error")
+	}
+	for range streamRes.Chunks {
+	}
+
+	rec := usagePlugin.waitRecord(t, 2*time.Second)
+	if !rec.Failed {
+		t.Fatal("rec.Failed = false, want true")
+	}
+	if got := rec.Detail.MeasurementSlice(); len(got) != 0 {
+		t.Fatalf("published failure record measurements = %+v, want empty", got)
+	}
+	usagePlugin.assertNoRecord(t, 50*time.Millisecond)
 }

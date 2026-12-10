@@ -22,12 +22,14 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 	const native = "gpt-6-luna-decisions"
 	const chat = "gpt-6-luna"
 	const alias = "ticket-router"
+	const speechAlias = "decisions-test/grok-tts"
 	const questions = `[{"type":"choice","name":"route","instructions":"Choose a team x","choices":[{"value":"support"},{"value":"sales"}]},{"type":"predicate","name":"urgent","instructions":"Is it urgent?"},{"type":"score","name":"priority","instructions":"Rate priority","levels":[{"label":"low"},{"label":"high"}]},{"type":"predicate","name":"unknown","instructions":"Is there enough information?"}]`
 	const upstreamQuestions = `[{"type":"choice","name":"route","instructions":"Choose a team xx","choices":[{"value":"support"},{"value":"sales"}]},{"type":"predicate","name":"urgent","instructions":"Is this urgent?"},{"type":"score","name":"priority","instructions":"Rate priority","levels":[{"label":"low"},{"label":"high"}]},{"type":"predicate","name":"unknown","instructions":"Is there enough information?"}]`
 	const response = `{"model":"gpt-6-luna","answers":[{"type":"choice","name":"route","choice":"support","probabilities":[{"value":"support","probability":1.0},{"value":"sales","probability":0.0}],"confidence":1.0},{"type":"predicate","name":"urgent","probability":0.96},{"type":"score","name":"priority","score":0.99,"probabilities":[{"value":0,"label":"low","probability":0.01},{"value":1,"label":"high","probability":0.99}],"confidence":0.98},{"type":"refusal","name":"unknown"}],"usage":{"input_tokens":366,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":366}}`
 	cfg := &config.Config{OAuthModelAlias: map[string][]config.OAuthModelAlias{"copilot": {
 		{Name: "copilot/" + native, Alias: alias, Fork: true},
 		{Name: "copilot/" + chat, Alias: alias, Fork: true},
+		{Name: "copilot/" + native, Alias: speechAlias, Fork: true},
 	}}}
 	cfg.APIKeys = []string{"cpa-test-key"}
 	cfg.AuthDir = t.TempDir()
@@ -94,6 +96,48 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 		})
 	}))
 	server := api.NewServer(cfg, m, access.NewManager(), filepath.Join(cfg.AuthDir, "config.yaml"))
+	const piCatalog = "/v1/models?client_version=pi"
+	const aliasEntry = `models.#(slug=="` + alias + `")`
+	checkCatalog := func(path, entryPath string, wantDecisions bool) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer cpa-test-key")
+		w := httptest.NewRecorder()
+		server.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: HTTP %d", path, w.Code)
+		}
+		model := ojson.ParseBytes(w.Body.Bytes())
+		if entryPath != "" {
+			model = model.Get(entryPath)
+		}
+		if !model.Get("slug").Exists() && !model.Get("id").Exists() {
+			t.Fatalf("GET %s: missing model at %q", path, entryPath)
+		}
+		if model.Get("cpa_capabilities.decisions").Exists() {
+			t.Fatalf("GET %s: %s contains the legacy cpa_capabilities.decisions field", path, entryPath)
+		}
+		flag := model.Get("supports_decisions")
+		if wantDecisions && flag.Type != ojson.True || !wantDecisions && flag.Exists() {
+			t.Fatalf("GET %s: %s supports_decisions = %q, want advertised = %t", path, entryPath, flag.Raw, wantDecisions)
+		}
+	}
+	for _, tc := range []struct {
+		path, entry string
+		decisions   bool
+	}{
+		{piCatalog, aliasEntry, true},
+		{piCatalog, `models.#(slug=="copilot/` + native + `")`, true},
+		{piCatalog, `models.#(slug=="copilot/` + chat + `")`, false},
+		{"/v1/models?client_version=cpa", aliasEntry, false},
+		{"/v1/models?client_version=PI", aliasEntry, false},
+		{"/v1/models?client_version=", aliasEntry, false},
+		{"/v1/models?client_version=0.171.0", aliasEntry, false},
+		{"/v1/models", `data.#(id=="` + alias + `")`, false},
+		{"/v1/models/" + alias + "?client_version=pi", "", false},
+	} {
+		checkCatalog(tc.path, tc.entry, tc.decisions)
+	}
 	post := func(path, body, key string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		if key != "" {
@@ -130,6 +174,31 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 	if w := post("/v1/responses", `{"model":"ticket-router","input":"hello"}`, "cpa-test-key"); w.Code != http.StatusOK || chatCalls != 1 {
 		t.Fatalf("chat alias: %d %s (calls %d)", w.Code, w.Body.String(), chatCalls)
 	}
+	// The Decisions endpoint resolves the shared alias per account, including case and thinking suffixes.
+	other, errRegister := m.Register(t.Context(), &coreauth.Auth{ID: "D", Provider: "codex", Status: coreauth.StatusActive})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	s.ensureExecutorsForAuth(other)
+	suffixed, upper := alias+"(high)", strings.ToUpper(alias)
+	const chatOnly = "decisions-test-chat-only"
+	GlobalModelRegistry().RegisterClient(other.ID, other.Provider, []*ModelInfo{{ID: alias}, {ID: suffixed}, {ID: upper}, {ID: chatOnly}})
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(other.ID) })
+	for _, tc := range []struct {
+		model  string
+		status int
+	}{
+		{alias, http.StatusOK},
+		{suffixed, http.StatusOK},
+		{upper, http.StatusOK},
+		{chatOnly, http.StatusNotFound},
+		{speechAlias, http.StatusBadRequest},
+	} {
+		if got := request(tc.model, `"urgent ticket"`); got.Code != tc.status {
+			t.Fatalf("Decisions for %s: HTTP %d, want %d: %s", tc.model, got.Code, tc.status, got.Body.String())
+		}
+		checkCatalog(piCatalog, fmt.Sprintf(`models.#(slug==%q)`, tc.model), tc.status == http.StatusOK)
+	}
 	beforeA, beforeB := calls["A"], calls["B"]
 	failNext = true
 	if got := request(alias, `"urgent ticket"`); got.Code != http.StatusOK || calls["A"] != beforeA+1 || calls["B"] != beforeB+1 || calls["C"] != 0 {
@@ -146,6 +215,7 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 		if err != nil || !s.refreshModelRegistrationForAuth(updated) {
 			t.Fatalf("revoke %s: %v", id, err)
 		}
+		checkCatalog(piCatalog, aliasEntry, id == "A")
 		before := calls[id]
 		if id == "A" {
 			if got := request(alias, `"urgent ticket"`); got.Code != 200 || calls[id] != before {
@@ -157,6 +227,7 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 					t.Fatalf("eligible pool rate limited: %d %s", got.Code, got.Body.String())
 				}
 			}
+			checkCatalog(piCatalog, aliasEntry, true)
 		} else if got := request(alias, `"urgent ticket"`); got.Code != http.StatusNotFound || !strings.Contains(got.Body.String(), copilot.Decisions) || calls[id] != before {
 			t.Fatalf("no eligible account: %d %v", got.Code, calls)
 		}

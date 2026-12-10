@@ -49,6 +49,18 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.EffectiveThoughtSignatureTTL() != newCfg.EffectiveThoughtSignatureTTL() {
 		changes = append(changes, fmt.Sprintf("kv-store.thought-signature-ttl: %s -> %s", oldCfg.EffectiveThoughtSignatureTTL(), newCfg.EffectiveThoughtSignatureTTL()))
 	}
+	if oldCfg.EffectiveKVStoreSyncMode() != newCfg.EffectiveKVStoreSyncMode() {
+		changes = append(changes, fmt.Sprintf("kv-store.sync-mode: %s -> %s", oldCfg.EffectiveKVStoreSyncMode(), newCfg.EffectiveKVStoreSyncMode()))
+	}
+	if oldCfg.EffectiveKVStoreSyncInterval() != newCfg.EffectiveKVStoreSyncInterval() {
+		changes = append(changes, fmt.Sprintf("kv-store.sync-interval: %s -> %s", oldCfg.EffectiveKVStoreSyncInterval(), newCfg.EffectiveKVStoreSyncInterval()))
+	}
+	if oldCfg.EffectiveKVStoreTTLRefreshThreshold() != newCfg.EffectiveKVStoreTTLRefreshThreshold() {
+		changes = append(changes, fmt.Sprintf("kv-store.ttl-refresh-threshold: %s -> %s",
+			strconv.FormatFloat(oldCfg.EffectiveKVStoreTTLRefreshThreshold(), 'f', -1, 64),
+			strconv.FormatFloat(newCfg.EffectiveKVStoreTTLRefreshThreshold(), 'f', -1, 64),
+		))
+	}
 	if oldCfg.LoggingToFile != newCfg.LoggingToFile {
 		changes = append(changes, fmt.Sprintf("logging-to-file: %t -> %t", oldCfg.LoggingToFile, newCfg.LoggingToFile))
 	}
@@ -205,6 +217,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	}
 	if strings.TrimSpace(oldCfg.Claude.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(newCfg.Claude.Cloak.SystemPromptPrefixFile) {
 		changes = append(changes, fmt.Sprintf("claude.cloak.system-prompt-prefix-file: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.SystemPromptPrefixFile), displayOptionalValue(newCfg.Claude.Cloak.SystemPromptPrefixFile)))
+	}
+	if strings.TrimSpace(oldCfg.Claude.Cloak.CacheTTL) != strings.TrimSpace(newCfg.Claude.Cloak.CacheTTL) {
+		changes = append(changes, fmt.Sprintf("claude.cloak.cache-ttl: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.CacheTTL), displayOptionalValue(newCfg.Claude.Cloak.CacheTTL)))
 	}
 	if oldCfg.XAI.InjectXSearch != newCfg.XAI.InjectXSearch {
 		changes = append(changes, fmt.Sprintf("xai.inject-x-search: %t -> %t", oldCfg.XAI.InjectXSearch, newCfg.XAI.InjectXSearch))
@@ -400,6 +415,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				if strings.TrimSpace(o.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(n.Cloak.SystemPromptPrefixFile) {
 					changes = append(changes, fmt.Sprintf("claude[%d].cloak.system-prompt-prefix-file: %s -> %s", i, displayOptionalValue(o.Cloak.SystemPromptPrefixFile), displayOptionalValue(n.Cloak.SystemPromptPrefixFile)))
 				}
+				if strings.TrimSpace(o.Cloak.CacheTTL) != strings.TrimSpace(n.Cloak.CacheTTL) {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.cache-ttl: %s -> %s", i, displayOptionalValue(o.Cloak.CacheTTL), displayOptionalValue(n.Cloak.CacheTTL)))
+				}
 			}
 		}
 	}
@@ -429,6 +447,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			}
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-cooling", i), o.DisableCooling, n.DisableCooling)
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-codex-cloaking", i), o.DisableCodexCloaking, n.DisableCodexCloaking)
+			changes = appendOptionalDisableImageGenerationChange(changes, fmt.Sprintf("codex[%d].disable-image-generation", i), o.DisableImageGeneration, n.DisableImageGeneration)
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("codex[%d].api-key: updated", i))
 			}
@@ -745,6 +764,30 @@ func formatOptionalBool(value *bool) string {
 		return "inherit"
 	}
 	return fmt.Sprintf("%t", *value)
+}
+
+func appendOptionalDisableImageGenerationChange(changes []string, field string, oldVal, newVal *config.DisableImageGenerationMode) []string {
+	if optionalDisableImageGenerationEqual(oldVal, newVal) {
+		return changes
+	}
+	return append(changes, fmt.Sprintf("%s: %s -> %s", field, formatOptionalDisableImageGeneration(oldVal), formatOptionalDisableImageGeneration(newVal)))
+}
+
+func optionalDisableImageGenerationEqual(a, b *config.DisableImageGenerationMode) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func formatOptionalDisableImageGeneration(value *config.DisableImageGenerationMode) string {
+	if value == nil {
+		return "inherit"
+	}
+	return value.String()
 }
 
 func optionalIntEqual(a, b *int) bool {

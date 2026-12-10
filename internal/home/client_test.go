@@ -1611,15 +1611,16 @@ func readRedisCommand(reader *bufio.Reader) ([]string, error) {
 }
 
 func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
-	req := modelsRequest{
-		Type:    "models",
-		Headers: headersToLowerMap(http.Header{"Authorization": {"Bearer test-key"}}),
-		Query:   queryToLowerMap(url.Values{"key": {"gemini-key"}}),
-	}
-
-	raw, err := json.Marshal(&req)
+	client, _ := newRedisCommandTestClient(t, func(args []string) string {
+		if len(args) == 2 && strings.EqualFold(args[0], "GET") {
+			return fmt.Sprintf("$%d\r\n%s\r\n", len(args[1]), args[1])
+		}
+		return "-ERR unexpected command\r\n"
+	})
+	raw, err := client.GetModels(t.Context(), http.Header{"Authorization": {"Bearer test-key"}},
+		url.Values{"key": {"gemini-key"}, "client_version": {"pi", "cpa"}})
 	if err != nil {
-		t.Fatalf("marshal models request: %v", err)
+		t.Fatalf("get models: %v", err)
 	}
 
 	var payload map[string]any
@@ -1642,6 +1643,9 @@ func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
 	}
 	if query["key"] != "gemini-key" {
 		t.Fatalf("query.key = %v, want gemini-key", query["key"])
+	}
+	if query["client_version"] != "pi" {
+		t.Fatalf("query.client_version = %v, want pi", query["client_version"])
 	}
 }
 

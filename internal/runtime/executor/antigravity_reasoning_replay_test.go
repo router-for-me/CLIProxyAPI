@@ -3479,6 +3479,174 @@ func TestCountTokensAllowsUnpairedSingleFunctionResponseTurn(t *testing.T) {
 	})
 }
 
+func TestPrepareGeminiTopLevelReasoningReplay_SanitizeReplayPairingWithNullToolFields(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	model := "gemini-3-flash"
+
+	t.Run("camel_case_sanitize_replay_pairing_places_signature_only_on_real_first_call", func(t *testing.T) {
+		payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"check weather"}]},{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null,"functionResponse":null},{"text":"checking","functionCall":null},{"functionCall":{"id":"call-1","name":"get_weather","args":{}},"functionResponse":null}]},{"role":"user","parts":[{"functionCall":null,"functionResponse":{"id":"call-1","name":"get_weather","response":{"temp":20}}}]}]}`)
+		doc := ojson.NewDoc(payload)
+
+		internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+
+		req := cliproxyexecutor.Request{Model: model, Payload: doc.Bytes()}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, _, _, errReplay := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if errReplay != nil {
+			t.Fatalf("prepareGeminiTopLevelReasoningReplayPayloadDoc returned error: %v", errReplay)
+		}
+
+		out := doc.Bytes()
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("leading thought part with null functionCall must not carry thoughtSignature; out=%s", out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.1.thoughtSignature").Exists() {
+			t.Fatalf("leading text part with null functionCall must not carry thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.1.parts.2.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first functionCall thoughtSignature = %q, want %q; out=%s", got, internalsignature.GeminiSkipThoughtSignatureValidator, out)
+		}
+		if errPair := internalsignature.ValidateGeminiFunctionCallPairing(out); errPair != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; out=%s", errPair, out)
+		}
+		if errSig := internalsignature.ValidateGeminiThoughtSignatures(out, internalsignature.GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); errSig != nil {
+			t.Fatalf("ValidateGeminiThoughtSignatures failed: %v; out=%s", errSig, out)
+		}
+	})
+
+	t.Run("snake_case_replay_repair_places_signature_only_on_real_first_call", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"check weather"}]},{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null,"function_call":null},{"function_call":{"id":"call-1","name":"get_weather","args":{}}}]},{"role":"user","parts":[{"function_response":{"id":"call-1","name":"get_weather","response":{"temp":20}}}]}]}}`)
+		doc := ojson.NewDoc(payload)
+
+		if !antigravityRepairUnsignedFirstFunctionCallsDoc(doc) {
+			t.Fatalf("expected antigravityRepairUnsignedFirstFunctionCallsDoc to repair unsigned snake_case function_call")
+		}
+
+		out := doc.Bytes()
+		if ojson.GetBytes(out, "request.contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("leading thought part with null functionCall/function_call must not carry thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "request.contents.1.parts.1.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first snake_case function_call thoughtSignature = %q, want %q; out=%s", got, internalsignature.GeminiSkipThoughtSignatureValidator, out)
+		}
+		if errPair := internalsignature.ValidateGeminiFunctionCallPairing(out); errPair != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; out=%s", errPair, out)
+		}
+	})
+}
+
+func TestAntigravityFormatCarriesNativeThoughtSignaturesIncludesAntigravity(t *testing.T) {
+	if !antigravityFormatCarriesNativeThoughtSignatures(sdktranslator.FormatAntigravity) {
+		t.Fatal("antigravityFormatCarriesNativeThoughtSignatures(FormatAntigravity) = false, want true")
+	}
+	payload := []byte(`{"sessionId":"sess-ag-sym","request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+	req := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: payload}
+	symOpts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	if scope := antigravityReasoningReplayScopeFromRequest(context.Background(), "gemini-3-flash", req, symOpts, payload); scope.valid() {
+		t.Fatalf("symmetric FormatAntigravity must skip replay scope, got %+v", scope)
+	}
+	asymOpts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	if scope := antigravityReasoningReplayScopeFromRequest(context.Background(), "gemini-3-flash", req, asymOpts, payload); !scope.valid() {
+		t.Fatal("asymmetric FormatOpenAI -> FormatAntigravity must retain replay scope")
+	}
+}
+
+func TestAntigravityReplayContextEngineeringBypassNotTreatedAsNativeSignature(t *testing.T) {
+	for _, sig := range []string{
+		internalsignature.GeminiContextEngineeringBypass,
+		"google#" + internalsignature.GeminiContextEngineeringBypass,
+	} {
+		if antigravityHasNativeThoughtSignature(sig) {
+			t.Fatalf("antigravityHasNativeThoughtSignature(%q) = true, want false", sig)
+		}
+	}
+}
+
+func TestAntigravityApplyThoughtSignatureClearsExtraContentVariants(t *testing.T) {
+	const replaySig = "replayed-native-signature-8819-123456"
+	cases := []struct {
+		name       string
+		partJSON   string
+		wrapperKey string
+		keepPath   string
+	}{
+		{
+			name:       "snake_case_extra_content_pruned",
+			partJSON:   `{"text":"answer","extra_content":{"google":{"thought_signature":"context_engineering_is_the_way_to_go"}}}`,
+			wrapperKey: "extra_content",
+		},
+		{
+			name:       "camel_case_extraContent_pruned",
+			partJSON:   `{"text":"answer","extraContent":{"google":{"thoughtSignature":"context_engineering_is_the_way_to_go"}}}`,
+			wrapperKey: "extraContent",
+		},
+		{
+			name:       "camel_case_extraContent_preserves_sibling",
+			partJSON:   `{"text":"answer","extraContent":{"google":{"thoughtSignature":"skip_thought_signature_validator","keep":"yes"}}}`,
+			wrapperKey: "extraContent",
+			keepPath:   "extraContent.google.keep",
+		},
+	}
+
+	item := []byte(`{"type":"thought_signature","thoughtSignature":"` + replaySig + `","contentIndex":0,"partIndex":0}`)
+	for _, tc := range cases {
+		t.Run("batch_"+tc.name, func(t *testing.T) {
+			payload := []byte(`{"request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
+			batch := newAntigravityReplayBatch(newAntigravityReplayRequestIndex(payload))
+			if !batch.applyThoughtSignature(ojson.ParseBytes(item)) {
+				t.Fatal("batch.applyThoughtSignature() = false, want true")
+			}
+			out, ok := batch.build(payload)
+			if !ok {
+				t.Fatal("batch.build() = false, want true")
+			}
+			p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+			if p0.Get("thoughtSignature").String() != replaySig {
+				t.Fatalf("thoughtSignature = %q, want %q; part=%s", p0.Get("thoughtSignature").String(), replaySig, p0.Raw)
+			}
+			if p0.Get("extra_content.google.thought_signature").Exists() || p0.Get("extraContent.google.thoughtSignature").Exists() {
+				t.Fatalf("nested thought signature left behind: %s", p0.Raw)
+			}
+			if tc.keepPath == "" && p0.Get(tc.wrapperKey).Exists() {
+				t.Fatalf("empty %s wrapper left behind: %s", tc.wrapperKey, p0.Raw)
+			}
+			if tc.keepPath != "" && p0.Get(tc.keepPath).String() != "yes" {
+				t.Fatalf("sibling %s lost: %s", tc.keepPath, p0.Raw)
+			}
+		})
+
+		t.Run("sequential_"+tc.name, func(t *testing.T) {
+			payload := []byte(`{"request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
+			index := newAntigravityReplayRequestIndex(payload)
+			out, changed := insertAntigravityReasoningReplayItemsWithSchemas(index, payload, [][]byte{item}, nil)
+			if !changed {
+				t.Fatal("insertAntigravityReasoningReplayItemsWithSchemas() changed = false, want true")
+			}
+			p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+			if p0.Get("thoughtSignature").String() != replaySig {
+				t.Fatalf("thoughtSignature = %q, want %q; part=%s", p0.Get("thoughtSignature").String(), replaySig, p0.Raw)
+			}
+			if p0.Get("extra_content.google.thought_signature").Exists() || p0.Get("extraContent.google.thoughtSignature").Exists() {
+				t.Fatalf("nested thought signature left behind: %s", p0.Raw)
+			}
+			if tc.keepPath == "" && p0.Get(tc.wrapperKey).Exists() {
+				t.Fatalf("empty %s wrapper left behind: %s", tc.wrapperKey, p0.Raw)
+			}
+			if tc.keepPath != "" && p0.Get(tc.keepPath).String() != "yes" {
+				t.Fatalf("sibling %s lost: %s", tc.keepPath, p0.Raw)
+			}
+		})
+	}
+}
+
 func TestPrepareAntigravityGeminiReasoningReplayMatchesAGYUnwrappedHistory(t *testing.T) {
 	internalcache.ClearAntigravityReasoningReplayCache()
 	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)

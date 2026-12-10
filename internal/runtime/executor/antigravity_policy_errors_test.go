@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -1361,44 +1362,82 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		}
 	})
 
-	t.Run("PREPAID_BALANCE_EXHAUSTED permanently disables credits just like INSUFFICIENT_G1_CREDITS_BALANCE", func(t *testing.T) {
-		resetAntigravityCreditsRetryState()
-		t.Cleanup(resetAntigravityCreditsRetryState)
-
-		body := []byte(`[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Prepaid wallet empty","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXHAUSTED"}]}}]`)
-		if !antigravityHasExplicitCreditsBalanceExhaustedReason(body) {
-			t.Fatal("antigravityHasExplicitCreditsBalanceExhaustedReason(PREPAID_BALANCE_EXHAUSTED) = false, want true")
+	t.Run("all explicit credits and prepaid balance exhaustion reasons permanently disable credits", func(t *testing.T) {
+		explicitReasons := []string{
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"PREPAID_BALANCE_EXCEEDED",
+			"INSUFFICIENT_CREDITS",
+			"CREDITS_EXHAUSTED",
 		}
 
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.ReadAll(r.Body)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write(body)
-		}))
-		defer server.Close()
+		for _, reason := range explicitReasons {
+			reason := reason
+			t.Run(reason, func(t *testing.T) {
+				resetAntigravityCreditsRetryState()
+				t.Cleanup(resetAntigravityCreditsRetryState)
 
-		cfg := newIssue7882PooledConfig("", true)
-		exec := NewAntigravityExecutor(cfg)
-		auth := newIssue7882Auth("prepaid-exhausted-credits", server.URL)
-		t.Cleanup(func() {
-			closeAntigravityAuthIdleTransports(auth)
-			cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
-		})
+				arrayBody := []byte(fmt.Sprintf(`[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Credits depleted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q}]}}]`, reason))
+				objectBody := []byte(fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Credits depleted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q}]}}`, reason))
+				if !antigravityHasExplicitCreditsBalanceExhaustedReason(arrayBody) {
+					t.Fatalf("antigravityHasExplicitCreditsBalanceExhaustedReason(%s array) = false, want true", reason)
+				}
+				if !antigravityHasExplicitCreditsBalanceExhaustedReason(objectBody) {
+					t.Fatalf("antigravityHasExplicitCreditsBalanceExhaustedReason(%s object) = false, want true", reason)
+				}
 
-		_, errExec := exec.Execute(cliproxyauth.WithAntigravityCredits(context.Background()), auth, cliproxyexecutor.Request{
-			Model:   "gemini-4-argon",
-			Payload: reqPayload,
-		}, cliproxyexecutor.Options{
-			SourceFormat:   sdktranslator.FormatAntigravity,
-			ResponseFormat: sdktranslator.FormatAntigravity,
-		})
-		var sErr statusErr
-		if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests || !sErr.IsCredentialScoped() {
-			t.Fatalf("Execute(PREPAID_BALANCE_EXHAUSTED) err = %#v, want 429 credentialScoped=true", errExec)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write(arrayBody)
+				}))
+				defer server.Close()
+
+				cfg := newIssue7882PooledConfig("", true)
+				exec := NewAntigravityExecutor(cfg)
+				auth := newIssue7882Auth("credits-exhausted-"+strings.ToLower(reason), server.URL)
+				cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
+					Known:           true,
+					Available:       true,
+					CreditAmount:    100,
+					MinCreditAmount: 1,
+					UpdatedAt:       time.Now(),
+				})
+				t.Cleanup(func() {
+					closeAntigravityAuthIdleTransports(auth)
+					cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
+				})
+
+				_, errExec := exec.Execute(cliproxyauth.WithAntigravityCredits(context.Background()), auth, cliproxyexecutor.Request{
+					Model:   "gemini-4-argon",
+					Payload: reqPayload,
+				}, cliproxyexecutor.Options{
+					SourceFormat:   sdktranslator.FormatAntigravity,
+					ResponseFormat: sdktranslator.FormatAntigravity,
+				})
+				var sErr statusErr
+				if !errors.As(errExec, &sErr) || sErr.StatusCode() != http.StatusTooManyRequests || !sErr.IsCredentialScoped() {
+					t.Fatalf("Execute(%s) err = %#v, want 429 credentialScoped=true", reason, errExec)
+				}
+				rawState, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth))
+				if !loaded {
+					t.Fatalf("expected %s under credits mode to permanently disable credits", reason)
+				}
+				state, okState := rawState.(antigravityCreditsFailureState)
+				if !okState || !state.PermanentlyDisabled || !state.ExplicitBalanceExhausted {
+					t.Fatalf("credits failure state for %s = %#v, want PermanentlyDisabled=true ExplicitBalanceExhausted=true", reason, rawState)
+				}
+				hint, okHint := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
+				if !okHint || !hint.Known || hint.Available {
+					t.Fatalf("credits hint for %s = %+v (ok=%v), want Known=true Available=false", reason, hint, okHint)
+				}
+			})
 		}
-		if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
-			t.Fatal("expected PREPAID_BALANCE_EXHAUSTED under credits mode to permanently disable credits")
+
+		untypedBody := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"INSUFFICIENT_CREDITS"}]}}`)
+		if antigravityHasExplicitCreditsBalanceExhaustedReason(untypedBody) {
+			t.Fatal("antigravityHasExplicitCreditsBalanceExhaustedReason(untyped INSUFFICIENT_CREDITS) = true, want false")
 		}
 	})
 
@@ -1477,19 +1516,19 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 				t.Fatalf("Register(%s) error = %v", a.ID, errReg)
 			}
 		}
-		_, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+		resp, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
 			Model:   model,
 			Payload: reqPayload,
 		}, cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 		})
-		if errMgr == nil || antigravityStatusCodeFromError(errMgr) != http.StatusPaymentRequired {
-			t.Fatalf("Manager.Execute(402) error = %v, want HTTP 402 terminal stop without sibling failover", errMgr)
+		if errMgr != nil || !strings.Contains(string(resp.Payload), "ok-after-402") {
+			t.Fatalf("Manager.Execute(402 failover) = (%q, %v), want ok-after-402", string(resp.Payload), errMgr)
 		}
 		calls := countingExec.recordedCalls()
-		if len(calls) != 1 || calls[0] != authA.ID {
-			t.Fatalf("Manager.Execute(402) calls = %v, want [%s]", calls, authA.ID)
+		if len(calls) != 2 || calls[0] != authA.ID || calls[1] != authB.ID {
+			t.Fatalf("Manager.Execute(402 failover) calls = %v, want [%s %s]", calls, authA.ID, authB.ID)
 		}
 	})
 
@@ -1787,5 +1826,41 @@ func TestAntigravityPolicyErrorPrefersRequestDenialAcrossDetails(t *testing.T) {
 		if reason != tc.reason || !credentialTerminal || !requestTerminal {
 			t.Errorf("ParseAntigravityPolicyError = (%q, %t, %t), want (%q, true, true)", reason, credentialTerminal, requestTerminal, tc.reason)
 		}
+	}
+}
+
+func TestAntigravity429_ResetsInAndLocalizedMessageRetryAfter(t *testing.T) {
+	wantDelay := time.Hour + 19*time.Minute + 6*time.Second
+	hdrShort := http.Header{"Retry-After": []string{"8"}}
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{
+			name: "error.message Resets in overrides short Retry-After header",
+			body: []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 1h19m6s."}}`),
+		},
+		{
+			name: "LocalizedMessage Resets in overrides short Retry-After header",
+			body: []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"Individual quota reached. Resets in 1h19m6s."}]}}`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decision := decideAntigravity429WithHeaders(tc.body, hdrShort)
+			if decision.kind != antigravity429DecisionFullQuotaExhausted {
+				t.Fatalf("decideAntigravity429WithHeaders().kind = %q, want %q", decision.kind, antigravity429DecisionFullQuotaExhausted)
+			}
+			if decision.retryAfter == nil || *decision.retryAfter != wantDelay {
+				t.Fatalf("decideAntigravity429WithHeaders().retryAfter = %v, want %v", decision.retryAfter, wantDelay)
+			}
+
+			sErr := newAntigravityStatusErrWithHeaders(http.StatusTooManyRequests, hdrShort, tc.body)
+			if sErr.RetryAfter() == nil || *sErr.RetryAfter() != wantDelay {
+				t.Fatalf("newAntigravityStatusErrWithHeaders().RetryAfter() = %v, want %v", sErr.RetryAfter(), wantDelay)
+			}
+		})
 	}
 }
