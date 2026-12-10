@@ -18,6 +18,10 @@ export const TYPE_COLORS: Record<string, TypeColorSet> = {
     light: { bg: '#f0f2f5', text: '#2f343c' },
     dark: { bg: '#373c42', text: '#cfd3db' },
   },
+  'google-ultra': {
+    light: { bg: '#e6f4ea', text: '#137333' },
+    dark: { bg: '#14401f', text: '#81c995' },
+  },
   claude: {
     light: { bg: '#fbece4', text: '#c05621' },
     dark: { bg: '#5e2c14', text: '#e8a882' },

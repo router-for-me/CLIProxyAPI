@@ -391,6 +391,16 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
   if (typeof proxy === 'string') config.proxyUrl = proxy;
   const retry = at('routing.retry.request-retry');
   if (typeof retry === 'number') config.requestRetry = retry;
+  for (const [key, field] of [
+    ['client-id', 'googleUltraClientId'],
+    ['client-secret', 'googleUltraClientSecret'],
+    ['client-version', 'googleUltraClientVersion'],
+  ] as const) {
+    const value = at(`oauth.providers.google-ultra.${key}`);
+    const normalized = value == null || typeof value === 'object' ? '' : String(value).trim();
+    if (!normalized) config.googleUltraMissingField ??= field;
+    else if (field === 'googleUltraClientVersion') config.googleUltraClientVersion = normalized;
+  }
   config.wsAuth = normalizeBoolean(at('oauth.providers.aistudio.ws-auth')) ?? true;
   config.forceModelPrefix = normalizeBoolean(at('routing.force-model-prefix'));
   const strategy = at('routing.strategy');

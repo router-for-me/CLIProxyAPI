@@ -15,6 +15,7 @@ export type AuthFileType =
   | 'meta'
   | 'copilot'
   | 'antigravity'
+  | 'google-ultra'
   | 'xai'
   | 'iflow'
   | 'vertex'
