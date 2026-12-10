@@ -31,6 +31,7 @@ type RoutingQuotaWindow struct {
 	Models            []string  `json:"models,omitempty"`
 	observedAt        time.Time
 	deniedAt          time.Time
+	exhaustionOnly    bool
 }
 
 // RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
@@ -200,16 +201,20 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 		}
 		for _, name := range []string{"Primary", "Secondary"} {
 			prefix := pool + name + "-"
-			minutes, err := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
-			if err != nil || minutes <= 0 || minutes > 365*24*60 {
-				continue
+			minutes, errMinutes := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
+			period := int64(0)
+			if errMinutes == nil && minutes > 0 && minutes <= 365*24*60 {
+				period = minutes * 60
 			}
 			used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Used-Percent"), 64)
 			var remaining *float64
-			if err == nil {
-				remaining = validRoutingFraction(1 - used/100)
+			if err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 {
+				remaining = validRoutingFraction(1 - math.Min(used, 100)/100)
 			}
-			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: minutes * 60, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaComponentAt(auth.Quota, prefix)})
+			if period == 0 && (remaining == nil || *remaining != 0) {
+				continue
+			}
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaComponentAt(auth.Quota, prefix), exhaustionOnly: period == 0})
 		}
 	case "claude":
 		for _, window := range claudeRoutingWindows {
@@ -372,7 +377,7 @@ func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []Routi
 	if hasRecurring {
 		filtered := windows[:0]
 		for _, w := range windows {
-			if recurringRoutingWindow(w) || !w.deniedAt.IsZero() {
+			if recurringRoutingWindow(w) || !w.deniedAt.IsZero() || w.exhaustionOnly {
 				filtered = append(filtered, w)
 			}
 		}
@@ -447,4 +452,16 @@ func routingAbsoluteResetHeaders(headers http.Header, received map[string]time.T
 // Completeness cannot give expired usage precedence over a fresh partial frame.
 func routingEvidenceWithinAge(at, competing time.Time) bool {
 	return !at.IsZero() && (at.After(competing) || competing.Sub(at) < routingQuotaMaxAge)
+}
+
+// A previously reset window cannot supersede a later partial observation, even
+// while its receipt is still within the freshness lifetime.
+func routingEvidenceWithinWindow(at, reset, competing time.Time) bool {
+	if !routingEvidenceWithinAge(at, competing) {
+		return false
+	}
+	if at.After(competing) {
+		competing = at
+	}
+	return reset.IsZero() || reset.After(competing)
 }

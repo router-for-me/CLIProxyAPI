@@ -2,13 +2,14 @@ package logging
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// QuotaWindowObservation preserves a complete window from an individual frame.
+// QuotaWindowObservation preserves complete usage or explicit exhaustion from a frame.
 // A later partial error frame must not erase the first usage observation.
 type QuotaWindowObservation struct {
 	Headers    http.Header
@@ -27,7 +28,8 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		}
 		minutes, errMinutes := strconv.ParseInt(headers.Get(prefix+"Window-Minutes"), 10, 64)
 		used, errUsed := strconv.ParseFloat(headers.Get(key), 64)
-		if errMinutes != nil || minutes <= 0 || minutes > 365*24*60 || errUsed != nil || !(used >= 0 && used <= 100) {
+		if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 ||
+			(used < 100 && (errMinutes != nil || minutes <= 0 || minutes > 365*24*60)) {
 			continue
 		}
 		if h.quotaWindows == nil {

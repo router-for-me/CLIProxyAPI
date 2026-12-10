@@ -44,6 +44,9 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 		return q
 	}
 	at := auth.Quota.routingVerifiedAt[key]
+	if modelAt := auth.Quota.routingVerifiedAt["model\x00"+canonicalModelLookupKey(model)]; modelAt.After(at) {
+		at = modelAt
+	}
 	if at.IsZero() {
 		return q
 	}
@@ -72,6 +75,18 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 
 func markNativeQuotaVerified(auth *Auth, model string, started time.Time) bool {
 	changed := false
+	// The first native response may still be in flight. Record the proved
+	// model without guessing an unpublished native pool's shared scope.
+	if strings.EqualFold(auth.Provider, "codex") || strings.EqualFold(auth.Provider, "claude") {
+		key := "model\x00" + canonicalModelLookupKey(model)
+		if started.After(auth.Quota.routingVerifiedAt[key]) {
+			if auth.Quota.routingVerifiedAt == nil {
+				auth.Quota.routingVerifiedAt = make(map[string]time.Time)
+			}
+			auth.Quota.routingVerifiedAt[key] = started
+			changed = true
+		}
+	}
 	record := func(q QuotaState, root bool) {
 		key, _, ok := nativeQuotaVerifyKey(auth, q, model, root)
 		if !ok || !started.After(auth.Quota.routingVerifiedAt[key]) {

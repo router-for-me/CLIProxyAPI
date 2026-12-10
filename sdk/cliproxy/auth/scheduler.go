@@ -47,6 +47,7 @@ type scheduledGenerationMeta struct {
 type authScheduler struct {
 	mu                  sync.Mutex
 	strategy            schedulerStrategy
+	quotaEligibility    bool
 	weightedSelector    *WeightedRoundRobinSelector
 	providers           map[string]*providerScheduler
 	authProviders       map[string]string
@@ -162,6 +163,7 @@ func newAuthScheduler(selector Selector) *authScheduler {
 	weighted := UnwrapWeightedRoundRobinSelector(selector)
 	return &authScheduler{
 		strategy:            selectorStrategy(selector),
+		quotaEligibility:    usesEarliestReset(selector),
 		weightedSelector:    weighted,
 		providers:           make(map[string]*providerScheduler),
 		authProviders:       make(map[string]string),
@@ -196,6 +198,7 @@ func (s *authScheduler) setSelector(selector Selector) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.strategy = selectorStrategy(selector)
+	s.quotaEligibility = usesEarliestReset(selector)
 	s.weightedSelector = UnwrapWeightedRoundRobinSelector(selector)
 	clear(s.mixedCursors)
 	clear(s.mixedResetCursors)
@@ -489,7 +492,7 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	// Delegation changes ranking, while configured earliest-reset eligibility
 	// still excludes exhausted snapshots and supplies quota retry deadlines.
 	quotaStrategy := strategy
-	if s.strategy == schedulerStrategyEarliestReset {
+	if s.quotaEligibility || s.strategy == schedulerStrategyEarliestReset {
 		quotaStrategy = schedulerStrategyEarliestReset
 	}
 	if quotaStrategy == schedulerStrategyEarliestReset {
@@ -597,7 +600,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	// Delegation changes ranking, while configured earliest-reset eligibility
 	// still excludes exhausted snapshots and supplies quota retry deadlines.
 	quotaStrategy := strategy
-	if s.strategy == schedulerStrategyEarliestReset {
+	if s.quotaEligibility || s.strategy == schedulerStrategyEarliestReset {
 		quotaStrategy = schedulerStrategyEarliestReset
 	}
 	if quotaStrategy == schedulerStrategyEarliestReset {

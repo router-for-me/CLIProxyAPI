@@ -50,8 +50,8 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			continue
 		}
 		previous, exists, previousEvidence := claudeRoutingWindow(dst, window.name, window.seconds)
-		freshEvidence := evidence && routingEvidenceWithinAge(incoming.observedAt, previous.observedAt)
-		freshPrevious := previousEvidence && routingEvidenceWithinAge(previous.observedAt, incoming.observedAt)
+		freshEvidence := evidence && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
+		freshPrevious := previousEvidence && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt)
 		if exists && (!freshEvidence && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshEvidence && !freshPrevious)) {
 			continue
 		}

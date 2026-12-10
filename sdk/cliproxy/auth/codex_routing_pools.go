@@ -2,6 +2,7 @@ package auth
 
 import (
 	"maps"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -201,17 +202,14 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		if !present {
 			continue
 		}
-		if component != prefix && src.Signals[component+"Window-Minutes"] == "" {
-			continue
-		}
 		at := codexQuotaComponentAt(src, component)
 		if at.IsZero() || !resetAt.IsZero() && !at.After(resetAt) {
 			continue
 		}
 		window := component != prefix
 		previousAt := codexQuotaComponentAt(dst, component)
-		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinAge(at, previousAt)
-		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinAge(previousAt, at)
+		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinWindow(at, codexWindowReset(&Auth{Quota: src}, component), previousAt)
+		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinWindow(previousAt, codexWindowReset(&Auth{Quota: dst}, component), at)
 		// An incomplete window is useful when usage is wholly unknown, but it
 		// cannot replace fresh known usage. Apply this preference in either merge order:
 		// root/model snapshots may be visited before retained pool observations.
@@ -405,5 +403,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 func completeCodexRoutingWindow(quota QuotaState, component string) bool {
 	minutes, errMinutes := strconv.ParseInt(quota.Signals[component+"Window-Minutes"], 10, 64)
 	used, errUsed := strconv.ParseFloat(quota.Signals[component+"Used-Percent"], 64)
-	return errMinutes == nil && minutes > 0 && minutes <= 365*24*60 && errUsed == nil && used >= 0 && used <= 100
+	// Explicit exhaustion remains useful when the upstream omits duration.
+	return errUsed == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 &&
+		(used >= 100 || errMinutes == nil && minutes > 0 && minutes <= 365*24*60)
 }

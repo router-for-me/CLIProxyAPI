@@ -13,11 +13,23 @@ import (
 )
 
 func TestRoutingQuotaPluginDelegationPreservesEligibility(t *testing.T) {
+	for _, affinity := range []bool{false, true} {
+		t.Run(fmt.Sprintf("affinity=%v", affinity), func(t *testing.T) { testQuotaPluginDelegation(t, affinity) })
+	}
+}
+
+func testQuotaPluginDelegation(t *testing.T, affinity bool) {
 	for _, delegate := range []string{pluginapi.SchedulerBuiltinRoundRobin, pluginapi.SchedulerBuiltinFillFirst} {
 		for _, mixed := range []bool{false, true} {
 			for _, excludeHealthy := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/mixed=%v/exclude=%v", delegate, mixed, excludeHealthy), func(t *testing.T) {
-					m := NewManager(nil, &EarliestResetSelector{}, nil)
+					var selector Selector = &EarliestResetSelector{}
+					if affinity {
+						wrapped := NewSessionAffinitySelector(selector)
+						t.Cleanup(wrapped.Stop)
+						selector = wrapped
+					}
+					m := NewManager(nil, selector, nil)
 					m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
 					m.RegisterExecutor(schedulerTestExecutor{provider: "zcode"})
 					now := time.Now()
@@ -109,7 +121,9 @@ func TestRoutingQuotaDevinVerificationPreservesSiblingExpiry(t *testing.T) {
 }
 
 func TestRoutingQuotaPluginDelegationRemainsStrategyLocal(t *testing.T) {
-	m := NewManager(nil, &RoundRobinSelector{}, nil)
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	defer selector.Stop()
+	m := NewManager(nil, selector, nil)
 	m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
 	zero := 0.0
 	bad := &Auth{ID: "bad/" + t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "100"}, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: time.Now(), Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: time.Now().Add(time.Hour), RemainingFraction: &zero}}}}}
