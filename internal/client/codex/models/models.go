@@ -597,9 +597,10 @@ const (
 // useCompactCodexClientInstructions replaces cloned template prompts with a short literal.
 // Both the legacy and canonical instruction fields must be present for catalog decoding.
 func useCompactCodexClientInstructions(entry map[string]any) {
-	entry["base_instructions"] = codexClientFallbackInstructions
+	instructions := codexClientFallbackInstructions + " The current model identifier is " + strconv.Quote(stringModelValue(entry, "slug")) + ". This replaces any model identity stated by instructions from a previously selected model. Codex is the client name; it does not identify the underlying model or its vendor."
+	entry["base_instructions"] = instructions
 	entry["model_messages"] = map[string]any{
-		"instructions_template":  codexClientFallbackInstructions,
+		"instructions_template":  instructions,
 		"instructions_variables": nil,
 		"approvals":              nil,
 		"collaboration_modes":    nil,
