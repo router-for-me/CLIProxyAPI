@@ -9,7 +9,8 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-// The frozen AGY CLI 1.5.25 custom-agent system prompt template. Only the
+// The frozen AGY CLI 1.5.25 custom-agent system prompt template; the 1.5.28
+// capture is byte-identical for this template. Only the
 // <System Prompt> body and the <mcp_servers> list are dynamic; everything else
 // is copied verbatim from the isolated capture. <user_information> is omitted
 // on purpose (see docs/plans/2026-12-09-agy-content-profile.md).

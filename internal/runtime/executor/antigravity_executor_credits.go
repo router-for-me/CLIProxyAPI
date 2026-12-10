@@ -2553,10 +2553,15 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	}
 
 	userAgent := resolveLoadCodeAssistUserAgent(auth, e.cfg)
-	loadReqDoc := ojson.NewDocString("{}")
-	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
-	_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)
-	loadReqBody := loadReqDoc.Bytes()
+	// Official CLI 1.5.28 sends only the IDE metadata here; no mode field.
+	// Hub and explicit Hub identities keep the eligibility mode they always sent.
+	loadReqBody := []byte(`{"metadata": {"ideType": "ANTIGRAVITY"}}`)
+	if !antigravityCLIProfileActive(auth, e.cfg) {
+		loadReqDoc := ojson.NewDocString("{}")
+		_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
+		_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)
+		loadReqBody = loadReqDoc.Bytes()
+	}
 	baseURL := antigravityLoadCodeAssistBaseURL(auth)
 	endpointURL := strings.TrimSuffix(baseURL, "/") + "/v1internal:loadCodeAssist"
 	httpReq, errReq := http.NewRequestWithContext(loadCtx, http.MethodPost, endpointURL, bytes.NewReader(loadReqBody))
