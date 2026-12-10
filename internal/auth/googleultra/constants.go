@@ -51,7 +51,7 @@ const (
 	// ConfigKeyClientSecret is the v8 config path for the Google AI Ultra OAuth client secret.
 	ConfigKeyClientSecret = "oauth.providers.google-ultra.client-secret"
 
-	// ConfigKeyClientVersion is the v8 config path for the Google AI Ultra client attribution version.
+	// ConfigKeyClientVersion is the v8 config path for the Google AI Ultra User-Agent value.
 	ConfigKeyClientVersion = "oauth.providers.google-ultra.client-version"
 
 	// ConnectionsURL is Google's account connections management page.
