@@ -95,16 +95,17 @@ func markNativeQuotaVerified(auth *Auth, model string, started time.Time) bool {
 	for _, q := range auth.Quota.routingScopes {
 		record(q, q.observationModel == "")
 	}
-	trimNativeQuotaVerifications(auth.Quota.routingVerifiedAt)
+	trimQuotaVerificationWatermarks(auth.Quota.routingVerifiedAt)
 	return changed
 }
 
-func trimNativeQuotaVerifications(entries map[string]time.Time) {
+func trimQuotaVerificationWatermarks(entries map[string]time.Time) {
 	for len(entries) > 128 {
 		oldest := ""
+		var oldestAt time.Time
 		for key, at := range entries {
-			if oldest == "" || at.Before(entries[oldest]) {
-				oldest = key
+			if oldestAt.IsZero() || at.Before(oldestAt) {
+				oldest, oldestAt = key, at
 			}
 		}
 		delete(entries, oldest)
@@ -121,6 +122,6 @@ func mergeNativeQuotaVerifications(dst, src QuotaState) QuotaState {
 			dst.routingVerifiedAt[key] = at
 		}
 	}
-	trimNativeQuotaVerifications(dst.routingVerifiedAt)
+	trimQuotaVerificationWatermarks(dst.routingVerifiedAt)
 	return dst
 }

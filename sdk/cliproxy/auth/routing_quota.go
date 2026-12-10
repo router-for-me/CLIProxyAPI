@@ -236,7 +236,7 @@ func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnaps
 	current := m.auths[base.ID]
 	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion &&
 		(current.Quota.Routing == nil || !current.Quota.Routing.ObservedAt.After(observedAt)) {
-		current.Quota.Routing = quota
+		current.Quota.Routing = mergeRoutingQuotaSnapshot(current.Quota.Routing, quota)
 		current.Generation++
 		snapshot = current.Clone()
 	}

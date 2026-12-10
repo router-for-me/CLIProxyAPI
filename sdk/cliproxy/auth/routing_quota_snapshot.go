@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"maps"
 	"math"
 	"net/http"
 	"sort"
@@ -15,10 +16,11 @@ import (
 // RoutingQuotaSnapshot is an immutable provider-neutral quota observation.
 // It is runtime data, independent of cooldowns and token expiration.
 type RoutingQuotaSnapshot struct {
-	ObservedAt time.Time `json:"observed_at"`
-	Denied     bool      `json:"denied,omitempty"`
-	deniedAt   time.Time
-	Windows    []RoutingQuotaWindow `json:"windows,omitempty"`
+	ObservedAt     time.Time `json:"observed_at"`
+	Denied         bool      `json:"denied,omitempty"`
+	deniedAt       time.Time
+	verifiedModels map[string]time.Time
+	Windows        []RoutingQuotaWindow `json:"windows,omitempty"`
 }
 
 type RoutingQuotaWindow struct {
@@ -46,6 +48,7 @@ func (s *RoutingQuotaSnapshot) Clone() *RoutingQuotaSnapshot {
 		return nil
 	}
 	out := *s
+	out.verifiedModels = maps.Clone(s.verifiedModels)
 	out.Windows = make([]RoutingQuotaWindow, len(s.Windows))
 	for i, w := range s.Windows {
 		out.Windows[i] = w
@@ -59,10 +62,29 @@ func (s *RoutingQuotaSnapshot) Clone() *RoutingQuotaSnapshot {
 }
 
 func mergeRoutingQuotaSnapshot(current, incoming *RoutingQuotaSnapshot) *RoutingQuotaSnapshot {
-	if incoming == nil || incoming.ObservedAt.IsZero() || current != nil && incoming.ObservedAt.Before(current.ObservedAt) {
+	if incoming == nil || incoming.ObservedAt.IsZero() && len(incoming.verifiedModels) == 0 {
 		return current
 	}
-	return incoming.Clone()
+	chosen := current
+	if !incoming.ObservedAt.IsZero() && (current == nil || !incoming.ObservedAt.Before(current.ObservedAt)) || current == nil {
+		chosen = incoming
+	}
+	out := chosen.Clone()
+	for _, source := range []*RoutingQuotaSnapshot{current, incoming} {
+		if source == nil {
+			continue
+		}
+		for model, at := range source.verifiedModels {
+			if at.After(out.verifiedModels[model]) {
+				if out.verifiedModels == nil {
+					out.verifiedModels = make(map[string]time.Time)
+				}
+				out.verifiedModels[model] = at
+			}
+		}
+	}
+	trimQuotaVerificationWatermarks(out.verifiedModels)
+	return out
 }
 
 func validRoutingFraction(value float64) *float64 {
@@ -257,6 +279,9 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 			at = s.ObservedAt
 		}
 		if fresh(at) {
+			if !w.deniedAt.IsZero() && !fresh(w.deniedAt) {
+				w.deniedAt = time.Time{}
+			}
 			out.Windows = append(out.Windows, w)
 			if at.After(out.ObservedAt) {
 				out.ObservedAt = at
@@ -309,7 +334,7 @@ func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *Routing
 		return nil
 	}
 	var snapshot *RoutingQuotaSnapshot
-	if normalized := freshRoutingSnapshotWindows(auth.Quota.Routing, now, model...); normalized != nil {
+	if normalized := verifiedNormalizedRoutingSnapshot(auth.Quota.Routing, now, model...); normalized != nil {
 		snapshot = normalized
 	}
 	if passive := freshRoutingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now, model...); freshRoutingSnapshot(passive, now) {

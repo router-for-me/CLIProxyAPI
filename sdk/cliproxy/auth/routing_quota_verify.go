@@ -43,72 +43,27 @@ func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.T
 	return false
 }
 
-// Inference success proves availability, not remaining credits. Retire the old
-// applicable windows rather than inventing a positive balance. Other pools keep
-// their original timestamps, and a fresh probe may establish exhaustion again.
+// Inference success proves availability, not remaining credits. Retire only old
+// evidence for the verified model/pool, preserving vendor receipt times and the
+// independent windows carried by a pre-verification in-flight probe.
 func supersedeVerifiedRoutingQuota(auth *Auth, model string, started, now time.Time) bool {
 	if !routingSnapshotExhausted(routingSnapshotForAuth(auth, now, model), now, model) || newerRoutingQuotaBlocksVerify(auth, model, started, now) {
 		return false
 	}
-	nativeChanged := markNativeQuotaVerified(auth, model, started)
-	original := auth.Quota.Routing
-	if !routingSnapshotExhausted(freshRoutingSnapshotWindows(original, now, model), now, model) {
-		if nativeChanged && (original == nil || started.After(original.ObservedAt)) {
-			// Native verification also invalidates older in-flight normalized probes.
-			// Preserve independent normalized windows and their original ages.
-			next := original.Clone()
-			if next == nil {
-				next = &RoutingQuotaSnapshot{}
-			} else {
-				for i := range next.Windows {
-					if next.Windows[i].observedAt.IsZero() {
-						next.Windows[i].observedAt = original.ObservedAt
-					}
-				}
-				if next.Denied && next.deniedAt.IsZero() {
-					next.deniedAt = original.ObservedAt
-				}
-			}
-			next.ObservedAt = started
-			auth.Quota.Routing = next
-		}
-		return nativeChanged
+	changed := markNativeQuotaVerified(auth, model, started)
+	next := auth.Quota.Routing.Clone()
+	if next == nil {
+		next = &RoutingQuotaSnapshot{}
 	}
-	next := original.Clone()
-	next.Windows = nil
-	changed := false
-	for _, w := range original.Windows {
-		if w.observedAt.IsZero() {
-			w.observedAt = original.ObservedAt
+	key := canonicalModelLookupKey(model)
+	if started.After(next.verifiedModels[key]) {
+		if next.verifiedModels == nil {
+			next.verifiedModels = make(map[string]time.Time)
 		}
-		applies := len(w.Models) == 0
-		for _, allowed := range w.Models {
-			applies = applies || sameCanonicalModelKey(allowed, model)
-		}
-		if applies && !w.observedAt.After(started) {
-			changed = true
-			continue
-		}
-		next.Windows = append(next.Windows, w)
+		next.verifiedModels[key] = started
+		changed = true
 	}
-	if next.Denied {
-		at := next.deniedAt
-		if at.IsZero() {
-			at = original.ObservedAt
-		}
-		if !at.After(started) {
-			next.Denied = false
-			changed = true
-		}
-	}
-	if !changed {
-		return nativeChanged
-	}
-	// This watermark rejects probes begun before verification without suppressing
-	// observations begun after dispatch while the verification was in flight.
-	if started.After(next.ObservedAt) {
-		next.ObservedAt = started
-	}
+	trimQuotaVerificationWatermarks(next.verifiedModels)
 	auth.Quota.Routing = next
-	return true
+	return changed
 }

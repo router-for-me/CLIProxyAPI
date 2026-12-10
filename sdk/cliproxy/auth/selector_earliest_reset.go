@@ -107,7 +107,7 @@ func routingQuotaExhaustedForRequest(ctx context.Context, auth *Auth, now time.T
 
 func routingSnapshotForRequest(ctx context.Context, auth *Auth, now time.Time, model string) *RoutingQuotaSnapshot {
 	if auth != nil && strings.EqualFold(auth.Provider, "devin") && ctx != nil && ctx.Value(routingQuotaDevinModelCoolingKey{}) == true {
-		return freshRoutingSnapshotWindows(auth.Quota.Routing, now, model)
+		return verifiedNormalizedRoutingSnapshot(auth.Quota.Routing, now, model)
 	}
 	return routingSnapshotForAuth(auth, now, model)
 }
@@ -284,6 +284,11 @@ func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model stri
 		release := at.Add(routingQuotaMaxAge)
 		if !w.ResetAt.IsZero() && w.ResetAt.Before(release) {
 			release = w.ResetAt
+		}
+		if !w.deniedAt.IsZero() && !(w.RemainingFraction != nil && *w.RemainingFraction == 0) {
+			if expiry := w.deniedAt.Add(routingQuotaMaxAge); expiry.Before(release) {
+				release = expiry
+			}
 		}
 		if snapshot.Denied && !explicit {
 			at := snapshot.deniedAt
