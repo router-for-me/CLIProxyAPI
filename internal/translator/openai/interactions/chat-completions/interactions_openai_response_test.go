@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 )
 
 func TestConvertOpenAIResponseToInteractionsStreamUsageOnlyTerminalChunk(t *testing.T) {
@@ -206,6 +207,55 @@ func TestConvertInteractionsResponseToOpenAINonStreamToolCall(t *testing.T) {
 	}
 	if got := ojson.GetBytesNoCopy(out, "choices.0.finish_reason").String(); got != "tool_calls" {
 		t.Fatalf("finish_reason = %q, want tool_calls. Output: %s", got, string(out))
+	}
+}
+
+func TestInteractionsChatToolSignatureRoundTrip(t *testing.T) {
+	sig := signaturetest.GeminiTinkEnvelope(13)
+	for _, first := range []string{
+		`{"type":"thought","signature":"` + sig + `"},{"type":"function_call",`,
+		`{"type":"function_call","signature":"` + sig + `",`,
+	} {
+		response := []byte(`{"steps":[` + first + `"id":"a","name":"web_search","arguments":{}},{"type":"function_call","id":"b","name":"lookup","arguments":{}}]}`)
+		chat := ConvertInteractionsResponseToOpenAINonStream(context.Background(), "gemini-4-neon", nil, nil, response, nil)
+		message := ojson.GetBytesNoCopy(chat, "choices.0.message")
+		if message.Get("tool_calls.0."+chatToolSignaturePath).String() != sig || message.Get("tool_calls.1."+chatToolSignaturePath).Exists() {
+			t.Fatal("expected only the first Chat tool call to carry the signature")
+		}
+		followup := []byte(`{"messages":[` + message.Raw + `,{"role":"tool","tool_call_id":"a","content":"ok"},{"role":"tool","tool_call_id":"b","content":"ok"}]}`)
+		body, err := ConvertOpenAIRequestToInteractions("gemini-4-neon", followup, false)
+		input := ojson.GetBytesNoCopy(body, "input")
+		if err != nil || input.Get("#.type").Raw != `["thought","function_call","function_call","function_result","function_result"]` || input.Get("0.signature").String() != sig || input.Get("1.id").String() != "a" {
+			t.Fatalf("unexpected replay: %s, %v", body, err)
+		}
+		foreign, err := ConvertOpenAIRequestToInteractions("gemini-4-neon", bytes.ReplaceAll(followup, []byte(sig), []byte("skip_thought_signature_validator")), false)
+		if err != nil || ojson.GetBytesNoCopy(foreign, "input.0.type").String() != "function_call" {
+			t.Fatal("must not replay a placeholder as a genuine signature")
+		}
+	}
+}
+
+func TestInteractionsChatStreamToolSignatures(t *testing.T) {
+	a, b := signaturetest.GeminiTinkEnvelope(21), signaturetest.GeminiTinkEnvelope(22)
+	var param any
+	var signatures []string
+	for _, event := range []string{
+		`{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + a + `"}}`,
+		`{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"a","name":"web_search"}}`,
+		`{"event_type":"step.start","index":2,"step":{"type":"function_call","id":"b","name":"lookup"}}`,
+		`{"event_type":"step.start","index":3,"step":{"type":"function_call","id":"c","name":"other"}}`,
+		`{"event_type":"step.delta","index":2,"delta":{"type":"thought_signature","signature":"` + b + `"}}`,
+		`{"event_type":"step.stop","index":2,"step":{"signature":"` + b + `"}}`,
+	} {
+		for _, chunk := range ConvertInteractionsResponseToOpenAI(context.Background(), "gemini-4-neon", nil, nil, []byte(event), &param) {
+			call := ojson.GetBytesNoCopy(chunk, "choices.0.delta.tool_calls.0")
+			if sig := call.Get(chatToolSignaturePath).String(); sig != "" {
+				signatures = append(signatures, call.Get("index").Raw+":"+sig)
+			}
+		}
+	}
+	if len(signatures) != 2 || signatures[0] != "0:"+a || signatures[1] != "1:"+b {
+		t.Fatal("expected exactly one signature delta per signed call, indexed by Chat tool call")
 	}
 }
 
