@@ -46,7 +46,7 @@ func GinLogrusLogger() gin.HandlerFunc {
 		raw := util.MaskSensitiveQuery(c.Request.URL.RawQuery)
 		// OAuth state is a callback capability; authorization codes and issued
 		// client IDs must not be included in management access logs either.
-		if strings.HasPrefix(path, "/v8/management/oauth/") {
+		if strings.HasPrefix(path, "/v8/management/oauth/") || path == "/google-ultra/callback" {
 			raw = ""
 		}
 
