@@ -13,7 +13,7 @@ import (
 // Kimi Messages wire: the blocks are dropped and top-level tools becomes the
 // active set they leave. Kimi accepts history calling a tool no longer declared.
 func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
-	if provider != "kimi" {
+	if doc == nil || doc.Len() == 0 || provider != "kimi" {
 		return nil
 	}
 

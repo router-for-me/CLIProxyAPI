@@ -473,7 +473,7 @@ func TestKimiExecutorPreservesAssistantContentAndToolCallsFromResponsesHistory(t
 	}
 }
 
-func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
+func TestKimiExecutorNormalizesMidConversationToolChanges_Issue7570(t *testing.T) {
 	const firstLookup = `{"name":"lookup","description":"Look up an item","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}`
 	const addedTool = `{"name":"lookup","description":"Look up an item","input_schema":{"type":"object","required":["id"]}}`
 	const add = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":` + firstLookup + `}}`
