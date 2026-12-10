@@ -1012,6 +1012,17 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 			value["web_search_model_ids"] = webSearchItems
 		}
 	}
+	if len(hints.ThinkingWebSearch) > 0 {
+		thinkingWS := make(map[string]any, len(hints.ThinkingWebSearch))
+		for id, enabled := range hints.ThinkingWebSearch {
+			if normalized := NormalizeAntigravityModelID(id); normalized != "" {
+				thinkingWS[normalized] = enabled
+			}
+		}
+		if len(thinkingWS) > 0 {
+			value["thinking_web_search"] = thinkingWS
+		}
+	}
 	if len(hints.DeprecatedModelReroutes) > 0 {
 		reroutes := make(map[string]any, len(hints.DeprecatedModelReroutes))
 		for oldID, newID := range hints.DeprecatedModelReroutes {
@@ -1173,6 +1184,18 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	}
 	routeFingerprint, _ := rawMap["route_fingerprint"].(string)
 	grantFingerprint, _ := rawMap["grant_fingerprint"].(string)
+	var thinkingWebSearch map[string]bool
+	if rawThinkingWS := parsePersistedAntigravityBoolMap(rawMap["thinking_web_search"]); len(rawThinkingWS) > 0 {
+		thinkingWebSearch = make(map[string]bool, len(rawThinkingWS))
+		for id, enabled := range rawThinkingWS {
+			if normalized := NormalizeAntigravityModelID(id); normalized != "" {
+				thinkingWebSearch[normalized] = enabled
+			}
+		}
+		if len(thinkingWebSearch) == 0 {
+			thinkingWebSearch = nil
+		}
+	}
 	deprecatedReroutes := parsePersistedAntigravityStringMap(rawMap["deprecated_model_reroutes"], true)
 	deprecatedEnums := parsePersistedAntigravityStringMap(rawMap["deprecated_model_enums"], false)
 	adaptiveThinking := parsePersistedOptionalAntigravityModelSet(rawMap, "adaptiveThinkingModelIds", "adaptive_thinking_model_ids")
@@ -1199,6 +1222,7 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	return AntigravityModelCapabilityHints{
 		ModelIDs:                                     modelIDs,
 		WebSearchModelIDs:                            webSearchModels,
+		ThinkingWebSearch:                            thinkingWebSearch,
 		DeprecatedModelReroutes:                      deprecatedReroutes,
 		DeprecatedModelEnums:                         deprecatedEnums,
 		AdaptiveThinkingModelIDs:                     adaptiveThinking,
