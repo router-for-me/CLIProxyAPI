@@ -10,6 +10,7 @@ import (
 type CredentialModelMetadata struct {
 	FamilyID, ThinkingLevel string
 	TierRoles               []string
+	Selectable              string
 }
 
 // The boolean distinguishes positively observed empty grouping input from a cache miss.
@@ -32,21 +33,25 @@ type credentialModelFamily struct {
 
 func (h *Handler) addCredentialModelFamilies(response gin.H, credential *coreauth.Auth, epoch uint64, models []*registry.ModelInfo, rows []gin.H) {
 	response["model_family_status"] = "unavailable"
-	if h.credentialModelMetadata == nil {
-		return
-	}
-	metadata, complete := h.credentialModelMetadata(credential, epoch, models)
-	if !complete {
-		return
+	var metadata map[string]CredentialModelMetadata
+	var complete bool
+	if h.credentialModelMetadata != nil {
+		metadata, complete = h.credentialModelMetadata(credential, epoch, models)
 	}
 	families := make([]credentialModelFamily, 0)
 	familyIndex := make(map[string]int)
 	for n, model := range models {
-		meta, ok := metadata[model.ID]
-		if !ok {
+		meta := metadata[model.ID]
+		row := rows[n]
+		switch meta.Selectable {
+		case "yes", "no":
+			row["selectable"] = meta.Selectable
+		default:
+			row["selectable"] = "unknown"
+		}
+		if !complete {
 			continue
 		}
-		row := rows[n]
 		if meta.ThinkingLevel != "" {
 			row["thinking_level"] = meta.ThinkingLevel
 		}
@@ -64,6 +69,8 @@ func (h *Handler) addCredentialModelFamilies(response gin.H, credential *coreaut
 			families[i].Members = append(families[i].Members, credentialFamilyMember{ID: model.ID, Level: meta.ThinkingLevel})
 		}
 	}
-	response["model_family_status"] = "complete"
-	response["model_families"] = families
+	if complete {
+		response["model_family_status"] = "complete"
+		response["model_families"] = families
+	}
 }

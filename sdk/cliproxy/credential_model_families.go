@@ -59,7 +59,7 @@ func (s *Service) credentialModelMetadata(listed *coreauth.Auth, epoch uint64, m
 	antigravityCapabilityMu.RLock()
 	defer antigravityCapabilityMu.RUnlock()
 	entry := antigravityCapabilityCache[key]
-	if s.antigravitySnapshotsClosed || !entry.hints.familyCatalogObserved || entry.hints.ModelIDs == nil || entry.hints.strictAICodeDenial || entry.hints.suppressAICodeMetadata {
+	if s.antigravitySnapshotsClosed || (!entry.hints.familyCatalogObserved && entry.hints.pickerModelIDs == nil) || entry.hints.ModelIDs == nil || entry.hints.strictAICodeDenial || entry.hints.suppressAICodeMetadata {
 		return nil, false
 	}
 	if entry.checkSeededEnums || !now.Before(entry.expiresAt) || entry.appliedEpoch != epoch || entry.hints.revision == 0 || entry.appliedRevision != entry.hints.revision {
@@ -73,6 +73,7 @@ func (s *Service) credentialModelMetadata(listed *coreauth.Auth, epoch uint64, m
 
 func projectGeminiCatalog(a *coreauth.Auth, cfg *config.Config, models []*ModelInfo, e antigravityCapabilityCacheEntry) (map[string]management.CredentialModelMetadata, bool) {
 	h := e.hints
+	familyComplete := h.familyCatalogObserved
 	excluded := coreauth.AntigravityExcludedModels(a, cfg)
 	aliases := buildAntigravityReverseAliasMapWithConfig(a, cfg)
 	// A real row owns its name, including after the consumer removes the one local address.
@@ -101,7 +102,7 @@ func projectGeminiCatalog(a *coreauth.Auth, cfg *config.Config, models []*ModelI
 		for level, limit := range variants {
 			id := group + "-" + level
 			if _, exists := members[id]; exists {
-				return nil, false
+				familyComplete = false
 			}
 			members[id] = member{group, level, limit}
 		}
@@ -123,7 +124,7 @@ func projectGeminiCatalog(a *coreauth.Auth, cfg *config.Config, models []*ModelI
 	for _, m := range models {
 		id := strings.TrimPrefix(m.ID, prefix)
 		address := strings.TrimSuffix(m.ID, id)
-		if !strings.HasPrefix(id, "gemini-") || ambiguous[id] || aliases[id] != "" || aliases[strings.ToLower(m.ID)] != "" || h.deprecatedModelReroutes[id] != "" {
+		if ambiguous[id] || aliases[id] != "" || aliases[strings.ToLower(m.ID)] != "" || h.deprecatedModelReroutes[id] != "" {
 			continue
 		}
 		if _, ok := h.ModelIDs[id]; !ok {
@@ -132,10 +133,24 @@ func projectGeminiCatalog(a *coreauth.Auth, cfg *config.Config, models []*ModelI
 		if _, denied := h.unavailableModelIDs[id]; denied || coreauth.AntigravityModelExcluded(id, excluded) {
 			continue
 		}
-		row := management.CredentialModelMetadata{ThinkingLevel: h.modelThinkingLevels[id], TierRoles: roles[id]}
+		var row management.CredentialModelMetadata
+		if h.pickerModelIDs != nil {
+			if _, selected := h.pickerModelIDs[id]; selected {
+				row.Selectable = "yes"
+			} else {
+				row.Selectable = "no"
+			}
+			meta[m.ID] = row
+		}
+		if !familyComplete || !strings.HasPrefix(id, "gemini-") {
+			continue
+		}
+		row.ThinkingLevel = h.modelThinkingLevels[id]
+		row.TierRoles = roles[id]
 		if declared, ok := members[id]; ok {
 			if declared.limit <= 0 || strings.TrimSpace(e.snapshotEnums[id]) == "" || (row.ThinkingLevel != "" && row.ThinkingLevel != declared.level) {
-				return nil, false
+				familyComplete = false
+				continue
 			}
 			if !taken[declared.group] && aliases[declared.group] == "" && !coreauth.AntigravityModelExcluded(declared.group, excluded) {
 				row.FamilyID = address + declared.group
@@ -146,5 +161,5 @@ func projectGeminiCatalog(a *coreauth.Auth, cfg *config.Config, models []*ModelI
 			meta[m.ID] = row
 		}
 	}
-	return meta, true
+	return meta, familyComplete
 }

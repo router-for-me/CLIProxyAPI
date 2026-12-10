@@ -27,7 +27,7 @@ func TestCredentialModelFamilyRoutes(t *testing.T) {
 		if a.ID != id || epoch != reg.ClientRegistrationEpoch(id) {
 			t.Fatal("wrong credential or epoch")
 		}
-		return map[string]management.CredentialModelMetadata{low: {FamilyID: family, ThinkingLevel: "low", TierRoles: []string{"pro"}}, high: {FamilyID: family, ThinkingLevel: "high"}}, complete
+		return map[string]management.CredentialModelMetadata{low: {Selectable: "yes", FamilyID: family, ThinkingLevel: "low", TierRoles: []string{"pro"}}, high: {FamilyID: family, ThinkingLevel: "high"}}, complete
 	}))
 	cfg := s.cfg.CloneForRuntime()
 	cfg.RemoteManagement.SecretKey = "configured-fixture"
@@ -51,9 +51,9 @@ func TestCredentialModelFamilyRoutes(t *testing.T) {
 	}
 	const rows = `[{"id":"slot/gemini-demo-low","display_name":"First","type":"antigravity","owned_by":"fixture"},{"id":"slot/gemini-demo-high"}]`
 	check(v0, `{"models":`+rows+`}`, 0)
-	check(v8, `{"model_family_status":"complete","models":[{"id":"slot/gemini-demo-low","display_name":"First","type":"antigravity","owned_by":"fixture","family_id":"slot/gemini-demo","thinking_level":"low","tier_roles":["pro"]},{"id":"slot/gemini-demo-high","family_id":"slot/gemini-demo","thinking_level":"high"}],"model_families":[{"id":"slot/gemini-demo","members":[{"id":"slot/gemini-demo-low","level":"low"},{"id":"slot/gemini-demo-high","level":"high"}]}]}`, 1)
+	check(v8, `{"model_family_status":"complete","models":[{"id":"slot/gemini-demo-low","display_name":"First","type":"antigravity","owned_by":"fixture","selectable":"yes","family_id":"slot/gemini-demo","thinking_level":"low","tier_roles":["pro"]},{"id":"slot/gemini-demo-high","selectable":"unknown","family_id":"slot/gemini-demo","thinking_level":"high"}],"model_families":[{"id":"slot/gemini-demo","members":[{"id":"slot/gemini-demo-low","level":"low"},{"id":"slot/gemini-demo-high","level":"high"}]}]}`, 1)
 	complete = false
-	check(v8, `{"models":`+rows+`,"model_family_status":"unavailable"}`, 2)
+	check(v8, `{"models":[{"id":"slot/gemini-demo-low","display_name":"First","type":"antigravity","owned_by":"fixture","selectable":"yes"},{"id":"slot/gemini-demo-high","selectable":"unknown"}],"model_family_status":"unavailable"}`, 2)
 	reg.UnregisterClient(id)
 	complete = true
 	check(v8, `{"models":[],"model_families":[],"model_family_status":"complete"}`, 3)

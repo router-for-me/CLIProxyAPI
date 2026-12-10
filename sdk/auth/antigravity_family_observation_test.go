@@ -20,6 +20,42 @@ func TestCredentialModelFamilyGroupingInputPresence(t *testing.T) {
 	}
 }
 
+func TestCredentialModelFamilyRepeatedAICodeLevelSets(t *testing.T) {
+	members := `{"modelId":"gemini-demo-low","clientModelEnumName":"L","outputTokenLimit":100},{"modelId":"gemini-demo-high","clientModelEnumName":"H","outputTokenLimit":200}`
+	for _, tc := range []struct {
+		name, first, second string
+		complete            bool
+	}{
+		{"disjoint", `["HIGH"]`, `["LOW"]`, false},
+		{"explicit empty", `["HIGH"]`, `[]`, false},
+		{"identical", `["HIGH"]`, `["HIGH"]`, true},
+		{"permuted and normalized", `["LOW","HIGH"]`, `[4,2]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pair := range [][2]string{{tc.first, tc.second}, {tc.second, tc.first}} {
+				first := `{"modelId":"gemini-demo","supportedThinkingLevels":` + pair[0] + `}`
+				second := `{"modelId":"gemini-demo","supportedThinkingLevels":` + pair[1] + `}`
+				for _, payload := range []string{`{"availableModels":[` + members + `,` + first + `,` + second + `]}`, `{"availableModels":[` + members + `,` + first + `],"availableExperiences":[{"model":` + second + `}]}`} {
+					cfg, ok := ParseAICodeConfig([]byte(payload))
+					if !ok {
+						t.Fatal(payload)
+					}
+					h := MergeAICodeConfigIntoCapabilityHints(AntigravityModelCapabilityHints{}, cfg, nil, true)
+					if h.FamilyCatalogObserved != tc.complete {
+						t.Fatalf("observed=%t; %s", h.FamilyCatalogObserved, payload)
+					}
+					if tc.complete {
+						delete(h.ThinkingGroups["gemini-demo"], "high")
+						if aicodeFamilyInputsObserved(cfg, h) {
+							t.Fatal("accepted an offered declaration dropped by the merge")
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCredentialModelFamilyAICodeDeclarations(t *testing.T) {
 	for _, tc := range []struct {
 		models   string

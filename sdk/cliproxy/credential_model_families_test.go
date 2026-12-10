@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	management "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -42,7 +44,7 @@ func TestCredentialModelFamilies(t *testing.T) {
 		a.Provider = provider
 		a.Prefix = "local"
 		a.Attributes["excluded_models"] = "gemini-demo-medium"
-		coreauth.SetOAuthModelAliasesAttribute(a, []config.OAuthModelAlias{{Name: "gemini-demo-high", Alias: "gemini-other-low", Fork: true}})
+		coreauth.SetOAuthModelAliasesAttribute(a, []config.OAuthModelAlias{{Name: "gemini-demo-high", Alias: "gemini-other-low", Fork: true}, {Name: "gemini-demo", Alias: "renamed-base"}})
 		a, err := manager.Register(t.Context(), a)
 		if err != nil {
 			t.Fatal(err)
@@ -54,12 +56,8 @@ func TestCredentialModelFamilies(t *testing.T) {
 	other := register("families-secondary", "antigravity")
 	third := register("families-independent", "codex")
 	const data = `{"models":{"gemini-demo-high":{"model":"H","maxOutputTokens":3000},"gemini-demo-low":{"model":"L","maxOutputTokens":1000},"gemini-demo-medium":{"model":"M","maxOutputTokens":2000},"gemini-demo-disabled":{"disabled":true},"gemini-demo-xhigh":{"model":"X"},"gemini-demo-tiered":{"thinkingLevel":"HIGH"}},"tieredModelIds":{"pro":["gemini-demo-tiered"]},"groupedModels":{"gemini-demo":{"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"},{"thinkingSuffix":"medium"},{"thinkingSuffix":"disabled"}]}}}`
-	publish := func(payload string, revision uint64) {
+	publishHints := func(a *coreauth.Auth, h antigravityModelCapabilityHints, revision uint64) {
 		t.Helper()
-		h, ok := parseAntigravityModelCapabilityHints([]byte(payload))
-		if !ok {
-			t.Fatal("invalid fixture")
-		}
 		h.revision = revision
 		key := s.antigravityCapabilityKey(a)
 		e := antigravityCapabilityCacheEntry{hints: h, snapshotEnums: h.modelEnums, snapshotGroups: h.thinkingGroups, snapshotEnumGrant: antigravityModelEnumGrant(a), snapshotRouteFingerprint: s.antigravitySnapshotRouteFingerprint(a), expiresAt: time.Now().Add(time.Hour)}
@@ -68,6 +66,14 @@ func TestCredentialModelFamilies(t *testing.T) {
 		antigravityCapabilityMu.Unlock()
 		s.applyAntigravityModelHints(t.Context(), a, a.Provider, h, key, a.RegistrationEpoch, reg.ClientRegistrationEpoch(a.ID))
 		s.publishAntigravityModelEnums(t.Context(), a, key, revision)
+	}
+	publish := func(payload string, revision uint64) {
+		t.Helper()
+		h, ok := parseAntigravityModelCapabilityHints([]byte(payload))
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		publishHints(a, h, revision)
 	}
 	publish(data, 1)
 	got := listing(a.ID)
@@ -81,6 +87,9 @@ func TestCredentialModelFamilies(t *testing.T) {
 	var ids []string
 	for _, row := range rows {
 		id := row.Get("id").Str
+		if row.Get("selectable").Str != "unknown" {
+			t.Fatal("missing picker must be unknown", row.Raw)
+		}
 		ids = append(ids, id)
 		switch id {
 		case "local/gemini-demo-high", "local/gemini-demo-low":
@@ -111,6 +120,9 @@ func TestCredentialModelFamilies(t *testing.T) {
 			t.Fatal(res.Raw)
 		}
 		for _, row := range res.Get("models").Array() {
+			if row.Get("selectable").Str != "unknown" {
+				t.Fatal(row.Raw)
+			}
 			if row.Get("thinking_level").Exists() || row.Get("tier_roles").Exists() || row.Get("family_id").Exists() {
 				t.Fatal(row.Raw)
 			}
@@ -154,12 +166,67 @@ func TestCredentialModelFamilies(t *testing.T) {
 	}
 	publish(`{"models":{}}`, 3)
 	unavailable(a.ID)
+
+	// Hiding the concrete base via a real no-fork alias must not turn contradictory
+	// descriptors into a partial family. All concrete registrations remain available.
+	alpha, ok := sdkauth.ParseAICodeConfig([]byte(`{"availableModels":[{"modelId":"gemini-demo","supportedThinkingLevels":["HIGH"]},{"modelId":"gemini-demo-low","clientModelEnumName":"L","outputTokenLimit":1000},{"modelId":"gemini-demo-high","clientModelEnumName":"H","outputTokenLimit":2000}],"availableExperiences":[{"model":{"modelId":"gemini-demo","supportedThinkingLevels":["LOW"]}}]}`))
+	if !ok {
+		t.Fatal("invalid alpha fixture")
+	}
+	publishHints(a, convertSDKCapabilityHints(sdkauth.MergeAICodeConfigIntoCapabilityHints(sdkauth.AntigravityModelCapabilityHints{}, alpha, nil, true)), 4)
+	unavailable(a.ID)
+	for _, id := range []string{"local/renamed-base", "local/gemini-demo-low", "local/gemini-demo-high"} {
+		if !reg.ClientSupportsModel(a.ID, id) {
+			t.Fatalf("missing ordinary route %s", id)
+		}
+	}
+	if reg.ClientSupportsModel(a.ID, "local/gemini-demo") {
+		t.Fatal("admitted hidden base")
+	}
+	// A picker without groupedModels is still authoritative for mapped rows,
+	// but only for the credential and generation that published it.
+	const pickerOnly = `{"models":{"gemini-demo-sonar":{},"gemini-demo-high":{}},"agentModelSorts":[{"groups":[{"modelIds":["gemini-demo-sonar"]}]}]}`
+	publish(pickerOnly, 5)
+	h, ok := parseAntigravityModelCapabilityHints([]byte(strings.Replace(pickerOnly, `["gemini-demo-sonar"]`, `["gemini-demo-high"]`, 1)))
+	if !ok {
+		t.Fatal("invalid picker fixture")
+	}
+	publishHints(other, h, 1)
+	for _, tc := range []struct{ id, sonar, high string }{{a.ID, "yes", "no"}, {other.ID, "no", "yes"}} {
+		res := listing(tc.id)
+		if res.Get("model_family_status").Str != "unavailable" {
+			t.Fatal(res.Raw)
+		}
+		want := map[string]string{"local/gemini-demo-sonar": tc.sonar, "local/gemini-demo-high": tc.high, "local/gemini-other-low": "unknown"}
+		for _, row := range res.Get("models").Array() {
+			id := row.Get("id").Str
+			if row.Get("selectable").Str != want[id] {
+				t.Fatal(row.Raw)
+			}
+			delete(want, id)
+		}
+		if len(want) != 0 {
+			t.Fatal(want)
+		}
+	}
+	change(func(e *antigravityCapabilityCacheEntry) { e.appliedEpoch++ })
+	unavailable(a.ID)
+	publish(strings.Replace(pickerOnly, `["gemini-demo-sonar"]`, `[]`, 1), 6)
+	for _, row := range listing(a.ID).Get("models").Array() {
+		want := "no"
+		if row.Get("id").Str == "local/gemini-other-low" {
+			want = "unknown"
+		}
+		if row.Get("selectable").Str != want {
+			t.Fatal(row.Raw)
+		}
+	}
 }
 
 func TestCredentialModelFamilyProjectionFailsClosed(t *testing.T) {
 	a := &coreauth.Auth{Provider: "antigravity", Prefix: "slot"}
 	cfg := &config.Config{}
-	e := antigravityCapabilityCacheEntry{hints: antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-test-low": {}, "gemini-test-high": {}}}, snapshotEnums: map[string]string{"gemini-test-low": "L", "gemini-test-high": "H"}, snapshotGroups: map[string]map[string]int{"gemini-test": {"low": 100, "high": 200}}}
+	e := antigravityCapabilityCacheEntry{hints: antigravityModelCapabilityHints{familyCatalogObserved: true, ModelIDs: map[string]struct{}{"gemini-test-low": {}, "gemini-test-high": {}}}, snapshotEnums: map[string]string{"gemini-test-low": "L", "gemini-test-high": "H"}, snapshotGroups: map[string]map[string]int{"gemini-test": {"low": 100, "high": 200}}}
 	models := applyModelPrefixes([]*ModelInfo{{ID: "gemini-test-low"}, {ID: "gemini-test-high"}}, a.Prefix, false)
 	rows, ok := projectGeminiCatalog(a, cfg, models, e)
 	if !ok || len(rows) != 4 || rows["gemini-test-high"].FamilyID != "gemini-test" || rows["slot/gemini-test-low"].FamilyID != "slot/gemini-test" {
