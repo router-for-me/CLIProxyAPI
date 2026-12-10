@@ -4274,7 +4274,7 @@ func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi i
 				_ = doc.Set("agyLayoutAnchor", layoutAnchor)
 				item = doc.Bytes()
 			}
-		} else if a.agyProjectedCalls && fc.Get("id").String() == "" {
+		} else if a.agyProjectedCalls {
 			if name, args, projected := helps.AntigravityAGYReplayProjection(fc); projected {
 				projectedFC := ojson.NewDocString("{}")
 				_ = projectedFC.Set("name", name)
