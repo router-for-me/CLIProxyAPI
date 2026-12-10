@@ -308,10 +308,18 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			roundTiming.Observe(noModelsErr)
 			continue
 		}
-		crossAccountFailover := selection.crossAccount || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), auth.ID)
+		priorAttempted := requestAttemptedAuthsFromContext(ctx)
+		crossAccountFailover := selection.crossAccount ||
+			isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, priorAttempted, auth.ID) ||
+			(canonicalSchedulingProvider(selection.Provider) == "antigravity" && priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
 		if crossAccountFailover {
 			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
 		}
+		var scrubExec ProviderExecutor
+		if strings.TrimSpace(selection.ExecutorPlugin) == "" {
+			scrubExec = selection.Executor
+		}
+		recordRequestDispatchedAuth(ctx, selection.Provider, scrubExec, auth.ID)
 		preparedAuth, errPrepare := m.prepareHomeRequestAuth(execCtx, selection, models[0])
 		if errPrepare != nil {
 			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
@@ -483,6 +491,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				preparedAuth = currentAuth
 			}
 			errExecute = markUpstreamExecutionAttemptFromContext(execCtx, errExecute)
+			if errIntercept == nil && !executorReportsAntigravityBusinessAttempt(executor) && (errExecute == nil || hasUpstreamExecutionAttempt(errExecute)) {
+				recordRequestExecutedAuth(ctx, attemptedAuthID)
+			}
 			durationHomeExec := time.Since(startHomeExec)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()

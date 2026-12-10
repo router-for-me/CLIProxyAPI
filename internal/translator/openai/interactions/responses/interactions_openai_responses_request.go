@@ -54,9 +54,10 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 		_ = outDoc.SetRaw("agent_config", agentConfig.Raw)
 	}
 	forAntigravity := isAntigravityModel(model)
-	forDevin := isDevinModel(model) || !forAntigravity
+	devinModel := isDevinModel(model)
+	forDevin := devinModel || !forAntigravity
 	if input.Exists() {
-		setResponsesInputOnInteractionsDoc(outDoc, input, skipLeadingInput, preservedLeadingSteps, forAntigravity, replayDevin, &drops)
+		setResponsesInputOnInteractionsDoc(outDoc, input, skipLeadingInput, preservedLeadingSteps, forAntigravity, replayDevin, devinModel, &drops)
 	}
 	appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
@@ -365,7 +366,7 @@ func extractLeadingResponsesSystemInstructions(input ojson.Result) ([]string, []
 	return texts, preservedSteps, consumed
 }
 
-func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, skipLeading int, preservedLeadingSteps [][]byte, forAntigravity, replayDevin bool, drops *translatorcommon.UserTurnDrops) {
+func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, skipLeading int, preservedLeadingSteps [][]byte, forAntigravity, replayDevin, devinModel bool, drops *translatorcommon.UserTurnDrops) {
 	functionNamesByCallID := make(map[string]string)
 	items := make([][]byte, 0, len(preservedLeadingSteps))
 	items = append(items, preservedLeadingSteps...)
@@ -379,14 +380,14 @@ func setResponsesInputOnInteractionsDoc(outDoc *ojson.Doc, input ojson.Result, s
 				return true
 			}
 			idx++
-			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayDevin, drops); converted != nil {
+			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayDevin, devinModel, drops); converted != nil {
 				items = append(items, converted)
 			}
 			return true
 		})
 	} else if input.IsObject() {
 		if skipLeading == 0 {
-			if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity, replayDevin, drops); converted != nil {
+			if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity, replayDevin, devinModel, drops); converted != nil {
 				items = append(items, converted)
 			}
 		}
@@ -407,7 +408,7 @@ func responsesUserTurnDrops(role string, drops *translatorcommon.UserTurnDrops) 
 	return nil
 }
 
-func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID map[string]string, forAntigravity, replayDevin bool, drops *translatorcommon.UserTurnDrops) []byte {
+func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID map[string]string, forAntigravity, replayDevin, devinModel bool, drops *translatorcommon.UserTurnDrops) []byte {
 	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
 	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
 	if itemType == "" && role != "" {
@@ -448,7 +449,7 @@ func responsesInputItemToInteractions(item ojson.Result, functionNamesByCallID m
 	case "function_call_output", "custom_tool_call_output":
 		return responsesFunctionOutputToInteractions(item, functionNamesByCallID, forAntigravity)
 	case "reasoning":
-		return responsesReasoningToInteractions(item, replayDevin)
+		return responsesReasoningToInteractions(item, replayDevin, devinModel)
 	case "input_text", "output_text", "text":
 		stepType := "user_input"
 		if itemType == "output_text" {
@@ -693,18 +694,14 @@ func responsesFunctionOutputToInteractions(item ojson.Result, functionNamesByCal
 }
 
 // responsesReasoningToInteractions restores supported signatures on tool-call turns.
-func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byte {
+func responsesReasoningToInteractions(item ojson.Result, replayDevin, devinModel bool) []byte {
 	content := item.Get("encrypted_content")
 	if content.Type != ojson.String {
 		return nil
 	}
 	raw := content.String()
 	sig := strings.TrimSpace(raw)
-	openAI := replayDevin && signature.IsDevinOpenAIReasoningSignature(raw)
-	// Devin issues Gemini thought signatures in the unprefixed Vertex bare-Tink envelope.
-	// Replay only that shape: Devin rejects a request whose signature it cannot verify.
-	gemini := replayDevin && !strings.Contains(sig, "#") && signature.IsGeminiVertexBareTinkSignature(sig)
-	if !openAI && !gemini && !strings.HasPrefix(sig, "sealed.v1.") {
+	if sig == "" {
 		return nil
 	}
 	var texts []string
@@ -714,15 +711,57 @@ func responsesReasoningToInteractions(item ojson.Result, replayDevin bool) []byt
 		}
 		return true
 	})
-	stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
-	_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
-	if openAI {
-		sig = raw
-		_ = stepDoc.Set("signature_type", "openai")
-	} else if gemini {
-		_ = stepDoc.Set("signature_type", "gemini")
+	if replayDevin {
+		openAI := signature.IsDevinOpenAIReasoningSignature(raw)
+		// Devin issues Gemini thought signatures in the unprefixed Vertex bare-Tink envelope.
+		// Replay only that shape: Devin rejects a request whose signature it cannot verify.
+		gemini := !strings.Contains(sig, "#") && signature.IsGeminiVertexBareTinkSignature(sig)
+		if !openAI && !gemini && !strings.HasPrefix(sig, "sealed.v1.") {
+			return nil
+		}
+		stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
+		_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
+		if openAI {
+			sig = raw
+			_ = stepDoc.Set("signature_type", "openai")
+		} else if gemini {
+			_ = stepDoc.Set("signature_type", "gemini")
+		}
+		_ = stepDoc.Set("signature", sig)
+		return stepDoc.Bytes()
 	}
+	if strings.HasPrefix(sig, "sealed.v1.") {
+		stepDoc := ojson.NewDocString(`{"type":"thought","content":[{"type":"text","text":""}],"signature":""}`)
+		_ = stepDoc.Set("content.0.text", strings.Join(texts, "\n\n"))
+		_ = stepDoc.Set("signature", sig)
+		return stepDoc.Bytes()
+	}
+	if devinModel || strings.Contains(sig, "#") {
+		return nil
+	}
+	info, errInspect := signature.InspectGeminiThoughtSignature(sig, signature.GeminiThoughtSignatureValidationOptions{
+		RequireKnownEnvelope: true,
+	})
+	if errInspect != nil || info == nil || info.IsBypassSentinel {
+		return nil
+	}
+	// Only replay Google AI Studio / Google AI Ultra protobuf-field-2 Gemini thought
+	// signatures outside the Devin route; bare Tink signatures belong to Devin/Vertex
+	// and must not cross routes.
+	if info.Envelope != signature.GeminiThoughtSignatureEnvelopeProtobufField2 {
+		return nil
+	}
+	stepDoc := ojson.NewDocString(`{"type":"thought","signature":""}`)
 	_ = stepDoc.Set("signature", sig)
+	if len(texts) > 0 {
+		summaryItems := make([][]byte, 0, len(texts))
+		for _, text := range texts {
+			partDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = partDoc.Set("text", text)
+			summaryItems = append(summaryItems, partDoc.Bytes())
+		}
+		translatorcommon.SetRawArrayItemsDoc(stepDoc, "summary", summaryItems)
+	}
 	return stepDoc.Bytes()
 }
 

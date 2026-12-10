@@ -8282,6 +8282,18 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 				name:       "model_cooldown",
 				errorFrame: `{"type":"error","status":429,"error":{"code":"model_cooldown","message":"cooling down"}}`,
 			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_status_400",
+				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_no_status",
+				errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_response_failed",
+				errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var suppressCalls atomic.Int32
@@ -8386,6 +8398,24 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 				wantField:  "error.code",
 				wantValue:  "model_cooldown",
 			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_status_400",
+				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
+				wantField:  "error.code",
+				wantValue:  "subscription_sharing_usage_limit_exceeded",
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_no_status",
+				errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
+				wantField:  "error.code",
+				wantValue:  "subscription_sharing_usage_limit_exceeded",
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_response_failed",
+				errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
+				wantField:  "error.code",
+				wantValue:  "subscription_sharing_usage_limit_exceeded",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var suppressCalls atomic.Int32
@@ -8458,8 +8488,17 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 				if errRead2 != nil {
 					t.Fatalf("read terminal error frame: %v", errRead2)
 				}
+				if got := ojson.GetBytesNoCopy(frame2, "type").String(); got != wsEventTypeError {
+					t.Fatalf("frame2 type = %q, want %q: %s", got, wsEventTypeError, frame2)
+				}
+				if ojson.GetBytesNoCopy(frame2, "response").Exists() {
+					t.Fatalf("frame2 should promote response.error instead of keeping response wrapper: %s", frame2)
+				}
 				if got := ojson.GetBytesNoCopy(frame2, tc.wantField).String(); got != tc.wantValue {
 					t.Fatalf("frame2 %s = %q, want %q: %s", tc.wantField, got, tc.wantValue, frame2)
+				}
+				if got := ojson.GetBytesNoCopy(frame2, "status").Int(); got != http.StatusTooManyRequests {
+					t.Fatalf("frame2 status = %d, want 429: %s", got, frame2)
 				}
 
 				if _, extraFrame, errRead3 := conn.ReadMessage(); errRead3 == nil {
