@@ -695,8 +695,7 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
 func NativeModelGenerationMethods(methods []string) []string {
 	var out []string
 	for _, method := range methods {
-		switch strings.TrimSpace(method) {
-		case "embedContent", "batchEmbedContents", "decisions":
+		if isNativeGenerationMethod(method) {
 			out = append(out, strings.TrimSpace(method))
 		}
 	}

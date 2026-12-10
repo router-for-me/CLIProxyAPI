@@ -216,4 +216,36 @@ func TestGetFirstAvailableModel_SkipsNativeOnlyModels(t *testing.T) {
 			t.Fatalf("GetFirstAvailableModel() = %q, want %q", got, "gemini-3-pro")
 		}
 	})
+
+	t.Run("non-gemini chat methods stay eligible for auto resolution", func(t *testing.T) {
+		r := newTestModelRegistry()
+		r.RegisterClient("client-1", "plugin-provider", []*ModelInfo{
+			{ID: "plugin-chat-model", Created: 100, SupportedGenerationMethods: []string{"chat"}},
+			{ID: "plugin-embed-model", Created: 200, SupportedGenerationMethods: []string{"embedContent"}},
+		})
+
+		got, err := r.GetFirstAvailableModel("")
+		if err != nil {
+			t.Fatalf("GetFirstAvailableModel() unexpected error: %v", err)
+		}
+		if got != "plugin-chat-model" {
+			t.Fatalf("GetFirstAvailableModel() = %q, want %q", got, "plugin-chat-model")
+		}
+	})
+
+	t.Run("mixed method sets remain chat eligible", func(t *testing.T) {
+		r := newTestModelRegistry()
+		r.RegisterClient("client-1", "gemini", []*ModelInfo{
+			{ID: "gemini-mixed", Created: 100, SupportedGenerationMethods: []string{"embedContent", "generateContent"}},
+			{ID: geminiDecision1ModelID, Created: 200, SupportedGenerationMethods: []string{"decisions"}},
+		})
+
+		got, err := r.GetFirstAvailableModel("")
+		if err != nil {
+			t.Fatalf("GetFirstAvailableModel() unexpected error: %v", err)
+		}
+		if got != "gemini-mixed" {
+			t.Fatalf("GetFirstAvailableModel() = %q, want %q", got, "gemini-mixed")
+		}
+	})
 }

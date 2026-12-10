@@ -2,17 +2,22 @@ package pluginhost
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"gopkg.in/yaml.v3"
 )
 
 func registerPluginProviderTestModel(t *testing.T, authID, provider string, models ...string) {
@@ -129,5 +134,90 @@ func TestExecutorAdapterNativeDecisionsPublishesUsageFromAction(t *testing.T) {
 	rec := capture.waitRecord(t, 2*time.Second)
 	if rec.Detail.InputTokens != 4 || rec.Detail.OutputTokens != 0 || rec.Detail.TotalTokens != 4 {
 		t.Fatalf("usage = %d/%d/%d, want 4/0/4", rec.Detail.InputTokens, rec.Detail.OutputTokens, rec.Detail.TotalTokens)
+	}
+}
+
+// homeLocalGrantDigest mirrors the digest computation validateHomeLocalExecutorGrant
+// performs, so a test can install a grant that passes local authorization.
+func homeLocalGrantDigest(t *testing.T, configYAML []byte) string {
+	t.Helper()
+	var values map[string]any
+	if errUnmarshal := yaml.Unmarshal(configYAML, &values); errUnmarshal != nil {
+		t.Fatalf("unmarshal plugin config: %v", errUnmarshal)
+	}
+	raw, errMarshal := yaml.Marshal(values)
+	if errMarshal != nil {
+		t.Fatalf("marshal plugin config: %v", errMarshal)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// TestExecutorAdapterNativeActionAllowsResourceFormUnderHomeGrant guards Home local
+// executor authorization for native actions: the prepared payload carries the resource-form
+// model (models/<id>), which must compare equal to the bare model Home authorized.
+func TestExecutorAdapterNativeActionAllowsResourceFormUnderHomeGrant(t *testing.T) {
+	const grantModel = "gemini-embedding-001"
+	host := New()
+	configYAML := []byte("enabled: true\n")
+	loaded := &loadedPlugin{configYAML: configYAML}
+	host.mu.Lock()
+	host.loaded["home-native-embed"] = loaded
+	host.mu.Unlock()
+
+	var gotPayload []byte
+	adapter := newCurrentExecutorAdapterForTest(host, "home-native-embed", &fakeExecutor{
+		identifier: "plugin-provider",
+		execute: func(_ context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+			gotPayload = append([]byte(nil), req.Payload...)
+			return pluginapi.ExecutorResponse{
+				Payload: []byte(`{"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":2,"totalTokenCount":2}}`),
+				Headers: http.Header{"Content-Type": []string{"application/json"}},
+			}, nil
+		},
+	}, []sdktranslator.Format{sdktranslator.FormatGemini}, []sdktranslator.Format{sdktranslator.FormatGemini})
+	adapter.homePlugin = loaded
+
+	grant := homeplugins.LocalExecutorGrant{
+		Plugin:       "home-native-embed",
+		Version:      adapter.version,
+		ConfigDigest: homeLocalGrantDigest(t, configYAML),
+		Model:        grantModel,
+		Valid:        func() bool { return true },
+	}
+
+	for _, tc := range []struct {
+		name    string
+		model   string
+		wantErr bool
+	}{
+		{name: "resource form passes", model: grantModel},
+		{name: "different model is rejected", model: "gemini-embedding-2", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPayload = nil
+			grantCtx := homeplugins.WithLocalExecutorGrant(context.Background(), grant)
+			req := coreexecutor.Request{
+				Model:    tc.model,
+				Payload:  []byte(`{"content":{"parts":[{"text":"hi"}]},"model":"models/` + tc.model + `"}`),
+				Metadata: map[string]any{coreexecutor.RequestActionMetadataKey: helps.GeminiEmbedContentAction},
+			}
+			_, errExecute := adapter.Execute(grantCtx, nil, req, coreexecutor.Options{
+				SourceFormat:    sdktranslator.FormatGemini,
+				OriginalRequest: req.Payload,
+			})
+			if tc.wantErr {
+				var authErr *coreauth.Error
+				if !errors.As(errExecute, &authErr) || authErr.Code != "local_executor_model_changed" {
+					t.Fatalf("Execute() error = %v, want local_executor_model_changed", errExecute)
+				}
+				return
+			}
+			if errExecute != nil {
+				t.Fatalf("Execute() error = %v, want the grant to accept the resource-form model", errExecute)
+			}
+			if got := ojson.GetBytesNoCopy(gotPayload, "model").String(); got != "models/"+grantModel {
+				t.Fatalf("plugin payload model = %q, want %q", got, "models/"+grantModel)
+			}
+		})
 	}
 }

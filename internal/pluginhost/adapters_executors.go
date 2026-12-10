@@ -683,13 +683,14 @@ func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, 
 		return nil
 	}
 	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
-	if req.Model != grant.Model {
+	grantModel := normalizeHomeLocalExecutorModel(grant.Model)
+	if normalizeHomeLocalExecutorModel(req.Model) != grantModel {
 		return modelChanged
 	}
 	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
 		doc := ojson.NewDoc(body)
 		for _, path := range []string{"model", "request.model"} {
-			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+			if value := doc.Get(path).String(); value != "" && normalizeHomeLocalExecutorModel(value) != grantModel {
 				return modelChanged
 			}
 		}
@@ -716,6 +717,12 @@ func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error)
 		return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
 	}
 	return err
+}
+
+// normalizeHomeLocalExecutorModel reduces a model identifier to its bare catalog form so a
+// Google resource-form name (models/<id>) compares equal to the bare id Home authorized.
+func normalizeHomeLocalExecutorModel(model string) string {
+	return strings.TrimSpace(helps.NormalizeGeminiModelResourceName(model))
 }
 
 func setLocalExecutorBodyModel(doc *ojson.Doc, model string) {
