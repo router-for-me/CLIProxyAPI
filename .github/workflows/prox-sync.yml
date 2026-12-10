@@ -145,8 +145,10 @@ jobs:
           # release.yaml writes its changelog from the previous tag. Mirror the
           # upstream tag so the notes list only what changed since it. Pushed
           # with GITHUB_TOKEN so the mirror does not start a release of its own.
+          # checkout saved SYNC_TOKEN as an auth header that overrides the URL's
+          # token, so clear it for this push.
           git tag -f "$UPSTREAM_TAG" upstream/release
-          git push --force "$BASE_PUSH_URL" "refs/tags/${UPSTREAM_TAG}"
+          git -c http.https://github.com/.extraheader= push --force "$BASE_PUSH_URL" "refs/tags/${UPSTREAM_TAG}"
           git tag -a "$TAG" -m "$TAG"
           git push origin "$TAG"
 
