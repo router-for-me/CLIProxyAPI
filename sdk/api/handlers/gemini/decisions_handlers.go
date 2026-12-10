@@ -44,7 +44,9 @@ func (h *GeminiAPIHandler) Decisions(c *gin.Context) {
 	defer cliCancel(nil)
 
 	c.Header("Content-Type", "application/json")
+	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 	resp, upstreamHeaders, errMsg := h.ExecuteGeminiActionWithAuthManager(cliCtx, h.HandlerType(), modelName, helps.GeminiDecisionsAction, rawJSON, alt)
+	stopKeepAlive()
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(errMsg.Error)
