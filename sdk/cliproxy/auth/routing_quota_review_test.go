@@ -659,7 +659,12 @@ func TestRoutingQuotaDeniedUsesBlockingWindowsForRetry(t *testing.T) {
 		{"expired short reset", &zero, &remaining, now.Add(-time.Second), time.Time{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			a := &Auth{Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Denied: true, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: test.reset, RemainingFraction: test.primary}, {PeriodSeconds: 604800, ResetAt: now.Add(24 * time.Hour), RemainingFraction: test.weekly}}}}}
+			observed := now
+			if test.name == "expired short reset" {
+				// This denial preceded the reset; a new post-reset denial must block.
+				observed = now.Add(-2 * time.Second)
+			}
+			a := &Auth{Provider: "zcode", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: observed, Denied: true, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: test.reset, RemainingFraction: test.primary}, {PeriodSeconds: 604800, ResetAt: now.Add(24 * time.Hour), RemainingFraction: test.weekly}}}}}
 			if got := routingQuotaRetryAt(context.Background(), a, now, "model"); !got.Equal(test.want) {
 				t.Fatalf("deadline=%v want %v", got, test.want)
 			}

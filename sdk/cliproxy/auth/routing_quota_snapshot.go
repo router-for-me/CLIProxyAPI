@@ -254,8 +254,17 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 	out := *s
 	out.Windows = nil
 	out.ObservedAt = time.Time{}
+	deniedAt := s.deniedAt
+	if deniedAt.IsZero() {
+		deniedAt = s.ObservedAt
+	}
 	fresh := func(at time.Time) bool { return !at.IsZero() && !at.After(now) && now.Sub(at) < routingQuotaMaxAge }
 	for _, w := range s.Windows {
+		// A reset preceding a new denial cannot explain or resolve that denial.
+		// Omit historical windows from both its basis and downstream blockers.
+		if s.Denied && !w.ResetAt.IsZero() && !w.ResetAt.After(deniedAt) {
+			continue
+		}
 		at := w.observedAt
 		if at.IsZero() {
 			at = s.ObservedAt
@@ -268,10 +277,7 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 		}
 	}
 	if s.Denied {
-		at := s.deniedAt
-		if at.IsZero() {
-			at = s.ObservedAt
-		}
+		at := deniedAt
 		out.Denied = fresh(at)
 		// Resolve the denial against its original blocking windows before pruning.
 		// Expiry must not turn a healthy surviving sibling into a blanket blocker.
@@ -282,9 +288,9 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 			if observed.IsZero() {
 				observed = s.ObservedAt
 			}
-			// A new denial cannot be attributed to observations already expired when
-			// it arrived; in that case retain the normal blanket-denial fallback.
-			if !observed.IsZero() && !observed.After(at) && at.Sub(observed) < routingQuotaMaxAge {
+			// A new denial cannot be attributed to windows already expired or reset
+			// when it arrived; retain the normal blanket-denial fallback instead.
+			if !observed.IsZero() && !observed.After(at) && at.Sub(observed) < routingQuotaMaxAge && (w.ResetAt.IsZero() || w.ResetAt.After(at)) {
 				basis.Windows = append(basis.Windows, w)
 			}
 		}
@@ -393,6 +399,8 @@ func routingResetForAuth(auth *Auth, now time.Time, model ...string) routingRese
 	return choice
 }
 
+// routingAbsoluteResetHeaders adds each derived header's source receipt to the
+// caller's receipt snapshot as well, keeping the normalized fields co-temporal.
 func routingAbsoluteResetHeaders(headers http.Header, received map[string]time.Time) http.Header {
 	out := headers.Clone()
 	for key := range headers {
@@ -418,6 +426,7 @@ func routingAbsoluteResetHeaders(headers http.Header, received map[string]time.T
 			epoch++
 		}
 		out.Set(absoluteKey, strconv.FormatInt(epoch, 10))
+		received[http.CanonicalHeaderKey(absoluteKey)] = at
 	}
 	return out
 }

@@ -140,6 +140,8 @@ func TestWeeklyRoutingResetWindowsAndRecovery(t *testing.T) {
 	if !routingQuotaExhausted(a, now) {
 		t.Fatal("exhaustion did not expire")
 	}
+	// The exhausted observation must precede the reset it is released by.
+	a.Quota.ObservedAt = now.Add(-2 * time.Minute)
 	a.Quota.Signals["X-Codex-Primary-Reset-At"] = fmt.Sprint(now.Add(-time.Minute).Unix())
 	if routingQuotaExhausted(a, now) {
 		t.Fatal("expired exhausted window blocked account")
