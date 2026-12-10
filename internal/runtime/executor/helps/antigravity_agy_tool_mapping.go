@@ -63,6 +63,36 @@ func rewriteAntigravityAGYSSE(payload []byte) []byte {
 	return bytes.Join(lines, []byte("\n"))
 }
 
+// AntigravityAGYReplayProjection is the strict, replay-only subset of the
+// caller projection. Omitted Arguments means an empty object; malformed or
+// fragmented argument values do not establish an exact replay match.
+func AntigravityAGYReplayProjection(call ojson.Result) (name, arguments string, ok bool) {
+	args := call.Get("args")
+	if !args.IsObject() || args.Get("ToolName").Type != ojson.String {
+		return "", "", false
+	}
+	if value := args.Get("Arguments"); value.Exists() && !value.IsObject() {
+		return "", "", false
+	}
+	return antigravityAGYProjectedToolCall(call)
+}
+
+func antigravityAGYProjectedToolCall(call ojson.Result) (name, arguments string, ok bool) {
+	if call.Get("name").String() != "call_mcp_tool" {
+		return "", "", false
+	}
+	args := call.Get("args")
+	name = strings.TrimSpace(args.Get("ToolName").String())
+	if name == "" {
+		return "", "", false
+	}
+	arguments = "{}"
+	if value := args.Get("Arguments"); value.Exists() {
+		arguments = value.Raw
+	}
+	return name, arguments, true
+}
+
 func rewriteAntigravityAGYResponseJSON(payload []byte) ([]byte, bool) {
 	doc := ojson.NewDoc(payload)
 	changed := false
@@ -79,19 +109,9 @@ func rewriteAntigravityAGYResponseJSON(payload []byte) ([]byte, bool) {
 			}
 			for j := range parts.Array() {
 				callPath := partsPath + "." + strconv.Itoa(j) + ".functionCall"
-				call := doc.Get(callPath)
-				if !call.Exists() || call.Get("name").String() != "call_mcp_tool" {
+				toolName, argsRaw, ok := antigravityAGYProjectedToolCall(doc.Get(callPath))
+				if !ok {
 					continue
-				}
-				args := call.Get("args")
-				toolName := strings.TrimSpace(args.Get("ToolName").String())
-				if toolName == "" {
-					continue
-				}
-				arguments := args.Get("Arguments")
-				argsRaw := "{}"
-				if arguments.Exists() {
-					argsRaw = arguments.Raw
 				}
 				_ = doc.Set(callPath+".name", toolName)
 				if errSet := doc.SetRawBytes(callPath+".args", []byte(argsRaw)); errSet != nil {

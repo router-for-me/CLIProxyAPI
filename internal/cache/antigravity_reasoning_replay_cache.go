@@ -627,6 +627,10 @@ func normalizeAntigravityReasoningReplayItems(items [][]byte) ([][]byte, bool) {
 	return normalized, true
 }
 
+// AntigravityAGYAggregateCallItem marks raw calls that require strict local
+// projection-aware matching and must not enter ordinary replay fallbacks.
+const AntigravityAGYAggregateCallItem = "agy_aggregate_function_call"
+
 func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
 	itemResult := util.ParseGJSONBytesNoCopy(item)
 	switch strings.TrimSpace(itemResult.Get("type").String()) {
@@ -634,6 +638,23 @@ func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
 		return normalizeAntigravityThoughtSignatureReplayItem(itemResult)
 	case "function_call_part":
 		return normalizeAntigravityFunctionCallPartReplayItem(itemResult)
+	case AntigravityAGYAggregateCallItem:
+		normalized, ok := normalizeAntigravityFunctionCallPartReplayItem(itemResult)
+		if !ok {
+			return nil, false
+		}
+		doc := ojson.NewDoc(normalized)
+		args := doc.Get("args")
+		anchor := itemResult.Get("agyLayoutAnchor")
+		if doc.Get("name").String() != "call_mcp_tool" || doc.Get("call_id").String() == "" || !args.IsObject() ||
+			(args.Get("Arguments").Exists() && !args.Get("Arguments").IsObject()) ||
+			anchor.Type != ojson.String || len(anchor.String()) != 64 ||
+			doc.Get("contentIndex").Type != ojson.Number || doc.Get("partIndex").Type != ojson.Number || doc.Get("contextHash").String() == "" {
+			return nil, false
+		}
+		_ = doc.Set("type", AntigravityAGYAggregateCallItem)
+		_ = doc.Set("agyLayoutAnchor", anchor.String())
+		return doc.Bytes(), true
 	default:
 		return nil, false
 	}

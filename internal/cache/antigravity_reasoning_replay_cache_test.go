@@ -87,6 +87,33 @@ func antigravityReplayTestItem(signature string) []byte {
 	return []byte(`{"type":"thought_signature","contentIndex":1,"partIndex":0,"thoughtSignature":"` + signature + `"}`)
 }
 
+func TestAntigravityAGYAggregateRawRecordSurvivesNormalization(t *testing.T) {
+	const anchor = "abababababababababababababababababababababababababababababababab"
+	const data = `{"type":"agy_aggregate_function_call","name":"call_mcp_tool","call_id":"fixture-call","args":{"ServerName":"tools","ToolName":"note","Arguments":{"priority":1}},"thoughtSignature":"fixture-owned-marker-fake","contentIndex":1,"partIndex":0,"contextHash":"fixture-context","agyLayoutAnchor":"` + anchor + `"}`
+	item, ok := normalizeAntigravityReasoningReplayItem([]byte(data))
+	if !ok || ojson.GetBytes(item, "type").String() != AntigravityAGYAggregateCallItem || ojson.GetBytes(item, "name").String() != "call_mcp_tool" || ojson.GetBytes(item, "thoughtSignature").String() != "fixture-owned-marker-fake" || ojson.GetBytes(item, "agyLayoutAnchor").String() != anchor {
+		t.Fatal("raw tagged call or its existing marker was lost at the ledger boundary")
+	}
+	bad := ojson.NewDocString(data)
+	_ = bad.SetRaw("args.Arguments", `null`)
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
+		t.Fatal("present non-object arguments were accepted as a replayable call")
+	}
+	_ = bad.Delete("args.Arguments")
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); !accepted {
+		t.Fatal("omitted arguments should remain replayable as zero arguments")
+	}
+	_ = bad.Delete("contextHash")
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
+		t.Fatal("tagged call without context binding was accepted")
+	}
+	bad = ojson.NewDocString(data)
+	_ = bad.Delete("agyLayoutAnchor")
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
+		t.Fatal("tagged call without a turn layout anchor was accepted")
+	}
+}
+
 func TestAntigravityReasoningReplayConditionalMutationRejectsStaleLocalSnapshot(t *testing.T) {
 	ClearAntigravityReasoningReplayCache()
 	t.Cleanup(ClearAntigravityReasoningReplayCache)
