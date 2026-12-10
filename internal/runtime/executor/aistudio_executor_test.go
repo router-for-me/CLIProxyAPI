@@ -1647,15 +1647,16 @@ func TestAIStudioExecutorExecuteStreamKeepsReceivedUsageWhenRelayFails(t *testin
 // upstream body was already delivered in stream chunks.
 func TestAIStudioExecutorNativeRelayKeepsReceivedUsageWhenRelayFails(t *testing.T) {
 	tests := []struct {
-		name       string
-		model      string
-		action     string
-		reqPayload string
-		body       string
-		end        string
-		wantInput  int64
-		wantOutput int64
-		wantTotal  int64
+		name           string
+		model          string
+		action         string
+		reqPayload     string
+		body           string
+		end            string
+		wantStatusCode int
+		wantInput      int64
+		wantOutput     int64
+		wantTotal      int64
 	}{
 		{
 			name:       "embedContent after body",
@@ -1697,6 +1698,28 @@ func TestAIStudioExecutorNativeRelayKeepsReceivedUsageWhenRelayFails(t *testing.
 			wantInput:  2,
 			wantTotal:  2,
 		},
+		{
+			name:           "embedContent terminal non-2xx http_resp after body",
+			model:          "gemini-embedding-001",
+			action:         helps.GeminiEmbedContentAction,
+			reqPayload:     `{"content":{"parts":[{"text":"hi"}]}}`,
+			body:           `{"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":2,"totalTokenCount":2}}`,
+			end:            "http_resp_error",
+			wantStatusCode: http.StatusBadGateway,
+			wantInput:      2,
+			wantTotal:      2,
+		},
+		{
+			name:           "decisions terminal non-2xx http_resp after body",
+			model:          "gemini-decision-relay",
+			action:         helps.GeminiDecisionsAction,
+			reqPayload:     `{"input":"hi","questions":{"q":{"type":"noul","instructions":"ok?"}}}`,
+			body:           `{"answers":{},"usage":{"total_input_tokens":4,"total_output_tokens":0,"total_tokens":4}}`,
+			end:            "http_resp_error",
+			wantStatusCode: http.StatusBadGateway,
+			wantInput:      4,
+			wantTotal:      4,
+		},
 	}
 
 	for index, tc := range tests {
@@ -1714,6 +1737,12 @@ func TestAIStudioExecutorNativeRelayKeepsReceivedUsageWhenRelayFails(t *testing.
 			}
 			if !record.Failed {
 				t.Fatalf("want failed usage record, got failed = false (err = %v)", errExecute)
+			}
+			if tc.wantStatusCode > 0 {
+				status, okStatus := errExecute.(interface{ StatusCode() int })
+				if !okStatus || status.StatusCode() != tc.wantStatusCode {
+					t.Fatalf("error = %T %v, want status code %d", errExecute, errExecute, tc.wantStatusCode)
+				}
 			}
 			detail := record.Detail
 			if detail.InputTokens != tc.wantInput || detail.OutputTokens != tc.wantOutput || detail.TotalTokens != tc.wantTotal {

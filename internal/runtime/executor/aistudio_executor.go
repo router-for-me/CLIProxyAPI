@@ -366,7 +366,22 @@ func (e *AIStudioExecutor) executeNativeRelayNonStream(ctx context.Context, auth
 		helps.AppendAPIResponseChunk(ctx, e.cfg, wsResp.Body)
 	}
 	if wsResp.Status < 200 || wsResp.Status >= 300 {
-		return resp, statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
+		statusError := statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
+		// A relay that streamed usage-bearing JSON before a terminal non-2xx
+		// http_resp keeps those bytes in StreamBody, so they must still be
+		// accounted for instead of reporting an all-zero failure.
+		if len(wsResp.StreamBody) > 0 || len(wsResp.Body) > 0 {
+			detail := parseUsage(wsResp.StreamBody)
+			if len(wsResp.StreamBody) > 0 {
+				reporter.ObserveResponseModel(wsResp.StreamBody)
+			}
+			if detail.InputTokens == 0 && detail.OutputTokens == 0 && detail.TotalTokens == 0 && len(wsResp.Body) > 0 {
+				reporter.ObserveResponseModel(wsResp.Body)
+				detail = parseUsage(wsResp.Body)
+			}
+			reporter.PublishFailureWithDetail(ctx, detail, statusError)
+		}
+		return resp, statusError
 	}
 
 	reporter.ObserveResponseModel(wsResp.Body)

@@ -2341,12 +2341,31 @@ func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, erro
 		if model.ID == "" {
 			continue
 		}
+		// Native-only entries (embeddings, decisions) cannot serve chat requests,
+		// so auto resolution must skip them even when they are the newest model.
+		if !supportsChatGeneration(model.SupportedGenerationMethods) {
+			continue
+		}
 		if count := r.GetModelCount(model.ID); count > 0 {
 			return model.ID, nil
 		}
 	}
 
 	return "", fmt.Errorf("no available clients for any model in handler type: %s", handlerType)
+}
+
+// supportsChatGeneration reports whether the declared generation methods allow chat
+// requests. An empty list keeps the legacy behavior of assuming chat support.
+func supportsChatGeneration(methods []string) bool {
+	if len(methods) == 0 {
+		return true
+	}
+	for _, method := range methods {
+		if strings.EqualFold(strings.TrimSpace(method), "generateContent") {
+			return true
+		}
+	}
+	return false
 }
 
 // GetModelsAndEpochForClient atomically returns the models registered for clientID along with the client's current registration epoch.

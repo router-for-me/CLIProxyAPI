@@ -70,3 +70,48 @@ func TestNativeModelGenerationMethods(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildGeminiConfigModelsNormalizesResourceFormNames guards alias entries whose
+// configured upstream name uses the Google resource form: the static catalog is keyed
+// by bare IDs, so the metadata copy must normalize the name first.
+func TestBuildGeminiConfigModelsNormalizesResourceFormNames(t *testing.T) {
+	models := buildGeminiConfigModels(&config.GeminiKey{Models: []config.GeminiModel{
+		{Name: "models/gemini-embedding-001", Alias: "embed"},
+		{Name: "models/gemini-decision-1", Alias: "decide"},
+	}})
+	want := map[string][]string{
+		"embed":  {"embedContent", "batchEmbedContents"},
+		"decide": {"decisions"},
+	}
+	for _, info := range models {
+		expected, ok := want[info.ID]
+		if !ok {
+			t.Fatalf("unexpected configured model %q", info.ID)
+		}
+		if !reflect.DeepEqual(info.SupportedGenerationMethods, expected) {
+			t.Errorf("%s supportedGenerationMethods = %v, want %v", info.ID, info.SupportedGenerationMethods, expected)
+		}
+	}
+}
+
+func TestNormalizeConfiguredModelResourceName(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		model   string
+		channel string
+		want    string
+	}{
+		{name: "gemini resource form", model: "models/gemini-embedding-001", channel: "gemini", want: "gemini-embedding-001"},
+		{name: "aistudio resource form", model: "models/gemini-embedding-2", channel: "aistudio", want: "gemini-embedding-2"},
+		{name: "vertex resource form", model: "models/gemini-decision-1", channel: "vertex", want: "gemini-decision-1"},
+		{name: "bare gemini id", model: "gemini-2.5-pro", channel: "gemini", want: "gemini-2.5-pro"},
+		{name: "claude name left untouched", model: "models/claude-sonnet-4-5", channel: "claude", want: "models/claude-sonnet-4-5"},
+		{name: "padded name", model: "  models/gemini-embedding-001  ", channel: "gemini", want: "gemini-embedding-001"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := normalizeConfiguredModelResourceName(tt.model, tt.channel); got != tt.want {
+				t.Fatalf("normalizeConfiguredModelResourceName(%q, %q) = %q, want %q", tt.model, tt.channel, got, tt.want)
+			}
+		})
+	}
+}
