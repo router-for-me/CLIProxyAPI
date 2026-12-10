@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -3841,12 +3842,31 @@ func (a *antigravityReasoningReplayAccumulator) appendItem(item []byte) {
 	a.itemBytes += len(item)
 }
 
+func (a *antigravityReasoningReplayAccumulator) hasAGYAggregateItem() bool {
+	if a == nil {
+		return false
+	}
+	for _, raw := range a.items {
+		if util.ParseGJSONBytesNoCopy(raw).Get("type").String() == antigravityAGYAggregateCall {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFunctionCall(signature string, carrierPartIndex int) bool {
 	if a == nil || signature == "" {
 		return false
 	}
 	if a.agyProjectedCalls {
-		return a.attachAGYDetachedSignatureToLeadingCall(signature, carrierPartIndex)
+		if a.attachAGYDetachedSignatureToLeadingCall(signature, carrierPartIndex) {
+			return true
+		}
+		// Native built-ins stay ordinary function_call_part records, but a
+		// projected MCP group that fails its strict boundary must not fall back.
+		if a.hasAGYAggregateItem() {
+			return false
+		}
 	}
 	if a.activeStreamingFC != nil {
 		if a.activeStreamingFC.signature != "" {
@@ -4244,12 +4264,17 @@ func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi i
 	}
 	item := buildAntigravityFunctionCallPartItem(a.contentIndex, pi, occurrence, fc, signature)
 	if len(item) > 0 {
-		if a.agyProjectedCalls && fc.Get("id").String() != "" && a.responseContextHash != "" {
+		if a.agyProjectedCalls && fc.Get("id").String() != "" && a.responseContextHash != "" && layoutAnchor != "" {
 			if _, _, projected := helps.AntigravityAGYReplayProjection(fc); projected {
 				doc := ojson.NewDoc(item)
 				_ = doc.Set("type", antigravityAGYAggregateCall)
 				_ = doc.Set("agyLayoutAnchor", layoutAnchor)
 				item = doc.Bytes()
+			}
+		} else if a.agyProjectedCalls && fc.Get("id").String() == "" {
+			if name, args, projected := helps.AntigravityAGYReplayProjection(fc); projected {
+				projectedFC := ojson.NewDocString(`{"name":` + strconv.Quote(name) + `,"args":` + args + `}`)
+				item = buildAntigravityFunctionCallPartItem(a.contentIndex, pi, occurrence, ojson.ParseBytes(projectedFC.Bytes()), signature)
 			}
 		}
 		item = antigravitySetReplayItemContextHashValue(item, a.responseContextHash)
