@@ -803,3 +803,202 @@ func TestResponsesSSEFramer_CodexClientFiltersRateLimitsAndTiming(t *testing.T) 
 		t.Fatalf("expected response.completed in output, got: %q", got)
 	}
 }
+
+func TestResponsesSSEFramerTerminalEventNameDoesNotOverrideFunctionCallPayload(t *testing.T) {
+	var output bytes.Buffer
+	framer := &responsesSSEFramer{}
+
+	chunks := []string{
+		"event: response.output_item.done\n",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}` + "\n",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}` + "\n",
+		"event: response.completed\n",
+		`data: {"type":"response.completed","response":{"id":"resp-1","status":"completed","output":[{"type":"message","id":"msg_9"}]}}` + "\n",
+	}
+	for _, chunk := range chunks {
+		framer.WriteChunk(&output, []byte(chunk))
+	}
+	framer.Flush(&output)
+
+	got := output.String()
+	if framer.terminalEvent != "response.completed" {
+		t.Fatalf("terminalEvent = %q, want response.completed; output=%q", framer.terminalEvent, got)
+	}
+	if !strings.Contains(got, `"id":"resp-1"`) || !strings.Contains(got, `"id":"msg_9"`) {
+		t.Fatalf("real completed payload was not emitted: %q", got)
+	}
+	if n := strings.Count(got, `"type":"response.output_item.done"`); n != 2 {
+		t.Fatalf("output_item.done count = %d, want 2: %q", n, got)
+	}
+	foundFC := false
+	for _, frame := range strings.Split(got, "\n\n") {
+		if !strings.Contains(frame, `"call_id":"call_1"`) {
+			continue
+		}
+		foundFC = true
+		if strings.Contains(frame, `"response"`) {
+			t.Fatalf("function_call frame was grafted with response.output: %q", frame)
+		}
+		if !strings.Contains(frame, "event: response.output_item.done") || strings.Contains(frame, "event: response.completed") {
+			t.Fatalf("function_call frame has wrong event header: %q", frame)
+		}
+	}
+	if !foundFC {
+		t.Fatalf("function_call frame was not emitted: %q", got)
+	}
+	if n := strings.Count(got, `"id":"rs_1"`); n != 1 {
+		t.Fatalf("reasoning item emitted %d times, want 1: %q", n, got)
+	}
+}
+
+func TestResponsesSSEFramerNormalShapePassesUnchanged(t *testing.T) {
+	var output bytes.Buffer
+	framer := &responsesSSEFramer{}
+
+	want := "event: response.output_item.done\n" +
+		`data: {"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","id":"rs_2"}}` + "\n\n" +
+		"event: response.output_item.done\n" +
+		`data: {"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_2","call_id":"call_2"}}` + "\n\n" +
+		"event: response.completed\n" +
+		`data: {"type":"response.completed","response":{"id":"resp-2","status":"completed","output":[{"type":"message","id":"msg_8"}]}}` + "\n\n"
+	for _, chunk := range strings.SplitAfter(want, "\n\n") {
+		if chunk != "" {
+			framer.WriteChunk(&output, []byte(chunk))
+		}
+	}
+	framer.Flush(&output)
+
+	if output.String() != want {
+		t.Fatalf("normal shape changed:\n got %q\nwant %q", output.String(), want)
+	}
+	if framer.terminalEvent != "response.completed" {
+		t.Fatalf("terminalEvent = %q", framer.terminalEvent)
+	}
+}
+
+func TestResponsesSSEFramerGraftsRecordedItemsOntoEmptyCompletedAfterDataOnlyItem(t *testing.T) {
+	var output bytes.Buffer
+	framer := &responsesSSEFramer{}
+
+	chunks := []string{
+		"event: response.output_item.done\n",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}` + "\n",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}` + "\n",
+		"event: response.completed\n",
+		`data: {"type":"response.completed","response":{"id":"resp-1","status":"completed","output":[]}}` + "\n",
+	}
+	for _, chunk := range chunks {
+		framer.WriteChunk(&output, []byte(chunk))
+	}
+	framer.Flush(&output)
+
+	got := output.String()
+	if framer.terminalEvent != "response.completed" {
+		t.Fatalf("terminalEvent = %q, want response.completed; output=%q", framer.terminalEvent, got)
+	}
+	frames := strings.Split(strings.TrimSpace(got), "\n\n")
+	last := frames[len(frames)-1]
+	if !strings.Contains(last, `"id":"rs_1"`) || !strings.Contains(last, `"id":"fc_1"`) {
+		t.Fatalf("completed frame missing grafted recorded items: %q", last)
+	}
+}
+
+func TestResponsesSSEFramerRepairCompletedPayloadIgnoresNonCompletedType(t *testing.T) {
+	framer := &responsesSSEFramer{}
+	var output bytes.Buffer
+	framer.WriteChunk(&output, []byte("event: response.output_item.done\n"))
+	framer.WriteChunk(&output, []byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}`+"\n"))
+	framer.Flush(&output)
+
+	payload := []byte(`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1"}}`)
+	if got := framer.repairCompletedPayload(payload); !bytes.Equal(got, payload) {
+		t.Fatalf("typed non-completed payload was modified: %s", got)
+	}
+}
+
+func writeResponsesTestChunks(framer *responsesSSEFramer, chunks []string) string {
+	var output bytes.Buffer
+	for _, chunk := range chunks {
+		framer.WriteChunk(&output, []byte(chunk))
+	}
+	framer.Flush(&output)
+	return output.String()
+}
+
+func TestResponsesSSEFramerMixedTerminalNamesStillRepairOutput(t *testing.T) {
+	// Line-by-line shape: the completed header is consumed by the pending
+	// function_call frame, so the done payload arrives headerless and is repaired as done.
+	framer := &responsesSSEFramer{}
+	got := writeResponsesTestChunks(framer, []string{
+		"event: response.output_item.done\n",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}` + "\n",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}` + "\n",
+		"event: response.completed\n",
+		`data: {"type":"response.done","response":{"id":"resp-1","status":"completed","output":[]}}` + "\n",
+	})
+
+	if framer.terminalEvent != "response.done" {
+		t.Fatalf("terminalEvent = %q, want response.done; output=%q", framer.terminalEvent, got)
+	}
+	frames := strings.Split(strings.TrimSpace(got), "\n\n")
+	last := frames[len(frames)-1]
+	if !strings.Contains(last, `"id":"rs_1"`) || !strings.Contains(last, `"id":"fc_1"`) {
+		t.Fatalf("done frame missing grafted items: %q", last)
+	}
+}
+
+func TestResponsesSSEFramerMixedTerminalNamesFramedKeepsHeader(t *testing.T) {
+	framer := &responsesSSEFramer{}
+	got := writeResponsesTestChunks(framer, []string{
+		"event: response.output_item.done\n",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}` + "\n",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}` + "\n\n",
+		"event: response.completed\n" + `data: {"type":"response.done","response":{"id":"resp-1","status":"completed","output":[]}}` + "\n\n",
+	})
+
+	if framer.terminalEvent != "response.completed" {
+		t.Fatalf("terminalEvent = %q, want response.completed; output=%q", framer.terminalEvent, got)
+	}
+	frames := strings.Split(strings.TrimSpace(got), "\n\n")
+	last := frames[len(frames)-1]
+	if !strings.Contains(last, `"id":"rs_1"`) || !strings.Contains(last, `"id":"fc_1"`) {
+		t.Fatalf("completed frame missing grafted items: %q", last)
+	}
+}
+
+func TestResponsesSSEFramerDoesNotInjectLinesFromPayloadType(t *testing.T) {
+	framer := &responsesSSEFramer{}
+	got := writeResponsesTestChunks(framer, []string{
+		"event: response.completed\n",
+		`data: {"type":"response.output_item.done\ninjected: 1","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}` + "\n",
+	})
+
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "injected:") {
+			t.Fatalf("header injection via payload type: %q", got)
+		}
+	}
+	if !strings.Contains(got, `"call_id":"call_1"`) {
+		t.Fatalf("function_call frame not emitted: %q", got)
+	}
+}
+
+func TestResponsesSSEFramerRewritesAllDuplicateEventHeaders(t *testing.T) {
+	framer := &responsesSSEFramer{}
+	got := writeResponsesTestChunks(framer, []string{
+		"event: response.completed\n",
+		"event: response.completed\n",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}` + "\n",
+	})
+
+	for _, frame := range strings.Split(got, "\n\n") {
+		if !strings.Contains(frame, `"call_id":"call_1"`) {
+			continue
+		}
+		if strings.Contains(frame, "event: response.completed") {
+			t.Fatalf("stale completed header remains on function_call frame: %q", frame)
+		}
+		return
+	}
+	t.Fatalf("function_call frame not emitted: %q", got)
+}
