@@ -165,10 +165,67 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", gotType)
 			}
 			wantDelay := (time.Duration(seconds) * time.Second).String()
-			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (reset after " + wantDelay + ")"
+			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (retry after " + wantDelay + ")"
 			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
 				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 			}
 		})
+	}
+}
+
+func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const model = "issue-8746-claude-route-model"
+	const authID = "issue-8746-claude-route-auth"
+	backoffHint := 1024 * time.Second
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&issue7521ClaudeExecutor{
+		executeFn: func(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{}, &issue7521UpstreamError{
+				status:     http.StatusTooManyRequests,
+				body:       `{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit reached. Quota will reset after 2h."}}`,
+				retryAfter: backoffHint,
+			}
+		},
+	})
+
+	auth := &coreauth.Auth{
+		ID:         authID,
+		Provider:   "claude",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"api_key": "key-8746"},
+	}
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("register auth: %v", errReg)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authID, "claude", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authID)
+	})
+
+	handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.POST("/v1/messages", handler.ClaudeMessages)
+
+	body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+	}
+	seconds, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
+	if errParse != nil || seconds <= 0 {
+		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
+	}
+	wantDelay := (time.Duration(seconds) * time.Second).String()
+	wantMessage := "Rate limit reached. Quota will reset after 2h. (retry after " + wantDelay + ")"
+	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
+		t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 	}
 }

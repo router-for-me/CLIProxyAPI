@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/idna"
 )
@@ -1768,6 +1769,7 @@ type AntigravityModelSelection struct {
 	Enum                                         string
 	MaxOutputTokens                              int
 	WebSearch                                    bool
+	WebSearchExplicit                            bool
 	AdaptiveThinking                             bool
 	ThoughtCirculation                           bool
 	DeferredToolLoading                          bool
@@ -1916,9 +1918,9 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 		canReadPersisted = false
 		if errClient == nil {
 			snapshot, errRead := readAntigravityModelEnumDoc(ctx, client, key)
-			canReadPersisted = errRead == nil && !snapshot.Exists()
-			if errRead == nil && antigravityModelEnumDocMatches(snapshot, scope, legacyScope, registration) {
-				matchedSnapshot = true
+			matchedSnapshot = errRead == nil && antigravityModelEnumDocMatches(snapshot, scope, legacyScope, registration)
+			canReadPersisted = errRead == nil && !matchedSnapshot
+			if matchedSnapshot {
 				var aicodeMeta AntigravityAICodeCatalogMetadata
 				if !suppressedBefore && (homeScope != "" || !isAntigravityAICodeMetadataSuppressedForAuth(auth)) {
 					aicodeMeta = parseAntigravityAICodeMetadataFromResult(snapshot)
@@ -1938,8 +1940,10 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 				if selection.Enum == "" {
 					selection.Enum = lookupEnum(selection.ID)
 				}
-				if groups := snapshot.Get("thinkingGroups"); level != "" && groups.IsObject() {
-					selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
+				groups := snapshot.Get("thinkingGroups")
+				var matchedGroup string
+				if level != "" && groups.IsObject() {
+					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
 						levels := groups.Get(ojson.Escape(group))
 						if !levels.IsObject() {
 							return -1, false
@@ -1952,8 +1956,17 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 						}
 						return -1, true
 					})
-					if selection.MaxOutputTokens > 0 {
-						selection.WebSearch = snapshot.Get("thinkingWebSearch").Get(ojson.Escape(selection.ID)).Type == ojson.True
+				}
+				if explicit, ok := lookupExplicitAntigravityThinkingWebSearchFromResult(snapshot.Get("thinkingWebSearch"), selection.ID); ok {
+					selection.WebSearch = explicit
+					selection.WebSearchExplicit = true
+				} else if matchedGroup != "" && selection.MaxOutputTokens > 0 {
+					selection.WebSearch = resolveAntigravityStaticThinkingWebSearchFromResult(matchedGroup, selection.ID, groups.Get(ojson.Escape(matchedGroup)))
+				} else if selection.ID != upstreamModelID {
+					if group, levels := findAntigravityThinkingGroupFromResult(groups, selection.ID); group != "" {
+						selection.WebSearch = resolveAntigravityStaticThinkingWebSearchFromResult(group, selection.ID, levels)
+					} else {
+						selection.WebSearch = registry.AntigravityStaticModelOrVariantSupportsWebSearch(selection.ID)
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
@@ -1982,16 +1995,26 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 				if selection.Enum == "" {
 					selection.Enum = lookupEnum(selection.ID)
 				}
+				var matchedGroup string
 				if level != "" && len(snapshot.ThinkingGroups) > 0 {
-					selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
+					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
 						levels, isGroup := snapshot.ThinkingGroups[group]
 						if limit, listed := levels[level]; listed && limit >= 0 {
 							return limit, true
 						}
 						return -1, isGroup
 					})
-					if selection.MaxOutputTokens > 0 {
-						selection.WebSearch = snapshot.ThinkingWebSearch[selection.ID]
+				}
+				if explicit, ok := snapshot.ThinkingWebSearch[selection.ID]; ok {
+					selection.WebSearch = explicit
+					selection.WebSearchExplicit = true
+				} else if matchedGroup != "" && selection.MaxOutputTokens > 0 {
+					selection.WebSearch = resolveAntigravityStaticThinkingWebSearchFromMap(matchedGroup, selection.ID, snapshot.ThinkingGroups[matchedGroup])
+				} else if selection.ID != upstreamModelID {
+					if group, levels := findAntigravityThinkingGroupFromMap(snapshot.ThinkingGroups, selection.ID); group != "" {
+						selection.WebSearch = resolveAntigravityStaticThinkingWebSearchFromMap(group, selection.ID, levels)
+					} else {
+						selection.WebSearch = registry.AntigravityStaticModelOrVariantSupportsWebSearch(selection.ID)
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
@@ -2009,6 +2032,22 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 			}
 			if AntigravityModelExcluded(selection.ID, excluded) {
 				return AntigravityModelSelection{ID: upstreamModelID}
+			}
+			normSelected := strings.ToLower(strings.TrimSpace(selection.ID))
+			persistedThinkingWS := doc.Get("thinking_web_search")
+			resolvedPersistedWS := false
+			if explicit, ok := lookupExplicitAntigravityThinkingWebSearchFromResult(persistedThinkingWS, normSelected); ok {
+				resolvedPersistedWS = true
+				selection.WebSearch = explicit
+				selection.WebSearchExplicit = true
+			}
+			if !resolvedPersistedWS && selection.ID != upstreamModelID {
+				persistedWS := parseAntigravityModelIDSetFromResult(doc, "web_search_model_ids", "")
+				if _, hasPersistedWS := persistedWS[normSelected]; hasPersistedWS {
+					selection.WebSearch = true
+				} else {
+					selection.WebSearch = registry.AntigravityStaticModelOrVariantSupportsWebSearch(selection.ID)
+				}
 			}
 			if aicodeEndpoint != "" && doc.Get("aicode_catalog_endpoint").Str == AntigravityAICodeEndpointFingerprint(aicodeEndpoint) {
 				meta := parseAntigravityAICodeMetadataFromResult(doc)
@@ -2588,7 +2627,7 @@ func SameAntigravityModelCatalogScope(before, after *Auth) bool {
 
 // lookupLimit returns -1 for a missing or malformed member and zero for a
 // declared member that cannot serve as a target.
-func (selection *AntigravityModelSelection) selectThinkingVariant(level string, excluded []string, lookupEnum func(string) string, lookupLimit func(group, level string) (int, bool)) {
+func (selection *AntigravityModelSelection) selectThinkingVariant(level string, excluded []string, lookupEnum func(string) string, lookupLimit func(group, level string) (int, bool)) string {
 	group := selection.ID
 	limit, isGroup := lookupLimit(group, level)
 	if !isGroup {
@@ -2611,18 +2650,114 @@ func (selection *AntigravityModelSelection) selectThinkingVariant(level string, 
 		}
 	}
 	if limit <= 0 || len(group)+1+len(level) > antigravityModelEnumMaxBytes {
-		return
+		return ""
 	}
 	target := group + "-" + level
 	normalized := strings.ToLower(strings.TrimSpace(target))
 	for _, pattern := range excluded {
 		if modelconfig.MatchExcludedModelPattern(strings.ToLower(strings.TrimSpace(pattern)), normalized) {
-			return
+			return ""
 		}
 	}
 	if enum := lookupEnum(target); enum != "" {
 		selection.ID, selection.Enum, selection.MaxOutputTokens = target, enum, limit
+		return group
 	}
+	return ""
+}
+
+func lookupExplicitAntigravityThinkingWebSearchFromResult(webSearch ojson.Result, modelID string) (bool, bool) {
+	entry := webSearch.Get(ojson.Escape(modelID))
+	if !entry.Exists() || entry.Type == ojson.Null {
+		return false, false
+	}
+	return entry.Type == ojson.True, true
+}
+
+func findAntigravityThinkingGroup(modelID string, isMember func(group, suffix string) bool) string {
+	for end := len(modelID); end > 0; {
+		end = strings.LastIndexByte(modelID[:end], '-')
+		if end <= 0 {
+			break
+		}
+		group := modelID[:end]
+		suffix := modelID[end+1:]
+		if !antigravitycatalog.ValidThinkingSuffix(suffix) {
+			continue
+		}
+		if isMember(group, suffix) {
+			return group
+		}
+	}
+	return ""
+}
+
+func findAntigravityThinkingGroupFromResult(groups ojson.Result, modelID string) (string, ojson.Result) {
+	if !groups.IsObject() || modelID == "" {
+		return "", ojson.Result{}
+	}
+	var matchedLevels ojson.Result
+	group := findAntigravityThinkingGroup(modelID, func(candidate, suffix string) bool {
+		levels := groups.Get(ojson.Escape(candidate))
+		if !levels.IsObject() {
+			return false
+		}
+		value := levels.Get(ojson.Escape(suffix))
+		if value.Type != ojson.Number {
+			return false
+		}
+		if limit, errLimit := strconv.Atoi(value.Raw); errLimit == nil && limit >= 0 {
+			matchedLevels = levels
+			return true
+		}
+		return false
+	})
+	return group, matchedLevels
+}
+
+func findAntigravityThinkingGroupFromMap(groups map[string]map[string]int, modelID string) (string, map[string]int) {
+	if len(groups) == 0 || modelID == "" {
+		return "", nil
+	}
+	var matchedLevels map[string]int
+	group := findAntigravityThinkingGroup(modelID, func(candidate, suffix string) bool {
+		levels, ok := groups[candidate]
+		if !ok {
+			return false
+		}
+		if limit, listed := levels[suffix]; listed && limit >= 0 {
+			matchedLevels = levels
+			return true
+		}
+		return false
+	})
+	return group, matchedLevels
+}
+
+func resolveAntigravityStaticThinkingWebSearchFromResult(group, modelID string, groupLevels ojson.Result) bool {
+	var memberLevels []string
+	if groupLevels.IsObject() {
+		groupLevels.ForEach(func(key, _ ojson.Result) bool {
+			if key.Str != "" {
+				memberLevels = append(memberLevels, key.Str)
+			}
+			return true
+		})
+	}
+	return registry.AntigravityStaticThinkingVariantSupportsWebSearch(group, modelID, memberLevels...)
+}
+
+func resolveAntigravityStaticThinkingWebSearchFromMap(group, modelID string, groupLevels map[string]int) bool {
+	var memberLevels []string
+	if len(groupLevels) > 0 {
+		memberLevels = make([]string, 0, len(groupLevels))
+		for level := range groupLevels {
+			if level != "" {
+				memberLevels = append(memberLevels, level)
+			}
+		}
+	}
+	return registry.AntigravityStaticThinkingVariantSupportsWebSearch(group, modelID, memberLevels...)
 }
 
 func readAntigravityModelEnumDoc(ctx context.Context, client kvstore.KVClient, key string) (ojson.Result, error) {

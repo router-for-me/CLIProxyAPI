@@ -182,7 +182,20 @@ func matchCodexTargetTool(toolName string) map[string]struct{} {
 	return codexClientToolIntegerFields[baseName]
 }
 
-func normalizeCodexToolFieldTypesDoc(doc *ojson.Doc, paramsPath string, params ojson.Result, targetFields map[string]struct{}) bool {
+// CodexToolIntegerNormalizationOptions customizes in-place Codex tool integer
+// normalization on an *ojson.Doc.
+type CodexToolIntegerNormalizationOptions struct {
+	// ShouldSkip skips normalization for any concrete parameter type path where it returns true.
+	ShouldSkip func(typePath string) bool
+	// ResolveToolName optionally maps a wire tool name back to its canonical name
+	// before target-tool matching (for example, flattened Grok function names).
+	ResolveToolName func(toolName string) string
+	// OnChange is invoked with each concrete parameter type path and its previous
+	// raw JSON value right after that path is normalized.
+	OnChange func(typePath, previousRaw string)
+}
+
+func normalizeCodexToolFieldTypesDoc(doc *ojson.Doc, paramsPath string, params ojson.Result, targetFields map[string]struct{}, opts CodexToolIntegerNormalizationOptions) bool {
 	if doc == nil || len(targetFields) == 0 {
 		return false
 	}
@@ -201,9 +214,16 @@ func normalizeCodexToolFieldTypesDoc(doc *ojson.Doc, paramsPath string, params o
 			continue
 		}
 		typePath := paramsPath + ".properties." + fieldName + ".type"
+		if opts.ShouldSkip != nil && opts.ShouldSkip(typePath) {
+			continue
+		}
+		prevRaw := typeVal.Raw
 		if typeVal.Type == ojson.String && typeVal.String() == "number" {
 			if errSet := doc.Set(typePath, "integer"); errSet == nil {
 				changed = true
+				if opts.OnChange != nil {
+					opts.OnChange(typePath, prevRaw)
+				}
 			}
 		} else if typeVal.IsArray() {
 			arrayItems := typeVal.Array()
@@ -224,6 +244,9 @@ func normalizeCodexToolFieldTypesDoc(doc *ojson.Doc, paramsPath string, params o
 			if hasNumber {
 				if errSet := doc.Set(typePath, newTypes); errSet == nil {
 					changed = true
+					if opts.OnChange != nil {
+						opts.OnChange(typePath, prevRaw)
+					}
 				}
 			}
 		}
@@ -248,6 +271,12 @@ func NormalizeCodexToolIntegerTypes(body []byte, headers http.Header) []byte {
 // NormalizeCodexToolIntegerTypesDoc normalizes specified tool parameter declarations
 // from number to integer for Codex clients directly on doc in place.
 func NormalizeCodexToolIntegerTypesDoc(doc *ojson.Doc, headers http.Header) bool {
+	return NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, CodexToolIntegerNormalizationOptions{})
+}
+
+// NormalizeCodexToolIntegerTypesDocWithOptions normalizes specified tool parameter
+// declarations from number to integer on doc in place using opts.
+func NormalizeCodexToolIntegerTypesDocWithOptions(doc *ojson.Doc, headers http.Header, opts CodexToolIntegerNormalizationOptions) bool {
 	if doc == nil || doc.Len() == 0 || !IsCodexUserAgent(headers) {
 		return false
 	}
@@ -257,7 +286,7 @@ func NormalizeCodexToolIntegerTypesDoc(doc *ojson.Doc, headers http.Header) bool
 	// 1. Process top-level tools
 	toolsResult := doc.Get("tools")
 	if toolsResult.IsArray() {
-		if normalizeToolIntegerTypesInArrayDoc(doc, toolsResult, "tools", "") {
+		if normalizeToolIntegerTypesInArrayDoc(doc, toolsResult, "tools", "", opts) {
 			changed = true
 		}
 	}
@@ -270,7 +299,7 @@ func NormalizeCodexToolIntegerTypesDoc(doc *ojson.Doc, headers http.Header) bool
 				addTools := item.Get("tools")
 				if addTools.IsArray() {
 					path := fmt.Sprintf("input.%d.tools", idx)
-					if normalizeToolIntegerTypesInArrayDoc(doc, addTools, path, "") {
+					if normalizeToolIntegerTypesInArrayDoc(doc, addTools, path, "", opts) {
 						changed = true
 					}
 				}
@@ -284,7 +313,7 @@ func NormalizeCodexToolIntegerTypesDoc(doc *ojson.Doc, headers http.Header) bool
 	return changed
 }
 
-func normalizeToolIntegerTypesInArrayDoc(doc *ojson.Doc, tools ojson.Result, toolsPath, namespace string) bool {
+func normalizeToolIntegerTypesInArrayDoc(doc *ojson.Doc, tools ojson.Result, toolsPath, namespace string, opts CodexToolIntegerNormalizationOptions) bool {
 	if !tools.IsArray() {
 		return false
 	}
@@ -293,7 +322,7 @@ func normalizeToolIntegerTypesInArrayDoc(doc *ojson.Doc, tools ojson.Result, too
 	tools.ForEach(func(_, tool ojson.Result) bool {
 		toolPath := fmt.Sprintf("%s.%d", toolsPath, idx)
 		idx++
-		if normalizeToolIntegerTypesInElementDoc(doc, tool, toolPath, namespace) {
+		if normalizeToolIntegerTypesInElementDoc(doc, tool, toolPath, namespace, opts) {
 			changed = true
 		}
 		return true
@@ -301,7 +330,7 @@ func normalizeToolIntegerTypesInArrayDoc(doc *ojson.Doc, tools ojson.Result, too
 	return changed
 }
 
-func normalizeToolIntegerTypesInElementDoc(doc *ojson.Doc, tool ojson.Result, toolPath, namespace string) bool {
+func normalizeToolIntegerTypesInElementDoc(doc *ojson.Doc, tool ojson.Result, toolPath, namespace string, opts CodexToolIntegerNormalizationOptions) bool {
 	// Handle namespace tools
 	if tool.Get("type").String() == "namespace" {
 		if namespace != "" {
@@ -313,7 +342,7 @@ func normalizeToolIntegerTypesInElementDoc(doc *ojson.Doc, tool ojson.Result, to
 		}
 		nested := tool.Get("tools")
 		if nested.IsArray() {
-			return normalizeToolIntegerTypesInArrayDoc(doc, nested, toolPath+".tools", namespace)
+			return normalizeToolIntegerTypesInArrayDoc(doc, nested, toolPath+".tools", namespace, opts)
 		}
 		return false
 	}
@@ -322,7 +351,7 @@ func normalizeToolIntegerTypesInElementDoc(doc *ojson.Doc, tool ojson.Result, to
 	for _, declKey := range []string{"function_declarations", "functionDeclarations"} {
 		decls := tool.Get(declKey)
 		if decls.IsArray() {
-			return normalizeToolIntegerTypesInArrayDoc(doc, decls, toolPath+"."+declKey, namespace)
+			return normalizeToolIntegerTypesInArrayDoc(doc, decls, toolPath+"."+declKey, namespace, opts)
 		}
 	}
 
@@ -351,13 +380,15 @@ func normalizeToolIntegerTypesInElementDoc(doc *ojson.Doc, tool ojson.Result, to
 
 	if namespace != "" {
 		toolName = namespace + "__" + toolName
+	} else if opts.ResolveToolName != nil {
+		toolName = opts.ResolveToolName(toolName)
 	}
 	targetFields := matchCodexTargetTool(toolName)
 	if len(targetFields) == 0 {
 		return false
 	}
 
-	return normalizeCodexToolFieldTypesDoc(doc, toolPath+"."+paramPath, params, targetFields)
+	return normalizeCodexToolFieldTypesDoc(doc, toolPath+"."+paramPath, params, targetFields, opts)
 }
 
 // NormalizeCodexToolSchemas inspects function tools in a Codex request payload

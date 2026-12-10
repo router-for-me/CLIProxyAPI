@@ -2,16 +2,19 @@ package helps
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -35,7 +38,7 @@ func copilotAutoHistoryError() error {
 
 // Copilot inference is stateless. Resolve only IDs actually returned to this caller.
 // A replay ID is supplied during preparation to remove private fields from older routes.
-func (r *CopilotAutoRouter) resolveResponseReferences(scope, replay uuid.UUID, payload []byte) ([]byte, *CopilotAutoPlan, error) {
+func (r *CopilotAutoRouter) resolveResponseReferences(ctx context.Context, store *copilotAutoStore, scope, replay uuid.UUID, payload []byte) ([]byte, *CopilotAutoPlan, error) {
 	root := ojson.ParseBytes(payload)
 	if conversation := root.Get("conversation"); conversation.Exists() && conversation.Type != ojson.Null {
 		return nil, nil, copilotAutoHistoryError()
@@ -47,6 +50,7 @@ func (r *CopilotAutoRouter) resolveResponseReferences(scope, replay uuid.UUID, p
 	var latest *CopilotAutoPlan
 	var expanded []json.RawMessage
 	var restoredBytes int
+	parents := make(map[string]*copilotAutoResponse)
 	sequence := items.Array()
 	for i, item := range sequence {
 		if item.Get("type").String() != "item_reference" {
@@ -56,15 +60,38 @@ func (r *CopilotAutoRouter) resolveResponseReferences(scope, replay uuid.UUID, p
 			continue
 		}
 		id := item.Get("id").String()
-		link, ok := r.items.Get(copilotAutoResponseKey(scope, id))
-		if !ok || link.ambiguous.Load() {
+		var parent *copilotAutoResponse
+		var index int
+		if store != nil {
+			item, errItem := readCopilotHistory[copilotSharedItem](ctx, store, scope, "item:", id)
+			if errItem != nil {
+				return nil, nil, errItem
+			}
+			index = item.Index
+			parent = parents[item.Response]
+			if parent == nil {
+				var errResponse error
+				parent, errResponse = r.response(ctx, store, scope, item.Response)
+				if errResponse != nil {
+					return nil, nil, errResponse
+				}
+				parents[item.Response] = parent
+			}
+		} else {
+			link, ok := r.items.Get(copilotAutoResponseKey(scope, id))
+			if !ok || link.ambiguous.Load() {
+				return nil, nil, copilotAutoHistoryError()
+			}
+			index = link.index
+			parent, _ = r.responses.Get(link.response)
+			if parent != nil && parent.generation != link.generation {
+				return nil, nil, copilotAutoHistoryError()
+			}
+		}
+		if parent == nil || parent.ambiguous.Load() || index < 0 || index >= len(parent.items) {
 			return nil, nil, copilotAutoHistoryError()
 		}
-		parent, ok := r.responses.Get(link.response)
-		if !ok || parent.ambiguous.Load() || parent.generation != link.generation || link.index < 0 || link.index >= len(parent.items) {
-			return nil, nil, copilotAutoHistoryError()
-		}
-		value := parent.items[link.index]
+		value := parent.items[index]
 		restoredBytes += len(value)
 		if restoredBytes > copilotReplayLimit || ojson.GetBytesNoCopy(value, "id").String() != id {
 			return nil, nil, copilotAutoHistoryError()
@@ -96,13 +123,13 @@ func (r *CopilotAutoRouter) resolveResponseReferences(scope, replay uuid.UUID, p
 
 // PrepareHistory preserves the current route's prefix and rebuilds any older
 // prefix from visible messages and tool interactions before translation.
-func (r *CopilotAutoRouter) PrepareHistory(plan *CopilotAutoPlan, payload []byte, format translator.Format) ([]byte, error) {
+func (r *CopilotAutoRouter) PrepareHistory(ctx context.Context, plan *CopilotAutoPlan, payload []byte, format translator.Format) ([]byte, error) {
 	path := "messages"
 	responses := format == translator.FormatOpenAIResponse || format == translator.FormatCodex
 	if responses {
 		path = "input"
 		var err error
-		payload, _, err = r.resolveResponseReferences(plan.turn.scope, plan.replay, payload)
+		payload, _, err = r.resolveResponseReferences(ctx, plan.store, plan.turn.scope, plan.replay, payload)
 		if err != nil {
 			return nil, err
 		}
@@ -114,9 +141,9 @@ func (r *CopilotAutoRouter) PrepareHistory(plan *CopilotAutoPlan, payload []byte
 	root := ojson.ParseBytes(payload)
 	if responses {
 		if previous := root.Get("previous_response_id").String(); previous != "" {
-			parent := r.response(plan.turn.scope, previous)
-			if parent == nil {
-				return nil, copilotAutoHistoryError()
+			parent, err := r.response(ctx, plan.store, plan.turn.scope, previous)
+			if err != nil {
+				return nil, err
 			}
 			// Copilot inference is stateless even on the same Responses model.
 			// A stored prefix already contains any cleanup done on preceding switches.
@@ -210,24 +237,88 @@ func copilotAutoResponseKey(scope uuid.UUID, id string) uuid.UUID {
 	return uuid.NewSHA1(scope, []byte("auto-history:"+id))
 }
 
-func (r *CopilotAutoRouter) response(scope uuid.UUID, id string) *copilotAutoResponse {
-	row, ok := r.responses.Get(copilotAutoResponseKey(scope, id))
-	if !ok || row.items == nil || row.ambiguous.Load() {
-		return nil
+type copilotSharedUser struct {
+	Text  string
+	Image bool
+}
+
+type copilotSharedResponse struct {
+	Interaction uuid.UUID
+	Items       []string
+	Recent      []copilotSharedUser `json:",omitempty"`
+	copilotBindingState
+}
+
+type copilotSharedItem struct {
+	Response string
+	Index    int
+	copilotBindingState
+}
+
+// The opaque link outlives private history so an expired reference can still
+// be distinguished from an ID the caller never received.
+func readCopilotHistory[T interface{ check(time.Time) error }](ctx context.Context, store *copilotAutoStore, scope uuid.UUID, kind, id string) (T, error) {
+	key := copilotAutoKVPrefix + kind + copilotAutoResponseKey(scope, id).String()
+	row, found, err := getCopilotKV[T](ctx, key)
+	if err != nil {
+		return row, err
 	}
-	return row
+	if !found {
+		if _, _, errLink := store.link(ctx, scope, kind, id, uuid.Nil); errLink != nil {
+			return row, errLink
+		}
+		return row, copilotAutoHistoryError()
+	}
+	return row, row.check(store.now())
+}
+
+func (r *CopilotAutoRouter) response(ctx context.Context, store *copilotAutoStore, scope uuid.UUID, id string) (*copilotAutoResponse, error) {
+	if store == nil {
+		if row, ok := r.responses.Get(copilotAutoResponseKey(scope, id)); ok && row.items != nil && !row.ambiguous.Load() {
+			return row, nil
+		}
+		return nil, copilotAutoHistoryError()
+	}
+	row, err := readCopilotHistory[copilotSharedResponse](ctx, store, scope, "response:", id)
+	if err != nil {
+		return nil, err
+	}
+	if row.Items == nil {
+		return nil, copilotAutoHistoryError()
+	}
+	plan, errPlan := store.plan(ctx, scope, row.Interaction)
+	if errPlan != nil {
+		return nil, errPlan
+	}
+	if plan == nil {
+		return nil, copilotAutoHistoryError()
+	}
+	for _, user := range row.Recent {
+		plan.recent = append(plan.recent, copilotAutoUser{text: user.Text, image: user.Image})
+	}
+	items := make([]json.RawMessage, len(row.Items))
+	for i, item := range row.Items {
+		items[i] = json.RawMessage(item)
+	}
+	return &copilotAutoResponse{plan: plan, items: items}, nil
 }
 
 // ObserveResponse binds the ID and output delivered to a Responses client to
 // the expanded input of that request, regardless of the upstream protocol.
-func (r *CopilotAutoRouter) ObserveResponse(plan *CopilotAutoPlan, input, response, output ojson.Result) {
+func (r *CopilotAutoRouter) ObserveResponse(ctx context.Context, delivery *CopilotDelivery, plan *CopilotAutoPlan, input, response, output ojson.Result) error {
 	id := response.Get("id").String()
 	if id == "" {
-		return
+		return nil
 	}
 	entry := &copilotAutoResponse{plan: plan, generation: uuid.New()}
 	if output.IsArray() && len(input.Raw)+len(output.Raw) <= copilotReplayLimit {
 		entry.items, _ = appendCopilotAutoResponses(nil, input, output)
+	}
+	if plan.store != nil {
+		if err := delivery.savePlan(ctx, plan); err != nil {
+			return err
+		}
+		return plan.saveResponse(ctx, id, entry.items, output)
 	}
 	key := copilotAutoResponseKey(plan.turn.scope, id)
 	stored := r.responses.GetOrAdd(key, func() *copilotAutoResponse { return entry })
@@ -254,6 +345,57 @@ func (r *CopilotAutoRouter) ObserveResponse(plan *CopilotAutoPlan, input, respon
 			}
 		}
 	}
+	return nil
+}
+
+func (p *CopilotAutoPlan) saveResponse(ctx context.Context, id string, items []json.RawMessage, output ojson.Result) error {
+	state := copilotBindingState{ExpiresAt: p.selection.ExpiresAt}
+	record := copilotSharedResponse{copilotBindingState: state, Interaction: p.turn.interaction}
+	if items != nil {
+		record.Items = make([]string, len(items))
+		for i, item := range items {
+			record.Items[i] = string(item)
+		}
+		for _, user := range p.recent {
+			record.Recent = append(record.Recent, copilotSharedUser{Text: user.text, Image: user.image})
+		}
+	}
+	key := copilotAutoKVPrefix + "response:" + copilotAutoResponseKey(p.turn.scope, id).String()
+	if err := updateCopilotKV(ctx, key, p.store.now, func(old copilotSharedResponse, found bool) (copilotSharedResponse, time.Time, bool) {
+		if !found {
+			return record, record.ExpiresAt, true
+		}
+		conflict := old.Interaction != record.Interaction || (old.Items == nil) != (record.Items == nil) || !slices.Equal(old.Items, record.Items)
+		changed := old.merge(record.ExpiresAt, conflict)
+		if old.Ambiguous {
+			old.Items, old.Recent = nil, nil
+		}
+		return old, old.ExpiresAt, changed
+	}); err != nil {
+		return err
+	}
+	outputs := output.Array()
+	for i, item := range outputs {
+		itemID := item.Get("id").String()
+		if itemID == "" {
+			continue
+		}
+		index := -1
+		if items != nil {
+			index = len(items) - len(outputs) + i
+		}
+		itemKey := copilotAutoKVPrefix + "item:" + copilotAutoResponseKey(p.turn.scope, itemID).String()
+		if err := updateCopilotKV(ctx, itemKey, p.store.now, func(old copilotSharedItem, found bool) (copilotSharedItem, time.Time, bool) {
+			if !found {
+				return copilotSharedItem{copilotBindingState: state, Response: id, Index: index}, state.ExpiresAt, true
+			}
+			changed := old.merge(state.ExpiresAt, old.Response != id || old.Index != index)
+			return old, old.ExpiresAt, changed
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func appendCopilotAutoResponses(prefix []json.RawMessage, inputs ...ojson.Result) ([]json.RawMessage, bool) {
@@ -270,7 +412,12 @@ func appendCopilotAutoResponses(prefix []json.RawMessage, inputs ...ojson.Result
 		}
 		for _, item := range input.Array() {
 			switch item.Get("type").String() {
-			case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+			case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "additional_tools":
+				items = append(items, json.RawMessage(item.Raw))
+			case util.ResponsesToolSearchCallType, util.ResponsesToolSearchOutputType:
+				if !util.IsResponsesClientToolSearchItem(item) {
+					return nil, false
+				}
 				items = append(items, json.RawMessage(item.Raw))
 			default:
 				return nil, false

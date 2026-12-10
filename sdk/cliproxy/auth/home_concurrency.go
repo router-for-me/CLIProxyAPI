@@ -304,6 +304,10 @@ func SafeResponseHeaders(err error) http.Header {
 	if errors.As(err, &poolCooldown) && poolCooldown != nil {
 		return poolCooldown.SafeResponseHeaders()
 	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		return poolRetry.SafeResponseHeaders()
+	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil {
 		return trusted.SafeResponseHeaders()

@@ -130,6 +130,7 @@ func run() (exitStatus int) {
 	var copilotLogin bool
 	var devinLogin bool
 	var metaLogin bool
+	var googleUltraLogin bool
 	var discoverGateways bool
 	var discoverTimeout int
 	var discoverJSON bool
@@ -162,6 +163,7 @@ func run() (exitStatus int) {
 	flag.BoolVar(&copilotLogin, "copilot-login", false, "Login to Copilot using device OAuth")
 	flag.BoolVar(&devinLogin, "devin-login", false, "Login to Devin using OAuth")
 	flag.BoolVar(&metaLogin, "meta-login", false, "Login to Meta using OAuth")
+	flag.BoolVar(&googleUltraLogin, "google-ultra-login", false, "Login to Google AI Ultra using OAuth")
 	flag.BoolVar(&discoverGateways, "discover", false, "Discover local AI gateways and CPA instances on the LAN")
 	flag.IntVar(&discoverTimeout, "discover-timeout", 3, "Timeout in seconds for LAN discovery (default 3s)")
 	flag.BoolVar(&discoverJSON, "discover-json", false, "Output discovered gateways in JSON format")
@@ -240,26 +242,27 @@ func run() (exitStatus int) {
 	var homePluginSyncReport homeplugins.SyncReport
 	var homePluginStatusReady bool
 	var (
-		usePostgresStore     bool
-		pgStoreDSN           string
-		pgStoreSchema        string
-		pgStoreLocalPath     string
-		pgStoreInst          *store.PostgresStore
-		useGitStore          bool
-		gitStoreRemoteURL    string
-		gitStoreUser         string
-		gitStorePassword     string
-		gitStoreBranch       string
-		gitStoreLocalPath    string
-		gitStoreInst         *store.GitTokenStore
-		gitStoreRoot         string
-		useObjectStore       bool
-		objectStoreEndpoint  string
-		objectStoreAccess    string
-		objectStoreSecret    string
-		objectStoreBucket    string
-		objectStoreLocalPath string
-		objectStoreInst      *store.ObjectTokenStore
+		usePostgresStore                 bool
+		pgStoreDSN                       string
+		pgStoreSchema                    string
+		pgStoreLocalPath                 string
+		pgStoreInst                      *store.PostgresStore
+		useGitStore                      bool
+		gitStoreRemoteURL                string
+		gitStoreUser                     string
+		gitStorePassword                 string
+		gitStoreBranch                   string
+		gitStoreLocalPath                string
+		gitStoreInst                     *store.GitTokenStore
+		gitStoreRoot                     string
+		useObjectStore                   bool
+		objectStoreEndpoint              string
+		objectStoreAccess                string
+		objectStoreSecret                string
+		objectStoreBucket                string
+		objectStoreLocalPath             string
+		objectStoreAllowUnconditionalRaw string
+		objectStoreInst                  *store.ObjectTokenStore
 	)
 
 	wd, err := os.Getwd()
@@ -344,6 +347,9 @@ func run() (exitStatus int) {
 	}
 	if value, ok := lookupEnv("OBJECTSTORE_LOCAL_PATH", "objectstore_local_path"); ok {
 		objectStoreLocalPath = value
+	}
+	if value, ok := lookupEnv("OBJECTSTORE_ALLOW_UNCONDITIONAL", "objectstore_allow_unconditional"); ok {
+		objectStoreAllowUnconditionalRaw = value
 	}
 
 	// Check for cloud deploy mode only on first execution
@@ -521,15 +527,24 @@ func run() (exitStatus int) {
 			}
 		}
 		resolvedEndpoint = strings.TrimRight(resolvedEndpoint, "/")
+		objectStoreAllowUnconditional, errAllowUnconditional := parseObjectStoreAllowUnconditional(objectStoreAllowUnconditionalRaw)
+		if errAllowUnconditional != nil {
+			log.Errorf("invalid OBJECTSTORE_ALLOW_UNCONDITIONAL value %q: %v", objectStoreAllowUnconditionalRaw, errAllowUnconditional)
+			return 1
+		}
 		objCfg := store.ObjectStoreConfig{
-			Endpoint:       resolvedEndpoint,
-			Bucket:         objectStoreBucket,
-			AccessKey:      objectStoreAccess,
-			SecretKey:      objectStoreSecret,
-			LocalRoot:      objectStoreRoot,
-			UseSSL:         useSSL,
-			PathStyle:      true,
-			OptionalConfig: isCloudDeploy,
+			Endpoint:           resolvedEndpoint,
+			Bucket:             objectStoreBucket,
+			AccessKey:          objectStoreAccess,
+			SecretKey:          objectStoreSecret,
+			LocalRoot:          objectStoreRoot,
+			UseSSL:             useSSL,
+			PathStyle:          true,
+			OptionalConfig:     isCloudDeploy,
+			AllowUnconditional: objectStoreAllowUnconditional,
+		}
+		if objectStoreAllowUnconditional {
+			log.Warnf("object-backed token store unconditional mode enabled (OBJECTSTORE_ALLOW_UNCONDITIONAL=true); use only for single-instance deployments with no overlapping writers during rollouts and keep OBJECTSTORE_LOCAL_PATH on persistent storage across Pod/container replacements")
 		}
 		objectStoreInst, err = store.NewObjectTokenStore(objCfg)
 		if err != nil {
@@ -627,7 +642,7 @@ func run() (exitStatus int) {
 		ProxyURL:     loginProxyURL,
 	}
 
-	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin
+	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin
 	cloudConfigMissing := isCloudDeploy && !configFileExists
 	homeMode := configLoadedFromHome || (cfg != nil && cfg.Home.Enabled)
 	exampleAPIKeySafeMode := shouldEnableExampleAPIKeySafeMode(cfg, commandMode, tuiMode, standalone, cloudConfigMissing, homeMode)
@@ -709,6 +724,8 @@ func run() (exitStatus int) {
 		cmd.DoDevinLogin(cfg, options)
 	} else if metaLogin {
 		cmd.DoMetaLogin(cfg, options)
+	} else if googleUltraLogin {
+		cmd.DoGoogleUltraLogin(cfg, options)
 	} else {
 		// In cloud deploy mode without config file, just wait for shutdown signals
 		if isCloudDeploy && !configFileExists {
@@ -957,4 +974,12 @@ func splitArgvFlag(arg string) (name, value string, hasValue bool) {
 	arg = strings.TrimPrefix(arg, "-")
 	name, value, hasValue = strings.Cut(arg, "=")
 	return name, value, hasValue
+}
+
+func parseObjectStoreAllowUnconditional(raw string) (bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(trimmed)
 }

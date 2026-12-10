@@ -2,6 +2,8 @@
 package gemini
 
 import (
+	"strings"
+
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -133,19 +135,63 @@ func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingC
 
 func stripGeminiNonCanonicalThinkingDoc(doc *ojson.Doc) {
 	_ = util.DeleteJSONDocIfExists(doc, "generationConfig.thinking_config")
-	deletedSnakeGenConfig := false
-	for _, path := range []string{
-		"generation_config.thinkingConfig",
-		"generation_config.thinking_config",
-	} {
-		if doc.Get(path).Exists() && util.DeleteJSONDocIfExists(doc, path) == nil {
-			deletedSnakeGenConfig = true
-		}
+	const canonical = "generationConfig"
+	const alias = "generation_config"
+	if current := doc.Get(canonical); current.Exists() && !current.IsObject() {
+		_ = doc.SetRaw(canonical, "{}")
 	}
-	if deletedSnakeGenConfig {
-		if gc := doc.Get("generation_config"); gc.Exists() && gc.IsObject() && len(gc.Map()) == 0 {
-			_ = util.DeleteJSONDocIfExists(doc, "generation_config")
+	snake := doc.Get(alias)
+	if !snake.Exists() {
+		return
+	}
+	mergeFailed := false
+	if snake.IsObject() {
+		// Keep non-thinking siblings in the single canonical container and prefer
+		// canonical fields when both spellings supply the same proto field.
+		protoKey := func(key string) string {
+			return strings.ReplaceAll(strings.ToLower(key), "_", "")
 		}
+		seen := make(map[string]struct{})
+		canonicalReady := false
+		if current := doc.Get(canonical); current.IsObject() {
+			canonicalReady = true
+			current.ForEach(func(key, _ ojson.Result) bool {
+				seen[protoKey(key.String())] = struct{}{}
+				return true
+			})
+		}
+		ensureCanonicalObject := func() bool {
+			if canonicalReady {
+				return true
+			}
+			if errSet := doc.SetRaw(canonical, "{}"); errSet != nil {
+				return false
+			}
+			canonicalReady = true
+			return true
+		}
+		snake.ForEach(func(key, value ojson.Result) bool {
+			normalized := protoKey(key.String())
+			if normalized == "thinkingconfig" {
+				return true
+			}
+			if _, duplicate := seen[normalized]; duplicate {
+				return true
+			}
+			if !ensureCanonicalObject() {
+				mergeFailed = true
+				return true
+			}
+			if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+				mergeFailed = true
+				return true
+			}
+			seen[normalized] = struct{}{}
+			return true
+		})
+	}
+	if !mergeFailed {
+		_ = util.DeleteJSONDocIfExists(doc, alias)
 	}
 }
 

@@ -1,6 +1,14 @@
 package util
 
-import "github.com/MoeForge/moego/json"
+import (
+	"bytes"
+	"math/big"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/MoeForge/moego/json"
+)
 
 const emptyClaudeToolInputSchema = `{"type":"object","properties":{}}`
 
@@ -24,18 +32,45 @@ func NormalizeClaudeToolInputSchema(schema []byte) []byte {
 		if json.Unmarshal(unionRaw, &branches) != nil {
 			continue
 		}
+		if unionName == "allOf" {
+			for _, branchRaw := range branches {
+				var branch map[string]json.RawMessage
+				if json.Unmarshal(branchRaw, &branch) != nil || !claudeSchemaCanBeObject(branch) {
+					continue
+				}
+				for name, property := range claudeSchemaObject(branch["properties"]) {
+					if _, existsProp := properties[name]; !existsProp {
+						properties[name] = property
+					}
+				}
+				mergeClaudeSchemaRequired(root, branch["required"])
+			}
+			continue
+		}
+
+		unionProperties := make(map[string]json.RawMessage)
+		unionCounts := make(map[string]int)
+		objectBranchCount := 0
 		for _, branchRaw := range branches {
 			var branch map[string]json.RawMessage
 			if json.Unmarshal(branchRaw, &branch) != nil || !claudeSchemaCanBeObject(branch) {
 				continue
 			}
+			objectBranchCount++
 			for name, property := range claudeSchemaObject(branch["properties"]) {
-				if _, exists = properties[name]; !exists {
-					properties[name] = property
+				unionCounts[name]++
+				if existing, existsInUnion := unionProperties[name]; !existsInUnion {
+					unionProperties[name] = property
+				} else {
+					unionProperties[name] = mergeClaudeUnionProperty(existing, property)
 				}
 			}
-			if unionName == "allOf" {
-				mergeClaudeSchemaRequired(root, branch["required"])
+		}
+		for name, property := range unionProperties {
+			if rootProp, existsProp := properties[name]; !existsProp {
+				properties[name] = property
+			} else if unionCounts[name] == objectBranchCount {
+				properties[name] = mergeClaudeRootAndUnionProperty(rootProp, property)
 			}
 		}
 	}
@@ -52,6 +87,327 @@ func NormalizeClaudeToolInputSchema(schema []byte) []byte {
 		return []byte(emptyClaudeToolInputSchema)
 	}
 	return normalized
+}
+
+// mergeClaudeUnionProperty reconciles a property schema shared across multiple
+// anyOf/oneOf branches by keeping only constraints that hold across all branches:
+// unioning types and discrete enum/const values, dropping branch-specific
+// restrictions, and widening to unconstrained when any branch is boolean true.
+func mergeClaudeUnionProperty(existing, incoming json.RawMessage) json.RawMessage {
+	var existingObj map[string]json.RawMessage
+	if json.Unmarshal(existing, &existingObj) != nil || existingObj == nil {
+		var boolSchema bool
+		if json.Unmarshal(existing, &boolSchema) == nil && !boolSchema {
+			return incoming
+		}
+		return existing
+	}
+
+	var incomingObj map[string]json.RawMessage
+	if json.Unmarshal(incoming, &incomingObj) != nil || incomingObj == nil {
+		var boolSchema bool
+		if json.Unmarshal(incoming, &boolSchema) == nil && boolSchema {
+			return incoming
+		}
+		return existing
+	}
+
+	mergedObj := make(map[string]json.RawMessage, len(existingObj))
+	for _, key := range []string{"description", "title"} {
+		if val, ok := existingObj[key]; ok {
+			mergedObj[key] = val
+		} else if valIncoming, okIncoming := incomingObj[key]; okIncoming {
+			mergedObj[key] = valIncoming
+		}
+	}
+	for key, existingVal := range existingObj {
+		switch key {
+		case "type", "enum", "const", "description", "title":
+			continue
+		}
+		if incomingVal, ok := incomingObj[key]; ok && canonicalJSONKey(existingVal) == canonicalJSONKey(incomingVal) {
+			mergedObj[key] = existingVal
+		}
+	}
+
+	if mergedType, okType := mergeClaudeUnionType(existingObj["type"], incomingObj["type"]); okType {
+		mergedObj["type"] = mergedType
+	}
+
+	existingValues, hasExisting := claudeSchemaDiscreteValues(existingObj)
+	incomingValues, hasIncoming := claudeSchemaDiscreteValues(incomingObj)
+	if hasExisting && hasIncoming {
+		mergedValues := deduplicateJSONValues(existingValues, incomingValues)
+		if enumRaw, errMarshalEnum := json.Marshal(mergedValues); errMarshalEnum == nil {
+			mergedObj["enum"] = enumRaw
+		}
+	}
+
+	merged, errMarshal := json.Marshal(mergedObj)
+	if errMarshal != nil {
+		return existing
+	}
+	return merged
+}
+
+// mergeClaudeRootAndUnionProperty combines a root-level property definition with
+// the reconciled property schema produced by an anyOf/oneOf whose object branches
+// all declare that property (conjunction: root AND union).
+func mergeClaudeRootAndUnionProperty(rootProp, unionProp json.RawMessage) json.RawMessage {
+	var rootObj map[string]json.RawMessage
+	if json.Unmarshal(rootProp, &rootObj) != nil || rootObj == nil {
+		var boolSchema bool
+		if json.Unmarshal(rootProp, &boolSchema) == nil && boolSchema {
+			return unionProp
+		}
+		return rootProp
+	}
+
+	var unionObj map[string]json.RawMessage
+	if json.Unmarshal(unionProp, &unionObj) != nil || unionObj == nil {
+		return rootProp
+	}
+
+	unionValues, hasUnion := claudeSchemaDiscreteValues(unionObj)
+	rootValues, hasRoot := claudeSchemaDiscreteValues(rootObj)
+
+	changed := false
+	if _, hasRootType := rootObj["type"]; !hasRootType {
+		if unionType, hasUnionType := unionObj["type"]; hasUnionType {
+			rootObj["type"] = unionType
+			changed = true
+		}
+	}
+
+	if hasUnion {
+		var effective []json.RawMessage
+		if !hasRoot {
+			effective = deduplicateJSONValues(unionValues)
+		} else {
+			unionSet := make(map[string]struct{}, len(unionValues))
+			for _, val := range unionValues {
+				unionSet[canonicalJSONKey(val)] = struct{}{}
+			}
+			effective = make([]json.RawMessage, 0, len(rootValues))
+			seen := make(map[string]struct{}, len(rootValues))
+			for _, val := range rootValues {
+				key := canonicalJSONKey(val)
+				if _, allowed := unionSet[key]; !allowed {
+					continue
+				}
+				if _, duplicate := seen[key]; duplicate {
+					continue
+				}
+				seen[key] = struct{}{}
+				effective = append(effective, bytes.TrimSpace(val))
+			}
+		}
+		if len(effective) > 0 {
+			if enumRaw, errMarshalEnum := json.Marshal(effective); errMarshalEnum == nil {
+				delete(rootObj, "const")
+				rootObj["enum"] = enumRaw
+				changed = true
+			}
+		}
+	}
+
+	if !changed {
+		return rootProp
+	}
+	merged, errMarshal := json.Marshal(rootObj)
+	if errMarshal != nil {
+		return rootProp
+	}
+	return merged
+}
+
+func mergeClaudeUnionType(existingRaw, incomingRaw json.RawMessage) (json.RawMessage, bool) {
+	if len(existingRaw) == 0 || len(incomingRaw) == 0 {
+		return nil, false
+	}
+	existingTypes, okExisting := claudeSchemaTypes(existingRaw)
+	incomingTypes, okIncoming := claudeSchemaTypes(incomingRaw)
+	if !okExisting || !okIncoming {
+		return nil, false
+	}
+
+	merged := make([]string, 0, len(existingTypes)+len(incomingTypes))
+	seen := make(map[string]struct{}, len(existingTypes)+len(incomingTypes))
+	for _, t := range existingTypes {
+		if _, duplicate := seen[t]; duplicate {
+			continue
+		}
+		seen[t] = struct{}{}
+		merged = append(merged, t)
+	}
+	for _, t := range incomingTypes {
+		if _, duplicate := seen[t]; duplicate {
+			continue
+		}
+		seen[t] = struct{}{}
+		merged = append(merged, t)
+	}
+	if len(merged) == 0 {
+		return nil, false
+	}
+	if len(merged) == 1 {
+		encoded, errMarshalSingle := json.Marshal(merged[0])
+		if errMarshalSingle != nil {
+			return nil, false
+		}
+		return encoded, true
+	}
+	encoded, errMarshalList := json.Marshal(merged)
+	if errMarshalList != nil {
+		return nil, false
+	}
+	return encoded, true
+}
+
+func claudeSchemaTypes(raw json.RawMessage) ([]string, bool) {
+	var single string
+	if json.Unmarshal(raw, &single) == nil {
+		return []string{single}, true
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list, true
+	}
+	return nil, false
+}
+
+// claudeSchemaDiscreteValues extracts the effective discrete values allowed by
+// a schema object's "enum" and/or "const" keywords. When both are declared on
+// the same schema object, their intersection is returned.
+func claudeSchemaDiscreteValues(obj map[string]json.RawMessage) ([]json.RawMessage, bool) {
+	var enumValues []json.RawMessage
+	hasEnum := false
+	if enumRaw, ok := obj["enum"]; ok {
+		if json.Unmarshal(enumRaw, &enumValues) == nil {
+			hasEnum = true
+		}
+	}
+	constRaw, hasConst := obj["const"]
+	if hasEnum && hasConst {
+		constKey := canonicalJSONKey(constRaw)
+		for _, val := range enumValues {
+			if canonicalJSONKey(val) == constKey {
+				return []json.RawMessage{constRaw}, true
+			}
+		}
+		return []json.RawMessage{}, true
+	}
+	if hasEnum {
+		return enumValues, true
+	}
+	if hasConst {
+		return []json.RawMessage{constRaw}, true
+	}
+	return nil, false
+}
+
+func deduplicateJSONValues(groups ...[]json.RawMessage) []json.RawMessage {
+	total := 0
+	for _, group := range groups {
+		total += len(group)
+	}
+	merged := make([]json.RawMessage, 0, total)
+	seen := make(map[string]struct{}, total)
+	for _, group := range groups {
+		for _, val := range group {
+			key := canonicalJSONKey(val)
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			merged = append(merged, bytes.TrimSpace(val))
+		}
+	}
+	return merged
+}
+
+func canonicalJSONKey(raw json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if errDecode := dec.Decode(&val); errDecode == nil {
+		var buf bytes.Buffer
+		writeCanonicalJSONValue(&buf, val)
+		return buf.String()
+	}
+	return string(bytes.TrimSpace(raw))
+}
+
+func writeCanonicalJSONValue(buf *bytes.Buffer, val any) {
+	switch v := val.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if v {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case json.Number:
+		buf.WriteString("n:")
+		buf.WriteString(canonicalJSONNumber(string(v)))
+	case string:
+		if encoded, errMarshal := json.Marshal(v); errMarshal == nil {
+			buf.Write(encoded)
+		} else {
+			buf.WriteString(v)
+		}
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalJSONValue(buf, item)
+		}
+		buf.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalJSONValue(buf, k)
+			buf.WriteByte(':')
+			writeCanonicalJSONValue(buf, v[k])
+		}
+		buf.WriteByte('}')
+	default:
+		if encoded, errMarshal := json.Marshal(v); errMarshal == nil {
+			buf.Write(encoded)
+		}
+	}
+}
+
+func canonicalJSONNumber(num string) string {
+	if len(num) <= 128 && !hasHugeExponent(num) {
+		if r, ok := new(big.Rat).SetString(num); ok {
+			return r.RatString()
+		}
+	}
+	return num
+}
+
+func hasHugeExponent(num string) bool {
+	idx := strings.IndexAny(num, "eE")
+	if idx < 0 || idx+1 >= len(num) {
+		return false
+	}
+	exp, errParse := strconv.Atoi(num[idx+1:])
+	if errParse != nil {
+		return true
+	}
+	return exp > 1000 || exp < -1000
 }
 
 func claudeSchemaObject(raw json.RawMessage) map[string]json.RawMessage {

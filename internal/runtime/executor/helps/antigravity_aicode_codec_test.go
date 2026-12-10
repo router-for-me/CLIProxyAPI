@@ -107,7 +107,7 @@ func TestAICodeFlatRequestAndResponseDocRoundTrip(t *testing.T) {
 		}
 	})
 
-	t.Run("aicode experience + credits arm omits model and filters GOOGLE_ONE_AI", func(t *testing.T) {
+	t.Run("aicode experience + credits arm omits model and preserves valid non-paid credits alongside GOOGLE_ONE_AI", func(t *testing.T) {
 		inDoc := ojson.NewDoc(baseV1Internal)
 		_ = inDoc.SetRawBytes("enabledCreditTypes", []byte(`["OTHER_CREDIT","GOOGLE_ONE_AI"]`))
 		_ = inDoc.Set("request.generationConfig.thinkingConfig.thinkingLevel", "THINKING_LEVEL_UNSPECIFIED")
@@ -126,8 +126,8 @@ func TestAICodeFlatRequestAndResponseDocRoundTrip(t *testing.T) {
 			t.Fatalf("aicode.experience = %q, want chat-gemini-3.1-pro-low", got)
 		}
 		credits := flatDoc.Get("aicode.enabledCredits").Array()
-		if len(credits) != 1 || credits[0].String() != "GOOGLE_ONE_AI" {
-			t.Fatalf("aicode.enabledCredits = %v, want [GOOGLE_ONE_AI]", flatDoc.Get("aicode.enabledCredits").Raw)
+		if len(credits) != 2 || credits[0].String() != "OTHER_CREDIT" || credits[1].String() != "GOOGLE_ONE_AI" {
+			t.Fatalf(`aicode.enabledCredits = %v, want ["OTHER_CREDIT","GOOGLE_ONE_AI"]`, flatDoc.Get("aicode.enabledCredits").Raw)
 		}
 
 		// ThinkingConfig mutual exclusion: unspecified thinkingLevel deleted, thinkingBudget retained.
@@ -1370,15 +1370,26 @@ func TestCrossAliasCreditsFilterAndExperienceOverridePreservation(t *testing.T) 
 		}
 
 		// 4b) Filter: ["aicode.enabledCredits.0"] on 2-item array ["OTHER","GOOGLE_ONE_AI"]
-		// targets normalized ["GOOGLE_ONE_AI"] at index 0 identically to v1alpha and omits GOOGLE_ONE_AI.
+		// removes index 0 ("OTHER") identically to v1alpha and retains ["GOOGLE_ONE_AI"].
 		framedTwoCreditsIdx0 := runV1InternalCtx(t, withTwoCredits, &config.Config{Payload: config.PayloadConfig{
 			Filter: []config.PayloadFilterRule{{
 				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
 				Params: []string{"aicode.enabledCredits.0"},
 			}},
 		}})
-		if framedTwoCreditsIdx0.Get("enabledCreditTypes").Exists() {
-			t.Fatalf("v1internal framed doc leaked enabledCreditTypes under Filter[aicode.enabledCredits.0] on 2-item array: %s", framedTwoCreditsIdx0.String())
+		if got := framedTwoCreditsIdx0.Get("enabledCreditTypes").Raw; got != `["GOOGLE_ONE_AI"]` {
+			t.Fatalf(`v1internal enabledCreditTypes after Filter[aicode.enabledCredits.0] on 2-item array = %s, want ["GOOGLE_ONE_AI"]`, got)
+		}
+
+		// 4b2) Filter: ["aicode.enabledCredits.1"] on 2-item array removes GOOGLE_ONE_AI while keeping OTHER.
+		framedTwoCreditsIdx1 := runV1InternalCtx(t, withTwoCredits, &config.Config{Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-unmapped", Protocol: "antigravity"}},
+				Params: []string{"aicode.enabledCredits.1"},
+			}},
+		}})
+		if got := framedTwoCreditsIdx1.Get("enabledCreditTypes").Raw; got != `["OTHER"]` {
+			t.Fatalf(`v1internal enabledCreditTypes after Filter[aicode.enabledCredits.1] on 2-item array = %s, want ["OTHER"]`, got)
 		}
 
 		// 4c) Filter: ["enabledCreditTypes.1"] on 2-item array removes GOOGLE_ONE_AI while keeping OTHER.
@@ -1802,8 +1813,22 @@ func TestCrossAliasCreditsFilterAndExperienceOverridePreservation(t *testing.T) 
 
 		noPaid := ojson.NewDocString(`{"request":{"aicode":{"enabledCredits":["OTHER"]},"contents":[]}}`)
 		HoistAntigravityAICodeInitialCreditsDoc(noPaid)
-		if noPaid.Get("enabledCreditTypes").Exists() {
-			t.Fatalf("unexpected enabledCreditTypes hoisted for non-GOOGLE_ONE_AI credits: %s", noPaid.String())
+		if got := noPaid.Get("enabledCreditTypes").Raw; got != `["OTHER"]` {
+			t.Fatalf(`expected valid non-paid credits hoisted as ["OTHER"], got %s (doc=%s)`, got, noPaid.String())
+		}
+
+		// Merges valid non-paid aicode credits onto existing paid enabledCreditTypes.
+		paidPlusNonPaid := ojson.NewDocString(`{"enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"aicode":{"enabledCredits":[2,4]}}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(paidPlusNonPaid)
+		if got := paidPlusNonPaid.Get("enabledCreditTypes").Raw; got != `["GOOGLE_ONE_AI",2]` {
+			t.Fatalf(`expected ["GOOGLE_ONE_AI",2] after hoisting non-paid credits, got %s`, got)
+		}
+
+		// Non-CreditType GOOGLE_ONE_HELIUM / 4 is never hoisted.
+		heliumOnly := ojson.NewDocString(`{"request":{"aicode":{"enabledCredits":[4,"GOOGLE_ONE_HELIUM"]},"contents":[]}}`)
+		HoistAntigravityAICodeInitialCreditsDoc(heliumOnly)
+		if heliumOnly.Get("enabledCreditTypes").Exists() {
+			t.Fatalf("unexpected enabledCreditTypes hoisted for GOOGLE_ONE_HELIUM: %s", heliumOnly.String())
 		}
 
 		// Alias precedence between request.aicode and top-level aicode (both camelCase
@@ -2679,4 +2704,155 @@ func TestAntigravityLabelValidationDoesNotMutateLabels(t *testing.T) {
 	if valid.String() != beforeValid || invalid.String() != beforeInvalid {
 		t.Fatal("label type validation changed the input document")
 	}
+}
+
+func TestIssue8820AICodeCodecProtoJSONAndControlChars(t *testing.T) {
+	t.Run("StageAntigravityAICodeDefaultsDoc and unstaged ToAICodeGenerateContentDoc honor snake_case enabled_credits", func(t *testing.T) {
+		paidDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"aicode":{"experience":"exp-1","enabled_credits":["OTHER","GOOGLE_ONE_AI"]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		StageAntigravityAICodeDefaultsDoc(paidDoc, AICodeFramingOptions{})
+		if got := paidDoc.Get("request.enabledCreditTypes").Raw; got != `["OTHER","GOOGLE_ONE_AI"]` {
+			t.Errorf(`StageAntigravityAICodeDefaultsDoc paid request.enabledCreditTypes = %s, want ["OTHER","GOOGLE_ONE_AI"]`, got)
+		}
+		if paidDoc.Get("request.aicode.enabled_credits").Exists() {
+			t.Errorf("StageAntigravityAICodeDefaultsDoc leaked request.aicode.enabled_credits: %s", paidDoc.String())
+		}
+
+		nonPaidDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"aicode":{"experience":"exp-1","enabled_credits":["OTHER"]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		StageAntigravityAICodeDefaultsDoc(nonPaidDoc, AICodeFramingOptions{})
+		if got := nonPaidDoc.Get("request.aicode.enabledCredits").Raw; got != `["OTHER"]` {
+			t.Errorf(`StageAntigravityAICodeDefaultsDoc non-paid request.aicode.enabledCredits = %s, want ["OTHER"]`, got)
+		}
+
+		unstagedDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"aicode":{"experience":"exp-1","enabled_credits":["GOOGLE_ONE_AI"]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		flatDoc, _, errFrame := ToAICodeGenerateContentDoc(unstagedDoc, "", "", false)
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc() error = %v", errFrame)
+		}
+		if got := flatDoc.Get("aicode.enabledCredits").Raw; got != `["GOOGLE_ONE_AI"]` {
+			t.Errorf(`unstaged ToAICodeGenerateContentDoc aicode.enabledCredits = %s, want ["GOOGLE_ONE_AI"]`, got)
+		}
+		if flatDoc.Get("aicode.enabled_credits").Exists() {
+			t.Errorf("unstaged ToAICodeGenerateContentDoc leaked aicode.enabled_credits: %s", flatDoc.String())
+		}
+
+		missingExpDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"aicode":{"enabled_credits":["OTHER"]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		if _, _, errMissing := ToAICodeGenerateContentDoc(missingExpDoc, "", "", false); errMissing == nil {
+			t.Errorf("unstaged ToAICodeGenerateContentDoc accepted non-empty aicode.enabled_credits without experience")
+		}
+
+		topEmptyWinsDoc := ojson.NewDocString(`{"model":"gemini-3-flash","aicode":{"enabledCredits":[]},"request":{"aicode":{"experience":"exp-1","enabled_credits":["GOOGLE_ONE_AI"]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		flatTopEmpty, _, errTopEmpty := ToAICodeGenerateContentDoc(topEmptyWinsDoc, "", "", false)
+		if errTopEmpty != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc(top-level empty enabledCredits) error = %v", errTopEmpty)
+		}
+		if AntigravityAICodeDocHasPaidCredits(flatTopEmpty) || flatTopEmpty.Get("aicode.enabledCredits").Exists() {
+			t.Errorf("unstaged ToAICodeGenerateContentDoc re-enabled credits despite top-level aicode.enabledCredits=[]: %s", flatTopEmpty.String())
+		}
+
+		topEmptyNoExpDoc := ojson.NewDocString(`{"model":"gemini-3-flash","aicode":{"enabledCredits":[]},"request":{"aicode":{"enabled_credits":["OTHER"]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		flatTopEmptyNoExp, _, errTopEmptyNoExp := ToAICodeGenerateContentDoc(topEmptyNoExpDoc, "", "", false)
+		if errTopEmptyNoExp != nil {
+			t.Fatalf("ToAICodeGenerateContentDoc(top-level empty enabledCredits without experience) error = %v", errTopEmptyNoExp)
+		}
+		if flatTopEmptyNoExp.Get("aicode").Exists() || flatTopEmptyNoExp.Get("model").String() != "gemini-3-flash" {
+			t.Errorf("expected model arm without credits when top-level aicode.enabledCredits=[], got %s", flatTopEmptyNoExp.String())
+		}
+	})
+
+	t.Run("validateAICodeThinkingConfigDoc rejects conflicts in thinking_config and generation_config without mutating doc", func(t *testing.T) {
+		sameObjDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinking_config":{"thinking_level":"HIGH","thinking_budget":1024}}}}`)
+		beforeSame := sameObjDoc.String()
+		if _, _, errSame := ToAICodeGenerateContentDoc(sameObjDoc, "", "", false); errSame == nil {
+			t.Errorf("expected thinkingConfig conflict error for generationConfig.thinking_config")
+		}
+		if sameObjDoc.String() != beforeSame {
+			t.Errorf("ToAICodeGenerateContentDoc mutated doc on thinking_config conflict")
+		}
+
+		crossObjDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"},"thinking_config":{"thinking_budget":1024}}}}`)
+		if _, _, errCross := ToAICodeGenerateContentDoc(crossObjDoc, "", "", false); errCross == nil {
+			t.Errorf("expected thinkingConfig conflict error across thinkingConfig and thinking_config")
+		}
+
+		snakeGenDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generation_config":{"thinking_config":{"thinking_level":"HIGH","thinking_budget":1024}}}}`)
+		beforeSnakeGen := snakeGenDoc.String()
+		if _, _, errSnakeGen := ToAICodeGenerateContentDoc(snakeGenDoc, "", "", false); errSnakeGen == nil {
+			t.Errorf("expected thinkingConfig conflict error for request.generation_config.thinking_config via ToAICodeGenerateContentDoc")
+		}
+		if snakeGenDoc.String() != beforeSnakeGen {
+			t.Errorf("ToAICodeGenerateContentDoc mutated doc on request.generation_config.thinking_config conflict")
+		}
+
+		crossGenDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"generation_config":{"thinking_config":{"thinking_budget":1024}}}}`)
+		if _, _, errCrossGen := ToAICodeGenerateContentDoc(crossGenDoc, "", "", false); errCrossGen == nil {
+			t.Errorf("expected thinkingConfig conflict error across request.generationConfig and request.generation_config")
+		}
+	})
+
+	t.Run("applyBusinessAICodeLabelsDoc uses aicodeCorrelationID for prompt_id and trajectory_id", func(t *testing.T) {
+		ctrlDoc := ojson.NewDocString(`{"model":"gemini-3-flash","request":{"labels":{"prompt_id":"prompt\u0000bad","trajectory_id":"traj\u001fbad","request_id":"req-ok"}}}`)
+		_, headers, errFrame := ToAICodeGenerateContentDocWithOptions(ctrlDoc, AICodeFramingOptions{BusinessMode: true})
+		if errFrame != nil {
+			t.Fatalf("ToAICodeGenerateContentDocWithOptions() error = %v", errFrame)
+		}
+		if got := headers.Get("X-Aicode-Prompt-Id"); got != "" {
+			t.Errorf("X-Aicode-Prompt-Id forwarded control character value %q", got)
+		}
+		if got := headers.Get("X-Aicode-Trajectory-Id"); got != "" {
+			t.Errorf("X-Aicode-Trajectory-Id forwarded control character value %q", got)
+		}
+		if got := headers.Get("X-Aicode-Request-Id"); got != "req-ok" {
+			t.Errorf("X-Aicode-Request-Id = %q, want req-ok", got)
+		}
+
+		directDoc := ojson.NewDocString(`{"labels":{"prompt_id":123,"trajectory_id":true}}`)
+		directHeaders := make(http.Header)
+		applyBusinessAICodeLabelsDoc(directDoc, "", directHeaders)
+		if got := directHeaders.Get("X-Aicode-Prompt-Id"); got != "" {
+			t.Errorf("direct X-Aicode-Prompt-Id forwarded non-string value %q", got)
+		}
+		if got := directHeaders.Get("X-Aicode-Trajectory-Id"); got != "" {
+			t.Errorf("direct X-Aicode-Trajectory-Id forwarded non-string value %q", got)
+		}
+	})
+
+	t.Run("FromAICodeGenerateContentPayload preserves snake_case credit_usage_metadata and trace_id", func(t *testing.T) {
+		flat := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finish_reason":"STOP"}],"credit_usage_metadata":{"consumed_credits":[{"credit_type":"GOOGLE_ONE_AI","credit_amount":3}],"remaining_credits":[{"credit_type":"GOOGLE_ONE_AI","credit_amount":97}]},"trace_id":"trace-snake-1","metadata":{"k":"v"}}`)
+		nested := FromAICodeGenerateContentPayload(flat)
+		if got := ojson.GetBytesNoCopy(nested, "consumedCredits.0.credit_amount").Int(); got != 3 {
+			t.Errorf("consumedCredits.0.credit_amount = %d, want 3 (nested=%s)", got, string(nested))
+		}
+		if got := ojson.GetBytesNoCopy(nested, "remainingCredits.0.credit_amount").Int(); got != 97 {
+			t.Errorf("remainingCredits.0.credit_amount = %d, want 97 (nested=%s)", got, string(nested))
+		}
+		if got := ojson.GetBytesNoCopy(nested, "traceId").String(); got != "trace-snake-1" {
+			t.Errorf("traceId = %q, want trace-snake-1 (nested=%s)", got, string(nested))
+		}
+		if got := ojson.GetBytesNoCopy(nested, "metadata.k").String(); got != "v" {
+			t.Errorf("metadata.k = %q, want v (nested=%s)", got, string(nested))
+		}
+
+		creditOnly := []byte(`{"credit_usage_metadata":{"consumed_credits":[{"credit_type":"GOOGLE_ONE_AI","credit_amount":1}],"remaining_credits":[{"credit_type":"GOOGLE_ONE_AI","credit_amount":99}]}}`)
+		nestedCreditOnly := FromAICodeGenerateContentPayload(creditOnly)
+		if !ojson.GetBytesNoCopy(nestedCreditOnly, "response").IsObject() {
+			t.Errorf("credit_usage_metadata-only payload was not wrapped: %s", string(nestedCreditOnly))
+		}
+		if got := ojson.GetBytesNoCopy(nestedCreditOnly, "consumedCredits.0.credit_amount").Int(); got != 1 {
+			t.Errorf("credit-only consumedCredits.0.credit_amount = %d, want 1 (nested=%s)", got, string(nestedCreditOnly))
+		}
+	})
+
+	t.Run("CanonicalizeAntigravityAICodeRequestDoc promotes thinking_level over blank thinkingLevel", func(t *testing.T) {
+		sameObj := ojson.NewDocString(`{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"","thinking_level":"XHIGH"}}}}`)
+		CanonicalizeAntigravityAICodeRequestDoc(sameObj)
+		if got := sameObj.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "XHIGH" {
+			t.Errorf("same-object thinkingLevel = %q, want XHIGH (doc=%s)", got, sameObj.String())
+		}
+
+		crossObj := ojson.NewDocString(`{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"   "}},"generation_config":{"thinking_config":{"thinking_level":"XHIGH"}}}}`)
+		CanonicalizeAntigravityAICodeRequestDoc(crossObj)
+		if got := crossObj.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "XHIGH" {
+			t.Errorf("cross-object thinkingLevel = %q, want XHIGH (doc=%s)", got, crossObj.String())
+		}
+	})
 }

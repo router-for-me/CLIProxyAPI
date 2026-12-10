@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"net/http"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestMergeExistingAuthMetadataPreservesDisabledState(t *testing.T) {
@@ -582,5 +584,370 @@ func TestMergeExistingAuthMetadataClaudeDoesNotRestoreStalePlanTier(t *testing.T
 	}
 	if target.Metadata["priority"] != 5 || target.Metadata["note"] != "keep-note" || target.Metadata["prefix"] != "team" {
 		t.Fatalf("expected operator metadata preserved, got %#v", target.Metadata)
+	}
+}
+
+func TestMergeRefreshedAuthPreservesActiveCredentialRetryAfterAndForceCooldown_Issue8711(t *testing.T) {
+	now := time.Now()
+	future := now.Add(10 * time.Minute)
+	expired := now.Add(-time.Minute)
+
+	t.Run("active credentialRetryAfter preserves cooldown state and TOS metadata", func(t *testing.T) {
+		base := &Auth{
+			ID:            "auth-cred-retry-8711",
+			Provider:      "antigravity",
+			Status:        StatusError,
+			Unavailable:   true,
+			StatusMessage: "validation_required",
+			LastError:     &Error{HTTPStatus: http.StatusForbidden, Code: "validation_required", Message: "VALIDATION_REQUIRED"},
+			Metadata: map[string]any{
+				"access_token":                  "old-token",
+				antigravityTOSDisabledReasonKey: antigravityTOSDisabledReason,
+				antigravityTOSViolationMetaKey:  true,
+				antigravityTOSAppealURLMetaKey:  "https://example.com/appeal",
+			},
+		}
+		current := base.Clone()
+		current.NextRetryAfter = expired
+		current.credentialRetryAfter = future
+
+		// Refresh snapshot contains only the refreshed token and omits TOS metadata.
+		updated := &Auth{
+			ID:          base.ID,
+			Provider:    base.Provider,
+			Status:      StatusActive,
+			Unavailable: false,
+			Metadata: map[string]any{
+				"access_token": "new-token",
+			},
+		}
+
+		merged := MergeRefreshedAuth(base, current, updated)
+		if merged == nil {
+			t.Fatal("MergeRefreshedAuth returned nil")
+		}
+		if gotTok, _ := merged.Metadata["access_token"].(string); gotTok != "new-token" {
+			t.Fatalf("Metadata[access_token] = %q, want new-token", gotTok)
+		}
+		if !merged.Unavailable {
+			t.Fatal("merged.Unavailable = false, want true while credentialRetryAfter is active")
+		}
+		if merged.Status != StatusError {
+			t.Fatalf("merged.Status = %q, want %q", merged.Status, StatusError)
+		}
+		if merged.StatusMessage != "validation_required" {
+			t.Fatalf("merged.StatusMessage = %q, want validation_required", merged.StatusMessage)
+		}
+		if merged.LastError == nil || merged.LastError.Message != "VALIDATION_REQUIRED" {
+			t.Fatalf("merged.LastError = %+v, want VALIDATION_REQUIRED preserved", merged.LastError)
+		}
+		if merged.Metadata[antigravityTOSDisabledReasonKey] != antigravityTOSDisabledReason {
+			t.Fatalf("Metadata[%s] = %v, want %q preserved", antigravityTOSDisabledReasonKey, merged.Metadata[antigravityTOSDisabledReasonKey], antigravityTOSDisabledReason)
+		}
+		if tos, _ := merged.Metadata[antigravityTOSViolationMetaKey].(bool); !tos {
+			t.Fatalf("Metadata[%s] = %v, want true preserved", antigravityTOSViolationMetaKey, merged.Metadata[antigravityTOSViolationMetaKey])
+		}
+		if merged.Metadata[antigravityTOSAppealURLMetaKey] != "https://example.com/appeal" {
+			t.Fatalf("Metadata[%s] = %v, want appeal URL preserved", antigravityTOSAppealURLMetaKey, merged.Metadata[antigravityTOSAppealURLMetaKey])
+		}
+	})
+
+	t.Run("active seeded force cooldown preserves cooldown state and TOS metadata", func(t *testing.T) {
+		base := &Auth{
+			ID:            "auth-force-8711",
+			Provider:      "antigravity",
+			Status:        StatusError,
+			Unavailable:   true,
+			StatusMessage: ErrorCodeForceCooldown,
+			LastError:     &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeForceCooldown, Message: "force cooldown"},
+			Metadata: map[string]any{
+				"access_token":                  "old-token",
+				antigravityTOSDisabledReasonKey: antigravityTOSDisabledReason,
+				antigravityTOSViolationMetaKey:  true,
+				antigravityTOSAppealURLMetaKey:  "https://example.com/appeal",
+			},
+		}
+		current := base.Clone()
+		current.NextRetryAfter = time.Time{}
+		current.forceCooldownSeeded = true
+		current.forceCooldownUntil = future
+
+		updated := base.Clone()
+		updated.Status = StatusActive
+		updated.Unavailable = false
+		updated.Metadata["access_token"] = "new-token"
+
+		merged := MergeRefreshedAuth(base, current, updated)
+		if merged == nil {
+			t.Fatal("MergeRefreshedAuth returned nil")
+		}
+		if !merged.Unavailable {
+			t.Fatal("merged.Unavailable = false, want true while force cooldown is active")
+		}
+		if merged.Status != StatusError {
+			t.Fatalf("merged.Status = %q, want %q", merged.Status, StatusError)
+		}
+		if merged.StatusMessage != ErrorCodeForceCooldown {
+			t.Fatalf("merged.StatusMessage = %q, want %q", merged.StatusMessage, ErrorCodeForceCooldown)
+		}
+		if merged.LastError == nil || merged.LastError.Code != ErrorCodeForceCooldown {
+			t.Fatalf("merged.LastError = %+v, want force_cooldown preserved", merged.LastError)
+		}
+		if merged.Metadata[antigravityTOSDisabledReasonKey] != antigravityTOSDisabledReason {
+			t.Fatalf("Metadata[%s] = %v, want %q preserved", antigravityTOSDisabledReasonKey, merged.Metadata[antigravityTOSDisabledReasonKey], antigravityTOSDisabledReason)
+		}
+		if tos, _ := merged.Metadata[antigravityTOSViolationMetaKey].(bool); !tos {
+			t.Fatalf("Metadata[%s] = %v, want true preserved", antigravityTOSViolationMetaKey, merged.Metadata[antigravityTOSViolationMetaKey])
+		}
+	})
+
+	t.Run("unseeded force cooldown error preserves state even when Unavailable is false", func(t *testing.T) {
+		base := &Auth{
+			ID:            "auth-unseeded-force-8711",
+			Provider:      "antigravity",
+			Status:        StatusError,
+			Unavailable:   false,
+			StatusMessage: ErrorCodeForceCooldown,
+			LastError:     &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeForceCooldown, Message: "force cooldown"},
+			Metadata: map[string]any{
+				"access_token":                 "old-token",
+				antigravityTOSViolationMetaKey: true,
+			},
+		}
+		current := base.Clone()
+		current.NextRetryAfter = future
+
+		updated := base.Clone()
+		updated.Status = StatusActive
+		updated.Metadata["access_token"] = "new-token"
+		updated.ModelStates = map[string]*ModelState{
+			"gemini-3-flash": {Status: StatusActive},
+		}
+
+		merged := MergeRefreshedAuth(base, current, updated)
+		if merged == nil {
+			t.Fatal("MergeRefreshedAuth returned nil")
+		}
+		if merged.Status != StatusError {
+			t.Fatalf("merged.Status = %q, want %q", merged.Status, StatusError)
+		}
+		if merged.StatusMessage != ErrorCodeForceCooldown {
+			t.Fatalf("merged.StatusMessage = %q, want %q", merged.StatusMessage, ErrorCodeForceCooldown)
+		}
+		if merged.LastError == nil || merged.LastError.Code != ErrorCodeForceCooldown {
+			t.Fatalf("merged.LastError = %+v, want force_cooldown preserved", merged.LastError)
+		}
+		if tos, _ := merged.Metadata[antigravityTOSViolationMetaKey].(bool); !tos {
+			t.Fatalf("Metadata[%s] = %v, want true preserved", antigravityTOSViolationMetaKey, merged.Metadata[antigravityTOSViolationMetaKey])
+		}
+		if gotForce := effectiveAuthForceUntil(merged); !gotForce.Equal(future) {
+			t.Fatalf("effectiveAuthForceUntil(merged) = %v, want %v preserved after adding first ModelState", gotForce, future)
+		}
+	})
+
+	t.Run("unseeded force cooldown with expired credential_quota preserves deadline after adding first ModelState", func(t *testing.T) {
+		base := &Auth{
+			ID:            "auth-unseeded-force-expired-quota-8711",
+			Provider:      "antigravity",
+			Status:        StatusError,
+			Unavailable:   false,
+			StatusMessage: ErrorCodeForceCooldown,
+			LastError:     &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeForceCooldown, Message: "force cooldown"},
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: expired,
+			},
+			Metadata: map[string]any{
+				"access_token":                 "old-token",
+				antigravityTOSViolationMetaKey: true,
+			},
+		}
+		current := base.Clone()
+		current.NextRetryAfter = future
+
+		updated := &Auth{
+			ID:       base.ID,
+			Provider: base.Provider,
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token": "new-token",
+			},
+			ModelStates: map[string]*ModelState{
+				"gemini-3-flash": {Status: StatusActive},
+			},
+		}
+
+		merged := MergeRefreshedAuth(base, current, updated)
+		if merged == nil {
+			t.Fatal("MergeRefreshedAuth returned nil")
+		}
+		if merged.Status != StatusError || merged.StatusMessage != ErrorCodeForceCooldown {
+			t.Fatalf("merged status=%q statusMessage=%q, want %q / %q", merged.Status, merged.StatusMessage, StatusError, ErrorCodeForceCooldown)
+		}
+		if tos, _ := merged.Metadata[antigravityTOSViolationMetaKey].(bool); !tos {
+			t.Fatalf("Metadata[%s] = %v, want true preserved", antigravityTOSViolationMetaKey, merged.Metadata[antigravityTOSViolationMetaKey])
+		}
+		if gotForce := effectiveAuthForceUntil(merged); !gotForce.Equal(future) {
+			t.Fatalf("effectiveAuthForceUntil(merged) = %v, want %v preserved after adding first ModelState with expired credential_quota", gotForce, future)
+		}
+	})
+
+	t.Run("concurrent re-enable preserves TOS metadata while force cooldown is active", func(t *testing.T) {
+		base := &Auth{
+			ID:            "auth-reenable-active-force-8711",
+			Provider:      "antigravity",
+			Disabled:      true,
+			Status:        StatusDisabled,
+			Unavailable:   true,
+			StatusMessage: ErrorCodeForceCooldown,
+			LastError:     &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeForceCooldown, Message: "force cooldown"},
+			Metadata: map[string]any{
+				"access_token":                  "old-token",
+				"disabled":                      true,
+				antigravityTOSDisabledReasonKey: antigravityTOSDisabledReason,
+				antigravityTOSViolationMetaKey:  true,
+				antigravityTOSAppealURLMetaKey:  "https://example.com/appeal",
+				antigravityTOSAppealTextMetaKey: "Submit Appeal",
+			},
+		}
+		current := base.Clone()
+		current.Disabled = false
+		current.Status = StatusError
+		current.Unavailable = true
+		current.Metadata["disabled"] = false
+		current.forceCooldownSeeded = true
+		current.forceCooldownUntil = future
+
+		updated := &Auth{
+			ID:       base.ID,
+			Provider: base.Provider,
+			Disabled: true,
+			Status:   StatusDisabled,
+			Metadata: map[string]any{
+				"access_token": "new-token",
+			},
+		}
+
+		merged := MergeRefreshedAuth(base, current, updated)
+		if merged == nil {
+			t.Fatal("MergeRefreshedAuth returned nil")
+		}
+		if merged.Disabled {
+			t.Fatal("merged.Disabled = true, want false after concurrent re-enable")
+		}
+		if !merged.Unavailable || merged.Status != StatusError {
+			t.Fatalf("merged unavailable=%v status=%q, want true / %q", merged.Unavailable, merged.Status, StatusError)
+		}
+		if merged.Metadata[antigravityTOSDisabledReasonKey] != antigravityTOSDisabledReason {
+			t.Fatalf("Metadata[%s] = %v, want %q preserved", antigravityTOSDisabledReasonKey, merged.Metadata[antigravityTOSDisabledReasonKey], antigravityTOSDisabledReason)
+		}
+		if tos, _ := merged.Metadata[antigravityTOSViolationMetaKey].(bool); !tos {
+			t.Fatalf("Metadata[%s] = %v, want true preserved", antigravityTOSViolationMetaKey, merged.Metadata[antigravityTOSViolationMetaKey])
+		}
+		if merged.Metadata[antigravityTOSAppealURLMetaKey] != "https://example.com/appeal" {
+			t.Fatalf("Metadata[%s] = %v, want appeal URL preserved", antigravityTOSAppealURLMetaKey, merged.Metadata[antigravityTOSAppealURLMetaKey])
+		}
+		if merged.Metadata[antigravityTOSAppealTextMetaKey] != "Submit Appeal" {
+			t.Fatalf("Metadata[%s] = %v, want appeal text preserved", antigravityTOSAppealTextMetaKey, merged.Metadata[antigravityTOSAppealTextMetaKey])
+		}
+	})
+
+	t.Run("concurrent re-enable clears TOS metadata once force cooldown has expired", func(t *testing.T) {
+		base := &Auth{
+			ID:            "auth-reenable-expired-force-8711",
+			Provider:      "antigravity",
+			Disabled:      true,
+			Status:        StatusDisabled,
+			Unavailable:   true,
+			StatusMessage: ErrorCodeForceCooldown,
+			LastError:     &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeForceCooldown, Message: "force cooldown"},
+			Metadata: map[string]any{
+				"access_token":                  "old-token",
+				"disabled":                      true,
+				antigravityTOSDisabledReasonKey: antigravityTOSDisabledReason,
+				antigravityTOSViolationMetaKey:  true,
+				antigravityTOSAppealURLMetaKey:  "https://example.com/appeal",
+				antigravityTOSAppealTextMetaKey: "Submit Appeal",
+			},
+		}
+		current := base.Clone()
+		current.Disabled = false
+		current.Status = StatusActive
+		current.Unavailable = true
+		current.Metadata["disabled"] = false
+		current.forceCooldownSeeded = true
+		current.forceCooldownUntil = expired
+
+		updated := base.Clone()
+		updated.Metadata["access_token"] = "new-token"
+
+		merged := MergeRefreshedAuth(base, current, updated)
+		if merged == nil {
+			t.Fatal("MergeRefreshedAuth returned nil")
+		}
+		if merged.Disabled || merged.Unavailable || merged.Status != StatusActive {
+			t.Fatalf("merged disabled=%v unavailable=%v status=%q, want false / false / %q", merged.Disabled, merged.Unavailable, merged.Status, StatusActive)
+		}
+		if merged.LastError != nil || merged.StatusMessage != "" {
+			t.Fatalf("merged lastError=%+v statusMessage=%q, want cleared", merged.LastError, merged.StatusMessage)
+		}
+		for _, key := range []string{antigravityTOSDisabledReasonKey, antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+			if _, exists := merged.Metadata[key]; exists {
+				t.Fatalf("Metadata[%s] = %v, want cleared after re-enable with expired cooldown", key, merged.Metadata[key])
+			}
+		}
+	})
+}
+
+func TestMergeRefreshedAuthClonesUpdatedModelState_Issue8711(t *testing.T) {
+	future := time.Now().Add(5 * time.Minute)
+	base := &Auth{
+		ID:          "auth-modelstate-clone-8711",
+		Status:      StatusActive,
+		ModelStates: map[string]*ModelState{},
+	}
+	current := base.Clone()
+	updState := &ModelState{
+		Status:         StatusError,
+		Unavailable:    true,
+		StatusMessage:  "rate limited",
+		NextRetryAfter: future,
+		LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Code: "rate_limit", Message: "429"},
+		Quota: QuotaState{
+			Exceeded:      true,
+			Reason:        "quota",
+			NextRecoverAt: future,
+		},
+	}
+	updated := base.Clone()
+	updated.ModelStates = map[string]*ModelState{
+		"gemini-3-flash": updState,
+		"nil-model":      nil,
+	}
+
+	merged := MergeRefreshedAuth(base, current, updated)
+	if merged == nil {
+		t.Fatal("MergeRefreshedAuth returned nil")
+	}
+	mergedState := merged.ModelStates["gemini-3-flash"]
+	if mergedState == nil {
+		t.Fatal("expected merged.ModelStates[gemini-3-flash] to be populated")
+	}
+	if mergedState == updState {
+		t.Fatal("merged.ModelStates[gemini-3-flash] aliases caller-owned updState pointer")
+	}
+
+	// Mutating caller-owned updated state must not affect merged state.
+	updState.Unavailable = false
+	updState.Status = StatusActive
+	updState.StatusMessage = "mutated"
+	updState.LastError.Message = "mutated-error"
+
+	if !mergedState.Unavailable || mergedState.Status != StatusError || mergedState.StatusMessage != "rate limited" {
+		t.Fatalf("mergedState mutated through aliased pointer: %+v", mergedState)
+	}
+	if mergedState.LastError == nil || mergedState.LastError.Message != "429" {
+		t.Fatalf("mergedState.LastError mutated through aliased pointer: %+v", mergedState.LastError)
 	}
 }

@@ -67,8 +67,8 @@ func TestAntigravityModelSelectionAppliesDeprecatedReroute(t *testing.T) {
 			}
 
 			sel := cliproxyauth.SelectAntigravityModel(t.Context(), auth, "gemini-3.8-flash", "", nil)
-			if sel.ID != "gemini-4-hydrogen-high" || sel.Enum != "MODEL_PLACEHOLDER_M650" {
-				t.Fatalf("SelectAntigravityModel(gemini-3.8-flash) = %+v, want ID=gemini-4-hydrogen-high Enum=MODEL_PLACEHOLDER_M650", sel)
+			if sel.ID != "gemini-4-hydrogen-high" || sel.Enum != "MODEL_PLACEHOLDER_M650" || !sel.WebSearch {
+				t.Fatalf("SelectAntigravityModel(gemini-3.8-flash) = %+v, want ID=gemini-4-hydrogen-high Enum=MODEL_PLACEHOLDER_M650 WebSearch=true", sel)
 			}
 
 			// Cycle must not reroute.
@@ -101,6 +101,52 @@ func TestAntigravityModelSelectionAppliesDeprecatedReroute(t *testing.T) {
 			if gotEnum := ojson.GetBytesNoCopy(capturedBody, "request.labels.model_enum").String(); gotEnum != "MODEL_PLACEHOLDER_M650" {
 				t.Fatalf("upstream model_enum = %q, want MODEL_PLACEHOLDER_M650 (body=%s)", gotEnum, capturedBody)
 			}
+
+			// Search-only requests without effort must retain web_search after deprecated reroute.
+			for _, searchCase := range []struct {
+				name    string
+				format  sdktranslator.Format
+				payload string
+			}{
+				{
+					name:    "claude_search_only",
+					format:  sdktranslator.FormatClaude,
+					payload: `{"model":"gemini-3.8-flash","stream":true,"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"search web"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":4}]}`,
+				},
+				{
+					name:    "openai_search_only",
+					format:  sdktranslator.FormatOpenAI,
+					payload: `{"model":"gemini-3.8-flash","stream":true,"messages":[{"role":"user","content":"search web"}],"tools":[{"google_search":{}}]}`,
+				},
+			} {
+				capturedBody = nil
+				searchRes, errSearch := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+					Model:   "gemini-3.8-flash",
+					Payload: []byte(searchCase.payload),
+				}, cliproxyexecutor.Options{
+					SourceFormat:    searchCase.format,
+					ResponseFormat:  searchCase.format,
+					OriginalRequest: []byte(searchCase.payload),
+					Stream:          true,
+				})
+				if errSearch != nil {
+					t.Fatalf("%s ExecuteStream() error = %v", searchCase.name, errSearch)
+				}
+				for chunk := range searchRes.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("%s stream chunk err: %v", searchCase.name, chunk.Err)
+					}
+				}
+				if gotModel := ojson.GetBytesNoCopy(capturedBody, "model").String(); gotModel != "gemini-4-hydrogen-high" {
+					t.Fatalf("%s upstream model = %q, want gemini-4-hydrogen-high (body=%s)", searchCase.name, gotModel, capturedBody)
+				}
+				if gotType := ojson.GetBytesNoCopy(capturedBody, "requestType").String(); gotType != "web_search" {
+					t.Fatalf("%s requestType = %q, want web_search (body=%s)", searchCase.name, gotType, capturedBody)
+				}
+				if !ojson.GetBytesNoCopy(capturedBody, "request.tools.0.googleSearch").Exists() {
+					t.Fatalf("%s missing googleSearch tool after deprecated reroute (body=%s)", searchCase.name, capturedBody)
+				}
+			}
 		})
 	}
 
@@ -127,8 +173,8 @@ func TestAntigravityModelSelectionAppliesDeprecatedReroute(t *testing.T) {
 		)
 
 		sel := cliproxyauth.SelectAntigravityModel(t.Context(), auth, "claude-4.6", "", nil)
-		if sel.ID != "gemini-4-carbon-high" || sel.Enum != "MODEL_PLACEHOLDER_M660" {
-			t.Fatalf("persisted SelectAntigravityModel(claude-4.6) = %+v, want ID=gemini-4-carbon-high Enum=MODEL_PLACEHOLDER_M660", sel)
+		if sel.ID != "gemini-4-carbon-high" || sel.Enum != "MODEL_PLACEHOLDER_M660" || !sel.WebSearch {
+			t.Fatalf("persisted SelectAntigravityModel(claude-4.6) = %+v, want ID=gemini-4-carbon-high Enum=MODEL_PLACEHOLDER_M660 WebSearch=true", sel)
 		}
 	})
 }

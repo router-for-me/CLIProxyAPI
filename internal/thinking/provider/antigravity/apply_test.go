@@ -551,3 +551,124 @@ func TestApplierMergesGenerationConfigAliasWithoutLosingFields(t *testing.T) {
 		t.Fatalf("duplicate generation config or field alias remained: %s", out)
 	}
 }
+
+func TestApplierMergesGenerationConfigAliasWhenCanonicalNonObject(t *testing.T) {
+	applier := thinking.GetProviderApplier("antigravity")
+	if applier == nil {
+		t.Fatal("antigravity provider applier is not registered")
+	}
+
+	tests := []struct {
+		name      string
+		body      string
+		modelInfo *registry.ModelInfo
+		config    thinking.ThinkingConfig
+		want      map[string]string
+		wantNoTC  bool
+	}{
+		{
+			name:      "null_canonical_generationConfig",
+			body:      `{"request":{"generationConfig":null,"generation_config":{"temperature":0.2,"maxOutputTokens":1000,"responseSchema":{"type":"OBJECT"},"thinking_config":{"include_thoughts":true}}}}`,
+			modelInfo: gemini4NeonAntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh},
+			want: map[string]string{
+				"temperature":                    "0.2",
+				"maxOutputTokens":                "1000",
+				"responseSchema.type":            "OBJECT",
+				"thinkingConfig.thinkingLevel":   "HIGH",
+				"thinkingConfig.includeThoughts": "true",
+			},
+		},
+		{
+			name:      "null_canonical_with_leading_numeric_key",
+			body:      `{"request":{"generationConfig":null,"generation_config":{"0":"x","temperature":0.2,"maxOutputTokens":1000,"responseSchema":{"type":"OBJECT"}}}}`,
+			modelInfo: gemini4NeonAntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh},
+			want: map[string]string{
+				"0":                            "x",
+				"temperature":                  "0.2",
+				"maxOutputTokens":              "1000",
+				"responseSchema.type":          "OBJECT",
+				"thinkingConfig.thinkingLevel": "HIGH",
+			},
+		},
+		{
+			name:      "missing_canonical_with_leading_numeric_key",
+			body:      `{"request":{"generation_config":{"0":"x","temperature":0.2,"maxOutputTokens":1000,"responseSchema":{"type":"OBJECT"}}}}`,
+			modelInfo: gemini4NeonAntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh},
+			want: map[string]string{
+				"0":                            "x",
+				"temperature":                  "0.2",
+				"maxOutputTokens":              "1000",
+				"responseSchema.type":          "OBJECT",
+				"thinkingConfig.thinkingLevel": "HIGH",
+			},
+		},
+		{
+			name:      "array_canonical_generationConfig",
+			body:      `{"request":{"generationConfig":[],"generation_config":{"temperature":0.2,"maxOutputTokens":1000,"responseSchema":{"type":"OBJECT"},"thinking_config":{"include_thoughts":true}}}}`,
+			modelInfo: gemini4NeonAntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh},
+			want: map[string]string{
+				"temperature":                    "0.2",
+				"maxOutputTokens":                "1000",
+				"responseSchema.type":            "OBJECT",
+				"thinkingConfig.thinkingLevel":   "HIGH",
+				"thinkingConfig.includeThoughts": "true",
+			},
+		},
+		{
+			name:      "scalar_canonical_generationConfig",
+			body:      `{"request":{"generationConfig":"invalid","generation_config":{"temperature":0.2,"maxOutputTokens":1000,"responseSchema":{"type":"OBJECT"},"thinking_config":{"include_thoughts":true}}}}`,
+			modelInfo: gemini4NeonAntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh},
+			want: map[string]string{
+				"temperature":                    "0.2",
+				"maxOutputTokens":                "1000",
+				"responseSchema.type":            "OBJECT",
+				"thinkingConfig.thinkingLevel":   "HIGH",
+				"thinkingConfig.includeThoughts": "true",
+			},
+		},
+		{
+			name:      "array_canonical_without_alias",
+			body:      `{"request":{"generationConfig":[]}}`,
+			modelInfo: gemini4NeonAntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: thinking.LevelHigh},
+			want: map[string]string{
+				"thinkingConfig.thinkingLevel": "HIGH",
+			},
+		},
+		{
+			name:      "null_canonical_with_stripped_thinking_only_alias",
+			body:      `{"request":{"generationConfig":null,"generation_config":{"thinking_config":{"include_thoughts":true,"thinking_budget":512}}}}`,
+			modelInfo: claudeSonnet46AntigravityModel(),
+			config:    thinking.ThinkingConfig{Mode: thinking.ModeBudget, Budget: 512},
+			wantNoTC:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errApply := applier.Apply([]byte(tc.body), tc.config, tc.modelInfo)
+			if errApply != nil {
+				t.Fatalf("Apply() error = %v", errApply)
+			}
+			if gc := ojson.GetBytes(out, "request.generationConfig"); !gc.IsObject() {
+				t.Fatalf("expected request.generationConfig to be an object, got %s; body=%s", gc.Raw, out)
+			}
+			if ojson.GetBytes(out, "request.generation_config").Exists() {
+				t.Fatalf("expected request.generation_config to be deleted; body=%s", out)
+			}
+			if tc.wantNoTC && ojson.GetBytes(out, "request.generationConfig.thinkingConfig").Exists() {
+				t.Fatalf("expected thinkingConfig to be stripped; body=%s", out)
+			}
+			for path, want := range tc.want {
+				if got := ojson.GetBytes(out, "request.generationConfig."+path).String(); got != want {
+					t.Errorf("%s = %q, want %q; body=%s", path, got, want, out)
+				}
+			}
+		})
+	}
+}

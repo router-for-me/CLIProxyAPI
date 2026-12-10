@@ -28,6 +28,9 @@ func convertCopilotGeminiRequestToResponses(model string, body []byte, stream bo
 	_ = doc.Delete("store")
 	_ = doc.Delete("include")
 	_ = doc.Delete("parallel_tool_calls")
+	if doc.Get("service_tier").String() == "ultrafast" {
+		_ = doc.Delete("service_tier")
+	}
 	if doc.Get("reasoning.effort").String() == "medium" && !copilotGeminiHasExplicitEffort(body) {
 		_ = doc.Delete("reasoning")
 	}

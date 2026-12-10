@@ -934,3 +934,102 @@ func TestRefreshAndExchangeProfileReplacesBothPlanFieldsAuthoritatively(t *testi
 		t.Fatalf("ExchangeCodeForTokens() plan = %q/%q, want claude_pro/empty", bundle.TokenData.OrganizationType, bundle.TokenData.RateLimitTier)
 	}
 }
+
+func TestRefreshTokens_AccountOnHoldExposesStatusAndCode(t *testing.T) {
+	resetClaudeRefreshState()
+	defer resetClaudeRefreshState()
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "account_on_hold_with_restricted_uri",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error": "invalid_grant", "error_description": "account_on_hold", "error_uri": "https://claude.ai/restricted?ref=TS-12345"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "account_on_hold",
+		},
+		{
+			name:       "restricted_uri_without_account_on_hold_description",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error": "invalid_grant", "error_description": "restricted", "error_uri": "https://claude.ai/restricted"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "account_on_hold",
+		},
+		{
+			name:       "generic_invalid_grant_not_account_on_hold",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error": "invalid_grant", "error_description": "Bad Request"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "",
+		},
+		{
+			name:       "unstructured_plaintext_negation_not_account_on_hold",
+			statusCode: http.StatusBadRequest,
+			body:       "invalid_grant: token expired; not account_on_hold",
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "",
+		},
+		{
+			name:       "server_500_not_account_on_hold",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"error": "invalid_grant", "error_description": "account_on_hold"}`,
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "",
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			auth := &ClaudeAuth{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						attempts.Add(1)
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					}),
+				},
+			}
+
+			maxRetries := 3
+			if tc.statusCode >= http.StatusInternalServerError {
+				maxRetries = 1
+			}
+			_, errRefresh := auth.RefreshTokensWithRetry(context.Background(), "rt-on-hold-"+string(rune('a'+i)), maxRetries)
+			if errRefresh == nil {
+				t.Fatal("RefreshTokensWithRetry() error = nil, want non-nil")
+			}
+			if tc.statusCode == http.StatusBadRequest && attempts.Load() != 1 {
+				t.Fatalf("HTTP 400 refresh attempts = %d, want 1", attempts.Load())
+			}
+
+			var sc interface{ StatusCode() int }
+			if !errors.As(errRefresh, &sc) || sc.StatusCode() != tc.wantStatus {
+				t.Fatalf("StatusCode() = %v (present=%v), want %d", func() int {
+					if sc == nil {
+						return 0
+					}
+					return sc.StatusCode()
+				}(), sc != nil, tc.wantStatus)
+			}
+
+			var ec interface{ ErrorCode() string }
+			gotCode := ""
+			if errors.As(errRefresh, &ec) && ec != nil {
+				gotCode = ec.ErrorCode()
+			}
+			if gotCode != tc.wantCode {
+				t.Fatalf("ErrorCode() = %q, want %q", gotCode, tc.wantCode)
+			}
+		})
+	}
+}

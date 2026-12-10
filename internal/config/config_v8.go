@@ -110,7 +110,7 @@ func buildV8Paths() []configPath {
 		{"antigravity-signature-cache-enabled", "oauth.providers.antigravity.signature-cache-enabled"},
 		{"antigravity-signature-bypass-strict", "oauth.providers.antigravity.signature-bypass-strict"},
 		{"quota-exceeded.antigravity-credits", "oauth.providers.antigravity.antigravity-credits"},
-		{"xai", "upstream.xai"}, {"devin", "oauth.providers.devin"},
+		{"xai", "upstream.xai"}, {"devin", "oauth.providers.devin"}, {"google-ultra", "oauth.providers.google-ultra"},
 		{"disable-image-generation", "multimedia.disable-image-generation"}, {"gpt-image-2-base-model", "multimedia.gpt-image-2-base-model"},
 		{"video-result-auth-cache-ttl", "multimedia.video-result-auth-cache-ttl"},
 		{"debug", "observability.logs.debug"}, {"logging-to-file", "observability.logs.logging-to-file"},
@@ -404,7 +404,10 @@ func isAllowedV8GroupField(provider, field string) bool {
 	if sharedKeyFields[field] {
 		return true
 	}
-	return (provider == "gemini" || provider == "interactions") && field == "allow-vertex-signatures"
+	if (provider == "gemini" || provider == "interactions") && field == "allow-vertex-signatures" {
+		return true
+	}
+	return provider == "codex" && field == "disable-image-generation"
 }
 
 func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
@@ -424,12 +427,18 @@ func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 			return nil, err
 		}
 		if provider == "openai-compatibility" {
+			if yamlPath(group, "disable-image-generation") != nil {
+				return nil, fmt.Errorf("api-keys.%s: unsupported group field disable-image-generation", provider)
+			}
 			item := deepCopyNode(group)
 			deleteYAMLPath(item, "keys")
 			deleteYAMLPath(item, "auth_index")
 			deleteYAMLPath(item, "auth-index")
 			cleanKeys := deepCopyNode(keys)
 			for _, k := range cleanKeys.Content {
+				if yamlPath(k, "disable-image-generation") != nil {
+					return nil, fmt.Errorf("api-keys.%s: unsupported key field disable-image-generation", provider)
+				}
 				deleteYAMLPath(k, "auth_index")
 				deleteYAMLPath(k, "auth-index")
 			}
@@ -461,6 +470,9 @@ func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 				field := key.Content[i].Value
 				if field == "auth_index" || field == "auth-index" {
 					continue
+				}
+				if field == "disable-image-generation" && provider != "codex" {
+					return nil, fmt.Errorf("api-keys.%s: unsupported key field %s", provider, field)
 				}
 				if key.Content[i+1].Tag == "!!null" {
 					continue

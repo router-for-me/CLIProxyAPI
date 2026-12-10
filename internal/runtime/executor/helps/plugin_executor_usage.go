@@ -2,11 +2,16 @@ package helps
 
 import (
 	"bytes"
+	"context"
+	"math"
 	"strings"
+	"sync"
+	"unicode"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // ParsePluginExecutorResponseUsage extracts token usage from a non-streaming plugin executor response.
@@ -103,16 +108,126 @@ func ObservePluginExecutorStreamTTFT(protocol string, reporter *UsageReporter, p
 		return
 	}
 	reporter.RecordFirstPacket()
+	if reporter.IsTTFTSet() && reporter.responseModelFinal.Load() {
+		return
+	}
+
+	var observeFn func(*UsageReporter, []byte)
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "claude":
-		ObserveClaudeTokenEvent(reporter, payload)
+		observeFn = ObserveClaudeTokenEvent
 	case "gemini", "antigravity", "interactions", "interactions-response":
-		ObserveGeminiTokenEvent(reporter, payload)
+		observeFn = ObserveGeminiTokenEvent
 	case "codex", "openai-response":
-		ObserveResponsesTokenEvent(reporter, payload)
+		observeFn = ObserveResponsesTokenEvent
 	default:
-		ObserveChatTokenEvent(reporter, payload)
+		observeFn = ObserveChatTokenEvent
 	}
+
+	observePluginExecutorStreamEvents(payload, func(eventPayload []byte) bool {
+		observeFn(reporter, eventPayload)
+		return reporter.IsTTFTSet() && reporter.responseModelFinal.Load()
+	})
+}
+
+func observePluginExecutorStreamEvents(payload []byte, observe func(eventPayload []byte) bool) {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return
+	}
+	if bytes.IndexAny(trimmed, "\r\n") < 0 {
+		if bytes.HasPrefix(trimmed, []byte("data:")) || trimmed[0] == '{' || bytes.Equal(trimmed, []byte("[DONE]")) {
+			observe(trimmed)
+		}
+		return
+	}
+	if trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && ojson.ValidBytes(trimmed) {
+		observe(trimmed)
+		return
+	}
+
+	var eventData []byte
+	flushEventData := func() bool {
+		if len(eventData) == 0 {
+			return false
+		}
+		stop := observe(eventData)
+		eventData = eventData[:0]
+		return stop
+	}
+
+	remaining := payload
+	for len(remaining) > 0 {
+		var rawLine []byte
+		rawLine, remaining = nextStreamLine(remaining)
+
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			if flushEventData() {
+				return
+			}
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("data:")) {
+			dataVal := bytes.TrimSpace(line[len("data:"):])
+			if len(dataVal) == 0 {
+				continue
+			}
+			if bytes.Equal(dataVal, []byte("[DONE]")) {
+				if flushEventData() {
+					return
+				}
+				if observe(dataVal) {
+					return
+				}
+				continue
+			}
+			if len(eventData) == 0 && ojson.ValidBytes(dataVal) {
+				if observe(dataVal) {
+					return
+				}
+				continue
+			}
+			if len(eventData) > 0 {
+				eventData = append(eventData, '\n')
+			}
+			eventData = append(eventData, dataVal...)
+			continue
+		}
+		if line[0] == '{' || bytes.Equal(line, []byte("[DONE]")) {
+			if flushEventData() {
+				return
+			}
+			if observe(line) {
+				return
+			}
+			continue
+		}
+
+		// Ignore non-data SSE fields (standard fields like event/id/retry,
+		// extension fields like x-trace: 1, or colonless field names) without
+		// truncating an in-progress multiline data event.
+		if len(eventData) > 0 && ojson.ValidBytes(eventData) && flushEventData() {
+			return
+		}
+	}
+
+	flushEventData()
+}
+
+func nextStreamLine(remaining []byte) (line, rest []byte) {
+	idx := bytes.IndexAny(remaining, "\r\n")
+	if idx < 0 {
+		return remaining, nil
+	}
+	line = remaining[:idx]
+	if remaining[idx] == '\r' && idx+1 < len(remaining) && remaining[idx+1] == '\n' {
+		return line, remaining[idx+2:]
+	}
+	return line, remaining[idx+1:]
 }
 
 func parseClaudePayloadUsage(payload []byte) usage.Detail {
@@ -320,6 +435,7 @@ func mergeStreamStructuredFields(merged *usage.Detail, existing, update usage.De
 		merged.MediaCounts = existing.MediaCounts.Clone()
 	}
 	merged.CostDetails = mergeCostDetails(existing.CostDetails, update.CostDetails)
+	merged.Measurements = usage.MeasurementsPtr(MergeUsageMeasurements(existing.MeasurementSlice(), update.MeasurementSlice()))
 	cacheDetails := resolveMergedCacheDetails(existing, update, *merged)
 	applyCacheDetailsToUsageDetail(merged, cacheDetails)
 }
@@ -520,4 +636,316 @@ func ExtractStreamJSONPayload(line []byte) []byte {
 		return nil
 	}
 	return trimmed
+}
+
+const (
+	maxPluginUsageMeasurements       = 32
+	maxPluginUsageMeasurementNameLen = 128
+	maxPluginUsageMeasurementUnitLen = 64
+)
+
+type pluginUsageMeasurementCollectorKey struct{}
+
+// PluginUsageMeasurementCollector gathers optional plugin-reported upstream
+// measurements across a single direct/routed plugin execution lifecycle.
+type PluginUsageMeasurementCollector struct {
+	mu           sync.Mutex
+	closed       bool
+	measurements []usage.Measurement
+}
+
+// WithPluginUsageMeasurementCollector attaches a fresh measurement collector
+// for the current execution scope, isolating nested executions from outer ones.
+func WithPluginUsageMeasurementCollector(ctx context.Context) (context.Context, *PluginUsageMeasurementCollector) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	collector := &PluginUsageMeasurementCollector{}
+	return context.WithValue(ctx, pluginUsageMeasurementCollectorKey{}, collector), collector
+}
+
+// PluginUsageMeasurementCollectorFromContext returns the active execution
+// measurement collector attached to ctx, or nil when absent.
+func PluginUsageMeasurementCollectorFromContext(ctx context.Context) *PluginUsageMeasurementCollector {
+	if ctx == nil {
+		return nil
+	}
+	collector, ok := ctx.Value(pluginUsageMeasurementCollectorKey{}).(*PluginUsageMeasurementCollector)
+	if !ok {
+		return nil
+	}
+	return collector
+}
+
+// ObservePluginUsageMeasurements records normalized plugin measurements into
+// the active execution collector attached to ctx, if any.
+func ObservePluginUsageMeasurements(ctx context.Context, pluginID string, items []pluginapi.UsageMeasurement) {
+	if len(items) == 0 {
+		return
+	}
+	collector := PluginUsageMeasurementCollectorFromContext(ctx)
+	if collector == nil {
+		return
+	}
+	collector.Observe(pluginID, items)
+}
+
+// ObservePluginUsageMeasurementDefaults records baseline plugin measurements
+// into the active execution collector attached to ctx without overwriting
+// measurements already recorded for the same names.
+func ObservePluginUsageMeasurementDefaults(ctx context.Context, pluginID string, items []pluginapi.UsageMeasurement) {
+	if len(items) == 0 {
+		return
+	}
+	collector := PluginUsageMeasurementCollectorFromContext(ctx)
+	if collector == nil {
+		return
+	}
+	collector.ObserveDefaults(pluginID, items)
+}
+
+// Observe normalizes and merges plugin-reported measurements into the collector.
+// It returns false if the collector has already been finalized for usage publication.
+func (c *PluginUsageMeasurementCollector) Observe(pluginID string, items []pluginapi.UsageMeasurement) bool {
+	if c == nil || len(items) == 0 {
+		return true
+	}
+	normalized := NormalizePluginUsageMeasurements(pluginID, items)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if len(normalized) == 0 {
+		return true
+	}
+	c.measurements = MergeUsageMeasurements(c.measurements, normalized)
+	return true
+}
+
+// ObserveDefaults normalizes and applies baseline measurements without
+// overwriting or evicting measurements already recorded in the collector
+// (for example when async stream callbacks finished before ExecuteStream returned).
+func (c *PluginUsageMeasurementCollector) ObserveDefaults(pluginID string, items []pluginapi.UsageMeasurement) {
+	if c == nil || len(items) == 0 {
+		return
+	}
+	normalized := NormalizePluginUsageMeasurements(pluginID, items)
+	if len(normalized) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	existingNames := make(map[string]struct{}, len(c.measurements))
+	for _, item := range c.measurements {
+		existingNames[item.Name] = struct{}{}
+	}
+	for _, item := range normalized {
+		if _, exists := existingNames[item.Name]; exists {
+			continue
+		}
+		if len(c.measurements) >= maxPluginUsageMeasurements {
+			break
+		}
+		c.measurements = append(c.measurements, item.Clone())
+		existingNames[item.Name] = struct{}{}
+	}
+}
+
+// Snapshot returns a deep copy of all collected measurements.
+func (c *PluginUsageMeasurementCollector) Snapshot() []usage.Measurement {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return usage.CloneMeasurements(c.measurements)
+}
+
+// Finalize atomically snapshots collected measurements and closes the collector
+// so subsequent callbacks carrying measurements are rejected rather than silently
+// dropped after the execution's usage record has been published.
+func (c *PluginUsageMeasurementCollector) Finalize() []usage.Measurement {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	return usage.CloneMeasurements(c.measurements)
+}
+
+// NormalizePluginUsageMeasurements validates, canonically namespaces as
+// "<pluginID>:<metric>", and deduplicates plugin-reported measurements.
+// Invalid plugin IDs never fall back to unprefixed names; missing (nil) or
+// non-finite values and malformed names/units are dropped; explicit zero values
+// are preserved.
+func NormalizePluginUsageMeasurements(pluginID string, items []pluginapi.UsageMeasurement) []usage.Measurement {
+	if len(items) == 0 {
+		return nil
+	}
+	prefix := strings.TrimSpace(pluginID)
+	if !validMeasurementPluginID(prefix) {
+		return nil
+	}
+	out := make([]usage.Measurement, 0, min(len(items), maxPluginUsageMeasurements))
+	indexByName := make(map[string]int, min(len(items), maxPluginUsageMeasurements))
+	prefixColon := prefix + ":"
+	for _, item := range items {
+		if item.Value == nil {
+			continue
+		}
+		val := *item.Value
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			continue
+		}
+		if val == 0 {
+			val = 0
+		}
+		metric := strings.TrimSpace(item.Name)
+		if strings.HasPrefix(metric, prefixColon) {
+			metric = metric[len(prefixColon):]
+		}
+		if !validMeasurementMetricName(metric) {
+			continue
+		}
+		name := prefixColon + metric
+		unit := strings.TrimSpace(item.Unit)
+		if len(unit) > maxPluginUsageMeasurementUnitLen || hasControlChars(unit) {
+			continue
+		}
+		normalized := usage.Measurement{
+			Name:  name,
+			Value: usage.Float64Ptr(val),
+			Unit:  unit,
+		}
+		if idx, exists := indexByName[name]; exists {
+			out[idx] = normalized
+			continue
+		}
+		if len(out) >= maxPluginUsageMeasurements {
+			continue
+		}
+		indexByName[name] = len(out)
+		out = append(out, normalized)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// MergeUsageMeasurements merges existing and updated measurement slices by name
+// (last-write-wins, preserving insertion order) and returns independent copies.
+func MergeUsageMeasurements(existing, update []usage.Measurement) []usage.Measurement {
+	if len(existing) == 0 && len(update) == 0 {
+		return nil
+	}
+	out := make([]usage.Measurement, 0, min(len(existing)+len(update), maxPluginUsageMeasurements))
+	indexByName := make(map[string]int, min(len(existing)+len(update), maxPluginUsageMeasurements))
+	appendValid := func(items []usage.Measurement) {
+		for _, item := range items {
+			if item.Value == nil {
+				continue
+			}
+			val := *item.Value
+			if math.IsNaN(val) || math.IsInf(val, 0) {
+				continue
+			}
+			if val == 0 {
+				val = 0
+			}
+			name := strings.TrimSpace(item.Name)
+			if !validCanonicalMeasurementName(name) {
+				continue
+			}
+			unit := strings.TrimSpace(item.Unit)
+			if len(unit) > maxPluginUsageMeasurementUnitLen || hasControlChars(unit) {
+				continue
+			}
+			entry := usage.Measurement{
+				Name:  name,
+				Value: usage.Float64Ptr(val),
+				Unit:  unit,
+			}
+			if idx, exists := indexByName[name]; exists {
+				out[idx] = entry
+				continue
+			}
+			if len(out) >= maxPluginUsageMeasurements {
+				continue
+			}
+			indexByName[name] = len(out)
+			out = append(out, entry)
+		}
+	}
+	appendValid(existing)
+	appendValid(update)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// validMeasurementPluginID matches pluginhost's plugin ID charset
+// (^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$), which strictly excludes ':'.
+func validMeasurementPluginID(id string) bool {
+	if len(id) == 0 || len(id) > maxPluginUsageMeasurementNameLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validMeasurementMetricName(name string) bool {
+	if len(name) == 0 || len(name) > maxPluginUsageMeasurementNameLen {
+		return false
+	}
+	prevDot := true
+	for _, r := range name {
+		if r == ':' || unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return false
+		}
+		if r == '.' {
+			if prevDot {
+				return false
+			}
+			prevDot = true
+			continue
+		}
+		prevDot = false
+	}
+	return !prevDot
+}
+
+func validCanonicalMeasurementName(name string) bool {
+	pluginID, metric, ok := strings.Cut(name, ":")
+	if !ok {
+		return false
+	}
+	return validMeasurementPluginID(pluginID) && validMeasurementMetricName(metric)
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }

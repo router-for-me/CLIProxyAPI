@@ -209,6 +209,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		ToolUsageDetails:      usageDetail.ToolUsageDetails.Clone(),
 		Iterations:            usageDetail.IterationSlice(),
 		CostDetails:           usageDetail.CostDetails.Clone(),
+		Measurements:          usageDetail.MeasurementSlice(),
 	})
 	if err != nil {
 		return
@@ -258,6 +259,7 @@ type queuedUsageDetail struct {
 	ToolUsageDetails      *coreusage.ToolUsageDetails `json:"tool_usage_details,omitempty"`
 	Iterations            []coreusage.IterationUsage  `json:"iterations,omitempty"`
 	CostDetails           *coreusage.CostDetails      `json:"cost_details,omitempty"`
+	Measurements          []coreusage.Measurement     `json:"measurements,omitempty"`
 }
 
 type requestDetail struct {

@@ -2789,6 +2789,7 @@ func TestAntigravityAICodeUserTierPreservationScopedByResolvedProdVsPreprodEndpo
 		_, _ = fmt.Fprint(w, `{
 			"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-prod-r1"]}},
 			"experimentConfig": {"experimentFlags": [
+				{"name": "use-aicode-jetski-endpoint", "boolValue": true},
 				{"name": "use-aicode-preprod-endpoint", "boolValue": false},
 				{"name": "use-aicode-fetch-licenses", "boolValue": true}
 			]},
@@ -4891,12 +4892,13 @@ func TestAntigravityStaleClearAbortsWhenAuthSwitchedBackToProxyA(t *testing.T) {
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatal(errShutdown)
 	}
+	kvPath := filepath.Join(t.TempDir(), "switchback-race.db")
 	t.Cleanup(func() {
 		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 			t.Error(errShutdown)
 		}
 	})
-	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "switchback-race.db")); errConfigure != nil {
+	if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 		t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 	}
 
@@ -5009,12 +5011,13 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatal(errShutdown)
 	}
+	kvPath := filepath.Join(t.TempDir(), "disable-fence-reenable.db")
 	t.Cleanup(func() {
 		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 			t.Error(errShutdown)
 		}
 	})
-	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "disable-fence-reenable.db")); errConfigure != nil {
+	if errConfigure := kvstore.ConfigureLocal(true, kvPath); errConfigure != nil {
 		t.Fatalf("ConfigureLocal() error = %v", errConfigure)
 	}
 
@@ -9045,4 +9048,391 @@ func TestAntigravityAICodeAuthErrorDoesNotTerminallySuppressBroadBearer(t *testi
 	if !isAntigravityTokenTerminallySuppressed(registered401) {
 		t.Fatal("Phase 3 control: genuine v1internal 401 with rejected refresh grant was NOT terminally suppressed")
 	}
+}
+
+func TestAntigravityAICodeFetchLicenses401RefreshRetry(t *testing.T) {
+	const validConfigWithLicensesJSON = `{
+		"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-lic-401"]}},
+		"experimentConfig": {"experimentFlags": [
+			{"name": "use-aicode-fetch-licenses", "boolValue": true},
+			{"name": "use-jetski-endpoint", "boolValue": true}
+		]},
+		"availableExperiences": [{"name": "exp-lic-401", "model": {"modelId": "gemini-3-flash"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M18"}}]
+	}`
+	const validLicensesJSON = `{"licenses":[{"userTier":"g1-pro-tier","tierDisplayName":"Google AI Pro"}]}`
+
+	t.Run("fetchLicenses_401_refreshes_token_and_retries_once_without_wiping_catalog", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var (
+			tokenHits   atomic.Int32
+			configHits  atomic.Int32
+			licenseHits atomic.Int32
+			mu          sync.Mutex
+			licenseAuth []string
+		)
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"fresh-fetchlic-ok-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case sdkauth.AntigravityAICodeFetchConfigPath:
+				configHits.Add(1)
+				_, _ = fmt.Fprint(w, validConfigWithLicensesJSON)
+			case sdkauth.AntigravityAICodeFetchLicensesPath:
+				call := licenseHits.Add(1)
+				mu.Lock()
+				licenseAuth = append(licenseAuth, r.Header.Get("Authorization"))
+				mu.Unlock()
+				if call == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+					return
+				}
+				_, _ = fmt.Fprint(w, validLicensesJSON)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchlic-401-ok", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchlic-401-ok"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-fetchlic-ok-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		cfgResp, licResp, _, outcome, licOutcome := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeSuccess || licOutcome != antigravityAICodeLicenseSuccess || cfgResp == nil || licResp == nil {
+			t.Fatalf("fetchLicenses 401 retry outcome = (probe=%v, lic=%v, cfg=%v, licResp=%v), want Success/Success with non-nil responses", outcome, licOutcome, cfgResp != nil, licResp != nil)
+		}
+		if licResp.PrimaryUserTier() != "g1-pro-tier" {
+			t.Fatalf("PrimaryUserTier() = %q, want g1-pro-tier", licResp.PrimaryUserTier())
+		}
+		if configHits.Load() != 1 || licenseHits.Load() != 2 || tokenHits.Load() != 1 {
+			t.Fatalf("hits config=%d licenses=%d token=%d, want 1/2/1", configHits.Load(), licenseHits.Load(), tokenHits.Load())
+		}
+		mu.Lock()
+		gotHeaders := append([]string(nil), licenseAuth...)
+		mu.Unlock()
+		if len(gotHeaders) != 2 || gotHeaders[0] != "Bearer stale-fetchlic-ok-0" || gotHeaders[1] != "Bearer fresh-fetchlic-ok-1" {
+			t.Fatalf("licenseAuth = %v, want [Bearer stale-fetchlic-ok-0 Bearer fresh-fetchlic-ok-1]", gotHeaders)
+		}
+
+		// Re-seed stale token and verify probeAntigravityModelCapabilityHints preserves catalog (no strictAICodeDenial).
+		licenseHits.Store(0)
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-fetchlic-ok-2",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		probeRes := svc.probeAntigravityModelCapabilityHints(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha,
+			nil, "direct", "broad-tok", misc.AntigravityUserAgent(), "ck-fetchlic-401", "rf-1", "srf-1",
+		)
+		if probeRes.status != antigravityProbeStatusSuccess || probeRes.hints.strictAICodeDenial {
+			t.Fatalf("probeAntigravityModelCapabilityHints = (status=%v, strictAICodeDenial=%v), want Success without denial", probeRes.status, probeRes.hints.strictAICodeDenial)
+		}
+		if probeRes.hints.aicodeUserTier != "g1-pro-tier" {
+			t.Fatalf("probeRes.hints.aicodeUserTier = %q, want g1-pro-tier", probeRes.hints.aicodeUserTier)
+		}
+	})
+
+	t.Run("fetchLicenses_double_401_bounds_retry_evicts_token_and_returns_auth_error", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var (
+			tokenHits   atomic.Int32
+			configHits  atomic.Int32
+			licenseHits atomic.Int32
+			mu          sync.Mutex
+			licenseAuth []string
+		)
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"fresh-fetchlic-double-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case sdkauth.AntigravityAICodeFetchConfigPath:
+				configHits.Add(1)
+				_, _ = fmt.Fprint(w, validConfigWithLicensesJSON)
+			case sdkauth.AntigravityAICodeFetchLicensesPath:
+				licenseHits.Add(1)
+				mu.Lock()
+				licenseAuth = append(licenseAuth, r.Header.Get("Authorization"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchlic-double-401", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchlic-double-401"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-fetchlic-double-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		_, _, _, outcome, licOutcome := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeAuthError || licOutcome != antigravityAICodeLicenseTransientError {
+			t.Fatalf("double 401 outcome = (probe=%v, lic=%v), want AuthError/TransientError", outcome, licOutcome)
+		}
+		if configHits.Load() != 1 || licenseHits.Load() != 2 || tokenHits.Load() != 1 {
+			t.Fatalf("hits config=%d licenses=%d token=%d, want 1/2/1", configHits.Load(), licenseHits.Load(), tokenHits.Load())
+		}
+		mu.Lock()
+		gotHeaders := append([]string(nil), licenseAuth...)
+		mu.Unlock()
+		if len(gotHeaders) != 2 || gotHeaders[0] != "Bearer stale-fetchlic-double-0" || gotHeaders[1] != "Bearer fresh-fetchlic-double-1" {
+			t.Fatalf("licenseAuth = %v, want [Bearer stale-fetchlic-double-0 Bearer fresh-fetchlic-double-1]", gotHeaders)
+		}
+		if _, stillCached := getFreshAntigravityAICodeToken(credKey, antigravityNowFunc()); stillCached {
+			t.Fatal("double 401 on fetchLicenses failed to evict rejected token from cache")
+		}
+	})
+
+	t.Run("fetchLicenses_401_after_fetchConfig_401_shares_single_retry_budget", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var tokenHits, configHits, licenseHits atomic.Int32
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"fresh-shared-budget-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case sdkauth.AntigravityAICodeFetchConfigPath:
+				if configHits.Add(1) == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+					return
+				}
+				_, _ = fmt.Fprint(w, validConfigWithLicensesJSON)
+			case sdkauth.AntigravityAICodeFetchLicensesPath:
+				licenseHits.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-shared-401-budget", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-shared-401-budget"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-shared-budget-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeAuthError {
+			t.Fatalf("shared budget 401 outcome = %v, want AuthError", outcome)
+		}
+		if configHits.Load() != 2 || licenseHits.Load() != 1 || tokenHits.Load() != 1 {
+			t.Fatalf("hits config=%d licenses=%d token=%d, want 2/1/1", configHits.Load(), licenseHits.Load(), tokenHits.Load())
+		}
+		if _, stillCached := getFreshAntigravityAICodeToken(credKey, antigravityNowFunc()); stillCached {
+			t.Fatal("shared budget 401 failed to evict rejected token from cache")
+		}
+	})
+
+	t.Run("fetchLicenses_401_refresh_scope_insufficient_returns_scope_cooldown", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var tokenHits, licenseHits atomic.Int32
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case sdkauth.AntigravityAICodeFetchConfigPath:
+				_, _ = fmt.Fprint(w, validConfigWithLicensesJSON)
+			case sdkauth.AntigravityAICodeFetchLicensesPath:
+				licenseHits.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchlic-401-scope", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchlic-401-scope"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-fetchlic-scope-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		_, _, _, outcome, licOutcome := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeScopeCooldown || licOutcome != antigravityAICodeLicenseScopeInsufficient {
+			t.Fatalf("scope insufficient refresh outcome = (probe=%v, lic=%v), want ScopeCooldown/ScopeInsufficient", outcome, licOutcome)
+		}
+		if licenseHits.Load() != 1 || tokenHits.Load() != 1 {
+			t.Fatalf("hits licenses=%d token=%d, want 1/1", licenseHits.Load(), tokenHits.Load())
+		}
+	})
+
+	t.Run("fetchLicenses_401_post_retry_transient_error_fails_closed_as_auth_error", func(t *testing.T) {
+		resetAntigravityAICodeProbeCaches()
+		t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+		var tokenHits, licenseHits atomic.Int32
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"fresh-fetchlic-503-%d","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`, n)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case sdkauth.AntigravityAICodeFetchConfigPath:
+				_, _ = fmt.Fprint(w, validConfigWithLicensesJSON)
+			case sdkauth.AntigravityAICodeFetchLicensesPath:
+				if licenseHits.Add(1) == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = fmt.Fprint(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `{"error":{"code":503,"status":"UNAVAILABLE"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(aicodeSrv.Close)
+
+		origTokenEP := antigravityAICodeTokenEndpoint
+		origProdEP := antigravityAICodeProdEndpoint
+		antigravityAICodeTokenEndpoint = tokenSrv.URL
+		antigravityAICodeProdEndpoint = aicodeSrv.URL
+		t.Cleanup(func() {
+			antigravityAICodeTokenEndpoint = origTokenEP
+			antigravityAICodeProdEndpoint = origProdEP
+		})
+
+		svc := &Service{cfg: &config.Config{}}
+		auth := antigravityTestAuth("probe-fetchlic-401-503", "https://daily-cloudcode-pa.googleapis.com")
+		rt := "rt-fetchlic-401-503"
+		auth.Metadata["refresh_token"] = rt
+		credKey := antigravityAICodeProbeCredentialKey(auth, rt)
+
+		antigravityAICodeTokenCacheMu.Lock()
+		antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+			accessToken: "stale-fetchlic-503-0",
+			expiresAt:   antigravityNowFunc().Add(time.Hour),
+		})
+		antigravityAICodeTokenCacheMu.Unlock()
+
+		_, _, _, outcome, licOutcome := svc.probeAntigravityAICodeControlPlane(
+			t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "direct", misc.AntigravityUserAgent(),
+		)
+		if outcome != antigravityAICodeProbeAuthError || licOutcome != antigravityAICodeLicenseTransientError {
+			t.Fatalf("post-401 retry 503 outcome = (probe=%v, lic=%v), want AuthError/TransientError", outcome, licOutcome)
+		}
+		if licenseHits.Load() != 2 || tokenHits.Load() != 1 {
+			t.Fatalf("hits licenses=%d token=%d, want 2/1", licenseHits.Load(), tokenHits.Load())
+		}
+	})
 }

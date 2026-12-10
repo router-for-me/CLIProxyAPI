@@ -24,6 +24,16 @@ func NormalizeCodexToolIntegerTypesDoc(doc *ojson.Doc, headers http.Header) bool
 	return toolschema.NormalizeCodexToolIntegerTypesDoc(doc, headers)
 }
 
+// CodexToolIntegerNormalizationOptions customizes in-place Codex tool integer
+// normalization on an *ojson.Doc.
+type CodexToolIntegerNormalizationOptions = toolschema.CodexToolIntegerNormalizationOptions
+
+// NormalizeCodexToolIntegerTypesDocWithOptions normalizes specified tool parameter
+// declarations from number to integer on doc in place using opts.
+func NormalizeCodexToolIntegerTypesDocWithOptions(doc *ojson.Doc, headers http.Header, opts CodexToolIntegerNormalizationOptions) bool {
+	return toolschema.NormalizeCodexToolIntegerTypesDocWithOptions(doc, headers, opts)
+}
+
 // NormalizeCodexToolSchemas inspects function tools in a Codex request payload
 // and simplifies pure constant union combinations (e.g. large oneOf branch sets
 // representing enums with descriptions, as emitted by MCP servers) into semantically

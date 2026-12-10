@@ -503,3 +503,14 @@ func TestConvertInteractionsResponseToOpenAI_ResponseFailed(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertInteractionsResponseToOpenAINonStreamThoughtSummary(t *testing.T) {
+	raw := []byte(`{"id":"i_summary","model":"gemini-4-neon","status":"completed","steps":[{"type":"thought","summary":[{"type":"text","text":"reasoning summary"}]},{"type":"model_output","content":[{"type":"text","text":"final answer"}]}]}`)
+	out := ConvertInteractionsResponseToOpenAINonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+	if got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String(); got != "reasoning summary" {
+		t.Fatalf("reasoning_content = %q, want reasoning summary. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != "final answer" {
+		t.Fatalf("content = %q, want final answer. Output: %s", got, string(out))
+	}
+}

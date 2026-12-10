@@ -52,8 +52,9 @@ func TestAntigravityReasoningReplayClearsOnInvalidSignature400(t *testing.T) {
 		Model:   model,
 		Payload: payload,
 	}, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FormatAntigravity,
-		Stream:       false,
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+		Stream:         false,
 	})
 	if err == nil {
 		t.Fatal("expected upstream 400 error")

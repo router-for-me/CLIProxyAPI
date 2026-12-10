@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	googleultraauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -83,22 +84,55 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 	if strings.EqualFold(record.Provider, "antigravity") {
 		return m.saveAntigravityLogin(ctx, cfg, record, loginProxyURL)
 	}
+	if strings.EqualFold(record.Provider, googleultraauth.ProviderID) {
+		if cfg != nil {
+			if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
+				dirSetter.SetBaseDir(cfg.AuthDir)
+			}
+		}
+		matched, filenameConflict, errMatch := googleultraauth.FindMatchingCredential(ctx, m.store, record)
+		if errMatch != nil {
+			return record, "", errMatch
+		}
+		if matched != nil {
+			existingFile := strings.TrimSpace(matched.FileName)
+			if existingFile == "" {
+				existingFile = filepath.Base(strings.TrimSpace(matched.ID))
+			}
+			if existingFile != "" {
+				record.FileName = existingFile
+				record.ID = existingFile
+			}
+			coreauth.MergeExistingAuthMetadata(record, matched.Metadata)
+		} else if filenameConflict {
+			subFile := googleultraauth.SubjectCredentialFileName(metadataStringValue(record.Metadata, "account_id"))
+			record.FileName = subFile
+			record.ID = subFile
+		}
+	}
 	if cfg != nil {
 		if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
 			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
 		if strings.TrimSpace(cfg.AuthDir) != "" {
-			targetFile := record.FileName
+			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
 			if targetFile == "" {
-				targetFile = record.ID
+				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
 			}
 			if targetFile != "" {
 				fullPath := filepath.Join(cfg.AuthDir, targetFile)
+				var canonicalMap map[string]any
 				if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-					var existingMap map[string]any
-					if errUnmarshal := json.Unmarshal(raw, &existingMap); errUnmarshal == nil && len(existingMap) > 0 {
-						coreauth.MergeExistingAuthMetadata(record, existingMap)
+					_ = json.Unmarshal(raw, &canonicalMap)
+				}
+				var legacyMap map[string]any
+				if legacyPath := coreauth.LegacyExtensionlessAuthPath(record, fullPath, cfg.AuthDir, ""); legacyPath != "" {
+					if legacyRaw, errLegacyRead := os.ReadFile(legacyPath); errLegacyRead == nil && len(legacyRaw) > 0 {
+						_ = json.Unmarshal(legacyRaw, &legacyMap)
 					}
+				}
+				if existingMap := coreauth.OverlayAuthMetadataMaps(canonicalMap, legacyMap); len(existingMap) > 0 {
+					coreauth.MergeExistingAuthMetadata(record, existingMap)
 				}
 			}
 		}

@@ -3,6 +3,8 @@ package helps
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -14,6 +16,108 @@ import (
 )
 
 const codexResponsesLiteHeaderName = "X-OpenAI-Internal-Codex-Responses-Lite"
+
+// ResolveCodexCredentialDisableImageGenerationMode returns the explicit per-credential
+// disable-image-generation override for a Codex credential when configured via auth attribute
+// or matching codex-api-key entry.
+func ResolveCodexCredentialDisableImageGenerationMode(cfg *config.Config, auth *cliproxyauth.Auth) (config.DisableImageGenerationMode, bool) {
+	if auth == nil {
+		return config.DisableImageGenerationOff, false
+	}
+	if provider := strings.TrimSpace(auth.Provider); provider != "" && !strings.EqualFold(provider, "codex") {
+		return config.DisableImageGenerationOff, false
+	}
+	if len(auth.Attributes) > 0 {
+		if val, ok := auth.Attributes[cliproxyauth.AttributeCodexDisableImageGeneration]; ok {
+			if parsed, errParse := config.ParseDisableImageGenerationMode(val); errParse == nil {
+				return parsed, true
+			}
+		}
+	}
+	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		if entry := resolveCodexKeyConfigForAuth(cfg, auth); entry != nil && entry.DisableImageGeneration != nil {
+			return *entry.DisableImageGeneration, true
+		}
+	}
+	return config.DisableImageGenerationOff, false
+}
+
+// ResolveCodexDisableImageGenerationMode returns the effective disable-image-generation
+// mode for a Codex request, preferring the synthesized credential attribute, then the
+// matching codex-api-key entry, and finally the global multimedia.disable-image-generation value.
+func ResolveCodexDisableImageGenerationMode(cfg *config.Config, auth *cliproxyauth.Auth) config.DisableImageGenerationMode {
+	if mode, ok := ResolveCodexCredentialDisableImageGenerationMode(cfg, auth); ok {
+		return mode
+	}
+	if cfg != nil {
+		return cfg.DisableImageGeneration
+	}
+	return config.DisableImageGenerationOff
+}
+
+func sameCodexBaseURL(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return true
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		ua.User.String() == ub.User.String() &&
+		ua.Opaque == ub.Opaque &&
+		strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/") &&
+		ua.RawQuery == ub.RawQuery &&
+		ua.Fragment == ub.Fragment
+}
+
+func resolveCodexKeyConfigForAuth(cfg *config.Config, auth *cliproxyauth.Auth) *config.CodexKey {
+	if cfg == nil || auth == nil || len(cfg.CodexKey) == 0 || auth.Attributes == nil {
+		return nil
+	}
+	attrKey := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeAPIKey])
+	attrBase := strings.TrimSpace(auth.Attributes["base_url"])
+	if attrKey == "" && attrBase == "" {
+		return nil
+	}
+	if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeConfigIndex])); errIndex == nil && index >= 0 && index < len(cfg.CodexKey) {
+		entry := &cfg.CodexKey[index]
+		cfgKey := strings.TrimSpace(entry.APIKey)
+		cfgBase := strings.TrimSpace(entry.BaseURL)
+		if (attrKey == "" || cfgKey == attrKey) && (attrBase == "" || sameCodexBaseURL(cfgBase, attrBase)) {
+			return entry
+		}
+	}
+	var matches []*config.CodexKey
+	for i := range cfg.CodexKey {
+		entry := &cfg.CodexKey[i]
+		cfgKey := strings.TrimSpace(entry.APIKey)
+		cfgBase := strings.TrimSpace(entry.BaseURL)
+		if attrKey != "" && attrBase != "" {
+			if cfgKey == attrKey && sameCodexBaseURL(cfgBase, attrBase) {
+				matches = append(matches, entry)
+			}
+			continue
+		}
+		if attrKey != "" {
+			if cfgKey == attrKey {
+				matches = append(matches, entry)
+			}
+			continue
+		}
+		if sameCodexBaseURL(cfgBase, attrBase) {
+			matches = append(matches, entry)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	return nil
+}
 
 // CodexModelUsesResponsesLite identifies models whose native Codex route uses Responses Lite.
 func CodexModelUsesResponsesLite(model string) bool {

@@ -106,7 +106,8 @@ func (s antigravityReasoningReplayScope) valid() bool {
 func antigravityFormatCarriesNativeThoughtSignatures(format sdktranslator.Format) bool {
 	switch strings.ToLower(strings.TrimSpace(format.String())) {
 	case sdktranslator.FormatGemini.String(),
-		sdktranslator.FormatInteractions.String():
+		sdktranslator.FormatInteractions.String(),
+		sdktranslator.FormatAntigravity.String():
 		return true
 	default:
 		return false
@@ -731,30 +732,67 @@ func prepareAntigravityGeminiReasoningReplayPayload(ctx context.Context, modelNa
 	return doc.Bytes(), scope, nil
 }
 
+func antigravityJSONPayloadHasTerminalEvent(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	switch ojson.GetBytesNoCopy(payload, "type").String() {
+	case "response.completed", "response.incomplete", "response.done", "message_stop":
+		return true
+	}
+	if ojson.GetBytesNoCopy(payload, "event_type").String() == "interaction.completed" {
+		return true
+	}
+	if helps.HasTerminalAntigravityFinishReason(payload) {
+		return true
+	}
+	for _, path := range []string{
+		"choices.0.finish_reason",
+		"response.choices.0.finish_reason",
+	} {
+		if finishReason := ojson.GetBytesNoCopy(payload, path); finishReason.Exists() && helps.IsTerminalAntigravityFinishReason(finishReason.String()) {
+			return true
+		}
+	}
+	return false
+}
+
 // antigravityStreamChunksHaveTerminalCommitEvent reports whether translated SSE
 // chunks carry a client-visible terminal completion/truncation event before
 // which accumulated reasoning replay items must be committed to KV.
 func antigravityStreamChunksHaveTerminalCommitEvent(chunks [][]byte) bool {
 	for _, chunk := range chunks {
+		if trimmedChunk := bytes.TrimSpace(chunk); len(trimmedChunk) > 0 && trimmedChunk[0] == '{' {
+			if antigravityJSONPayloadHasTerminalEvent(trimmedChunk) {
+				return true
+			}
+		}
 		for _, line := range bytes.Split(chunk, []byte("\n")) {
 			payload := helps.JSONPayload(line)
 			if len(payload) == 0 {
 				continue
 			}
-			switch ojson.GetBytesNoCopy(payload, "type").String() {
-			case "response.completed", "response.incomplete", "response.done", "message_stop":
+			if antigravityJSONPayloadHasTerminalEvent(payload) {
 				return true
 			}
-			if ojson.GetBytesNoCopy(payload, "event_type").String() == "interaction.completed" {
+		}
+	}
+	return false
+}
+
+func antigravityStreamChunksHaveTerminalDeliveryTailEvent(chunks [][]byte) bool {
+	for _, chunk := range chunks {
+		for _, cLine := range bytes.Split(chunk, []byte("\n")) {
+			trimmed := bytes.TrimSpace(cLine)
+			if bytes.Equal(trimmed, []byte("data: [DONE]")) || bytes.Equal(trimmed, []byte("[DONE]")) {
 				return true
 			}
-			for _, path := range []string{
-				"choices.0.finish_reason",
-				"response.choices.0.finish_reason",
-				"candidates.0.finishReason",
-				"response.candidates.0.finishReason",
-			} {
-				if finishReason := ojson.GetBytesNoCopy(payload, path); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason.String()) {
+			payload := helps.JSONPayload(cLine)
+			if len(payload) == 0 {
+				continue
+			}
+			if ojson.GetBytesNoCopy(payload, "type").String() == "message_delta" {
+				if stopReason := ojson.GetBytesNoCopy(payload, "delta.stop_reason"); stopReason.Exists() && strings.TrimSpace(stopReason.String()) != "" {
 					return true
 				}
 			}
@@ -1282,15 +1320,16 @@ func (b *antigravityReplayBatch) applyThoughtSignature(itemResult ojson.Result) 
 	if !ok {
 		return false
 	}
-	if antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String()) {
+	if antigravityPartHasNativeThoughtSignature(part) {
 		return true
 	}
-	updated, errSet := ojson.SetBytes([]byte(part.Raw), "thoughtSignature", signature)
-	if errSet != nil {
+	partDoc := ojson.NewDoc([]byte(part.Raw))
+	partDoc = deleteAntigravityPartThoughtSignatureFieldsPartDoc(partDoc)
+	if errSet := partDoc.Set("thoughtSignature", signature); errSet != nil {
 		return false
 	}
 	b.removeThoughtSignatureFromOtherParts(contentIndex, signature, key)
-	b.setPart(key, updated)
+	b.setPart(key, partDoc.Bytes())
 	// The sequential thought-signature path treats any successful Set as an
 	// applied replay, even when a later item restores the original bytes.
 	b.applied = true
@@ -1903,7 +1942,7 @@ func (i *antigravityReplayRequestIndex) hasThoughtSignatureAt(itemResult ojson.R
 		return false
 	}
 	part := i.contents[contentIndex].parts[partIndex]
-	return antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String())
+	return antigravityPartHasNativeThoughtSignature(part)
 }
 
 func (i *antigravityReplayRequestIndex) thoughtSignatureReplayPartPath(itemResult ojson.Result) (string, bool) {
@@ -2016,11 +2055,47 @@ func antigravityRemoveThoughtSignatureFromOtherParts(payload []byte, contentInde
 
 func antigravityHasNativeThoughtSignature(signature string) bool {
 	signature = strings.TrimSpace(signature)
-	return signature != "" && signature != "skip_thought_signature_validator"
+	return signature != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(signature))
+}
+
+func antigravityPartHasNativeThoughtSignature(part ojson.Result) bool {
+	return antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String()) ||
+		antigravityHasNativeThoughtSignature(part.Get("thought_signature").String())
+}
+
+func antigravityPartFunctionCall(part ojson.Result) (ojson.Result, bool) {
+	if !part.IsObject() {
+		return ojson.Result{}, false
+	}
+	if fc := part.Get("functionCall"); fc.IsObject() {
+		return fc, true
+	}
+	if fc := part.Get("function_call"); fc.IsObject() {
+		return fc, true
+	}
+	return ojson.Result{}, false
+}
+
+func antigravityPartFunctionResponse(part ojson.Result) (ojson.Result, string, bool) {
+	if !part.IsObject() {
+		return ojson.Result{}, "", false
+	}
+	if fr := part.Get("functionResponse"); fr.IsObject() {
+		return fr, "functionResponse", true
+	}
+	if fr := part.Get("function_response"); fr.IsObject() {
+		return fr, "function_response", true
+	}
+	return ojson.Result{}, "", false
+}
+
+func antigravityPartHasFunctionResponse(part ojson.Result) bool {
+	_, _, ok := antigravityPartFunctionResponse(part)
+	return ok
 }
 
 func antigravityReplayPartFingerprint(part ojson.Result) (kind, fingerprint string) {
-	if part.Get("functionCall").Exists() || part.Get("functionResponse").Exists() {
+	if _, hasFC := antigravityPartFunctionCall(part); hasFC || antigravityPartHasFunctionResponse(part) {
 		return "", ""
 	}
 	text := part.Get("text")
@@ -2322,7 +2397,7 @@ func (i *antigravityReplayRequestIndex) pendingModelContentIndex() (contentIndex
 	if strings.EqualFold(strings.TrimSpace(last.content.Get("role").String()), "model") {
 		hasFunctionResponse := false
 		for _, part := range last.parts {
-			if part.Get("functionResponse").Exists() {
+			if part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject() {
 				hasFunctionResponse = true
 				break
 			}
@@ -2793,7 +2868,7 @@ func antigravityRepairUnsignedFirstFunctionCallsDoc(doc *ojson.Doc) bool {
 			return true
 		}
 		parts.ForEach(func(partIndex, part ojson.Result) bool {
-			if !part.Get("functionCall").Exists() {
+			if !part.Get("functionCall").IsObject() && !part.Get("function_call").IsObject() {
 				return true
 			}
 			if antigravityNativePartThoughtSignature(part) == "" {
@@ -2890,14 +2965,15 @@ func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRe
 			if !exists {
 				continue
 			}
-			path := partPath + ".thoughtSignature"
-			if antigravityHasNativeThoughtSignature(ojson.GetBytesNoCopy(out, path).String()) {
+			if antigravityPartHasNativeThoughtSignature(ojson.GetBytesNoCopy(out, partPath)) {
 				continue
 			}
+			path := partPath + ".thoughtSignature"
 			ci := int(itemResult.Get("contentIndex").Int())
 			out = antigravityRemoveThoughtSignatureFromOtherParts(out, ci, sig, partPath)
-			updated, err := ojson.SetBytes(out, path, sig)
-			if err != nil {
+			doc := ojson.NewDoc(out)
+			deleteAntigravityPartThoughtSignatureFieldsDoc(doc, partPath)
+			if errSet := doc.Set(path, sig); errSet != nil {
 				// antigravityRemoveThoughtSignatureFromOtherParts may already have
 				// rewritten out, so the index has to be refreshed regardless.
 				if hasSuccessor {
@@ -2905,7 +2981,7 @@ func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRe
 				}
 				continue
 			}
-			out = updated
+			out = doc.Bytes()
 			changed = true
 			if hasSuccessor {
 				index = newAntigravityReplayRequestIndexWithOptions(out, index.logTracker, index.compactionLookup)
@@ -2996,8 +3072,12 @@ func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, pa
 			return payload, false
 		}
 		payload = antigravityRemoveThoughtSignatureFromOtherParts(payload, contentIndex, signature, partPath)
-		updated, errSet := ojson.SetBytes(payload, partPath+".thoughtSignature", signature)
-		return updated, errSet == nil
+		doc := ojson.NewDoc(payload)
+		deleteAntigravityPartThoughtSignatureFieldsDoc(doc, partPath)
+		if errSet := doc.Set(partPath+".thoughtSignature", signature); errSet != nil {
+			return payload, false
+		}
+		return doc.Bytes(), true
 	}
 	if currentID != nativeID && !antigravityFunctionResponsesCanRestoreID(payload, currentID, nativeName) {
 		return payload, false
@@ -3145,6 +3225,7 @@ func mergeAntigravityFunctionCallPartReplayWithSchemas(index *antigravityReplayR
 				deleteAntigravityPartThoughtSignatureFieldsDoc(doc, otherPath)
 			}
 		}
+		deleteAntigravityPartThoughtSignatureFieldsDoc(doc, partPath)
 		if errSet := doc.Set(pathSig, sig); errSet == nil {
 			changed = true
 		}
@@ -3324,7 +3405,7 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 	functionCallOccurrences := make(map[string]int)
 	if contentIndex >= 0 && contentIndex < len(index.contents) {
 		for _, part := range index.contents[contentIndex].parts {
-			if fc := part.Get("functionCall"); fc.Exists() {
+			if fc, ok := antigravityPartFunctionCall(part); ok {
 				key := antigravityFunctionCallKey(fc.Get("name").String(), fc.Get("args").Raw, "")
 				if key != "" {
 					functionCallOccurrences[key]++
@@ -3375,7 +3456,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 			if !antigravityHasNativeThoughtSignature(signature) {
 				signature = ""
 			}
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall, ok := antigravityPartFunctionCall(part); ok {
 				key := antigravityFunctionCallKey(functionCall.Get("name").String(), functionCall.Get("args").Raw, "")
 				occurrence := functionCallOccurrences[key]
 				if key != "" {
@@ -3386,7 +3467,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 				}
 				continue
 			}
-			if signature == "" {
+			if antigravityPartHasFunctionResponse(part) || signature == "" {
 				continue
 			}
 			targetPart := part
@@ -3497,9 +3578,7 @@ func (a *antigravityReasoningReplayAccumulator) claimPrecedingTurnThoughtSignatu
 }
 
 func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload []byte) {
-	if finishReason := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "response.candidates.0.finishReason").String()); finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason) {
-		a.terminal = true
-	} else if finishReason := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "candidates.0.finishReason").String()); finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason) {
+	if helps.HasTerminalAntigravityFinishReason(payload) {
 		a.terminal = true
 	}
 	parts := ojson.GetBytesNoCopy(payload, "response.candidates.0.content.parts")
@@ -3516,8 +3595,11 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 		if !antigravityHasNativeThoughtSignature(signature) {
 			signature = ""
 		}
-		if fc := part.Get("functionCall"); fc.Exists() {
+		if fc, ok := antigravityPartFunctionCall(part); ok {
 			a.observeFunctionCallPart(pi, fc, signature)
+			return true
+		}
+		if antigravityPartHasFunctionResponse(part) {
 			return true
 		}
 		if a.activeStreamingFC != nil {
@@ -3958,6 +4040,26 @@ func (a *antigravityReasoningReplayAccumulator) Commit(ctx context.Context) bool
 	return true
 }
 
+func antigravityResponseHasNonTerminalFinishReason(payload []byte) bool {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	for _, prefix := range []string{"response.candidates.0", "candidates.0"} {
+		cand := root.Get(prefix)
+		if !cand.IsObject() {
+			continue
+		}
+		if fr := strings.TrimSpace(cand.Get("finishReason").String()); fr != "" {
+			return helps.IsNonTerminalAntigravityFinishReason(fr)
+		}
+		if fr := strings.TrimSpace(cand.Get("finish_reason").String()); fr != "" {
+			return helps.IsNonTerminalAntigravityFinishReason(fr)
+		}
+	}
+	return false
+}
+
 func cacheAntigravityReasoningReplayFromResponse(ctx context.Context, scope antigravityReasoningReplayScope, requestPayload, body []byte) {
 	if !scope.valid() || len(body) == 0 {
 		return
@@ -3967,7 +4069,7 @@ func cacheAntigravityReasoningReplayFromResponse(ctx context.Context, scope anti
 		return
 	}
 	acc.observeResponsePayload(body)
-	if _, isCont := helps.ExtractAntigravityContinuationToken(body); !isCont && !acc.terminal && (ojson.GetBytesNoCopy(body, "response.candidates.0").Exists() || ojson.GetBytesNoCopy(body, "candidates.0").Exists()) {
+	if _, isCont := helps.ExtractAntigravityContinuationToken(body); !isCont && !acc.terminal && !antigravityResponseHasNonTerminalFinishReason(body) && (ojson.GetBytesNoCopy(body, "response.candidates.0").IsObject() || ojson.GetBytesNoCopy(body, "candidates.0").IsObject()) {
 		acc.terminal = true
 	}
 	acc.Commit(ctx)
@@ -4118,7 +4220,7 @@ func settleAntigravityUnaryContinuationReplay(ctx context.Context, authScope, in
 		}
 		return
 	}
-	if !sawCont && !acc.terminal && (ojson.GetBytesNoCopy(rawResponseBody, "response.candidates.0").Exists() || ojson.GetBytesNoCopy(rawResponseBody, "candidates.0").Exists()) {
+	if !sawCont && !acc.terminal && !antigravityResponseHasNonTerminalFinishReason(rawResponseBody) && (ojson.GetBytesNoCopy(rawResponseBody, "response.candidates.0").IsObject() || ojson.GetBytesNoCopy(rawResponseBody, "candidates.0").IsObject()) {
 		acc.terminal = true
 	}
 	if acc.Commit(ctx) {

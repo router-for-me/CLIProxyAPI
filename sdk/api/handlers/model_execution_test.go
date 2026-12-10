@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -821,6 +823,65 @@ func TestExecuteModelPropagatesForcedProviderAndAuthID(t *testing.T) {
 	_, gotOpts := executor.captured()
 	if gotOpts.Metadata[coreexecutor.PinnedAuthMetadataKey] != authID {
 		t.Fatalf("pinned auth metadata = %#v, want %q", gotOpts.Metadata[coreexecutor.PinnedAuthMetadataKey], authID)
+	}
+}
+
+func TestExecuteModelDecisionsHonorsForcedProvider(t *testing.T) {
+	const model = "model-execution-shared-decisions"
+	manager := coreauth.NewManager(nil, nil, nil)
+	reg := registry.GetGlobalRegistry()
+	calls := 0
+	for _, provider := range []struct {
+		name, priority string
+		decisions      bool
+	}{
+		{"decisions-provider-a", "0", true},
+		{"decisions-provider-b", "100", true},
+		{"decisions-chat-only", "200", false},
+	} {
+		manager.RegisterExecutor(&modelExecutionCaptureExecutor{
+			provider: provider.name,
+			execute: func(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+				calls++
+				return coreexecutor.Response{Payload: fmt.Appendf(nil, `{"provider":%q}`, auth.Provider)}, nil
+			},
+		})
+		auth, errRegister := manager.Register(t.Context(), &coreauth.Auth{
+			ID: t.Name() + "/" + provider.name, Provider: provider.name, Status: coreauth.StatusActive,
+			Attributes: map[string]string{"priority": provider.priority},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model, SupportsDecisions: provider.decisions}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	for _, tc := range []struct {
+		name, forcedProvider, wantProvider string
+	}{
+		{name: "no restriction", wantProvider: "decisions-provider-b"},
+		{name: "forced lower priority", forcedProvider: " Decisions-Provider-A ", wantProvider: "decisions-provider-a"},
+		{name: "forced provider lacks Decisions", forcedProvider: "decisions-chat-only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls
+			resp, errMsg := handler.ExecuteModel(t.Context(), ModelExecutionRequest{
+				EntryProtocol: sdktranslator.FormatOpenAIDecisions.String(),
+				Model:         model, ForcedProvider: tc.forcedProvider,
+				Body: fmt.Appendf(nil, `{"model":%q,"input":"hello","questions":[{"type":"predicate","name":"urgent"}]}`, model),
+			})
+			if tc.wantProvider == "" {
+				if errMsg == nil || errMsg.StatusCode != http.StatusNotFound || calls != before {
+					t.Fatalf("expected 404 without execution, got response %+v, error %+v, calls %d", resp, errMsg, calls-before)
+				}
+				return
+			}
+			if want := fmt.Sprintf(`{"provider":%q}`, tc.wantProvider); errMsg != nil || resp.StatusCode != http.StatusOK || string(resp.Body) != want {
+				t.Fatalf("ExecuteModel() = %+v, %v; want HTTP 200 with %s", resp, errMsg, want)
+			}
+		})
 	}
 }
 
@@ -1695,5 +1756,292 @@ func TestMixedProviderStreamBootstrapRetriesDoNotShareNonCodexAttemptCount(t *te
 	}
 	if len(got) != 1 || !strings.Contains(got[0], "response.completed") {
 		t.Fatalf("chunks = %v, want response.completed", got)
+	}
+}
+
+func TestReceiveInitialModelExecutionChunkReturnsErrorOnContextCancellation(t *testing.T) {
+	t.Run("canceled_while_waiting", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		done := make(chan struct{})
+		var (
+			pending []ModelExecutionChunk
+			errMsg  *interfaces.ErrorMessage
+		)
+		go func() {
+			defer close(done)
+			pending, _, _, errMsg = receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+		}()
+		cancel()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("receiveInitialModelExecutionChunk did not return after cancel")
+		}
+		if len(pending) != 0 {
+			t.Fatalf("pending = %+v, want empty", pending)
+		}
+		if errMsg == nil {
+			t.Fatal("errMsg = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+	})
+
+	t.Run("deadline_exceeded_while_waiting", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+		if len(pending) != 0 {
+			t.Fatalf("pending = %+v, want empty", pending)
+		}
+		if errMsg == nil {
+			t.Fatal("errMsg = nil, want 504 deadline exceeded error")
+		}
+		if errMsg.StatusCode != http.StatusGatewayTimeout {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, http.StatusGatewayTimeout)
+		}
+		if !errors.Is(errMsg.Error, context.DeadlineExceeded) {
+			t.Fatalf("Error = %v, want context.DeadlineExceeded", errMsg.Error)
+		}
+	})
+
+	t.Run("channels_closed_alongside_cancellation", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte)
+			errChan := make(chan *interfaces.ErrorMessage)
+			close(dataChan)
+			close(errChan)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil {
+				t.Fatalf("round %d: errMsg = nil, want 499 cancellation error", round)
+			}
+			if errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("already_canceled_with_ready_payload", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte, 1)
+			dataChan <- []byte("data: {\"ok\":true}\n\n")
+			errChan := make(chan *interfaces.ErrorMessage)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil || errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("canceled_with_pending_upstream_error_prefers_cancellation", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte)
+			errChan := make(chan *interfaces.ErrorMessage, 1)
+			errChan <- &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errors.New("upstream 502")}
+			close(errChan)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil || errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("clean_empty_stream_without_cancellation", func(t *testing.T) {
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		close(dataChan)
+		close(errChan)
+		pending, _, _, errMsg := receiveInitialModelExecutionChunk(context.Background(), dataChan, errChan)
+		if len(pending) != 0 || errMsg != nil {
+			t.Fatalf("got pending=%+v errMsg=%+v, want empty/nil", pending, errMsg)
+		}
+	})
+}
+
+func TestExecuteModelStreamCanceledBeforeFirstChunkReturns499AndExitsProducer(t *testing.T) {
+	t.Run("plugin_executor_stream", func(t *testing.T) {
+		model := "model-execution-plugin-stream-cancel-499-model"
+		started := make(chan struct{})
+		producerExited := make(chan struct{})
+		host := &handlerDirectExecutorRouteHost{}
+		host.hasRouters = true
+		host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+			return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: "cancel-stream-plugin"}, true
+		}
+		host.stream = func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk)
+			go func() {
+				defer close(producerExited)
+				defer close(chunks)
+				close(started)
+				<-ctx.Done()
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		}
+		handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+		handler.SetModelRouterHost(host)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		stream, errMsg := handler.ExecuteModelStream(ctx, ModelExecutionRequest{
+			EntryProtocol: "openai",
+			ExitProtocol:  "openai",
+			Model:         model,
+			Stream:        true,
+			Body:          []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model)),
+		})
+		if errMsg == nil {
+			t.Fatal("ExecuteModelStream() error = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+		if stream.Chunks != nil {
+			t.Fatal("stream.Chunks != nil on canceled startup")
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-producerExited:
+		case <-timer.C:
+			t.Fatal("plugin stream producer goroutine did not exit after cancellation")
+		}
+	})
+
+	t.Run("auth_manager_stream_canceled_after_bootstrap", func(t *testing.T) {
+		model := "model-execution-auth-stream-cancel-499-model"
+		droppedFirst := make(chan struct{})
+		producerExited := make(chan struct{})
+		executor := &modelExecutionCaptureExecutor{
+			stream: func(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+				chunks := make(chan coreexecutor.StreamChunk, 1)
+				chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"ignored\":true}\n\n")}
+				go func() {
+					defer close(producerExited)
+					defer close(chunks)
+					<-ctx.Done()
+				}()
+				return &coreexecutor.StreamResult{Chunks: chunks}, nil
+			},
+		}
+		handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+		handler.SetPluginHost(&handlerInterceptorTestHost{
+			interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+				if req.ChunkIndex == 0 {
+					close(droppedFirst)
+					return pluginapi.StreamChunkInterceptResponse{DropChunk: true}
+				}
+				return pluginapi.StreamChunkInterceptResponse{}
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			<-droppedFirst
+			cancel()
+		}()
+
+		stream, errMsg := handler.ExecuteModelStream(ctx, ModelExecutionRequest{
+			EntryProtocol: "openai",
+			ExitProtocol:  "openai",
+			Model:         model,
+			Stream:        true,
+			Body:          []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model)),
+		})
+		if errMsg == nil {
+			t.Fatal("ExecuteModelStream() error = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+		if stream.Chunks != nil {
+			t.Fatal("stream.Chunks != nil on canceled startup")
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-producerExited:
+		case <-timer.C:
+			t.Fatal("auth manager stream producer goroutine did not exit after cancellation")
+		}
+	})
+}
+
+func TestExecuteModelStreamStartupErrorExitsPluginProducer(t *testing.T) {
+	model := "model-execution-plugin-startup-err-model"
+	producerExited := make(chan struct{})
+	host := &handlerDirectExecutorRouteHost{}
+	host.hasRouters = true
+	host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: "err-stream-plugin"}, true
+	}
+	host.stream = func(_ context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+		chunks := make(chan coreexecutor.StreamChunk)
+		go func() {
+			defer close(producerExited)
+			defer close(chunks)
+			chunks <- coreexecutor.StreamChunk{Err: errors.New("plugin stream startup failed")}
+		}()
+		return &coreexecutor.StreamResult{Chunks: chunks}, nil
+	}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(host)
+
+	stream, errMsg := handler.ExecuteModelStream(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Stream:        true,
+		Body:          []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model)),
+	})
+	if errMsg == nil || errMsg.Error == nil || !strings.Contains(errMsg.Error.Error(), "plugin stream startup failed") {
+		t.Fatalf("ExecuteModelStream() error = %+v, want plugin stream startup failed", errMsg)
+	}
+	if stream.Chunks != nil {
+		t.Fatal("stream.Chunks != nil on startup error")
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-producerExited:
+	case <-timer.C:
+		t.Fatal("plugin stream producer goroutine did not exit after startup error")
 	}
 }

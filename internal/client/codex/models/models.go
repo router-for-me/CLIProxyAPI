@@ -255,6 +255,8 @@ func loadCodexClientModelTemplatesSnapshot(raw []byte, revision uint64) (map[str
 			if slug == "" {
 				continue
 			}
+			// Decisions support depends on the routes available to the caller.
+			delete(model, "supports_decisions")
 			templates[slug] = cloneCodexClientModelMap(model)
 			if defaultTemplate == nil || slug == "gpt-5.5" {
 				defaultTemplate = cloneCodexClientModelMap(model)

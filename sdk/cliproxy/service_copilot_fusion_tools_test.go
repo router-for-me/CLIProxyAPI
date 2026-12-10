@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
@@ -41,6 +43,17 @@ func TestCopilotFusionHomeWebsocketToolContinuation(t *testing.T) {
 		{"upgrade principal", http.Header{"Authorization": {"Bearer " + apiKey}}, "frontend-caller"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			backend, errOpen := kvstore.OpenBoltStore(filepath.Join(t.TempDir(), "home-kv.db"))
+			if errOpen != nil {
+				t.Fatal(errOpen)
+			}
+			previous := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) { return backend, true, nil })
+			t.Cleanup(func() {
+				kvstore.RegisterHomeProvider(previous)
+				if errClose := backend.Close(); errClose != nil {
+					t.Error(errClose)
+				}
+			})
 			var plans, inferences atomic.Int32
 			h := newCopilotAutoHarness(t, func(w http.ResponseWriter, c copilotAutoCall) {
 				if c.path == "/model/fusion" {

@@ -39,6 +39,11 @@ type ObjectStoreConfig struct {
 	LocalRoot      string
 	UseSSL         bool
 	PathStyle      bool
+	// AllowUnconditional enables single-instance compatibility mode for S3-compatible
+	// backends that do not support conditional PUT headers (If-None-Match / If-Match).
+	// When enabled, config uploads use unconditional PUT and the Codex refresh journal
+	// falls back to a local file journal under the store workspace.
+	AllowUnconditional bool
 }
 
 // ObjectTokenStore persists configuration and authentication metadata using an S3-compatible object storage backend.
@@ -52,6 +57,7 @@ type ObjectTokenStore struct {
 	authDir           string
 	mu                sync.Mutex
 	putObjectFn       func(ctx context.Context, key string, data []byte, contentType string) error
+	deleteObjectFn    func(ctx context.Context, key string) error
 	refreshProbeMu    sync.Mutex
 	refreshProbeReady bool
 	refreshClaims     sync.Map
@@ -178,6 +184,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: %w", errWeight)
 	}
 
+	origFileName := strings.TrimSpace(auth.FileName)
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -251,12 +258,26 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	auth.Attributes[cliproxyauth.AttributePath] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceObjectStore
 
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+	if fileName := strings.TrimSpace(auth.FileName); fileName == "" {
+		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir, auth.ID)
+	} else if !filepath.IsAbs(fileName) && strings.HasSuffix(strings.ToLower(path), ".json") && !strings.HasSuffix(strings.ToLower(fileName), ".json") {
+		auth.FileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 	}
 
 	if err = s.uploadAuth(ctx, path); err != nil {
 		return "", err
+	}
+	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
+		remoteDeleted := true
+		if s.client != nil || s.deleteObjectFn != nil {
+			if errDelLegacy := s.deleteAuthObject(ctx, legacyPath); errDelLegacy != nil {
+				remoteDeleted = false
+				log.WithError(errDelLegacy).Warnf("object store: failed to remove legacy extensionless auth object %s", legacyPath)
+			}
+		}
+		if remoteDeleted {
+			_ = os.Remove(legacyPath)
+		}
 	}
 	return path, nil
 }
@@ -388,7 +409,7 @@ func (s *ObjectTokenStore) readConfigVersion(ctx context.Context) (_ *remoteConf
 	}
 	defer func() { err = errors.Join(err, body.Close()) }()
 	etag, errETag := objectConfigETag(headers.Get("ETag"))
-	if errETag != nil {
+	if errETag != nil && !s.cfg.AllowUnconditional {
 		return nil, errETag
 	}
 	data, errRead := io.ReadAll(body)
@@ -414,11 +435,13 @@ func objectConfigETag(value string) (string, error) {
 
 func (s *ObjectTokenStore) writeConfigVersion(ctx context.Context, previous *remoteConfigVersion, data []byte) (_ *remoteConfigVersion, err error) {
 	headers := make(http.Header)
-	if previous == nil {
-		// The SDK's SetMatchETagExcept quotes the wildcard as a literal ETag.
-		headers.Set("If-None-Match", "*")
-	} else {
-		headers.Set("If-Match", previous.etag)
+	if !s.cfg.AllowUnconditional {
+		if previous == nil {
+			// The SDK's SetMatchETagExcept quotes the wildcard as a literal ETag.
+			headers.Set("If-None-Match", "*")
+		} else {
+			headers.Set("If-Match", previous.etag)
+		}
 	}
 	headers.Set("Content-Type", "application/x-yaml")
 	resp, errDo := s.singleAttemptObjectRequest(ctx, http.MethodPut, s.prefixedKey(objectStoreConfigKey), headers, data)
@@ -427,15 +450,21 @@ func (s *ObjectTokenStore) writeConfigVersion(ctx context.Context, previous *rem
 		return nil, errors.Join(errors.New("config upload outcome unknown"), ctx.Err())
 	}
 	defer func() { err = errors.Join(err, resp.Body.Close()) }()
-	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
+	if !s.cfg.AllowUnconditional && (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict) {
 		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if !s.cfg.AllowUnconditional && resp.StatusCode == http.StatusBadRequest {
+			return nil, fmt.Errorf("config upload returned HTTP %d (backend may not support S3 conditional PUT; for single-instance deployments set OBJECTSTORE_ALLOW_UNCONDITIONAL=true)", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("config upload returned HTTP %d", resp.StatusCode)
 	}
 	// A subsequent GET could return another writer's version, not this PUT's.
 	etag, errETag := objectConfigETag(resp.Header.Get("ETag"))
 	if errETag != nil {
+		if s.cfg.AllowUnconditional {
+			return &remoteConfigVersion{data: data}, nil
+		}
 		return nil, fmt.Errorf("config upload succeeded but the version is unknown: %w", errETag)
 	}
 	return &remoteConfigVersion{data: data, etag: etag}, nil
@@ -549,6 +578,12 @@ func (s *ObjectTokenStore) putObject(ctx context.Context, key string, data []byt
 }
 
 func (s *ObjectTokenStore) deleteObject(ctx context.Context, key string) error {
+	if s.deleteObjectFn != nil {
+		return s.deleteObjectFn(ctx, key)
+	}
+	if s.client == nil {
+		return fmt.Errorf("object store: client not configured")
+	}
 	fullKey := s.prefixedKey(key)
 	err := s.client.RemoveObject(ctx, s.cfg.Bucket, fullKey, minio.RemoveObjectOptions{})
 	if err != nil {
@@ -598,21 +633,23 @@ func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
 	if id == "" {
 		return "", fmt.Errorf("object store: id is empty")
 	}
-	// Absolute paths are honored as-is; callers must ensure they point inside the mirror.
+	var exactPath string
 	if filepath.IsAbs(id) {
-		return id, nil
+		exactPath = id
+	} else {
+		// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
+		// Normalize separators and guard against path traversal.
+		clean := filepath.Clean(filepath.FromSlash(id))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+			return "", fmt.Errorf("object store: invalid auth identifier %s", id)
+		}
+		exactPath = filepath.Join(s.authDir, clean)
 	}
-	// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
-	// Normalize separators and guard against path traversal.
-	clean := filepath.Clean(filepath.FromSlash(id))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("object store: invalid auth identifier %s", id)
+	fallbackJSONPath := cliproxyauth.EnsureAuthJSONFileName(exactPath)
+	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" || fallbackJSONPath == exactPath {
+		return exactPath, nil
 	}
-	// Ensure .json suffix.
-	if !strings.HasSuffix(strings.ToLower(clean), ".json") {
-		clean += ".json"
-	}
-	return filepath.Join(s.authDir, clean), nil
+	return fallbackJSONPath, nil
 }
 
 func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, error) {

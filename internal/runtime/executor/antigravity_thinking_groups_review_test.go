@@ -400,6 +400,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 	const quotaError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
 	const rateLimitError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
 	const capacityError = `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+	const nonCapacityError = `{"error":{"code":503,"status":"UNAVAILABLE","message":"upstream temporarily unavailable"}}`
 	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
 	for _, tc := range []struct {
 		name, model, failure, retryAfter string
@@ -415,7 +416,8 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		{name: "switched-short-generic-resource-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted"}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-long-capacity-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true},
 		{name: "credits-disabled", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests},
-		{name: "non-quota-cooldown", model: high, failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
+		{name: "switched-capacity-503", model: high, failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true, wantRetry: true},
+		{name: "non-quota-cooldown", model: high, failure: nonCapacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
 		{name: "target-disabled", model: high, failureStatus: http.StatusServiceUnavailable, credits: true, targetStatus: cliproxyauth.StatusDisabled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -725,6 +727,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 	const quotaError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
 	const rateLimitError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}`
 	const capacityError = `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+	const nonCapacityError = `{"error":{"code":503,"status":"UNAVAILABLE","message":"upstream temporarily unavailable"}}`
 	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
 
 	for _, tc := range []struct {
@@ -785,13 +788,25 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 			},
 		},
 		{
-			name: "switched-non-quota-cooldown-cached",
+			name:       "switched-capacity-503-cached",
+			wantCredit: true,
 			state: func(deadline time.Time) *cliproxyauth.ModelState {
 				return &cliproxyauth.ModelState{
 					Status:         cliproxyauth.StatusActive,
 					Unavailable:    true,
 					NextRetryAfter: deadline,
 					LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: capacityError},
+				}
+			},
+		},
+		{
+			name: "switched-non-quota-cooldown-cached",
+			state: func(deadline time.Time) *cliproxyauth.ModelState {
+				return &cliproxyauth.ModelState{
+					Status:         cliproxyauth.StatusActive,
+					Unavailable:    true,
+					NextRetryAfter: deadline,
+					LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: nonCapacityError},
 				}
 			},
 		},
@@ -875,4 +890,223 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 			}
 		})
 	}
+}
+
+func TestAntigravityThinkingGroupsStaticGroupInheritsWebSearch(t *testing.T) {
+	client := newFakeAntigravityKVClient()
+	useFakeAntigravityKVClient(t, client, true, nil)
+	auth := newIssue7865TestAuth(t.Name())
+	scope := strings.Repeat("c", 64)
+	auth.Attributes = map[string]string{cliproxyauth.AntigravityModelEnumHomeScopeAttribute: scope}
+	key := "antigravity:model-enums:v1:" + kvstore.HashKeyPart(auth.ID) + ":" + scope
+	writeSnapshot := func(webSearch map[string]bool) {
+		t.Helper()
+		client.values[key] = mustAntigravityJSON(t, map[string]any{
+			"scope": scope,
+			"models": map[string]string{
+				"gemini-4-neon-low":    "MODEL_PLACEHOLDER_M534",
+				"gemini-4-neon-medium": "MODEL_PLACEHOLDER_M533",
+				"gemini-4-neon-high":   "MODEL_PLACEHOLDER_M532",
+				"gemini-4-neon-xhigh":  "MODEL_PLACEHOLDER_M535",
+				"claude-opus-5-5-low":  "MODEL_CLAUDE_LOW",
+				"claude-opus-5-5-high": "MODEL_CLAUDE_HIGH",
+			},
+			"thinkingGroups": map[string]map[string]int{
+				"gemini-4-neon":   {"low": 262144, "medium": 262144, "high": 262144, "xhigh": 262144},
+				"claude-opus-5-5": {"low": 64000, "high": 64000},
+			},
+			"thinkingWebSearch": webSearch,
+		})
+	}
+	cfg := &config.Config{Home: config.HomeConfig{Enabled: true}}
+
+	// Upstream catalogs commonly list only gemini-3.5-flash-lite in webSearchModelIds,
+	// leaving thinkingWebSearch absent for gemini-4-neon variants.
+	writeSnapshot(nil)
+	for _, level := range []string{"low", "medium", "high"} {
+		t.Run("claude_"+level, func(t *testing.T) {
+			payload := `{"output_config":{"effort":"` + level + `"},"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`
+			got := captureAntigravityThinkingGroupRequest(t, cfg, auth, "gemini-4-neon-xhigh", sdktranslator.FormatClaude, payload, antigravityGeneratePath)
+			wantModel := "gemini-4-neon-" + level
+			if got.Get("model").Str != wantModel || got.Get("requestType").Str != "web_search" || !got.Get("request.tools.0.googleSearch").Exists() {
+				t.Fatalf("claude search on %s: got model=%q requestType=%q hasGoogleSearch=%v body=%s", wantModel, got.Get("model").Str, got.Get("requestType").Str, got.Get("request.tools.0.googleSearch").Exists(), got.Raw)
+			}
+		})
+	}
+
+	t.Run("claude_low_stream", func(t *testing.T) {
+		payload := `{"output_config":{"effort":"low"},"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`
+		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, "gemini-4-neon-xhigh", sdktranslator.FormatClaude, payload, antigravityStreamPath)
+		if got.Get("model").Str != "gemini-4-neon-low" || got.Get("requestType").Str != "web_search" || !got.Get("request.tools.0.googleSearch").Exists() {
+			t.Fatalf("claude stream search on gemini-4-neon-low: got model=%q requestType=%q hasGoogleSearch=%v body=%s", got.Get("model").Str, got.Get("requestType").Str, got.Get("request.tools.0.googleSearch").Exists(), got.Raw)
+		}
+	})
+
+	t.Run("openai_chat_high", func(t *testing.T) {
+		payload := `{"model":"gemini-4-neon-xhigh","reasoning_effort":"high","messages":[{"role":"user","content":"search query"}],"tools":[{"google_search":{}}]}`
+		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, "gemini-4-neon-xhigh", sdktranslator.FormatOpenAI, payload, antigravityGeneratePath)
+		if got.Get("model").Str != "gemini-4-neon-high" || got.Get("requestType").Str != "web_search" || !got.Get("request.tools.0.googleSearch").Exists() {
+			t.Fatalf("openai chat search on gemini-4-neon-high: got model=%q requestType=%q hasGoogleSearch=%v body=%s", got.Get("model").Str, got.Get("requestType").Str, got.Get("request.tools.0.googleSearch").Exists(), got.Raw)
+		}
+	})
+
+	t.Run("openai_responses_high", func(t *testing.T) {
+		payload := `{"model":"gemini-4-neon-xhigh","reasoning":{"effort":"high"},"input":"search query","tools":[{"type":"web_search"}]}`
+		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, "gemini-4-neon-xhigh", sdktranslator.FormatOpenAIResponse, payload, antigravityGeneratePath)
+		if got.Get("model").Str != "gemini-4-neon-high" || got.Get("requestType").Str != "web_search" || !got.Get("request.tools.0.googleSearch").Exists() {
+			t.Fatalf("openai responses search on gemini-4-neon-high: got model=%q requestType=%q hasGoogleSearch=%v body=%s", got.Get("model").Str, got.Get("requestType").Str, got.Get("request.tools.0.googleSearch").Exists(), got.Raw)
+		}
+	})
+
+	t.Run("non_search_static_group_stays_disabled", func(t *testing.T) {
+		payload := `{"output_config":{"effort":"low"},"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`
+		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, "claude-opus-5-5-high", sdktranslator.FormatClaude, payload, antigravityStreamPath)
+		if got.Get("model").Str != "claude-opus-5-5-low" || got.Get("requestType").Str == "web_search" || got.Get("request.tools.0.googleSearch").Exists() {
+			t.Fatalf("claude-opus-5-5-low should not inherit web search: %s", got.Raw)
+		}
+	})
+
+	t.Run("explicit_false_override_is_respected", func(t *testing.T) {
+		reg := registry.GetGlobalRegistry()
+		enabled := true
+		reg.RegisterClient(auth.ID+"-direct-ws", "antigravity", []*registry.ModelInfo{{
+			ID:                 "gemini-4-neon-high",
+			SupportsWebSearch:  true,
+			NativeCapabilities: &registry.NativeCapabilities{WebSearch: &enabled},
+		}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID + "-direct-ws") })
+
+		writeSnapshot(map[string]bool{"gemini-4-neon-high": false})
+		for _, tc := range []struct {
+			name    string
+			model   string
+			format  sdktranslator.Format
+			payload string
+		}{
+			{
+				name:    "switched_claude_high",
+				model:   "gemini-4-neon-xhigh",
+				format:  sdktranslator.FormatClaude,
+				payload: `{"output_config":{"effort":"high"},"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`,
+			},
+			{
+				name:    "direct_claude_same_effort",
+				model:   "gemini-4-neon-high",
+				format:  sdktranslator.FormatClaude,
+				payload: `{"output_config":{"effort":"high"},"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`,
+			},
+			{
+				name:    "direct_claude_no_effort",
+				model:   "gemini-4-neon-high",
+				format:  sdktranslator.FormatClaude,
+				payload: `{"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`,
+			},
+			{
+				name:    "direct_openai_same_effort",
+				model:   "gemini-4-neon-high",
+				format:  sdktranslator.FormatOpenAI,
+				payload: `{"model":"gemini-4-neon-high","reasoning_effort":"high","messages":[{"role":"user","content":"search query"}],"tools":[{"google_search":{}}]}`,
+			},
+			{
+				name:    "direct_openai_no_effort",
+				model:   "gemini-4-neon-high",
+				format:  sdktranslator.FormatOpenAI,
+				payload: `{"model":"gemini-4-neon-high","messages":[{"role":"user","content":"search query"}],"tools":[{"google_search":{}}]}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := captureAntigravityThinkingGroupRequest(t, cfg, auth, tc.model, tc.format, tc.payload, antigravityGeneratePath)
+				if got.Get("model").Str != "gemini-4-neon-high" || got.Get("requestType").Str == "web_search" || got.Get("request.tools.0.googleSearch").Exists() {
+					t.Fatalf("explicit false thinkingWebSearch override should be honored for %s: %s", tc.name, got.Raw)
+				}
+			})
+		}
+	})
+
+	t.Run("home_explicit_false_vetoes_claude_direct_when_snapshot_absent", func(t *testing.T) {
+		reg := registry.GetGlobalRegistry()
+		enabled := true
+		disabled := false
+		reg.RegisterClient(auth.ID+"-home-veto-ws", "antigravity", []*registry.ModelInfo{{
+			ID:                 "gemini-4-neon-high",
+			SupportsWebSearch:  true,
+			NativeCapabilities: &registry.NativeCapabilities{WebSearch: &enabled},
+		}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID + "-home-veto-ws") })
+
+		writeSnapshot(nil)
+		homeVetoInfo := &registry.ModelInfo{
+			ID:                 "gemini-4-neon-high",
+			SupportsWebSearch:  false,
+			NativeCapabilities: &registry.NativeCapabilities{WebSearch: &disabled},
+		}
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "same_effort",
+				payload: `{"output_config":{"effort":"high"},"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`,
+			},
+			{
+				name:    "no_effort",
+				payload: `{"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var body []byte
+				ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					var errRead error
+					body, errRead = io.ReadAll(r.Body)
+					if errRead != nil {
+						return nil, errRead
+					}
+					const response = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
+				}))
+				exec := NewAntigravityExecutor(cfg)
+				req := cliproxyexecutor.Request{
+					Model:    "gemini-4-neon-high",
+					Payload:  []byte(tc.payload),
+					Metadata: map[string]any{"cliproxy.resolved_home_model_info": homeVetoInfo},
+				}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatGemini, OriginalRequest: req.Payload}
+				if _, errExecute := exec.Execute(ctx, auth, req, opts); errExecute != nil {
+					t.Fatal(errExecute)
+				}
+				got := ojson.ParseBytes(body)
+				if got.Get("model").Str != "gemini-4-neon-high" || got.Get("requestType").Str == "web_search" || got.Get("request.tools.0.googleSearch").Exists() {
+					t.Fatalf("Home explicit false veto should block Claude direct search when snapshot absent (%s): %s", tc.name, got.Raw)
+				}
+			})
+		}
+	})
+
+	t.Run("persisted_thinking_web_search_true_applies_to_direct_claude_request_without_registry_entry", func(t *testing.T) {
+		t.Setenv("USE_AICODE", "")
+		useFakeAntigravityKVClient(t, nil, false, nil)
+		persistAuth := newIssue7865TestAuth(t.Name())
+		const customModel = "gemini-4-neon-ultra-turbo"
+		persistAuth.Metadata[sdkauth.AntigravityPersistedHintsMetaKey] = sdkauth.BuildPersistedAntigravityCapabilityHints(
+			"project-1",
+			sdkauth.AntigravityModelBaseURLDaily,
+			sdkauth.AntigravityModelCapabilityHints{
+				ModelIDs:          map[string]struct{}{customModel: {}},
+				ThinkingWebSearch: map[string]bool{customModel: true},
+				GrantFingerprint:  cliproxyauth.AntigravityAuthGrantFingerprint(persistAuth),
+				RouteFingerprint:  sdkauth.AntigravityCapabilityRouteFingerprint("", sdkauth.AntigravityUserAgent()),
+				ExpiresAt:         time.Now().Add(time.Hour),
+			},
+		)
+		localCfg := &config.Config{}
+		sel := cliproxyauth.SelectAntigravityModel(t.Context(), persistAuth, customModel, "", localCfg)
+		if sel.ID != customModel || !sel.WebSearch || !sel.WebSearchExplicit {
+			t.Fatalf("SelectAntigravityModel(persisted direct true) = %+v, want WebSearch=true WebSearchExplicit=true", sel)
+		}
+		payload := `{"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Perform a web search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}]}`
+		got := captureAntigravityThinkingGroupRequest(t, localCfg, persistAuth, customModel, sdktranslator.FormatClaude, payload, antigravityGeneratePath)
+		if got.Get("model").Str != customModel || got.Get("requestType").Str != "web_search" || !got.Get("request.tools.0.googleSearch").Exists() {
+			t.Fatalf("persisted thinking_web_search=true direct Claude request lost web search: %s", got.Raw)
+		}
+	})
 }

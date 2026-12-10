@@ -5121,3 +5121,48 @@ func TestRegressionIssue6505_DevinClaudeStreamingNoFullInputEstimate(t *testing.
 		runTest(t, 10, 0)
 	})
 }
+
+func TestDevinExecutor_ResponsesInputSystemAndDeveloperReachSystemPrompt(t *testing.T) {
+	for _, role := range []string{"system", "developer"} {
+		t.Run(role, func(t *testing.T) {
+			responsesPayload := []byte(`{
+				"model": "devin/swe-2",
+				"stream": false,
+				"input": [
+					{"role": "` + role + `", "content": "MARKER-123: you are a terse assistant."},
+					{"role": "user", "content": "Reply with exactly: OK"}
+				]
+			}`)
+
+			interactionsJSON := sdktranslator.TranslateRequest(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatInteractions, "devin/swe-2", responsesPayload, false)
+			systemPrompt, prompts, tools, temp, maxTokens, sessionID, cascadeID, _, _ := parseInteractionsPayload(interactionsJSON, responsesPayload)
+
+			wantSys := "MARKER-123: you are a terse assistant."
+			if systemPrompt != wantSys {
+				t.Fatalf("systemPrompt = %q, want %q (interactions: %s)", systemPrompt, wantSys, string(interactionsJSON))
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("len(prompts) = %d, want 1 (%+v)", len(prompts), prompts)
+			}
+			if prompts[0].Source != 1 || prompts[0].Content != "Reply with exactly: OK" {
+				t.Fatalf("prompts[0] = %+v, want user prompt 'Reply with exactly: OK'", prompts[0])
+			}
+
+			logBody := helps.BuildDevinUpstreamLogBody(
+				interactionsJSON,
+				false,
+				"swe-2",
+				systemPrompt,
+				prompts,
+				tools,
+				temp,
+				maxTokens,
+				sessionID,
+				cascadeID,
+			)
+			if !strings.Contains(string(logBody), `"system_prompt": "MARKER-123: you are a terse assistant."`) {
+				t.Fatalf("expected system_prompt in Devin upstream log body: %s", string(logBody))
+			}
+		})
+	}
+}

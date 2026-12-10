@@ -681,6 +681,32 @@ func TestDetectClaudeCodeRequestAcceptsConfiguredNativeEntrypoints(t *testing.T)
 	if unconfirmed := DetectClaudeCodeRequest(missingBetaHeaders, payload, false, cfg); unconfirmed.Confirmed || unconfirmed.StrongSignals {
 		t.Fatalf("configured entrypoint without strong signals = %#v, want unconfirmed", unconfirmed)
 	}
+
+	t.Run("claude-desktop-3p without session header", func(t *testing.T) {
+		desktopHeaders := confirmedClaudeCodeHeaders()
+		desktopHeaders.Set("User-Agent", "claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.334)")
+		desktopHeaders.Del(ClaudeCodeSessionHeader)
+
+		if det := DetectClaudeCodeRequest(desktopHeaders, payload, false); det.Confirmed || det.NativeClient {
+			t.Fatalf("default detection = %#v, want claude-desktop-3p unconfirmed by default", det)
+		}
+
+		desktopCfg := &config.Config{
+			ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+				NativeEntrypoints: []string{"claude-desktop-3p"},
+			},
+		}
+		det := DetectClaudeCodeRequest(desktopHeaders, payload, false, desktopCfg)
+		if !det.Confirmed || !det.StrongSignals || !det.NativeClient {
+			t.Fatalf("configured detection = %#v, want confirmed claude-desktop-3p without X-Claude-Code-Session-Id", det)
+		}
+		if det.Entrypoint != "claude-desktop-3p" || det.Subclient != "claude-desktop-3p" || det.AgentSDKVersion != "0.3.334" {
+			t.Fatalf("configured detection identity = %#v, want claude-desktop-3p / claude-desktop-3p / 0.3.334", det)
+		}
+		if missingMeta := DetectClaudeCodeRequest(desktopHeaders, []byte(`{"messages":[]}`), false, desktopCfg); missingMeta.Confirmed || missingMeta.MetadataUserID {
+			t.Fatalf("missing metadata.user_id detection = %#v, want unconfirmed", missingMeta)
+		}
+	})
 }
 
 func TestDetectClaudeCodeRequestAcceptsBackgroundSessionXApp(t *testing.T) {

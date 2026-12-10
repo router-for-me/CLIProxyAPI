@@ -378,7 +378,7 @@ func TestStreamCallbacksCarryStructuredPluginErrors(t *testing.T) {
 			return err
 		}},
 		{"close", func(host *Host, streamID string) error {
-			_, err := host.callHostStreamClose([]byte(`{"stream_id":"` + streamID + `","error_detail":` + detail + `}`))
+			_, err := host.callHostStreamClose(context.Background(), []byte(`{"stream_id":"`+streamID+`","error_detail":`+detail+`}`))
 			return err
 		}},
 	} {
@@ -412,7 +412,7 @@ func TestStreamCallbacksKeepPlainErrorStrings(t *testing.T) {
 	host := New()
 	streamID, chunks, cleanup := host.streams.open(context.Background())
 	t.Cleanup(cleanup)
-	if _, err := host.callHostStreamClose([]byte(`{"stream_id":"` + streamID + `","error":"boom"}`)); err != nil {
+	if _, err := host.callHostStreamClose(context.Background(), []byte(`{"stream_id":"`+streamID+`","error":"boom"}`)); err != nil {
 		t.Fatalf("stream close callback error = %v", err)
 	}
 	chunk := <-chunks
@@ -706,7 +706,7 @@ func TestStreamCallbacksPreserveCredentialScopedPluginErrors(t *testing.T) {
 			return err
 		}},
 		{"close", func(host *Host, streamID string) error {
-			_, err := host.callHostStreamClose([]byte(`{"stream_id":"` + streamID + `","error_detail":` + detail + `}`))
+			_, err := host.callHostStreamClose(context.Background(), []byte(`{"stream_id":"`+streamID+`","error_detail":`+detail+`}`))
 			return err
 		}},
 	} {
@@ -765,7 +765,7 @@ func TestPluginExecutorStream429CredentialScopedCoolsEntireCredential(t *testing
 				executeStream: func(ctx context.Context, _ pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
 					streamCalls++
 					streamID, chunks, cleanup := host.streams.open(ctx)
-					if _, errClose := host.callHostStreamClose([]byte(`{"stream_id":"` + streamID + `","error_detail":` + tc.detail + `}`)); errClose != nil {
+					if _, errClose := host.callHostStreamClose(context.Background(), []byte(`{"stream_id":"`+streamID+`","error_detail":`+tc.detail+`}`)); errClose != nil {
 						cleanup()
 						return pluginapi.ExecutorStreamResponse{}, errClose
 					}

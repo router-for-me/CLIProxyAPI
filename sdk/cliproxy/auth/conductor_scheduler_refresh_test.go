@@ -356,6 +356,46 @@ func TestManager_DevinPublishedRoutesRequireExactSelectionWhenNeeded(t *testing.
 	}
 }
 
+func TestManager_AuthSupportsExactSuffixedOpenAICompatModel(t *testing.T) {
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	reg := registry.GetGlobalRegistry()
+	auth := &Auth{
+		ID:       t.Name() + "/compat",
+		Provider: "openai-compatible-suffixed",
+		Status:   StatusActive,
+	}
+	manager.executors[auth.Provider] = schedulerTestExecutor{provider: auth.Provider}
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("register auth: %v", errReg)
+	}
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{
+		{ID: "auto(medium)"},
+	})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	for _, tc := range []struct {
+		model string
+		want  bool
+	}{
+		{model: "auto(medium)", want: true},
+		{model: "auto", want: false},
+		{model: "auto(high)", want: false},
+	} {
+		if got := manager.authSupportsRouteModel(reg, auth, tc.model); got != tc.want {
+			t.Fatalf("authSupportsRouteModel(%q) = %t, want %t", tc.model, got, tc.want)
+		}
+	}
+
+	selected, _, errLegacy := manager.pickNextLegacy(context.Background(), auth.Provider, "auto(medium)", cliproxyexecutor.Options{}, nil)
+	if errLegacy != nil || selected == nil || selected.ID != auth.ID {
+		t.Fatalf("pickNextLegacy(auto(medium)) = (%v, %v), want %q", selected, errLegacy, auth.ID)
+	}
+	selectedMixed, _, _, errMixed := manager.pickNextMixedLegacy(context.Background(), []string{auth.Provider}, "auto(medium)", cliproxyexecutor.Options{}, nil)
+	if errMixed != nil || selectedMixed == nil || selectedMixed.ID != auth.ID {
+		t.Fatalf("pickNextMixedLegacy(auto(medium)) = (%v, %v), want %q", selectedMixed, errMixed, auth.ID)
+	}
+}
+
 func TestManager_DevinNativeRoutePreservesMixedSchedulerOrder(t *testing.T) {
 	const model = "devin/swe-2"
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)

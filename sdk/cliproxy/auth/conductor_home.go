@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -426,6 +427,7 @@ type homeDispatchModelInfo struct {
 	MaxCompletionTokens        int                          `json:"max_completion_tokens,omitempty"`
 	Thinking                   *registry.ThinkingSupport    `json:"thinking,omitempty"`
 	NativeCapabilities         *registry.NativeCapabilities `json:"native_capabilities,omitempty"`
+	SupportsDecisions          *bool                        `json:"supports_decisions,omitempty"`
 	SupportConfigurationUpdate *bool                        `json:"support_configuration_update,omitempty"`
 	UserDefined                bool                         `json:"user_defined"`
 }
@@ -443,6 +445,7 @@ func (m *homeDispatchModelInfo) registryModelInfo() *registry.ModelInfo {
 		MaxCompletionTokens:        m.MaxCompletionTokens,
 		Thinking:                   m.Thinking,
 		NativeCapabilities:         m.NativeCapabilities,
+		SupportsDecisions:          m.SupportsDecisions != nil && *m.SupportsDecisions,
 		SupportConfigurationUpdate: m.SupportConfigurationUpdate != nil && *m.SupportConfigurationUpdate,
 		UserDefined:                m.UserDefined,
 	}
@@ -1117,6 +1120,12 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		requestedModel = requestedModelFromMetadata(opts.Metadata, model)
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
+	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
+		if pinnedAuthID != "" && pinnedAuthID != committedID {
+			return nil, antigravityCredentialReplayError()
+		}
+		pinnedAuthID = committedID
+	}
 	retryRound := homeRetryRoundFromMetadata(opts.Metadata)
 	excludedAuthIDList := homeExcludedAuthIDsFromMetadata(opts.Metadata)
 	excludedAuthIDs := make(map[string]struct{}, len(excludedAuthIDList))
@@ -1208,10 +1217,11 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			return nil, &Error{Code: "auth_not_found", Message: "pinned auth is unavailable in the current retry round", HTTPStatus: http.StatusServiceUnavailable}
 		}
 	}
-	if opts.SourceFormat == translator.FormatOpenAIDecisions {
-		capabilities, ok := client.(interface{ SupportsCopilotDecisions() bool })
-		if !ok || !capabilities.SupportsCopilotDecisions() {
-			return nil, &Error{Code: "unsupported_endpoint", Message: "Home does not support Copilot Decisions scheduling. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
+	decisions := opts.SourceFormat == translator.FormatOpenAIDecisions
+	if decisions {
+		capabilities, ok := client.(interface{ SupportsDecisions() bool })
+		if !ok || !capabilities.SupportsDecisions() {
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home does not support Decisions scheduling. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
 		}
 	}
 	pending, errBegin := registry.BeginDispatch()
@@ -1231,6 +1241,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	expectedAffinityProvider := homeAffinityProvider(opts)
 	defaultLCP := lcpID != "" && expectedAffinityProvider == ""
 	var routeKey, expectedRouteGrant string
+	var expectedRouteVersion uint64
 	var verifiedRoute bool
 	if defaultLCP {
 		routeKey = homeLCPRouteKey(opts.Metadata, lcpID)
@@ -1248,21 +1259,74 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 				return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route does not match its bound credential", HTTPStatus: http.StatusServiceUnavailable}
 			}
 			expectedAffinityProvider, sessionRes.matchedLCPAuthID = route.provider, route.authID
-			expectedRouteGrant, verifiedRoute = route.lcpRouteGrant, true
+			expectedRouteGrant, expectedRouteVersion, verifiedRoute = route.lcpRouteGrant, route.lcpRouteVersion, true
 		} else if isRealHomeBoundAuthID(sessionRes.matchedLCPAuthID) {
 			pending.End()
 			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route could not be verified", HTTPStatus: http.StatusServiceUnavailable}
 		}
 	}
+	var affinitySelector *SessionAffinitySelector
+	m.selectorMu.Lock()
+	currentSelector := m.selector
+	m.selectorMu.Unlock()
+	affinitySelector, _ = currentSelector.(*SessionAffinitySelector)
+	selectionModel := sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey)
+	if selectionModel == "" {
+		selectionModel = authSelectionModelFromOptions(opts, model)
+	}
+	if selectionModel == "" {
+		selectionModel = requestedModel
+	}
+	isDerivedLCPChild := lcpID != "" && sessionRes.lcpBoundSessionID != "" && sessionRes.lcpBoundSessionID != lcpID
+	implicitLCPPin := false
+	implicitLCPBoundSessionID := ""
+	implicitLCPBoundKey := ""
 	if lcpID != "" && isRealHomeBoundAuthID(sessionRes.matchedLCPAuthID) {
 		if pinnedAuthID != "" && pinnedAuthID != sessionRes.matchedLCPAuthID {
 			pending.End()
 			return nil, &Error{Code: "session_auth_unavailable", Message: "pinned credential does not match the bound Home session", HTTPStatus: http.StatusServiceUnavailable}
 		}
-		pinnedAuthID = sessionRes.matchedLCPAuthID
-		if _, excluded := excludedAuthIDs[pinnedAuthID]; excluded {
-			pending.End()
-			return nil, &Error{Code: "session_auth_unavailable", Message: "bound Home session credential is unavailable", HTTPStatus: http.StatusServiceUnavailable}
+		if pinnedAuthID == "" && !isAntigravityKeepalive {
+			if _, excluded := excludedAuthIDs[sessionRes.matchedLCPAuthID]; excluded {
+				allowDerivedBypass := isDerivedLCPChild &&
+					!(sessionRes.crossAccount && expectedAffinityProvider == "antigravity") &&
+					(affinitySelector == nil || !affinitySelector.rebindNeverForModel(selectionModel))
+				if allowDerivedBypass && defaultLCP && routeKey != "" {
+					if childRoute, hasChildRoute := m.homeSessionAliases.peekEntry(time.Now(), routeKey); hasChildRoute && childRoute.authID == sessionRes.matchedLCPAuthID {
+						allowDerivedBypass = false
+					}
+				}
+				if allowDerivedBypass {
+					sessionRes.previousLCPAuthID = sessionRes.matchedLCPAuthID
+					sessionRes.matchedLCPAuthID = ""
+					if defaultLCP {
+						expectedAffinityProvider = ""
+						expectedRouteGrant = ""
+						expectedRouteVersion = 0
+						verifiedRoute = false
+					}
+				} else {
+					pending.End()
+					return nil, &Error{Code: "session_auth_unavailable", Message: "bound Home session credential is unavailable", HTTPStatus: http.StatusServiceUnavailable}
+				}
+			} else {
+				implicitLCPPin = true
+				implicitLCPBoundSessionID = lcpID
+				if sessionRes.lcpBoundSessionID != "" {
+					implicitLCPBoundSessionID = sessionRes.lcpBoundSessionID
+				}
+				implicitLCPBoundKey = routeKey
+				if defaultLCP && sessionRes.lcpBoundSessionID != "" {
+					implicitLCPBoundKey = homeLCPRouteKey(opts.Metadata, sessionRes.lcpBoundSessionID)
+				}
+				pinnedAuthID = sessionRes.matchedLCPAuthID
+			}
+		} else {
+			pinnedAuthID = sessionRes.matchedLCPAuthID
+			if _, excluded := excludedAuthIDs[pinnedAuthID]; excluded {
+				pending.End()
+				return nil, &Error{Code: "session_auth_unavailable", Message: "bound Home session credential is unavailable", HTTPStatus: http.StatusServiceUnavailable}
+			}
 		}
 	}
 	sessionID, parentSessionID := sessionRes.sessionID, sessionRes.parentSessionID
@@ -1323,78 +1387,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	}
 	credentialPolicy := credentialPolicyFromContext(ctx)
 	var raw []byte
-	var errRPop error
-	if hierarchyClient, okHierarchy := client.(homeDispatchSessionHierarchyDispatcher); okHierarchy {
-		var retryRoundPtr *int
-		if retryRound >= 0 {
-			retryRoundPtr = &retryRound
-		}
-		raw, errRPop = hierarchyClient.RPopAuthWithSessionHierarchy(ctx, requestedModel, sessionID, parentSessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy, retryRoundPtr, excludedAuthIDList, pinnedAuthID)
-	} else if credentialPolicy == "" {
-		if retryRoundClient, okRetryRound := client.(homeDispatchRetryRoundConstraintsDispatcher); okRetryRound {
-			raw, errRPop = retryRoundClient.RPopAuthWithRetryRoundConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), retryRound, excludedAuthIDList, pinnedAuthID)
-		} else if constrainedClient, okConstraints := client.(homeDispatchConstraintsDispatcher); okConstraints {
-			raw, errRPop = constrainedClient.RPopAuthWithConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), excludedAuthIDList, pinnedAuthID)
-		} else {
-			raw, errRPop = client.RPopAuth(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata))
-		}
-	} else if retryRoundPolicyClient, okRetryRound := client.(homeCredentialPolicyRetryRoundConstraintsDispatcher); okRetryRound {
-		raw, errRPop = retryRoundPolicyClient.RPopAuthWithPolicyAndRetryRoundConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy, retryRound, excludedAuthIDList, pinnedAuthID)
-	} else if policyClient, okPolicy := client.(homeCredentialPolicyDispatcher); okPolicy {
-		if constrainedClient, okConstraints := client.(homeCredentialPolicyConstraintsDispatcher); okConstraints {
-			raw, errRPop = constrainedClient.RPopAuthWithPolicyAndConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy, excludedAuthIDList, pinnedAuthID)
-		} else {
-			raw, errRPop = policyClient.RPopAuthWithPolicy(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy)
-		}
-	} else {
-		pending.End()
-		return nil, &Error{Code: "home_unavailable", Message: "home dispatcher does not support credential policies", HTTPStatus: http.StatusServiceUnavailable}
-	}
-	if errRPop != nil {
-		if home.IsAmbiguousDispatchError(errRPop) {
-			client.AbortAmbiguousDispatch()
-		}
-		pending.End()
-		if errors.Is(errRPop, home.ErrAuthNotFound) {
-			return nil, &Error{Code: "auth_not_found", Message: errRPop.Error(), HTTPStatus: http.StatusServiceUnavailable}
-		}
-		return nil, &Error{Code: "home_unavailable", Message: errRPop.Error(), Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
-	}
-
-	envelope, errEnvelope := decodeHomeDispatchConcurrencyEnvelope(raw)
-	if errEnvelope != nil {
-		if envelope.Present {
-			client.AbortAmbiguousDispatch()
-		}
-		pending.End()
-		if envelope.Present {
-			return nil, invalidHomeConcurrencyResponse("Home returned malformed concurrency tuple")
-		}
-		return nil, &Error{Code: "invalid_auth", Message: "home returned invalid auth payload", HTTPStatus: http.StatusBadGateway}
-	}
-
-	kind := "http"
-	if cliproxyexecutor.DownstreamWebsocket(ctx) {
-		kind = "websocket"
-	} else if opts.Stream {
-		kind = "stream"
-	}
-	baseScope := executionregistry.ScopeSpec{
-		RequestID: logging.GetRequestID(ctx),
-		Model:     requestedModel,
-		Kind:      kind,
-		StartedAt: time.Now(),
-	}
+	var envelope homeDispatchConcurrencyEnvelope
+	var baseScope executionregistry.ScopeSpec
 	var scope *executionregistry.Scope
-	if envelope.Present {
-		var errInstall error
-		scope, errInstall = installHomeConcurrencyScope(registry, pending, envelope.Tuple, baseScope)
-		if errInstall != nil {
-			client.AbortAmbiguousDispatch()
-			pending.End()
-			return nil, homeConcurrencyInstallError(errInstall)
-		}
-	}
 	endScope := func() {
 		if scope != nil {
 			scope.End("local_validation_failed")
@@ -1402,14 +1397,177 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		}
 		pending.End()
 	}
-	if errHome := decodeHomeDispatchError(raw); errHome != nil {
-		if envelope.Present {
-			client.AbortAmbiguousDispatch()
-			endScope()
-			return nil, invalidHomeConcurrencyResponse("Home returned both accounted concurrency and an error")
+	var initialPinnedErr error
+	var locallyExcludedAuthID string
+	transientFailoverWithoutRebind := false
+	preferInitialCooldownErr := func(fallback error) error {
+		if isSchedulerRejectError(fallback) {
+			return fallback
 		}
-		pending.End()
-		return nil, errHome
+		if initialPinnedErr != nil && isHomeDispatchCooldownError(initialPinnedErr) && !isHomeDispatchCooldownError(fallback) {
+			return initialPinnedErr
+		}
+		return fallback
+	}
+	releaseImplicitLCPPin := func(dispatchErr error) bool {
+		if !implicitLCPPin || pinnedAuthID == "" {
+			return false
+		}
+		if sessionRes.crossAccount && expectedAffinityProvider == "antigravity" {
+			return false
+		}
+		if !isHomeImplicitLCPPinUnavailableError(dispatchErr) {
+			return false
+		}
+		if affinitySelector != nil && affinitySelector.rebindNeverForModel(selectionModel) {
+			return false
+		}
+		failedAuthID := pinnedAuthID
+		isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+		persistentRebind := true
+		if affinitySelector != nil && affinitySelector.rebindOnQuotaOnly && !isHomeImplicitLCPPinRebindError(dispatchErr) {
+			persistentRebind = false
+		}
+		if !isFork && !isDerivedLCPChild && persistentRebind {
+			if affinitySelector != nil && affinitySelector.matcher != nil && implicitLCPBoundSessionID != "" {
+				lcpProvider := sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey)
+				if lcpProvider == "" {
+					lcpProvider = homeDefaultLCPProvider
+				}
+				nsModel := canonicalModelKey(sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey))
+				if nsModel == "" {
+					nsModel = canonicalModelKey(requestedModel)
+				}
+				if namespace := affinitySelector.lcpNamespaceForProvider(lcpProvider, nsModel, opts.Metadata); namespace != "" {
+					accessGen, _ := opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey].(uint64)
+					affinitySelector.matcher.UnbindSessionBefore(namespace, implicitLCPBoundSessionID, failedAuthID, accessGen)
+					if latest, okLatest := affinitySelector.matcher.PeekLatestSessionBindingInNamespace(namespace, implicitLCPBoundSessionID); okLatest && latest.AuthID == failedAuthID {
+						return false
+					}
+					if defaultLCP && implicitLCPBoundKey != "" {
+						if _, conflicted := m.homeSessionAliases.releaseLCPRoute(implicitLCPBoundKey, failedAuthID, expectedRouteGrant, expectedRouteVersion, time.Now()); conflicted {
+							return false
+						}
+					}
+				}
+			} else if defaultLCP && implicitLCPBoundKey != "" {
+				if _, conflicted := m.homeSessionAliases.releaseLCPRoute(implicitLCPBoundKey, failedAuthID, expectedRouteGrant, expectedRouteVersion, time.Now()); conflicted {
+					return false
+				}
+			}
+		} else if !persistentRebind {
+			transientFailoverWithoutRebind = true
+		}
+		if _, alreadyExcluded := excludedAuthIDs[failedAuthID]; !alreadyExcluded {
+			excludedAuthIDs[failedAuthID] = struct{}{}
+			excludedAuthIDList = append(excludedAuthIDList, failedAuthID)
+		}
+		locallyExcludedAuthID = failedAuthID
+		initialPinnedErr = dispatchErr
+		pinnedAuthID = ""
+		implicitLCPPin = false
+		sessionRes.previousLCPAuthID = failedAuthID
+		sessionRes.matchedLCPAuthID = ""
+		if defaultLCP {
+			expectedAffinityProvider = ""
+			expectedRouteGrant = ""
+			expectedRouteVersion = 0
+			verifiedRoute = false
+		}
+		return true
+	}
+
+	for {
+		var errRPop error
+		if hierarchyClient, okHierarchy := client.(homeDispatchSessionHierarchyDispatcher); okHierarchy {
+			var retryRoundPtr *int
+			if retryRound >= 0 {
+				retryRoundPtr = &retryRound
+			}
+			raw, errRPop = hierarchyClient.RPopAuthWithSessionHierarchy(ctx, requestedModel, sessionID, parentSessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy, retryRoundPtr, excludedAuthIDList, pinnedAuthID)
+		} else if credentialPolicy == "" {
+			if retryRoundClient, okRetryRound := client.(homeDispatchRetryRoundConstraintsDispatcher); okRetryRound {
+				raw, errRPop = retryRoundClient.RPopAuthWithRetryRoundConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), retryRound, excludedAuthIDList, pinnedAuthID)
+			} else if constrainedClient, okConstraints := client.(homeDispatchConstraintsDispatcher); okConstraints {
+				raw, errRPop = constrainedClient.RPopAuthWithConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), excludedAuthIDList, pinnedAuthID)
+			} else {
+				raw, errRPop = client.RPopAuth(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata))
+			}
+		} else if retryRoundPolicyClient, okRetryRound := client.(homeCredentialPolicyRetryRoundConstraintsDispatcher); okRetryRound {
+			raw, errRPop = retryRoundPolicyClient.RPopAuthWithPolicyAndRetryRoundConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy, retryRound, excludedAuthIDList, pinnedAuthID)
+		} else if policyClient, okPolicy := client.(homeCredentialPolicyDispatcher); okPolicy {
+			if constrainedClient, okConstraints := client.(homeCredentialPolicyConstraintsDispatcher); okConstraints {
+				raw, errRPop = constrainedClient.RPopAuthWithPolicyAndConstraints(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy, excludedAuthIDList, pinnedAuthID)
+			} else {
+				raw, errRPop = policyClient.RPopAuthWithPolicy(ctx, requestedModel, sessionID, dispatchHeaders, homeAuthCountFromMetadata(opts.Metadata), credentialPolicy)
+			}
+		} else {
+			pending.End()
+			return nil, &Error{Code: "home_unavailable", Message: "home dispatcher does not support credential policies", HTTPStatus: http.StatusServiceUnavailable}
+		}
+		if errRPop != nil {
+			if home.IsAmbiguousDispatchError(errRPop) {
+				client.AbortAmbiguousDispatch()
+			}
+			if errors.Is(errRPop, home.ErrAuthNotFound) {
+				errNotFound := &Error{Code: "auth_not_found", Message: errRPop.Error(), HTTPStatus: http.StatusServiceUnavailable}
+				if releaseImplicitLCPPin(errNotFound) {
+					continue
+				}
+				pending.End()
+				return nil, preferInitialCooldownErr(errNotFound)
+			}
+			pending.End()
+			return nil, preferInitialCooldownErr(&Error{Code: "home_unavailable", Message: errRPop.Error(), Retryable: true, HTTPStatus: http.StatusServiceUnavailable})
+		}
+
+		var errEnvelope error
+		envelope, errEnvelope = decodeHomeDispatchConcurrencyEnvelope(raw)
+		if errEnvelope != nil {
+			if envelope.Present {
+				client.AbortAmbiguousDispatch()
+			}
+			pending.End()
+			if envelope.Present {
+				return nil, invalidHomeConcurrencyResponse("Home returned malformed concurrency tuple")
+			}
+			return nil, &Error{Code: "invalid_auth", Message: "home returned invalid auth payload", HTTPStatus: http.StatusBadGateway}
+		}
+
+		kind := "http"
+		if cliproxyexecutor.DownstreamWebsocket(ctx) {
+			kind = "websocket"
+		} else if opts.Stream {
+			kind = "stream"
+		}
+		baseScope = executionregistry.ScopeSpec{
+			RequestID: logging.GetRequestID(ctx),
+			Model:     requestedModel,
+			Kind:      kind,
+			StartedAt: time.Now(),
+		}
+		if envelope.Present {
+			var errInstall error
+			scope, errInstall = installHomeConcurrencyScope(registry, pending, envelope.Tuple, baseScope)
+			if errInstall != nil {
+				client.AbortAmbiguousDispatch()
+				pending.End()
+				return nil, homeConcurrencyInstallError(errInstall)
+			}
+		}
+		if errHome := decodeHomeDispatchError(raw); errHome != nil {
+			if envelope.Present {
+				client.AbortAmbiguousDispatch()
+				endScope()
+				return nil, invalidHomeConcurrencyResponse("Home returned both accounted concurrency and an error")
+			}
+			if releaseImplicitLCPPin(errHome) {
+				continue
+			}
+			pending.End()
+			return nil, preferInitialCooldownErr(errHome)
+		}
+		break
 	}
 
 	var dispatch homeAuthDispatchResponse
@@ -1460,6 +1618,13 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		endScope()
 		return nil, errContinuation
 	}
+	if locallyExcludedAuthID != "" && strings.TrimSpace(auth.ID) == locallyExcludedAuthID {
+		endScope()
+		if initialPinnedErr != nil {
+			return nil, initialPinnedErr
+		}
+		return nil, &Error{Code: "auth_unavailable", Message: "home returned an unavailable bound credential", HTTPStatus: http.StatusServiceUnavailable}
+	}
 	if pinnedAuthID != "" && strings.TrimSpace(auth.ID) != pinnedAuthID {
 		endScope()
 		if isAntigravityKeepalive {
@@ -1483,11 +1648,16 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			auth.CopilotCatalog = copilot.UnavailableCatalog
 		}
 	}
-	if opts.SourceFormat == translator.FormatOpenAIDecisions {
+	if decisions {
 		info := dispatch.ModelInfo
-		if logicalProvider != copilot.Provider || info == nil || info.ID != canonicalModelKey(dispatch.Model) {
+		// Older Home versions confirm Copilot Decisions with matching model info alone.
+		confirmed := logicalProvider == copilot.Provider
+		if info != nil && info.SupportsDecisions != nil {
+			confirmed = *info.SupportsDecisions
+		}
+		if !confirmed || info == nil || info.ID != canonicalModelKey(dispatch.Model) {
 			endScope()
-			return nil, &Error{Code: "unsupported_endpoint", Message: "Home did not return matching Copilot model information for Decisions. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
+			return nil, &Error{Code: "unsupported_endpoint", Message: "Home did not confirm Decisions for the selected model. Update CLIProxyAPIHome.", HTTPStatus: http.StatusBadGateway}
 		}
 	}
 	executorKey := executorKeyFromAuth(&auth)
@@ -1572,13 +1742,22 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			return nil, errEnd
 		}
 	}
-	if defaultLCP {
+	var claimedRouteVersion uint64
+	var claimedRouteGrant string
+	if defaultLCP && !transientFailoverWithoutRebind {
 		cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
 		grant := homeLCPRouteGrant(&auth)
-		if (verifiedRoute && expectedRouteGrant != grant) || !m.homeSessionAliases.claimLCPRoute(routeKey, canonicalLCPProvider(logicalProvider), strings.TrimSpace(auth.ID), grant, homeSessionAliasTTL(cfg), time.Now()) {
+		if verifiedRoute && expectedRouteGrant != grant {
 			selection.End("home_lcp_route_conflict")
 			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route changed during dispatch", HTTPStatus: http.StatusServiceUnavailable}
 		}
+		version, claimed := m.homeSessionAliases.claimLCPRoute(routeKey, canonicalLCPProvider(logicalProvider), strings.TrimSpace(auth.ID), grant, homeSessionAliasTTL(cfg), time.Now())
+		if !claimed {
+			selection.End("home_lcp_route_conflict")
+			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route changed during dispatch", HTTPStatus: http.StatusServiceUnavailable}
+		}
+		claimedRouteVersion = version
+		claimedRouteGrant = grant
 	}
 	selection.SelectionID = strings.TrimSpace(dispatch.SelectionID)
 	selection.CanonicalSessionID = sessionID
@@ -1589,6 +1768,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		selection.sessionAffinityCallerScope = sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 		selection.sessionAffinityModel = sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey)
 		selection.lcpAccessGeneration, _ = opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey].(uint64)
+		selection.lcpRouteVersion = claimedRouteVersion
+		selection.lcpRouteGrant = claimedRouteGrant
+		selection.lcpSkipOnResultTouch = transientFailoverWithoutRebind
 		selection.isLCPFork, _ = opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 		selection.isLCPCompaction, _ = opts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool)
 		selection.lcpNodeKind = sessionMetadataString(opts.Metadata, cliproxyexecutor.NodeKindMetadataKey)
@@ -1607,7 +1789,50 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 		}
 	}
+	if selection.lcpAffinitySessionID != "" {
+		selection.lcpPreserveCrossAccountPin = crossAccount && canonicalLCPProvider(logicalProvider) == "antigravity"
+	}
 	return selection, nil
+}
+
+func isHomeImplicitLCPPinUnavailableError(err error) bool {
+	if err == nil || isSchedulerRejectError(err) {
+		return false
+	}
+	var authErr *Error
+	if errors.As(err, &authErr) && authErr != nil {
+		switch strings.ToLower(strings.TrimSpace(authErr.Code)) {
+		case "model_cooldown", "auth_not_found", "auth_unavailable":
+			return true
+		}
+	}
+	return false
+}
+
+func isHomeImplicitLCPPinRebindError(err error) bool {
+	if err == nil || isSchedulerRejectError(err) {
+		return false
+	}
+	var authErr *Error
+	if errors.As(err, &authErr) && authErr != nil {
+		switch strings.ToLower(strings.TrimSpace(authErr.Code)) {
+		case "model_cooldown", "auth_not_found":
+			return true
+		}
+	}
+	return shouldRebindSessionAffinityOnError(resultErrorFromError(err))
+}
+
+func isHomeDispatchCooldownError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var cooldown *homeDispatchRetryAfterError
+	if errors.As(err, &cooldown) && cooldown != nil {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "model_cooldown")
 }
 
 func homeRetryRoundFromMetadata(metadata map[string]any) int {
@@ -1664,11 +1889,15 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	registryRef := registry.GetGlobalRegistry()
 	now := time.Now()
-	// A post-failure credits attempt may only reuse the sole credential already
-	// attempted by this request. Never choose another account after rejection.
-	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
+	refusedAuths := requestRefusedAuthsFromContext(ctx)
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	// When credential ownership is locked (bound request material such as
+	// continuation/keepalive, or explicit tracking without ordinary failover),
+	// a post-failure credits attempt may only reuse the sole credential already
+	// attempted by this request.
+	if attempts != nil && !attempts.ordinaryFailoverAllowed() {
 		attemptedID := attempts.soleID()
-		_, refused := requestRefusedAuthsFromContext(ctx)[attemptedID]
+		_, refused := refusedAuths[attemptedID]
 		if attemptedID == "" || refused || (pinnedAuthID != "" && pinnedAuthID != attemptedID) {
 			return nil, nil
 		}
@@ -1697,11 +1926,20 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		return nil, nil
 	}
 	for _, auth := range m.auths {
-		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
-			hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
+		if hasActiveAntigravityCredentialLockout(auth, now) {
+			continue
+		}
+		if _, refused := refusedAuths[auth.ID]; refused {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
+			continue
+		}
+		// Requests carrying historical thought signatures may fail over across
+		// healthy pool credentials (where foreign signatures are scrubbed), but
+		// post-failure credits fallback must only consider credentials that
+		// actually executed a business upstream attempt for this request.
+		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasExecuted(auth.ID) {
 			continue
 		}
 		if !eligibility.allows(auth, selectionModel) {
@@ -1739,6 +1977,14 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	var unknown []creditsCandidateEntry
 	for _, candidate := range candidates {
 		if !antigravityCreditsAllowsCandidateModel(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
+			continue
+		}
+		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasCreditsEligible(candidate.auth.ID) {
+			continue
+		}
+		if attempts != nil && attempts.ordinaryFailoverAllowed() &&
+			!attempts.hasCreditsEligible(candidate.auth.ID) &&
+			!antigravityCreditsHasActiveBypassableCooldown(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
 			continue
 		}
 		hint, okHint, errHint := GetAntigravityCreditsHintForAuthRequired(ctx, candidate.auth)
@@ -1843,6 +2089,78 @@ func IsTOSViolationError(err error) bool {
 	return isTOSViolationError(err)
 }
 
+// ParseStructuredTOSViolationBody reports whether body is valid JSON carrying a
+// typed google.rpc.ErrorInfo detail with a TOS_VIOLATION reason, returning any
+// extracted operator-facing appeal URL and link text.
+func ParseStructuredTOSViolationBody(body []byte) (bool, string, string) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return false, "", ""
+	}
+	matched := false
+	appealURL := ""
+	appealURLText := ""
+	antigravity.VisitGoogleRPCErrorInfo(trimmed, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Untyped || !antigravity.IsTOSViolationReason(info.Reason) {
+			return
+		}
+		matched = true
+		if appealURL == "" {
+			if urlVal := strings.TrimSpace(info.Metadata.Get("appeal_url").Str); urlVal != "" {
+				appealURL = strings.Clone(urlVal)
+			}
+		}
+		if appealURLText == "" {
+			if textVal := strings.TrimSpace(info.Metadata.Get("appeal_url_link_text").Str); textVal != "" {
+				appealURLText = strings.Clone(textVal)
+			}
+		}
+	})
+	return matched, appealURL, appealURLText
+}
+
+// TOSAppealMetadata extracts operator-facing TOS appeal metadata from typed
+// executor errors, core auth errors, or structured Google RPC ErrorInfo bodies.
+func TOSAppealMetadata(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	appealURL := ""
+	appealURLText := ""
+	type tosMetadataProvider interface {
+		TOSAppealMetadata() map[string]string
+	}
+	var tmp tosMetadataProvider
+	if errors.As(err, &tmp) && tmp != nil {
+		if meta := tmp.TOSAppealMetadata(); len(meta) > 0 {
+			appealURL = strings.TrimSpace(meta[antigravityTOSAppealURLMetaKey])
+			appealURLText = strings.TrimSpace(meta[antigravityTOSAppealTextMetaKey])
+		}
+	}
+	var authErr *Error
+	if errors.As(err, &authErr) && authErr != nil && len(authErr.Metadata) > 0 {
+		if appealURL == "" {
+			appealURL = strings.TrimSpace(authErr.Metadata[antigravityTOSAppealURLMetaKey])
+		}
+		if appealURLText == "" {
+			appealURLText = strings.TrimSpace(authErr.Metadata[antigravityTOSAppealTextMetaKey])
+		}
+	}
+	if appealURL == "" || appealURLText == "" {
+		if body := antigravityGoogleRPCErrorBodyFromError(err); body != "" {
+			if matched, bodyURL, bodyText := ParseStructuredTOSViolationBody([]byte(body)); matched {
+				if appealURL == "" {
+					appealURL = bodyURL
+				}
+				if appealURLText == "" {
+					appealURLText = bodyText
+				}
+			}
+		}
+	}
+	return appealURL, appealURLText
+}
+
 func isTOSViolationError(err error) bool {
 	return isTOSViolationErrorForProvider("", err)
 }
@@ -1939,10 +2257,12 @@ func classifyAntigravityPolicyStopFromBody(body string) antigravityPolicyStopKin
 			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
 				return true
 			}
-			switch strings.ToUpper(strings.TrimSpace(detail.Get("reason").String())) {
-			case "TOS_VIOLATION":
+			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
+			if antigravity.IsTOSViolationReason(reason) {
 				kind = antigravityPolicyStopTOS
 				return false
+			}
+			switch reason {
 			case "UNSUPPORTED_CLIENT",
 				"AI_POLICY_REQUIRED",
 				"AI_POLICY_SOFT_BLOCK_BANNER",
@@ -1960,6 +2280,12 @@ func classifyAntigravityPolicyStopFromBody(body string) antigravityPolicyStopKin
 		}
 	}
 	return kind
+}
+
+// IsAntigravityTOSPoolPauseError reports whether err represents the local
+// protective pause applied while the Antigravity pool is paused after a TOS_VIOLATION.
+func IsAntigravityTOSPoolPauseError(err error) bool {
+	return isAntigravityTOSPoolPauseError(err)
 }
 
 func isAntigravityTOSPoolPauseError(err error) bool {
@@ -2062,27 +2388,18 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 		return true
 	}
 	switch status {
-	case http.StatusPaymentRequired, http.StatusForbidden:
+	case http.StatusForbidden:
+		if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), ErrorCodeAntigravityAICodeScopeMissing) {
+			return false
+		}
 		return true
 	case http.StatusUnauthorized:
-		return isTerminalUnauthorizedError(err) || isInvalidGrantError(err)
+		if isAntigravityRevokedGrantError(err) {
+			return false
+		}
+		return isTerminalUnauthorizedError(err)
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
-	case http.StatusTooManyRequests:
-		if hasRPC {
-			for _, reason := range rpcErr.ErrorInfoReasons {
-				switch reason {
-				case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
-					return true
-				}
-			}
-			body = rpcErr.Message
-		} else if body == "" {
-			body = extractErrorBody(err)
-		}
-		lower := strings.ToLower(body)
-		return hasAntigravityHardQuotaMessageText(body) ||
-			!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
 	default:
 		return false
 	}
@@ -2687,6 +3004,32 @@ func antigravityCreditsFallbackProvider(provider string, err error, providers []
 	return ""
 }
 
+func isAntigravityCreditsEligibleAttemptError(err error) bool {
+	if err == nil ||
+		isRequestTerminatedError(err) ||
+		isCredentialTerminatedError(err) ||
+		isRequestStopError(err) ||
+		isRequestInvalidError(err) ||
+		IsTerminalAuthError(err) ||
+		isTransientRateLimitError(err) ||
+		isAntigravityTerminalPolicyStopError("antigravity", err) {
+		return false
+	}
+	switch statusCodeFromError(err) {
+	case http.StatusTooManyRequests:
+		retryAfter := retryAfterFromError(err)
+		var cooldownErr *modelCooldownError
+		if errors.As(err, &cooldownErr) && cooldownErr != nil {
+			retryAfter = retryAfterFromError(cooldownErr.Unwrap())
+		}
+		return isAntigravityCreditsQuota429(err, retryAfter)
+	case http.StatusServiceUnavailable:
+		return isAntigravityCreditsCapacity503(err)
+	default:
+		return false
+	}
+}
+
 func shouldAttemptAntigravityCreditsFallback(m *Manager, lastErr error, providers []string) bool {
 	return shouldAttemptAntigravityCreditsFallbackForProvider(m, "", lastErr, providers)
 }
@@ -2961,6 +3304,10 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 				if isCredentialScopedError(errExec) {
 					result.CredentialScope = true
 				}
+				if statusCodeFromError(errExec) == http.StatusPaymentRequired {
+					recordRequestRefusedAuth(ctx, c.auth.ID)
+					result.CredentialScope = true
+				}
 				action, okAction := matchRequestScopedErrorAction(c.auth, errExec, m.requestScopedErrorConfig(creditsCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
 				m.MarkResult(creditsCtx, result)
@@ -3062,6 +3409,9 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 		creditsCtx = syncMetadataSessionToContext(creditsCtx, creditsOpts.Metadata)
 		result, errStream := m.executeStreamWithModelPool(creditsCtx, c.executor, c.auth, c.provider, req, creditsOpts, routeModel, "", models, pooled, aliasResult, routing, true, false)
 		if errStream != nil {
+			if statusCodeFromError(errStream) == http.StatusPaymentRequired {
+				recordRequestRefusedAuth(ctx, c.auth.ID)
+			}
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, c.auth.ID)
 				continue

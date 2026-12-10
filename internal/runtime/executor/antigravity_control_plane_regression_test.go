@@ -114,8 +114,8 @@ func TestAntigravityExplicitScopeDenialStopsBeforeMinting(t *testing.T) {
 	}}
 	selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-2.5-flash"}
 	built, errBuild := e.buildRequestForModelDocRouted(ctx, auth, "broad", selection, ojson.NewDocString(`{"request":{"contents":[]}}`), false, "", "", false)
-	if s, ok := errors.AsType[statusErr](errBuild); !ok || s.StatusCode() != http.StatusForbidden || !s.IsRequestStop() || built.httpReq != nil {
-		t.Fatalf("explicit scope denial = %v, want terminal 403 before minting or fallback", errBuild)
+	if s, ok := errors.AsType[statusErr](errBuild); !ok || s.StatusCode() != http.StatusForbidden || !s.IsCredentialScoped() || s.IsRequestScoped() || s.IsRequestStop() || built.httpReq != nil {
+		t.Fatalf("explicit scope denial = %v, want credential-scoped 403 without requestStop before minting or fallback", errBuild)
 	}
 }
 
@@ -235,4 +235,108 @@ func TestAntigravityCompactionFinalToolValidation(t *testing.T) {
 	if err := validateAntigravityCompactionSummaryOutput([]byte(`{"output":[{"type":"function_call","name":"lookup"}]}`)); err == nil {
 		t.Fatal("unexpected tool invocation was accepted as summary output")
 	}
+}
+
+func TestAntigravityCompactionDisablesSnakeCaseToolConfig(t *testing.T) {
+	t.Run("helper canonicalizes snake_case tool_config", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			payload        string
+			wantToolConfig bool
+		}{
+			{
+				name:           "tools and snake_case tool_config",
+				payload:        `{"request":{"tools":[{"functionDeclarations":[{"name":"lookup"}]}],"tool_config":{"function_calling_config":{"mode":"AUTO"}}}}`,
+				wantToolConfig: true,
+			},
+			{
+				name:           "only snake_case tool_config without tools",
+				payload:        `{"request":{"contents":[],"tool_config":{"function_calling_config":{"mode":"AUTO"}}}}`,
+				wantToolConfig: true,
+			},
+			{
+				name:           "both camelCase toolConfig and snake_case tool_config",
+				payload:        `{"request":{"toolConfig":{"functionCallingConfig":{"mode":"ANY"}},"tool_config":{"function_calling_config":{"mode":"AUTO"}}}}`,
+				wantToolConfig: true,
+			},
+			{
+				name:           "no tools and no tool config",
+				payload:        `{"request":{"contents":[]}}`,
+				wantToolConfig: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := ojson.NewDocString(tc.payload)
+				disableAntigravityPublicCompactionToolExecutionDoc(doc)
+				if doc.Get("request.tool_config").Exists() {
+					t.Fatalf("request.tool_config was not removed: %s", doc.String())
+				}
+				if !tc.wantToolConfig {
+					if doc.Get("request.toolConfig").Exists() {
+						t.Fatalf("unexpected request.toolConfig added: %s", doc.String())
+					}
+					return
+				}
+				if got := doc.Get("request.toolConfig.functionCallingConfig.mode").Str; got != "NONE" {
+					t.Fatalf("request.toolConfig.functionCallingConfig.mode = %q, want NONE; doc=%s", got, doc.String())
+				}
+			})
+		}
+	})
+
+	t.Run("v1internal compaction builder deduplicates snake_case tool_config", func(t *testing.T) {
+		const model = "gemini-2.5-flash"
+		auth := &cliproxyauth.Auth{ID: t.Name(), Metadata: map[string]any{"project_id": "verified-project"}}
+		for _, tc := range []struct {
+			name           string
+			payload        string
+			filter         []string
+			wantToolConfig bool
+		}{
+			{
+				name:           "tools and snake_case tool_config",
+				payload:        `{"request":{"contents":[{"role":"user","parts":[{"text":"summarize"}]}],"tools":[{"functionDeclarations":[{"name":"lookup"}]}],"tool_config":{"function_calling_config":{"mode":"AUTO"}}}}`,
+				wantToolConfig: true,
+			},
+			{
+				name:           "only snake_case tool_config without tools",
+				payload:        `{"request":{"contents":[{"role":"user","parts":[{"text":"summarize"}]}],"tool_config":{"function_calling_config":{"mode":"AUTO"}}}}`,
+				wantToolConfig: true,
+			},
+			{
+				name:           "payload filter remains final barrier after tool_config cleanup",
+				payload:        `{"request":{"contents":[{"role":"user","parts":[{"text":"summarize"}]}],"tool_config":{"function_calling_config":{"mode":"AUTO"}}}}`,
+				filter:         []string{"toolConfig"},
+				wantToolConfig: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Internal}}
+				if len(tc.filter) > 0 {
+					cfg.Payload.Filter = []config.PayloadFilterRule{{Models: []config.PayloadModelRule{{Name: model}}, Params: tc.filter}}
+				}
+				ctx := context.WithValue(t.Context(), antigravityPublicCompactionKey{}, true)
+				finalizer := helps.NewPayloadFinalizer(cfg, "antigravity", model, "antigravity", "request", []byte(tc.payload), cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse})
+				ctx = helps.WithPayloadFinalizer(ctx, finalizer)
+				e := NewAntigravityExecutor(cfg)
+				built, errBuild := e.buildRequestForModelDocRouted(ctx, auth, "broad", cliproxyauth.AntigravityModelSelection{ID: model}, ojson.NewDocString(tc.payload), false, "", "", false)
+				if errBuild != nil {
+					t.Fatalf("buildRequestForModelDocRouted() error = %v", errBuild)
+				}
+				wire := ojson.ParseBytes(built.payload)
+				if wire.Get("request.tool_config").Exists() {
+					t.Fatalf("wire payload retained snake_case request.tool_config: %s", built.payload)
+				}
+				if !tc.wantToolConfig {
+					if wire.Get("request.toolConfig").Exists() {
+						t.Fatalf("payload filter was not respected on wire payload: %s", built.payload)
+					}
+					return
+				}
+				if got := wire.Get("request.toolConfig.functionCallingConfig.mode").Str; got != "NONE" {
+					t.Fatalf("wire request.toolConfig.functionCallingConfig.mode = %q, want NONE; payload=%s", got, built.payload)
+				}
+			})
+		}
+	})
 }

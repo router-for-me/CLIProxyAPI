@@ -157,6 +157,9 @@ type Config struct {
 	// Devin configures provider-wide Devin request behavior.
 	Devin DevinConfig `yaml:"devin" json:"devin"`
 
+	// GoogleUltra configures provider-wide Google AI Ultra OAuth credentials and client attribution.
+	GoogleUltra GoogleUltraConfig `yaml:"google-ultra" json:"google-ultra"`
+
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 
