@@ -474,19 +474,26 @@ func TestKimiExecutorPreservesAssistantContentAndToolCallsFromResponsesHistory(t
 }
 
 func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
-	const addedTool = `{"name":"lookup","description":"Look up an item","input_schema":{"type":"object"}}`
-	const add = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":` + addedTool + `}}`
-	const duplicateAdd = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"run","description":"Do not replace the existing tool","input_schema":{"type":"object"}}}}`
-	const remove = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"run"}}`
+	const firstLookup = `{"name":"lookup","description":"Look up an item","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}`
+	const addedTool = `{"name":"lookup","description":"Look up an item","input_schema":{"type":"object","required":["id"]}}`
+	const add = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":` + firstLookup + `}}`
+	// Same tool redefined later, in the untyped form the Claude translators also accept.
+	const redefine = `{"type":"tool_addition","tool":{"definition":` + addedTool + `}}`
 	const existingTool = `{"name":"run","input_schema":{"type":"object"}}`
+	const replacedTool = `{"name":"run","description":"Current run","input_schema":{"type":"object"}}`
+	const replaceExisting = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":` + replacedTool + `}}`
+	const remove = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"run"}}`
+	const addTemp = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"temp","input_schema":{"type":"object"}}}}`
+	const removeTemp = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"temp"}}`
+	const strayAdd = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"stray","input_schema":{"type":"object"}}}}`
 	const result = `{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"lookup"}]}`
 	const history = `{"role":"user","content":"start"},` +
 		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"run","input":{}}]},`
 	const input = `[` + history +
 		`{"role":"user","content":[` + result + `]},` +
-		`{"role":"system","content":[` + add + `,` + duplicateAdd + `,` + remove + `]},` +
-		`{"role":"user","content":"continue"},` +
-		`{"role":"system","content":[{"type":"text","text":"keep this"},` + add + `]}]`
+		`{"role":"system","content":[` + add + `,` + addTemp + `,` + remove + `,` + removeTemp + `]},` +
+		`{"role":"user","content":[{"type":"text","text":"continue"},` + strayAdd + `]},` +
+		`{"role":"system","content":[{"type":"text","text":"keep this"},` + redefine + `,` + replaceExisting + `]}]`
 	const wantMessages = `[` + history +
 		`{"role":"user","content":[` + result + `,{"type":"text","text":"continue"}]},` +
 		`{"role":"system","content":[{"type":"text","text":"keep this"}]}]`
@@ -534,7 +541,7 @@ func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
 			if got := doc.Get("messages").Raw; got != wantMessages {
 				t.Errorf("Kimi messages after removing tool changes = %s, want %s", got, wantMessages)
 			}
-			if got, want := doc.Get("tools").Raw, `[`+existingTool+`,`+addedTool+`]`; got != want {
+			if got, want := doc.Get("tools").Raw, `[`+addedTool+`,`+replacedTool+`]`; got != want {
 				t.Errorf("Kimi tools after promotion = %s, want %s", got, want)
 			}
 
@@ -551,7 +558,7 @@ func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
 					}},
 				}}
 				body := capture(t, payload, cfg)
-				if got, want := ojson.GetBytes(body, "tools").Raw, `[`+existingTool+`]`; got != want {
+				if got, want := ojson.GetBytes(body, "tools").Raw, `[`+addedTool+`]`; got != want {
 					t.Errorf("Kimi tools after payload filter = %s, want %s", got, want)
 				}
 			})

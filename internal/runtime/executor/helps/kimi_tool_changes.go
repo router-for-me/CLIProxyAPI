@@ -2,13 +2,16 @@ package helps
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // NormalizeKimiToolChangesDoc flattens unsupported inline tool changes onto the
-// Kimi Messages wire. Keep registered tools available to historical tool calls.
+// Kimi Messages wire: the blocks are dropped and top-level tools becomes the
+// active set they leave. Kimi accepts history calling a tool no longer declared.
 func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 	if provider != "kimi" {
 		return nil
@@ -20,10 +23,11 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 	}
 	messages := list.Array()
 	edits := make(map[int][]string) // A nil value drops the message.
-	var additions []ojson.Result
+	var changes []kimiToolChange
 	var dropped bool
 	previous := -1
 	for i, message := range messages {
+		role := message.Get("role").String()
 		content := message.Get("content")
 		var blocks []ojson.Result
 		if content.IsArray() {
@@ -31,12 +35,16 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 		}
 		kept := blocks[:0]
 		for _, block := range blocks {
+			// Kimi rejects these blocks in any role; only a system turn changes the tool set.
 			switch block.Get("type").String() {
 			case "tool_addition":
-				if block.Get("tool.type").String() == "tool_definition" {
-					additions = append(additions, block.Get("tool.definition"))
+				if def, ok := util.ClaudeInlineToolAdditionDefinition(block); ok && role == "system" {
+					changes = append(changes, kimiToolChange{name: def.Get("name").String(), definition: def.Raw})
 				}
 			case "tool_removal":
+				if role == "system" {
+					changes = append(changes, kimiToolChange{name: block.Get("tool.name").String()})
+				}
 			default:
 				kept = append(kept, block)
 			}
@@ -54,7 +62,6 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 			edits[i] = parts
 		}
 
-		role := message.Get("role").String()
 		if dropped && previous >= 0 && (role == "user" || role == "assistant") {
 			prev := messages[previous]
 			// Do not coalesce turns carrying message-level metadata.
@@ -95,7 +102,13 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 			return fmt.Errorf("normalize Kimi message content: %w", err)
 		}
 	}
-	return appendKimiToolDefinitions(doc, additions)
+	return applyKimiToolChanges(doc, changes)
+}
+
+// kimiToolChange is one inline tool change; an empty definition removes the tool.
+type kimiToolChange struct {
+	name       string
+	definition string
 }
 
 func kimiMessageParts(content ojson.Result) []string {
@@ -112,33 +125,57 @@ func kimiMessageParts(content ojson.Result) []string {
 	return parts
 }
 
-func appendKimiToolDefinitions(doc *ojson.Doc, additions []ojson.Result) error {
-	if len(additions) == 0 {
+// applyKimiToolChanges replays inline changes over top-level tools in
+// conversation order: a definition replaces its name in place or appends, a
+// removal drops it.
+func applyKimiToolChanges(doc *ojson.Doc, changes []kimiToolChange) error {
+	if len(changes) == 0 {
 		return nil
 	}
 	tools := doc.Get("tools")
 	if tools.Exists() && !tools.IsArray() {
 		return nil
 	}
-	names := make(map[string]bool)
-	var entries []string
+	var names, entries []string
 	tools.ForEach(func(_, tool ojson.Result) bool {
-		names[tool.Get("name").String()] = true
+		names = append(names, tool.Get("name").String())
 		entries = append(entries, tool.Raw)
 		return true
 	})
-	originalCount := len(entries)
-	for _, definition := range additions {
-		name := definition.Get("name")
-		if name.Type == ojson.String && name.String() != "" && !names[name.String()] {
-			names[name.String()] = true
-			entries = append(entries, definition.Raw)
+	changed := false
+	for _, change := range changes {
+		if change.name == "" {
+			continue
 		}
+		index := slices.Index(names, change.name)
+		switch {
+		case change.definition == "" && index >= 0:
+			names = slices.Delete(names, index, index+1)
+			entries = slices.Delete(entries, index, index+1)
+		case change.definition == "":
+			continue
+		case index >= 0:
+			if entries[index] == change.definition {
+				continue
+			}
+			entries[index] = change.definition
+		default:
+			names = append(names, change.name)
+			entries = append(entries, change.definition)
+		}
+		changed = true
 	}
-	if len(entries) != originalCount {
-		if err := doc.SetRawBytes("tools", JoinRawJSONStrings(entries)); err != nil {
-			return fmt.Errorf("promote Kimi tool definitions: %w", err)
+	if !changed {
+		return nil
+	}
+	if len(entries) == 0 {
+		if err := doc.Delete("tools"); err != nil {
+			return fmt.Errorf("remove Kimi tools: %w", err)
 		}
+		return nil
+	}
+	if err := doc.SetRawBytes("tools", JoinRawJSONStrings(entries)); err != nil {
+		return fmt.Errorf("apply Kimi tool changes: %w", err)
 	}
 	return nil
 }
