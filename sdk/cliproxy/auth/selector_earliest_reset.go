@@ -228,11 +228,11 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	if codex {
 		return codexRoutingQuotaAuthForModel(auth, model)
 	}
+	if claude {
+		return claudeRoutingQuotaAuthForModel(auth, model)
+	}
 	var selected *Auth
 	consider := func(quota QuotaState, root bool) {
-		if claude && !hasRoutingWindowObservation(auth.Provider, quota) {
-			return
-		}
 		applicable := sameCanonicalModelKey(quota.observationModel, model) || root && quota.observationModel == ""
 		if applicable && (selected == nil || quota.ObservedAt.After(selected.Quota.ObservedAt)) {
 			candidate := *auth

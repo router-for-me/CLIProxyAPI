@@ -18,7 +18,9 @@ func (q *QuotaState) retainRoutingScope(provider string, headers http.Header, at
 	}
 	next.observationModel, next.observationRouteModel = model, route
 	key := canonicalModelLookupKey(model)
-	if previous, ok := q.routingScopes[key]; ok && next.ObservedAt.Before(previous.ObservedAt) {
+	var changed bool
+	next, changed = mergeClaudeRoutingObservation(q.routingScopes[key], next, q.routingResetAt)
+	if !changed {
 		return false
 	}
 	if q.routingScopes == nil {
@@ -48,12 +50,12 @@ func mergeRoutingScopes(target, source QuotaState) QuotaState {
 			if !target.routingResetAt.IsZero() && !scope.ObservedAt.After(target.routingResetAt) {
 				continue
 			}
-			previous, ok := scopes[key]
-			if !ok || !scope.ObservedAt.Before(previous.ObservedAt) {
+			merged, changed := mergeClaudeRoutingObservation(scopes[key], scope, target.routingResetAt)
+			if changed {
 				if scopes == nil {
 					scopes = make(map[string]QuotaState)
 				}
-				scopes[key] = scope.Clone()
+				scopes[key] = merged
 			}
 		}
 	}
@@ -68,7 +70,7 @@ func sameRoutingScopes(a, b QuotaState) bool {
 	}
 	for key, scope := range a.routingScopes {
 		other, ok := b.routingScopes[key]
-		if !ok || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) {
+		if !ok || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) || !maps.EqualFunc(scope.poolObservedAt, other.poolObservedAt, time.Time.Equal) {
 			return false
 		}
 	}

@@ -189,24 +189,10 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: minutes * 60, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaComponentAt(auth.Quota, prefix)})
 		}
 	case "claude":
-		for _, window := range []struct {
-			name    string
-			seconds int64
-		}{{"5h", 18000}, {"7d", 604800}} {
-			prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
-			seconds, err := strconv.ParseInt(quotaSignal(auth, prefix+"Reset"), 10, 64)
-			if err != nil || seconds <= 0 {
-				continue
+		for _, window := range claudeRoutingWindows {
+			if observation, present, _ := claudeRoutingWindow(auth.Quota, window.name, window.seconds); present {
+				snapshot.Windows = append(snapshot.Windows, observation)
 			}
-			var remaining *float64
-			if used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Utilization"), 64); err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 {
-				remaining = validRoutingFraction(1 - math.Min(used, 1))
-			}
-			if strings.EqualFold(quotaSignal(auth, prefix+"Status"), "rejected") {
-				value := 0.0
-				remaining = &value
-			}
-			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: window.name, PeriodSeconds: window.seconds, ResetAt: time.Unix(seconds, 0), RemainingFraction: remaining})
 		}
 	case "devin":
 		for _, window := range []struct {

@@ -1,0 +1,113 @@
+package auth
+
+import (
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var claudeRoutingWindows = []struct {
+	name    string
+	seconds int64
+}{{"5h", 18000}, {"7d", 604800}}
+
+func claudeRoutingWindowAt(q QuotaState, prefix string) time.Time {
+	if at, ok := q.poolObservedAt[prefix]; ok {
+		return at
+	}
+	return q.ObservedAt
+}
+
+func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool, bool) {
+	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
+	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: claudeRoutingWindowAt(q, prefix)}
+	seconds, err := strconv.ParseInt(q.Signals[prefix+"Reset"], 10, 64)
+	if err == nil && seconds > 0 {
+		w.ResetAt = time.Unix(seconds, 0)
+	}
+	used, err := strconv.ParseFloat(q.Signals[prefix+"Utilization"], 64)
+	if err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 {
+		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 1))
+	}
+	status := strings.ToLower(strings.TrimSpace(q.Signals[prefix+"Status"]))
+	if status == "rejected" {
+		zero := 0.0
+		w.RemainingFraction = &zero
+	}
+	evidence := w.RemainingFraction != nil || status == "allowed" || status == "allowed_warning"
+	return w, !w.ResetAt.IsZero() || evidence, evidence
+}
+
+// Keep window evidence independent of sibling windows and reset-only metadata.
+// Raw response Signals remain unchanged on the credential and model state.
+func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (QuotaState, bool) {
+	dst = dst.Clone()
+	changed := false
+	for _, window := range claudeRoutingWindows {
+		incoming, present, evidence := claudeRoutingWindow(src, window.name, window.seconds)
+		if !present || incoming.observedAt.IsZero() || !resetAt.IsZero() && !incoming.observedAt.After(resetAt) {
+			continue
+		}
+		previous, exists, previousEvidence := claudeRoutingWindow(dst, window.name, window.seconds)
+		if exists && (!evidence && previousEvidence || incoming.observedAt.Before(previous.observedAt) && !(evidence && !previousEvidence)) {
+			continue
+		}
+		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
+		if dst.Signals == nil {
+			dst.Signals = make(map[string]string)
+		}
+		if dst.poolObservedAt == nil {
+			dst.poolObservedAt = make(map[string]time.Time)
+		}
+		for key := range dst.Signals {
+			if strings.HasPrefix(key, prefix) {
+				delete(dst.Signals, key)
+			}
+		}
+		for key, value := range src.Signals {
+			if strings.HasPrefix(key, prefix) {
+				dst.Signals[key] = value
+			}
+		}
+		dst.poolObservedAt[prefix] = incoming.observedAt
+		if incoming.observedAt.After(dst.ObservedAt) {
+			dst.ObservedAt = incoming.observedAt
+		}
+		dst.observationModel, dst.observationRouteModel = src.observationModel, src.observationRouteModel
+		changed = true
+	}
+	return dst, changed
+}
+
+func claudeRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
+	var merged QuotaState
+	consider := func(q QuotaState, root bool) {
+		if !(sameCanonicalModelKey(q.observationModel, model) || root && q.observationModel == "") {
+			return
+		}
+		var resetAt = time.Time{}
+		if auth.Quota.routingResetAt.After(resetAt) {
+			resetAt = auth.Quota.routingResetAt
+		}
+		if q.routingResetAt.After(resetAt) {
+			resetAt = q.routingResetAt
+		}
+		merged, _ = mergeClaudeRoutingObservation(merged, q, resetAt)
+	}
+	consider(auth.Quota, true)
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			consider(state.Quota, false)
+		}
+	}
+	for _, scope := range auth.Quota.routingScopes {
+		consider(scope, scope.observationModel == "")
+	}
+	if merged.ObservedAt.IsZero() {
+		return nil
+	}
+	out := *auth
+	out.Quota = merged
+	return &out
+}
