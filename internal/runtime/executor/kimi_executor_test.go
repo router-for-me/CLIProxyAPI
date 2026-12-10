@@ -473,6 +473,92 @@ func TestKimiExecutorPreservesAssistantContentAndToolCallsFromResponsesHistory(t
 	}
 }
 
+func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
+	const addedTool = `{"name":"lookup","description":"Look up an item","input_schema":{"type":"object"}}`
+	const add = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":` + addedTool + `}}`
+	const duplicateAdd = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"run","description":"Do not replace the existing tool","input_schema":{"type":"object"}}}}`
+	const remove = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"run"}}`
+	const existingTool = `{"name":"run","input_schema":{"type":"object"}}`
+	const result = `{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"lookup"}]}`
+	const history = `{"role":"user","content":"start"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"run","input":{}}]},`
+	const input = `[` + history +
+		`{"role":"user","content":[` + result + `]},` +
+		`{"role":"system","content":[` + add + `,` + duplicateAdd + `,` + remove + `]},` +
+		`{"role":"user","content":"continue"},` +
+		`{"role":"system","content":[{"type":"text","text":"keep this"},` + add + `]}]`
+	const wantMessages = `[` + history +
+		`{"role":"user","content":[` + result + `,{"type":"text","text":"continue"}]},` +
+		`{"role":"system","content":[{"type":"text","text":"keep this"}]}]`
+
+	for _, path := range []string{"execute", "stream", "count_tokens"} {
+		t.Run(path, func(t *testing.T) {
+			capture := func(t *testing.T, payload []byte, cfg *config.Config) []byte {
+				t.Helper()
+				var body []byte
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", kimiRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					var err error
+					body, err = io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"test response"}}`)),
+					}, nil
+				}))
+				executor := NewKimiExecutor(cfg)
+				auth := &cliproxyauth.Auth{Metadata: map[string]any{"access_token": "test-token"}}
+				req := cliproxyexecutor.Request{Model: "kimi-k3", Payload: payload}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Stream: path == "stream"}
+				var err error
+				switch path {
+				case "execute":
+					_, err = executor.Execute(ctx, auth, req, opts)
+				case "stream":
+					_, err = executor.ExecuteStream(ctx, auth, req, opts)
+				case "count_tokens":
+					_, err = executor.CountTokens(ctx, auth, req, opts)
+				}
+				assertStatusErr(t, err, http.StatusBadRequest)
+				if len(body) == 0 {
+					t.Fatal("Kimi request did not reach the upstream transport")
+				}
+				return body
+			}
+			prefix := fmt.Sprintf(`{ "model":"k3", "max_tokens":32, "stream":%t, "system":[{"type":"text","text":"test","cache_control":{"type":"ephemeral"}}], "messages":`, path == "stream")
+			payload := []byte(prefix + input + `, "tools":[` + existingTool + `]}`)
+			body := capture(t, payload, &config.Config{})
+			doc := ojson.NewDoc(body)
+			if got := doc.Get("messages").Raw; got != wantMessages {
+				t.Errorf("Kimi messages after removing tool changes = %s, want %s", got, wantMessages)
+			}
+			if got, want := doc.Get("tools").Raw, `[`+existingTool+`,`+addedTool+`]`; got != want {
+				t.Errorf("Kimi tools after promotion = %s, want %s", got, want)
+			}
+
+			unchanged := []byte(prefix + `[ {"role":"user", "content":"unchanged"} ] }`)
+			if got := capture(t, unchanged, &config.Config{}); !bytes.Equal(got, unchanged) {
+				t.Errorf("Kimi body without tool changes = %s, want byte-identical %s", got, unchanged)
+			}
+
+			t.Run("payload_rules_last", func(t *testing.T) {
+				cfg := &config.Config{Payload: config.PayloadConfig{
+					Filter: []config.PayloadFilterRule{{
+						Models: []config.PayloadModelRule{{Name: "kimi-k3"}},
+						Params: []string{"tools.1"},
+					}},
+				}}
+				body := capture(t, payload, cfg)
+				if got, want := ojson.GetBytes(body, "tools").Raw, `[`+existingTool+`]`; got != want {
+					t.Errorf("Kimi tools after payload filter = %s, want %s", got, want)
+				}
+			})
+		})
+	}
+}
+
 func TestKimiExecutorCountTokensUsesCanonicalUpstreamModel(t *testing.T) {
 	var upstreamRequest *http.Request
 	var upstreamBody []byte
