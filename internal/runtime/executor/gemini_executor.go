@@ -79,7 +79,11 @@ func (e *GeminiExecutor) Identifier() string {
 // RequestToFormat reports the upstream request format used after auth selection.
 func (e *GeminiExecutor) RequestToFormat(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) sdktranslator.Format {
 	if strings.EqualFold(strings.TrimSpace(e.Identifier()), "gemini-interactions") && nativeInteractionsSourceFormat(opts.SourceFormat) {
-		return sdktranslator.FormatInteractions
+		// Native embedding/Decisions requests carry native Gemini JSON rather than an
+		// interactions payload, so interceptors must not apply the interactions contract.
+		if helps.GeminiEmbeddingAction(req) == "" && helps.GeminiDecisionAction(req) == "" {
+			return sdktranslator.FormatInteractions
+		}
 	}
 	return sdktranslator.FormatGemini
 }
@@ -1344,16 +1348,23 @@ func (e *GeminiExecutor) executeNativeNonStream(ctx context.Context, auth *clipr
 		}
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		// Read errors are tolerated here: the HTTP status carries the retry/cooldown
+		// signal, so it must survive a truncated error body.
+		data, errRead := io.ReadAll(httpResp.Body)
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		if errRead != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+		}
+		helps.LogWithRequestID(ctx).Debugf("%s request error, error status: %d, error message: %s", logLabel, httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
+		return resp, newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, data)
+	}
 
 	data, errRead := io.ReadAll(httpResp.Body)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		return resp, errRead
-	}
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		helps.LogWithRequestID(ctx).Debugf("%s request error, error status: %d, error message: %s", logLabel, httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		return resp, newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, data)
 	}
 
 	reporter.ObserveResponseModel(data)

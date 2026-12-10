@@ -2419,3 +2419,131 @@ func TestGeminiExecutorCountTokensAcceptsSingleFunctionResponseFragment(t *testi
 		t.Fatalf("totalTokens = %d, want 42; payload=%s", got, resp.Payload)
 	}
 }
+
+// TestGeminiExecutorNativeKeepsStatusWhenErrorBodyTruncated guards the native
+// embedding/Decisions paths against losing a 429 status and its Retry-After hint
+// when the upstream truncates the error body: a transport-level read error must not
+// mask the HTTP contract that drives credential cooldown.
+func TestGeminiExecutorNativeKeepsStatusWhenErrorBodyTruncated(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("upstream response writer does not support hijacking")
+			return
+		}
+		conn, buf, errHijack := hijacker.Hijack()
+		if errHijack != nil {
+			t.Errorf("hijack upstream connection: %v", errHijack)
+			return
+		}
+		defer func() {
+			if errClose := conn.Close(); errClose != nil {
+				t.Errorf("close hijacked connection: %v", errClose)
+			}
+		}()
+		// Declare more body bytes than are written, then close: the client's body
+		// read fails with an unexpected EOF after the status line was received.
+		_, _ = buf.WriteString("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 7\r\nContent-Length: 160\r\n\r\n{\"error\":{\"code\":429")
+		if errFlush := buf.Flush(); errFlush != nil {
+			t.Errorf("flush hijacked response: %v", errFlush)
+		}
+	}))
+	defer upstream.Close()
+
+	for _, tt := range []struct {
+		name    string
+		action  string
+		model   string
+		payload string
+	}{
+		{
+			name:    "embeddings",
+			action:  helps.GeminiEmbedContentAction,
+			model:   "gemini-embedding-001",
+			payload: `{"content":{"parts":[{"text":"hi"}]}}`,
+		},
+		{
+			name:    "decisions",
+			action:  helps.GeminiDecisionsAction,
+			model:   "gemini-decision-1",
+			payload: `{"input":"hi","questions":{"q":{"type":"noul","instructions":"ok?"}}}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := NewGeminiExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key", "base_url": upstream.URL}}
+			req := cliproxyexecutor.Request{
+				Model:    tt.model,
+				Payload:  []byte(tt.payload),
+				Metadata: map[string]any{cliproxyexecutor.RequestActionMetadataKey: tt.action},
+			}
+			_, err := exec.Execute(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini})
+			if err == nil {
+				t.Fatal("Execute() error = nil, want upstream 429 error")
+			}
+			type statusCoder interface {
+				StatusCode() int
+				RetryAfter() *time.Duration
+			}
+			status, okStatus := err.(statusCoder)
+			if !okStatus {
+				t.Fatalf("error = %T %v, want status error", err, err)
+			}
+			if status.StatusCode() != http.StatusTooManyRequests {
+				t.Fatalf("status code = %d, want %d", status.StatusCode(), http.StatusTooManyRequests)
+			}
+			delay := status.RetryAfter()
+			if delay == nil || *delay != 7*time.Second {
+				t.Fatalf("retry after = %v, want 7s from the Retry-After header", delay)
+			}
+		})
+	}
+}
+
+// TestGeminiInteractionsExecutorRequestToFormatResolvesNativeActionsAsGemini guards
+// the interceptor contract for native actions: they carry native Gemini JSON, so
+// after-auth interceptors must not receive the interactions format.
+func TestGeminiInteractionsExecutorRequestToFormatResolvesNativeActionsAsGemini(t *testing.T) {
+	exec := NewGeminiInteractionsExecutor(&config.Config{})
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+
+	for _, tt := range []struct {
+		name string
+		req  cliproxyexecutor.Request
+		want sdktranslator.Format
+	}{
+		{
+			name: "embedding action",
+			req: cliproxyexecutor.Request{
+				Model:    "gemini-embedding-001",
+				Payload:  []byte(`{"content":{"parts":[{"text":"hi"}]}}`),
+				Metadata: map[string]any{cliproxyexecutor.RequestActionMetadataKey: helps.GeminiEmbedContentAction},
+			},
+			want: sdktranslator.FormatGemini,
+		},
+		{
+			name: "decisions action",
+			req: cliproxyexecutor.Request{
+				Model:    "gemini-decision-1",
+				Payload:  []byte(`{"input":"hi","questions":{}}`),
+				Metadata: map[string]any{cliproxyexecutor.RequestActionMetadataKey: helps.GeminiDecisionsAction},
+			},
+			want: sdktranslator.FormatGemini,
+		},
+		{
+			name: "chat request keeps interactions",
+			req: cliproxyexecutor.Request{
+				Model:   "gemini-2.5-pro",
+				Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+			},
+			want: sdktranslator.FormatInteractions,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := exec.RequestToFormat(tt.req, opts); got != tt.want {
+				t.Fatalf("RequestToFormat() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
