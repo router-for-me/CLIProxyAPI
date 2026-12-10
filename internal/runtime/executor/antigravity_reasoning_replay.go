@@ -1045,38 +1045,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	if opts.SourceFormat.String() == "claude" {
 		toolSchemas = antigravityReplayToolSchemasFromRequests(opts.OriginalRequest, req.Payload)
 	}
-	// Ordinary and aggregate records can each restore an ID the other pass's
-	// context hash was recorded against (built-in then MCP, or MCP then a
-	// context-gated built-in). Run to a bounded fixpoint, preserving the union
-	// of aggregate restorations so later accumulator lookups stay stable.
-	changed := false
-	projected := make([]antigravityAGYRestoredItem, 0)
-	seenRestored := make(map[antigravityReplayPartKey]struct{}, len(items))
-	for pass := 0; pass < len(items)+2; pass++ {
-		wrapped, ok := antigravityReplayRequestEnvelopeFromDoc(doc)
-		if !ok {
-			break
-		}
-		updated, ordinaryChanged := applyAntigravityReasoningReplayItemsWithOptions(wrapped, items, toolSchemas, compactionLookup)
-		if ordinaryChanged {
-			changed = true
-			updatedContents := util.GetGJSONBytesNoCopy(updated, "request.contents")
-			if updatedContents.Exists() {
-				_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
-			}
-		}
-		passProjected, aggregateChanged := applyAntigravityAGYAggregateReplay(ctx, doc, items)
-		for _, item := range passProjected {
-			if _, exists := seenRestored[item.location]; exists {
-				continue
-			}
-			seenRestored[item.location] = struct{}{}
-			projected = append(projected, item)
-		}
-		if !ordinaryChanged && !aggregateChanged {
-			break
-		}
-	}
+	projected, changed := applyAntigravityAGYReplayPassesDoc(ctx, doc, items, toolSchemas, compactionLookup)
 	scope.agyRestored = projected
 	if reservedBefore > 0 {
 		log.Debugf("antigravity replay: ledger items=%d reserved before=%d after=%d applied=%t (session=%s)",
@@ -1201,6 +1170,43 @@ func antigravityAGYReplayLayoutAnchors(index *antigravityReplayRequestIndex, con
 		}
 	}
 	return anchors
+}
+
+// applyAntigravityAGYReplayPassesDoc runs ordinary and aggregate replay to a
+// bounded fixpoint. Each pass can restore an ID the other pass's context hash
+// was recorded against (built-in then MCP, or MCP then a context-gated
+// built-in); the union of aggregate restorations is retained for the
+// accumulator, and a verified no-op does not force another pass.
+func applyAntigravityAGYReplayPassesDoc(ctx context.Context, doc *ojson.Doc, items [][]byte, toolSchemas map[string]any, compactionLookup bool) ([]antigravityAGYRestoredItem, bool) {
+	changed := false
+	projected := make([]antigravityAGYRestoredItem, 0)
+	seenRestored := make(map[antigravityReplayPartKey]struct{}, len(items))
+	for pass := 0; pass < len(items)+2; pass++ {
+		wrapped, ok := antigravityReplayRequestEnvelopeFromDoc(doc)
+		if !ok {
+			break
+		}
+		updated, ordinaryChanged := applyAntigravityReasoningReplayItemsWithOptions(wrapped, items, toolSchemas, compactionLookup)
+		if ordinaryChanged {
+			changed = true
+			updatedContents := util.GetGJSONBytesNoCopy(updated, "request.contents")
+			if updatedContents.Exists() {
+				_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
+			}
+		}
+		passProjected, aggregateChanged := applyAntigravityAGYAggregateReplay(ctx, doc, items)
+		for _, item := range passProjected {
+			if _, exists := seenRestored[item.location]; exists {
+				continue
+			}
+			seenRestored[item.location] = struct{}{}
+			projected = append(projected, item)
+		}
+		if !ordinaryChanged && !aggregateChanged {
+			break
+		}
+	}
+	return projected, changed
 }
 
 // applyAntigravityAGYAggregateReplay restores only positively owned, exact

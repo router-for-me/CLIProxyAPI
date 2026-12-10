@@ -351,3 +351,34 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 		})
 	}
 }
+
+func TestAGYAggregateReplayFixpointSeesRestoredOrdinaryPrefix(t *testing.T) {
+	internalcache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+	const ordinarySig = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const mcpSig = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+	const ordinaryArgs = `{"priority":1}`
+	const mcpArgs = `{"priority":2}`
+	ordinaryCaller := util.GeminiClaudeToolUseID("ordinary-native", "note", ordinaryArgs)
+	mcpCaller := util.GeminiClaudeToolUseID("mcp-native", "note", mcpArgs)
+	doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[{"name":"note"}]}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"functionCall":{"id":"` + ordinaryCaller + `","name":"note","args":` + ordinaryArgs + `}}]},{"role":"user","parts":[{"functionResponse":{"id":"` + ordinaryCaller + `","name":"note","response":{"result":"ok"}}}]},{"role":"model","parts":[{"functionCall":{"id":"` + mcpCaller + `","name":"note","args":` + mcpArgs + `}}]},{"role":"user","parts":[{"functionResponse":{"id":"` + mcpCaller + `","name":"note","response":{"result":"ok"}}}]}]}}`)
+	ordinary := buildAntigravityFunctionCallPartItem(1, 0, 0, ojson.Parse(`{"id":"ordinary-native","name":"note","args":`+ordinaryArgs+`}`), ordinarySig)
+	afterOrdinary := ojson.NewDoc(doc.Bytes())
+	updated, changed := applyAntigravityReasoningReplayItemsWithOptions(afterOrdinary.Bytes(), [][]byte{ordinary}, nil, false)
+	if !changed || !strings.Contains(string(updated), `"id":"ordinary-native"`) {
+		t.Fatalf("ordinary replay did not restore its native ID: %s", updated)
+	}
+	_ = afterOrdinary.SetRawBytes("request.contents", []byte(ojson.GetBytes(updated, "request.contents").Raw))
+	index := newAntigravityReplayRequestIndexFromFields(afterOrdinary.Get, nil, false)
+	mcp := ojson.NewDoc(buildAntigravityFunctionCallPartItem(3, 0, 0, ojson.Parse(`{"id":"mcp-native","name":"call_mcp_tool","args":{"ServerName":"tools","ToolName":"note","Arguments":`+mcpArgs+`}}`), mcpSig))
+	_ = mcp.Set("type", antigravityAGYAggregateCall)
+	_ = mcp.Set("contextHash", index.contextFingerprint(3))
+	_ = mcp.Set("agyLayoutAnchor", antigravityAGYReplayLayoutAnchors(index, 3)[0])
+	ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "mixed-owner"), antigravityAGYAggregateReplayKey{}, "tools")
+	internalcache.RecordAntigravityCredentialSignatureContext(ctx, "mixed-owner", ordinarySig)
+	internalcache.RecordAntigravityCredentialSignatureContext(ctx, "mixed-owner", mcpSig)
+	retained, changed := applyAntigravityAGYReplayPassesDoc(ctx, doc, [][]byte{ordinary, mcp.Bytes()}, nil, false)
+	if len(retained) != 1 || !changed || !strings.Contains(doc.String(), `"id":"ordinary-native"`) || !strings.Contains(doc.String(), `"id":"mcp-native"`) || !strings.Contains(doc.String(), mcpSig) {
+		t.Fatalf("fixpoint did not restore the mixed prefix/call: retained=%d changed=%t %s", len(retained), changed, doc.String())
+	}
+}
