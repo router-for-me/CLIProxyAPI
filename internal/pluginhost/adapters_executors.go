@@ -810,12 +810,22 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	}
 	originalTranslated := nativeReq.Payload
 	doc := ojson.NewDoc(nativeReq.Payload)
-	if local {
+	// Native actions (embeddings, Decisions) carry non-chat payloads. Preparing them the way
+	// the built-in Gemini executor does keeps the upstream model form intact, so the chat
+	// model rewrite below can never replace a valid resource name such as
+	// models/gemini-embedding-001 with the bare request model.
+	nativeAction := helps.GeminiNativeAction(req)
+	switch {
+	case nativeAction != "":
+		if nativeDoc, errNative := helps.PrepareGeminiNativeActionDoc(nativeReq.Payload, baseModel, nativeAction); errNative == nil {
+			doc = nativeDoc
+		}
+	case local:
 		setLocalExecutorBodyModel(doc, baseModel)
 		original := ojson.NewDoc(opts.OriginalRequest)
 		setLocalExecutorBodyModel(original, baseModel)
 		nativeOpts.OriginalRequest = original.Bytes()
-	} else if (hasPluginThinkingTarget || a.homeAuthProvider != "") && nativeReq.Model != "" && doc.Get("model").Exists() {
+	case (hasPluginThinkingTarget || a.homeAuthProvider != "") && nativeReq.Model != "" && doc.Get("model").Exists():
 		_ = helps.SetStringIfDifferentDoc(doc, "model", nativeReq.Model)
 	}
 	innerRequest := doc.Get("request")
@@ -824,7 +834,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	if local && wrappedGemini {
 		thinkingDoc = ojson.NewDocString(innerRequest.Raw)
 	}
-	if thinkingDoc.Len() > 0 {
+	if nativeAction == "" && thinkingDoc.Len() > 0 {
 		if errThinking := helps.ApplyRequestThinkingWithModelInfoDoc(
 			thinkingDoc,
 			req,
@@ -1268,7 +1278,10 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 		reporter.RecordFirstPacket()
-		detail = helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		// Native actions publish usage in their own shape, which the protocol-only
+		// parser cannot read.
+		action, _ := prepared.req.Metadata[coreexecutor.RequestActionMetadataKey].(string)
+		detail = helps.ParsePluginExecutorActionResponseUsage(prepared.outputFormat.String(), action, pluginResp.Payload)
 		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
 			detail.Measurements = usage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
 		}
