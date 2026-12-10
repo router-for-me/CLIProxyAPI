@@ -32,9 +32,12 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 	callerInstance := hostCallbackInstanceFromContext(ctx)
 	var callbackPluginID string
 	var callbackInstance *hostCallbackInstance
+	// One lookup for both the ownership check and the execution context: a
+	// second resolve could race with a concurrent open of the same ID.
+	var storedCallbackCtx context.Context
 	if req.HostCallbackID != "" {
 		var exists bool
-		if _, callbackPluginID, callbackInstance, exists = h.lookupCallbackContext(req.HostCallbackID); exists {
+		if storedCallbackCtx, callbackPluginID, callbackInstance, exists = h.lookupCallbackContext(req.HostCallbackID); exists {
 			if callerPluginID != "" && callbackPluginID != "" && callerPluginID != callbackPluginID {
 				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin")
 			}
@@ -44,7 +47,12 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 		}
 	}
 	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
-	callbackCtx := h.resolveCallbackContext(req.HostCallbackID, ctx)
+	callbackCtx := storedCallbackCtx
+	if callbackCtx == nil {
+		// Keep the caller's context on a miss; resolving again could pick up a
+		// callback scope opened between the two lookups.
+		callbackCtx = ctx
+	}
 	if callbackCtx == nil {
 		callbackCtx = context.Background()
 	}
@@ -79,7 +87,12 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 		}
 		defer stopInflightScopeCleanup()
 	}
-	stream, errMsg := executor.ExecuteModelStream(streamCtx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID))
+	streamExecCtx := streamCtx
+	if hostExecutionInProgress(streamExecCtx) {
+		streamExecCtx = withoutDataPlaneUpstreamPath(streamExecCtx)
+	}
+	streamExecCtx = withHostExecutionInProgress(streamExecCtx)
+	stream, errMsg := executor.ExecuteModelStream(streamExecCtx, modelExecutionRequestFromPluginContext(streamExecCtx, req.HostModelExecutionRequest, skipPluginID))
 	if errMsg != nil {
 		h.modelStreams.abort(inflightID)
 		cancel()

@@ -56,6 +56,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
 	var routeDecision modelRouteDecision
 	decisions := entryProtocol == sdktranslator.FormatOpenAIDecisions.String()
+	if decisions && strings.TrimSpace(execOptions.UpstreamPath) != "" {
+		return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+	}
 	if !decisions && !h.isHomeLocalExecutorModel(modelName) {
 		routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, false, alt, execOptions)
 	}
@@ -64,6 +67,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errMsg
 	}
 	if routeDecision.ExecutorPluginID != "" {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			return nil, nil, pluginUpstreamPathUnsupportedError(originalRequestedModel)
+		}
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	var providers []string
@@ -81,6 +87,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
+	}
+	if execOptions.UpstreamPath != "" {
+		reqMeta[coreexecutor.PluginUpstreamPathMetadataKey] = execOptions.UpstreamPath
 	}
 	addCallerScopeMetadata(reqMeta, execOptions.CallerScope)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
@@ -130,6 +139,11 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return nil, nil, errGrant
 	}
 	if grant != nil {
+		if strings.TrimSpace(execOptions.UpstreamPath) != "" {
+			errMsg := pluginUpstreamPathUnsupportedError(originalRequestedModel)
+			lifecycle.completeError(ctx, errMsg)
+			return nil, nil, errMsg
+		}
 		if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin}); errMsg != nil {
 			lifecycle.completeError(ctx, errMsg)
 			return nil, nil, errMsg
@@ -140,6 +154,16 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	}
 	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	resp, err := h.AuthManager.Execute(ctx, providers, req, opts)
+	// One effective status for every consumer: the returned response, the
+	// response interceptors and the lifecycle record must agree with what the
+	// caller forwards (a raw plugin path can answer 201/202/204).
+	status := http.StatusOK
+	if resp.StatusCode != 0 {
+		status = resp.StatusCode
+	}
+	if execOptions.responseStatus != nil && status != http.StatusOK {
+		*execOptions.responseStatus = status
+	}
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
@@ -151,8 +175,8 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	rawResponseHeaders := cloneHeader(resp.Headers)
 	passthroughHeaders := executionPassthroughHeaders(h.CurrentConfig(), execOptions.InternalSource)
 	responseHeaders := downstreamHeadersFromExecutor(rawResponseHeaders, passthroughHeaders)
-	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindExecution, lifecycle.requestID(), responseProtocol, normalizedModel, originalRequestedModel, executedOpts, rawResponseHeaders, responseHeaders, executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
-	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
+	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindExecution, lifecycle.requestID(), responseProtocol, normalizedModel, originalRequestedModel, executedOpts, rawResponseHeaders, responseHeaders, executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, status, execOptions.SkipInterceptorPluginID, passthroughHeaders)
+	lifecycle.complete(pluginapi.RequestCompletionSucceeded, status, nil)
 	return body, responseHeaders, nil
 }
 
@@ -179,6 +203,9 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
+	}
+	if execOptions.UpstreamPath != "" {
+		reqMeta[coreexecutor.PluginUpstreamPathMetadataKey] = execOptions.UpstreamPath
 	}
 	addCallerScopeMetadata(reqMeta, execOptions.CallerScope)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
@@ -373,6 +400,9 @@ func (h *BaseAPIHandler) preparePluginExecutorRequest(ctx context.Context, entry
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
+	}
+	if execOptions.UpstreamPath != "" {
+		reqMeta[coreexecutor.PluginUpstreamPathMetadataKey] = execOptions.UpstreamPath
 	}
 	addCallerScopeMetadata(reqMeta, execOptions.CallerScope)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
