@@ -216,6 +216,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				applyModelNamespace(model, provider, model.ID, model.ID)
 			}
 		}
+	case "kiro":
+		models = kiroModelsForAuth(a)
 	case constant.GoogleUltra:
 		models = registry.GetGoogleUltraModels()
 	case "meta":
@@ -1523,4 +1525,29 @@ func applyOAuthSettingEntries(settings []config.OAuthModelSetting, models []*Mod
 		}
 	}
 	return out
+}
+
+// kiroModelsForAuth prefers the ListAvailableModels snapshot saved at login
+// and falls back to the built-in Kiro catalog.
+func kiroModelsForAuth(a *coreauth.Auth) []*ModelInfo {
+	if a != nil && a.Metadata != nil {
+		if entries, ok := a.Metadata["models"].([]any); ok && len(entries) > 0 {
+			ids := make([]string, 0, len(entries))
+			names := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				m, okEntry := entry.(map[string]any)
+				if !okEntry {
+					continue
+				}
+				id, _ := m["id"].(string)
+				name, _ := m["name"].(string)
+				ids = append(ids, id)
+				names = append(names, name)
+			}
+			if models := registry.KiroModelsFromCatalog(ids, names); len(models) > 0 {
+				return models
+			}
+		}
+	}
+	return registry.GetKiroModels()
 }

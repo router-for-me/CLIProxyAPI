@@ -1,14 +1,12 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
-import type { QuotaProviderType } from '@/features/quota/providers/types';
-import { QUOTA_TAB_ORDER } from '@/features/quota/constants';
 import { Icon } from '~/components/Icon';
 import { ProviderIcon, providerMeta } from '~/components/providers';
 import { Button, Dropdown, Empty, PageHeader, Segmented, Spinner, cx } from '~/components/ui';
-import { fmtDuration, fmtMonthDay, fmtRelative, fmtWeekdayTime, maskEmail } from '~/lib/format';
+import { fmtDuration, fmtMonthDay, fmtRelative, fmtWeekdayTime } from '~/lib/format';
 import { useNow } from '~/lib/useNow';
-import { DAY_MS, HOUR_MS, buildPool, drainSeries, type Pool } from './model';
+import { DAY_MS, HOUR_MS, buildPool, drainSeries, nextResetAfter, type Pool } from './model';
 import { PoolChart, type ChartSeries } from './PoolChart';
-import { entryAccounts, useQuota, type QuotaEntry } from './useQuota';
+import { QUOTA_TYPES, entryAccounts, entryLabel, useQuota, type QuotaEntry, type QuotaType } from './useQuota';
 import s from './QuotaPage.module.css';
 
 type Mode = 'remaining' | 'drain';
@@ -27,7 +25,7 @@ const PAST_DAYS = 3;
 /** Stats look a little past the visible span so "Not by …" means something. */
 const STATS_HORIZON_DAYS = 4;
 /** Providers hidden from the tab row unless the user has such a credential. */
-const OPTIONAL_TABS = new Set<QuotaProviderType>(['copilot', 'plugin']);
+const OPTIONAL_TABS = new Set<QuotaType>(['copilot', 'plugin', 'kiro']);
 
 const startOfDay = (t: number) => {
   const d = new Date(t);
@@ -38,7 +36,7 @@ const startOfDay = (t: number) => {
 export function QuotaPage() {
   const quota = useQuota();
   const now = useNow(30_000);
-  const [tab, setTab] = useState<QuotaProviderType | 'all'>('all');
+  const [tab, setTab] = useState<QuotaType | 'all'>('all');
   const [mode, setMode] = useState<Mode>('remaining');
   const [burnWindow, setBurnWindow] = useState<BurnWindow>('3');
   const [usage, setUsage] = useState<FutureUsage>('same');
@@ -50,23 +48,15 @@ export function QuotaPage() {
   const to = from + SPAN_DAYS * DAY_MS;
 
   const counts = useMemo(() => {
-    const map = new Map<QuotaProviderType, number>();
+    const map = new Map<QuotaType, number>();
     for (const e of quota.entries) map.set(e.type, (map.get(e.type) ?? 0) + 1);
     return map;
   }, [quota.entries]);
-  const tabs = QUOTA_TAB_ORDER.filter((t) => !OPTIONAL_TABS.has(t) || (counts.get(t) ?? 0) > 0);
+  const tabs = QUOTA_TYPES.filter((t) => !OPTIONAL_TABS.has(t) || (counts.get(t) ?? 0) > 0);
   const loaded = quota.entries.filter((e) => e.status === 'success').length;
   const visibleTypes = (tab === 'all' ? tabs : [tab]).filter((t) => (counts.get(t) ?? 0) > 0);
 
-  const labelOf = useCallback(
-    (entry: QuotaEntry) => {
-      const note = typeof entry.file.note === 'string' ? entry.file.note.trim() : '';
-      if (note) return note;
-      const raw = entry.file.email || entry.file.name;
-      return showEmails ? raw : maskEmail(raw);
-    },
-    [showEmails]
-  );
+  const labelOf = useCallback((entry: QuotaEntry) => entryLabel(entry, showEmails), [showEmails]);
 
   return (
     <div>
@@ -198,7 +188,7 @@ export function QuotaPage() {
 }
 
 interface PoolProps {
-  type: QuotaProviderType;
+  type: QuotaType;
   entries: QuotaEntry[];
   history: ReturnType<typeof useQuota>['history'];
   labelOf: (entry: QuotaEntry) => string;
@@ -446,7 +436,7 @@ function AccountTable({
               </td>
               <td className="tnum">{a.burnPerHour.toFixed(1)}%/h</td>
               <td className="tnum">{a.emptyAt ? `in ${fmtDuration(a.emptyAt - now)}` : '—'}</td>
-              <td className="tnum">{a.account.resetAtMs ? fmtRelative(nextReset(a.account, now), now) : '—'}</td>
+              <td className="tnum">{a.account.resetAtMs ? fmtRelative(nextResetAfter(a.account, now) as number, now) : '—'}</td>
               <td className="tnum">{checked ? fmtRelative(checked, now) : '—'}</td>
               <td>
                 {entry && (
@@ -461,11 +451,4 @@ function AccountTable({
       </tbody>
     </table>
   );
-}
-
-function nextReset(account: { resetAtMs: number | null; periodHours: number | null }, now: number): number {
-  let t = account.resetAtMs as number;
-  const period = (account.periodHours ?? 0) * HOUR_MS;
-  if (period > 0) while (t <= now) t += period;
-  return t;
 }

@@ -8,12 +8,20 @@ import {
   validateCredentialWeightText,
 } from '@/utils/credentialWeight';
 import { notify } from '~/components/Toasts';
-import { Button, Input, Modal, Spinner } from '~/components/ui';
+import { Button, Input, Modal, Segmented, Spinner } from '~/components/ui';
+import { PRIORITY_TIERS, PRIORITY_TIER_HELP, resolvePriorityTier, type PriorityTierId } from '~/features/authFiles/priorityTier';
 import { errorMessage } from '~/lib/resource';
 import { credentialId, noteOf } from './model';
 import s from './AuthFilesPage.module.css';
 
 const INTEGER = /^[+-]?\d+$/;
+
+/** The tier a typed priority maps to; empty is the normal tier, other numbers are custom. */
+const tierOf = (text: string): PriorityTierId | 'custom' => {
+  if (text !== '' && !INTEGER.test(text)) return 'custom';
+  const tier = resolvePriorityTier(text === '' ? undefined : Number.parseInt(text, 10));
+  return tier.kind === 'tier' ? tier.id : 'custom';
+};
 
 /**
  * Edits the note, routing priority and weight through PATCH /credentials/fields.
@@ -90,6 +98,14 @@ export function EditModal({
         </label>
         <label className={s.field}>
           <span className={s.fieldLabel}>Priority</span>
+          <Segmented<PriorityTierId | 'custom'>
+            options={PRIORITY_TIERS.map((tier) => ({ value: tier.id, label: tier.label }))}
+            value={tierOf(priorityText)}
+            onChange={(id) => {
+              const tier = PRIORITY_TIERS.find((entry) => entry.id === id);
+              if (tier) setPriority(String(tier.value));
+            }}
+          />
           <Input
             value={priority}
             inputMode="numeric"
@@ -97,7 +113,7 @@ export function EditModal({
             onChange={(e) => setPriority(e.target.value)}
           />
           <span className={priorityInvalid ? s.fieldError : s.fieldHint}>
-            {priorityInvalid ? 'Priority must be a whole number.' : 'Higher priority credentials are picked first.'}
+            {priorityInvalid ? 'Priority must be a whole number.' : PRIORITY_TIER_HELP}
           </span>
         </label>
         <label className={s.field}>

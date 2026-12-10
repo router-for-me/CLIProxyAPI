@@ -41,6 +41,7 @@ export const PROVIDERS: Record<string, ProviderMeta> = {
   openai: { label: 'OpenAI', color: 'var(--text-2)', icon: { dark: openaiDark, light: openaiLight } },
   qwen: { label: 'Qwen', color: 'var(--antigravity)', icon: same(qwen) },
   iflow: { label: 'iFlow', color: 'var(--antigravity)', icon: same(iflow) },
+  kiro: { label: 'Kiro', color: 'var(--kiro)' },
   plugin: { label: 'Plugin', color: 'var(--plugin)' },
 };
 

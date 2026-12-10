@@ -50,8 +50,8 @@ var locales = map[string]map[string]string{
 // ──────────────────────────────────────────
 // Tab names
 // ──────────────────────────────────────────
-var zhTabNames = []string{"仪表盘", "配置", "认证文件", "API 密钥", "OAuth", "日志"}
-var enTabNames = []string{"Dashboard", "Config", "Auth Files", "API Keys", "OAuth", "Logs"}
+var zhTabNames = []string{"仪表盘", "配置", "认证文件", "API 密钥", "OAuth", "模型用量", "日志"}
+var enTabNames = []string{"Dashboard", "Config", "Auth Files", "API Keys", "OAuth", "Model Usage", "Logs"}
 
 // TabNames returns tab names in the current locale.
 func TabNames() []string {
@@ -62,6 +62,25 @@ func TabNames() []string {
 }
 
 var zhStrings = map[string]string{
+	// ── Model usage ──
+	"model_usage_title":           "📊 模型用量（跨提供商合并）",
+	"model_usage_help":            " [↑↓/jk] 导航 • [a] 添加模型 • [d] 删除 • [r] 刷新",
+	"model_usage_name_prompt":     "  模型名称: ",
+	"model_usage_patterns_prompt": "  匹配的模型 ID: ",
+	"model_usage_patterns_hint":   "  逗号分隔，可用 * 前缀匹配；留空则按名称匹配（如 Claude Opus 5.5 → claude-opus-5-5）",
+	"model_usage_confirm_delete":  "删除模型组 %q？[y/n]",
+	"model_usage_added":           "模型组已保存",
+	"model_usage_deleted":         "模型组已删除",
+	"model_usage_empty":           "尚无模型组。按 [a] 添加，例如 Claude Opus 5.5 或 Gemini 4 Neon。",
+	"model_usage_merged":          "合计",
+	"model_usage_seen":            "已出现的模型",
+	"model_usage_col_source":      "来源",
+	"model_usage_col_requests":    "请求",
+	"model_usage_col_failed":      "失败",
+	"model_usage_col_input":       "输入",
+	"model_usage_col_output":      "输出",
+	"model_usage_col_cached":      "缓存",
+	"model_usage_col_total":       "总计",
 	// ── Common ──
 	"loading":      "加载中...",
 	"refresh":      "刷新",
@@ -136,7 +155,8 @@ var zhStrings = map[string]string{
 	// ── Auth Files ──
 	"auth_title":      "🔑 认证文件",
 	"auth_help1":      " [↑↓/jk] 导航 • [Enter] 展开 • [e] 启用/停用 • [d] 删除 • [r] 刷新 • [R] 刷新凭证",
-	"auth_help2":      " [1] 编辑 prefix • [2] 编辑 proxy_url • [3] 编辑 priority",
+	"auth_help2":      " [1] 编辑 prefix • [2] 编辑 proxy_url • [3] 编辑 priority • [p] 切换优先级 (preference/normal/reserve)",
+	"priority_set":    "%s 优先级已设为 %s",
 	"no_auth_files":   "  无认证文件",
 	"confirm_delete":  "⚠ 删除 %s? [y/n]",
 	"deleted":         "已删除 %s",
@@ -219,6 +239,25 @@ var zhStrings = map[string]string{
 }
 
 var enStrings = map[string]string{
+	// ── Model usage ──
+	"model_usage_title":           "📊 Model Usage (merged across providers)",
+	"model_usage_help":            " [↑↓/jk] Navigate • [a] Add model • [d] Delete • [r] Refresh",
+	"model_usage_name_prompt":     "  Model name: ",
+	"model_usage_patterns_prompt": "  Matching model ids: ",
+	"model_usage_patterns_hint":   "  Comma separated, * for prefix match; leave empty to match the name (Claude Opus 5.5 → claude-opus-5-5)",
+	"model_usage_confirm_delete":  "Delete model group %q? [y/n]",
+	"model_usage_added":           "Model group saved",
+	"model_usage_deleted":         "Model group deleted",
+	"model_usage_empty":           "No model groups yet. Press [a] to add one, e.g. Claude Opus 5.5 or Gemini 4 Neon.",
+	"model_usage_merged":          "Merged",
+	"model_usage_seen":            "Models seen",
+	"model_usage_col_source":      "Source",
+	"model_usage_col_requests":    "Requests",
+	"model_usage_col_failed":      "Failed",
+	"model_usage_col_input":       "Input",
+	"model_usage_col_output":      "Output",
+	"model_usage_col_cached":      "Cached",
+	"model_usage_col_total":       "Total",
 	// ── Common ──
 	"loading":      "Loading...",
 	"refresh":      "Refresh",
@@ -293,7 +332,8 @@ var enStrings = map[string]string{
 	// ── Auth Files ──
 	"auth_title":      "🔑 Auth Files",
 	"auth_help1":      " [↑↓/jk] Navigate • [Enter] Expand • [e] Enable/Disable • [d] Delete • [r] Refresh • [R] Refresh Token",
-	"auth_help2":      " [1] Edit prefix • [2] Edit proxy_url • [3] Edit priority",
+	"auth_help2":      " [1] Edit prefix • [2] Edit proxy_url • [3] Edit priority • [p] Cycle tier (preference/normal/reserve)",
+	"priority_set":    "Set %s priority to %s",
 	"no_auth_files":   "  No auth files found",
 	"confirm_delete":  "⚠ Delete %s? [y/n]",
 	"deleted":         "Deleted %s",

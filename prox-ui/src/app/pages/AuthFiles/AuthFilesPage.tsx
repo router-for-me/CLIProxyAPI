@@ -7,6 +7,7 @@ import { Icon } from '~/components/Icon';
 import { PROVIDERS, ProviderIcon, providerMeta } from '~/components/providers';
 import { confirm, notify } from '~/components/Toasts';
 import { Badge, Button, Empty, PageHeader, SearchInput, Spinner, Switch, cx } from '~/components/ui';
+import { priorityTierLabel, resolvePriorityTier } from '~/features/authFiles/priorityTier';
 import { useCredentials } from '~/lib/credentials';
 import { fmtBytes, fmtDateTime, fmtDuration, fmtRelative } from '~/lib/format';
 import { errorMessage } from '~/lib/resource';
@@ -516,7 +517,7 @@ function Details({
   const fields: [string, string][] = [
     ['File', displayFileName(file, showEmails)],
     ['Auth index', authIndexOf(file) ?? '—'],
-    ['Priority', Number.isSafeInteger(file.priority) ? String(file.priority) : 'Default'],
+    ['Priority', priorityTierLabel(resolvePriorityTier(Number.isSafeInteger(file.priority) ? file.priority : undefined))],
     ['Weight', Number.isSafeInteger(file.weight) ? String(file.weight) : 'Default'],
     ['Updated', file.modified ? fmtDateTime(file.modified) : '—'],
   ];

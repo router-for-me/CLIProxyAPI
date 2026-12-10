@@ -1,14 +1,12 @@
 import { useMemo, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import type { QuotaProviderType } from '@/features/quota/providers/types';
-import { QUOTA_TAB_ORDER } from '@/features/quota/constants';
 import { useAuthStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
 import { Icon } from '~/components/Icon';
 import { ProviderIcon, providerMeta } from '~/components/providers';
 import { Badge, Button, Empty, PageHeader, Spinner, cx } from '~/components/ui';
 import { buildPool, DAY_MS } from '~/features/quota/model';
-import { entryAccounts, useQuota, type QuotaEntry } from '~/features/quota/useQuota';
+import { QUOTA_TYPES, entryAccounts, useQuota, type QuotaEntry, type QuotaType } from '~/features/quota/useQuota';
 import { fmtDuration, fmtRelative, fmtWeekdayTime, maskEmail } from '~/lib/format';
 import { useNow } from '~/lib/useNow';
 import { ActivityChart } from './ActivityChart';
@@ -314,9 +312,9 @@ function AttentionCard({ items, loading, now }: { items: AttentionItem[]; loadin
 function QuotaSummary({ now }: { now: number }) {
   const quota = useQuota();
   const groups = useMemo(() => {
-    const byType = new Map<QuotaProviderType, QuotaEntry[]>();
+    const byType = new Map<QuotaType, QuotaEntry[]>();
     for (const e of quota.entries) byType.set(e.type, [...(byType.get(e.type) ?? []), e]);
-    return QUOTA_TAB_ORDER.filter((t) => byType.has(t)).map((type) => {
+    return QUOTA_TYPES.filter((t) => byType.has(t)).map((type) => {
       const entries = byType.get(type)!;
       const accounts = entries.flatMap((e) => entryAccounts(e, fileLabel(e.file)));
       const pool = buildPool(accounts, quota.history, {

@@ -2,13 +2,13 @@ package tui
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // editableField represents an editable field on an auth file.
@@ -238,6 +238,9 @@ func (m authTabModel) renderContent() string {
 
 		row := fmt.Sprintf("%s%s %-24s %-12s %-28s %s",
 			cursor, statusIcon, displayName, channel, displayEmail, statusText)
+		if tier := authPriorityLabel(f); tier != "" && tier != "normal" {
+			row += " [" + tier + "]"
+		}
 		sb.WriteString(rowStyle.Render(row))
 		sb.WriteString("\n")
 
@@ -312,6 +315,9 @@ func (m authTabModel) renderDetail(f map[string]any) string {
 
 	for _, field := range fields {
 		val := getAnyString(f, field.key)
+		if field.key == "priority" {
+			val = authPriorityLabel(f)
+		}
 		if val == "" || val == "<nil>" {
 			if field.editable {
 				val = T("not_set")
@@ -361,8 +367,8 @@ func (m authTabModel) handleEditInput(msg tea.KeyMsg) (authTabModel, tea.Cmd) {
 		m.editInput.Blur()
 		fields := map[string]any{}
 		if fieldKey == "priority" {
-			p, err := strconv.Atoi(value)
-			if err != nil {
+			p, ok := coreauth.ParsePriority(value)
+			if !ok {
 				return m, func() tea.Msg {
 					return authActionMsg{err: fmt.Errorf("%s: %s", T("invalid_int"), value)}
 				}
@@ -469,6 +475,19 @@ func (m authTabModel) handleNormalInput(msg tea.KeyMsg) (authTabModel, tea.Cmd) 
 		return m, m.startEdit(1) // proxy_url
 	case "3":
 		return m, m.startEdit(2) // priority
+	case "p", "P":
+		if m.cursor < len(m.files) {
+			f := m.files[m.cursor]
+			name := getString(f, "name")
+			next := nextPriorityTier(f)
+			return m, func() tea.Msg {
+				if err := m.client.PatchAuthFileFields(name, map[string]any{"priority": next}); err != nil {
+					return authActionMsg{err: err}
+				}
+				return authActionMsg{action: fmt.Sprintf(T("priority_set"), name, coreauth.PriorityTierName(next))}
+			}
+		}
+		return m, nil
 	case "r":
 		m.status = ""
 		return m, m.fetchFiles
@@ -489,5 +508,31 @@ func (m authTabModel) handleNormalInput(msg tea.KeyMsg) (authTabModel, tea.Cmd) 
 		var cmd tea.Cmd
 		m.viewport, cmd = m.viewport.Update(msg)
 		return m, cmd
+	}
+}
+
+// authPriorityLabel renders an auth file priority as its tier name, keeping
+// custom numbers visible, e.g. "reserve" or "custom (7)".
+func authPriorityLabel(f map[string]any) string {
+	priority, ok := coreauth.ParsePriority(f["priority"])
+	if !ok {
+		priority = coreauth.PriorityNormal
+	}
+	if name := coreauth.PriorityTierName(priority); name != "" {
+		return name
+	}
+	return fmt.Sprintf("custom (%d)", priority)
+}
+
+// nextPriorityTier cycles preference -> normal -> reserve -> preference.
+func nextPriorityTier(f map[string]any) int {
+	priority, _ := coreauth.ParsePriority(f["priority"])
+	switch {
+	case priority > coreauth.PriorityNormal:
+		return coreauth.PriorityNormal
+	case priority == coreauth.PriorityNormal:
+		return coreauth.PriorityReserve
+	default:
+		return coreauth.PriorityPreference
 	}
 }

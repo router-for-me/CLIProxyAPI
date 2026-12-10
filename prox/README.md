@@ -4,6 +4,11 @@ This fork is upstream CLIProxyAPI plus:
 
 - Usage-limit 429s report when the first credential in the pool recovers, so T3 Code resumes on time (PR #1).
 - `prox-ui/`: the prox management panel, built as `management.html`.
+- A `kiro` provider (`--kiro-login`) so Claude Code and other clients can use Kiro subscription models.
+- A Model Limits page that pools the subscription limits of every account that can serve one model, for example Claude Opus 5.5 through Kiro, Claude Code, and Devin. Kiro's monthly credits also show on the Quota page.
+- Account priority tiers (preference, normal, reserve), set in the Auth Files edit dialog. Requests use the highest tier with an available account.
+
+![Model Limits](screenshots/model-limits.png)
 
 ## Staying current
 

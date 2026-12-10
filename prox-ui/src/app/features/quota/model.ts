@@ -101,6 +101,18 @@ export function resetsIn(account: Account, from: number, to: number): number[] {
   return out;
 }
 
+/** The window's next reset after `now`; a stale reset instant rolls forward by whole periods. */
+export function nextResetAfter(
+  window: Pick<Account, 'resetAtMs' | 'periodHours'>,
+  now: number
+): number | null {
+  if (window.resetAtMs === null) return null;
+  const period = (window.periodHours ?? 0) * HOUR_MS;
+  let t = window.resetAtMs;
+  if (period > 0) while (t <= now) t += period;
+  return t;
+}
+
 /** Piecewise-linear future of one account from `now` to `to`, with vertical refills. */
 export function projectAccount(
   account: Account,

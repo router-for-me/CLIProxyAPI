@@ -4,6 +4,7 @@ import { useAuthStore } from '@/stores';
 import { Shell } from './layout/Shell';
 import { LoginPage } from './pages/LoginPage';
 import { QuotaPage } from './features/quota/QuotaPage';
+import { ModelLimitsPage } from './features/modelUsage/ModelLimitsPage';
 import { DashboardPage } from './pages/Dashboard/DashboardPage';
 import { QuickStartPage } from './pages/QuickStart/QuickStartPage';
 import { ProvidersPage } from './pages/Providers/ProvidersPage';
@@ -37,6 +38,7 @@ export function App() {
           <Route path="auth-files" element={<AuthFilesPage />} />
           <Route path="oauth" element={<OAuthPage />} />
           <Route path="quota" element={<QuotaPage />} />
+          <Route path="model-usage" element={<ModelLimitsPage />} />
           <Route path="logs" element={<LogsPage />} />
           <Route path="config" element={<ConfigPage />} />
           <Route path="system" element={<SystemPage />} />

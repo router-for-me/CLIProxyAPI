@@ -53,6 +53,7 @@ export function Shell() {
     ],
     [
       { to: '/quota', label: 'Quota Management', icon: 'gauge' },
+      { to: '/model-usage', label: 'Model Limits', icon: 'activity' },
       { to: '/logs', label: 'Logs Viewer', icon: 'logs' },
     ],
     [

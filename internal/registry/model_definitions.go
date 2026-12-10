@@ -605,6 +605,8 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
 		return devinModelDefinitions()
 	case "meta", "muse":
 		return data.Meta
+	case "kiro":
+		return kiroModelDefinitions
 	case "google-ultra":
 		return GetGoogleUltraModels()
 	default:

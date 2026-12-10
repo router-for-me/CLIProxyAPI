@@ -1,0 +1,142 @@
+.subtitle {
+  margin: -12px 0 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.addForm {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 220px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.fieldWide {
+  flex: 2 1 320px;
+}
+.hint {
+  margin: 8px 0 0;
+  color: var(--faint);
+  font-size: 12.5px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 14px;
+}
+.chipsLabel {
+  color: var(--muted);
+  font-size: 13px;
+  margin-right: 4px;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 13px;
+  background: var(--raised);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.chip:hover:not(:disabled) {
+  background: var(--raised-hover);
+  color: var(--text);
+}
+
+.patterns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.patterns code {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.providers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.providerTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.side dl {
+  margin-top: 4px;
+}
+.muted {
+  margin: 18px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.table {
+  table-layout: fixed;
+}
+.colProvider {
+  width: 150px;
+}
+.colWindow {
+  width: 84px;
+}
+.colRemaining {
+  width: 156px;
+}
+.colReset {
+  width: 112px;
+}
+.colAction {
+  width: 72px;
+}
+.table td {
+  white-space: nowrap;
+}
+.provider {
+  color: var(--text) !important;
+}
+.provider > * {
+  vertical-align: middle;
+}
+.provider > span {
+  margin-left: 8px;
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.action {
+  text-align: right;
+}
+.failure {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--danger);
+}

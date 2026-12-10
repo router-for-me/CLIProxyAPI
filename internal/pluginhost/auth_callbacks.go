@@ -266,7 +266,7 @@ func (h *Host) listAuthFilesFromDisk() ([]pluginapi.HostAuthFileEntry, error) {
 					fileEntry.ProjectID = strings.TrimSpace(projectID)
 				}
 				if rawPriority, ok := metadata["priority"]; ok {
-					if priority, okPriority := parsePriorityValue(rawPriority); okPriority {
+					if priority, okPriority := coreauth.ParsePriority(rawPriority); okPriority {
 						fileEntry.Priority = priority
 					}
 				}
@@ -771,7 +771,7 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 		}
 	} else if auth.Metadata != nil {
 		if rawPriority, ok := auth.Metadata["priority"]; ok {
-			if priority, okPriority := parsePriorityValue(rawPriority); okPriority {
+			if priority, okPriority := coreauth.ParsePriority(rawPriority); okPriority {
 				entry.Priority = priority
 			}
 		}
@@ -891,25 +891,6 @@ func authWebsocketsValue(auth *coreauth.Auth) (bool, bool) {
 		return false, false
 	}
 	return parseWebsocketsValue(auth.Metadata["websockets"])
-}
-
-func parsePriorityValue(raw any) (int, bool) {
-	switch v := raw.(type) {
-	case int:
-		return v, true
-	case int32:
-		return int(v), true
-	case int64:
-		return int(v), true
-	case float64:
-		return int(v), true
-	case string:
-		parsed, err := strconv.Atoi(strings.TrimSpace(v))
-		if err == nil {
-			return parsed, true
-		}
-	}
-	return 0, false
 }
 
 func parseBoolValue(raw any) (bool, bool) {

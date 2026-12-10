@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelusage"
 )
 
 // Client wraps HTTP calls to the management API.
@@ -1216,4 +1217,33 @@ func (c *Client) DeleteField(path string) error {
 		return err
 	}
 	return fmt.Errorf("delete failed (HTTP %d): %s", code, strings.TrimSpace(string(data)))
+}
+
+// ----- Model usage -----
+
+const modelUsagePath = "/v8/management/observability/usage/models"
+
+// GetModelUsage fetches usage merged per model group.
+func (c *Client) GetModelUsage() (modelusage.Snapshot, error) {
+	var snap modelusage.Snapshot
+	data, err := c.get(modelUsagePath)
+	if err != nil {
+		return snap, err
+	}
+	err = json.Unmarshal(data, &snap)
+	return snap, err
+}
+
+// AddModelUsageGroup adds or replaces a model group.
+func (c *Client) AddModelUsageGroup(group modelusage.Group) error {
+	body, err := json.Marshal(group)
+	if err != nil {
+		return err
+	}
+	return c.writeV0("POST", modelUsagePath+"/groups", body)
+}
+
+// DeleteModelUsageGroup removes a model group by name.
+func (c *Client) DeleteModelUsageGroup(name string) error {
+	return c.writeV0("DELETE", modelUsagePath+"/groups?name="+url.QueryEscape(name), nil)
 }

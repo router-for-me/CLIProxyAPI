@@ -440,7 +440,7 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 				case ojson.Number:
 					fileData["priority"] = int(pv.Int())
 				case ojson.String:
-					if parsed, errAtoi := strconv.Atoi(strings.TrimSpace(pv.String())); errAtoi == nil {
+					if parsed, ok := coreauth.ParsePriority(pv.String()); ok {
 						fileData["priority"] = parsed
 					}
 				}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from 'react';
 import { create } from 'zustand';
 import i18n from '@/i18n';
+import { apiClient } from '@/services/api';
 import type { AuthFileItem } from '@/types';
 import { classifyQuotaFiles } from '@/features/quota/logic';
 import { buildTimelineLanes, type TimelineLane } from '@/features/quota/quotaTimelineModel';
@@ -15,9 +16,19 @@ import { META_CONFIG } from '@/features/quota/providers/meta/data';
 import { PLUGIN_CONFIG } from '@/features/quota/providers/plugin/data';
 import { XAI_CONFIG } from '@/features/quota/providers/xai/data';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
+import { QUOTA_TAB_ORDER } from '@/features/quota/constants';
 import { useCredentials } from '~/lib/credentials';
+import { maskEmail } from '~/lib/format';
 import { connectionRevision, errorMessage } from '~/lib/resource';
+import { buildKiroLane, isKiroFile, parseKiroLimits } from './kiro';
 import { DAY_MS, appendSample, type Account, type History } from './model';
+
+/** Vendored quota providers plus the ones this panel reads itself. */
+export type QuotaType = QuotaProviderType | 'kiro';
+export type Lane = Omit<TimelineLane, 'provider'> & { provider: QuotaType };
+
+/** Provider order of the Quota tabs and cards. */
+export const QUOTA_TYPES: readonly QuotaType[] = [...QUOTA_TAB_ORDER, 'kiro'];
 
 interface Fetcher {
   fetchQuota: (file: AuthFileItem, t: typeof i18n.t) => Promise<unknown>;
@@ -38,14 +49,14 @@ const FETCHERS = {
 } as unknown as Record<QuotaProviderType, Fetcher>;
 
 export type QuotaEntry =
-  | { key: string; file: AuthFileItem; type: QuotaProviderType; status: 'idle' | 'loading' }
-  | { key: string; file: AuthFileItem; type: QuotaProviderType; status: 'error'; error: string }
+  | { key: string; file: AuthFileItem; type: QuotaType; status: 'idle' | 'loading' }
+  | { key: string; file: AuthFileItem; type: QuotaType; status: 'error'; error: string }
   | {
       key: string;
       file: AuthFileItem;
-      type: QuotaProviderType;
+      type: QuotaType;
       status: 'success';
-      lanes: TimelineLane[];
+      lanes: Lane[];
       fetchedAt: number;
     };
 
@@ -69,7 +80,7 @@ interface QuotaStore {
   history: History;
   loading: boolean;
   set: (entry: QuotaEntry) => void;
-  record: (lanes: TimelineLane[], at: number) => void;
+  record: (lanes: Lane[], at: number) => void;
   setLoading: (loading: boolean) => void;
 }
 
@@ -96,33 +107,42 @@ const useStore = create<QuotaStore>((set) => ({
   setLoading: (loading) => set({ loading }),
 }));
 
+async function fetchLanes(key: string, file: AuthFileItem, type: QuotaType, now: number): Promise<Lane[]> {
+  const displayName = file.email || file.name;
+  if (type === 'kiro') {
+    const raw = await apiClient.get<unknown>('/credentials/kiro-limits', { params: { name: file.name } });
+    return [buildKiroLane(key, displayName, parseKiroLimits(raw), now)];
+  }
+  const fetcher = FETCHERS[type];
+  const state = fetcher.buildSuccessState(await fetcher.fetchQuota(file, i18n.t.bind(i18n)));
+  return buildTimelineLanes({
+    name: key,
+    displayName,
+    provider: type,
+    quota: state as { status?: string },
+    maxPeriodHours: 24 * 14,
+  });
+}
+
 /** Start a new connection with no results, so another server's quota never shows. */
 function syncRevision() {
   const current = connectionRevision();
   if (useStore.getState().revision !== current) useStore.setState({ revision: current, results: {}, loading: false });
 }
 
-async function fetchOne(key: string, file: AuthFileItem, type: QuotaProviderType, startedOn = connectionRevision()) {
+async function fetchOne(key: string, file: AuthFileItem, type: QuotaType, startedOn = connectionRevision()) {
   if (startedOn !== connectionRevision()) return;
   syncRevision();
   const store = {
     ...useStore.getState(),
     set: (entry: QuotaEntry) => startedOn === connectionRevision() && useStore.getState().set(entry),
-    record: (lanes: TimelineLane[], at: number) =>
+    record: (lanes: Lane[], at: number) =>
       startedOn === connectionRevision() && useStore.getState().record(lanes, at),
   };
   store.set({ key, file, type, status: 'loading' });
   try {
-    const fetcher = FETCHERS[type];
-    const state = fetcher.buildSuccessState(await fetcher.fetchQuota(file, i18n.t.bind(i18n)));
     const fetchedAt = Date.now();
-    const lanes = buildTimelineLanes({
-      name: key,
-      displayName: file.email || file.name,
-      provider: type,
-      quota: state as { status?: string },
-      maxPeriodHours: 24 * 14,
-    });
+    const lanes = await fetchLanes(key, file, type, fetchedAt);
     store.set({ key, file, type, status: 'success', lanes, fetchedAt });
     store.record(lanes, fetchedAt);
   } catch (error) {
@@ -130,7 +150,7 @@ async function fetchOne(key: string, file: AuthFileItem, type: QuotaProviderType
   }
 }
 
-async function fetchAll(targets: { key: string; file: AuthFileItem; type: QuotaProviderType }[]) {
+async function fetchAll(targets: { key: string; file: AuthFileItem; type: QuotaType }[]) {
   syncRevision();
   // The batch belongs to the connection it was queued on; it stops when that changes.
   const startedOn = connectionRevision();
@@ -168,9 +188,12 @@ export function useQuota(): QuotaView {
   const history = useStore((st) => st.history);
   const loading = useStore((st) => st.loading);
 
-  const targets = classifyQuotaFiles((credentials.data ?? []).filter((f) => !f.disabled)).map(
-    ({ file, type }) => ({ key: getQuotaCacheKey(file), file, type })
-  );
+  const active = (credentials.data ?? []).filter((f) => !f.disabled);
+  const kiro = active.filter(isKiroFile);
+  const targets = [
+    ...classifyQuotaFiles(active.filter((f) => !isKiroFile(f))),
+    ...kiro.map((file) => ({ file, type: 'kiro' as const })),
+  ].map(({ file, type }) => ({ key: getQuotaCacheKey(file), file, type }));
   const targetKey = targets.map((t) => t.key).join('|');
 
   const refreshAll = useCallback(() => void fetchAll(targets), [targetKey]);
@@ -203,6 +226,14 @@ export function useQuota(): QuotaView {
     }
   );
   return { entries, history, loading, credentialsError: credentials.error, refreshAll, refreshOne };
+}
+
+/** The credential's note, else its email or file name, masked unless `showEmails`. */
+export function entryLabel(entry: QuotaEntry, showEmails: boolean): string {
+  const note = typeof entry.file.note === 'string' ? entry.file.note.trim() : '';
+  if (note) return note;
+  const raw = entry.file.email || entry.file.name;
+  return showEmails ? raw : maskEmail(raw);
 }
 
 /** One pool account per timeline lane (Antigravity splits a credential into model groups). */

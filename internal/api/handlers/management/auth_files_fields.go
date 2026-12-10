@@ -455,6 +455,12 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 			}
 		} else if rootAuthFileField(fieldPath) == coreauth.AttributeWeight {
 			return &authFileFieldPatchError{message: "weight does not support nested fields"}
+		} else if fieldPath == "priority" && value != nil {
+			priority, okPriority := coreauth.ParsePriority(value)
+			if !okPriority {
+				return &authFileFieldPatchError{message: "priority must be an integer or one of preference, normal, reserve"}
+			}
+			targetAuth.Metadata["priority"] = priority
 		} else if fieldPath == "headers" {
 			applyAuthFileHeadersPatch(targetAuth, value)
 		} else if errSet := setAuthFileMetadataValue(targetAuth.Metadata, fieldPath, value); errSet != nil {
@@ -793,7 +799,7 @@ func syncAuthFilePriorityAttribute(auth *coreauth.Auth) {
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
-	priority, ok := authFileIntValue(auth.Metadata["priority"])
+	priority, ok := coreauth.ParsePriority(auth.Metadata["priority"])
 	if !ok {
 		delete(auth.Attributes, "priority")
 		delete(auth.Attributes, coreauth.AttributeFilePriority)
@@ -822,26 +828,6 @@ func syncAuthFileWeightAttribute(auth *coreauth.Auth) {
 		return
 	}
 	auth.Attributes[coreauth.AttributeWeight] = strconv.FormatInt(weight, 10)
-}
-
-func authFileIntValue(value any) (int, bool) {
-	switch typed := value.(type) {
-	case int:
-		return typed, true
-	case int64:
-		return int(typed), true
-	case float64:
-		return int(typed), true
-	case json.Number:
-		if i, err := typed.Int64(); err == nil {
-			return int(i), true
-		}
-	case string:
-		if i, err := strconv.Atoi(strings.TrimSpace(typed)); err == nil {
-			return i, true
-		}
-	}
-	return 0, false
 }
 
 func syncAuthFileNoteAttribute(auth *coreauth.Auth) {

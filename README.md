@@ -167,6 +167,50 @@ CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)
 
 [Claude Code with a Codex backend](examples/claude-code-codex/README.md): optional visible progress, classifier routing, image-tool pass-through, and latency diagnostics.
 
+### Kiro subscription models
+
+The `kiro` provider sends requests to the Kiro runtime with your Kiro IDE/CLI sign-in. Sign in to Kiro first, then import its token:
+
+```bash
+./cli-proxy-api --kiro-login
+# Use another token file:
+KIRO_TOKEN_FILE=/path/to/kiro-auth-token.json ./cli-proxy-api --kiro-login
+```
+
+The command reads `~/.aws/sso/cache/kiro-auth-token.json`. For IAM Identity Center and Builder ID sign-ins, it also reads the client registration in the same folder. It saves a `kiro-*.json` auth file that holds everything refresh needs, so the proxy keeps working without the Kiro cache. When the Kiro control plane answers, the auth file also stores the account's model list. Otherwise the built-in list is used (`auto`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4.6`, `claude-sonnet-4.6`, `claude-opus-4.5`, `claude-sonnet-4.5`, `claude-sonnet-4`, `claude-haiku-4.5`, `gpt-5.6-sol`).
+
+To use Kiro from Claude Code, point it at the proxy's `/v1/messages` endpoint in `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8317",
+    "ANTHROPIC_AUTH_TOKEN": "<an api-keys entry from config.yaml>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4.5"
+  }
+}
+```
+
+Kiro model IDs are not prefixed. If another provider (for example a Claude OAuth account) publishes the same ID, requests for that ID are balanced across both providers.
+
+### Account priority tiers
+
+Each auth file accepts `"priority": "preference" | "normal" | "reserve"` (stored as `100`, `0` and `-100`; plain integers still work). Requests always go to the highest tier that has an available account. Lower tiers are used only when every account above them is cooling down or disabled. Balancing and quota-reset ordering compare accounts only within one tier. Set the tier in the TUI **Auth Files** tab with `p` (cycles the tiers) or `3` (type a name or number), or with `PATCH /v8/management/credentials/fields` and `{"name":"kiro-me.json","priority":"reserve"}`. API keys in `config.yaml` take the numeric values.
+
+### Usage per model across providers
+
+The **Model Usage** tab in the TUI (`--tui`) merges usage for one model across every provider that served it. Press `a`, type a name such as `Claude Opus 5.5` or `Gemini 4 Neon`, and leave the pattern prompt empty to match by name. Names are compared after normalization: lowercase, provider prefixes such as `devin/` and `-thinking` suffixes removed, and `.`/`_` turned into `-`. So `claude-opus-5.5` (Kiro), `claude-opus-5-5` (Claude Code OAuth) and `devin/claude-opus-5-5` (Devin) land in one group. Enter comma-separated patterns to override the match, and end a pattern with `*` for a prefix match.
+
+The same data is available over the management API:
+
+- `GET /v8/management/observability/usage/models` returns each group with per-provider rows and a merged total, plus every provider/model pair seen.
+- `GET|PUT|POST|DELETE /v8/management/observability/usage/models/groups` lists, replaces, adds (`{"name":"Claude Opus 5.5","models":["claude-opus-5-5*"]}`) or removes (`?name=`) groups.
+- `DELETE /v8/management/observability/usage/models` resets the counters.
+
+Counters and groups are saved to `<auth-dir>/.model-usage.dat`.
+
 ## Management API
 
 see [MANAGEMENT_API.md](https://help.router-for.me/management/api)

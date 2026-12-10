@@ -37,6 +37,7 @@
   --meta: #4f8ef7;
   --copilot: #b388f5;
   --plugin: #b0b0b0;
+  --kiro: #9b72f2;
 
   --radius-sm: 6px;
   --radius: 8px;
@@ -67,6 +68,7 @@
   --claude: #d9653b;
   --codex: #3d74e0;
   --xai: #444;
+  --kiro: #7a4ee0;
 }
 
 *,
