@@ -76,6 +76,10 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 }
 
 func TestTwoTurnOfflineAggregate(t *testing.T) {
+	// The ownership registry outlives a replay cache reset. Never give two
+	// synthetic credentials the same supposedly provider-owned marker.
+	internalcache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
 	for _, profile := range []string{"off", "agy"} {
 		t.Run(profile, func(t *testing.T) {
 			internalcache.ClearAntigravityReasoningReplayCache()
@@ -84,7 +88,11 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 			const marker = "early-fixture-marker-7182"
 			const result = "fixture-result-4713"
 			const callID = "call_fixture_4713"
-			sig := strings.Repeat("p", 128) // Opaque local marker; never sent over a real transport.
+			// Distinct marker bytes for the two independent fixture owners.
+			sig := strings.Repeat("p", 128)
+			if profile == "agy" {
+				sig = strings.Repeat("q", 128)
+			}
 			const request = `{"model":"gemini-3-pro","max_tokens":512,"stream":false,"tools":[{"name":"note","description":"Emit a fixed test result","input_schema":{"type":"object","properties":{"priority":{"type":"integer"}},"required":["priority"]}}],"messages":[{"role":"user","content":"early-fixture-marker-7182"}]}`
 			actualTool := `{"id":"` + callID + `","name":"note","args":{"priority":1}}`
 			if profile == "agy" {
@@ -126,7 +134,8 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 			exec := NewAntigravityExecutor(cfg)
 			ctx, cancel := context.WithTimeout(cliproxyauth.WithSkipPersist(context.Background()), 25*time.Second)
 			defer cancel()
-			turn := func(phase, account, payload, sse string) (wire, reply []byte) {
+			const conversation = "fixture-two-turn-shared-conversation"
+			turn := func(phase, account, sessionID, payload, sse string) (wire, reply []byte) {
 				auth := newIssue7881TestAuth(t.Name() + "-" + account)
 				auth.Status = cliproxyauth.StatusActive
 				transportCalls := 0
@@ -150,14 +159,22 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 				}
 				registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
 				defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude, Headers: http.Header{"Session-Id": {"fixture-two-turn-shared-conversation"}}}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude, Headers: http.Header{"Session-Id": {sessionID}}}
 				response, err := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}, opts)
 				if err != nil || transportCalls != 1 || len(wire) == 0 {
 					t.Fatalf("%s controller aggregate not exercised: %v transport_calls=%d", phase, err, transportCalls)
 				}
 				return wire, response.Payload
 			}
-			wire1, first := turn("phase1", "owner", request, callSSE)
+			wire1, first := turn("phase1", "owner", conversation, request, callSSE)
+			originScope := antigravitySignatureOwnershipScope(newIssue7881TestAuth(t.Name() + "-owner"))
+			foreignScope := antigravitySignatureOwnershipScope(newIssue7881TestAuth(t.Name() + "-other-owner"))
+			originalOwned := internalcache.HasAntigravityCredentialSignatureContext(ctx, originScope, sig)
+			foreignOwned := internalcache.HasAntigravityCredentialSignatureContext(ctx, foreignScope, sig)
+			t.Logf("phase1_owner_recorded=%t foreign_owner_recorded=%t", originalOwned, foreignOwned)
+			if !originalOwned || foreignOwned {
+				t.Fatal("the synthetic response must establish ownership only for its origin credential")
+			}
 			wrapped := strings.Contains(string(wire1), `"call_mcp_tool"`)
 			t.Logf("phase1_aggregate=true profile_declaration_wrapped=%t", wrapped)
 			if wrapped != (profile == "agy") {
@@ -175,9 +192,10 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 			if ojson.Get(next, "messages.1.content.0").Raw != calls[0].Raw || ojson.Get(next, "messages.2.content.0.tool_use_id").String() != id {
 				t.Fatal("fixture did not preserve caller's call and bound result exactly")
 			}
-			foreignWire, foreign := turn("phase2-foreign-control", "other-owner", next, textSSE)
-			wire2, second := turn("phase2-same-owner", "owner", next, textSSE)
-			extra := len(dispatch(second)) + len(dispatch(foreign))
+			foreignWire, foreign := turn("phase2-foreign-control", "other-owner", conversation, next, textSSE)
+			otherSessionWire, otherSession := turn("phase2-other-session-control", "owner", "fixture-unrelated-conversation", next, textSSE)
+			wire2, second := turn("phase2-same-owner", "owner", conversation, next, textSSE)
+			extra := len(dispatch(second)) + len(dispatch(foreign)) + len(dispatch(otherSession))
 			ledger, ledgerErr := os.ReadFile(file)
 			executions := len(strings.Fields(string(ledger)))
 			wireText := string(wire2)
@@ -219,9 +237,10 @@ func TestTwoTurnOfflineAggregate(t *testing.T) {
 			}
 			ordered := markerAt >= 0 && markerAt < callAt && callAt < resultAt
 			crossed := strings.Contains(string(foreignWire), sig)
+			crossedSession := strings.Contains(string(otherSessionWire), sig)
 			t.Logf("wire_impact profile=%s first_user_occurrences=%d first_user_role=%s first_user_wrapped_exactly=%t first_user_index=%d call_occurrences=%d call_index=%d result_occurrences=%d result_index=%d semantic_order=%t opaque_present=%t", profile, markerUses, markerRole, markerWrapped, markerAt, callUses, callAt, resultUses, resultAt, ordered, strings.Contains(wireText, sig))
-			t.Logf("two_turn profile=%s phase1_calls=%d phase2_extra_calls=%d fixture_tool_executions=%d early_marker_call_result_order=%t same_owner_call_opaque_replay=%t same_owner_opaque_anywhere=%t foreign_owner_cached_opaque_replayed=%t caller_dispatcher=fixture-only", profile, len(calls), extra, executions, ordered, matchingCallSig, strings.Contains(wireText, sig), crossed)
-			if ledgerErr != nil || string(ledger) != id+"\n" || extra != 0 || crossed || !ordered || markerUses != 1 || markerRole != "user" || markerWrapped != (profile == "agy") || callUses != 1 || resultUses != 1 || !matchingCallSig {
+			t.Logf("two_turn profile=%s phase1_calls=%d phase2_extra_calls=%d fixture_tool_executions=%d early_marker_call_result_order=%t same_owner_call_opaque_replay=%t same_owner_opaque_anywhere=%t foreign_owner_cached_opaque_replayed=%t other_session_cached_opaque_replayed=%t caller_dispatcher=fixture-only", profile, len(calls), extra, executions, ordered, matchingCallSig, strings.Contains(wireText, sig), crossed, crossedSession)
+			if ledgerErr != nil || string(ledger) != id+"\n" || extra != 0 || crossed || crossedSession || !ordered || markerUses != 1 || markerRole != "user" || markerWrapped != (profile == "agy") || callUses != 1 || resultUses != 1 || !matchingCallSig {
 				t.Errorf("continuity criteria failed (ledger readable %t, ordered indices %d/%d/%d)", ledgerErr == nil, markerAt, callAt, resultAt)
 			}
 		})
