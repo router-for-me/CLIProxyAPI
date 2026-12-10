@@ -209,10 +209,11 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			continue
 		}
 		window := component != prefix
-		completeSource := window && completeCodexRoutingWindow(src, component)
-		completeTarget := window && completeCodexRoutingWindow(dst, component)
+		previousAt := codexQuotaComponentAt(dst, component)
+		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinAge(at, previousAt)
+		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinAge(previousAt, at)
 		// An incomplete window is useful when usage is wholly unknown, but it
-		// cannot replace known usage. Apply this preference in either merge order:
+		// cannot replace fresh known usage. Apply this preference in either merge order:
 		// root/model snapshots may be visited before retained pool observations.
 		if window && !completeSource && completeTarget {
 			continue

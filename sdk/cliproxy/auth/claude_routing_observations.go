@@ -50,7 +50,9 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			continue
 		}
 		previous, exists, previousEvidence := claudeRoutingWindow(dst, window.name, window.seconds)
-		if exists && (!evidence && previousEvidence || incoming.observedAt.Before(previous.observedAt) && !(evidence && !previousEvidence)) {
+		freshEvidence := evidence && routingEvidenceWithinAge(incoming.observedAt, previous.observedAt)
+		freshPrevious := previousEvidence && routingEvidenceWithinAge(previous.observedAt, incoming.observedAt)
+		if exists && (!freshEvidence && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshEvidence && !freshPrevious)) {
 			continue
 		}
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"

@@ -416,3 +416,9 @@ func routingAbsoluteResetHeaders(headers http.Header, received map[string]time.T
 	}
 	return out
 }
+
+// Compare evidence against the competing observation, not wall-clock merge time.
+// Completeness cannot give expired usage precedence over a fresh partial frame.
+func routingEvidenceWithinAge(at, competing time.Time) bool {
+	return !at.IsZero() && (at.After(competing) || competing.Sub(at) < routingQuotaMaxAge)
+}

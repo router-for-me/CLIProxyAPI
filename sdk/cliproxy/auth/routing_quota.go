@@ -81,6 +81,7 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 		auth       *Auth
 		fetcher    RoutingQuotaFetcher
 		normalized RoutingQuotaSnapshotFetcher
+		fallback   RoutingQuotaSnapshotFetcher
 	}
 	m.mu.RLock()
 	provider := m.routingQuotaProvider
@@ -98,15 +99,18 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 		}
 		fetcher, _ := exec.(RoutingQuotaFetcher)
 		normalized, _ := exec.(RoutingQuotaSnapshotFetcher)
-		if normalized == nil && fetcher == nil && provider != nil {
+		var fallback RoutingQuotaSnapshotFetcher
+		if normalized == nil && fetcher == nil {
 			normalized = provider
+		} else {
+			fallback = provider
 		}
 		if normalized == nil && fetcher == nil {
 			continue
 		}
 		snapshot := candidate.Clone()
 		candidates[candidate.ID] = snapshot
-		jobs = append(jobs, job{auth: snapshot, fetcher: fetcher, normalized: normalized})
+		jobs = append(jobs, job{auth: snapshot, fetcher: fetcher, normalized: normalized, fallback: fallback})
 	}
 	m.mu.RUnlock()
 	poller.mu.Lock()
@@ -151,10 +155,18 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 			var snapshot *RoutingQuotaSnapshot
 			var err error
 			fetchCtx := m.WithAuthTransport(probeCtx, candidate)
-			if work.normalized != nil {
+			usedNormalized := work.normalized != nil
+			if usedNormalized {
 				snapshot, err = work.normalized.FetchRoutingQuotaSnapshot(fetchCtx, candidate)
 			} else {
 				headers, err = work.fetcher.FetchRoutingQuota(fetchCtx, candidate)
+			}
+			// A native capability can be unsupported for this credential (for
+			// example Codex API keys). Only no-observation success falls back;
+			// explicit empty normalized snapshots and probe errors stay authoritative.
+			if err == nil && snapshot == nil && len(collectQuotaSignals(candidate.Provider, headers)) == 0 && work.fallback != nil && probeCtx.Err() == nil {
+				snapshot, err = work.fallback.FetchRoutingQuotaSnapshot(fetchCtx, candidate)
+				usedNormalized = true
 			}
 			if err != nil {
 				// Provider errors can contain private upstream bodies or tokens.
@@ -164,7 +176,7 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 				return
 			}
 			if probeCtx.Err() == nil {
-				if work.normalized != nil {
+				if usedNormalized {
 					m.applyRoutingQuotaSnapshot(candidate, snapshot, started)
 				} else {
 					m.applyRoutingQuota(candidate, headers, started)
