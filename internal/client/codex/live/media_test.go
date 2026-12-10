@@ -152,8 +152,12 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 		logger.ReplaceHooks(previousHooks)
 		logger.SetLevel(previousLevel)
 	}()
-	clientAPI := newTestWebRTCAPI(t)
-	client, errClient := clientAPI.NewPeerConnection(webrtc.Configuration{})
+	// Use loopback ICE candidates for every peer in this in-process test.
+	loopbackAPI, errAPI := newPionProxyAPI(config.CodexLiveMediaRelayConfig{})
+	if errAPI != nil {
+		t.Fatalf("create loopback WebRTC API: %v", errAPI)
+	}
+	client, errClient := loopbackAPI.NewPeerConnection(webrtc.Configuration{})
 	if errClient != nil {
 		t.Fatalf("create client PeerConnection: %v", errClient)
 	}
@@ -194,10 +198,21 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 		DisablePrivateRemoteIPs: false,
 	}
 	limiter := &mediaSessionLimiter{}
-	relay, errRelay := newMediaRelay(relayConfig, limiter)
-	if errRelay != nil {
-		t.Fatalf("create media relay: %v", errRelay)
+	newLoopbackRelay := func() *pionMediaRelay {
+		t.Helper()
+		relay, errRelay := newMediaRelay(relayConfig, limiter)
+		if errRelay != nil {
+			t.Fatalf("create media relay: %v", errRelay)
+		}
+		pionRelay, ok := relay.(*pionMediaRelay)
+		if !ok {
+			t.Fatalf("media relay type = %T, want *pionMediaRelay", relay)
+		}
+		pionRelay.downstreamAPI = loopbackAPI
+		pionRelay.upstreamAPI = loopbackAPI
+		return pionRelay
 	}
+	relay := newLoopbackRelay()
 	session, relayOffer, errSession := relay.NewSession(context.Background(), clientOffer, mediaSessionRoute{
 		credential: "Voice credential",
 		authIndex:  "auth-index",
@@ -211,16 +226,12 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 			t.Errorf("close media relay session: %v", errClose)
 		}
 	}()
-	reloadedRelay, errRelay := newMediaRelay(relayConfig, limiter)
-	if errRelay != nil {
-		t.Fatalf("reload media relay: %v", errRelay)
-	}
+	reloadedRelay := newLoopbackRelay()
 	if _, _, errCapacity := reloadedRelay.NewSession(context.Background(), clientOffer, mediaSessionRoute{}); errCapacity == nil {
 		t.Fatal("reloaded media relay bypassed the shared session capacity")
 	}
 
-	upstreamAPI := newTestWebRTCAPI(t)
-	upstream, errUpstream := upstreamAPI.NewPeerConnection(webrtc.Configuration{})
+	upstream, errUpstream := loopbackAPI.NewPeerConnection(webrtc.Configuration{})
 	if errUpstream != nil {
 		t.Fatalf("create upstream PeerConnection: %v", errUpstream)
 	}
