@@ -975,6 +975,13 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if antigravityContentProfileIsAGY(e.cfg) {
+		server := strings.TrimSpace(e.cfg.Antigravity.AGYMCPServerName)
+		if server == "" {
+			server = "tools"
+		}
+		ctx = context.WithValue(ctx, antigravityAGYAggregateReplayKey{}, server)
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
 		return resp, newAntigravityTOSPauseStatusErr()
@@ -1096,6 +1103,9 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	}
 	if replayAccumulator == nil {
 		replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+	}
+	if replayAccumulator != nil {
+		replayAccumulator.agyProjectedCalls = antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
 	}
 	var (
 		httpResp          *http.Response

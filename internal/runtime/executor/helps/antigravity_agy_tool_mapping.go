@@ -63,6 +63,24 @@ func rewriteAntigravityAGYSSE(payload []byte) []byte {
 	return bytes.Join(lines, []byte("\n"))
 }
 
+// AntigravityAGYProjectedToolCall returns exactly the name and arguments
+// exposed by local response projection, without changing the original call.
+func AntigravityAGYProjectedToolCall(call ojson.Result) (name, arguments string, ok bool) {
+	if call.Get("name").String() != "call_mcp_tool" {
+		return "", "", false
+	}
+	args := call.Get("args")
+	name = strings.TrimSpace(args.Get("ToolName").String())
+	if name == "" {
+		return "", "", false
+	}
+	arguments = "{}"
+	if value := args.Get("Arguments"); value.Exists() {
+		arguments = value.Raw
+	}
+	return name, arguments, true
+}
+
 func rewriteAntigravityAGYResponseJSON(payload []byte) ([]byte, bool) {
 	doc := ojson.NewDoc(payload)
 	changed := false
@@ -79,19 +97,9 @@ func rewriteAntigravityAGYResponseJSON(payload []byte) ([]byte, bool) {
 			}
 			for j := range parts.Array() {
 				callPath := partsPath + "." + strconv.Itoa(j) + ".functionCall"
-				call := doc.Get(callPath)
-				if !call.Exists() || call.Get("name").String() != "call_mcp_tool" {
+				toolName, argsRaw, ok := AntigravityAGYProjectedToolCall(doc.Get(callPath))
+				if !ok {
 					continue
-				}
-				args := call.Get("args")
-				toolName := strings.TrimSpace(args.Get("ToolName").String())
-				if toolName == "" {
-					continue
-				}
-				arguments := args.Get("Arguments")
-				argsRaw := "{}"
-				if arguments.Exists() {
-					argsRaw = arguments.Raw
 				}
 				_ = doc.Set(callPath+".name", toolName)
 				if errSet := doc.SetRawBytes(callPath+".args", []byte(argsRaw)); errSet != nil {

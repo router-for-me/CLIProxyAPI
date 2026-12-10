@@ -97,6 +97,7 @@ type antigravityReasoningReplayScope struct {
 	cacheSnapshot               internalcache.AntigravityReasoningReplaySnapshot
 	openAIChat                  bool
 	recordCompactionContextHash bool
+	agyRestored                 [][]byte
 }
 
 func (s antigravityReasoningReplayScope) valid() bool {
@@ -1045,8 +1046,10 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	if !ok {
 		return scope, false, nil
 	}
-	updated, changed := applyAntigravityReasoningReplayItemsWithOptions(wrapped, items, toolSchemas, compactionLookup)
-	if changed {
+	withProjected, projected := applyAntigravityAGYAggregateReplay(ctx, doc, wrapped, items)
+	scope.agyRestored = projected
+	updated, changed := applyAntigravityReasoningReplayItemsWithOptions(withProjected, items, toolSchemas, compactionLookup)
+	if changed || len(projected) != 0 {
 		updatedContents := util.GetGJSONBytesNoCopy(updated, "request.contents")
 		if updatedContents.Exists() {
 			_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
@@ -1057,7 +1060,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 			len(items), reservedBefore, antigravityCountClaudeToolProvenanceIDsDoc(doc), changed,
 			antigravityReplayLogKey(scope.sessionKey))
 	}
-	return scope, changed, nil
+	return scope, changed || len(projected) != 0, nil
 }
 
 func antigravityReplayRequestEnvelopeFromDoc(doc *ojson.Doc) ([]byte, bool) {
@@ -3290,6 +3293,7 @@ type antigravityReasoningReplayAccumulator struct {
 	itemBytes                     int
 	overflow                      bool
 	terminal                      bool
+	agyProjectedCalls             bool
 }
 
 func (c *antigravityStreamingReplayToolCall) Clone() *antigravityStreamingReplayToolCall {
@@ -3336,6 +3340,7 @@ func (a *antigravityReasoningReplayAccumulator) Clone() *antigravityReasoningRep
 		itemBytes:                     a.itemBytes,
 		overflow:                      a.overflow,
 		terminal:                      a.terminal,
+		agyProjectedCalls:             a.agyProjectedCalls,
 	}
 	if a.items != nil {
 		cloned.items = make([][]byte, len(a.items))
@@ -3375,6 +3380,18 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 	index := newAntigravityReplayRequestIndex(requestPayload)
 	contentIndex, basePartIndex := index.pendingModelContentIndex()
 	items := index.reasoningReplayItemsFromRequest()
+	// Keep the original raw record when the restored call appears in the
+	// next snapshot, rather than making it eligible for generic replay.
+	for _, raw := range scope.agyRestored {
+		item := ojson.ParseBytes(raw)
+		for i, snapshot := range items {
+			part := ojson.ParseBytes(snapshot)
+			if part.Get("type").String() == "function_call_part" && part.Get("thoughtSignature").String() == item.Get("thoughtSignature").String() &&
+				part.Get("contentIndex").Int() == item.Get("contentIndex").Int() && part.Get("partIndex").Int() == item.Get("partIndex").Int() {
+				items[i] = raw
+			}
+		}
+	}
 	responseContextHash := index.contextFingerprint(contentIndex)
 	responseCompactionContextHash := ""
 	if scope.openAIChat {
@@ -3859,6 +3876,13 @@ func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi i
 	}
 	item := buildAntigravityFunctionCallPartItem(a.contentIndex, pi, occurrence, fc, signature)
 	if len(item) > 0 {
+		if a.agyProjectedCalls {
+			if _, _, projected := helps.AntigravityAGYProjectedToolCall(fc); projected {
+				doc := ojson.NewDoc(item)
+				_ = doc.Set("type", antigravityAGYAggregateCall)
+				item = doc.Bytes()
+			}
+		}
 		item = antigravitySetReplayItemContextHashValue(item, a.responseContextHash)
 		item = antigravitySetReplayItemCompactionContextHashValue(item, a.responseCompactionContextHash)
 		a.appendItem(item)

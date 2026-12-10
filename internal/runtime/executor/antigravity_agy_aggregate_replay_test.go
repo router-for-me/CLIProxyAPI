@@ -1,0 +1,224 @@
+package executor
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/ojson"
+	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
+	const id = "native-fixture"
+	const name = "note"
+	const args = `{"priority":1}`
+	sig := strings.Repeat("p", 128)
+	stable := util.GeminiClaudeToolUseID(id, name, args)
+	const callPath = "request.contents.1.parts.0.functionCall"
+	const resultPath = "request.contents.2.parts.0.functionResponse"
+	original := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[{"name":"note"}]}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"functionCall":{"name":"note","args":{"priority":1}}}]},{"role":"user","parts":[{"functionResponse":{"name":"note","response":{"result":"fixture"}}}]}]}}`)
+	_ = original.Set(callPath+".id", stable)
+	_ = original.Set(resultPath+".id", stable)
+	raw := ojson.NewDoc(buildAntigravityFunctionCallPartItem(1, 0, 0, ojson.Parse(`{"name":"call_mcp_tool","id":"native-fixture","args":{"ServerName":"tools","ToolName":"note","Arguments":{"priority":1}}}`), sig))
+	_ = raw.Set("type", antigravityAGYAggregateCall)
+	_ = raw.Set("contextHash", newAntigravityReplayRequestIndex(original.Bytes()).contextFingerprint(1))
+	ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "fixture-owner"), antigravityAGYAggregateReplayKey{}, "tools")
+	for _, tt := range []struct {
+		name  string
+		edit  func(*ojson.Doc)
+		allow bool
+	}{
+		{name: "exact pair", allow: true},
+		{name: "changed args", edit: func(d *ojson.Doc) { _ = d.Set(callPath+".args.priority", 2) }},
+		{name: "changed call ID", edit: func(d *ojson.Doc) { _ = d.Set(callPath+".id", "other-call") }},
+		{name: "wrong result ID", edit: func(d *ojson.Doc) { _ = d.Set(resultPath+".id", "other-call") }},
+		{name: "wrong result name", edit: func(d *ojson.Doc) { _ = d.Set(resultPath+".name", "other-tool") }},
+		{name: "changed prefix", edit: func(d *ojson.Doc) { _ = d.Set("request.contents.0.parts.0.text", "changed") }},
+		{name: "second result", edit: func(d *ojson.Doc) {
+			_ = d.SetRaw("request.contents.2.parts.1", d.Get("request.contents.2.parts.0").Raw)
+		}},
+		{name: "second call", edit: func(d *ojson.Doc) {
+			_ = d.SetRaw("request.contents.1.parts.1", d.Get("request.contents.1.parts.0").Raw)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := ojson.NewDoc(original.Bytes())
+			if tt.edit != nil {
+				tt.edit(doc)
+			}
+			out, kept := applyAntigravityAGYAggregateReplay(ctx, doc, doc.Bytes(), [][]byte{raw.Bytes()})
+			if (len(kept) == 1) != tt.allow || strings.Contains(string(out), sig) != tt.allow {
+				t.Fatalf("restored=%t, want %t", len(kept) == 1, tt.allow)
+			}
+			if ojson.GetBytes(out, callPath).Raw != doc.Get(callPath).Raw || ojson.GetBytes(out, resultPath).Raw != doc.Get(resultPath).Raw {
+				t.Fatal("opaque replay rewrote a caller call or result")
+			}
+		})
+	}
+}
+
+func TestTwoTurnOfflineAggregate(t *testing.T) {
+	for _, profile := range []string{"off", "agy"} {
+		t.Run(profile, func(t *testing.T) {
+			internalcache.ClearAntigravityReasoningReplayCache()
+			t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+			const model = "gemini-3-pro"
+			const marker = "early-fixture-marker-7182"
+			const result = "fixture-result-4713"
+			const callID = "call_fixture_4713"
+			sig := strings.Repeat("p", 128) // Opaque local marker; never sent over a real transport.
+			const request = `{"model":"gemini-3-pro","max_tokens":512,"stream":false,"tools":[{"name":"note","description":"Emit a fixed test result","input_schema":{"type":"object","properties":{"priority":{"type":"integer"}},"required":["priority"]}}],"messages":[{"role":"user","content":"early-fixture-marker-7182"}]}`
+			actualTool := `{"id":"` + callID + `","name":"note","args":{"priority":1}}`
+			if profile == "agy" {
+				actualTool = `{"id":"` + callID + `","name":"call_mcp_tool","args":{"ServerName":"tools","ToolName":"note","Arguments":{"priority":1}}}`
+			}
+			callSSE := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"` + sig + `","functionCall":` + actualTool + `}]}}],"modelVersion":"gemini-3-pro","responseId":"fixture-first"}}` + "\n\n"
+			textSSE := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fixture turn complete"}]},"finishReason":"STOP"}],"modelVersion":"gemini-3-pro","responseId":"fixture-second"}}` + "\n\n"
+			file := filepath.Join(t.TempDir(), "dispatch-ledger")
+			// CPA is a forwarding proxy; this harmless caller-side handler is fixture code,
+			// not a claim to exercise an external application's tool dispatcher.
+			dispatch := func(resp []byte) []ojson.Result {
+				var calls []ojson.Result
+				for _, block := range ojson.GetBytes(resp, "content").Array() {
+					if block.Get("type").String() != "tool_use" {
+						continue
+					}
+					calls = append(calls, block)
+					if block.Get("name").String() != "note" || block.Get("input.priority").Type != ojson.Number || block.Get("input.priority").Int() != 1 {
+						t.Errorf("unexpected caller-visible tool (not executed): %s", block.Raw)
+						continue
+					}
+					f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, writeErr := fmt.Fprintln(f, block.Get("id").String())
+					syncErr := f.Sync()
+					closeErr := f.Close()
+					if writeErr != nil || syncErr != nil || closeErr != nil {
+						t.Fatalf("fixture tool ledger write/sync/close: %v / %v / %v", writeErr, syncErr, closeErr)
+					}
+				}
+				return calls
+			}
+			cfg := &config.Config{}
+			if profile == "agy" {
+				cfg.Antigravity.ContentProfile = "agy"
+			}
+			exec := NewAntigravityExecutor(cfg)
+			ctx, cancel := context.WithTimeout(cliproxyauth.WithSkipPersist(context.Background()), 25*time.Second)
+			defer cancel()
+			turn := func(phase, account, payload, sse string) (wire, reply []byte) {
+				auth := newIssue7881TestAuth(t.Name() + "-" + account)
+				auth.Status = cliproxyauth.StatusActive
+				transportCalls := 0
+				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					transportCalls++
+					if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, ":streamGenerateContent") || transportCalls != 1 {
+						return nil, fmt.Errorf("unexpected local transport request %s %s count=%d", req.Method, req.URL.Path, transportCalls)
+					}
+					var err error
+					wire, err = io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+				})
+				manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+				manager.RegisterExecutor(exec)
+				manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: rt})
+				if _, err := manager.Register(ctx, auth); err != nil {
+					t.Fatalf("%s register: %v", phase, err)
+				}
+				registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+				defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude, Headers: http.Header{"Session-Id": {"fixture-two-turn-shared-conversation"}}}
+				response, err := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}, opts)
+				if err != nil || transportCalls != 1 || len(wire) == 0 {
+					t.Fatalf("%s controller aggregate not exercised: %v transport_calls=%d", phase, err, transportCalls)
+				}
+				return wire, response.Payload
+			}
+			wire1, first := turn("phase1", "owner", request, callSSE)
+			wrapped := strings.Contains(string(wire1), `"call_mcp_tool"`)
+			t.Logf("phase1_aggregate=true profile_declaration_wrapped=%t", wrapped)
+			if wrapped != (profile == "agy") {
+				t.Fatalf("profile not exercised as intended")
+			}
+			calls := dispatch(first)
+			if len(calls) != 1 || calls[0].Get("id").String() == "" || calls[0].Get("name").String() != "note" {
+				t.Fatalf("need one caller-visible note call, got %s", first)
+			}
+			id := calls[0].Get("id").String()
+			doc := ojson.NewDocString(request)
+			_ = doc.SetRaw("messages.1", `{"role":"assistant","content":[`+calls[0].Raw+`]}`)
+			_ = doc.Set("messages.2", map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": result}}})
+			next := doc.String()
+			if ojson.Get(next, "messages.1.content.0").Raw != calls[0].Raw || ojson.Get(next, "messages.2.content.0.tool_use_id").String() != id {
+				t.Fatal("fixture did not preserve caller's call and bound result exactly")
+			}
+			foreignWire, foreign := turn("phase2-foreign-control", "other-owner", next, textSSE)
+			wire2, second := turn("phase2-same-owner", "owner", next, textSSE)
+			extra := len(dispatch(second)) + len(dispatch(foreign))
+			ledger, ledgerErr := os.ReadFile(file)
+			executions := len(strings.Fields(string(ledger)))
+			wireText := string(wire2)
+			contents := ojson.GetBytes(wire2, "request.contents").Array()
+			markerAt, callAt, resultAt := -1, -1, -1
+			matchingCallSig := false
+			markerUses, callUses, resultUses := 0, 0, 0
+			markerRole := "absent"
+			markerWrapped := false
+			for i, content := range contents {
+				for j, part := range content.Get("parts").Array() {
+					text := part.Get("text").String()
+					normalized := text
+					wrappedPart := strings.HasPrefix(text, "<USER_REQUEST>\n") && strings.HasSuffix(text, "\n</USER_REQUEST>")
+					if wrappedPart {
+						normalized = strings.TrimSuffix(strings.TrimPrefix(text, "<USER_REQUEST>\n"), "\n</USER_REQUEST>")
+					}
+					occurrences := strings.Count(normalized, marker)
+					if occurrences > 0 {
+						markerUses += occurrences
+						if normalized == marker {
+							markerAt = i
+							markerRole = content.Get("role").String()
+							markerWrapped = wrappedPart
+						}
+					}
+					fc := part.Get("functionCall")
+					if fc.Get("name").String() == "note" || fc.Get("args.ToolName").String() == "note" {
+						callAt = i
+						callUses++
+						matchingCallSig = part.Get("thoughtSignature").String() == sig
+					}
+					if fr := part.Get("functionResponse"); fr.Exists() && strings.Contains(fr.Raw, result) {
+						resultAt = i
+						resultUses++
+					}
+					t.Logf("wire_part profile=%s content_index=%d part_index=%d role=%s first_user_exact=%t first_user_occurrences=%d known_wrapper=%t bound_call=%t bound_result=%t opaque=%t", profile, i, j, content.Get("role").String(), normalized == marker, occurrences, wrappedPart, callAt == i && fc.Exists(), resultAt == i && part.Get("functionResponse").Exists(), part.Get("thoughtSignature").String() == sig)
+				}
+			}
+			ordered := markerAt >= 0 && markerAt < callAt && callAt < resultAt
+			crossed := strings.Contains(string(foreignWire), sig)
+			t.Logf("wire_impact profile=%s first_user_occurrences=%d first_user_role=%s first_user_wrapped_exactly=%t first_user_index=%d call_occurrences=%d call_index=%d result_occurrences=%d result_index=%d semantic_order=%t opaque_present=%t", profile, markerUses, markerRole, markerWrapped, markerAt, callUses, callAt, resultUses, resultAt, ordered, strings.Contains(wireText, sig))
+			t.Logf("two_turn profile=%s phase1_calls=%d phase2_extra_calls=%d fixture_tool_executions=%d early_marker_call_result_order=%t same_owner_call_opaque_replay=%t same_owner_opaque_anywhere=%t foreign_owner_cached_opaque_replayed=%t caller_dispatcher=fixture-only", profile, len(calls), extra, executions, ordered, matchingCallSig, strings.Contains(wireText, sig), crossed)
+			if ledgerErr != nil || string(ledger) != id+"\n" || extra != 0 || crossed || !ordered || markerUses != 1 || markerRole != "user" || markerWrapped != (profile == "agy") || callUses != 1 || resultUses != 1 || !matchingCallSig {
+				t.Errorf("continuity criteria failed (ledger readable %t, ordered indices %d/%d/%d)", ledgerErr == nil, markerAt, callAt, resultAt)
+			}
+		})
+	}
+}
