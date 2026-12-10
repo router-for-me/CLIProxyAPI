@@ -378,3 +378,31 @@
     flex-wrap: wrap;
   }
 }
+
+/* Phones: one row of chips that scrolls sideways instead of wrapping into many rows. */
+@media (max-width: 720px) {
+  .tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    margin-inline: -16px;
+    padding-inline: 16px;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .tab {
+    flex: none;
+  }
+  .controls {
+    gap: 8px;
+  }
+  /* The week picker gets its own full row: dates on the left, arrows on the right. */
+  .range {
+    flex: 1 1 100%;
+    margin-left: 0;
+  }
+  .rangeLabel {
+    flex: 1;
+  }
+}

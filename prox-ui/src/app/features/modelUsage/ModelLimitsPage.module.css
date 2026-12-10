@@ -140,3 +140,14 @@
   gap: 6px;
   color: var(--danger);
 }
+
+/* Phones: stack the add-model fields so each input is full width. */
+@media (max-width: 720px) {
+  .addForm {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .field {
+    flex: none;
+  }
+}

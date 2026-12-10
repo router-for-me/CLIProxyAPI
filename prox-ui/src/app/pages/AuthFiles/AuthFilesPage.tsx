@@ -384,7 +384,7 @@ export function AuthFilesPage() {
                   <th>Account</th>
                   <th>Status</th>
                   <th className={s.hideNarrow}>Recent requests</th>
-                  <th className={s.num}>Success / Failed</th>
+                  <th className={cx(s.num, s.hidePhone)}>Success / Failed</th>
                   <th className={s.hideNarrow}>Last refresh</th>
                   <th className={s.colSwitch}>Enabled</th>
                   <th className={s.colMore} aria-label="Actions" />
@@ -443,7 +443,7 @@ export function AuthFilesPage() {
                         <td className={s.hideNarrow}>
                           <Sparkline buckets={file.recentRequests ?? []} />
                         </td>
-                        <td className={s.num}>
+                        <td className={cx(s.num, s.hidePhone)}>
                           <span className={s.ok}>{file.successCount ?? 0}</span>
                           <span className={s.slash}>/</span>
                           <span className={failures > 0 ? s.bad : s.zero}>{failures}</span>

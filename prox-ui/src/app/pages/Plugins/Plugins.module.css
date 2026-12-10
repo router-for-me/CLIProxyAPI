@@ -276,3 +276,19 @@
   outline: none;
   border-color: var(--muted);
 }
+
+/* Phones: let a plugin's name and badges wrap, and drop its actions under it when needed. */
+@media (max-width: 720px) {
+  .listCard {
+    padding: 4px 16px;
+  }
+  .row {
+    flex-wrap: wrap;
+  }
+  .rowTitle {
+    flex-wrap: wrap;
+  }
+  .rowActions {
+    margin-left: auto;
+  }
+}

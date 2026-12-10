@@ -405,8 +405,21 @@
   }
 }
 @media (max-width: 640px) {
+  /* Two compact tiles per row keep all four numbers on the first screen. */
   .tiles {
-    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .tile {
+    padding: 14px 14px 15px;
+    gap: 6px;
+  }
+  .tileValue {
+    font-size: 24px;
+  }
+  .tileSub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .meterTrack {
     display: none;

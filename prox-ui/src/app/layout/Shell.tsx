@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { NavLink, Outlet } from 'react-router-dom';
+import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/stores';
 import { Icon, type IconName } from '~/components/Icon';
 import { IconButton, cx } from '~/components/ui';
@@ -13,7 +13,12 @@ interface NavItem {
   label: string;
   icon: IconName;
   badge?: ReactNode;
+  /** Label in the phone tab bar, where the full one does not fit. */
+  short?: string;
 }
+
+/** Pages in the phone tab bar; the rest live behind More. */
+const TABS = ['/', '/quota', '/auth-files', '/logs'];
 
 const COLLAPSE_KEY = 'prox-sidebar-collapsed';
 
@@ -35,10 +40,13 @@ export function Shell() {
   const credentials = useCredentials();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSE_KEY) === '1');
   useEffect(() => localStorage.setItem(COLLAPSE_KEY, collapsed ? '1' : '0'), [collapsed]);
+  const { pathname } = useLocation();
+  const [sheetOpen, setSheetOpen] = useState(false);
+  useEffect(() => setSheetOpen(false), [pathname]);
 
   const groups: NavItem[][] = [
     [
-      { to: '/', label: 'Dashboard', icon: 'dashboard' },
+      { to: '/', label: 'Dashboard', icon: 'dashboard', short: 'Home' },
       { to: '/quick-start', label: 'Quick Start', icon: 'zap' },
     ],
     [
@@ -47,14 +55,15 @@ export function Shell() {
         to: '/auth-files',
         label: 'Auth Files',
         icon: 'shield',
+        short: 'Accounts',
         badge: credentials.data?.length ?? undefined,
       },
       { to: '/oauth', label: 'OAuth Login', icon: 'user' },
     ],
     [
-      { to: '/quota', label: 'Quota Management', icon: 'gauge' },
+      { to: '/quota', label: 'Quota Management', icon: 'gauge', short: 'Quota' },
       { to: '/model-usage', label: 'Model Limits', icon: 'activity' },
-      { to: '/logs', label: 'Logs Viewer', icon: 'logs' },
+      { to: '/logs', label: 'Logs Viewer', icon: 'logs', short: 'Logs' },
     ],
     [
       { to: '/config', label: 'Config Panel', icon: 'sliders' },
@@ -67,6 +76,9 @@ export function Shell() {
       { to: '/system', label: 'Management Center Info', icon: 'server' },
     ],
   ];
+  const items = groups.flat();
+  const tabs = TABS.map((to) => items.find((item) => item.to === to)).filter((item) => item !== undefined);
+  const inSheet = !TABS.includes(pathname);
 
   return (
     <div className={cx(s.shell, collapsed && s.collapsed)}>
@@ -107,6 +119,11 @@ export function Shell() {
       </aside>
       <div className={s.main}>
         <div className={s.topbar}>
+          <div className={s.topbarBrand}>
+            <Logo size={30} />
+            <span className={s.brandName}>prox</span>
+          </div>
+          <div className={s.topbarActions}>
           <IconButton
             icon="refresh"
             label="Refresh"
@@ -118,11 +135,57 @@ export function Shell() {
             onClick={toggle}
           />
           <IconButton icon="logout" label="Log out" onClick={logout} />
+          </div>
         </div>
         <main className={s.content}>
           <Outlet />
         </main>
       </div>
+      <nav className={s.tabbar} aria-label="Pages">
+        {tabs.map((item) => (
+          <NavLink
+            key={item.to}
+            to={item.to}
+            end={item.to === '/'}
+            className={({ isActive }) => cx(s.tab, isActive && !sheetOpen && s.tabActive)}
+          >
+            <Icon name={item.icon} size={21} />
+            <span>{item.short ?? item.label}</span>
+          </NavLink>
+        ))}
+        <button
+          type="button"
+          className={cx(s.tab, (sheetOpen || inSheet) && s.tabActive)}
+          aria-expanded={sheetOpen}
+          onClick={() => setSheetOpen((open) => !open)}
+        >
+          <Icon name="more" size={21} />
+          <span>More</span>
+        </button>
+      </nav>
+      {sheetOpen && (
+        <div className={s.sheetScrim} onClick={() => setSheetOpen(false)}>
+          <nav className={s.sheet} aria-label="All pages" onClick={(e) => e.stopPropagation()}>
+            {groups.map((group, index) => (
+              <div key={index} className={s.sheetGroup}>
+                {group.map((item) => (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.to === '/'}
+                    onClick={() => setSheetOpen(false)}
+                    className={({ isActive }) => cx(s.sheetItem, isActive && s.sheetItemActive)}
+                  >
+                    <Icon name={item.icon} size={20} />
+                    <span className={s.sheetLabel}>{item.label}</span>
+                    {item.badge !== undefined && <span className={s.sheetBadge}>{item.badge}</span>}
+                  </NavLink>
+                ))}
+              </div>
+            ))}
+          </nav>
+        </div>
+      )}
       <Toasts />
     </div>
   );

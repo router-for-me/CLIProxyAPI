@@ -352,3 +352,30 @@
   padding: 14px 20px;
   border-top: 1px solid var(--border);
 }
+
+@media (max-width: 720px) {
+  .pageHeader {
+    flex-wrap: wrap;
+    gap: 10px 12px;
+    margin-bottom: 16px;
+  }
+  .pageTitleRow {
+    flex: 1 1 100%;
+    gap: 10px;
+  }
+  .pageMeta {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pageActions {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+  }
+  /* iOS zooms into inputs with text under 16px. */
+  .input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}

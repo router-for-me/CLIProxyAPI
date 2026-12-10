@@ -173,7 +173,7 @@
 }
 .saveBarSticky {
   position: sticky;
-  bottom: 20px;
+  bottom: calc(20px + var(--tabbar-h));
   z-index: 10;
   margin-top: 20px;
   border: 1px solid var(--border-strong);
@@ -270,4 +270,32 @@
 }
 .lineText {
   min-width: 0;
+}
+
+/* Phones: wrap the toolbar, and put wide inputs under their label instead of crushing it. */
+@media (max-width: 720px) {
+  .controls {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .controlsEnd {
+    flex: 1 1 100%;
+  }
+  .controlsEnd > * {
+    flex: 1;
+  }
+  .row {
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    padding: 14px 16px;
+  }
+  .rowText {
+    flex: 1 1 160px;
+  }
+  .rowControl:has(.textInput) {
+    flex: 1 1 100%;
+  }
+  .textInput {
+    width: 100%;
+  }
 }

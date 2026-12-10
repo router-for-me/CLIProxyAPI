@@ -419,3 +419,27 @@
     max-width: 200px;
   }
 }
+
+/* Phones: one row of chips that scrolls sideways instead of wrapping into many rows. */
+@media (max-width: 720px) {
+  .tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    margin-inline: -16px;
+    padding-inline: 16px;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .tab {
+    flex: none;
+  }
+  .hidePhone {
+    display: none;
+  }
+  .accountName,
+  .accountSub {
+    max-width: 150px;
+  }
+}

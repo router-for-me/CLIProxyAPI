@@ -136,3 +136,13 @@ a {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/* Height of the phone tab bar, so anything pinned to the bottom can sit above it. */
+:root {
+  --tabbar-h: 0px;
+}
+@media (max-width: 720px) {
+  :root {
+    --tabbar-h: calc(63px + env(safe-area-inset-bottom));
+  }
+}

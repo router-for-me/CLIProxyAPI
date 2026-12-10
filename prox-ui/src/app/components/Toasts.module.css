@@ -1,7 +1,7 @@
 .stack {
   position: fixed;
   right: 24px;
-  bottom: 24px;
+  bottom: calc(24px + var(--tabbar-h));
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -36,4 +36,12 @@
 }
 .warning .dot {
   background: var(--warning);
+}
+
+@media (max-width: 720px) {
+  .stack {
+    left: 16px;
+    right: 16px;
+    max-width: none;
+  }
 }
