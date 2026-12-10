@@ -1045,8 +1045,6 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	if opts.SourceFormat.String() == "claude" {
 		toolSchemas = antigravityReplayToolSchemasFromRequests(opts.OriginalRequest, req.Payload)
 	}
-	projected := applyAntigravityAGYAggregateReplay(ctx, doc, items)
-	scope.agyRestored = projected
 	wrapped, ok := antigravityReplayRequestEnvelopeFromDoc(doc)
 	if !ok {
 		return scope, false, nil
@@ -1058,6 +1056,11 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 			_ = doc.SetRawBytes("request.contents", []byte(updatedContents.Raw))
 		}
 	}
+	// Ordinary function-call records can restore a native built-in ID that the
+	// aggregate context hash was recorded against. Apply them first so the
+	// aggregate pass sees the same restored prefix on mixed built-in/MCP turns.
+	projected := applyAntigravityAGYAggregateReplay(ctx, doc, items)
+	scope.agyRestored = projected
 	if reservedBefore > 0 {
 		log.Debugf("antigravity replay: ledger items=%d reserved before=%d after=%d applied=%t (session=%s)",
 			len(items), reservedBefore, antigravityCountClaudeToolProvenanceIDsDoc(doc), changed,
