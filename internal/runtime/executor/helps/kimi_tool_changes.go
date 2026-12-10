@@ -38,12 +38,18 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 			// Kimi rejects these blocks in any role; only a system turn changes the tool set.
 			switch block.Get("type").String() {
 			case "tool_addition":
-				if def, ok := util.ClaudeInlineToolAdditionDefinition(block); ok && role == "system" {
+				if role != "system" {
+					break
+				}
+				if def, ok := util.ClaudeInlineToolAdditionDefinition(block); ok {
 					changes = append(changes, kimiToolChange{name: def.Get("name").String(), definition: def.Raw})
+				} else if block.Get("tool.type").String() == "tool_reference" {
+					changes = append(changes, kimiToolChange{name: block.Get("tool.name").String()})
 				}
 			case "tool_removal":
-				if role == "system" {
-					changes = append(changes, kimiToolChange{name: block.Get("tool.name").String()})
+				// Other reference types, such as an MCP server's tool, name a different tool.
+				if role == "system" && block.Get("tool.type").String() == "tool_reference" {
+					changes = append(changes, kimiToolChange{name: block.Get("tool.name").String(), remove: true})
 				}
 			default:
 				kept = append(kept, block)
@@ -105,10 +111,12 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 	return applyKimiToolChanges(doc, changes)
 }
 
-// kimiToolChange is one inline tool change; an empty definition removes the tool.
+// kimiToolChange is one inline tool change. An addition without a definition
+// restores the tool's latest known definition.
 type kimiToolChange struct {
 	name       string
 	definition string
+	remove     bool
 }
 
 func kimiMessageParts(content ojson.Result) []string {
@@ -127,7 +135,7 @@ func kimiMessageParts(content ojson.Result) []string {
 
 // applyKimiToolChanges replays inline changes over top-level tools in
 // conversation order: a definition replaces its name in place or appends, a
-// removal drops it.
+// removal drops it, and a reference re-adds its latest definition.
 func applyKimiToolChanges(doc *ojson.Doc, changes []kimiToolChange) error {
 	if len(changes) == 0 {
 		return nil
@@ -137,9 +145,12 @@ func applyKimiToolChanges(doc *ojson.Doc, changes []kimiToolChange) error {
 		return nil
 	}
 	var names, entries []string
+	known := make(map[string]string)
 	tools.ForEach(func(_, tool ojson.Result) bool {
-		names = append(names, tool.Get("name").String())
+		name := tool.Get("name").String()
+		names = append(names, name)
 		entries = append(entries, tool.Raw)
+		known[name] = tool.Raw
 		return true
 	})
 	changed := false
@@ -148,11 +159,19 @@ func applyKimiToolChanges(doc *ojson.Doc, changes []kimiToolChange) error {
 			continue
 		}
 		index := slices.Index(names, change.name)
+		if change.definition != "" {
+			known[change.name] = change.definition
+		} else if !change.remove {
+			if index >= 0 || known[change.name] == "" {
+				continue
+			}
+			change.definition = known[change.name]
+		}
 		switch {
-		case change.definition == "" && index >= 0:
+		case change.remove && index >= 0:
 			names = slices.Delete(names, index, index+1)
 			entries = slices.Delete(entries, index, index+1)
-		case change.definition == "":
+		case change.remove:
 			continue
 		case index >= 0:
 			if entries[index] == change.definition {

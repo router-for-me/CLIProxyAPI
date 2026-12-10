@@ -485,15 +485,20 @@ func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
 	const remove = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"run"}}`
 	const addTemp = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"temp","input_schema":{"type":"object"}}}}`
 	const removeTemp = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"temp"}}`
+	const keptTool = `{"name":"keep","input_schema":{"type":"object"}}`
+	const removeKeep = `{"type":"tool_removal","tool":{"type":"tool_reference","name":"keep"}}`
+	const readdKeep = `{"type":"tool_addition","tool":{"type":"tool_reference","name":"keep"}}`
+	// An MCP server's tool is a different tool from the client tool sharing its name.
+	const removeMCPRun = `{"type":"tool_removal","tool":{"type":"mcp_tool_reference","server_name":"docs","name":"run"}}`
 	const strayAdd = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"stray","input_schema":{"type":"object"}}}}`
 	const result = `{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"lookup"}]}`
 	const history = `{"role":"user","content":"start"},` +
 		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"run","input":{}}]},`
 	const input = `[` + history +
 		`{"role":"user","content":[` + result + `]},` +
-		`{"role":"system","content":[` + add + `,` + addTemp + `,` + remove + `,` + removeTemp + `]},` +
+		`{"role":"system","content":[` + add + `,` + addTemp + `,` + remove + `,` + removeTemp + `,` + removeKeep + `]},` +
 		`{"role":"user","content":[{"type":"text","text":"continue"},` + strayAdd + `]},` +
-		`{"role":"system","content":[{"type":"text","text":"keep this"},` + redefine + `,` + replaceExisting + `]}]`
+		`{"role":"system","content":[{"type":"text","text":"keep this"},` + redefine + `,` + replaceExisting + `,` + readdKeep + `,` + removeMCPRun + `]}]`
 	const wantMessages = `[` + history +
 		`{"role":"user","content":[` + result + `,{"type":"text","text":"continue"}]},` +
 		`{"role":"system","content":[{"type":"text","text":"keep this"}]}]`
@@ -535,13 +540,13 @@ func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
 				return body
 			}
 			prefix := fmt.Sprintf(`{ "model":"k3", "max_tokens":32, "stream":%t, "system":[{"type":"text","text":"test","cache_control":{"type":"ephemeral"}}], "messages":`, path == "stream")
-			payload := []byte(prefix + input + `, "tools":[` + existingTool + `]}`)
+			payload := []byte(prefix + input + `, "tools":[` + existingTool + `,` + keptTool + `]}`)
 			body := capture(t, payload, &config.Config{})
 			doc := ojson.NewDoc(body)
 			if got := doc.Get("messages").Raw; got != wantMessages {
 				t.Errorf("Kimi messages after removing tool changes = %s, want %s", got, wantMessages)
 			}
-			if got, want := doc.Get("tools").Raw, `[`+addedTool+`,`+replacedTool+`]`; got != want {
+			if got, want := doc.Get("tools").Raw, `[`+addedTool+`,`+replacedTool+`,`+keptTool+`]`; got != want {
 				t.Errorf("Kimi tools after promotion = %s, want %s", got, want)
 			}
 
@@ -558,7 +563,7 @@ func TestKimiExecutorNormalizesMidConversationToolChanges(t *testing.T) {
 					}},
 				}}
 				body := capture(t, payload, cfg)
-				if got, want := ojson.GetBytes(body, "tools").Raw, `[`+addedTool+`]`; got != want {
+				if got, want := ojson.GetBytes(body, "tools").Raw, `[`+addedTool+`,`+keptTool+`]`; got != want {
 					t.Errorf("Kimi tools after payload filter = %s, want %s", got, want)
 				}
 			})
