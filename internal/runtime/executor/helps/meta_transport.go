@@ -42,9 +42,10 @@ const (
 	// MetaMaxAllowedMaxIdleConnsPerHost caps MaxIdleConnsPerHost to prevent unbounded growth.
 	MetaMaxAllowedMaxIdleConnsPerHost = 100
 
-	// MetaDefaultIdleConnTimeout matches official Muse Code's Rust reqwest/hyper
-	// default pool_idle_timeout (90 seconds).
-	MetaDefaultIdleConnTimeout = 90 * time.Second
+	// MetaDefaultIdleConnTimeout defaults to 60 seconds, leaving a 10-second safety
+	// margin below Meta edge's observed ~70s TLS close_notify idle disconnect to
+	// avoid half-closed EOF races on non-idempotent POST /v1/responses requests.
+	MetaDefaultIdleConnTimeout = 60 * time.Second
 
 	// MetaMaxAllowedIdleConnTimeout caps IdleConnTimeout to prevent indefinite socket retention.
 	MetaMaxAllowedIdleConnTimeout = 600 * time.Second

@@ -671,7 +671,7 @@ upstream:
     # Defaults to enabled: false (short-lived HTTP/1.1 connections).
     connection-pool:
       enabled: false
-      idle-conn-timeout: "90s"   # default 90s, capped at 600s
+      idle-conn-timeout: "60s"   # default 60s (under Meta edge ~70s idle close), capped at 600s
       max-idle-conns-per-host: 2 # default 2, capped at 100 (<= 0 disables idle pooling)
 
 # API-key upstreams are separate from access.api-keys (client authentication).

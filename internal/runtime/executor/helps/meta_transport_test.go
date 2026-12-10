@@ -57,8 +57,8 @@ func TestNewMetaHTTPClient_DefaultsClampingAndReset(t *testing.T) {
 	if !ok || tr == nil {
 		t.Fatalf("client.Transport = %T, want *http.Transport", client.Transport)
 	}
-	if tr.IdleConnTimeout != 90*time.Second {
-		t.Fatalf("default IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)
+	if tr.IdleConnTimeout != 60*time.Second {
+		t.Fatalf("default IdleConnTimeout = %v, want 60s", tr.IdleConnTimeout)
 	}
 	if tr.MaxIdleConnsPerHost != 2 || tr.MaxIdleConns != 2 {
 		t.Fatalf("default MaxIdleConnsPerHost=%d MaxIdleConns=%d, want 2/2", tr.MaxIdleConnsPerHost, tr.MaxIdleConns)
