@@ -110,7 +110,7 @@ func buildV8Paths() []configPath {
 		{"antigravity-signature-cache-enabled", "oauth.providers.antigravity.signature-cache-enabled"},
 		{"antigravity-signature-bypass-strict", "oauth.providers.antigravity.signature-bypass-strict"},
 		{"quota-exceeded.antigravity-credits", "oauth.providers.antigravity.antigravity-credits"},
-		{"xai", "upstream.xai"}, {"devin", "oauth.providers.devin"}, {"google-ultra", "oauth.providers.google-ultra"},
+		{"xai", "upstream.xai"}, {"meta", "upstream.meta"}, {"devin", "oauth.providers.devin"}, {"google-ultra", "oauth.providers.google-ultra"},
 		{"disable-image-generation", "multimedia.disable-image-generation"}, {"gpt-image-2-base-model", "multimedia.gpt-image-2-base-model"},
 		{"video-result-auth-cache-ttl", "multimedia.video-result-auth-cache-ttl"},
 		{"debug", "observability.logs.debug"}, {"logging-to-file", "observability.logs.logging-to-file"},
@@ -1276,6 +1276,9 @@ func ValidateV8Config(data []byte) error {
 	}
 	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
 		return errAntigravity
+	}
+	if errMeta := cfg.Meta.Validate(); errMeta != nil {
+		return errMeta
 	}
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return errKVStore

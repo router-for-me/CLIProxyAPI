@@ -51,6 +51,49 @@ func TestParseConfigBytes_AntigravityConnectionPool(t *testing.T) {
 	}
 }
 
+func TestParseConfigBytesMetaConnectionPoolFlatAndV8(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "flat",
+			yaml: "meta:\n  connection-pool:\n    enabled: true\n    idle-conn-timeout: 90s\n    max-idle-conns-per-host: 4\n",
+		},
+		{
+			name: "v8",
+			yaml: "upstream:\n  meta:\n    connection-pool:\n      enabled: true\n      idle-conn-timeout: 90s\n      max-idle-conns-per-host: 4\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, errParse := ParseConfigBytes([]byte(tc.yaml))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes() error = %v", errParse)
+			}
+			if cfg.Meta.ConnectionPool.Enabled == nil || !*cfg.Meta.ConnectionPool.Enabled {
+				t.Fatalf("Enabled = %v, want true", cfg.Meta.ConnectionPool.Enabled)
+			}
+			if cfg.Meta.ConnectionPool.IdleConnTimeout != "90s" {
+				t.Fatalf("IdleConnTimeout = %q, want 90s", cfg.Meta.ConnectionPool.IdleConnTimeout)
+			}
+			if cfg.Meta.ConnectionPool.MaxIdleConnsPerHost == nil || *cfg.Meta.ConnectionPool.MaxIdleConnsPerHost != 4 {
+				t.Fatalf("MaxIdleConnsPerHost = %v, want 4", cfg.Meta.ConnectionPool.MaxIdleConnsPerHost)
+			}
+			cloned := cfg.CloneForRuntime()
+			*cloned.Meta.ConnectionPool.Enabled = false
+			if !*cfg.Meta.ConnectionPool.Enabled {
+				t.Fatal("CloneForRuntime() aliased Meta.ConnectionPool.Enabled pointer")
+			}
+		})
+	}
+
+	for _, bad := range []string{"0s", "-5s", "not-a-duration"} {
+		if _, errParse := ParseConfigBytes([]byte("meta:\n  connection-pool:\n    enabled: true\n    idle-conn-timeout: " + bad + "\n")); errParse == nil {
+			t.Fatalf("expected error for invalid meta.connection-pool.idle-conn-timeout %q", bad)
+		}
+	}
+}
+
 func TestCloneForRuntimeDeepCopiesConfig(t *testing.T) {
 	cfg := sampleCloneRuntimeConfig()
 
