@@ -1,0 +1,366 @@
+.dotSep {
+  margin: 0 4px;
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.tabActive,
+.tabActive:hover {
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 500;
+}
+.tabCount {
+  color: var(--faint);
+  font-weight: 400;
+  margin-left: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.error {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 6px 12px;
+  overflow-x: auto;
+}
+.loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 48px 0;
+  color: var(--muted);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.table th {
+  text-align: left;
+  font-weight: 400;
+  font-size: 13px;
+  color: var(--muted);
+  padding: 12px 10px 10px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.table tbody tr:hover td {
+  background: var(--surface-hover);
+}
+.table tbody tr:hover td:first-child {
+  border-radius: var(--radius) 0 0 var(--radius);
+}
+.table tbody tr:hover td:last-child {
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+.rowOff .nameCell,
+.rowOff .keyCell {
+  opacity: 0.5;
+}
+
+.nameCell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  min-width: 0;
+  max-width: 420px;
+}
+.nameText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-weight: 500;
+}
+.sub {
+  color: var(--muted);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nameCell:hover .name {
+  text-decoration: underline;
+  text-decoration-color: var(--faint);
+  text-underline-offset: 3px;
+}
+
+.keyCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.key {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.copy {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--faint);
+}
+.copy:hover {
+  color: var(--text);
+  background: var(--raised);
+}
+.faint {
+  color: var(--faint);
+}
+.truncate {
+  display: inline-block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.switchCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.actions {
+  width: 1%;
+  text-align: right;
+}
+.actions button {
+  color: var(--muted);
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 56px 20px 52px;
+  text-align: center;
+}
+.emptyTitle {
+  color: var(--text);
+  font-weight: 500;
+}
+.emptyBody {
+  max-width: 520px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.emptyActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+.emptyLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+}
+.emptyLink:hover {
+  color: var(--text);
+}
+
+/* ------------------------------------------------------------- form */
+
+.modalTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding-top: 6px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 16px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.label {
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+.required {
+  color: var(--faint);
+}
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.typePicker {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.typePicker .tab {
+  justify-content: flex-start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mono {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.mono::placeholder {
+  font-family: var(--font);
+}
+.withIcon {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.inlineIcon {
+  flex: none;
+  color: var(--muted);
+}
+.textarea {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  font-family: var(--mono);
+  resize: vertical;
+}
+.textarea:focus {
+  outline: none;
+  border-color: var(--muted);
+}
+
+.listSection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.listHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+}
+.listActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.list:empty {
+  display: none;
+}
+.listRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.listRow > input {
+  flex: 1;
+  min-width: 0;
+}
+.arrow {
+  flex: none;
+  color: var(--faint);
+}
+
+.enabledRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.formError {
+  margin-right: auto;
+  align-self: center;
+  color: var(--danger);
+  font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .typePicker {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}

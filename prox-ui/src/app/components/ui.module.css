@@ -254,6 +254,7 @@
   border-radius: 9px;
   border: 0;
   background: var(--raised-hover);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
   padding: 0;
   transition: background 120ms;
   flex: none;

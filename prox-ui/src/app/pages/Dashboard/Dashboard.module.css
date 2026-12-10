@@ -1,0 +1,414 @@
+.meta {
+  display: inline-flex;
+  align-items: center;
+}
+.dotSep {
+  margin: 0 8px;
+}
+.statusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 8px;
+  background: var(--faint);
+}
+.statusDot[data-status='connected'] {
+  background: var(--success);
+}
+.statusDot[data-status='error'] {
+  background: var(--danger);
+}
+
+.error {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+/* Stat tiles */
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 20px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  min-width: 0;
+}
+.tileLink {
+  transition: background 120ms;
+}
+.tileLink:hover {
+  background: var(--surface-hover);
+}
+.tileLabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+.tileLabel svg {
+  color: var(--faint);
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.tileLink:hover .tileLabel svg {
+  opacity: 1;
+}
+.tileRow {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  row-gap: 4px;
+}
+.tileValue {
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+.tileWarn {
+  color: var(--warning);
+}
+.tileOf {
+  color: var(--muted);
+  font-size: 14px;
+}
+.tileSub {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.failText {
+  color: var(--danger);
+}
+
+/* Cards, matching the quota pool card */
+.card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 20px 20px 22px;
+}
+.cardTop {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+.cardTitle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 22px;
+  color: var(--text-2);
+}
+.cardName {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cardSub {
+  color: var(--muted);
+  font-size: 13px;
+}
+.hero {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+}
+.heroValue {
+  font-size: 42px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+}
+.heroOf {
+  color: var(--muted);
+  font-size: 14px;
+}
+.stats {
+  display: flex;
+  gap: 38px;
+  margin: 26px 0 0;
+}
+.stat dt {
+  color: var(--muted);
+  font-size: 13.5px;
+  margin-bottom: 3px;
+  white-space: nowrap;
+}
+.statMuted {
+  color: var(--muted);
+  font-weight: 400;
+}
+.stat dd {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Activity chart */
+.chart {
+  position: relative;
+  margin: 14px -6px 0 -14px;
+  user-select: none;
+}
+.chart svg {
+  display: block;
+  overflow: visible;
+}
+.chartEmpty {
+  display: grid;
+  place-items: center;
+  height: 232px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.chartNote {
+  fill: var(--muted);
+  font-size: 13px;
+}
+.grid {
+  stroke: var(--grid);
+  stroke-width: 1;
+}
+.axis {
+  fill: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.barSuccess {
+  fill: var(--text-2);
+}
+.barFailed {
+  fill: var(--danger);
+}
+.barIdle {
+  fill: var(--raised);
+}
+.hoverBand {
+  fill: var(--surface-hover);
+}
+.tooltip {
+  position: absolute;
+  z-index: 5;
+  min-width: 170px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  font-size: 12px;
+  pointer-events: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.tooltipTime {
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.tooltipRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+}
+.tooltipName {
+  flex: 1;
+  color: var(--text-2);
+}
+.swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+.swatch[data-tone='success'] {
+  background: var(--text-2);
+}
+.swatch[data-tone='failed'] {
+  background: var(--danger);
+}
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 22px;
+  margin-top: 6px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.legendTitle {
+  color: var(--text-2);
+  margin-right: 42px;
+}
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Attention + quota lists */
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 16px;
+  margin-top: 16px;
+  align-items: start;
+}
+.listCard {
+  padding: 18px 8px 8px;
+}
+.listHeader {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 22px;
+  padding: 0 12px;
+  margin-bottom: 10px;
+}
+.headerLink {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.headerLink:hover {
+  color: var(--text);
+}
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 54px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  color: var(--text-2);
+}
+.row:hover {
+  background: var(--surface-hover);
+}
+.row > svg:last-child {
+  color: var(--faint);
+  flex: none;
+}
+.rowMain {
+  flex: 1;
+  min-width: 0;
+}
+.rowTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rowName {
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rowHint {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.rowMessage {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rowRetry {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: 13px;
+  white-space: nowrap;
+  flex: none;
+}
+.rowRetryAt {
+  color: var(--muted);
+}
+.listEmpty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 96px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.quotaValue {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13.5px;
+  color: var(--text);
+  white-space: nowrap;
+  flex: none;
+}
+.quotaOf {
+  color: var(--muted);
+}
+.meterTrack {
+  width: 96px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--raised);
+  overflow: hidden;
+}
+.meterFill {
+  height: 100%;
+  border-radius: 3px;
+}
+.meterLow {
+  background: var(--danger);
+}
+
+@media (max-width: 1200px) {
+  .tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .stats {
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 640px) {
+  .tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .meterTrack {
+    display: none;
+  }
+}

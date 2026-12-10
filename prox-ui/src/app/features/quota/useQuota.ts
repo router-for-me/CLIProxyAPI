@@ -16,7 +16,7 @@ import { PLUGIN_CONFIG } from '@/features/quota/providers/plugin/data';
 import { XAI_CONFIG } from '@/features/quota/providers/xai/data';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import { useCredentials } from '~/lib/credentials';
-import { errorMessage } from '~/lib/resource';
+import { connectionRevision, errorMessage } from '~/lib/resource';
 import { DAY_MS, appendSample, type Account, type History } from './model';
 
 interface Fetcher {
@@ -63,6 +63,8 @@ const readHistory = (): History => {
 };
 
 interface QuotaStore {
+  /** Connection the results were read on; results from an earlier login are dropped. */
+  revision: number;
   results: Record<string, QuotaEntry>;
   history: History;
   loading: boolean;
@@ -72,6 +74,7 @@ interface QuotaStore {
 }
 
 const useStore = create<QuotaStore>((set) => ({
+  revision: connectionRevision(),
   results: {},
   history: readHistory(),
   loading: false,
@@ -93,8 +96,21 @@ const useStore = create<QuotaStore>((set) => ({
   setLoading: (loading) => set({ loading }),
 }));
 
-async function fetchOne(key: string, file: AuthFileItem, type: QuotaProviderType) {
-  const store = useStore.getState();
+/** Start a new connection with no results, so another server's quota never shows. */
+function syncRevision() {
+  const current = connectionRevision();
+  if (useStore.getState().revision !== current) useStore.setState({ revision: current, results: {}, loading: false });
+}
+
+async function fetchOne(key: string, file: AuthFileItem, type: QuotaProviderType, startedOn = connectionRevision()) {
+  if (startedOn !== connectionRevision()) return;
+  syncRevision();
+  const store = {
+    ...useStore.getState(),
+    set: (entry: QuotaEntry) => startedOn === connectionRevision() && useStore.getState().set(entry),
+    record: (lanes: TimelineLane[], at: number) =>
+      startedOn === connectionRevision() && useStore.getState().record(lanes, at),
+  };
   store.set({ key, file, type, status: 'loading' });
   try {
     const fetcher = FETCHERS[type];
@@ -115,6 +131,9 @@ async function fetchOne(key: string, file: AuthFileItem, type: QuotaProviderType
 }
 
 async function fetchAll(targets: { key: string; file: AuthFileItem; type: QuotaProviderType }[]) {
+  syncRevision();
+  // The batch belongs to the connection it was queued on; it stops when that changes.
+  const startedOn = connectionRevision();
   const store = useStore.getState();
   if (store.loading) return;
   store.setLoading(true);
@@ -122,7 +141,8 @@ async function fetchAll(targets: { key: string; file: AuthFileItem; type: QuotaP
     const queue = [...targets];
     await Promise.all(
       Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
-        for (let next = queue.shift(); next; next = queue.shift()) await fetchOne(next.key, next.file, next.type);
+        for (let next = queue.shift(); next && startedOn === connectionRevision(); next = queue.shift())
+          await fetchOne(next.key, next.file, next.type, startedOn);
       })
     );
   } finally {
@@ -142,7 +162,9 @@ export interface QuotaView {
 /** Quota for every quota-capable credential, fetched once per session and every 5 minutes. */
 export function useQuota(): QuotaView {
   const credentials = useCredentials();
-  const results = useStore((st) => st.results);
+  const storeResults = useStore((st) => st.results);
+  const storeRevision = useStore((st) => st.revision);
+  const results = storeRevision === connectionRevision() ? storeResults : {};
   const history = useStore((st) => st.history);
   const loading = useStore((st) => st.loading);
 
@@ -162,6 +184,7 @@ export function useQuota(): QuotaView {
 
   useEffect(() => {
     if (targets.length === 0) return;
+    syncRevision();
     const results = useStore.getState().results;
     const missing = targets.filter((t) => !results[t.key]);
     if (missing.length) void fetchAll(missing);

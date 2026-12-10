@@ -1,0 +1,273 @@
+.page {
+  display: flex;
+  flex-direction: column;
+}
+/* Topbar (54px) and the shell's vertical content padding (10px + 48px). */
+.pageYaml {
+  height: calc(100vh - 112px);
+  min-height: 460px;
+}
+.dotSep {
+  margin: 0 4px;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+.controlsEnd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.center {
+  display: grid;
+  place-items: center;
+  padding: 96px 0;
+}
+.emptyAction {
+  margin-top: 16px;
+}
+
+.callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.callout svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warning);
+}
+
+/* Settings */
+
+.sections {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.sectionTitle {
+  margin: 0 0 10px 2px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.rows {
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 32px;
+  min-height: 68px;
+  padding: 14px 20px;
+}
+.row + .row {
+  border-top: 1px solid var(--border);
+}
+.rowText {
+  min-width: 0;
+}
+.rowLabel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-weight: 500;
+}
+.rowDesc {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.rowTag {
+  color: var(--warning);
+  font-size: 12px;
+  font-weight: 400;
+}
+.rowControl {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+.modified {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.textInput {
+  width: 300px;
+}
+.numberWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.numberInput {
+  width: 112px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.withUnit {
+  padding-right: 38px;
+}
+.unit {
+  position: absolute;
+  right: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  pointer-events: none;
+}
+.invalid,
+.invalid:focus {
+  border-color: var(--danger);
+}
+
+/* YAML */
+
+.editorWrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.editor {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.editor > div {
+  height: 100%;
+}
+
+/* Save bar */
+
+.saveBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 12px;
+  padding: 8px 8px 8px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.saveBarSticky {
+  position: sticky;
+  bottom: 20px;
+  z-index: 10;
+  margin-top: 20px;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.saveStatus {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.saveActions {
+  display: flex;
+  gap: 8px;
+}
+
+/* Diff preview */
+
+.diffTitle {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.diffStats {
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.added {
+  color: var(--success);
+}
+.removed {
+  color: var(--danger);
+}
+.diffNote {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.diff {
+  max-height: 60vh;
+  overflow: auto;
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.hunk {
+  width: max-content;
+  min-width: 100%;
+  padding: 6px 0;
+}
+.hunk + .hunk {
+  border-top: 1px solid var(--border);
+}
+.diffLine {
+  display: grid;
+  grid-template-columns: 40px 40px 20px 1fr;
+  padding-right: 16px;
+  white-space: pre;
+}
+.line_same {
+  color: var(--muted);
+}
+.line_add {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--text);
+}
+.line_del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--text);
+}
+.lineNo {
+  padding-right: 8px;
+  color: var(--faint);
+  text-align: right;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.sign {
+  text-align: center;
+  color: var(--faint);
+  user-select: none;
+}
+.line_add .sign {
+  color: var(--success);
+}
+.line_del .sign {
+  color: var(--danger);
+}
+.lineText {
+  min-width: 0;
+}

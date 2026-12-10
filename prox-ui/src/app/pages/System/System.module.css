@@ -1,0 +1,149 @@
+.card {
+  margin-bottom: 16px;
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px 56px;
+  margin: 0;
+}
+.fact {
+  min-width: 0;
+}
+.factLabel {
+  color: var(--muted);
+  font-size: 14px;
+}
+.factValue {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 0;
+  min-height: 22px;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 500;
+}
+.mono {
+  font-family: var(--mono);
+  font-size: 13.5px;
+}
+.muted {
+  color: var(--muted);
+  font-weight: 400;
+}
+.connection {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.baseUrl {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text-2);
+}
+.connection button {
+  width: 28px;
+  height: 28px;
+  margin-left: -8px;
+  color: var(--muted);
+}
+
+.cardHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+.cardTitle {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.cardMeta {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.table th,
+.table td {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  text-align: left;
+}
+.table tr:last-child th,
+.table tr:last-child td {
+  border-bottom: 0;
+}
+.table th {
+  width: 190px;
+  padding-right: 20px;
+  font-weight: 500;
+}
+.owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 24px;
+  color: var(--text);
+}
+.ownerCount {
+  color: var(--faint);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 22px;
+  padding-top: 3px;
+}
+.chip {
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 20px;
+}
+
+.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 20px;
+  color: var(--muted);
+}
+.errorBar {
+  margin: 8px 0;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.localRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+.localBody {
+  margin-top: 4px;
+  color: var(--muted);
+}
