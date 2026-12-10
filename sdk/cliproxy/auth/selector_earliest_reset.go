@@ -107,10 +107,7 @@ func routingQuotaExhaustedForRequest(ctx context.Context, auth *Auth, now time.T
 
 func routingSnapshotForRequest(ctx context.Context, auth *Auth, now time.Time, model string) *RoutingQuotaSnapshot {
 	if auth != nil && strings.EqualFold(auth.Provider, "devin") && ctx != nil && ctx.Value(routingQuotaDevinModelCoolingKey{}) == true {
-		if freshRoutingSnapshot(auth.Quota.Routing, now) {
-			return auth.Quota.Routing
-		}
-		return nil
+		return freshRoutingSnapshotWindows(auth.Quota.Routing, now, model)
 	}
 	return routingSnapshotForAuth(auth, now, model)
 }
