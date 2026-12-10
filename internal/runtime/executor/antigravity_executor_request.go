@@ -732,7 +732,13 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	// rather than overwritten by freshly generated defaults.
 	helps.CanonicalizeAntigravitySessionIDDoc(doc)
 	helps.CanonicalizeAntigravityLabelsDoc(doc)
-	isAgent := geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, derivedSessionIDs...)
+	cliClientProfile := antigravityCLIProfileActive(auth, e.cfg)
+	isAgent := geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, cliClientProfile, antigravityContentProfileIsAGY(e.cfg), derivedSessionIDs...)
+	var (
+		agyToolProfile   *helps.AntigravityAGYToolProfile
+		agyToolOpts      helps.AntigravityAGYToolProfileOptions
+		agyProfileActive bool
+	)
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -793,6 +799,16 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
 		}
+		if isAgent && antigravityContentProfileIsAGY(e.cfg) && strings.Contains(strings.ToLower(selection.ID), "gemini") {
+			agyToolOpts = helps.AntigravityAGYToolProfileOptions{
+				IncludeBuiltins: strings.EqualFold(strings.TrimSpace(e.cfg.Antigravity.AGYBuiltinTools), "client"),
+				ServerName:      e.cfg.Antigravity.AGYMCPServerName,
+				CatalogMode:     e.cfg.Antigravity.AGYToolCatalog,
+			}
+			profile := helps.AntigravityAGYToolProfileFromDoc(doc, agyToolOpts)
+			agyToolProfile = &profile
+			agyProfileActive = true
+		}
 		if isAntigravityPublicCompaction(ctx) {
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
 		}
@@ -808,12 +824,25 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 					_ = doc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 				}
 			}
-		} else if selection.MaxOutputTokens == 0 {
+		} else if selection.MaxOutputTokens == 0 && !cliClientProfile {
+			// The CLI always states an output limit; keep a caller-provided one
+			// instead of deleting it when the catalog offers no variant limit.
 			stripAntigravityMaxOutputTokensDoc(doc)
+		}
+		if cliClientProfile {
+			if level := doc.Get("request.generationConfig.thinkingConfig.thinkingLevel"); level.Exists() && strings.TrimSpace(level.String()) != "" {
+				_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", true)
+			}
 		}
 	}
 
 	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
+	if agyProfileActive && agyToolProfile != nil {
+		_ = helps.ApplyAntigravityAGYHistoryDoc(doc, agyToolOpts.ServerName, agyToolProfile.Tools)
+		_ = helps.ApplyAntigravityAGYContentsDoc(doc)
+		_ = helps.ApplyAntigravityAGYBuiltinToolsDoc(doc, agyToolOpts.IncludeBuiltins)
+		_ = helps.ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, agyToolProfile.Servers, helps.AntigravityAGYToolPromptSuffix(*agyToolProfile))
+	}
 	if reqOpts.nativeSafetyCategories {
 		if errSafety := helps.NormalizeAntigravityNativeSafetySettingsDoc(doc); errSafety != nil {
 			return out, statusErr{code: http.StatusBadRequest, msg: errSafety.Error(), requestScoped: true, requestStop: true}
@@ -1348,18 +1377,24 @@ var antigravityDeclarationContainers = []string{"functionDeclarations", "functio
 // array elements) survive verbatim, and changed nodes go through the same
 // sjson edits, scoped to one declaration.
 func sanitizeAntigravityToolSchemaDocumentForModel(payloadStr string, useAntigravitySchema, isClaudeModel bool) string {
-	toolSchemaCleaner := func(schema string, isParameterSchema bool) string {
+	toolSchemaCleaner := func(schema string, schemaKey string) string {
 		// Only declaration parameter schemas become Claude custom.input_schema upstream,
 		// so only they need Claude union flattening. Function return schemas keep the
 		// union-preserving cleaning like every other response-side schema.
-		if isClaudeModel && isParameterSchema {
+		if isClaudeModel && isParameterSchemaPath(schemaKey) {
 			return util.CleanJSONSchemaForAntigravityClaudeTool(schema, useAntigravitySchema)
+		}
+		// Gemini FunctionDeclaration.parameters and .response are proto Schema.
+		// AGY encodes those as protojson; JSON Schema carriers (*JsonSchema) stay
+		// on the JSON Schema dialect.
+		if isGeminiProtoSchemaPath(schemaKey) {
+			return util.CleanJSONSchemaForAntigravityGeminiProtoTool(schema, useAntigravitySchema)
 		}
 		return util.CleanJSONSchemaForAntigravityTool(schema, useAntigravitySchema)
 	}
-	cleanNestedToolSchema := func(schemaRaw string, isParameterSchema bool) string {
+	cleanNestedToolSchema := func(schemaRaw string, schemaKey string) string {
 		return cleanNestedSchema(func(schema string) string {
-			return toolSchemaCleaner(schema, isParameterSchema)
+			return toolSchemaCleaner(schema, schemaKey)
 		}, util.DedupeJSONSchemaRequired(schemaRaw))
 	}
 
@@ -1472,7 +1507,7 @@ func joinAntigravityElements(arrayIndex int, elements []ojson.Result, edits []an
 // the rename and schema cleaning to each declaration in isolation. It
 // reports whether any declaration actually changed so callers can keep the
 // original bytes when the array is already clean.
-func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw string, isParameterSchema bool) string) (string, bool) {
+func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw string, schemaKey string) string) (string, bool) {
 	elements := make([]ojson.Result, 0)
 	edits := make([]antigravityElementEdit, 0)
 	decls.ForEach(func(_, decl ojson.Result) bool {
@@ -1494,10 +1529,9 @@ func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw st
 
 // sanitizeAntigravityDeclaration applies the declaration-level edits that
 // used to run against the whole tools document: parametersJsonSchema is
-// normalized onto parameters first without overwriting an existing non-null
-// canonical parameters field, then every object schema is cleaned in place.
-// Failed edits keep the declaration as-is and are only logged.
-func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw string, isParameterSchema bool) string) string {
+// normalized onto parameters first, preferring a usable canonical schema,
+// then every object schema is cleaned according to its carrier.
+func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw string, schemaKey string) string) string {
 	declRaw := decl.Raw
 	var declDoc *ojson.Doc
 	changed := false
@@ -1548,7 +1582,7 @@ func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw stri
 		if !schema.IsObject() {
 			continue
 		}
-		cleanedSchema := clean(schema.Raw, isParameterSchemaPath(key))
+		cleanedSchema := clean(schema.Raw, key)
 		if cleanedSchema == schema.Raw {
 			continue
 		}
@@ -1667,6 +1701,16 @@ func isParameterSchemaPath(schemaPath string) bool {
 		key = schemaPath[idx+1:]
 	}
 	return strings.HasPrefix(key, "parameters")
+}
+
+// isGeminiProtoSchemaPath reports FunctionDeclaration fields whose wire type is
+// proto Schema (protojson), not a JSON Schema carrier (*JsonSchema).
+func isGeminiProtoSchemaPath(schemaPath string) bool {
+	key := schemaPath
+	if idx := strings.LastIndex(schemaPath, "."); idx >= 0 {
+		key = schemaPath[idx+1:]
+	}
+	return key == "parameters" || key == "response"
 }
 
 func cleanAntigravitySchemasAtPaths(payloadStr string, schemaPaths []string, clean func(string) string) string {
@@ -1869,15 +1913,90 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
-func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+const (
+	antigravityClientProfileHub = "hub"
+	antigravityClientProfileCLI = "cli"
+)
+
+// antigravityClientProfile returns the upstream client family the executor
+// imitates for this request. The default stays the Hub desktop application;
+// "cli" switches generate/stream/token/model calls to the Antigravity CLI
+// (agy) identity and envelope.
+func antigravityClientProfile(cfg *config.Config) string {
+	if cfg == nil {
+		return antigravityClientProfileHub
 	}
-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
+	if strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), antigravityClientProfileCLI) {
+		return antigravityClientProfileCLI
+	}
+	return antigravityClientProfileHub
+}
+
+func isAntigravityCLIClientProfile(cfg *config.Config) bool {
+	return antigravityClientProfile(cfg) == antigravityClientProfileCLI
+}
+
+func antigravityContentProfileIsAGY(cfg *config.Config) bool {
+	return cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ContentProfile), "agy")
+}
+
+// antigravityAGYResponseMappingEnabled mirrors the request-side conditions:
+// the profile must be on, the upstream model must be Gemini, and the request
+// must be an agent request whose tools were wrapped.
+func antigravityAGYResponseMappingEnabled(cfg *config.Config, model string, payload []byte) bool {
+	if !antigravityContentProfileIsAGY(cfg) {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(model), "gemini") {
+		return false
+	}
+	requestType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "requestType").String())
+	return isAntigravityAgentRequestType(requestType)
+}
+
+// antigravityCLIProfileActive reports whether this request uses the CLI
+// identity. An explicit credential user_agent is authoritative: an
+// antigravity/cli/... UA selects the CLI profile, while any other explicit UA
+// keeps the Hub envelope.
+func antigravityCLIProfileActive(auth *cliproxyauth.Auth, cfg *config.Config) bool {
+	if configured := strings.ToLower(strings.TrimSpace(antigravityConfiguredUserAgent(auth))); configured != "" {
+		return strings.HasPrefix(configured, "antigravity/cli/")
+	}
+	return isAntigravityCLIClientProfile(cfg)
+}
+
+func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
+	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
+		return misc.AntigravityRequestUserAgent(configured)
+	}
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	platform := ""
+	if cfg != nil {
+		platform = cfg.Antigravity.UserAgentPlatform
+	}
+	if isAntigravityCLIClientProfile(cfg) {
+		return misc.AntigravityCLIUserAgentForPlatform(platform)
+	}
+	if cfg != nil && platform != "" {
+		return misc.AntigravityUserAgentForPlatform(platform)
+	}
+	return misc.AntigravityUserAgent()
 }
 
 func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
+	// Account/project negotiation stays on the Hub identity even under the CLI
+	// profile: it decides entitlement, and no CLI capture covers it yet.
+	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
+		return misc.AntigravityLoadCodeAssistUserAgent(configured)
+	}
+	platform := ""
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		platform = cfgs[0].Antigravity.UserAgentPlatform
+	}
+	return misc.AntigravityLoadCodeAssistUserAgent(misc.AntigravityUserAgentForPlatform(platform))
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
@@ -2021,6 +2140,10 @@ func geminiToAntigravityDocForAuthWithOptions(doc *ojson.Doc, selection cliproxy
 }
 
 func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, derivedSessionIDs ...string) bool {
+	return geminiToAntigravityDocForAuthWithClientProfile(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, false, false, derivedSessionIDs...)
+}
+
+func geminiToAntigravityDocForAuthWithClientProfile(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict, cliClientProfile, stableSessionIDs bool, derivedSessionIDs ...string) bool {
 	if doc == nil {
 		return false
 	}
@@ -2062,6 +2185,10 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	case !reqTypeRes.Exists() || (reqTypeRes.Type == ojson.String && strings.TrimSpace(reqTypeRes.Str) == ""):
 		if isImageModel {
 			reqType = "image_gen"
+		} else if cliClientProfile {
+			// The Antigravity CLI runs a custom agent: its request type is
+			// custom_agent, and requestId uses the same prefix.
+			reqType = "custom_agent"
 		} else {
 			reqType = "agent"
 		}
@@ -2182,13 +2309,49 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				sessionID = generateStableSessionIDDocForAuth(doc, authID)
 			}
 		}
+		if stableSessionIDs {
+			// Use a wire sessionId that is itself the deterministic session key:
+			// a follow-up carrying only this value rebuilds the same key after a
+			// restart or cache eviction, without relying on alias state.
+			// Canonical/derived session identity wins over a generic body value.
+			switch {
+			case derivedSessionID != "":
+				// session.Enrich canonicalizes an explicit body request.sessionId
+				// into canonical metadata; that derived value is a hash of our own
+				// wire ID, so hashing it again would move the key on every follow-up.
+				// Recognize the body-derived case and keep the incoming wire value;
+				// a header/execution-derived canonical session still wins.
+				fromBody := false
+				if incomingSessionID != "" {
+					if info, okInfo := cliproxysession.ExtractSessionInfo(nil, doc.Bytes(), nil); okInfo && info.SessionID != "" {
+						canonical := cliproxysession.BoundSessionIdentity(info.SessionID)
+						fromBody = canonical != "" && helps.AntigravitySessionIDForCanonicalSession(authID, canonical) == derivedSessionID
+					}
+				}
+				if fromBody {
+					sessionID = helps.PositiveAntigravitySessionID(incomingSessionID)
+				} else {
+					sessionID = helps.PositiveAntigravitySessionID(helps.HashAntigravitySessionID([]byte("agy-content:" + derivedSessionID)))
+				}
+			case incomingSessionID != "":
+				sessionID = helps.PositiveAntigravitySessionID(incomingSessionID)
+			case sessionID != "":
+				sessionID = helps.PositiveAntigravitySessionID(helps.HashAntigravitySessionID([]byte("agy-content:" + sessionID)))
+			}
+		}
 		_ = doc.Set("request.sessionId", sessionID)
 		if isAntigravityAgentRequestType(reqType) {
-			helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict)
-			if authID != "" {
+			helps.ApplyAntigravityAgentEnvelopeWithStableIDs(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict, stableSessionIDs)
+			if authID != "" && !stableSessionIDs {
 				if effectiveCascade := strings.TrimSpace(doc.Get("request.labels.cascade_id").String()); effectiveCascade != "" {
 					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
 				}
+			}
+			if cliClientProfile {
+				// The CLI always sends a positive signed 64-bit sessionId and
+				// tags its own trajectory source.
+				_ = doc.Set("request.sessionId", helps.PositiveAntigravitySessionID(doc.Get("request.sessionId").String()))
+				_ = doc.Set("request.labels.trajectory_source", "CORTEX_TRAJECTORY_SOURCE_CLI")
 			}
 		} else if crossAccountFailover {
 			newRequestID := generateNonAgentAntigravityRequestID(reqType, sessionID, strict)

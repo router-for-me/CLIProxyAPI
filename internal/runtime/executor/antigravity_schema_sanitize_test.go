@@ -102,8 +102,11 @@ func TestSanitizeAntigravityRequestSchemasStillCleansSchemas(t *testing.T) {
 	if items.Get("title").Exists() {
 		t.Errorf("schema keyword title was not removed: %s", items.Raw)
 	}
-	if items.Get("properties.title.minLength").Exists() {
-		t.Errorf("unsupported keyword minLength was not removed: %s", items.Raw)
+	if got := items.Get("properties.title.minLength"); !got.Exists() || got.String() != "3" {
+		t.Errorf("Gemini proto Schema minLength should be kept as string 3, got %s: %s", got.Raw, items.Raw)
+	}
+	if schema.Get("type").String() != "OBJECT" || items.Get("type").String() != "OBJECT" {
+		t.Errorf("Gemini proto Schema types should be uppercase: %s", schema.Raw)
 	}
 	if !items.Get("properties.title").Exists() {
 		t.Errorf("schema property named title must be preserved: %s", items.Raw)
@@ -224,14 +227,13 @@ func TestSanitizeAntigravityRequestSchemasMatchesWholePayloadCleaning(t *testing
 
 	for _, useAntigravitySchema := range []bool{false, true} {
 		for name, schema := range shapes {
-			doc := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":` + schema + `}]}]}}`
-			whole := util.CleanJSONSchemaForAntigravityTool(doc, useAntigravitySchema)
-			want := ojson.Get(whole, schemaPath).Raw
-			got := ojson.Get(sanitizeAntigravityRequestSchemas(doc, useAntigravitySchema), schemaPath).Raw
-			if want != got {
-				t.Errorf("%s (antigravity=%v) diverged from whole-payload cleaning.\nwant: %s\ngot:  %s",
-					name, useAntigravitySchema, want, got)
-			}
+			t.Run(fmt.Sprintf("%s/antigravity=%v", name, useAntigravitySchema), func(t *testing.T) {
+				doc := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":` + schema + `}]}]}}`
+				wrapped := `{"schema":` + schema + `}`
+				want := ojson.Get(util.CleanJSONSchemaForAntigravityGeminiProtoTool(wrapped, useAntigravitySchema), "schema").Raw
+				got := ojson.Get(sanitizeAntigravityRequestSchemas(doc, useAntigravitySchema), schemaPath).Raw
+				compareAntigravitySchemaJSON(t, want, got)
+			})
 		}
 	}
 
@@ -333,8 +335,11 @@ func TestSanitizeAntigravityRequestSchemasProjectsUnionsAndPreservesEnumTypes(t 
 	if !toolSchema.Get("properties.variant.anyOf.1.properties.audio").Exists() {
 		t.Errorf("tool multi-branch variant.anyOf lost audio branch: %s", toolSchema.Raw)
 	}
-	if gotType := toolSchema.Get("properties.level.type").String(); gotType != "number" {
-		t.Errorf("tool enum type = %q, want number: %s", gotType, toolSchema.Raw)
+	if gotType := toolSchema.Get("properties.level.type").String(); gotType != "NUMBER" {
+		t.Errorf("tool enum type = %q, want NUMBER: %s", gotType, toolSchema.Raw)
+	}
+	if gotBranches := len(toolSchema.Get("properties.level.enum").Array()); gotBranches != 2 {
+		t.Errorf("tool numeric enum was dropped: %s", toolSchema.Raw)
 	}
 }
 
@@ -351,7 +356,7 @@ func TestSanitizeAntigravityToolSchemasKeepNativeTypeAndNullableOnBothPaths(t *t
 	for _, requirePlaceholder := range []bool{false, true} {
 		got := sanitizeAntigravityRequestSchemas(payload, requirePlaceholder)
 		schema := ojson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
-		if schema.Get("properties.level.type").String() != "number" {
+		if schema.Get("properties.level.type").String() != "NUMBER" {
 			t.Fatalf("placeholder=%v changed numeric tool argument type: %s", requirePlaceholder, schema.Raw)
 		}
 		for _, member := range schema.Get("properties.level.enum").Array() {
@@ -494,17 +499,24 @@ func TestSanitizeAntigravityRequestSchemasIsIdempotent(t *testing.T) {
 
 	once := sanitizeAntigravityRequestSchemas(payload, false)
 	twice := sanitizeAntigravityRequestSchemas(once, false)
+	if once != twice {
+		t.Fatalf("Gemini proto tool sanitizing is not idempotent.\nonce:  %s\ntwice: %s", once, twice)
+	}
 
 	base := "request.tools.0.functionDeclarations.0.parameters.properties."
 	for _, prop := range []string{"withDesc", "bare", "compound"} {
 		descPath := base + prop + ".description"
-		first, second := ojson.Get(once, descPath).String(), ojson.Get(twice, descPath).String()
-		if first != second {
-			t.Errorf("%s: cleaning is not idempotent.\nonce:  %s\ntwice: %s", prop, first, second)
-		}
-		if strings.Count(second, "Allowed:") != 1 {
+		second := ojson.Get(once, descPath).String()
+		if strings.Count(second, "Allowed:") > 1 {
 			t.Errorf("%s: hint duplicated: %s", prop, second)
 		}
+		enumPath := base + prop + ".enum"
+		if !ojson.Get(once, enumPath).Exists() {
+			t.Errorf("%s: Gemini proto Schema enum was dropped: %s", prop, ojson.Get(once, strings.TrimSuffix(enumPath, ".enum")).Raw)
+		}
+	}
+	if got := ojson.Get(once, base+"compound.minLength"); !got.Exists() || got.String() != "1" {
+		t.Fatalf("compound minLength should be protojson string 1, got %s", got.Raw)
 	}
 }
 
@@ -634,7 +646,7 @@ func TestSanitizeAntigravityRequestSchemasStripsEncryptedMetadata(t *testing.T) 
 				t.Errorf("declContainer=%s antigravity=%v: 'encrypted' marker survived sanitization: %s", declContainer, useAntigravitySchema, got)
 			}
 			schema := ojson.Get(got, "request.tools.0."+declContainer+".0.parameters")
-			if !schema.Get("properties.key.type").Exists() || schema.Get("properties.key.type").String() != "string" {
+			if !schema.Get("properties.key.type").Exists() || !strings.EqualFold(schema.Get("properties.key.type").String(), "string") {
 				t.Errorf("declContainer=%s antigravity=%v: key property was corrupted: %s", declContainer, useAntigravitySchema, schema.Raw)
 			}
 		}
@@ -931,7 +943,7 @@ func TestSanitizeAntigravityRequestSchemasScalesLinearlyWithDeclarations(t *test
 		fmt.Fprintf(&input, `{"name":"tool_%d","description":"%s","parametersJsonSchema":{"type":"object","$id":"drop","properties":{"q":{"type":"string"}}}}`, i, strings.Repeat("x", 4096))
 		// The schema has no required properties, so the Claude VALIDATED
 		// placeholder is inserted even on the Gemini path (antigravity=true).
-		fmt.Fprintf(&want, `{"name":"tool_%d","description":"%s","parameters":{"type":"object","properties":{"q":{"type":"string"},"_":{"type":"boolean"}},"required":["_"]}}`, i, strings.Repeat("x", 4096))
+		fmt.Fprintf(&want, `{"name":"tool_%d","description":"%s","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING"},"_":{"type":"BOOLEAN"}},"required":["_"]}}`, i, strings.Repeat("x", 4096))
 	}
 	input.WriteString(`]}]}}`)
 	want.WriteString(`]}]}}`)
@@ -989,7 +1001,10 @@ func TestSanitizeAntigravityRequestSchemasPreservesToolArrayWhitespace(t *testin
 	// inter-element whitespace, the comma, and the newline.
 	want := strings.Replace(input,
 		`{"name": "a", "parametersJsonSchema": {"type": "object", "$id": "drop", "properties": {"q": {"type": "string"}}}}`,
-		`{"name": "a","parameters":{"type": "object", "properties": {"q": {"type": "string"},"_":{"type":"boolean"}},"required":["_"]}}`, 1)
+		`{"name": "a","parameters":{"type": "OBJECT", "properties": {"q": {"type": "STRING"},"_":{"type":"BOOLEAN"}},"required":["_"]}}`, 1)
+	want = strings.Replace(want,
+		`{"name": "b", "parameters": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}}}`,
+		`{"name": "b", "parameters": {"type": "OBJECT", "required": ["q"], "properties": {"q": {"type": "STRING"}}}}`, 1)
 	if want == input {
 		t.Fatal("test fixture is broken: declaration a was not replaced in the expected value")
 	}
@@ -1038,9 +1053,9 @@ func TestSanitizeAntigravityRequestSchemasNormalizesNumericProtoTypesInWrappedDe
 		{"parameters_json_schema.properties.tags.items.type", "string"},
 		{"parameters_json_schema.properties.emptyObj.type", "object"},
 		{"parameters_json_schema.properties.emptyObj.properties.reason.type", "string"},
-		{"response.type", "object"},
-		{"response.properties.matches.type", "array"},
-		{"response.properties.matches.items.type", "string"},
+		{"response.type", "OBJECT"},
+		{"response.properties.matches.type", "ARRAY"},
+		{"response.properties.matches.items.type", "STRING"},
 	} {
 		val := decl.Get(tc.path)
 		if val.Type != ojson.String || val.String() != tc.want {
@@ -1146,4 +1161,79 @@ func TestSanitizeAntigravityDeclarationPreservesExistingParameters_Issue8847(t *
 			t.Fatalf("first-wins parametersJsonSchema was not promoted and cleaned: %s", declPromoted.Raw)
 		}
 	})
+}
+
+func TestSanitizeAntigravityGeminiParametersMatchAGYProtoJSON(t *testing.T) {
+	payload := `{"request":{"tools":[{"functionDeclarations":[{
+	  "name": "send_message",
+	  "parametersJsonSchema": {
+	    "type": "object",
+	    "properties": {
+	      "Message": {"type": "string", "description": "Content of the message.", "minLength": 1},
+	      "Recipient": {"type": "string", "description": "Conversation ID of the agent to message.", "minLength": 1}
+	    },
+	    "required": ["Recipient", "Message"]
+	  }
+	}]}]}}`
+
+	got := sanitizeAntigravityRequestSchemasForModel(payload, false, false)
+	schema := ojson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
+	if ojson.Get(got, "request.tools.0.functionDeclarations.0.parametersJsonSchema").Exists() {
+		t.Fatalf("parametersJsonSchema was not renamed: %s", got)
+	}
+	compareAntigravitySchemaJSON(t, `{
+  "type": "OBJECT",
+  "properties": {
+    "Message": {"type": "STRING", "description": "Content of the message.", "minLength": "1"},
+    "Recipient": {"type": "STRING", "description": "Conversation ID of the agent to message.", "minLength": "1"}
+  },
+  "required": ["Recipient", "Message"]
+}`, schema.Raw)
+}
+
+func TestSanitizeAntigravityClaudeParametersKeepValidatedJSONSchemaDialect(t *testing.T) {
+	payload := `{"request":{"tools":[{"functionDeclarations":[{
+	  "name": "send_message",
+	  "parameters": {
+	    "type": "object",
+	    "properties": {
+	      "Message": {"type": "string", "minLength": 1, "enum": ["a", "b"]}
+	    },
+	    "required": ["Message"]
+	  }
+	}]}]}}`
+
+	got := sanitizeAntigravityRequestSchemasForModel(payload, true, true)
+	schema := ojson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
+	if schema.Get("type").String() != "object" {
+		t.Fatalf("Claude parameters should stay JSON Schema typed, got %s", schema.Raw)
+	}
+	if schema.Get("properties.Message.minLength").Exists() {
+		t.Fatalf("Claude VALIDATED should still strip minLength: %s", schema.Raw)
+	}
+	if schema.Get("properties.Message.enum").Exists() {
+		t.Fatalf("Claude VALIDATED should still drop enums: %s", schema.Raw)
+	}
+}
+
+func compareAntigravitySchemaJSON(t *testing.T, expectedJSON, actualJSON string) {
+	t.Helper()
+	var expMap, actMap map[string]any
+	if err := json.Unmarshal([]byte(expectedJSON), &expMap); err != nil {
+		t.Fatalf("expected: %v", err)
+	}
+	if err := json.Unmarshal([]byte(actualJSON), &actMap); err != nil {
+		t.Fatalf("actual: %v", err)
+	}
+	if !jsonEqual(expMap, actMap) {
+		expBytes, _ := json.MarshalIndent(expMap, "", "  ")
+		actBytes, _ := json.MarshalIndent(actMap, "", "  ")
+		t.Errorf("schema mismatch:\nwant:\n%s\ngot:\n%s", expBytes, actBytes)
+	}
+}
+
+func jsonEqual(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && string(ab) == string(bb)
 }

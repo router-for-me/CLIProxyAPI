@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -2752,5 +2753,66 @@ func TestAntigravityAgentProgressRoleNormalizationAndNullFunctionResponse(t *tes
 	}
 	if reqID := doc.Get("requestId").String(); !strings.HasSuffix(reqID, "/2") {
 		t.Fatalf("requestId = %q, want suffix /2 (lastStep+1)", reqID)
+	}
+}
+
+func TestAntigravityAgentEnvelopeStableIDsAreDeterministic(t *testing.T) {
+	auth := &cliproxyauth.Auth{ID: "stable-auth", RegistrationEpoch: 1, Metadata: map[string]any{"project_id": "p"}}
+	grant := cliproxyauth.AntigravityAuthGrantFingerprint(auth)
+	if grant == "" {
+		grant = antigravityAgentGrantScope(auth)
+	}
+	wantID := func(kind string) string {
+		identity := fmt.Sprintf("%q/%q/%q/%q/%q", auth.ID, "", grant, "stable-session", kind)
+		return uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
+	}
+	build := func() ojson.Result {
+		doc := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithStableIDs(doc, auth, "stable-session", "gemini-3-flash", "", false, false, true)
+		return doc.Get("request.labels")
+	}
+	first := build()
+	if got := first.Get("cascade_id").String(); got != wantID("cascade") {
+		t.Fatalf("stable cascade = %q, want %q", got, wantID("cascade"))
+	}
+	if got := first.Get("trajectory_id").String(); got != wantID("trajectory") {
+		t.Fatalf("stable trajectory = %q, want %q", got, wantID("trajectory"))
+	}
+	second := build()
+	if second.Get("cascade_id").String() != first.Get("cascade_id").String() || second.Get("trajectory_id").String() != first.Get("trajectory_id").String() {
+		t.Fatalf("stable IDs changed between calls: %s vs %s", first.Raw, second.Raw)
+	}
+	// Simulate a CPA restart or session-cache eviction: drop the session and
+	// the wire-key alias, then rebuild from the same downstream session.
+	key := antigravityAgentSessionKey{sessionID: "stable-session", authID: auth.ID, epoch: auth.RegistrationEpoch, grantScope: grant}
+	antigravityAgentSessions.Delete(key)
+	antigravityAgentSessionAliases.Delete(key)
+	third := build()
+	if third.Get("cascade_id").String() != first.Get("cascade_id").String() || third.Get("trajectory_id").String() != first.Get("trajectory_id").String() {
+		t.Fatalf("stable IDs changed after eviction: %s vs %s", first.Raw, third.Raw)
+	}
+}
+
+func TestAntigravityAgentEnvelopeStableIDsRequireOwnerScope(t *testing.T) {
+	labelsFor := func(auth *cliproxyauth.Auth) ojson.Result {
+		doc := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+		ApplyAntigravityAgentEnvelopeWithStableIDs(doc, auth, t.Name(), "gemini-3-flash", "", false, true, true)
+		return doc.Get("request.labels")
+	}
+	// A new registration epoch must not recover IDs generated without an
+	// owner scope, even when both the credential ID and session ID match.
+	unscoped1 := labelsFor(&cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 1})
+	unscoped2 := labelsFor(&cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 2})
+	// Conversely, distinct authorized grants using the same credential ID,
+	// epoch and session must not recover one another's session IDs.
+	scoped1 := labelsFor(&cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 3, Metadata: map[string]any{"refresh_token": "test-grant-a"}})
+	scoped2 := labelsFor(&cliproxyauth.Auth{ID: t.Name(), RegistrationEpoch: 3, Metadata: map[string]any{"refresh_token": "test-grant-b"}})
+	for _, field := range []string{"cascade_id", "trajectory_id"} {
+		for _, pair := range [][2]ojson.Result{{unscoped1, unscoped2}, {scoped1, scoped2}} {
+			a, b := pair[0].Get(field).String(), pair[1].Get(field).String()
+			if a == "" || b == "" || a == b {
+				t.Fatalf("%s must be present and distinct across owners or unscoped epochs: %q vs %q", field, a, b)
+			}
+		}
 	}
 }

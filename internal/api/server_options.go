@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	management "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -14,20 +15,21 @@ import (
 )
 
 type serverOptionConfig struct {
-	pluginInterceptorHost handlers.PluginInterceptorHost
-	extraMiddleware       []gin.HandlerFunc
-	engineConfigurator    func(*gin.Engine)
-	routerConfigurator    func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
-	requestLoggerFactory  func(*config.Config, string) logging.RequestLogger
-	localPassword         string
-	keepAliveEnabled      bool
-	keepAliveTimeout      time.Duration
-	keepAliveOnTimeout    func()
-	postAuthHook          auth.PostAuthHook
-	postAuthPersistHook   auth.PostAuthHook
-	pluginHost            *pluginhost.Host
-	configReloadHook      func(context.Context, *config.Config)
-	exampleAPIKeySafeMode bool
+	pluginInterceptorHost   handlers.PluginInterceptorHost
+	extraMiddleware         []gin.HandlerFunc
+	engineConfigurator      func(*gin.Engine)
+	routerConfigurator      func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
+	requestLoggerFactory    func(*config.Config, string) logging.RequestLogger
+	localPassword           string
+	keepAliveEnabled        bool
+	keepAliveTimeout        time.Duration
+	keepAliveOnTimeout      func()
+	postAuthHook            auth.PostAuthHook
+	credentialModelMetadata management.CredentialModelMetadataReader
+	postAuthPersistHook     auth.PostAuthHook
+	pluginHost              *pluginhost.Host
+	configReloadHook        func(context.Context, *config.Config)
+	exampleAPIKeySafeMode   bool
 }
 
 // ServerOption customises HTTP server construction.
@@ -99,6 +101,11 @@ func WithRequestLoggerFactory(factory func(*config.Config, string) logging.Reque
 	return func(cfg *serverOptionConfig) {
 		cfg.requestLoggerFactory = factory
 	}
+}
+
+// WithCredentialModelMetadata adds a read-only projection of an already published provider catalog.
+func WithCredentialModelMetadata(reader management.CredentialModelMetadataReader) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.credentialModelMetadata = reader }
 }
 
 // WithPostAuthHook registers a hook to be called after auth record creation.

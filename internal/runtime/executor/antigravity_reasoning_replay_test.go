@@ -3646,3 +3646,27 @@ func TestAntigravityApplyThoughtSignatureClearsExtraContentVariants(t *testing.T
 		})
 	}
 }
+
+func TestPrepareAntigravityGeminiReasoningReplayMatchesAGYUnwrappedHistory(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	// The ledger records the downstream (unwrapped) call shape so it matches
+	// the client's Claude provenance ID and the pre-wrap history.
+	item := []byte(`{"type":"function_call_part","contentIndex":1,"partIndex":0,"name":"read","call_id":"call_1","args":{"path":"/a"},"thoughtSignature":"sig-agy"}`)
+	if !internalcache.CacheAntigravityReasoningReplayItems("gemini-3-flash-agent", "session:agy-replay", [][]byte{item}) {
+		t.Fatal("cache write failed")
+	}
+	payload := []byte(`{"sessionId":"agy-replay","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"read","response":{"result":"ok"}}}]}]}}`)
+	out, _, err := prepareAntigravityGeminiReasoningReplayPayload(context.Background(), "gemini-3-flash-agent", cliproxyexecutor.Request{}, cliproxyexecutor.Options{}, payload)
+	if err != nil {
+		t.Fatalf("prepare error: %v", err)
+	}
+	call := ojson.GetBytes(out, "request.contents.1.parts.0.functionCall")
+	if call.Get("name").String() != "read" || call.Get("args.path").String() != "/a" {
+		t.Fatalf("replayed call does not match the unwrapped history: %s", call.Raw)
+	}
+	if got := ojson.GetBytes(out, "request.contents.1.parts.0.thoughtSignature").String(); got != "sig-agy" {
+		t.Fatalf("thoughtSignature = %q, want sig-agy; output=%s", got, out)
+	}
+}

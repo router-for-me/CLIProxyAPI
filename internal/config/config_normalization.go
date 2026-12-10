@@ -550,6 +550,47 @@ func (cfg AntigravityConfig) Validate() error {
 		return fmt.Errorf("invalid %suser-agent-platform %q: expected host or a Go OS/architecture pair", prefix, cfg.UserAgentPlatform)
 	}
 
+	switch strings.ToLower(strings.TrimSpace(cfg.ClientProfile)) {
+	case "", "hub", "cli":
+	default:
+		return fmt.Errorf("invalid %sclient-profile %q: expected hub or cli", prefix, cfg.ClientProfile)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.ContentProfile)) {
+	case "", "off":
+	case "agy":
+		if !strings.EqualFold(strings.TrimSpace(cfg.ClientProfile), "cli") {
+			return fmt.Errorf("invalid %scontent-profile %q: requires client-profile: cli", prefix, cfg.ContentProfile)
+		}
+	default:
+		return fmt.Errorf("invalid %scontent-profile %q: expected off or agy", prefix, cfg.ContentProfile)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.AGYBuiltinTools)) {
+	case "", "omit", "client":
+	default:
+		return fmt.Errorf("invalid %sagy-builtin-tools %q: expected omit or client", prefix, cfg.AGYBuiltinTools)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.AGYToolCatalog)) {
+	case "", "compact", "off", "full":
+	default:
+		return fmt.Errorf("invalid %sagy-tool-catalog %q: expected compact, off or full", prefix, cfg.AGYToolCatalog)
+	}
+
+	if name := strings.TrimSpace(cfg.AGYMCPServerName); name != "" {
+		if len(name) > 64 {
+			return fmt.Errorf("invalid %sagy-mcp-server-name %q: maximum 64 characters", prefix, name)
+		}
+		for _, char := range name {
+			if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
+				(char >= '0' && char <= '9') || char == '_' || char == '.' || char == '-' {
+				continue
+			}
+			return fmt.Errorf("invalid %sagy-mcp-server-name %q: use letters, digits, '_', '.' or '-'", prefix, name)
+		}
+	}
+
 	switch raw := strings.TrimSpace(cfg.TOSPauseWindow); strings.ToLower(raw) {
 	case "", "0", "off", "false", "none", "disabled":
 	default:

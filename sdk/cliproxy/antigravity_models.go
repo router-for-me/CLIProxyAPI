@@ -77,6 +77,7 @@ type antigravityCapabilityCacheEntry struct {
 	probeRevision              uint64
 	appliedRevision            uint64
 	appliedEpoch               uint64
+	familyListingSettings      familyListingSettings
 	persistedRevision          uint64
 	snapshotEnums              map[string]string
 	snapshotGroups             map[string]map[string]int
@@ -750,6 +751,8 @@ func resetAntigravityAICodeProbeCaches() {
 }
 
 type antigravityModelCapabilityHints struct {
+	pickerModelIDs        map[string]struct{}
+	familyCatalogObserved bool
 	catalogModels         map[string]sdkauth.AntigravityCatalogModel
 	unavailableModelIDs   map[string]struct{}
 	aicodeCatalogEndpoint string
@@ -801,6 +804,8 @@ func stripAntigravityAICodeMetadata(hints *antigravityModelCapabilityHints) {
 
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
+		pickerModelIDs:                               maps.Clone(h.pickerModelIDs),
+		familyCatalogObserved:                        h.familyCatalogObserved,
 		catalogModels:                                (sdkauth.AntigravityModelCapabilityHints{CatalogModels: h.catalogModels}).Clone().CatalogModels,
 		unavailableModelIDs:                          maps.Clone(h.unavailableModelIDs),
 		aicodeCatalogEndpoint:                        h.aicodeCatalogEndpoint,
@@ -1673,6 +1678,8 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 
 func convertSDKCapabilityHints(hints sdkauth.AntigravityModelCapabilityHints) antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
+		pickerModelIDs:              hints.PickerModelIDs,
+		familyCatalogObserved:       hints.FamilyCatalogObserved,
 		catalogModels:               hints.CatalogModels,
 		unavailableModelIDs:         hints.UnavailableModelIDs,
 		aicodeCatalogEndpoint:       hints.AICodeCatalogEndpoint,
@@ -3317,6 +3324,9 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 			if ok {
 				entry.appliedRevision = hints.revision
 				entry.appliedEpoch = appliedEpoch
+				if hints.familyCatalogObserved || hints.pickerModelIDs != nil {
+					entry.familyListingSettings = currentFamilyListingSettings(current, s.cfg)
+				}
 				antigravityCapabilityCache[expectedKey] = entry
 				authID := strings.TrimSpace(current.ID)
 				if authID != "" && !s.antigravityRegistrationFencedLocked(authID, current.RegistrationEpoch, current.Generation) {

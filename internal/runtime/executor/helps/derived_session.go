@@ -54,6 +54,28 @@ func HashAntigravitySessionID(input []byte) string {
 	return strconv.FormatInt(int64(h.Sum64()), 10)
 }
 
+// PositiveAntigravitySessionID mirrors the Antigravity CLI's sessionId format:
+// a positive signed 64-bit decimal. Non-decimal values pass through unchanged.
+func PositiveAntigravitySessionID(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	n, errParse := strconv.ParseInt(sessionID, 10, 64)
+	if errParse != nil || n >= 0 {
+		return sessionID
+	}
+	masked := n & 0x7FFFFFFFFFFFFFFF
+	if masked == 0 {
+		masked = 1
+	}
+	return strconv.FormatInt(masked, 10)
+}
+
+// AntigravitySessionIDForCanonicalSession maps a canonical session identity
+// (the value session.Enrich stores under CanonicalSessionIDMetadataKey) to the
+// auth-scoped Antigravity sessionId format.
+func AntigravitySessionIDForCanonicalSession(authID, canonical string) string {
+	return formatAntigravitySessionIDForAuth("canonical-session", authID, canonical)
+}
+
 // DerivedAntigravitySessionID maps a derived session identity to Antigravity's
 // signed 64-bit decimal sessionId format.
 func DerivedAntigravitySessionID(metadataSets ...map[string]any) string {

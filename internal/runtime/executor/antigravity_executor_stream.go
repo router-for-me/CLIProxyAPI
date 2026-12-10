@@ -797,6 +797,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				reporter.ObserveResponseModel(p)
 
 				p = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, p)
+				if antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
+					p = helps.RewriteAntigravityAGYToolResponse(p)
+				}
 				chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(p), &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, chunks, &translatedClaudeErr, func(msg string) error {
@@ -1134,6 +1137,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						workingPayload = helps.InjectAntigravityUsageMetadata(workingPayload, combinedUsage)
 					}
 
+					// Capture the unwrapped call shape so the replay ledger matches the
+					// downstream history (the client sees the unwrapped tool call).
+					if antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
+						workingPayload = helps.RewriteAntigravityAGYToolResponse(workingPayload)
+					}
 					// Capture accounting before the client-facing filter renames usage.
 					streamUsage.ObserveAntigravityStream(workingPayload)
 					helps.ObserveAntigravitySafetySignals(antigravityAuthID(auth), workingPayload)

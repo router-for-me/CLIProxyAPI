@@ -244,6 +244,35 @@ func antigravityEffectiveVersion() string {
 	return version
 }
 
+// Antigravity CLI (agy) identity. Unlike the Hub desktop application, the CLI
+// identifies itself as antigravity/cli/<version>, reports os_type/arch platform
+// metadata and appends the OAuth auth method. Keep the version/CL pair in sync
+// with the agy release Avibe tracks; an explicit credential user_agent still
+// takes precedence over both profiles.
+const (
+	AntigravityCLIVersion    = "1.5.25"
+	AntigravityCLIChangelist = "1036773067"
+	AntigravityCLIAuthMethod = "consumer"
+)
+
+// AntigravityCLIUserAgent returns the User-Agent the Antigravity CLI sends on
+// generate, stream, token-count and model requests.
+func AntigravityCLIUserAgent() string { return AntigravityCLIUserAgentForPlatform("") }
+
+// AntigravityCLIUserAgentForPlatform is AntigravityCLIUserAgent with an
+// explicit host or Go OS/architecture pair, mirroring AntigravityUserAgentForPlatform.
+func AntigravityCLIUserAgentForPlatform(platform string) string {
+	platformLabel := "os_type=" + runtime.GOOS + "; arch=" + runtime.GOARCH
+	platform = strings.TrimSpace(platform)
+	if platform != "" && platform != "host" {
+		if osName, arch, ok := strings.Cut(platform, "/"); ok && osName != "" && arch != "" {
+			platformLabel = "os_type=" + osName + "; arch=" + arch
+		}
+	}
+	return fmt.Sprintf("antigravity/cli/%s (aidev_client; %s; cl=%s; auth_method=%s)",
+		AntigravityCLIVersion, platformLabel, AntigravityCLIChangelist, AntigravityCLIAuthMethod)
+}
+
 // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
 func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") }
 

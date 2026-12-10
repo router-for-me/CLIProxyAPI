@@ -132,6 +132,10 @@ type AntigravityModelCapabilityHints struct {
 	ModelIDs map[string]struct{}
 	// ModelEnums maps upstream model IDs to their advertised model enum strings.
 	ModelEnums map[string]string
+	// FamilyCatalogObserved is management-only, never restored from persisted hints.
+	FamilyCatalogObserved bool `json:"-"`
+	// PickerModelIDs is the complete, same-response picker set; nil means unknown.
+	PickerModelIDs map[string]struct{} `json:"-"`
 	// ThinkingGroups maps catalog group IDs and declared variant suffixes to output token limits.
 	ThinkingGroups map[string]map[string]int
 	// ThinkingWebSearch contains only grouped upstream IDs that advertise web search.
@@ -196,6 +200,8 @@ func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints
 		WebSearchModelIDs:           maps.Clone(h.WebSearchModelIDs),
 		ModelIDs:                    maps.Clone(h.ModelIDs),
 		ModelEnums:                  maps.Clone(h.ModelEnums),
+		PickerModelIDs:              maps.Clone(h.PickerModelIDs),
+		FamilyCatalogObserved:       h.FamilyCatalogObserved,
 		ThinkingGroups:              groups,
 		ThinkingWebSearch:           maps.Clone(h.ThinkingWebSearch),
 		DeprecatedModelReroutes:     maps.Clone(h.DeprecatedModelReroutes),
@@ -499,6 +505,8 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 	var catalog map[string]AntigravityCatalogModel
 	var disabledModels map[string]struct{}
 	var modelEnums map[string]string
+	var pickerModelIDs map[string]struct{}
+	var familyCatalogObserved bool
 	var thinkingGroups map[string]map[string]int
 	var adaptiveThinkingModels map[string]struct{}
 	var thoughtCirculationModels map[string]struct{}
@@ -576,7 +584,26 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 				modelEnums[strings.Clone(id)] = strings.Clone(value.Str)
 			}
 		}
-		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, disabledModels)
+		thinkingGroups, familyCatalogObserved = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, disabledModels)
+		pickerModelIDs = parseAntigravityPicker(top, modelMap)
+		if familyCatalogObserved || pickerModelIDs != nil {
+			// Map() is deliberately permissive for routing; do not turn duplicate,
+			// non-object, or normalized-colliding descriptors into an empty-family claim.
+			seen := make(map[string]bool, len(modelMap))
+			modelsResult.ForEach(func(k, v ojson.Result) bool {
+				id := NormalizeAntigravityModelID(k.Str)
+				if id != k.Str {
+					pickerModelIDs = nil
+				}
+				if id == "" || seen[id] || !v.IsObject() {
+					pickerModelIDs = nil
+					familyCatalogObserved = false
+					return false
+				}
+				seen[id] = true
+				return true
+			})
+		}
 	}
 
 	deprecatedReroutes, deprecatedEnums, okDeprecated := parseAntigravityDeprecatedModels(top)
@@ -595,6 +622,8 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		WebSearchModelIDs:           webSearchModels,
 		ModelIDs:                    modelIDs,
 		ModelEnums:                  modelEnums,
+		PickerModelIDs:              pickerModelIDs,
+		FamilyCatalogObserved:       familyCatalogObserved,
 		ThinkingGroups:              thinkingGroups,
 		ThinkingWebSearch:           antigravityThinkingWebSearch(thinkingGroups, webSearchItems, disabledModels),
 		DeprecatedModelReroutes:     deprecatedReroutes,
@@ -902,27 +931,37 @@ func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojso
 	return supported
 }
 
-func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, disabledModels map[string]struct{}) map[string]map[string]int {
-	if !groupedModels.IsObject() || len(models) == 0 {
-		return nil
+func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, disabledModels map[string]struct{}) (map[string]map[string]int, bool) {
+	if !groupedModels.IsObject() {
+		return nil, false
 	}
+	complete := true
 	var groups map[string]map[string]int
+	seen := make(map[string]bool)
 	groupedModels.ForEach(func(key, entry ojson.Result) bool {
 		group := key.Str
+		if seen[group] || !validAntigravityCatalogID(group) {
+			complete = false
+		}
+		seen[group] = true
 		if group == "" || len(group) >= antigravityMaxModelIDBytes || !entry.IsObject() {
+			complete = false
 			return true
 		}
 		declared := entry.Get("supportedThinkingLevels")
 		if !declared.IsArray() {
+			complete = false
 			return true
 		}
 		var levels map[string]int
 		declared.ForEach(func(_, item ojson.Result) bool {
 			if !item.IsObject() {
+				complete = false
 				return true
 			}
 			suffix := item.Get("thinkingSuffix")
 			if suffix.Type != ojson.String || len(group)+1+len(suffix.Str) > antigravityMaxModelIDBytes || !antigravitycatalog.ValidThinkingSuffix(suffix.Str) {
+				complete = false
 				return true
 			}
 			level := strings.ToLower(suffix.Str)
@@ -932,6 +971,7 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 			}
 			member := models[memberID]
 			if !member.IsObject() || member.Get("disabled").Type == ojson.True {
+				complete = false
 				return true
 			}
 			// Zero records a declared member that is not eligible as a switch target.
@@ -944,6 +984,9 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 			if levels == nil {
 				levels = make(map[string]int)
 			}
+			if _, duplicate := levels[level]; duplicate {
+				complete = false
+			}
 			levels[strings.Clone(level)] = limit
 			return true
 		})
@@ -955,7 +998,7 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 		}
 		return true
 	})
-	return groups
+	return groups, complete
 }
 
 // BuildPersistedAntigravityCapabilityHints serializes capability hints for storage in auth metadata.
@@ -1519,6 +1562,7 @@ type AICodeConfigModel struct {
 	Description                                  string
 	InputTokenLimit                              int
 	OutputTokenLimit                             int
+	hasSupportedThinkingLevels                   bool
 	SupportedThinkingLevels                      []string
 	SupportedFeatures                            []string
 	ModelProvider                                string
@@ -2746,7 +2790,7 @@ func parseAICodeConfigModel(node ojson.Result) (AICodeConfigModel, bool) {
 	if !okDisabled || !okAdaptive || !okCirculation || !okDeferred || !okMidConvDev {
 		return AICodeConfigModel{}, false
 	}
-	levels, _, okLevels := parseAICodeProtoFieldPair(node, "supportedThinkingLevels", "supported_thinking_levels", func(n ojson.Result) ([]string, bool) {
+	levels, hasLevels, okLevels := parseAICodeProtoFieldPair(node, "supportedThinkingLevels", "supported_thinking_levels", func(n ojson.Result) ([]string, bool) {
 		return parseOptionalOJSONEnumArray(n, canonicalizeAICodeThinkingLevelEnum)
 	})
 	feats, _, okFeats := parseAICodeProtoFieldPair(node, "supportedFeatures", "supported_features", func(n ojson.Result) ([]string, bool) {
@@ -2776,6 +2820,7 @@ func parseAICodeConfigModel(node ojson.Result) (AICodeConfigModel, bool) {
 		Description:                 description,
 		InputTokenLimit:             int(inputLimit),
 		OutputTokenLimit:            int(outputLimit),
+		hasSupportedThinkingLevels:  hasLevels,
 		SupportedThinkingLevels:     levels,
 		SupportedFeatures:           feats,
 		ModelProvider:               modelProvider,
@@ -3014,6 +3059,11 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 			}
 		}
 		mergeAICodeThinkingGroups(&out, cfg)
+		// A descriptor-only catalog has no separate groupedModels field. Preserve the
+		// distinction between observed declarations and absent/ambiguous grouping input.
+		// The v1internal picker is not evidence about a merged descriptor catalog.
+		out.PickerModelIDs = nil
+		out.FamilyCatalogObserved = base.ModelIDs == nil && aicodeFamilyInputsObserved(cfg, out)
 		for rawKey, rawExp := range cfg.ModelToExperience {
 			normKey := NormalizeAntigravityModelID(rawKey)
 			expName := strings.TrimSpace(rawExp)
