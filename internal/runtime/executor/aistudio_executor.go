@@ -341,6 +341,22 @@ func (e *AIStudioExecutor) executeNativeRelayNonStream(ctx context.Context, auth
 	reporter.StartResponseTTFT()
 	wsResp, errRelay := e.relay.NonStream(ctx, authID, wsReq)
 	if errRelay != nil {
+		// The relay returns the partial response alongside the error when chunks
+		// were already delivered, so their usage must still be accounted for
+		// instead of reporting an all-zero failure.
+		if wsResp != nil {
+			if wsResp.Status > 0 {
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, wsResp.Status, wsResp.Headers.Clone())
+			}
+			if len(wsResp.Body) > 0 {
+				reporter.MarkFirstResponseByte()
+				helps.AppendAPIResponseChunk(ctx, e.cfg, wsResp.Body)
+				reporter.ObserveResponseModel(wsResp.Body)
+				helps.RecordAPIResponseError(ctx, e.cfg, errRelay)
+				reporter.PublishFailureWithDetail(ctx, parseUsage(wsResp.Body), errRelay)
+				return resp, errRelay
+			}
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, errRelay)
 		return resp, errRelay
 	}

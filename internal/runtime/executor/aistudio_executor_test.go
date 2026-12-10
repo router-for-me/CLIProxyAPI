@@ -1248,6 +1248,14 @@ func TestAIStudioExecutorDecisionsRelayRecordsTTFT(t *testing.T) {
 
 func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, startStatus int, stream bool) (error, usage.Record) {
 	t.Helper()
+	return runAIStudioRelayUsageCase(t, model, body, end, startStatus, stream, cliproxyexecutor.Request{
+		Model:   model,
+		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini})
+}
+
+func runAIStudioRelayUsageCase(t *testing.T, model, body, end string, startStatus int, stream bool, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (error, usage.Record) {
+	t.Helper()
 
 	if startStatus == 0 {
 		startStatus = http.StatusCreated
@@ -1403,11 +1411,6 @@ func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, sta
 
 	exec := NewAIStudioExecutor(&config.Config{}, "aistudio", relay)
 	auth := &cliproxyauth.Auth{ID: authID, Provider: "aistudio"}
-	req := cliproxyexecutor.Request{
-		Model:   model,
-		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
-	}
-	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
 
 	var errExecute error
 	if stream {
@@ -1634,6 +1637,89 @@ func TestAIStudioExecutorExecuteStreamKeepsReceivedUsageWhenRelayFails(t *testin
 			}
 			if record.ResponseModel != "gemini-2.5-flash-001" {
 				t.Fatalf("response model = %q, want %q", record.ResponseModel, "gemini-2.5-flash-001")
+			}
+		})
+	}
+}
+
+// TestAIStudioExecutorNativeRelayKeepsReceivedUsageWhenRelayFails guards the native
+// embedding/Decisions relay path against reporting an all-zero failure after the
+// upstream body was already delivered in stream chunks.
+func TestAIStudioExecutorNativeRelayKeepsReceivedUsageWhenRelayFails(t *testing.T) {
+	tests := []struct {
+		name       string
+		model      string
+		action     string
+		reqPayload string
+		body       string
+		end        string
+		wantInput  int64
+		wantOutput int64
+		wantTotal  int64
+	}{
+		{
+			name:       "embedContent after body",
+			model:      "gemini-embedding-001",
+			action:     helps.GeminiEmbedContentAction,
+			reqPayload: `{"content":{"parts":[{"text":"hi"}]}}`,
+			body:       `{"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":2,"totalTokenCount":2}}`,
+			end:        "error",
+			wantInput:  2,
+			wantTotal:  2,
+		},
+		{
+			name:       "batchEmbedContents after body",
+			model:      "gemini-embedding-001",
+			action:     helps.GeminiBatchEmbedContentsAction,
+			reqPayload: `{"requests":[{"content":{"parts":[{"text":"a"}]}}]}`,
+			body:       `{"embeddings":[{"values":[0.5]}],"usageMetadata":{"promptTokenCount":3,"totalTokenCount":3}}`,
+			end:        "error",
+			wantInput:  3,
+			wantTotal:  3,
+		},
+		{
+			name:       "decisions after body",
+			model:      "gemini-decision-relay",
+			action:     helps.GeminiDecisionsAction,
+			reqPayload: `{"input":"hi","questions":{"q":{"type":"noul","instructions":"ok?"}}}`,
+			body:       `{"answers":{},"usage":{"total_input_tokens":4,"total_output_tokens":0,"total_tokens":4}}`,
+			end:        "error",
+			wantInput:  4,
+			wantTotal:  4,
+		},
+		{
+			name:       "embedContent socket closed after body",
+			model:      "gemini-embedding-001",
+			action:     helps.GeminiEmbedContentAction,
+			reqPayload: `{"content":{"parts":[{"text":"hi"}]}}`,
+			body:       `{"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":2,"totalTokenCount":2}}`,
+			end:        "close",
+			wantInput:  2,
+			wantTotal:  2,
+		},
+	}
+
+	for index, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			model := fmt.Sprintf("%s-native-%d", tc.model, index)
+			errExecute, record := runAIStudioRelayUsageCase(t, model, tc.body, tc.end, http.StatusCreated, false,
+				cliproxyexecutor.Request{
+					Model:    model,
+					Payload:  []byte(tc.reqPayload),
+					Metadata: map[string]any{cliproxyexecutor.RequestActionMetadataKey: tc.action},
+				},
+				cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, Alt: "sse"})
+			if errExecute == nil {
+				t.Fatalf("want relay error, got nil (usage record failed = %v)", record.Failed)
+			}
+			if !record.Failed {
+				t.Fatalf("want failed usage record, got failed = false (err = %v)", errExecute)
+			}
+			detail := record.Detail
+			if detail.InputTokens != tc.wantInput || detail.OutputTokens != tc.wantOutput || detail.TotalTokens != tc.wantTotal {
+				t.Fatalf("usage published = %d/%d/%d, want %d/%d/%d",
+					detail.InputTokens, detail.OutputTokens, detail.TotalTokens,
+					tc.wantInput, tc.wantOutput, tc.wantTotal)
 			}
 		})
 	}
