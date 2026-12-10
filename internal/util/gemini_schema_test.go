@@ -5866,3 +5866,104 @@ func TestIssue8850_SchemaCleaningEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestCleanJSONSchemaStripsUnknownProtoSchemaFields(t *testing.T) {
+	input := `{
+		"type": "object",
+		"customRootFlag": true,
+		"properties": {
+			"agent_id": {
+				"type": "string",
+				"description": "The id of an agent.",
+				"embed": true,
+				"examples": ["agent_123"],
+				"vendor.meta": {"nested": 1}
+			},
+			"embed": {
+				"type": "boolean",
+				"description": "Property legitimately named embed",
+				"embed": false
+			},
+			"items_list": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"hidden": true,
+					"properties": {
+						"id": {"type": "string", "embed": true}
+					}
+				}
+			},
+			"union_field": {
+				"anyOf": [
+					{"type": "string", "embed": true},
+					{"type": "integer", "widget": "spinner"}
+				]
+			},
+			"with_example": {
+				"type": "object",
+				"example": {"embed": true, "arbitrary": "keep"},
+				"properties": {
+					"name": {"type": "string"}
+				}
+			}
+		},
+		"required": ["agent_id"]
+	}`
+
+	for cleaner, clean := range map[string]func(string) string{
+		"Antigravity":         CleanJSONSchemaForAntigravity,
+		"AntigravityTool":     func(s string) string { return CleanJSONSchemaForAntigravityTool(s, false) },
+		"AntigravityResponse": CleanJSONSchemaForAntigravityResponse,
+		"Gemini":              CleanJSONSchemaForGemini,
+	} {
+		t.Run(cleaner, func(t *testing.T) {
+			got := clean(input)
+			parsed := ojson.Parse(got)
+
+			if parsed.Get("customRootFlag").Exists() {
+				t.Errorf("%s: customRootFlag survived: %s", cleaner, got)
+			}
+			if parsed.Get("properties.agent_id.embed").Exists() {
+				t.Errorf("%s: properties.agent_id.embed survived: %s", cleaner, got)
+			}
+			if parsed.Get(`properties.agent_id.vendor\.meta`).Exists() {
+				t.Errorf("%s: properties.agent_id.vendor.meta survived: %s", cleaner, got)
+			}
+			// A property literally named "embed" must survive, while its inner unknown keyword "embed" is stripped.
+			if !parsed.Get("properties.embed").Exists() {
+				t.Errorf("%s: property named embed was removed: %s", cleaner, got)
+			}
+			if parsed.Get("properties.embed.embed").Exists() {
+				t.Errorf("%s: properties.embed.embed keyword survived: %s", cleaner, got)
+			}
+			if parsed.Get("properties.items_list.items.hidden").Exists() {
+				t.Errorf("%s: nested items.hidden survived: %s", cleaner, got)
+			}
+			if parsed.Get("properties.items_list.items.properties.id.embed").Exists() {
+				t.Errorf("%s: nested items property embed survived: %s", cleaner, got)
+			}
+			if strings.Contains(parsed.Get("properties.union_field").Raw, `"embed"`) ||
+				strings.Contains(parsed.Get("properties.union_field").Raw, `"widget"`) {
+				t.Errorf("%s: union branch unknown keys survived: %s", cleaner, got)
+			}
+			// Literal example object data must not be mutated.
+			if !parsed.Get("properties.with_example.example.embed").Bool() ||
+				parsed.Get("properties.with_example.example.arbitrary").String() != "keep" {
+				t.Errorf("%s: literal example object was mutated: %s", cleaner, got)
+			}
+		})
+	}
+
+	t.Run("wrapped schema key preserved", func(t *testing.T) {
+		wrapped := `{"schema":{"type":"object","properties":{"agent_id":{"type":"string","embed":true}}}}`
+		got := CleanJSONSchemaForAntigravity(wrapped)
+		parsed := ojson.Parse(got)
+		if !parsed.Get("schema.properties.agent_id").Exists() {
+			t.Fatalf("schema wrapper was lost: %s", got)
+		}
+		if parsed.Get("schema.properties.agent_id.embed").Exists() {
+			t.Fatalf("wrapped schema embed survived: %s", got)
+		}
+	})
+}

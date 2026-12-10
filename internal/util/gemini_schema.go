@@ -2796,7 +2796,184 @@ func removeUnsupportedKeywords(jsonStr string, options jsonSchemaCleanOptions) s
 	}
 	// Remove x-* extension fields (e.g., x-google-enum-descriptions) that are not supported by Gemini API
 	jsonStr = removeExtensionFields(jsonStr)
+	if !options.preserveStandardConstraints {
+		// On native protobuf Schema carriers (parameters, response, responseSchema), Google's API
+		// rejects any field outside the protobuf Schema definition (e.g., MCP vendor keys like "embed").
+		jsonStr = removeUnknownProtoSchemaFields(jsonStr)
+	}
 	return jsonStr
+}
+
+// allowedProtoSchemaKeywords enumerates the field names accepted by Google's protobuf Schema
+// message (camelCase and snake_case) plus keywords handled by subsequent cleanup passes
+// (additionalProperties when explicitly preserved, prefixItems removed right after).
+var allowedProtoSchemaKeywords = map[string]struct{}{
+	"type":                  {},
+	"format":                {},
+	"title":                 {},
+	"description":           {},
+	"nullable":              {},
+	"enum":                  {},
+	"items":                 {},
+	"maxItems":              {},
+	"max_items":             {},
+	"minItems":              {},
+	"min_items":             {},
+	"properties":            {},
+	"required":              {},
+	"minProperties":         {},
+	"min_properties":        {},
+	"maxProperties":         {},
+	"max_properties":        {},
+	"minLength":             {},
+	"min_length":            {},
+	"maxLength":             {},
+	"max_length":            {},
+	"pattern":               {},
+	"example":               {},
+	"anyOf":                 {},
+	"any_of":                {},
+	"propertyOrdering":      {},
+	"property_ordering":     {},
+	"default":               {},
+	"minimum":               {},
+	"maximum":               {},
+	"additionalProperties":  {},
+	"additional_properties": {},
+	"prefixItems":           {},
+}
+
+func isProtoSchemaObject(node ojson.Result) bool {
+	if !node.IsObject() {
+		return false
+	}
+	found := false
+	node.ForEach(func(k, _ ojson.Result) bool {
+		if _, ok := allowedProtoSchemaKeywords[k.String()]; ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// removeUnknownProtoSchemaFields strips any schema-level key that is not a valid Google protobuf
+// Schema field (such as vendor/MCP annotations like "embed"). Property names inside "properties"
+// maps and literal data inside "default"/"example"/"enum" are preserved untouched.
+func removeUnknownProtoSchemaFields(jsonStr string) string {
+	root := ojson.Parse(jsonStr)
+	if !root.IsObject() {
+		return jsonStr
+	}
+
+	var paths []string
+	if isProtoSchemaObject(root) {
+		collectUnknownProtoSchemaPaths(root, "", &paths)
+	} else {
+		keyCount := 0
+		var onlyKey string
+		var onlyVal ojson.Result
+		root.ForEach(func(k, v ojson.Result) bool {
+			keyCount++
+			onlyKey = k.String()
+			onlyVal = v
+			return keyCount < 2
+		})
+		if keyCount == 1 && onlyKey == "schema" && onlyVal.IsObject() {
+			collectUnknownProtoSchemaPaths(onlyVal, "schema", &paths)
+		} else {
+			collectUnknownProtoSchemaPathsInEnvelope(root, "", &paths)
+		}
+	}
+	if len(paths) == 0 {
+		return jsonStr
+	}
+	sortByDepth(paths)
+	doc := ojson.NewDocString(jsonStr)
+	for _, p := range paths {
+		_ = doc.Delete(p)
+	}
+	return doc.String()
+}
+
+// collectUnknownProtoSchemaPathsInEnvelope handles legacy callers that pass a full request
+// wrapper rather than an isolated schema object: it descends only into known schema carrier
+// locations without touching request/contents/functionCall data.
+func collectUnknownProtoSchemaPathsInEnvelope(node ojson.Result, prefix string, paths *[]string) {
+	if node.IsArray() {
+		idx := 0
+		node.ForEach(func(_, item ojson.Result) bool {
+			collectUnknownProtoSchemaPathsInEnvelope(item, joinOJSONSetPath(prefix, strconv.Itoa(idx)), paths)
+			idx++
+			return true
+		})
+		return
+	}
+	if !node.IsObject() {
+		return
+	}
+	node.ForEach(func(key, val ojson.Result) bool {
+		name := key.String()
+		childPath := joinOJSONSetPath(prefix, escapeOJSONSetPathKey(name))
+		switch name {
+		case "parameters", "response", "responseSchema", "response_schema":
+			if val.IsObject() {
+				collectUnknownProtoSchemaPaths(val, childPath, paths)
+			}
+		case "request", "tools", "functionDeclarations", "function_declarations", "generationConfig", "generation_config":
+			collectUnknownProtoSchemaPathsInEnvelope(val, childPath, paths)
+		}
+		return true
+	})
+}
+
+func collectUnknownProtoSchemaPaths(node ojson.Result, prefix string, paths *[]string) {
+	if !node.IsObject() {
+		return
+	}
+	node.ForEach(func(key, val ojson.Result) bool {
+		name := key.String()
+		childPath := joinOJSONSetPath(prefix, escapeOJSONSetPathKey(name))
+		if _, allowed := allowedProtoSchemaKeywords[name]; !allowed {
+			*paths = append(*paths, childPath)
+			return true
+		}
+		switch name {
+		case "properties":
+			if val.IsObject() {
+				val.ForEach(func(propKey, propVal ojson.Result) bool {
+					collectUnknownProtoSchemaPaths(propVal, joinOJSONSetPath(childPath, escapeOJSONSetPathKey(propKey.String())), paths)
+					return true
+				})
+			}
+		case "additionalProperties", "additional_properties":
+			if val.IsObject() {
+				collectUnknownProtoSchemaPaths(val, childPath, paths)
+			}
+		case "items":
+			if val.IsObject() {
+				collectUnknownProtoSchemaPaths(val, childPath, paths)
+			} else if val.IsArray() {
+				idx := 0
+				val.ForEach(func(_, item ojson.Result) bool {
+					collectUnknownProtoSchemaPaths(item, joinOJSONSetPath(childPath, strconv.Itoa(idx)), paths)
+					idx++
+					return true
+				})
+			}
+		case "anyOf", "any_of", "prefixItems":
+			if val.IsArray() {
+				idx := 0
+				val.ForEach(func(_, item ojson.Result) bool {
+					collectUnknownProtoSchemaPaths(item, joinOJSONSetPath(childPath, strconv.Itoa(idx)), paths)
+					idx++
+					return true
+				})
+			}
+		}
+		return true
+	})
 }
 
 // removeExtensionFields removes all x-* extension fields from the JSON schema.
