@@ -3876,7 +3876,7 @@ func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi i
 	}
 	item := buildAntigravityFunctionCallPartItem(a.contentIndex, pi, occurrence, fc, signature)
 	if len(item) > 0 {
-		if a.agyProjectedCalls {
+		if a.agyProjectedCalls && fc.Get("id").String() != "" && fc.Get("args.Arguments").IsObject() && a.responseContextHash != "" {
 			if _, _, projected := helps.AntigravityAGYProjectedToolCall(fc); projected {
 				doc := ojson.NewDoc(item)
 				_ = doc.Set("type", antigravityAGYAggregateCall)

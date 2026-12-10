@@ -12,7 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-const antigravityAGYAggregateCall = "agy_aggregate_function_call"
+const antigravityAGYAggregateCall = internalcache.AntigravityAGYAggregateCallItem
 
 type antigravityAGYAggregateReplayKey struct{}
 
