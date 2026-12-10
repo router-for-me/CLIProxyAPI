@@ -388,7 +388,7 @@ type MetaConnectionPoolConfig struct {
 	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 
 	// IdleConnTimeout specifies how long an idle connection stays in the pool before expiring.
-	// Defaults to "90s", matching Muse Code's Rust reqwest/hyper default pool idle timeout.
+	// Defaults to "60s" (10s safety margin below Meta edge's observed ~70s idle disconnect).
 	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
 
 	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential lane.
