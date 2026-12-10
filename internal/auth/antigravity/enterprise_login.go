@@ -51,7 +51,7 @@ func (o *AntigravityAuth) FetchEnterpriseLoginProject(ctx context.Context, refre
 	if errLicense != nil {
 		return LoginProject{}, errLicense
 	}
-	return LoginProject{ID: projectID, PaidTier: tier, AuthMode: AuthModeBusinessLicensedEnterprise}, nil
+	return LoginProject{ID: projectID, PaidTier: tier, AuthMode: AuthModeBusinessLicensedEnterprise, AICodeScopeVerified: true}, nil
 }
 
 // ExchangeAICodeAccessToken exchanges a refresh token for an access token that

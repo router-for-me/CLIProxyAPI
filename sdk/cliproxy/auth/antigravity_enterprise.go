@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 )
 
 // AntigravityAuthMode returns the credential auth_mode / authMode from
@@ -37,6 +38,14 @@ func IsAntigravityEnterpriseAuth(auth *Auth) bool {
 // service-wide endpoint mode and reach the consumer endpoint. An administrator
 // endpoint attribute keeps full control of routing; callers apply USE_AICODE
 // and AICODE_ENDPOINT_URL before consulting this.
+//
+// The default does not apply under CLIProxyAPIHome. Home resolves the route of
+// every credential from the service-wide mode and administrator endpoints only,
+// so Home-dispatched credentials keep that shared contract until Home gains the
+// same default; otherwise execution here and Home's catalog would disagree.
 func AntigravityUsesEnterpriseAICodeRoute(auth *Auth) bool {
-	return IsAntigravityEnterpriseAuth(auth) && len(antigravityAdminEndpointCandidates(auth, false)) == 0
+	if !IsAntigravityEnterpriseAuth(auth) || home.Current() != nil || auth.Attributes[AntigravityModelEnumHomeScopeAttribute] != "" {
+		return false
+	}
+	return len(antigravityAdminEndpointCandidates(auth, false)) == 0
 }

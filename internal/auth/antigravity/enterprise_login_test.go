@@ -50,7 +50,7 @@ func TestFetchEnterpriseLoginProjectVerifiesLicenceOnBusinessAICode(t *testing.T
 	if err != nil {
 		t.Fatalf("FetchEnterpriseLoginProject error = %v", err)
 	}
-	want := LoginProject{ID: "acme-gemini-prod", PaidTier: "enterprise-tier", AuthMode: AuthModeBusinessLicensedEnterprise}
+	want := LoginProject{ID: "acme-gemini-prod", PaidTier: "enterprise-tier", AuthMode: AuthModeBusinessLicensedEnterprise, AICodeScopeVerified: true}
 	if project != want {
 		t.Fatalf("project = %+v, want %+v", project, want)
 	}

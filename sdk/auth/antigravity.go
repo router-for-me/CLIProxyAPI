@@ -457,7 +457,7 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	record.Label = "antigravity"
 	record.Metadata[antigravity.LoginAccountBindingKey] = binding
 	record.Metadata["scope"] = token.Scope
-	record.Metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(token.Scope)
+	record.Metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(token.Scope) || project.AICodeScopeVerified
 	// Empty values clear stale discovery metadata on re-login.
 	if paidTier := strings.TrimSpace(project.PaidTier); strings.EqualFold(paidTier, "free-tier") {
 		record.Metadata["paid_tier"] = ""
@@ -469,6 +469,12 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	// An unspecified mode keeps whatever the stored credential already has.
 	if authMode := strings.TrimSpace(project.AuthMode); authMode != "" {
 		record.Metadata["auth_mode"] = authMode
+	}
+	if strings.EqualFold(strings.TrimSpace(project.AuthMode), antigravity.AuthModeBusinessLicensedEnterprise) {
+		// The licence was verified against project.ID. A stored quota_project
+		// outranks project_id, so clear it instead of letting the save merge
+		// restore a project the licence was never checked against.
+		record.Metadata["quota_project"] = ""
 	}
 	return record
 }

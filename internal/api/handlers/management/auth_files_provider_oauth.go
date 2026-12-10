@@ -789,14 +789,16 @@ func (h *Handler) resolveAntigravityLoginOptions(c *gin.Context) (antigravityLog
 		return antigravityLoginOptions{}, fmt.Errorf("invalid auth_mode")
 	}
 	opts := antigravityLoginOptions{authMode: mode}
-	if mode == "" && h != nil && h.authManager != nil {
+	var existing *coreauth.Auth
+	if h != nil && h.authManager != nil {
 		if target, hasTarget := oauthSessionTargetFromContext(c); hasTarget {
-			if existing, okExisting := h.authManager.GetByID(target.AuthID); okExisting && coreauth.IsAntigravityEnterpriseAuth(existing) {
-				opts.authMode = antigravity.AuthModeBusinessLicensedEnterprise
-				if rawProject == "" {
-					rawProject = coreauth.ResolveAntigravityAICodeQuotaProject(existing)
-				}
-			}
+			existing, _ = h.authManager.GetByID(target.AuthID)
+		}
+	}
+	if mode == "" && coreauth.IsAntigravityEnterpriseAuth(existing) {
+		opts.authMode = antigravity.AuthModeBusinessLicensedEnterprise
+		if rawProject == "" {
+			rawProject = coreauth.ResolveAntigravityAICodeQuotaProject(existing)
 		}
 	}
 	if opts.authMode != antigravity.AuthModeBusinessLicensedEnterprise {
@@ -809,7 +811,24 @@ func (h *Handler) resolveAntigravityLoginOptions(c *gin.Context) (antigravityLog
 	if !antigravity.ValidLoginProjectID(opts.projectID) {
 		return antigravityLoginOptions{}, fmt.Errorf("invalid project_id")
 	}
+	if antigravityQuotaProjectAttributeConflict(existing, opts.projectID) {
+		return antigravityLoginOptions{}, errors.New(antigravityQuotaProjectConflictMessage)
+	}
 	return opts, nil
+}
+
+const antigravityQuotaProjectConflictMessage = "project_id conflicts with the quota_project configured for this credential"
+
+// antigravityQuotaProjectAttributeConflict reports whether an administrator
+// quota_project attribute on the runtime credential would override projectID.
+// Attributes outrank everything a login persists, so a different value would
+// send requests to a project whose licence the login never verified.
+func antigravityQuotaProjectAttributeConflict(existing *coreauth.Auth, projectID string) bool {
+	if existing == nil {
+		return false
+	}
+	pinned := antigravity.NormalizeQuotaProjectID(existing.Attributes["quota_project"])
+	return pinned != "" && pinned != projectID
 }
 
 func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
@@ -1091,6 +1110,13 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 	if record == nil || credentialCtx.Err() != nil {
 		SetOAuthSessionError(state, "Incomplete or expired login credential")
 		return
+	}
+	if opts.authMode == antigravity.AuthModeBusinessLicensedEnterprise && h != nil && h.authManager != nil {
+		// An untargeted login resolves its credential only once the account is known.
+		if existing, okExisting := h.authManager.GetByID(record.ID); okExisting && antigravityQuotaProjectAttributeConflict(existing, project.ID) {
+			SetOAuthSessionError(state, antigravityQuotaProjectConflictMessage)
+			return
+		}
 	}
 	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
 	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {

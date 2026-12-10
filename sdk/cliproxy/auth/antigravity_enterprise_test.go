@@ -57,6 +57,34 @@ func TestAntigravityEnterpriseCredentialUsesBusinessAICodeRoute(t *testing.T) {
 	}
 }
 
+// CLIProxyAPIHome resolves routes from the service-wide mode only. A credential
+// dispatched by Home must keep that contract so execution matches Home's catalog.
+func TestAntigravityEnterpriseRouteDefaultDoesNotApplyToHomeCredentials(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+
+	homeScoped := &Auth{Provider: "antigravity",
+		Attributes: map[string]string{AntigravityModelEnumHomeScopeAttribute: "home-registration-1"},
+		Metadata: map[string]any{
+			"auth_mode":  antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id": "acme-gemini-prod",
+		},
+	}
+	if !IsAntigravityEnterpriseAuth(homeScoped) {
+		t.Fatal("the Home credential is still an enterprise credential")
+	}
+	if AntigravityUsesEnterpriseAICodeRoute(homeScoped) {
+		t.Fatal("a Home-dispatched enterprise credential must not use the local Business AICode default")
+	}
+	if base, ok := ResolveAntigravityCustomAICodeBaseURL(homeScoped); ok {
+		t.Fatalf("Home credential AICode base URL = %q, want none", base)
+	}
+	defaultCfg := &config.Config{}
+	if got, want := AntigravitySnapshotRouteFingerprint(homeScoped, defaultCfg), AntigravitySnapshotRouteFingerprintForMode(homeScoped, config.AntigravityAICodeEndpointModeV1Internal); got != want {
+		t.Fatalf("Home credential fingerprint = %q, want the service-wide v1internal fingerprint %q", got, want)
+	}
+}
+
 func TestAntigravityAuthModeReadsAttributesBeforeMetadata(t *testing.T) {
 	auth := &Auth{
 		Attributes: map[string]string{"authMode": " business_agent_platform_paygo "},
