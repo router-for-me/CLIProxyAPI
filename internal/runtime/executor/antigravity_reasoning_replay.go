@@ -98,7 +98,7 @@ type antigravityReasoningReplayScope struct {
 	cacheSnapshot               internalcache.AntigravityReasoningReplaySnapshot
 	openAIChat                  bool
 	recordCompactionContextHash bool
-	agyRestored                 [][]byte
+	agyRestored                 []antigravityAGYRestoredItem
 	agyCapture                  bool
 }
 
@@ -1070,9 +1070,122 @@ const antigravityAGYAggregateCall = internalcache.AntigravityAGYAggregateCallIte
 
 type antigravityAGYAggregateReplayKey struct{}
 
+type antigravityAGYRestoredItem struct {
+	raw      []byte
+	location antigravityReplayPartKey
+}
+
+// The strict ledger binds a call to its visible text and tool prefix within
+// the assistant turn. Consecutive text fragments are one logical text run;
+// hidden thoughts and detached carriers do not consume positions. This is
+// independent of upstream frame boundaries and caller part indexes.
+type antigravityAGYReplayLayout struct {
+	prefix  [sha256.Size]byte
+	text    hash.Hash
+	invalid bool
+}
+
+func (l antigravityAGYReplayLayout) clone() antigravityAGYReplayLayout {
+	if l.text == nil {
+		return l
+	}
+	cloner, ok := l.text.(hash.Cloner)
+	l.text = nil
+	if !ok {
+		l.invalid = true
+		return l
+	}
+	cloned, err := cloner.Clone()
+	if err != nil {
+		l.invalid = true
+		return l
+	}
+	l.text = cloned
+	return l
+}
+
+func (l *antigravityAGYReplayLayout) observeNonCall(part ojson.Result) {
+	if l.invalid {
+		return
+	}
+	if antigravityPartHasFunctionResponse(part) || antigravityReplayPartHasNonTextOutput(part) {
+		l.invalid = true
+		return
+	}
+	if text := part.Get("text"); text.Type == ojson.String && !part.Get("thought").Bool() && text.String() != "" {
+		if l.text == nil {
+			l.text = sha256.New()
+		}
+		_, _ = io.WriteString(l.text, text.String())
+	}
+}
+
+func (l *antigravityAGYReplayLayout) call(fc ojson.Result) string {
+	if l.invalid {
+		return ""
+	}
+	name, args := fc.Get("name").String(), fc.Get("args").Raw
+	if name == "call_mcp_tool" {
+		var ok bool
+		name, args, ok = helps.AntigravityAGYReplayProjection(fc)
+		if !ok {
+			l.invalid = true
+			return ""
+		}
+	} else if args == "" {
+		args = "{}"
+	}
+	if name == "" || !ojson.Parse(args).IsObject() {
+		l.invalid = true
+		return ""
+	}
+	id := fc.Get("id").String()
+	if !util.IsGeminiClaudeToolUseID(id) {
+		id = util.GeminiClaudeToolUseID(id, name, args)
+	}
+	if id == "" {
+		l.invalid = true
+		return ""
+	}
+	if l.text != nil {
+		l.extend('t', l.text.Sum(nil))
+		l.text = nil
+	}
+	anchor := hex.EncodeToString(l.prefix[:])
+	argHash := sha256.Sum256(antigravityCanonicalReplayJSON([]byte(args)))
+	// id and name are written with a typed delimiter via fmt's quoted string
+	// representation. Only the digest is retained in the scoped ledger.
+	l.extend('c', []byte(fmt.Sprintf("%q:%q:%x", id, name, argHash)))
+	return anchor
+}
+
+func (l *antigravityAGYReplayLayout) extend(kind byte, value []byte) {
+	h := sha256.New()
+	_, _ = h.Write(l.prefix[:])
+	_, _ = h.Write([]byte{kind})
+	_, _ = h.Write(value)
+	h.Sum(l.prefix[:0])
+}
+
+func antigravityAGYReplayLayoutAnchors(index *antigravityReplayRequestIndex, contentIndex int) map[int]string {
+	if contentIndex < 0 || contentIndex >= len(index.contents) {
+		return nil
+	}
+	var layout antigravityAGYReplayLayout
+	anchors := make(map[int]string)
+	for i, part := range index.contents[contentIndex].parts {
+		if fc, ok := antigravityPartFunctionCall(part); ok {
+			anchors[i] = layout.call(fc)
+		} else {
+			layout.observeNonCall(part)
+		}
+	}
+	return anchors
+}
+
 // applyAntigravityAGYAggregateReplay restores only positively owned, exact
 // pairs. Replay the prefix in history order so later entries see restored IDs.
-func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, items [][]byte) [][]byte {
+func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, items [][]byte) []antigravityAGYRestoredItem {
 	server, enabled := ctx.Value(antigravityAGYAggregateReplayKey{}).(string)
 	owner, scoped := internalcache.SignatureCacheScope(ctx)
 	if !enabled || !scoped || owner == "" {
@@ -1117,8 +1230,10 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 		declared[tool.Name] = true
 	}
 	index := newAntigravityReplayRequestIndexFromFields(doc.Get, nil, false)
-	var retained [][]byte
+	var retained []antigravityAGYRestoredItem
+	anchors := make(map[int]map[int]string)
 	last := antigravityReplayPartKey{-1, -1}
+	lastLocation := last
 	anchorSignature := ""
 	for _, entry := range ledger {
 		item := entry.item
@@ -1132,7 +1247,8 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 		name, args, projected := helps.AntigravityAGYReplayProjection(ojson.ParseBytes(callBytes))
 		id := item.Get("call_id").String()
 		sig := item.Get("thoughtSignature").String()
-		if !projected || !declared[name] || id == "" || nativeIDs[id] != 1 || util.IsGeminiClaudeToolUseID(id) || item.Get("contextHash").String() == "" {
+		layoutAnchor := item.Get("agyLayoutAnchor").String()
+		if !projected || !declared[name] || id == "" || nativeIDs[id] != 1 || util.IsGeminiClaudeToolUseID(id) || layoutAnchor == "" || item.Get("contextHash").String() == "" {
 			continue
 		}
 		ownedSignature := sig
@@ -1157,8 +1273,15 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 		}
 		loc, found := index.functionCallPartLocation(key)
 		responses := index.functionResponsePartsByID[key]
+		contentAnchors, initialized := anchors[entry.content]
+		if !initialized {
+			contentAnchors = antigravityAGYReplayLayoutAnchors(index, entry.content)
+			anchors[entry.content] = contentAnchors
+		}
 		if !found || index.functionCallCountsByID[key] != 1 || len(responses) != 1 || responses[0].contentIndex <= loc.contentIndex ||
-			loc.contentIndex != entry.content || loc.partIndex != entry.part ||
+			loc.contentIndex != entry.content || contentAnchors[loc.partIndex] != layoutAnchor ||
+			(loc.contentIndex == lastLocation.contentIndex && loc.partIndex <= lastLocation.partIndex) ||
+			(sig == "" && (loc.contentIndex != lastLocation.contentIndex || loc.partIndex != lastLocation.partIndex+1)) ||
 			!index.contextMatches(item, loc.contentIndex) || loc.functionCall.Get("name").String() != name ||
 			!bytes.Equal(antigravityCanonicalReplayJSON([]byte(loc.functionCall.Get("args").Raw)), antigravityCanonicalReplayJSON([]byte(args))) {
 			continue
@@ -1180,7 +1303,8 @@ func applyAntigravityAGYAggregateReplay(ctx context.Context, doc *ojson.Doc, ite
 			continue
 		}
 		last, anchorSignature = antigravityReplayPartKey{entry.content, entry.part}, ownedSignature
-		retained = append(retained, entry.raw)
+		lastLocation = antigravityReplayPartKey{loc.contentIndex, loc.partIndex}
+		retained = append(retained, antigravityAGYRestoredItem{raw: entry.raw, location: lastLocation})
 		if key != id {
 			index = newAntigravityReplayRequestIndexFromFields(doc.Get, nil, false)
 		}
@@ -3436,6 +3560,22 @@ type antigravityReasoningReplayAccumulator struct {
 	overflow                      bool
 	terminal                      bool
 	agyProjectedCalls             bool
+	agyCallGroup                  antigravityReplayPartRange
+	agyLayout                     antigravityAGYReplayLayout
+}
+
+// A strict detached carrier may bind only to a complete physical call run in
+// this response, not to a gap left by a dropped/deduplicated response item.
+type antigravityReplayPartRange struct {
+	first, last int
+	valid       bool
+}
+
+func (r *antigravityReplayPartRange) add(part int) {
+	if !r.valid || r.last+1 != part {
+		r.first = part
+	}
+	r.last, r.valid = part, true
 }
 
 func (c *antigravityStreamingReplayToolCall) Clone() *antigravityStreamingReplayToolCall {
@@ -3483,6 +3623,8 @@ func (a *antigravityReasoningReplayAccumulator) Clone() *antigravityReasoningRep
 		overflow:                      a.overflow,
 		terminal:                      a.terminal,
 		agyProjectedCalls:             a.agyProjectedCalls,
+		agyCallGroup:                  a.agyCallGroup,
+		agyLayout:                     a.agyLayout.clone(),
 	}
 	if a.items != nil {
 		cloned.items = make([][]byte, len(a.items))
@@ -3524,14 +3666,14 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 	items := index.reasoningReplayItemsFromRequest()
 	// Keep the original raw record when the restored call appears in the
 	// next snapshot, rather than making it eligible for generic replay.
-	for _, raw := range scope.agyRestored {
-		item := ojson.ParseBytes(raw)
+	for _, restored := range scope.agyRestored {
+		item := ojson.ParseBytes(restored.raw)
 		for i, snapshot := range items {
 			part := ojson.ParseBytes(snapshot)
 			if part.Get("type").String() == "function_call_part" && part.Get("thoughtSignature").String() == item.Get("thoughtSignature").String() &&
 				part.Get("call_id").String() == item.Get("call_id").String() &&
-				part.Get("contentIndex").Int() == item.Get("contentIndex").Int() && part.Get("partIndex").Int() == item.Get("partIndex").Int() {
-				items[i] = raw
+				part.Get("contentIndex").Int() == int64(restored.location.contentIndex) && part.Get("partIndex").Int() == int64(restored.location.partIndex) {
+				items[i] = restored.raw
 			}
 		}
 	}
@@ -3563,14 +3705,21 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 	}
 	segmentOccurrences := make(map[string]int)
 	functionCallOccurrences := make(map[string]int)
+	var agyLayout antigravityAGYReplayLayout
 	if contentIndex >= 0 && contentIndex < len(index.contents) {
 		for _, part := range index.contents[contentIndex].parts {
 			if fc, ok := antigravityPartFunctionCall(part); ok {
+				if scope.agyCapture {
+					agyLayout.call(fc)
+				}
 				key := antigravityFunctionCallKey(fc.Get("name").String(), fc.Get("args").Raw, "")
 				if key != "" {
 					functionCallOccurrences[key]++
 				}
 				continue
+			}
+			if scope.agyCapture {
+				agyLayout.observeNonCall(part)
 			}
 			if kind, fingerprint := antigravityReplayPartFingerprint(part); fingerprint != "" {
 				segmentOccurrences[kind+"\x00"+fingerprint]++
@@ -3582,6 +3731,7 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 		responseContextHash:           responseContextHash,
 		responseCompactionContextHash: responseCompactionContextHash,
 		agyProjectedCalls:             scope.agyCapture,
+		agyLayout:                     agyLayout,
 		items:                         items,
 		seenFC:                        make(map[string]bool),
 		seenSignatures:                seenSignatures,
@@ -3662,9 +3812,12 @@ func (a *antigravityReasoningReplayAccumulator) appendItem(item []byte) {
 	a.itemBytes += len(item)
 }
 
-func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFunctionCall(signature string) bool {
+func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFunctionCall(signature string, carrierPartIndex int) bool {
 	if a == nil || signature == "" {
 		return false
+	}
+	if a.agyProjectedCalls {
+		return a.attachAGYDetachedSignatureToLeadingCall(signature, carrierPartIndex)
 	}
 	if a.activeStreamingFC != nil {
 		if a.activeStreamingFC.signature != "" {
@@ -3684,24 +3837,53 @@ func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFun
 		default:
 			continue
 		}
-		if strings.TrimSpace(item.Get("thoughtSignature").String()) != "" {
-			return false
-		}
-		itemDoc := ojson.NewDoc(a.items[itemIndex])
-		if errSet := itemDoc.Set("thoughtSignature", signature); errSet != nil {
-			return false
-		}
-		updated := itemDoc.Bytes()
-		delta := len(updated) - len(a.items[itemIndex])
-		if a.itemBytes+delta > internalcache.AntigravityReasoningReplayCacheMaxBytesPerEntry {
-			a.overflow = true
-			return false
-		}
-		a.items[itemIndex] = updated
-		a.itemBytes += delta
-		return true
+		return a.setDetachedFunctionCallSignature(itemIndex, signature)
 	}
 	return false
+}
+
+// Match only the contiguous, completely observed projected call group next
+// to the carrier. Any gap, missing item or existing signature makes the
+// carrier ambiguous rather than moving it onto a sibling or older turn.
+func (a *antigravityReasoningReplayAccumulator) attachAGYDetachedSignatureToLeadingCall(signature string, carrierPartIndex int) bool {
+	group := a.agyCallGroup
+	if a.activeStreamingFC != nil || !group.valid || group.last+1 != carrierPartIndex {
+		return false
+	}
+	for i, expected := len(a.items)-1, group.last; expected >= group.first; i, expected = i-1, expected-1 {
+		if i < 0 {
+			return false
+		}
+		item := ojson.ParseBytes(a.items[i])
+		part := item.Get("partIndex")
+		if item.Get("contentIndex").Int() != int64(a.contentIndex) || part.Type != ojson.Number || part.Int() != int64(expected) ||
+			item.Get("type").String() != antigravityAGYAggregateCall || item.Get("thoughtSignature").String() != "" {
+			return false
+		}
+		if expected == group.first {
+			return a.setDetachedFunctionCallSignature(i, signature)
+		}
+	}
+	return false
+}
+
+func (a *antigravityReasoningReplayAccumulator) setDetachedFunctionCallSignature(itemIndex int, signature string) bool {
+	if strings.TrimSpace(ojson.GetBytes(a.items[itemIndex], "thoughtSignature").String()) != "" {
+		return false
+	}
+	itemDoc := ojson.NewDoc(a.items[itemIndex])
+	if errSet := itemDoc.Set("thoughtSignature", signature); errSet != nil {
+		return false
+	}
+	updated := itemDoc.Bytes()
+	delta := len(updated) - len(a.items[itemIndex])
+	if a.itemBytes+delta > internalcache.AntigravityReasoningReplayCacheMaxBytesPerEntry {
+		a.overflow = true
+		return false
+	}
+	a.items[itemIndex] = updated
+	a.itemBytes += delta
+	return true
 }
 
 func (a *antigravityReasoningReplayAccumulator) ObserveSSELine(line []byte) {
@@ -3760,8 +3942,14 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 			signature = ""
 		}
 		if fc, ok := antigravityPartFunctionCall(part); ok {
+			if a.agyProjectedCalls {
+				a.agyCallGroup.add(pi)
+			}
 			a.observeFunctionCallPart(pi, fc, signature)
 			return true
+		}
+		if a.agyProjectedCalls {
+			a.agyLayout.observeNonCall(part)
 		}
 		if antigravityPartHasFunctionResponse(part) {
 			return true
@@ -3783,7 +3971,7 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 		hasSemanticText := text.Exists() && text.String() != ""
 		signatureOnly := signature != "" && !hasSemanticText
 		if signatureOnly && a.lastResponseKind == "function_call" {
-			if !a.seenSignatures[signature] && a.attachDetachedSignatureToLastFunctionCall(signature) {
+			if !a.seenSignatures[signature] && a.attachDetachedSignatureToLastFunctionCall(signature, pi) {
 				a.seenSignatures[signature] = true
 			}
 			return true
@@ -4005,6 +4193,10 @@ func (a *antigravityReasoningReplayAccumulator) resolveFunctionCallSignature(sig
 }
 
 func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi int, fc ojson.Result, signature string) {
+	layoutAnchor := ""
+	if a.agyProjectedCalls {
+		layoutAnchor = a.agyLayout.call(fc)
+	}
 	keys := antigravityReplayToolCallKeysFromPart(fc)
 	for _, key := range keys {
 		dedupeKey := key + "\x00" + signature
@@ -4027,6 +4219,7 @@ func (a *antigravityReasoningReplayAccumulator) recordCompletedFunctionCall(pi i
 			if _, _, projected := helps.AntigravityAGYReplayProjection(fc); projected {
 				doc := ojson.NewDoc(item)
 				_ = doc.Set("type", antigravityAGYAggregateCall)
+				_ = doc.Set("agyLayoutAnchor", layoutAnchor)
 				item = doc.Bytes()
 			}
 		}

@@ -90,7 +90,7 @@ func TestAGYScopedReplayAcrossTurnsAndModes(t *testing.T) {
 			detachedMarker := func(sig string) string {
 				return fmt.Sprintf(`{"thoughtSignature":%q,"text":""}`, sig)
 			}
-			turn := func(stage string, stream bool, payload string, frames string) (ojson.Result, []string) {
+			turn := func(stage string, stream bool, payload string, frames string) (ojson.Result, []string, string) {
 				t.Helper()
 				var wire []byte
 				calls := 0
@@ -118,6 +118,8 @@ func TestAGYScopedReplayAcrossTurnsAndModes(t *testing.T) {
 				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude, Stream: stream, Headers: http.Header{"Session-Id": {"three-turn-fixture-session"}}}
 				in := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(payload)}
 				var toolIDs []string
+				var visiblePrefix strings.Builder
+				textBlocks, textDeltas, thoughtDeltas := 0, 0, 0
 				collect := func(block ojson.Result) {
 					if block.Get("type").String() == "tool_use" {
 						if block.Get("name").String() != "note" || block.Get("id").String() == "" {
@@ -137,8 +139,25 @@ func TestAGYScopedReplayAcrossTurnsAndModes(t *testing.T) {
 						}
 						for _, line := range strings.Split(string(chunk.Payload), "\n") {
 							message := ojson.ParseBytes(helps.JSONPayload([]byte(line)))
-							if message.Get("type").String() == "content_block_start" {
-								collect(message.Get("content_block"))
+							switch message.Get("type").String() {
+							case "content_block_start":
+								block := message.Get("content_block")
+								if block.Get("type").String() == "text" && len(toolIDs) == 0 {
+									textBlocks++
+									visiblePrefix.WriteString(block.Get("text").String())
+								}
+								collect(block)
+							case "content_block_delta":
+								if len(toolIDs) != 0 {
+									continue
+								}
+								switch message.Get("delta.type").String() {
+								case "text_delta":
+									textDeltas++
+									visiblePrefix.WriteString(message.Get("delta.text").String())
+								case "thinking_delta":
+									thoughtDeltas++
+								}
 							}
 						}
 					}
@@ -154,11 +173,17 @@ func TestAGYScopedReplayAcrossTurnsAndModes(t *testing.T) {
 				if calls != 1 || len(wire) == 0 {
 					t.Fatalf("%s missed actual executor egress", stage)
 				}
-				return ojson.ParseBytes(wire), toolIDs
+				if stream && stage == "first" && (textBlocks != 1 || textDeltas != 2 || visiblePrefix.String() != "visible fixture prefix" || thoughtDeltas != 2) {
+					t.Fatalf("want two thought deltas and two text deltas in exactly one visible text block before the tool calls; got %d thought deltas, %d text deltas, %d text blocks, prefix %q", thoughtDeltas, textDeltas, textBlocks, visiblePrefix.String())
+				}
+				return ojson.ParseBytes(wire), toolIDs, visiblePrefix.String()
 			}
-			appendPair := func(ids []string, firstIndex int) {
+			appendPair := func(ids []string, prefix string, firstIndex int) {
 				t.Helper()
 				var calls, results []any
+				if prefix != "" {
+					calls = append(calls, map[string]any{"type": "text", "text": prefix})
+				}
 				for _, id := range ids {
 					calls = append(calls, map[string]any{"type": "tool_use", "id": id, "name": "note", "input": map[string]any{}})
 					results = append(results, map[string]any{"type": "tool_result", "tool_use_id": id, "content": "fixture-result"})
@@ -198,22 +223,41 @@ func TestAGYScopedReplayAcrossTurnsAndModes(t *testing.T) {
 					}
 				}
 			}
-			// A is explicitly signed on the call; its parallel sibling has no signature.
+			// Most cases exercise an inline leading signature. One streaming case
+			// carries it after the complete parallel group instead.
 			first := strings.Replace(wrapped("native-A"), "{", fmt.Sprintf(`{"thoughtSignature":%q,`, sigA), 1) + "," + wrapped("native-sibling")
-			_, ids := turn("first", tc.stream[0], request.String(), response(first))
+			if tc.name == "stream-unary-stream" {
+				first = wrapped("native-A") + "," + wrapped("native-sibling") + "," + detachedMarker(sigA)
+			}
+			firstFrames := response(first)
+			if tc.stream[0] {
+				prefixFrame := func(part string) string {
+					doc := ojson.NewDocString(response(part))
+					if err := doc.Delete("response.candidates.0.finishReason"); err != nil {
+						t.Fatal(err)
+					}
+					return doc.String()
+				}
+				firstFrames = strings.Join([]string{
+					prefixFrame(`{"thought":true,"text":"fixture "}`), prefixFrame(`{"thought":true,"text":"thought"}`),
+					prefixFrame(`{"text":"visible "}`), prefixFrame(`{"text":"fixture prefix"}`), firstFrames,
+				}, "\n\ndata: ")
+			}
+			_, ids, prefix := turn("first", tc.stream[0], request.String(), firstFrames)
 			if len(ids) != 2 {
 				t.Fatalf("first turn issued %d calls, want two", len(ids))
 			}
-			appendPair(ids, 1)
+			// The caller echoes the coalesced visible text but not hidden thinking.
+			appendPair(ids, prefix, 1)
 			// B's signature arrives in a detached part after the call, not before.
 			second := wrapped("native-B") + "," + detachedMarker(sigB)
-			wire, ids := turn("second", tc.stream[1], request.String(), response(second))
+			wire, ids, _ := turn("second", tc.stream[1], request.String(), response(second))
 			assertPairs(wire, map[string]string{"native-A": sigA, "native-sibling": ""})
 			if len(ids) != 1 {
 				t.Fatalf("second turn issued %d calls, want one", len(ids))
 			}
-			appendPair(ids, 3)
-			wire, ids = turn("third", tc.stream[2], request.String(), response(`{"text":"fixture complete"}`))
+			appendPair(ids, "", 3)
+			wire, ids, _ = turn("third", tc.stream[2], request.String(), response(`{"text":"fixture complete"}`))
 			assertPairs(wire, map[string]string{"native-A": sigA, "native-sibling": "", "native-B": sigB})
 			if len(ids) != 0 {
 				t.Fatal("third turn emitted an extra tool call")

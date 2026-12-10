@@ -34,7 +34,9 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 	_ = original.Set(resultPath+".id", stable)
 	raw := ojson.NewDoc(buildAntigravityFunctionCallPartItem(1, 0, 0, ojson.Parse(`{"name":"call_mcp_tool","id":"native-fixture","args":{"ServerName":"tools","ToolName":"note","Arguments":{"priority":1}}}`), sig))
 	_ = raw.Set("type", antigravityAGYAggregateCall)
-	_ = raw.Set("contextHash", newAntigravityReplayRequestIndex(original.Bytes()).contextFingerprint(1))
+	index := newAntigravityReplayRequestIndex(original.Bytes())
+	_ = raw.Set("contextHash", index.contextFingerprint(1))
+	_ = raw.Set("agyLayoutAnchor", antigravityAGYReplayLayoutAnchors(index, 1)[0])
 	ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "fixture-owner"), antigravityAGYAggregateReplayKey{}, "tools")
 	internalcache.ClearAntigravityCredentialSignatures()
 	internalcache.RecordAntigravityCredentialSignatureContext(ctx, "fixture-owner", sig)
@@ -52,6 +54,10 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 		{name: "wrong result ID", edit: func(d *ojson.Doc) { _ = d.Set(resultPath+".id", "other-call") }},
 		{name: "wrong result name", edit: func(d *ojson.Doc) { _ = d.Set(resultPath+".name", "other-tool") }},
 		{name: "changed prefix", edit: func(d *ojson.Doc) { _ = d.Set("request.contents.0.parts.0.text", "changed") }},
+		{name: "changed visible layout within the same turn", edit: func(d *ojson.Doc) {
+			_ = d.SetRaw("request.contents.1.parts.1", d.Get("request.contents.1.parts.0").Raw)
+			_ = d.SetRaw("request.contents.1.parts.0", `{"text":"inserted before the matched call"}`)
+		}},
 		{name: "second result", edit: func(d *ojson.Doc) {
 			_ = d.SetRaw("request.contents.2.parts.1", d.Get("request.contents.2.parts.0").Raw)
 		}},
@@ -79,6 +85,83 @@ func TestAGYAggregateReplayRejectsAmbiguousOrChangedPair(t *testing.T) {
 			}
 			if doc.Get(callPath).Raw != want.Get(callPath).Raw || doc.Get(resultPath).Raw != want.Get(resultPath).Raw {
 				t.Fatal("opaque replay changed the call/result beyond authorized native-ID correlation")
+			}
+		})
+	}
+}
+
+func TestAGYScopedReplayRejectsReorderedParallelCalls(t *testing.T) {
+	const sig = "fixture-parallel-leading-opaque-marker"
+	const owner = "fixture-parallel-leading-owner"
+	ctx := context.WithValue(internalcache.WithSignatureCacheScope(t.Context(), owner), antigravityAGYAggregateReplayKey{}, "tools")
+	internalcache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+	internalcache.RecordAntigravityCredentialSignatureContext(ctx, owner, sig)
+	doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[{"name":"note"}]}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[]},{"role":"user","parts":[]}]}}`)
+	nativeIDs := []string{"native-first", "native-sibling"}
+	const args = `{}`
+	var rawCalls [][]byte
+	var layout antigravityAGYReplayLayout
+	for i, id := range nativeIDs {
+		stable := util.GeminiClaudeToolUseID(id, "note", args)
+		call := ojson.Parse(fmt.Sprintf(`{"name":"call_mcp_tool","id":%q,"args":{"ServerName":"tools","ToolName":"note"}}`, id))
+		marker := ""
+		if i == 0 {
+			marker = sig
+		}
+		item := ojson.NewDoc(buildAntigravityFunctionCallPartItem(1, i, 0, call, marker))
+		if err := item.Set("type", antigravityAGYAggregateCall); err != nil {
+			t.Fatal(err)
+		}
+		_ = item.Set("contextHash", newAntigravityReplayRequestIndex(doc.Bytes()).contextFingerprint(1))
+		_ = item.Set("agyLayoutAnchor", layout.call(call))
+		rawCalls = append(rawCalls, item.Bytes())
+		_ = doc.SetRaw(fmt.Sprintf("request.contents.1.parts.%d", i), fmt.Sprintf(`{"functionCall":{"name":"note","id":%q,"args":{}}}`, stable))
+		_ = doc.SetRaw(fmt.Sprintf("request.contents.2.parts.%d", i), fmt.Sprintf(`{"functionResponse":{"name":"note","id":%q,"response":{"result":"fixture"}}}`, stable))
+	}
+	const first, second = "request.contents.1.parts.0", "request.contents.1.parts.1"
+	positive := ojson.NewDoc(doc.Bytes())
+	if retained := applyAntigravityAGYAggregateReplay(ctx, positive, rawCalls); len(retained) != 2 ||
+		positive.Get(first+".thoughtSignature").String() != sig || positive.Get(second+".thoughtSignature").Exists() {
+		t.Fatal("unaltered layout must recover both calls without signing the sibling")
+	}
+	a, b := doc.Get(first).Raw, doc.Get(second).Raw
+	_ = doc.SetRaw(first, b)
+	_ = doc.SetRaw(second, a)
+	before := doc.String()
+	if retained := applyAntigravityAGYAggregateReplay(ctx, doc, rawCalls); len(retained) != 0 || doc.String() != before {
+		t.Fatal("reordered calls must not restore either native ID or the signature")
+	}
+}
+
+func TestAGYScopedReplayDetachedMarkerStaysInCurrentCallGroup(t *testing.T) {
+	const marker = "fixture-detached-marker"
+	item := func(content, part int, signature string) []byte {
+		return []byte(fmt.Sprintf(`{"type":%q,"contentIndex":%d,"partIndex":%d,"thoughtSignature":%q}`, antigravityAGYAggregateCall, content, part, signature))
+	}
+	for _, tc := range []struct {
+		name       string
+		current    [][]byte
+		wantAttach bool
+	}{
+		{name: "leading unsigned", current: [][]byte{item(3, 0, ""), item(3, 1, "")}, wantAttach: true},
+		{name: "already signed leading call", current: [][]byte{item(3, 0, "existing-marker"), item(3, 1, "")}},
+		{name: "missing leading call", current: [][]byte{item(3, 1, "")}},
+		{name: "no current call"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older := item(1, 1, "")
+			items := append([][]byte{older}, tc.current...)
+			a := &antigravityReasoningReplayAccumulator{items: items, contentIndex: 3, agyProjectedCalls: true}
+			a.agyCallGroup.add(0)
+			a.agyCallGroup.add(1)
+			if attached := a.attachDetachedSignatureToLastFunctionCall(marker, 2); attached != tc.wantAttach {
+				t.Fatalf("attached=%t, want %t", attached, tc.wantAttach)
+			}
+			for i, row := range a.items {
+				if found := ojson.GetBytes(row, "thoughtSignature").String() == marker; found != (i == 1 && tc.wantAttach) {
+					t.Fatalf("unexpected detached marker association at item %d", i)
+				}
 			}
 		})
 	}

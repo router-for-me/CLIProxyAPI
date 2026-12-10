@@ -645,12 +645,15 @@ func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
 		}
 		doc := ojson.NewDoc(normalized)
 		args := doc.Get("args")
+		anchor := itemResult.Get("agyLayoutAnchor")
 		if doc.Get("name").String() != "call_mcp_tool" || doc.Get("call_id").String() == "" || !args.IsObject() ||
 			(args.Get("Arguments").Exists() && !args.Get("Arguments").IsObject()) ||
+			anchor.Type != ojson.String || len(anchor.String()) != 64 ||
 			doc.Get("contentIndex").Type != ojson.Number || doc.Get("partIndex").Type != ojson.Number || doc.Get("contextHash").String() == "" {
 			return nil, false
 		}
 		_ = doc.Set("type", AntigravityAGYAggregateCallItem)
+		_ = doc.Set("agyLayoutAnchor", anchor.String())
 		return doc.Bytes(), true
 	default:
 		return nil, false

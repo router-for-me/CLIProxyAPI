@@ -88,9 +88,10 @@ func antigravityReplayTestItem(signature string) []byte {
 }
 
 func TestAntigravityAGYAggregateRawRecordSurvivesNormalization(t *testing.T) {
-	const data = `{"type":"agy_aggregate_function_call","name":"call_mcp_tool","call_id":"fixture-call","args":{"ServerName":"tools","ToolName":"note","Arguments":{"priority":1}},"thoughtSignature":"fixture-owned-marker-fake","contentIndex":1,"partIndex":0,"contextHash":"fixture-context"}`
+	const anchor = "abababababababababababababababababababababababababababababababab"
+	const data = `{"type":"agy_aggregate_function_call","name":"call_mcp_tool","call_id":"fixture-call","args":{"ServerName":"tools","ToolName":"note","Arguments":{"priority":1}},"thoughtSignature":"fixture-owned-marker-fake","contentIndex":1,"partIndex":0,"contextHash":"fixture-context","agyLayoutAnchor":"` + anchor + `"}`
 	item, ok := normalizeAntigravityReasoningReplayItem([]byte(data))
-	if !ok || ojson.GetBytes(item, "type").String() != AntigravityAGYAggregateCallItem || ojson.GetBytes(item, "name").String() != "call_mcp_tool" || ojson.GetBytes(item, "thoughtSignature").String() != "fixture-owned-marker-fake" {
+	if !ok || ojson.GetBytes(item, "type").String() != AntigravityAGYAggregateCallItem || ojson.GetBytes(item, "name").String() != "call_mcp_tool" || ojson.GetBytes(item, "thoughtSignature").String() != "fixture-owned-marker-fake" || ojson.GetBytes(item, "agyLayoutAnchor").String() != anchor {
 		t.Fatal("raw tagged call or its existing marker was lost at the ledger boundary")
 	}
 	bad := ojson.NewDocString(data)
@@ -105,6 +106,11 @@ func TestAntigravityAGYAggregateRawRecordSurvivesNormalization(t *testing.T) {
 	_ = bad.Delete("contextHash")
 	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
 		t.Fatal("tagged call without context binding was accepted")
+	}
+	bad = ojson.NewDocString(data)
+	_ = bad.Delete("agyLayoutAnchor")
+	if _, accepted := normalizeAntigravityReasoningReplayItem(bad.Bytes()); accepted {
+		t.Fatal("tagged call without a turn layout anchor was accepted")
 	}
 }
 
