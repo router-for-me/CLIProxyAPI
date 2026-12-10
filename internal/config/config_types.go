@@ -373,6 +373,29 @@ type AntigravityConnectionPoolConfig struct {
 	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
 }
 
+// MetaConfig configures provider-wide Meta (Muse Code) request behavior.
+type MetaConfig struct {
+	// ConnectionPool controls upstream HTTP/1.1 connection pooling across all Meta OAuth
+	// and meta-api-key credentials, matching the official Muse Code CLI transport.
+	ConnectionPool MetaConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+}
+
+// MetaConnectionPoolConfig controls upstream HTTP/1.1 keep-alive connection pooling
+// for Meta credentials, matching official Muse Code CLI (ALPN=[http/1.1], HTTP/1.1).
+type MetaConnectionPoolConfig struct {
+	// Enabled controls whether upstream connection pooling is active for all Meta credentials.
+	// Defaults to false (short-lived HTTP/1.1 connections). Set to true to enable credential-scoped pooling.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// IdleConnTimeout specifies how long an idle connection stays in the pool before expiring.
+	// Defaults to "90s", matching Muse Code's Rust reqwest/hyper default pool idle timeout.
+	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
+
+	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential lane.
+	// Defaults to 2. Zero or negative values disable idle pooling (short-lived connection mode).
+	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
+}
+
 // ResponseCompressionConfig controls downstream HTTP response compression.
 type ResponseCompressionConfig struct {
 	// Enabled defaults to true when unset.

@@ -665,6 +665,15 @@ upstream:
     # The injected tool is also added to tool_choice.allowed_tools when applicable.
     inject-x-search: false
 
+  meta:
+    # Upstream HTTP/1.1 keep-alive connection pool for all Meta OAuth and meta-api-key credentials,
+    # matching the official Muse Code CLI wire transport (ALPN=[http/1.1], HTTP/1.1).
+    # Defaults to enabled: false (short-lived HTTP/1.1 connections).
+    connection-pool:
+      enabled: false
+      idle-conn-timeout: "90s"   # default 90s, capped at 600s
+      max-idle-conns-per-host: 2 # default 2, capped at 100 (<= 0 disables idle pooling)
+
 # API-key upstreams are separate from access.api-keys (client authentication).
 # Each provider contains named groups: one base-url, shared settings, and a keys list.
 # Add another group for another endpoint; base-url belongs to the group, not a key.
