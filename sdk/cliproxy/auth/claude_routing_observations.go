@@ -95,6 +95,7 @@ func claudeRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
 		if q.routingResetAt.After(resetAt) {
 			resetAt = q.routingResetAt
 		}
+		q = nativeRoutingQuotaAfterVerify(auth, q, model, root)
 		merged, _ = mergeClaudeRoutingObservation(merged, q, resetAt)
 	}
 	consider(auth.Quota, true)

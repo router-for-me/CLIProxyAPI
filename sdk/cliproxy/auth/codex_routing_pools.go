@@ -295,6 +295,11 @@ func codexRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
 		if !codexRoutingObservationHasPool(&candidate, model) || !scoped && prefix == "X-Codex-" {
 			return
 		}
+		q = nativeRoutingQuotaAfterVerify(auth, q, model, true)
+		candidate.Quota = q
+		if !codexRoutingObservationHasPool(&candidate, model) {
+			return
+		}
 		sources = append(sources, observation{q, prefix})
 		side = side || prefix != "X-Codex-"
 	}

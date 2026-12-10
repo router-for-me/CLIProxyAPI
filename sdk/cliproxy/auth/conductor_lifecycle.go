@@ -657,6 +657,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.Quota.routingPools = observation.routingPools
 			auth.Quota.routingScopes = observation.routingScopes
 			auth.Quota.routingResetAt = observation.routingResetAt
+			auth.Quota.routingVerifiedAt = observation.routingVerifiedAt
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -776,6 +777,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.Quota.routingPools = observation.routingPools
 			auth.Quota.routingScopes = observation.routingScopes
 			auth.Quota.routingResetAt = observation.routingResetAt
+			auth.Quota.routingVerifiedAt = observation.routingVerifiedAt
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil

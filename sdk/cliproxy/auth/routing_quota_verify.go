@@ -21,7 +21,7 @@ func routingQuotaVerifyStartedAt(ctx context.Context, fallback time.Time) time.T
 // A result dispatched before newer exhausted evidence cannot confirm recovery
 // from that evidence, just as it cannot release a newer recorded cooldown.
 func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.Time) bool {
-	snapshot := freshRoutingSnapshotWindows(auth.Quota.Routing, now, model)
+	snapshot := routingSnapshotForAuth(auth, now, model)
 	if !routingSnapshotExhausted(snapshot, now, model) {
 		return false
 	}
@@ -35,10 +35,7 @@ func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.T
 		}
 	}
 	for _, w := range routingBlockingWindows(snapshot, model) {
-		at := w.observedAt
-		if at.IsZero() {
-			at = snapshot.ObservedAt
-		}
+		at := routingWindowEvidenceAt(w, snapshot.ObservedAt)
 		if at.After(started) {
 			return true
 		}
@@ -50,10 +47,32 @@ func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.T
 // applicable windows rather than inventing a positive balance. Other pools keep
 // their original timestamps, and a fresh probe may establish exhaustion again.
 func supersedeVerifiedRoutingQuota(auth *Auth, model string, started, now time.Time) bool {
-	original := auth.Quota.Routing
-	snapshot := freshRoutingSnapshotWindows(original, now, model)
-	if !routingSnapshotExhausted(snapshot, now, model) || newerRoutingQuotaBlocksVerify(auth, model, started, now) {
+	if !routingSnapshotExhausted(routingSnapshotForAuth(auth, now, model), now, model) || newerRoutingQuotaBlocksVerify(auth, model, started, now) {
 		return false
+	}
+	nativeChanged := markNativeQuotaVerified(auth, model, started)
+	original := auth.Quota.Routing
+	if !routingSnapshotExhausted(freshRoutingSnapshotWindows(original, now, model), now, model) {
+		if nativeChanged && (original == nil || started.After(original.ObservedAt)) {
+			// Native verification also invalidates older in-flight normalized probes.
+			// Preserve independent normalized windows and their original ages.
+			next := original.Clone()
+			if next == nil {
+				next = &RoutingQuotaSnapshot{}
+			} else {
+				for i := range next.Windows {
+					if next.Windows[i].observedAt.IsZero() {
+						next.Windows[i].observedAt = original.ObservedAt
+					}
+				}
+				if next.Denied && next.deniedAt.IsZero() {
+					next.deniedAt = original.ObservedAt
+				}
+			}
+			next.ObservedAt = started
+			auth.Quota.Routing = next
+		}
+		return nativeChanged
 	}
 	next := original.Clone()
 	next.Windows = nil
@@ -83,7 +102,7 @@ func supersedeVerifiedRoutingQuota(auth *Auth, model string, started, now time.T
 		}
 	}
 	if !changed {
-		return false
+		return nativeChanged
 	}
 	// This watermark rejects probes begun before verification without suppressing
 	// observations begun after dispatch while the verification was in flight.

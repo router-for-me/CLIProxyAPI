@@ -356,6 +356,7 @@ func invalidateResetQuotaObservation(quota *QuotaState, now time.Time) {
 	quota.routingPools = nil
 	quota.routingScopes = nil
 	quota.routingResetAt = now
+	quota.routingVerifiedAt = nil
 	quota.ObservedAt = now
 	quota.Routing = &RoutingQuotaSnapshot{ObservedAt: now}
 }
@@ -393,7 +394,7 @@ func routingBlockingWindows(snapshot *RoutingQuotaSnapshot, models ...string) []
 		if w.RemainingFraction == nil {
 			unknown = true
 		}
-		if w.RemainingFraction != nil && *w.RemainingFraction == 0 {
+		if !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0 {
 			blocked = append(blocked, w)
 		}
 	}

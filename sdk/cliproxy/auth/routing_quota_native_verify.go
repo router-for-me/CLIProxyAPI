@@ -1,0 +1,126 @@
+package auth
+
+import (
+	"maps"
+	"strings"
+	"time"
+)
+
+func nativeQuotaVerifyKey(auth *Auth, q QuotaState, model string, root bool) (string, string, bool) {
+	switch strings.ToLower(auth.Provider) {
+	case "claude":
+		if !(sameCanonicalModelKey(q.observationModel, model) || root && q.observationModel == "") || !hasRoutingWindowObservation("claude", q) {
+			return "", "", false
+		}
+		return "claude\x00" + canonicalModelKey(q.observationModel), "", true
+	case "codex":
+		candidate := *auth
+		candidate.Quota = q
+		prefix := codexRoutingQuotaPrefix(&candidate, model)
+		if !codexRoutingObservationHasPool(&candidate, model) {
+			return "", "", false
+		}
+		scope := canonicalModelKey(q.observationModel)
+		pool := "main"
+		if prefix != "X-Codex-" {
+			scope = ""
+			pool = prefix
+			if strings.Contains(strings.ToLower(prefix), "bengalfox") || strings.Contains(strings.ToLower(model), "spark") {
+				pool = "spark"
+			}
+		} else if scope != "" && !sameCanonicalModelKey(scope, model) {
+			return "", "", false
+		}
+		return "codex\x00" + pool + "\x00" + scope, prefix, true
+	}
+	return "", "", false
+}
+
+// A scope watermark retires old native observations in every retained/raw copy
+// and in late completions, without deleting another pool's observation history.
+func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root bool) QuotaState {
+	key, prefix, ok := nativeQuotaVerifyKey(auth, q, model, root)
+	if !ok {
+		return q
+	}
+	at := auth.Quota.routingVerifiedAt[key]
+	if at.IsZero() {
+		return q
+	}
+	q.Signals = maps.Clone(q.Signals)
+	if strings.EqualFold(auth.Provider, "codex") {
+		for field := range q.Signals {
+			component := codexQuotaComponentPrefix(field)
+			if component != "" && codexQuotaPoolPrefix(field) == prefix && !codexQuotaComponentAt(q, component).After(at) {
+				delete(q.Signals, field)
+			}
+		}
+	} else {
+		for _, window := range claudeRoutingWindows {
+			component := "Anthropic-Ratelimit-Unified-" + window.name + "-"
+			if !claudeRoutingWindowAt(q, component).After(at) {
+				for field := range q.Signals {
+					if strings.HasPrefix(field, component) {
+						delete(q.Signals, field)
+					}
+				}
+			}
+		}
+	}
+	return q
+}
+
+func markNativeQuotaVerified(auth *Auth, model string, started time.Time) bool {
+	changed := false
+	record := func(q QuotaState, root bool) {
+		key, _, ok := nativeQuotaVerifyKey(auth, q, model, root)
+		if !ok || !started.After(auth.Quota.routingVerifiedAt[key]) {
+			return
+		}
+		if auth.Quota.routingVerifiedAt == nil {
+			auth.Quota.routingVerifiedAt = make(map[string]time.Time)
+		}
+		auth.Quota.routingVerifiedAt[key] = started
+		changed = true
+	}
+	record(auth.Quota, true)
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			record(state.Quota, false)
+		}
+	}
+	for _, q := range auth.Quota.routingPools {
+		record(q, true)
+	}
+	for _, q := range auth.Quota.routingScopes {
+		record(q, q.observationModel == "")
+	}
+	trimNativeQuotaVerifications(auth.Quota.routingVerifiedAt)
+	return changed
+}
+
+func trimNativeQuotaVerifications(entries map[string]time.Time) {
+	for len(entries) > 128 {
+		oldest := ""
+		for key, at := range entries {
+			if oldest == "" || at.Before(entries[oldest]) {
+				oldest = key
+			}
+		}
+		delete(entries, oldest)
+	}
+}
+
+func mergeNativeQuotaVerifications(dst, src QuotaState) QuotaState {
+	dst.routingVerifiedAt = maps.Clone(dst.routingVerifiedAt)
+	for key, at := range src.routingVerifiedAt {
+		if at.After(dst.routingVerifiedAt[key]) {
+			if dst.routingVerifiedAt == nil {
+				dst.routingVerifiedAt = make(map[string]time.Time)
+			}
+			dst.routingVerifiedAt[key] = at
+		}
+	}
+	trimNativeQuotaVerifications(dst.routingVerifiedAt)
+	return dst
+}

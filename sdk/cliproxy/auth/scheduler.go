@@ -2062,5 +2062,5 @@ func modelQuotaObservationsChanged(previous, current map[string]*ModelState) boo
 }
 
 func samePassiveQuotaObservation(a, b QuotaState) bool {
-	return sameRoutingScopes(a, b) && maps.EqualFunc(a.poolObservedAt, b.poolObservedAt, time.Time.Equal) && sameRoutingPools(a, b) && a.ObservedAt.Equal(b.ObservedAt) && a.observationModel == b.observationModel && a.observationRouteModel == b.observationRouteModel && maps.Equal(a.Signals, b.Signals)
+	return maps.EqualFunc(a.routingVerifiedAt, b.routingVerifiedAt, time.Time.Equal) && sameRoutingScopes(a, b) && maps.EqualFunc(a.poolObservedAt, b.poolObservedAt, time.Time.Equal) && sameRoutingPools(a, b) && a.ObservedAt.Equal(b.ObservedAt) && a.observationModel == b.observationModel && a.observationRouteModel == b.observationRouteModel && maps.Equal(a.Signals, b.Signals)
 }

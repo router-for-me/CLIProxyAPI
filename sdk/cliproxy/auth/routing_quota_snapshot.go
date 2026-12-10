@@ -28,6 +28,7 @@ type RoutingQuotaWindow struct {
 	RemainingFraction *float64  `json:"remaining_fraction,omitempty"`
 	Models            []string  `json:"models,omitempty"`
 	observedAt        time.Time
+	deniedAt          time.Time
 }
 
 // RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
@@ -311,8 +312,8 @@ func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *Routing
 	if normalized := freshRoutingSnapshotWindows(auth.Quota.Routing, now, model...); normalized != nil {
 		snapshot = normalized
 	}
-	if passive := freshRoutingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now, model...); freshRoutingSnapshot(passive, now) && (snapshot == nil || !passive.ObservedAt.Before(snapshot.ObservedAt)) {
-		snapshot = passive
+	if passive := freshRoutingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now, model...); freshRoutingSnapshot(passive, now) {
+		snapshot = reconcileRoutingSources(snapshot, passive, model...)
 	}
 	return snapshot
 }
@@ -346,7 +347,7 @@ func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []Routi
 	if hasRecurring {
 		filtered := windows[:0]
 		for _, w := range windows {
-			if recurringRoutingWindow(w) {
+			if recurringRoutingWindow(w) || !w.deniedAt.IsZero() {
 				filtered = append(filtered, w)
 			}
 		}

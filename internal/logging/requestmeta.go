@@ -31,9 +31,10 @@ type responseStatusHolder struct {
 }
 
 type responseHeadersHolder struct {
-	mu       sync.RWMutex
-	headers  http.Header
-	observed map[string]time.Time
+	mu           sync.RWMutex
+	headers      http.Header
+	observed     map[string]time.Time
+	quotaWindows map[string]QuotaWindowObservation
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -137,6 +138,8 @@ func SetResponseHeadersAt(ctx context.Context, headers http.Header, observedAt t
 	for key := range headers {
 		holder.observed[http.CanonicalHeaderKey(key)] = observedAt
 	}
+	holder.quotaWindows = nil
+	holder.recordQuotaWindows(headers, observedAt)
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
@@ -166,6 +169,7 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 		holder.headers[canonicalKey] = append([]string(nil), values...)
 		holder.observed[canonicalKey] = now
 	}
+	holder.recordQuotaWindows(headers, now)
 }
 
 func GetResponseStatus(ctx context.Context) int {

@@ -3074,6 +3074,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				route = canonicalModelKey(result.RouteModel)
 			}
 			if codex {
+				for _, frame := range internallogging.GetQuotaWindowObservations(ctx) {
+					receipts := make(map[string]time.Time, len(frame.Headers))
+					for key := range frame.Headers {
+						receipts[key] = frame.ObservedAt
+					}
+					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
+					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
+				}
 				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
 			} else if strings.EqualFold(result.Provider, "claude") {
 				auth.Quota.retainRoutingScope(result.Provider, responseHeaders, quotaObservedAt, scope, route)
