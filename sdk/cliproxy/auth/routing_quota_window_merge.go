@@ -22,11 +22,20 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	// Retain the boundary even when the previous window itself is replaced.
 	for _, pair := range [][2]RoutingQuotaWindow{{previous, incoming}, {incoming, previous}} {
 		old, next := pair[0], pair[1]
-		if !old.ResetAt.IsZero() && !old.ResetAt.After(next.observedAt) && next.ResetAt.After(old.ResetAt) && old.ResetAt.After(boundary) {
+		nextAt := routingWindowResetReceipt(next)
+		if next.observedAt.After(nextAt) {
+			nextAt = next.observedAt
+		}
+		if !old.ResetAt.IsZero() && !old.ResetAt.After(nextAt) && next.ResetAt.After(old.ResetAt) && old.ResetAt.After(boundary) {
 			boundary = old.ResetAt
 		}
 	}
 	choice := routingWindowChoice{windowStartedAt: boundary}
+	if !boundary.IsZero() && incoming.observedAt.Before(boundary) && previous.observedAt.Before(boundary) {
+		// Both usages belong to the old period; retain the newest reset metadata.
+		choice.replace = incomingBase.After(previousBase)
+		return choice
+	}
 	if !boundary.IsZero() && incoming.observedAt.Before(boundary) {
 		return choice
 	}
@@ -99,6 +108,10 @@ func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, 
 		winner, loser = incoming, previous
 	}
 	winner.windowStartedAt = choice.windowStartedAt
+	if winner.observedAt.Before(winner.windowStartedAt) {
+		winner.RemainingFraction, winner.healthyStatus = nil, false
+		winner.observedAt = routingWindowResetReceipt(winner)
+	}
 	if !choice.resetAt.IsZero() {
 		winner.ResetAt = choice.resetAt
 		winner.resetObservedAt = choice.resetObservedAt
