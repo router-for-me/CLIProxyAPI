@@ -244,7 +244,7 @@ func routingWindowResetProof(w RoutingQuotaWindow) time.Time {
 
 // A correction before the existing deadline keeps the same usage window alive.
 func routingResetCorrectionProof(usage, metadata RoutingQuotaWindow) time.Time {
-	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(routingWindowResetProof(metadata)) && !routingWindowResetProof(usage).Equal(usage.observedAt) {
+	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(routingWindowResetProof(metadata)) && routingWindowResetProof(usage).After(usage.observedAt) {
 		return routingWindowResetProof(usage)
 	}
 	return routingWindowResetProof(metadata)

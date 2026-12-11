@@ -50,9 +50,10 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 			// about the windows that caused this denial.
 			if observed.Equal(existing.observedAt) {
 				if !w.ResetAt.IsZero() && (existing.ResetAt.IsZero() || routingWindowResetReceipt(w).After(routingWindowResetReceipt(existing))) &&
-					routingEvidenceWithinWindow(existing.observedAt, existing.ResetAt, routingWindowResetReceipt(w)) {
+					routingEvidenceWithinWindow(existing.observedAt, existing.ResetAt, routingWindowResetProof(w)) {
 					existing.ResetAt = w.ResetAt
 					existing.resetObservedAt = w.resetObservedAt
+					existing.resetProofAt = w.resetProofAt
 				}
 				if existing.PeriodSeconds == 0 {
 					existing.PeriodSeconds = w.PeriodSeconds

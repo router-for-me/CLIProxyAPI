@@ -13,37 +13,46 @@ import (
 func TestRoutingQuotaLateResetCorrectionRestoresUsage(t *testing.T) {
 	for _, provider := range []string{"codex", "claude"} {
 		for _, ordered := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/ordered=%v", provider, ordered), func(t *testing.T) {
-				base := time.Now().Truncate(time.Second).Add(-time.Minute)
-				old := poolTestHeaders("X-Codex-", 100, base.Add(30*time.Second))
-				metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(time.Hour).Unix())}}
-				if provider == "claude" {
-					old = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(base.Add(30 * time.Second).Unix())}}
-					metadata = http.Header{"Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(base.Add(time.Hour).Unix())}}
+			for _, denied := range []bool{false, true} {
+				if provider == "claude" && denied {
+					continue
 				}
-				m := NewManager(nil, &EarliestResetSelector{}, nil)
-				a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
-				if err != nil {
-					t.Fatal(err)
-				}
-				record := func(h http.Header, at time.Time) {
-					ctx := internallogging.WithResponseHeadersHolder(context.Background())
-					internallogging.SetResponseHeadersAt(ctx, h, at)
-					m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
-				}
-				record(old, base)
-				if ordered {
-					record(metadata, base.Add(20*time.Second))
-					record(metadata, base.Add(40*time.Second))
-				} else {
-					record(metadata, base.Add(40*time.Second))
-					record(metadata, base.Add(20*time.Second))
-				}
-				current, _ := m.GetByID(a.ID)
-				if !routingQuotaExhausted(current, base.Add(40*time.Second), "model") {
-					t.Fatal("late correction could not recover displaced exhaustion")
-				}
-			})
+				t.Run(fmt.Sprintf("%s/ordered=%v/denied=%v", provider, ordered, denied), func(t *testing.T) {
+					base := time.Now().Truncate(time.Second).Add(-time.Minute)
+					old := poolTestHeaders("X-Codex-", 100, base.Add(30*time.Second))
+					if denied {
+						old = poolTestHeaders("X-Codex-", 20, base.Add(30*time.Second))
+						old.Set("X-Codex-Allowed", "false")
+					}
+					metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(time.Hour).Unix())}}
+					if provider == "claude" {
+						old = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(base.Add(30 * time.Second).Unix())}}
+						metadata = http.Header{"Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(base.Add(time.Hour).Unix())}}
+					}
+					m := NewManager(nil, &EarliestResetSelector{}, nil)
+					a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+					if err != nil {
+						t.Fatal(err)
+					}
+					record := func(h http.Header, at time.Time) {
+						ctx := internallogging.WithResponseHeadersHolder(context.Background())
+						internallogging.SetResponseHeadersAt(ctx, h, at)
+						m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+					}
+					record(old, base)
+					if ordered {
+						record(metadata, base.Add(20*time.Second))
+						record(metadata, base.Add(40*time.Second))
+					} else {
+						record(metadata, base.Add(40*time.Second))
+						record(metadata, base.Add(20*time.Second))
+					}
+					current, _ := m.GetByID(a.ID)
+					if !routingQuotaExhausted(current, base.Add(40*time.Second), "model") {
+						t.Fatal("late correction could not recover displaced exhaustion")
+					}
+				})
+			}
 		}
 	}
 }
