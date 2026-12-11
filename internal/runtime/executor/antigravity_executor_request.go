@@ -1890,6 +1890,13 @@ func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 	return misc.AntigravityRequestUserAgent("")
 }
 
+func antigravityCLIProfileActive(auth *cliproxyauth.Auth, cfg *config.Config) bool {
+	if configured := strings.ToLower(strings.TrimSpace(antigravityConfiguredUserAgent(auth))); configured != "" {
+		return strings.HasPrefix(configured, "antigravity/cli/")
+	}
+	return isAntigravityCLIClientProfile(cfg)
+}
+
 func isAntigravityCLIClientProfile(cfg *config.Config) bool {
 	return cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), "cli")
 }
