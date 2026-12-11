@@ -117,7 +117,7 @@ func TestRoutingQuotaDenialRecoveryKeepsUncertainOrExhaustedSiblings(t *testing.
 				t.Fatal(err)
 			}
 			now := time.Now()
-			denied := poolTestHeaders("X-Codex-", 100, now.Add(-time.Minute))
+			denied := poolTestHeaders("X-Codex-", 100, now.Add(time.Hour))
 			denied.Set("X-Codex-Allowed", "false")
 			for key, vals := range secondaryTestHeaders("X-Codex-", tc.secondary, now.Add(time.Hour)) {
 				denied[key] = vals

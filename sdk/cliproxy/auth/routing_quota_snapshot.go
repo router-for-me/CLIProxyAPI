@@ -19,6 +19,7 @@ type RoutingQuotaSnapshot struct {
 	ObservedAt     time.Time `json:"observed_at"`
 	Denied         bool      `json:"denied,omitempty"`
 	deniedAt       time.Time
+	denialBasis    *RoutingQuotaSnapshot
 	verifiedModels map[string]time.Time
 	Windows        []RoutingQuotaWindow `json:"windows,omitempty"`
 }
@@ -49,6 +50,7 @@ func (s *RoutingQuotaSnapshot) Clone() *RoutingQuotaSnapshot {
 		return nil
 	}
 	out := *s
+	out.denialBasis = s.denialBasis.Clone()
 	out.verifiedModels = maps.Clone(s.verifiedModels)
 	out.Windows = make([]RoutingQuotaWindow, len(s.Windows))
 	for i, w := range s.Windows {
@@ -194,28 +196,7 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 		if pool == "" {
 			return nil
 		}
-		snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
-		snapshot.deniedAt = codexQuotaComponentAt(auth.Quota, pool)
-		if auth.Quota.poolObservedAt[pool+"Denial-Recovered"].After(snapshot.deniedAt) {
-			snapshot.Denied = false
-		}
-		for _, name := range []string{"Primary", "Secondary"} {
-			prefix := pool + name + "-"
-			minutes, errMinutes := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
-			period := int64(0)
-			if errMinutes == nil && minutes > 0 && minutes <= 365*24*60 {
-				period = minutes * 60
-			}
-			used, knownUsed := codexRoutingUsedPercent(auth.Quota, prefix)
-			var remaining *float64
-			if knownUsed {
-				remaining = validRoutingFraction(1 - math.Min(used, 100)/100)
-			}
-			if period == 0 && remaining == nil {
-				continue
-			}
-			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0 && remaining != nil && *remaining == 0})
-		}
+		snapshot = codexRoutingSnapshot(auth, pool)
 	case "claude":
 		for _, window := range claudeRoutingWindows {
 			if observation, present, _ := claudeRoutingWindow(auth.Quota, window.name, window.seconds); present {
@@ -300,6 +281,9 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 		// Expiry must not turn a healthy surviving sibling into a blanket blocker.
 		basis := *s
 		basis.Windows = routingDenialBasisWindows(s, models...)
+		if s.denialBasis != nil && s.denialBasis.ObservedAt.Equal(at) {
+			basis.Windows = s.denialBasis.Windows
+		}
 		if blockers := routingBlockingWindows(&basis, models...); out.Denied && len(blockers) > 0 {
 			out.Denied = false
 			for _, w := range blockers {
@@ -308,15 +292,32 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 					observed = s.ObservedAt
 				}
 				if fresh(observed) && (w.ResetAt.IsZero() || w.ResetAt.After(now)) {
-					out.Denied = true
-					break
+					if s.denialBasis != nil {
+						// Carry native denial independently of current usage.
+						out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", ResetAt: w.ResetAt, observedAt: observed, deniedAt: at, Models: w.Models})
+						if at.After(out.ObservedAt) {
+							out.ObservedAt = at
+						}
+					} else {
+						out.Denied = true
+					}
 				}
+			}
+		}
+		if out.Denied && s.denialBasis != nil {
+			// A denial without a known original window keeps its own TTL even
+			// if a later independent exhausted window has a shorter deadline.
+			out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", observedAt: at, deniedAt: at})
+			out.Denied = false
+			if at.After(out.ObservedAt) {
+				out.ObservedAt = at
 			}
 		}
 		if out.Denied && at.After(out.ObservedAt) {
 			out.ObservedAt = at
 		}
 	}
+	out.denialBasis = nil
 	if len(out.Windows) == 0 && !out.Denied {
 		return nil
 	}
@@ -453,4 +454,32 @@ func routingEvidenceWithinWindow(at, reset, competing time.Time) bool {
 		competing = at
 	}
 	return reset.IsZero() || reset.After(competing)
+}
+
+func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
+	snapshot := &RoutingQuotaSnapshot{ObservedAt: auth.Quota.ObservedAt}
+	snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
+	snapshot.deniedAt = codexQuotaComponentAt(auth.Quota, pool)
+	snapshot.denialBasis = auth.Quota.codexDenialBasis
+	if auth.Quota.poolObservedAt[pool+"Denial-Recovered"].After(snapshot.deniedAt) {
+		snapshot.Denied = false
+	}
+	for _, name := range []string{"Primary", "Secondary"} {
+		prefix := pool + name + "-"
+		minutes, errMinutes := strconv.ParseInt(quotaSignal(auth, prefix+"Window-Minutes"), 10, 64)
+		period := int64(0)
+		if errMinutes == nil && minutes > 0 && minutes <= 365*24*60 {
+			period = minutes * 60
+		}
+		used, knownUsed := codexRoutingUsedPercent(auth.Quota, prefix)
+		var remaining *float64
+		if knownUsed {
+			remaining = validRoutingFraction(1 - math.Min(used, 100)/100)
+		}
+		if period == 0 && remaining == nil {
+			continue
+		}
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0 && remaining != nil && *remaining == 0})
+	}
+	return snapshot
 }

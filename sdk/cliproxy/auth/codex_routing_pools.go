@@ -98,7 +98,7 @@ func sameRoutingPools(a, b QuotaState) bool {
 	}
 	for key, pool := range a.routingPools {
 		other, ok := b.routingPools[key]
-		if !ok || !pool.ObservedAt.Equal(other.ObservedAt) || !maps.Equal(pool.Signals, other.Signals) || !maps.EqualFunc(pool.poolObservedAt, other.poolObservedAt, time.Time.Equal) {
+		if !ok || !pool.ObservedAt.Equal(other.ObservedAt) || !maps.Equal(pool.Signals, other.Signals) || !maps.EqualFunc(pool.poolObservedAt, other.poolObservedAt, time.Time.Equal) || !sameCodexDenialBasis(pool.codexDenialBasis, other.codexDenialBasis) {
 			return false
 		}
 	}
@@ -233,6 +233,7 @@ func codexWindowUsageMetadata(newer, older QuotaState, component string) (QuotaS
 }
 
 func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.Time) (QuotaState, bool) {
+	previous := dst
 	dst = dst.Clone()
 	changed := false
 	for _, component := range []string{prefix + "Primary-", prefix + "Secondary-", prefix} {
@@ -365,6 +366,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		changed = true
 	}
 	changed = dst.retireCodexDenial(prefix) || changed
+	changed = dst.retainCodexDenialBasis(prefix, resetAt, previous, src) || changed
 	return dst, changed
 }
 
@@ -412,7 +414,7 @@ func codexRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
 		if prefix == "" {
 			prefix = source.prefix
 		}
-		mapped := QuotaState{ObservedAt: source.quota.ObservedAt, Signals: make(map[string]string), poolObservedAt: make(map[string]time.Time), observationModel: model}
+		mapped := QuotaState{codexDenialBasis: source.quota.codexDenialBasis, ObservedAt: source.quota.ObservedAt, Signals: make(map[string]string), poolObservedAt: make(map[string]time.Time), observationModel: model}
 		for key, value := range source.quota.Signals {
 			if strings.HasPrefix(key, source.prefix) {
 				mapped.Signals[prefix+strings.TrimPrefix(key, source.prefix)] = value

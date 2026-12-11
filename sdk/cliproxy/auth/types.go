@@ -389,6 +389,8 @@ type QuotaState struct {
 	routingVerifiedAt map[string]time.Time
 	// poolObservedAt timestamps each window/status component of the raw response.
 	poolObservedAt map[string]time.Time
+	// codexDenialBasis preserves the original windows of a retained denial.
+	codexDenialBasis *RoutingQuotaSnapshot
 	// cooldownSignals retains rejected quota headers captured when the active
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
@@ -411,6 +413,7 @@ func (q QuotaState) Clone() QuotaState {
 		copyQuota.routingScopes[key] = scope.Clone()
 	}
 	copyQuota.Routing = q.Routing.Clone()
+	copyQuota.codexDenialBasis = q.codexDenialBasis.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
 	copyQuota.poolObservedAt = maps.Clone(q.poolObservedAt)
 	copyQuota.routingVerifiedAt = maps.Clone(q.routingVerifiedAt)
