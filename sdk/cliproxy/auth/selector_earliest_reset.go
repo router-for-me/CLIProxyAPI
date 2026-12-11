@@ -13,7 +13,9 @@ import (
 // EarliestResetSelector spends the earliest known quota reset first, preferring
 // weekly windows when available, across native and plugin quota providers.
 // Explicit priority tiers, transport preferences and session affinity still apply.
-// Equal or unknown reset times use round-robin rather than starving a credential.
+// Equal known resets use round-robin; when no reset is known, all eligible
+// credentials rotate. A known reset takes precedence over an unknown reset.
+// Passive-only providers learn deadlines from traffic, without forced discovery.
 type EarliestResetSelector struct {
 	roundRobin RoundRobinSelector
 }
