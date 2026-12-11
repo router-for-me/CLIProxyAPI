@@ -22,13 +22,7 @@ func (capture homeResultCapture) HandleUsage(_ context.Context, record coreusage
 func TestHomeStateOnlyFailurePublishesCredentialClassification(t *testing.T) {
 	auth := &Auth{ID: t.Name(), Index: "late-result", Provider: "antigravity", Metadata: map[string]any{"access_token": "test-token"}}
 	resultErr := &Error{Code: "tos_violation", HTTPStatus: http.StatusForbidden, Message: "account suspended"}
-	enabled, stats := redisqueue.Enabled(), redisqueue.UsageStatisticsEnabled()
-	redisqueue.SetEnabled(true)
-	redisqueue.SetUsageStatisticsEnabled(false)
-	t.Cleanup(func() {
-		redisqueue.SetEnabled(enabled)
-		redisqueue.SetUsageStatisticsEnabled(stats)
-	})
+	enableHomeFeedbackQueue(t)
 	subscriber, unsubscribe := redisqueue.SubscribeUsage()
 	defer unsubscribe()
 	<-subscriber // initial support_refresh handshake
@@ -60,20 +54,43 @@ func TestHomeStateOnlyFailurePublishesCredentialClassification(t *testing.T) {
 		t.Fatal("late feedback went to a usage subscriber")
 	default:
 	}
-	items := redisqueue.PopOldest(2)
-	if len(items) != 1 {
-		t.Fatalf("queued %d feedback records", len(items))
-	}
-	var record struct {
-		Fail coreusage.Failure `json:"fail"`
-	}
-	if err := json.Unmarshal(items[0], &record); err != nil {
-		t.Fatal(err)
-	}
+	record := readHomeFeedback(t)
 	fail := record.Fail
 	if fail.StatusCode != http.StatusForbidden || fail.Body != resultErr.Message || fail.Code != resultErr.Code || !fail.CredentialScope || !fail.StateOnly {
 		t.Fatalf("incorrect state-only credential report: %+v", fail)
 	}
+}
+
+func enableHomeFeedbackQueue(t *testing.T) {
+	t.Helper()
+	enabled, stats := redisqueue.Enabled(), redisqueue.UsageStatisticsEnabled()
+	redisqueue.SetEnabled(true)
+	redisqueue.SetUsageStatisticsEnabled(false)
+	t.Cleanup(func() {
+		redisqueue.SetEnabled(enabled)
+		redisqueue.SetUsageStatisticsEnabled(stats)
+	})
+}
+
+type queuedHomeFeedback struct {
+	AuthID       string            `json:"auth_id"`
+	ExecutorType string            `json:"executor_type"`
+	Generate     *bool             `json:"generate"`
+	Failed       bool              `json:"failed"`
+	Fail         coreusage.Failure `json:"fail"`
+}
+
+func readHomeFeedback(t *testing.T) queuedHomeFeedback {
+	t.Helper()
+	items := redisqueue.PopOldest(2)
+	if len(items) != 1 {
+		t.Fatalf("queued %d feedback records, want one", len(items))
+	}
+	var record queuedHomeFeedback
+	if err := json.Unmarshal(items[0], &record); err != nil {
+		t.Fatal(err)
+	}
+	return record
 }
 
 type classifiedPreparationTestError struct {
