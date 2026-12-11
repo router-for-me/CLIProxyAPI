@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	claudeinteractions "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/interactions"
 	openairesponses "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/interactions/responses"
 )
@@ -1307,4 +1308,272 @@ func TestConvertInteractionsResponseToClaudeStream_MultiLineDataSSE(t *testing.T
 	if got := ojson.GetBytesNoCopy(delta, "delta.text").String(); got != "hello multi-line" {
 		t.Fatalf("delta.text = %q, want hello multi-line; events=%s", got, string(bytes.Join(out, []byte("\n"))))
 	}
+}
+
+func TestInteractionsClaudeGeminiThoughtSignatureRoundTrip(t *testing.T) {
+	sig := signaturetest.GeminiTinkEnvelope(31)
+
+	t.Run("non_stream_thought_summary_and_function_call_signature", func(t *testing.T) {
+		rawSummary := []byte(`{"id":"int_1","model":"gemini-4-neon","steps":[{"type":"thought","signature":"` + sig + `","summary":[{"type":"text","text":"checking files"}]},{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}]}`)
+		outSummary := ConvertInteractionsResponseToClaudeNonStream(context.Background(), "gemini-4-neon", nil, nil, rawSummary, nil)
+		if got := ojson.GetBytesNoCopy(outSummary, "content.0.type").String(); got != "thinking" {
+			t.Fatalf("content.0.type = %q, want thinking. Output: %s", got, string(outSummary))
+		}
+		if got := ojson.GetBytesNoCopy(outSummary, "content.0.thinking").String(); got != "checking files" {
+			t.Fatalf("content.0.thinking = %q, want checking files. Output: %s", got, string(outSummary))
+		}
+		if got := ojson.GetBytesNoCopy(outSummary, "content.0.signature").String(); got != sig {
+			t.Fatalf("content.0.signature mismatch. Output: %s", string(outSummary))
+		}
+
+		rawFuncSig := []byte(`{"id":"int_2","model":"gemini-4-neon","steps":[{"type":"function_call","id":"call_1","signature":"` + sig + `","name":"list_dir","arguments":{"path":"/tmp"}}]}`)
+		outFuncSig := ConvertInteractionsResponseToClaudeNonStream(context.Background(), "gemini-4-neon", nil, nil, rawFuncSig, nil)
+		if got := ojson.GetBytesNoCopy(outFuncSig, "content.0.type").String(); got != "thinking" {
+			t.Fatalf("expected thinking block lifted before tool_use, got %q. Output: %s", got, string(outFuncSig))
+		}
+		if got := ojson.GetBytesNoCopy(outFuncSig, "content.0.signature").String(); got != sig {
+			t.Fatalf("lifted thinking signature mismatch. Output: %s", string(outFuncSig))
+		}
+		if got := ojson.GetBytesNoCopy(outFuncSig, "content.1.type").String(); got != "tool_use" {
+			t.Fatalf("content.1.type = %q, want tool_use. Output: %s", got, string(outFuncSig))
+		}
+		if ojson.GetBytesNoCopy(outFuncSig, "content.1.signature").Exists() {
+			t.Fatalf("tool_use must not carry non-standard Gemini signature once lifted. Output: %s", string(outFuncSig))
+		}
+	})
+
+	t.Run("stream_step_stop_step_start_and_completed_signatures", func(t *testing.T) {
+		// Case A: step.stop delivers thought signature before function_call.
+		var paramA any
+		var outA [][]byte
+		for _, ev := range []string{
+			`data: {"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-4-neon"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"plan"}}}`,
+			`data: {"event_type":"step.stop","index":0,"step":{"type":"thought","signature":"` + sig + `"}}`,
+			`data: {"event_type":"step.start","index":1,"step":{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}}`,
+			`data: {"event_type":"step.stop","index":1}`,
+			`data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"requires_action","steps":[{"type":"thought","signature":"` + sig + `"},{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}]}}`,
+		} {
+			outA = append(outA, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(ev), &paramA)...)
+		}
+		sigCountA := 0
+		for _, ev := range outA {
+			if bytes.Contains(ev, []byte(`"type":"signature_delta"`)) && bytes.Contains(ev, []byte(sig)) {
+				sigCountA++
+			}
+		}
+		if sigCountA != 1 {
+			t.Fatalf("Case A signature_delta count = %d, want 1. Events: %s", sigCountA, string(bytes.Join(outA, []byte("\n"))))
+		}
+
+		// Case B: step.start on thought delivers inline summary and signature.
+		var paramB any
+		var outB [][]byte
+		for _, ev := range []string{
+			`data: {"event_type":"step.start","index":0,"step":{"type":"thought","summary":[{"type":"text","text":"inline plan"}],"signature":"` + sig + `"}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+		} {
+			outB = append(outB, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(ev), &paramB)...)
+		}
+		if !bytes.Contains(bytes.Join(outB, nil), []byte("inline plan")) || !bytes.Contains(bytes.Join(outB, nil), []byte(sig)) {
+			t.Fatalf("Case B missing inline thought summary or signature. Events: %s", string(bytes.Join(outB, []byte("\n"))))
+		}
+
+		// Case C: signature appears only in interaction.completed.interaction.steps.
+		var paramC any
+		var outC [][]byte
+		for _, ev := range []string{
+			`data: {"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+			`data: {"event_type":"interaction.completed","interaction":{"id":"i3","status":"requires_action","steps":[{"type":"thought","signature":"` + sig + `"},{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}]}}`,
+		} {
+			outC = append(outC, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(ev), &paramC)...)
+		}
+		if !bytes.Contains(bytes.Join(outC, nil), []byte(`"type":"signature_delta"`)) || !bytes.Contains(bytes.Join(outC, nil), []byte(sig)) {
+			t.Fatalf("Case C missing fallback signature_delta from interaction.completed. Events: %s", string(bytes.Join(outC, []byte("\n"))))
+		}
+
+		// Case D: two distinct fallback signatures in interaction.completed use separate thinking blocks.
+		sig2 := signaturetest.GeminiTinkEnvelope(32)
+		var paramD any
+		outD := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"i4","status":"completed","steps":[{"type":"thought","signature":"`+sig+`"},{"type":"thought","signature":"`+sig2+`"}]}}`), &paramD)
+		blockStarts := 0
+		for _, ev := range outD {
+			if bytes.Contains(ev, []byte(`"type":"content_block_start"`)) && bytes.Contains(ev, []byte(`"type":"thinking"`)) {
+				blockStarts++
+			}
+		}
+		if blockStarts != 2 {
+			t.Fatalf("Case D thinking content_block_start count = %d, want 2. Events: %s", blockStarts, string(bytes.Join(outD, []byte("\n"))))
+		}
+	})
+
+	t.Run("request_replay_uses_summary_and_lifts_tool_signature", func(t *testing.T) {
+		// 1. thinking block with Gemini signature emits summary instead of content.
+		reqThinking := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"` + sig + `"},{"type":"tool_use","id":"call_1","name":"list_dir","input":{"path":"/tmp"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]}`)
+		out1, err1 := ConvertClaudeRequestToInteractions("gemini-4-neon", reqThinking, false)
+		if err1 != nil {
+			t.Fatalf("ConvertClaudeRequestToInteractions(thinking) error = %v", err1)
+		}
+		if got := ojson.GetBytesNoCopy(out1, "input.1.summary.0.text").String(); got != "plan" {
+			t.Fatalf("input.1.summary.0.text = %q, want plan. Output: %s", got, string(out1))
+		}
+		if ojson.GetBytesNoCopy(out1, "input.1.content").Exists() {
+			t.Fatalf("Gemini signed thought step must not emit content field. Output: %s", string(out1))
+		}
+
+		// 2. tool_use with Gemini signature lifts signature to preceding thought step.
+		reqToolSig := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"list_dir","input":{"path":"/tmp"},"signature":"` + sig + `"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]}`)
+		out2, err2 := ConvertClaudeRequestToInteractions("gemini-4-neon", reqToolSig, false)
+		if err2 != nil {
+			t.Fatalf("ConvertClaudeRequestToInteractions(tool_use sig) error = %v", err2)
+		}
+		if got := ojson.GetBytesNoCopy(out2, "input.1.type").String(); got != "thought" {
+			t.Fatalf("input.1.type = %q, want thought. Output: %s", got, string(out2))
+		}
+		if got := ojson.GetBytesNoCopy(out2, "input.1.signature").String(); got != sig {
+			t.Fatalf("input.1.signature mismatch. Output: %s", string(out2))
+		}
+		if got := ojson.GetBytesNoCopy(out2, "input.2.type").String(); got != "function_call" {
+			t.Fatalf("input.2.type = %q, want function_call. Output: %s", got, string(out2))
+		}
+		if ojson.GetBytesNoCopy(out2, "input.2.signature").Exists() {
+			t.Fatalf("function_call must not keep Gemini signature once lifted. Output: %s", string(out2))
+		}
+
+		// 3. trailing signature-only Gemini thinking after tool_use is placed before function_call.
+		reqTrailing := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"list_dir","input":{"path":"/tmp"}},{"type":"thinking","thinking":"","signature":"` + sig + `"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]}`)
+		out3, err3 := ConvertClaudeRequestToInteractions("gemini-4-neon", reqTrailing, false)
+		if err3 != nil {
+			t.Fatalf("ConvertClaudeRequestToInteractions(trailing) error = %v", err3)
+		}
+		if got := ojson.GetBytesNoCopy(out3, "input.1.type").String(); got != "thought" || ojson.GetBytesNoCopy(out3, "input.1.signature").String() != sig {
+			t.Fatalf("expected trailing signature-only thought placed before function_call. Output: %s", string(out3))
+		}
+		if got := ojson.GetBytesNoCopy(out3, "input.2.type").String(); got != "function_call" {
+			t.Fatalf("input.2.type = %q, want function_call. Output: %s", got, string(out3))
+		}
+
+		// 4. [tool_use(A), thinking("", sigB), tool_use(B)] must keep sigB before tool_use(B), never move it before A.
+		sigB := signaturetest.GeminiTinkEnvelope(33)
+		reqMid := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"call_A","name":"a","input":{}},{"type":"thinking","thinking":"","signature":"` + sigB + `"},{"type":"tool_use","id":"call_B","name":"b","input":{}}]}]}`)
+		outMid, errMid := ConvertClaudeRequestToInteractions("gemini-4-neon", reqMid, false)
+		if errMid != nil {
+			t.Fatalf("ConvertClaudeRequestToInteractions(mid) error = %v", errMid)
+		}
+		if ojson.GetBytesNoCopy(outMid, "input.1.id").String() != "call_A" ||
+			ojson.GetBytesNoCopy(outMid, "input.2.type").String() != "thought" ||
+			ojson.GetBytesNoCopy(outMid, "input.2.signature").String() != sigB ||
+			ojson.GetBytesNoCopy(outMid, "input.3.id").String() != "call_B" {
+			t.Fatalf("non-trailing thinking before call_B was misplaced. Output: %s", string(outMid))
+		}
+
+		// 5. [tool_use(A), tool_use(B), thinking("", sigA), thinking("", sigB)] pairs 1-to-1 in order.
+		reqPair := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"call_A","name":"a","input":{}},{"type":"tool_use","id":"call_B","name":"b","input":{}},{"type":"thinking","thinking":"","signature":"` + sig + `"},{"type":"thinking","thinking":"","signature":"` + sigB + `"}]}]}`)
+		outPair, errPair := ConvertClaudeRequestToInteractions("gemini-4-neon", reqPair, false)
+		if errPair != nil {
+			t.Fatalf("ConvertClaudeRequestToInteractions(pair) error = %v", errPair)
+		}
+		if ojson.GetBytesNoCopy(outPair, "input.1.signature").String() != sig ||
+			ojson.GetBytesNoCopy(outPair, "input.2.id").String() != "call_A" ||
+			ojson.GetBytesNoCopy(outPair, "input.3.signature").String() != sigB ||
+			ojson.GetBytesNoCopy(outPair, "input.4.id").String() != "call_B" {
+			t.Fatalf("trailing parallel signatures were not paired 1-to-1. Output: %s", string(outPair))
+		}
+
+		// 6. Mixed mid + trailing: [tool_use(A), thinking("", sigB), tool_use(B), thinking("", sigA)]
+		// must preserve sigB before B AND pair trailing sigA before A.
+		reqMixed := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"call_A","name":"a","input":{}},{"type":"thinking","thinking":"","signature":"` + sigB + `"},{"type":"tool_use","id":"call_B","name":"b","input":{}},{"type":"thinking","thinking":"","signature":"` + sig + `"}]}]}`)
+		outMixed, errMixed := ConvertClaudeRequestToInteractions("gemini-4-neon", reqMixed, false)
+		if errMixed != nil {
+			t.Fatalf("ConvertClaudeRequestToInteractions(mixed) error = %v", errMixed)
+		}
+		if ojson.GetBytesNoCopy(outMixed, "input.1.signature").String() != sig ||
+			ojson.GetBytesNoCopy(outMixed, "input.2.id").String() != "call_A" ||
+			ojson.GetBytesNoCopy(outMixed, "input.3.signature").String() != sigB ||
+			ojson.GetBytesNoCopy(outMixed, "input.4.id").String() != "call_B" {
+			t.Fatalf("mixed mid+trailing signatures misplaced. Output: %s", string(outMixed))
+		}
+	})
+
+	t.Run("stream_dedup_start_delta_and_snapshot_only_tool_and_multi_summary", func(t *testing.T) {
+		// 1. step.start signature repeated in step.delta on same step must not emit duplicate signature_delta.
+		var paramDup any
+		var outDup [][]byte
+		for _, ev := range []string{
+			`data: {"event_type":"step.start","index":0,"step":{"type":"thought","signature":"` + sig + `"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + sig + `"}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+		} {
+			outDup = append(outDup, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(ev), &paramDup)...)
+		}
+		sigDeltas := 0
+		for _, ev := range outDup {
+			if bytes.Contains(ev, []byte(`"type":"signature_delta"`)) {
+				sigDeltas++
+			}
+		}
+		if sigDeltas != 1 {
+			t.Fatalf("signature_delta count = %d, want 1 (must not duplicate step.start signature on delta). Events: %s", sigDeltas, string(bytes.Join(outDup, []byte("\n"))))
+		}
+
+		// 1b. function_call step.start signature repeated in step.delta must NOT close tool_use or split arguments_delta.
+		var paramToolDup any
+		var outToolDup [][]byte
+		for _, ev := range []string{
+			`data: {"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"list_dir","signature":"` + sig + `"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + sig + `"}}`,
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"path\":\"/tmp\"}"}}`,
+			`data: {"event_type":"step.stop","index":0}`,
+		} {
+			outToolDup = append(outToolDup, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(ev), &paramToolDup)...)
+		}
+		toolStartCount, toolSigCount := 0, 0
+		for _, ev := range outToolDup {
+			if bytes.Contains(ev, []byte(`"type":"content_block_start"`)) && bytes.Contains(ev, []byte(`"type":"tool_use"`)) {
+				toolStartCount++
+			}
+			if bytes.Contains(ev, []byte(`"type":"signature_delta"`)) {
+				toolSigCount++
+			}
+		}
+		if toolStartCount != 1 || toolSigCount != 1 {
+			t.Fatalf("function_call repeated signature broke blocks: toolStarts=%d sigDeltas=%d (want 1, 1). Events: %s", toolStartCount, toolSigCount, string(bytes.Join(outToolDup, []byte("\n"))))
+		}
+
+		// 2. interaction.completed snapshot-only thought + two ID-less function_calls emit distinct tool_use IDs and stop_reason=tool_use.
+		var paramSnap any
+		outSnap := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"i_snap","status":"requires_action","steps":[{"type":"thought","signature":"`+sig+`","summary":[{"type":"text","text":"plan"}]},{"type":"function_call","name":"list_dir","arguments":{"path":"/a"}},{"type":"function_call","name":"read_file","arguments":{"path":"/b"}}]}}`), &paramSnap)
+		joinedSnap := bytes.Join(outSnap, []byte("\n"))
+		if !bytes.Contains(joinedSnap, []byte(sig)) || !bytes.Contains(joinedSnap, []byte(`"stop_reason":"tool_use"`)) {
+			t.Fatalf("snapshot-only Claude stream missing signature or stop_reason=tool_use. Events: %s", string(joinedSnap))
+		}
+		var snapToolIDs []string
+		for _, ev := range outSnap {
+			idx := bytes.Index(ev, []byte("data: "))
+			if idx < 0 {
+				continue
+			}
+			data := bytes.TrimSpace(ev[idx+len("data: "):])
+			if ojson.GetBytesNoCopy(data, "type").String() == "content_block_start" && ojson.GetBytesNoCopy(data, "content_block.type").String() == "tool_use" {
+				snapToolIDs = append(snapToolIDs, ojson.GetBytesNoCopy(data, "content_block.id").String())
+			}
+		}
+		if len(snapToolIDs) != 2 || snapToolIDs[0] == "" || snapToolIDs[1] == "" || snapToolIDs[0] == snapToolIDs[1] {
+			t.Fatalf("snapshot-only ID-less tool_use IDs = %v, want 2 distinct non-empty IDs", snapToolIDs)
+		}
+
+		// 3. Non-stream thought with multiple summary entries emits ONE thinking block with one signature.
+		rawMulti := []byte(`{"id":"int_multi","model":"gemini-4-neon","steps":[{"type":"thought","signature":"` + sig + `","summary":[{"type":"text","text":"part 1"},{"type":"text","text":"part 2"}]},{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}]}`)
+		outMulti := ConvertInteractionsResponseToClaudeNonStream(context.Background(), "gemini-4-neon", nil, nil, rawMulti, nil)
+		if got := ojson.GetBytesNoCopy(outMulti, "content.#").Int(); got != 2 {
+			t.Fatalf("multi-summary content.# = %d, want 2 (1 thinking + 1 tool_use). Output: %s", got, string(outMulti))
+		}
+		if got := ojson.GetBytesNoCopy(outMulti, "content.0.thinking").String(); got != "part 1\npart 2" {
+			t.Fatalf("content.0.thinking = %q, want part 1\\npart 2. Output: %s", got, string(outMulti))
+		}
+		if got := ojson.GetBytesNoCopy(outMulti, "content.0.signature").String(); got != sig {
+			t.Fatalf("content.0.signature mismatch. Output: %s", string(outMulti))
+		}
+	})
 }
