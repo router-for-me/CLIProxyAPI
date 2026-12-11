@@ -56,7 +56,7 @@ func TestSessionCacheEpochGuardBlocksStaleBindButAllowsUnrelatedSession(t *testi
 	cache.InvalidateSessions([]string{"claude:sess-1"})
 
 	// Stale bind started at epochBefore for sess-1 must be ignored.
-	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(
+	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0,
 		"auth-a", "claude", "claude:sess-1", "claude::claude:sess-1::m1", false,
 		[]string{"claude::claude:sess-1::m1"}, nil, nil, epochBefore, []string{"claude:sess-1"},
 	); bound {
@@ -67,7 +67,7 @@ func TestSessionCacheEpochGuardBlocksStaleBindButAllowsUnrelatedSession(t *testi
 	}
 
 	// Stale preserve-binding (rebind-on: quota) path must also be ignored.
-	if bound := cache.setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(
+	if bound := cache.setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(0,
 		"auth-a", "claude", "claude:sess-1", "claude::claude:sess-1::m1", false,
 		[]string{"claude::claude:sess-1::m1"}, nil, nil, epochBefore, []string{"claude:sess-1"},
 	); bound {
@@ -75,7 +75,7 @@ func TestSessionCacheEpochGuardBlocksStaleBindButAllowsUnrelatedSession(t *testi
 	}
 
 	// Unrelated session sess-2 started at epochBefore still binds normally.
-	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(
+	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0,
 		"auth-a", "claude", "claude:sess-2", "claude::claude:sess-2::m1", false,
 		[]string{"claude::claude:sess-2::m1"}, nil, nil, epochBefore, []string{"claude:sess-2"},
 	); !bound {
@@ -84,7 +84,7 @@ func TestSessionCacheEpochGuardBlocksStaleBindButAllowsUnrelatedSession(t *testi
 
 	// Post-release selection for sess-1 with current epoch binds normally.
 	epochAfter := cache.InvalidationEpoch()
-	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(
+	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0,
 		"auth-b", "claude", "claude:sess-1", "claude::claude:sess-1::m1", false,
 		[]string{"claude::claude:sess-1::m1"}, nil, nil, epochAfter, []string{"claude:sess-1"},
 	); !bound {
@@ -95,7 +95,7 @@ func TestSessionCacheEpochGuardBlocksStaleBindButAllowsUnrelatedSession(t *testi
 	if removed := cache.InvalidateAuthCount("auth-b"); removed != 1 {
 		t.Fatalf("InvalidateAuthCount(auth-b) = %d, want 1", removed)
 	}
-	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(
+	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0,
 		"auth-b", "claude", "claude:sess-1", "claude::claude:sess-1::m1", false,
 		[]string{"claude::claude:sess-1::m1"}, nil, nil, epochAfter, []string{"claude:sess-1"},
 	); bound {
@@ -238,7 +238,7 @@ func TestSessionCacheEvictedReleaseRecordStillBlocksStaleBind(t *testing.T) {
 	// Evict sess-S from the capacity-1 release tracker.
 	cache.InvalidateSessions([]string{"claude:sess-T"})
 
-	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(
+	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0,
 		"auth-a", "claude", "claude:sess-S", "claude::claude:sess-S::m1", false,
 		[]string{"claude::claude:sess-S::m1"}, map[string]string{"claude::claude:sess-S::m1": "claude:sess-S"}, nil, epochBefore, []string{"claude:sess-S"},
 	); bound {
@@ -250,7 +250,7 @@ func TestSessionCacheEvictedReleaseRecordStillBlocksStaleBind(t *testing.T) {
 
 	// Post-release selection with current epoch binds cleanly.
 	epochAfter := cache.InvalidationEpoch()
-	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(
+	if bound := cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0,
 		"auth-b", "claude", "claude:sess-S", "claude::claude:sess-S::m1", false,
 		[]string{"claude::claude:sess-S::m1"}, map[string]string{"claude::claude:sess-S::m1": "claude:sess-S"}, nil, epochAfter, []string{"claude:sess-S"},
 	); !bound {

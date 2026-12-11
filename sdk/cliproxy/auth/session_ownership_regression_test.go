@@ -279,10 +279,10 @@ func TestReleaseVerifiedAliasDoesNotCrossCallerScope(t *testing.T) {
 	if _, _, found := s.cache.releasedSessionHistory([]string{provider}, []string{id}, "caller-b"); found {
 		t.Fatal("released history crossed caller scopes")
 	}
-	if s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch("account-a", provider, id, keyOtherModel, false, []string{keyOtherModel}, nil, nil, epoch, []string{id}, "caller-a") {
+	if s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0, "account-a", provider, id, keyOtherModel, false, []string{keyOtherModel}, nil, nil, epoch, []string{id}, "caller-a") {
 		t.Fatal("in-flight canonical bind resurrected the released alias group")
 	}
-	if !s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch("account-b", provider, id, keyOtherCaller, false, []string{keyOtherCaller}, nil, nil, epoch, []string{id}, "caller-b") {
+	if !s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch(0, "account-b", provider, id, keyOtherCaller, false, []string{keyOtherCaller}, nil, nil, epoch, []string{id}, "caller-b") {
 		t.Fatal("the release watermark blocked another caller's canonical bind")
 	}
 }

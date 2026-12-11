@@ -1428,6 +1428,7 @@ type SessionAffinitySelector struct {
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
 	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
+	cacheAwareTTL       bool
 }
 
 const (
@@ -1789,6 +1790,12 @@ type SessionAffinityConfig struct {
 	SubagentAffinity *bool
 	RebindOn         string
 	RebindOnModels   []string
+	// CacheAwareTTL replaces the fixed TTL for explicit session bindings with the
+	// estimated upstream prompt cache lifetime of each request (see
+	// estimatePromptCacheTTL), so a session is released for rebalancing once its
+	// cache has expired. TTL is ignored; the content-prefix (LCP) matcher, which
+	// cannot vary TTL per entry, retains bindings for the longest estimate.
+	CacheAwareTTL bool
 }
 
 // NewSessionAffinitySelector creates a new session-aware selector.
@@ -1807,6 +1814,9 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	if cfg.TTL <= 0 {
 		cfg.TTL = time.Hour
 	}
+	if cfg.CacheAwareTTL {
+		cfg.TTL = maxPromptCacheBindingTTL
+	}
 	subagentAffinity := true
 	if cfg.SubagentAffinity != nil {
 		subagentAffinity = *cfg.SubagentAffinity
@@ -1820,10 +1830,20 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 		subagentAffinity:  subagentAffinity,
 		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
 		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
+		cacheAwareTTL:     cfg.CacheAwareTTL,
 	}
 	cache.protectModel = selector.isPerModelRebindNever
 	selector.SetRebindOnModels(cfg.RebindOnModels)
 	return selector
+}
+
+// bindingTTL returns the TTL for an explicit session binding refreshed by this
+// request. Zero selects the cache's fixed TTL.
+func (s *SessionAffinitySelector) bindingTTL(provider string, opts cliproxyexecutor.Options) time.Duration {
+	if !s.cacheAwareTTL {
+		return 0
+	}
+	return estimatePromptCacheTTL(provider, opts.Headers, opts.OriginalRequest)
 }
 
 // Trees returns a backward-compatible in-memory session tree store.
@@ -2002,6 +2022,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if fallbackID != "" && fallbackID != primaryID {
 		fallbackKey = sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope)
 	}
+	ttl := s.bindingTTL(provider, opts)
 	startEpoch := s.cache.InvalidationEpoch()
 	bind := func(authID string, recordSelection bool, crossAccount bool, providerHint ...string) {
 		var aliasCandidates []sessionAliasCandidate
@@ -2061,10 +2082,10 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		guardedSessionIDs = append(guardedSessionIDs, aliasIDs...)
 		if !recordSelection {
-			s.cache.setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs, callerScope)
+			s.cache.setAliasesWithCrossAccountPreserveForeignOwnersIfEpoch(ttl, authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs, callerScope)
 			return
 		}
-		s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch(authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs, callerScope)
+		s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch(ttl, authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs, callerScope)
 	}
 
 	if isKeepalive {
@@ -2073,7 +2094,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
-	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
+	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, ttl, preferExactModel)
 	if cacheHit {
 		adopted := adoptCanonicalSessionID(matchedSessionID, matchedAliases)
 		if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
@@ -2082,7 +2103,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	if !cacheHit {
 		for idx, aliasKey := range aliasKeys {
-			if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasProvider, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, true, preferExactModel); okAlias {
+			if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasProvider, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, true, ttl, preferExactModel); okAlias {
 				cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = aliasAuthID, aliasProvider, aliasXA, true
 				adopted := adoptCanonicalSessionID(aliasSessionID, aliasBindingAliases)
 				if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
@@ -2413,10 +2434,10 @@ func isAntigravityBindingProvider(boundProvider string) bool {
 	}
 }
 
-func (s *SessionAffinitySelector) explicitAffinityBinding(sessionID, key, callerScope string, agProviders map[string]struct{}, refresh bool, preferExactModel bool) (string, []string, string, string, bool, bool) {
+func (s *SessionAffinitySelector) explicitAffinityBinding(sessionID, key, callerScope string, agProviders map[string]struct{}, refresh bool, refreshTTL time.Duration, preferExactModel bool) (string, []string, string, string, bool, bool) {
 	lookupExact := func() (string, []string, string, string, bool, bool) {
 		if refresh {
-			return s.cache.getAndRefreshWithBindingProvider(key)
+			return s.cache.getAndRefreshWithBindingProvider(key, refreshTTL)
 		}
 		return s.cache.peekWithBindingProvider(key)
 	}
@@ -2523,7 +2544,7 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 	agProviders, isAG := antigravityAffinityProvidersForOptions(provider, availabilityCandidates, opts)
 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	preferExactModel := s.hasPerModelRebindNever()
-	matchedSessionID, matchedAliases, cachedAuthID, _, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, false, preferExactModel)
+	matchedSessionID, matchedAliases, cachedAuthID, _, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, false, 0, preferExactModel)
 	if cacheHit {
 		adopted := adoptKeepaliveCanonical(matchedSessionID)
 		if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
@@ -2532,7 +2553,7 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 	}
 	if !cacheHit {
 		for idx, aliasKey := range aliasKeys {
-			if aliasSessionID, _, aliasAuthID, _, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, false, preferExactModel); okAlias {
+			if aliasSessionID, _, aliasAuthID, _, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, false, 0, preferExactModel); okAlias {
 				cachedAuthID, cachedCrossAccount, cacheHit = aliasAuthID, aliasXA, true
 				adopted := adoptKeepaliveCanonical(aliasSessionID)
 				if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
@@ -3630,9 +3651,10 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		fallbackKey = sessionAffinityCacheKey(ns, fallbackID, nsModel, callerScope)
 	}
 	if res.Success {
-		servedByBound := s.cache.Touch(cacheKey, res.AuthID)
+		ttl := s.bindingTTL(res.Provider, res.Options)
+		servedByBound := s.cache.TouchTTL(cacheKey, res.AuthID, ttl)
 		for idx, aliasKey := range aliasKeys {
-			touched := s.cache.Touch(aliasKey, res.AuthID)
+			touched := s.cache.TouchTTL(aliasKey, res.AuthID, ttl)
 			if touched && idx < len(aliasIDs) {
 				aliasID := aliasIDs[idx]
 				if cliproxysession.IsVerifiedAntigravityFNVAlias(primaryID, aliasID) ||
@@ -3641,7 +3663,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 				}
 			}
 		}
-		if fallbackKey != "" && s.cache.Touch(fallbackKey, res.AuthID) {
+		if fallbackKey != "" && s.cache.TouchTTL(fallbackKey, res.AuthID, ttl) {
 			servedByBound = true
 		}
 		// A failover that left the binding on its own credential is not an account switch of the session.
