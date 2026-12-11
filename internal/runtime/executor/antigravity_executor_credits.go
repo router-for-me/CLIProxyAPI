@@ -2052,7 +2052,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalance(ctx context.Contex
 }
 
 // newAntigravityAICodeCreditsProbeHTTPClient builds a dedicated isolated
-// proxy-aware HTTP/1.1 no-ALPN client for v1alpha:fetchQuotaStatus probes so
+// proxy-aware HTTP/1.1 client (ALPN as newAntigravityOAuthHTTPClient) for v1alpha:fetchQuotaStatus probes so
 // background credits checks never share connections with inference streams and
 // never follow HTTP redirects.
 func newAntigravityAICodeCreditsProbeHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (clientOut *http.Client, cleanup func()) {

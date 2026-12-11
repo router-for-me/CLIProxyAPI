@@ -2100,6 +2100,12 @@ func skipAntigravityAICodeProbeForTOS(auth *coreauth.Auth, cfg *config.Config) b
 }
 
 func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func(), error) {
+	return newAntigravityAICodeProbeTokenClientForUserAgent(proxyURL, "")
+}
+
+// newAntigravityAICodeProbeTokenClientForUserAgent builds the token client with the ALPN
+// protocols of the platform userAgent names (the configured default when empty).
+func newAntigravityAICodeProbeTokenClientForUserAgent(proxyURL, userAgent string) (*http.Client, func(), error) {
 	transport, mode, errProxy := proxyutil.BuildHTTPTransport(strings.TrimSpace(proxyURL))
 	if errProxy != nil {
 		return nil, func() {}, errProxy
@@ -2143,7 +2149,7 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 	} else {
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
-	transport.TLSClientConfig.NextProtos = nil
+	transport.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForUserAgent(userAgent)
 	client.Transport = transport
 	return client, transport.CloseIdleConnections, nil
 }
@@ -2178,7 +2184,11 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			return tokenFlightResult{token: cached, status: sdkauth.AntigravityProbeStatusSuccess}, nil
 		}
 
-		client, cleanup, errClient := newAntigravityAICodeProbeTokenClient(proxyURL)
+		ua := misc.AntigravityUserAgent()
+		if len(userAgents) > 0 && userAgents[0] != "" {
+			ua = userAgents[0]
+		}
+		client, cleanup, errClient := newAntigravityAICodeProbeTokenClientForUserAgent(proxyURL, ua)
 		if errClient != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("build aicode token client: %w", errClient)
 		}
@@ -2201,10 +2211,6 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("create aicode token request: %w", errReq)
 		}
 		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		ua := misc.AntigravityUserAgent()
-		if len(userAgents) > 0 && userAgents[0] != "" {
-			ua = userAgents[0]
-		}
 		httpReq.Header.Set("User-Agent", ua)
 
 		reqStart := antigravityNowFunc()
@@ -2336,7 +2342,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
 
 	probeReq := sdkauth.AICodeProbeRequest{
-		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth),
+		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth, userAgent),
 		BaseURL:      baseURL,
 		ProxyURL:     proxyURL,
 		AccessToken:  aicodeToken,
@@ -2529,14 +2535,16 @@ func effectiveAntigravityV1InternalBaseURLs(auth *coreauth.Auth) []string {
 	return filterNonAICodeProbeBaseURLs(antigravityModelBaseURLs(auth), aicodeTargetBaseURL)
 }
 
-func (s *Service) antigravitySharedProbeClient(ctx context.Context, cfg *config.Config, auth *coreauth.Auth) *http.Client {
+// antigravitySharedProbeClient lends a probe that sends userAgent the credential's pooled inference transport, when
+// that transport offers the ALPN of the platform userAgent names.
+func (s *Service) antigravitySharedProbeClient(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, userAgent string) *http.Client {
 	if cfg == nil || !cfg.Antigravity.ConnectionPool.ShareWithProbes {
 		return nil
 	}
 	if s != nil && s.coreManager != nil {
 		ctx = s.coreManager.WithAuthTransport(ctx, auth)
 	}
-	return executor.NewAntigravityProbeClient(ctx, cfg, auth)
+	return executor.NewAntigravityProbeClientForUserAgent(ctx, cfg, auth, userAgent)
 }
 
 func effectiveAntigravityV1InternalEndpoint(auth *coreauth.Auth) string {
@@ -2568,7 +2576,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			return
 		}
 		v1internalHints, v1internalStatus = sdkauth.FetchAntigravityAvailableModels(ctx, sdkauth.AntigravityModelProbeRequest{
-			HTTPClient: s.antigravitySharedProbeClient(ctx, cfg, auth),
+			HTTPClient: s.antigravitySharedProbeClient(ctx, cfg, auth, userAgent),
 			BaseURLs:   v1internalURLs, ProxyURL: proxyURL, AccessToken: accessToken, ProjectID: project, UserAgent: userAgent,
 		})
 	}

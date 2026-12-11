@@ -991,13 +991,29 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform}
 	}
 	return &AntigravityAuth{
-		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform,
+		httpClient: newAntigravityAuthHTTPClient(cfg, nil), platform: cfg.Antigravity.UserAgentPlatform,
 	}
 }
 
-// newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 no-ALPN client for
-// OAuth login and onboarding requests, matching native Antigravity Hub 2.35.2.
-func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
+// NewAntigravityPlatformAuth creates an Antigravity auth service whose own client offers the ALPN of the native
+// client on the platform its User-Agent names. The platform is resolved once, so the two keep naming the same one
+// for the service's life. The management OAuth endpoints keep NewAntigravityAuth and its no-ALPN client.
+func NewAntigravityPlatformAuth(cfg *config.Config, httpClient *http.Client) *AntigravityAuth {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	platform := misc.AntigravityEffectivePlatform(cfg.Antigravity.UserAgentPlatform)
+	if httpClient != nil {
+		return &AntigravityAuth{httpClient: httpClient, platform: platform}
+	}
+	return &AntigravityAuth{
+		httpClient: newAntigravityAuthHTTPClient(cfg, misc.AntigravityALPNProtocolsForPlatform(platform)), platform: platform,
+	}
+}
+
+// newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 client for OAuth login and onboarding requests that
+// offers alpn; nil, no ALPN, matches native Antigravity Hub 2.35.2.
+func newAntigravityAuthHTTPClient(cfg *config.Config, alpn []string) *http.Client {
 	client := util.SetProxy(&cfg.SDKConfig, &http.Client{})
 	if client == nil {
 		client = &http.Client{}
@@ -1031,7 +1047,7 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	} else {
 		owned.TLSClientConfig = &tls.Config{}
 	}
-	owned.TLSClientConfig.NextProtos = nil
+	owned.TLSClientConfig.NextProtos = alpn
 	owned.MaxIdleConnsPerHost = -1
 	client.Transport = owned
 	return client
@@ -1580,7 +1596,7 @@ func (o *AntigravityAuth) ClaimAICodeBankedQuotaResetWithAuthMode(ctx context.Co
 		client = o.httpClient
 	}
 	if client == nil {
-		client = newAntigravityAuthHTTPClient(&config.Config{})
+		client = newAntigravityAuthHTTPClient(&config.Config{}, misc.AntigravityALPNProtocolsForUserAgent(userAgent))
 		if tr, okTr := client.Transport.(*http.Transport); okTr && tr != nil {
 			defer tr.CloseIdleConnections()
 		}

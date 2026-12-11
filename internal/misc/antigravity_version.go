@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -249,13 +250,115 @@ func antigravityEffectiveVersion() string {
 // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
 func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") }
 
-func AntigravityUserAgentForPlatform(platform string) string {
-	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
-	platformLabel := antigravityHubPlatform
+// The configured antigravity user-agent-platform, used where a caller passes no platform, so every Antigravity
+// request names the same platform.
+var antigravityDefaultPlatform atomic.Value
+
+// SetAntigravityDefaultPlatform sets the platform used when a caller passes none (config user-agent-platform).
+func SetAntigravityDefaultPlatform(platform string) {
+	antigravityDefaultPlatform.Store(strings.TrimSpace(platform))
+}
+
+// antigravityDefaultHubPlatform is the platform the Hub User-Agent names when none is configured.
+const antigravityDefaultHubPlatform = "darwin/arm64"
+
+// AntigravityEffectivePlatform returns the Go OS/architecture pair a platform setting stands for: "host" is this
+// machine's, empty is the configured default (SetAntigravityDefaultPlatform), and with none configured it is the
+// macOS arm64 the Hub User-Agent names by default.
+func AntigravityEffectivePlatform(platform string) string {
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		platform, _ = antigravityDefaultPlatform.Load().(string)
+	}
 	if platform == "host" {
 		platform = runtime.GOOS + "/" + runtime.GOARCH
 	}
-	if osName, arch, ok := strings.Cut(platform, "/"); ok {
+	if platform == "" {
+		platform = antigravityDefaultHubPlatform
+	}
+	return platform
+}
+
+// AntigravityALPNProtocols returns the ALPN protocols the official Antigravity client offers on the process-wide
+// configured platform.
+func AntigravityALPNProtocols() []string { return AntigravityALPNProtocolsForPlatform("") }
+
+// AntigravityALPNProtocolsForPlatform returns the ALPN protocols the official Antigravity client offers on the given
+// platform (see AntigravityEffectivePlatform): http/1.1 for the Linux x64 client (2.39.0), none otherwise.
+func AntigravityALPNProtocolsForPlatform(platform string) []string {
+	if AntigravityEffectivePlatform(platform) == "linux/amd64" {
+		return []string{"http/1.1"}
+	}
+	return nil
+}
+
+// AntigravityALPNProtocolsForUserAgent returns the ALPN protocols for the platform a User-Agent names, so a
+// connection offers the ALPN of the client its requests say they come from. A User-Agent that names no platform
+// gets the configured default's.
+func AntigravityALPNProtocolsForUserAgent(userAgent string) []string {
+	platform, _ := AntigravityPlatformFromUserAgent(userAgent)
+	return AntigravityALPNProtocolsForPlatform(platform)
+}
+
+// AntigravityPlatformFromUserAgent returns the Go OS/architecture pair a User-Agent names, either in the Hub form
+// ("os_type=<os>; arch=<arch>") or as an "<os>/<arch>" word ("antigravity/2.36.0 linux/amd64"), in lower case.
+func AntigravityPlatformFromUserAgent(userAgent string) (string, bool) {
+	lower := strings.ToLower(userAgent)
+	field := func(s, key string) string {
+		_, value, ok := strings.Cut(s, key)
+		if !ok {
+			return ""
+		}
+		if end := strings.IndexAny(value, ";) "); end >= 0 {
+			value = value[:end]
+		}
+		return strings.TrimSpace(value)
+	}
+	if osName, arch := field(lower, "os_type="), field(lower, "arch="); osName != "" && arch != "" {
+		return osName + "/" + arch, true
+	}
+	for _, word := range strings.Fields(lower) {
+		osName, arch, ok := strings.Cut(word, "/")
+		if !ok || arch == "" {
+			continue
+		}
+		switch osName {
+		case "linux", "darwin", "windows":
+			return osName + "/" + arch, true
+		}
+	}
+	return "", false
+}
+
+// AntigravityStaticCustomUserAgent returns a credential's static header:User-Agent attribute, which replaces the
+// User-Agent on every request it is applied to (util.ApplyCustomHeadersFromAttrs). A value with "$" is filled from
+// the downstream request, which is not known when a connection is chosen, so it is not returned.
+func AntigravityStaticCustomUserAgent(attrs map[string]string) string {
+	for key, value := range attrs {
+		name, ok := strings.CutPrefix(key, "header:")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "User-Agent") {
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" && !strings.Contains(value, "$") {
+			return value
+		}
+	}
+	return ""
+}
+
+// antigravityManifestURLForPlatform points the macOS arm64 update feed at the Linux x64 one for a Linux x64 client,
+// so the version check reads the feed of the platform the User-Agent names.
+func antigravityManifestURLForPlatform(manifestURL, platform string) string {
+	if platform != "linux/amd64" {
+		return manifestURL
+	}
+	return strings.Replace(manifestURL, "/latest-arm64-mac.yml", "/latest-x64-linux.yml", 1)
+}
+
+func AntigravityUserAgentForPlatform(platform string) string {
+	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
+	platformLabel := antigravityHubPlatform
+	if osName, arch, ok := strings.Cut(AntigravityEffectivePlatform(platform), "/"); ok {
 		platformLabel = "os_type=" + osName + "; arch=" + arch
 	}
 	metadata := "aidev_client; " + platformLabel
@@ -384,6 +487,7 @@ func fetchAntigravityLatestVersion(ctx context.Context) (string, error) {
 func fetchAntigravityHubLatestManifestVersion(ctx context.Context, client *http.Client) (string, error) {
 	antigravityVersionMu.RLock()
 	manifestURL := antigravityHubLatestManifestURL
+	manifestURL = antigravityManifestURLForPlatform(manifestURL, AntigravityEffectivePlatform(""))
 	antigravityVersionMu.RUnlock()
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)

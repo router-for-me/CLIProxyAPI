@@ -544,3 +544,138 @@ func setAntigravityVersionProxyURLForTest(proxyURL string) func() {
 		antigravityVersionMu.Unlock()
 	}
 }
+
+func setAntigravityDefaultPlatformForTest(t *testing.T, platform string) {
+	t.Helper()
+	previous, _ := antigravityDefaultPlatform.Load().(string)
+	SetAntigravityDefaultPlatform(platform)
+	t.Cleanup(func() { SetAntigravityDefaultPlatform(previous) })
+}
+
+func TestAntigravityUserAgentUsesConfiguredPlatformWhenCallerPassesNone(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+
+	for _, ua := range []string{AntigravityUserAgent(), AntigravityUserAgentForPlatform("")} {
+		if !strings.Contains(ua, "os_type=linux; arch=amd64") {
+			t.Fatalf("user agent = %q, want the configured linux/amd64 platform", ua)
+		}
+	}
+	if ua := AntigravityUserAgentForPlatform("windows/amd64"); !strings.Contains(ua, "os_type=windows; arch=amd64") {
+		t.Fatalf("explicit platform user agent = %q, want windows/amd64", ua)
+	}
+}
+
+func TestAntigravityUserAgentDefaultsToHubPlatformWithoutConfiguration(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "")
+
+	if ua := AntigravityUserAgent(); !strings.Contains(ua, antigravityHubPlatform) {
+		t.Fatalf("user agent = %q, want %q", ua, antigravityHubPlatform)
+	}
+}
+
+func TestFetchAntigravityLatestVersionReadsLinuxFeedForLinuxPlatform(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest/latest-x64-linux.yml":
+			_, _ = w.Write([]byte("version: 2.39.0\npath: Antigravity-x64-linux.tar.gz\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	restore := overrideAntigravityVersionURLsForTest(t, server.URL+"/manifest/latest-arm64-mac.yml")
+	defer restore()
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+
+	version, errFetch := fetchAntigravityLatestVersion(context.Background())
+	if errFetch != nil {
+		t.Fatalf("fetchAntigravityLatestVersion() error = %v", errFetch)
+	}
+	if version != "2.39.0" {
+		t.Fatalf("fetchAntigravityLatestVersion() = %q, want %q", version, "2.39.0")
+	}
+}
+
+func TestAntigravityManifestURLForPlatform(t *testing.T) {
+	const mac = "https://example.test/manifest/latest-arm64-mac.yml"
+	cases := map[string]string{
+		"":              mac,
+		"darwin/arm64":  mac,
+		"windows/amd64": mac,
+		"linux/amd64":   "https://example.test/manifest/latest-x64-linux.yml",
+	}
+	for platform, want := range cases {
+		if got := antigravityManifestURLForPlatform(mac, platform); got != want {
+			t.Errorf("antigravityManifestURLForPlatform(%q) = %q, want %q", platform, got, want)
+		}
+	}
+}
+
+func TestAntigravityALPNProtocolsFollowConfiguredPlatform(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+	if got := AntigravityALPNProtocols(); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("AntigravityALPNProtocols() on linux/amd64 = %v, want [http/1.1]", got)
+	}
+	setAntigravityDefaultPlatformForTest(t, "darwin/arm64")
+	if got := AntigravityALPNProtocols(); got != nil {
+		t.Fatalf("AntigravityALPNProtocols() on darwin/arm64 = %v, want none", got)
+	}
+}
+
+func TestAntigravityALPNProtocolsForPlatformAndUserAgent(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "")
+
+	if got := AntigravityALPNProtocolsForPlatform("linux/amd64"); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ForPlatform(linux/amd64) = %v, want [http/1.1]", got)
+	}
+	if got := AntigravityALPNProtocolsForPlatform(""); got != nil {
+		t.Fatalf("ForPlatform(\"\") with no default = %v, want none", got)
+	}
+	linuxUA := "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)"
+	if got := AntigravityALPNProtocolsForUserAgent(linuxUA); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ForUserAgent(linux) = %v, want [http/1.1]", got)
+	}
+	if got := AntigravityALPNProtocolsForUserAgent("antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64)"); got != nil {
+		t.Fatalf("ForUserAgent(darwin) = %v, want none", got)
+	}
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+	if got := AntigravityALPNProtocolsForUserAgent("custom-client/1.0"); len(got) != 1 {
+		t.Fatalf("ForUserAgent(no platform) = %v, want the configured default", got)
+	}
+}
+
+func TestAntigravityPlatformFromUserAgentForms(t *testing.T) {
+	SetAntigravityDefaultPlatform("")
+	for ua, want := range map[string]string{
+		"antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)": "linux/amd64",
+		"Antigravity/Hub/2.39.0 (aidev_client; OS_TYPE=Linux;arch=amd64)":                 "linux/amd64",
+		"antigravity/2.36.0 linux/amd64":                                                  "linux/amd64",
+		"antigravity/1.23.2 windows/amd64":                                                "windows/amd64",
+		"antigravity/9.9.9 fresh/custom":                                                  "",
+		"Go-http-client/1.1":                                                              "",
+	} {
+		got, ok := AntigravityPlatformFromUserAgent(ua)
+		if got != want || ok != (want != "") {
+			t.Errorf("AntigravityPlatformFromUserAgent(%q) = %q, %v; want %q", ua, got, ok, want)
+		}
+	}
+	if got := AntigravityALPNProtocolsForUserAgent("antigravity/2.36.0 linux/amd64"); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ALPN for a Linux UA in the short form = %v, want [http/1.1]", got)
+	}
+}
+
+func TestAntigravityEffectivePlatform(t *testing.T) {
+	SetAntigravityDefaultPlatform("")
+	t.Cleanup(func() { SetAntigravityDefaultPlatform("") })
+	if got := AntigravityEffectivePlatform(""); got != "darwin/arm64" {
+		t.Fatalf("AntigravityEffectivePlatform(\"\") with nothing configured = %q, want darwin/arm64", got)
+	}
+	SetAntigravityDefaultPlatform("linux/amd64")
+	if got := AntigravityEffectivePlatform(""); got != "linux/amd64" {
+		t.Fatalf("AntigravityEffectivePlatform(\"\") = %q, want the configured linux/amd64", got)
+	}
+	if got := AntigravityEffectivePlatform("windows/amd64"); got != "windows/amd64" {
+		t.Fatalf("AntigravityEffectivePlatform(windows/amd64) = %q, want it unchanged", got)
+	}
+}
