@@ -1,0 +1,106 @@
+package auth
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+)
+
+func TestRoutingQuotaLateMetadataOrdering(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, contract := range []bool{false, true} {
+			for _, order := range [][3]int{{1, 2, 3}, {1, 3, 2}, {2, 1, 3}, {2, 3, 1}, {3, 1, 2}, {3, 2, 1}} {
+				t.Run(fmt.Sprintf("%s/contract=%v/order=%v", provider, contract, order), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						base := time.Now().Truncate(time.Second).Add(-time.Minute)
+						prefix := "X-Codex-Primary-"
+						usedKey := prefix + "Used-Percent"
+						resetKey := prefix + "Reset-At"
+						healthy, exhausted := "20", "100"
+						if provider == "claude" {
+							prefix = "Anthropic-Ratelimit-Unified-5h-"
+							usedKey = prefix + "Utilization"
+							resetKey = prefix + "Reset"
+							healthy, exhausted = "0.2", "1"
+						}
+						old := http.Header{usedKey: {healthy}, resetKey: {fmt.Sprint(base.Add(30 * time.Second).Unix())}}
+						full := http.Header{usedKey: {exhausted}, resetKey: {fmt.Sprint(base.Add(60 * time.Second).Unix())}}
+						confirmation := http.Header{resetKey: {fmt.Sprint(base.Add(30 * time.Second).Unix())}}
+						extension := http.Header{resetKey: {fmt.Sprint(base.Add(120 * time.Second).Unix())}}
+						type frame struct {
+							h  http.Header
+							at time.Time
+						}
+						frames := []frame{{old, base}, {confirmation, base.Add(10 * time.Second)}, {full, base.Add(20 * time.Second)}, {extension, base.Add(40 * time.Second)}}
+						if contract {
+							frames = []frame{{old, base}, {http.Header{resetKey: {fmt.Sprint(base.Add(60 * time.Second).Unix())}}, base.Add(10 * time.Second)}, {confirmation, base.Add(20 * time.Second)}, {http.Header{usedKey: {exhausted}}, base.Add(40 * time.Second)}}
+						}
+						frames = []frame{frames[0], frames[order[0]], frames[order[1]], frames[order[2]]}
+						m := NewManager(nil, &EarliestResetSelector{}, nil)
+						a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, f := range frames {
+							ctx := internallogging.WithResponseHeadersHolder(context.Background())
+							internallogging.SetResponseHeadersAt(ctx, f.h, f.at)
+							m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+						}
+						current, _ := m.GetByID(a.ID)
+						if !routingQuotaExhausted(current, base.Add(60*time.Second), "model") {
+							t.Fatal("late metadata released fresh exhaustion")
+						}
+						if got := routingQuotaExhausted(current, base.Add(120*time.Second), "model"); got != contract {
+							t.Fatalf("exhaustion at corrected deadline=%v, want %v", got, contract)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestRoutingQuotaVerificationRetainsNewerMetadata(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := time.Now().Truncate(time.Second).Add(-time.Minute)
+				reset := base.Add(time.Hour)
+				old := poolTestHeaders("X-Codex-", 20, reset)
+				metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(reset.Unix())}}
+				sibling := secondaryTestHeaders("X-Codex-", 20, base.Add(2*time.Hour))
+				sibling.Set("X-Codex-Secondary-Window-Minutes", "300")
+				if provider == "claude" {
+					old = http.Header{"Anthropic-Ratelimit-Unified-7d-Utilization": {"0.2"}, "Anthropic-Ratelimit-Unified-7d-Reset": {fmt.Sprint(reset.Unix())}}
+					metadata = http.Header{"Anthropic-Ratelimit-Unified-7d-Reset": {fmt.Sprint(reset.Unix())}}
+					sibling = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.2"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(base.Add(2 * time.Hour).Unix())}}
+				}
+				m := NewManager(nil, &EarliestResetSelector{}, nil)
+				a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+				if err != nil {
+					t.Fatal(err)
+				}
+				record := func(h http.Header, at time.Time) {
+					ctx := internallogging.WithResponseHeadersHolder(context.Background())
+					internallogging.SetResponseHeadersAt(ctx, h, at)
+					m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+				}
+				record(old, base)
+				m.mu.Lock()
+				markNativeQuotaVerified(m.auths[a.ID], "model", base.Add(5*time.Second))
+				m.mu.Unlock()
+				record(metadata, base.Add(10*time.Second))
+				record(sibling, base.Add(20*time.Second))
+				current, _ := m.GetByID(a.ID)
+				if got := routingResetForAuth(current, base.Add(20*time.Second), "model"); !got.at.Equal(reset) {
+					t.Fatalf("reset=%v want=%v", got.at, reset)
+				}
+			})
+		})
+	}
+}

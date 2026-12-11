@@ -68,9 +68,8 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	if strings.EqualFold(auth.Provider, "codex") {
 		for field := range q.Signals {
 			component := codexQuotaComponentPrefix(field)
-			if component != "" && codexQuotaPoolPrefix(field) == prefix && !routingQuotaWindowAt(q, component).After(at) {
+			if component != "" && codexQuotaPoolPrefix(field) == prefix && !routingQuotaFieldReceipt(q, component, field).After(at) {
 				delete(q.Signals, field)
-				delete(q.poolObservedAt, component+"Exhaustion-Receipt")
 			}
 		}
 	} else if strings.EqualFold(auth.Provider, "devin") {
@@ -84,17 +83,33 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	} else {
 		for _, window := range claudeRoutingWindows {
 			component := "Anthropic-Ratelimit-Unified-" + window.name + "-"
-			if !routingQuotaWindowAt(q, component).After(at) {
-				delete(q.poolObservedAt, component+"Exhaustion-Receipt")
-				for field := range q.Signals {
-					if strings.HasPrefix(field, component) {
-						delete(q.Signals, field)
-					}
+			for field := range q.Signals {
+				if strings.HasPrefix(field, component) && !routingQuotaFieldReceipt(q, component, field).After(at) {
+					delete(q.Signals, field)
 				}
 			}
 		}
 	}
+	for field := range q.poolObservedAt {
+		if strings.HasSuffix(field, "Exhaustion-Receipt") && (prefix == "" || codexQuotaPoolPrefix(field) == prefix) && !q.poolObservedAt[field].After(at) {
+			delete(q.poolObservedAt, field)
+		}
+	}
 	return q
+}
+
+// Verification retires each kind of evidence at its own receipt. A newer
+// reset or duration does not certify old usage and survives its retirement.
+func routingQuotaFieldReceipt(q QuotaState, component, field string) time.Time {
+	suffix := strings.TrimPrefix(field, component)
+	switch suffix {
+	case "Reset", "Reset-At", "Reset-After-Seconds":
+		return routingQuotaMetadataReceipt(q, component, "Reset")
+	case "Window-Minutes":
+		return routingQuotaMetadataReceipt(q, component, "Duration")
+	default:
+		return routingQuotaWindowAt(q, component)
+	}
 }
 
 func markNativeQuotaVerified(auth *Auth, model string, started time.Time) bool {

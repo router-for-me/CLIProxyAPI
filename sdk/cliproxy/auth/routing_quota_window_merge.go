@@ -4,6 +4,7 @@ import "time"
 
 type routingWindowChoice struct {
 	replace            bool
+	clearReset         bool
 	exhaustionAt       time.Time
 	resetAt            time.Time
 	resetObservedAt    time.Time
@@ -48,9 +49,18 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	if choice.exhaustionAt.After(usageAt) {
 		usageAt = choice.exhaustionAt
 	}
-	if metadata.ResetAt.After(usageAt) && routingEvidenceWithinAge(metadataBase, usageAt) && (winner.ResetAt.IsZero() || metadataBase.After(winnerBase)) {
+	if metadata.ResetAt.After(usageAt) && !metadataBase.Before(boundaryReceipt) && routingEvidenceWithinAge(metadataBase, usageAt) && (winner.ResetAt.IsZero() || metadataBase.After(winnerBase)) {
 		choice.resetAt, choice.resetObservedAt = metadata.ResetAt, metadataBase
 		choice.resetProofAt = routingResetCorrectionProof(winner, metadata)
+	}
+	// A newer contraction can invalidate an inherited deadline even when its
+	// replacement belongs to a period preceding the selected usage.
+	if !metadata.ResetAt.IsZero() && !metadata.ResetAt.After(usageAt) && metadataBase.After(boundaryReceipt) && (winner.ResetAt.IsZero() || metadataBase.After(winnerBase) && metadata.ResetAt.Before(winner.ResetAt)) {
+		boundary, boundaryReceipt = metadata.ResetAt, metadataBase
+	}
+	if !winner.ResetAt.IsZero() && winnerBase.Before(boundaryReceipt) && !usageAt.Before(boundary) && choice.resetAt.IsZero() {
+		choice.clearReset = true
+		choice.resetObservedAt = boundaryReceipt
 	}
 	// Late confirmations can add an earlier correction proof without moving
 	// the latest metadata receipt backwards or replacing the usage.
@@ -75,7 +85,7 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 func routingWindowCorrectsBoundary(w RoutingQuotaWindow, boundary, boundaryReceipt time.Time) bool {
 	// An explicit corrected deadline is stronger than an inferred period start.
 	return !boundary.IsZero() && w.observedAt.Before(boundary) && w.ResetAt.After(boundary) &&
-		routingWindowResetProof(w).Before(boundary) && routingWindowResetProof(w).After(boundaryReceipt)
+		routingWindowResetProof(w).Before(boundary) && !routingWindowResetProof(w).Before(boundaryReceipt)
 }
 
 func routingWindowMetadataAt(w RoutingQuotaWindow) time.Time {
@@ -143,6 +153,11 @@ func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, 
 		winner.durationObservedAt = loser.durationObservedAt
 	}
 
+	if choice.clearReset {
+		winner.ResetAt = time.Time{}
+		winner.resetObservedAt = choice.resetObservedAt
+		winner.resetProofAt = time.Time{}
+	}
 	if !choice.resetAt.IsZero() {
 		winner.ResetAt = choice.resetAt
 		winner.resetObservedAt = choice.resetObservedAt
@@ -240,7 +255,7 @@ func routingWindowResetProof(w RoutingQuotaWindow) time.Time {
 
 // A correction before the existing deadline keeps the same usage window alive.
 func routingResetCorrectionProof(usage, metadata RoutingQuotaWindow) time.Time {
-	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(routingWindowResetProof(metadata)) && routingWindowResetProof(usage).After(usage.observedAt) {
+	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(routingWindowResetProof(metadata)) && !routingWindowResetProof(usage).Before(usage.observedAt) {
 		return routingWindowResetProof(usage)
 	}
 	return routingWindowResetProof(metadata)
@@ -276,5 +291,24 @@ func retainRoutingWindowBoundary(dst *QuotaState, src *QuotaState, component str
 	}
 	target.poolObservedAt[component+"Window-Boundary"] = choice.windowStartedAt
 	target.poolObservedAt[component+"Window-Boundary-Receipt"] = choice.boundaryObservedAt
+	return true
+}
+
+// Keep the contraction receipt after removing a superseded inherited deadline,
+// so older raw snapshots cannot restore it during later reconciliation.
+func clearRoutingWindowReset(dst *QuotaState, src *QuotaState, component string, choice routingWindowChoice) bool {
+	if !choice.clearReset {
+		return false
+	}
+	target := dst
+	if choice.replace {
+		*src = src.Clone()
+		target = src
+	}
+	for _, suffix := range []string{"Reset", "Reset-At", "Reset-After-Seconds"} {
+		delete(target.Signals, component+suffix)
+	}
+	target.recordRoutingMetadataReceipt(component, "Reset", choice.resetObservedAt)
+	target.recordRoutingMetadataReceipt(component, "Reset-Proof", time.Time{})
 	return true
 }

@@ -48,6 +48,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
 		choice := chooseRoutingWindow(incoming, previous, routingQuotaMetadataReceipt(src, prefix, "Reset"), routingQuotaMetadataReceipt(dst, prefix, "Reset"), exists)
 		changed = retainRoutingWindowBoundary(&dst, &src, prefix, choice) || changed
+		changed = clearRoutingWindowReset(&dst, &src, prefix, choice) || changed
 		if !choice.resetAt.IsZero() {
 			target := &dst
 			if choice.replace {

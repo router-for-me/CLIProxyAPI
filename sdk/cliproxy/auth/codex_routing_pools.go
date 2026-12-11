@@ -236,6 +236,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			_, exists := dst.poolObservedAt[component]
 			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), routingQuotaMetadataReceipt(src, component, "Reset"), routingQuotaMetadataReceipt(dst, component, "Reset"), exists)
 			changed = retainRoutingWindowBoundary(&dst, &src, component, choice) || changed
+			changed = clearRoutingWindowReset(&dst, &src, component, choice) || changed
 			if !choice.resetAt.IsZero() {
 				target := &dst
 				if choice.replace {

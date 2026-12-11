@@ -113,7 +113,7 @@ func foldQuotaResetFrame(frame, old, usage *QuotaWindowObservation, prefix strin
 	if old != nil {
 		frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
 		oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
-		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || old.ResetProofAt.After(usage.ObservedAt)) {
+		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || !old.ResetProofAt.Before(usage.ObservedAt)) {
 			frame.ResetProofAt = old.ResetProofAt
 			if frame.ResetProofAt.IsZero() {
 				frame.ResetProofAt = old.ObservedAt
