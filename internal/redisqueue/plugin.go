@@ -14,7 +14,7 @@ import (
 )
 
 func init() {
-	coreusage.RegisterPlugin(&usageQueuePlugin{})
+	coreusage.DefaultManager().SetQueueSink(&usageQueuePlugin{})
 }
 
 type usageQueuePlugin struct{}
@@ -28,7 +28,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		selectionID = coreusage.SelectionIDFromContext(ctx)
 	}
 	// Home scheduler completion feedback is needed even when local statistics are disabled.
-	if !Enabled() || (!UsageStatisticsEnabled() && (selectionID == "" || record.HomeSelection == nil)) {
+	if !Enabled() || (!record.Fail.StateOnly && !UsageStatisticsEnabled() && (selectionID == "" || record.HomeSelection == nil)) {
 		return
 	}
 
@@ -212,6 +212,10 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Measurements:          usageDetail.MeasurementSlice(),
 	})
 	if err != nil {
+		return
+	}
+	if record.Fail.StateOnly {
+		EnqueueForHome(payload)
 		return
 	}
 	Enqueue(payload)

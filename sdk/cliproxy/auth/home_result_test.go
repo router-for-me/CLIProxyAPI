@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -20,10 +22,21 @@ func (capture homeResultCapture) HandleUsage(_ context.Context, record coreusage
 func TestHomeStateOnlyFailurePublishesCredentialClassification(t *testing.T) {
 	auth := &Auth{ID: t.Name(), Index: "late-result", Provider: "antigravity", Metadata: map[string]any{"access_token": "test-token"}}
 	resultErr := &Error{Code: "tos_violation", HTTPStatus: http.StatusForbidden, Message: "account suspended"}
-	records := make(chan coreusage.Failure, 1)
+	enabled, stats := redisqueue.Enabled(), redisqueue.UsageStatisticsEnabled()
+	redisqueue.SetEnabled(true)
+	redisqueue.SetUsageStatisticsEnabled(false)
+	t.Cleanup(func() {
+		redisqueue.SetEnabled(enabled)
+		redisqueue.SetUsageStatisticsEnabled(stats)
+	})
+	subscriber, unsubscribe := redisqueue.SubscribeUsage()
+	defer unsubscribe()
+	<-subscriber // initial support_refresh handshake
+	barrier := t.Name() + "-barrier"
+	delivered := make(chan bool, 2)
 	coreusage.RegisterNamedPlugin(t.Name(), homeResultCapture(func(record coreusage.Record) {
-		if record.AuthID == auth.ID {
-			records <- record.Fail
+		if record.Provider == barrier || record.AuthID == auth.ID {
+			delivered <- record.Provider == barrier
 		}
 	}))
 	t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), homeResultCapture(func(coreusage.Record) {})) })
@@ -33,13 +46,33 @@ func TestHomeStateOnlyFailurePublishesCredentialClassification(t *testing.T) {
 		AuthID: auth.ID, Provider: auth.Provider, Model: "model-a",
 		Error: resultErr, CredentialScope: true, stateOnly: true,
 	}, auth)
+	coreusage.PublishRecord(t.Context(), coreusage.Record{Provider: barrier})
 	select {
-	case fail := <-records:
-		if fail.StatusCode != http.StatusForbidden || fail.Body != resultErr.Message || fail.Code != resultErr.Code || !fail.CredentialScope || !fail.StateOnly {
-			t.Errorf("incorrect state-only credential report: %+v", fail)
+	case isBarrier := <-delivered:
+		if !isBarrier {
+			t.Fatal("late feedback reached a usage plugin")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("late credential failure was not reported")
+		t.Fatal("usage worker did not process the following record")
+	}
+	select {
+	case <-subscriber:
+		t.Fatal("late feedback went to a usage subscriber")
+	default:
+	}
+	items := redisqueue.PopOldest(2)
+	if len(items) != 1 {
+		t.Fatalf("queued %d feedback records", len(items))
+	}
+	var record struct {
+		Fail coreusage.Failure `json:"fail"`
+	}
+	if err := json.Unmarshal(items[0], &record); err != nil {
+		t.Fatal(err)
+	}
+	fail := record.Fail
+	if fail.StatusCode != http.StatusForbidden || fail.Body != resultErr.Message || fail.Code != resultErr.Code || !fail.CredentialScope || !fail.StateOnly {
+		t.Fatalf("incorrect state-only credential report: %+v", fail)
 	}
 }
 
