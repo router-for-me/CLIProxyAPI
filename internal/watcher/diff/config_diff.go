@@ -250,6 +250,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Claude.Cloak.CallerSystemAsReminder != newCfg.Claude.Cloak.CallerSystemAsReminder {
 		changes = append(changes, fmt.Sprintf("claude.cloak.caller-system-as-reminder: %t -> %t", oldCfg.Claude.Cloak.CallerSystemAsReminder, newCfg.Claude.Cloak.CallerSystemAsReminder))
 	}
+	if oldCfg.Claude.StreamBootstrapBuffering != newCfg.Claude.StreamBootstrapBuffering {
+		changes = append(changes, fmt.Sprintf("claude.stream-bootstrap-buffering: %t -> %t", oldCfg.Claude.StreamBootstrapBuffering, newCfg.Claude.StreamBootstrapBuffering))
+	}
 	if oldCfg.XAI.InjectXSearch != newCfg.XAI.InjectXSearch {
 		changes = append(changes, fmt.Sprintf("xai.inject-x-search: %t -> %t", oldCfg.XAI.InjectXSearch, newCfg.XAI.InjectXSearch))
 	}
