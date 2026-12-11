@@ -57,12 +57,11 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		}
 		if previous, exists := h.quotaWindows[prefix]; exists {
 			previousUsed, err := strconv.ParseFloat(previous.Headers.Get(prefix+"Used-Percent"), 64)
-			previousReset := time.Time{}
-			if seconds, errReset := strconv.ParseInt(previous.Headers.Get(prefix+"Reset-At"), 10, 64); errReset == nil && seconds > 0 {
-				previousReset = time.Unix(seconds, 0)
-			} else if seconds, errReset := strconv.ParseInt(previous.Headers.Get(prefix+"Reset-After-Seconds"), 10, 64); errReset == nil && seconds >= 0 && seconds <= 365*24*60*60 {
-				previousReset = previous.ObservedAt.Add(time.Duration(seconds) * time.Second)
+			previousReset := quotaWindowHistoryReset(previous.Headers, previous.ObservedAt, prefix)
+			if reset := quotaWindowHistoryReset(previous.UpdateHeaders, previous.UpdatedAt, prefix); !reset.IsZero() {
+				previousReset = reset
 			}
+
 			incomingHasReset := frame.Get(prefix+"Reset-At") != "" || frame.Get(prefix+"Reset-After-Seconds") != ""
 			if frame.Get(prefix+"Window-Minutes") == "" && !at.Before(previous.ObservedAt) &&
 				(used < 100 || incomingHasReset || previousReset.After(at) || !previous.UpdatedAt.IsZero()) {
@@ -92,7 +91,6 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 				// fresh exhaustion from this incomplete frame.
 				if at.After(previous.ExhaustedAt) {
 					previous.ExhaustedAt = at
-					previous.UpdateHeaders, previous.UpdatedAt = nil, time.Time{}
 				}
 				h.quotaWindows[prefix] = previous
 				continue
@@ -119,4 +117,14 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 		out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt, ExhaustedAt: frame.ExhaustedAt, UpdateHeaders: cloneHTTPHeader(frame.UpdateHeaders), UpdatedAt: frame.UpdatedAt, UsageHeaders: cloneHTTPHeader(frame.UsageHeaders), UsageAt: frame.UsageAt})
 	}
 	return out
+}
+
+func quotaWindowHistoryReset(headers http.Header, at time.Time, prefix string) time.Time {
+	if seconds, err := strconv.ParseInt(headers.Get(prefix+"Reset-At"), 10, 64); err == nil && seconds > 0 {
+		return time.Unix(seconds, 0)
+	}
+	if seconds, err := strconv.ParseInt(headers.Get(prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 365*24*60*60 {
+		return at.Add(time.Duration(seconds) * time.Second)
+	}
+	return time.Time{}
 }

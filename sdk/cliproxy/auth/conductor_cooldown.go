@@ -3093,7 +3093,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					if frame.UsageAt.After(frame.ObservedAt) {
 						auth.Quota.retainCodexRoutingPools(frame.UsageHeaders, nil, frame.UsageAt, scope, route, result.Success)
 					}
-					if frame.UsageAt.IsZero() && frame.ExhaustedAt.After(frame.ObservedAt) {
+					if frame.ExhaustedAt.After(frame.ObservedAt) && frame.ExhaustedAt.After(frame.UsageAt) {
 						partial := make(http.Header)
 						for key, values := range frame.Headers {
 							if strings.HasSuffix(key, "Used-Percent") {

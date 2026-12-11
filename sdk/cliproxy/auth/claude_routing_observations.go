@@ -48,6 +48,21 @@ func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaW
 	return w, !w.ResetAt.IsZero() || evidence, evidence
 }
 
+// Healthy partial responses update usage without discarding a known deadline.
+func claudeHealthyWindowReset(newer, older QuotaState, name string, period int64) (QuotaState, bool) {
+	incoming, _, _ := claudeRoutingWindow(newer, name, period)
+	previous, _, _ := claudeRoutingWindow(older, name, period)
+	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
+	if incoming.RemainingFraction == nil || *incoming.RemainingFraction == 0 || strings.TrimSpace(newer.Signals[prefix+"Reset"]) != "" ||
+		incoming.observedAt.Before(previous.observedAt) || !previous.ResetAt.After(incoming.observedAt) ||
+		!routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt) {
+		return newer, false
+	}
+	newer = newer.Clone()
+	newer.Signals[prefix+"Reset"] = previous.ResetAt.Format(time.RFC3339Nano)
+	return newer, true
+}
+
 // Keep window evidence independent of sibling windows and reset-only metadata.
 // Raw response Signals remain unchanged on the credential and model state.
 func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (QuotaState, bool) {
@@ -58,6 +73,11 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		if !present || incoming.observedAt.IsZero() || !resetAt.IsZero() && !incoming.observedAt.After(resetAt) {
 			continue
 		}
+		src, _ = claudeHealthyWindowReset(src, dst, window.name, window.seconds)
+		var enriched bool
+		dst, enriched = claudeHealthyWindowReset(dst, src, window.name, window.seconds)
+		changed = changed || enriched
+		incoming, present, evidence = claudeRoutingWindow(src, window.name, window.seconds)
 		previous, exists, previousEvidence := claudeRoutingWindow(dst, window.name, window.seconds)
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]

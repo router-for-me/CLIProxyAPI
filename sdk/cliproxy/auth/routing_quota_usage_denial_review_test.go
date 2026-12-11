@@ -139,3 +139,34 @@ func TestRoutingQuotaUsageHistoryDoesNotRestorePreResetMetadata(t *testing.T) {
 		t.Fatalf("pre-reset metadata was republished: %+v", s.Windows)
 	}
 }
+
+func TestRoutingQuotaLateExhaustionDoesNotReplaceOriginalDenial(t *testing.T) {
+	for _, used := range []int{20, 100, -1} {
+		t.Run(fmt.Sprint(used), func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			originalReset := now.Add(10 * time.Minute)
+			m := NewManager(nil, &EarliestResetSelector{}, nil)
+			a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := secondaryTestHeaders("X-Codex-", used, originalReset)
+			if used < 0 {
+				original.Del("X-Codex-Secondary-Used-Percent")
+			}
+			m.applyRoutingQuota(a, original, now.Add(-2*time.Second))
+			m.applyRoutingQuota(a, http.Header{"X-Codex-Allowed": {"false"}}, now.Add(-time.Second))
+			m.applyRoutingQuota(a, poolTestHeaders("X-Codex-", 100, now.Add(30*time.Second)), now)
+			current, _ := m.GetByID(a.ID)
+			if got := routingQuotaRetryAt(context.Background(), current, now, "model"); !got.Equal(originalReset) {
+				t.Fatalf("retry=%v want original denial %v", got, originalReset)
+			}
+			if !routingQuotaExhausted(current, now.Add(time.Minute), "model") {
+				t.Fatal("later short exhaustion released independent original denial")
+			}
+			if routingQuotaExhausted(current, originalReset, "model") {
+				t.Fatal("original denial did not recover")
+			}
+		})
+	}
+}

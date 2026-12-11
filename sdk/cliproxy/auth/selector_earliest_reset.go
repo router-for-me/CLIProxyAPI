@@ -415,24 +415,39 @@ func routingBlockingWindows(snapshot *RoutingQuotaSnapshot, models ...string) []
 	if snapshot == nil {
 		return nil
 	}
+	explicit := func(w RoutingQuotaWindow) bool {
+		return !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0
+	}
 	windows := applicableRoutingWindows(snapshot, models...)
 	blocked := make([]RoutingQuotaWindow, 0, len(windows))
+	appendUnique := func(w RoutingQuotaWindow) {
+		for _, existing := range blocked {
+			if existing.Name == w.Name && existing.PeriodSeconds == w.PeriodSeconds && existing.ResetAt.Equal(w.ResetAt) &&
+				existing.RemainingFraction == w.RemainingFraction && existing.observedAt.Equal(w.observedAt) && existing.deniedAt.Equal(w.deniedAt) {
+				return
+			}
+		}
+		blocked = append(blocked, w)
+	}
 	for _, w := range windows {
-		if !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0 {
-			blocked = append(blocked, w)
+		if explicit(w) {
+			appendUnique(w)
 		}
 	}
-	if len(blocked) > 0 || !snapshot.Denied {
+	if !snapshot.Denied {
 		return blocked
 	}
+	// Later exhaustion is independent of the original blanket denial. Only
+	// explicit exhaustion in its original basis can explain that denial.
 	windows = routingDenialBasisWindows(snapshot, models...)
-	unknown := false
+	originalExplicit, unknown := false, false
 	for _, w := range windows {
+		originalExplicit = originalExplicit || explicit(w)
 		unknown = unknown || w.RemainingFraction == nil
 	}
 	for _, w := range windows {
-		if !unknown || w.RemainingFraction == nil {
-			blocked = append(blocked, w)
+		if originalExplicit && explicit(w) || !originalExplicit && (!unknown || w.RemainingFraction == nil) {
+			appendUnique(w)
 		}
 	}
 	return blocked
