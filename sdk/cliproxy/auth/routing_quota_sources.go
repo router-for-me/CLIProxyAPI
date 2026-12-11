@@ -53,30 +53,8 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 			out.Windows = append(out.Windows, w)
 			continue
 		}
-		previous := out.Windows[match]
-		if w.RemainingFraction == nil && !w.healthyStatus && (previous.RemainingFraction != nil || previous.healthyStatus) {
-			// A partial denial has its own freshness deadline. Retain the known
-			// usage and its original reset/receipt rather than replacing it or
-			// refreshing its age with the partial observation.
-			if !w.deniedAt.IsZero() && !w.deniedAt.Before(routingWindowUsageAt(previous, a.ObservedAt)) {
-				out.Windows = append(out.Windows, w)
-			}
-			continue
-		}
-		if (w.RemainingFraction != nil || w.healthyStatus) && previous.RemainingFraction == nil && !previous.healthyStatus {
-			// The same completeness rule applies regardless of source order.
-			out.Windows[match] = w
-			if !previous.deniedAt.IsZero() && !previous.deniedAt.Before(routingWindowUsageAt(w, b.ObservedAt)) {
-				out.Windows = append(out.Windows, previous)
-			}
-			continue
-		}
-		winner, loser := previous, w
-		winnerAt := routingWindowUsageAt(previous, a.ObservedAt)
-		if !routingWindowUsageAt(w, b.ObservedAt).Before(winnerAt) {
-			winner, loser = w, previous
-			winnerAt = routingWindowUsageAt(w, b.ObservedAt)
-		}
+		winner, loser := mergeRoutingWindowEvidence(w, out.Windows[match])
+		winnerAt := winner.observedAt
 		out.Windows[match] = winner
 		if !loser.deniedAt.IsZero() && !loser.deniedAt.Before(winnerAt) {
 			// Denial receipt does not make old usage newer. Preserve a newer

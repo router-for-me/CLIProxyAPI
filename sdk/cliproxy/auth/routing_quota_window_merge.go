@@ -16,19 +16,20 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	}
 	exhausted := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil && *w.RemainingFraction == 0 }
 	known := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil || w.healthyStatus }
+	if !known(incoming) && known(previous) && routingEvidenceWithinAge(previous.observedAt, incoming.observedAt) && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incomingBase, incoming.ResetAt, previous.observedAt) &&
+		(previous.ResetAt.IsZero() || incomingBase.After(previousBase)) {
+		return routingWindowChoice{resetAt: incoming.ResetAt}
+	}
+	if known(incoming) && !known(previous) && routingEvidenceWithinAge(incoming.observedAt, previous.observedAt) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
+		return routingWindowChoice{replace: true, resetAt: previous.ResetAt}
+	}
 	if exhausted(incoming) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
-		if !known(previous) {
-			return routingWindowChoice{replace: true, resetAt: previous.ResetAt}
-		}
 		if incoming.observedAt.After(previous.observedAt) {
 			return routingWindowChoice{exhaustionAt: incoming.observedAt}
 		}
 		return routingWindowChoice{}
 	}
 	if exhausted(previous) && previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incomingBase, incoming.ResetAt, previous.observedAt) {
-		if !known(incoming) {
-			return routingWindowChoice{resetAt: incoming.ResetAt}
-		}
 		return routingWindowChoice{replace: true, exhaustionAt: previous.observedAt}
 	}
 	freshIncoming := known(incoming) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
@@ -51,4 +52,24 @@ func (q *QuotaState) retainRoutingExhaustion(component string, at time.Time) boo
 		q.ObservedAt = at
 	}
 	return true
+}
+
+// Normalized sources use the same choice as native adapters, including reset
+// inheritance and the independent receipt of a newer exhaustion observation.
+func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, loser RoutingQuotaWindow) {
+	choice := chooseRoutingWindow(incoming, previous, incoming.observedAt, previous.observedAt, true)
+	winner, loser = previous, incoming
+	if choice.replace {
+		winner, loser = incoming, previous
+	}
+	if !choice.resetAt.IsZero() {
+		winner.ResetAt = choice.resetAt
+	}
+	if choice.exhaustionAt.After(winner.observedAt) {
+		zero := 0.0
+		winner.RemainingFraction = &zero
+		winner.healthyStatus = false
+		winner.observedAt = choice.exhaustionAt
+	}
+	return winner, loser
 }
