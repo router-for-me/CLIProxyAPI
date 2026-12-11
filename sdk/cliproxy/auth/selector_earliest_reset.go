@@ -61,11 +61,6 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 	return s.roundRobin.Pick(ctx, provider, model, opts, available)
 }
 
-func hasFreshRoutingQuota(auth *Auth, now time.Time) bool {
-	return auth != nil && !auth.Quota.ObservedAt.IsZero() &&
-		!auth.Quota.ObservedAt.After(now) && now.Sub(auth.Quota.ObservedAt) < routingQuotaMaxAge
-}
-
 func quotaSignal(auth *Auth, key string) string {
 	return auth.Quota.Signals[http.CanonicalHeaderKey(key)]
 }
@@ -75,7 +70,7 @@ func codexWindowReset(auth *Auth, prefix string) time.Time {
 		return time.Unix(seconds, 0)
 	}
 	if seconds, err := strconv.ParseInt(quotaSignal(auth, prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 31*24*60*60 {
-		return codexQuotaComponentAt(auth.Quota, prefix).Add(time.Duration(seconds) * time.Second)
+		return routingQuotaComponentAt(auth.Quota, prefix).Add(time.Duration(seconds) * time.Second)
 	}
 	return time.Time{}
 }

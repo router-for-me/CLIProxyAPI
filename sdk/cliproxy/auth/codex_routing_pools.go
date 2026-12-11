@@ -66,29 +66,9 @@ func mergeRoutingPools(target, source QuotaState) QuotaState {
 	if source.routingResetAt.After(target.routingResetAt) {
 		target.routingResetAt = source.routingResetAt
 	}
-	var pools map[string]QuotaState
-	for _, state := range []QuotaState{target, source} {
-		for key, pool := range state.routingPools {
-			prefix := strings.SplitN(key, "\x00", 2)[0]
-			merged, changed := mergeCodexPoolObservation(pools[key], pool, prefix, target.routingResetAt)
-			if changed {
-				if pools == nil {
-					pools = make(map[string]QuotaState)
-				}
-				pools[key] = merged
-			}
-		}
-	}
-	for len(pools) > 64 {
-		oldest := ""
-		for key, pool := range pools {
-			if oldest == "" || pool.ObservedAt.Before(pools[oldest].ObservedAt) {
-				oldest = key
-			}
-		}
-		delete(pools, oldest)
-	}
-	target.routingPools = pools
+	target.routingPools = mergeRoutingObservations(target.routingPools, source.routingPools, func(key string, current, incoming QuotaState) (QuotaState, bool) {
+		return mergeCodexPoolObservation(current, incoming, strings.SplitN(key, "\x00", 2)[0], target.routingResetAt)
+	})
 	return target
 }
 
@@ -181,26 +161,9 @@ func codexQuotaComponentPrefix(key string) string {
 	return ""
 }
 
-func codexQuotaComponentAt(q QuotaState, component string) time.Time {
-	if at, ok := q.poolObservedAt[component]; ok {
-		return at
-	}
-	return q.ObservedAt
-}
-
-// Exhaustion can be reconfirmed without repeating reset metadata. Keep its
-// freshness independent so relative resets remain anchored to their old receipt.
-func codexQuotaWindowAt(q QuotaState, component string) time.Time {
-	at := codexQuotaComponentAt(q, component)
-	if fresh := q.poolObservedAt[component+"Exhaustion-Receipt"]; fresh.After(at) {
-		return fresh
-	}
-	return at
-}
-
 // A later exhaustion receipt supersedes usage while preserving the reset anchor.
 func codexRoutingUsedPercent(q QuotaState, component string) (float64, bool) {
-	if q.poolObservedAt[component+"Exhaustion-Receipt"].After(codexQuotaComponentAt(q, component)) {
+	if q.poolObservedAt[component+"Exhaustion-Receipt"].After(routingQuotaComponentAt(q, component)) {
 		return 100, true
 	}
 	used, err := strconv.ParseFloat(q.Signals[component+"Used-Percent"], 64)
@@ -211,7 +174,7 @@ func codexRoutingUsedPercent(q QuotaState, component string) (float64, bool) {
 // metadata for the same window, converting relative resets before re-anchoring.
 func codexWindowUsageMetadata(newer, older QuotaState, component string) (QuotaState, bool) {
 	used, known := codexRoutingUsedPercent(newer, component)
-	at, previousAt := codexQuotaWindowAt(newer, component), codexQuotaWindowAt(older, component)
+	at, previousAt := routingQuotaWindowAt(newer, component), routingQuotaWindowAt(older, component)
 	if !known || at.Before(previousAt) || !routingEvidenceWithinWindow(previousAt, time.Time{}, at) {
 		return newer, false
 	}
@@ -247,22 +210,18 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		if !present {
 			continue
 		}
-		at := codexQuotaComponentAt(src, component)
+		at := routingQuotaComponentAt(src, component)
 		if at.IsZero() || !resetAt.IsZero() && !at.After(resetAt) {
 			continue
 		}
-		window := component != prefix
-		if window {
+		if component != prefix {
 			src, _ = codexWindowUsageMetadata(src, dst, component)
 			var enriched bool
 			dst, enriched = codexWindowUsageMetadata(dst, src, component)
 			changed = changed || enriched
-		}
-		sourceEvidenceAt := codexQuotaWindowAt(src, component)
-		exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
-		if window {
+			exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
 			_, exists := dst.poolObservedAt[component]
-			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), at, codexQuotaComponentAt(dst, component), exists)
+			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), at, routingQuotaComponentAt(dst, component), exists)
 			if !choice.resetAt.IsZero() {
 				target := &dst
 				if choice.replace {
@@ -279,7 +238,11 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			if choice.exhaustionAt.After(exhaustionAt) {
 				exhaustionAt = choice.exhaustionAt
 			}
-		} else if _, exists := dst.poolObservedAt[component]; exists && sourceEvidenceAt.Before(codexQuotaWindowAt(dst, component)) {
+			dst.replaceRoutingWindow(src, component, exhaustionAt, func(key string) bool { return codexQuotaComponentPrefix(key) == component })
+			changed = true
+			continue
+		}
+		if _, exists := dst.poolObservedAt[component]; exists && at.Before(routingQuotaComponentAt(dst, component)) {
 			continue
 		}
 		if dst.Signals == nil {
@@ -291,45 +254,27 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		for key := range dst.Signals {
 			if codexQuotaComponentPrefix(key) == component {
 				delete(dst.Signals, key)
-				if component == prefix {
-					delete(dst.poolObservedAt, key)
-				}
+				delete(dst.poolObservedAt, key)
 			}
 		}
 		for key, value := range src.Signals {
 			if codexQuotaComponentPrefix(key) == component {
-				if component == prefix {
-					// A partial status event supersedes older sibling boolean fields.
-					flagAt, ok := src.poolObservedAt[key]
-					if !ok {
-						flagAt = at
-					}
-					if !flagAt.Equal(at) {
-						continue
-					}
-					dst.poolObservedAt[key] = flagAt
+				// A partial status event supersedes older sibling boolean fields.
+				flagAt, ok := src.poolObservedAt[key]
+				if !ok {
+					flagAt = at
 				}
+				if !flagAt.Equal(at) {
+					continue
+				}
+				dst.poolObservedAt[key] = flagAt
 				dst.Signals[key] = value
 			}
 		}
 		dst.poolObservedAt[component] = at
-		if window {
-			delete(dst.poolObservedAt, component+"Exhaustion-Receipt")
-			if exhaustionAt.After(at) {
-				dst.poolObservedAt[component+"Exhaustion-Receipt"] = exhaustionAt
-			}
-		}
-		successKey := component + "Confirmed-Success"
-		delete(dst.poolObservedAt, successKey)
-		if successAt := src.poolObservedAt[successKey]; successAt.Equal(at) {
-			dst.poolObservedAt[successKey] = successAt
-		}
-		latest := sourceEvidenceAt
-		if exhaustionAt.After(latest) {
-			latest = exhaustionAt
-		}
-		if latest.After(dst.ObservedAt) {
-			dst.ObservedAt = latest
+
+		if at.After(dst.ObservedAt) {
+			dst.ObservedAt = at
 		}
 		dst.observationModel, dst.observationRouteModel = src.observationModel, src.observationRouteModel
 		changed = true
@@ -437,7 +382,7 @@ func (q *QuotaState) recordCodexSuccessfulWindows() {
 		component := codexQuotaComponentPrefix(key)
 		used, knownUsed := codexRoutingUsedPercent(*q, component)
 		if component != "" && knownUsed && used < 100 {
-			q.poolObservedAt[component+"Confirmed-Success"] = codexQuotaComponentAt(*q, component)
+			q.poolObservedAt[component+"Confirmed-Success"] = routingQuotaComponentAt(*q, component)
 		}
 	}
 }
@@ -449,7 +394,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 	if !strings.EqualFold(q.Signals[prefix+"Allowed"], "false") && !strings.EqualFold(q.Signals[prefix+"Limit-Reached"], "true") {
 		return false
 	}
-	statusAt := codexQuotaComponentAt(*q, prefix)
+	statusAt := routingQuotaComponentAt(*q, prefix)
 	clearedKey := prefix + "Denial-Recovered"
 	clearedAt := q.poolObservedAt[clearedKey]
 	reported := false
@@ -476,7 +421,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 }
 
 func codexWindowEvidence(q QuotaState, component string) RoutingQuotaWindow {
-	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: codexQuotaWindowAt(q, component)}
+	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component)}
 	if used, known := codexRoutingUsedPercent(q, component); known {
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 100)/100)
 	}

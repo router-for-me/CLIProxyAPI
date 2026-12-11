@@ -71,7 +71,7 @@ func TestRoutingQuotaFirstCompleteFrameSurvivesPartialError(t *testing.T) {
 				t.Fatal("first complete observation lost before publication")
 			}
 			q := routingQuotaAuthForModel(current, model)
-			if q == nil || !codexQuotaComponentAt(q.Quota, codexRoutingQuotaPrefix(q, model)+"Primary-").Equal(old) {
+			if q == nil || !routingQuotaComponentAt(q.Quota, codexRoutingQuotaPrefix(q, model)+"Primary-").Equal(old) {
 				t.Fatal("partial frame refreshed complete usage")
 			}
 		})

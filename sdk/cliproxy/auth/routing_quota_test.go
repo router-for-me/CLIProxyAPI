@@ -93,13 +93,14 @@ func TestRoutingQuotaObservationRejectsStaleAndReplacedCredentials(t *testing.T)
 
 func TestRoutingQuotaFreshnessSpansPollingAndTransientFailures(t *testing.T) {
 	observedAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	candidate := &Auth{Provider: "codex", Quota: QuotaState{ObservedAt: observedAt}}
+	candidate := &Auth{Provider: "codex"}
+	candidate.Quota.ObserveResponseHeadersForProvider("codex", poolTestHeaders("X-Codex-", 20, observedAt.Add(time.Hour)), observedAt)
 	for _, age := range []time.Duration{15 * time.Minute, 30 * time.Minute, 45*time.Minute - time.Second} {
-		if !hasFreshRoutingQuota(candidate, observedAt.Add(age)) {
+		if routingSnapshotForAuth(candidate, observedAt.Add(age)) == nil {
 			t.Fatalf("quota expired at %v before retries could complete", age)
 		}
 	}
-	if hasFreshRoutingQuota(candidate, observedAt.Add(45*time.Minute)) {
+	if routingSnapshotForAuth(candidate, observedAt.Add(45*time.Minute)) != nil {
 		t.Fatal("quota remained fresh after 45 minutes without an observation")
 	}
 }

@@ -14,24 +14,9 @@ var claudeRoutingWindows = []struct {
 	seconds int64
 }{{"5h", 18000}, {"7d", 604800}}
 
-func claudeRoutingWindowBaseAt(q QuotaState, prefix string) time.Time {
-	if at, ok := q.poolObservedAt[prefix]; ok {
-		return at
-	}
-	return q.ObservedAt
-}
-
-func claudeRoutingWindowAt(q QuotaState, prefix string) time.Time {
-	at := claudeRoutingWindowBaseAt(q, prefix)
-	if fresh := q.poolObservedAt[prefix+"Exhaustion-Receipt"]; fresh.After(at) {
-		return fresh
-	}
-	return at
-}
-
-func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool, bool) {
+func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
-	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: claudeRoutingWindowAt(q, prefix)}
+	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix)}
 	if reset, ok := util.ParseQuotaResetTimestamp(q.Signals[prefix+"Reset"]); ok {
 		w.ResetAt = reset
 	}
@@ -40,19 +25,18 @@ func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaW
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 1))
 	}
 	status := strings.ToLower(strings.TrimSpace(q.Signals[prefix+"Status"]))
-	if status == "rejected" || q.poolObservedAt[prefix+"Exhaustion-Receipt"].After(claudeRoutingWindowBaseAt(q, prefix)) {
+	if status == "rejected" || q.poolObservedAt[prefix+"Exhaustion-Receipt"].After(routingQuotaComponentAt(q, prefix)) {
 		zero := 0.0
 		w.RemainingFraction = &zero
 	}
 	w.healthyStatus = w.RemainingFraction == nil && (status == "allowed" || status == "allowed_warning")
-	evidence := w.RemainingFraction != nil || w.healthyStatus
-	return w, !w.ResetAt.IsZero() || evidence, evidence
+	return w, !w.ResetAt.IsZero() || w.RemainingFraction != nil || w.healthyStatus
 }
 
 // Healthy partial responses update usage without discarding a known deadline.
 func claudeHealthyWindowReset(newer, older QuotaState, name string, period int64) (QuotaState, bool) {
-	incoming, _, _ := claudeRoutingWindow(newer, name, period)
-	previous, _, _ := claudeRoutingWindow(older, name, period)
+	incoming, _ := claudeRoutingWindow(newer, name, period)
+	previous, _ := claudeRoutingWindow(older, name, period)
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
 	if (incoming.RemainingFraction == nil && !incoming.healthyStatus) || (incoming.RemainingFraction != nil && *incoming.RemainingFraction == 0) || strings.TrimSpace(newer.Signals[prefix+"Reset"]) != "" ||
 		incoming.observedAt.Before(previous.observedAt) || !previous.ResetAt.After(incoming.observedAt) ||
@@ -70,7 +54,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 	dst = dst.Clone()
 	changed := false
 	for _, window := range claudeRoutingWindows {
-		incoming, present, _ := claudeRoutingWindow(src, window.name, window.seconds)
+		incoming, present := claudeRoutingWindow(src, window.name, window.seconds)
 		if !present || incoming.observedAt.IsZero() || !resetAt.IsZero() && !incoming.observedAt.After(resetAt) {
 			continue
 		}
@@ -78,11 +62,11 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		var enriched bool
 		dst, enriched = claudeHealthyWindowReset(dst, src, window.name, window.seconds)
 		changed = changed || enriched
-		incoming, present, _ = claudeRoutingWindow(src, window.name, window.seconds)
-		previous, exists, _ := claudeRoutingWindow(dst, window.name, window.seconds)
+		incoming, _ = claudeRoutingWindow(src, window.name, window.seconds)
+		previous, exists := claudeRoutingWindow(dst, window.name, window.seconds)
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
-		choice := chooseRoutingWindow(incoming, previous, claudeRoutingWindowBaseAt(src, prefix), claudeRoutingWindowBaseAt(dst, prefix), exists)
+		choice := chooseRoutingWindow(incoming, previous, routingQuotaComponentAt(src, prefix), routingQuotaComponentAt(dst, prefix), exists)
 		if !choice.resetAt.IsZero() {
 			target := &dst
 			if choice.replace {
@@ -99,31 +83,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		if choice.exhaustionAt.After(exhaustionAt) {
 			exhaustionAt = choice.exhaustionAt
 		}
-		if dst.Signals == nil {
-			dst.Signals = make(map[string]string)
-		}
-		if dst.poolObservedAt == nil {
-			dst.poolObservedAt = make(map[string]time.Time)
-		}
-		for key := range dst.Signals {
-			if strings.HasPrefix(key, prefix) {
-				delete(dst.Signals, key)
-			}
-		}
-		for key, value := range src.Signals {
-			if strings.HasPrefix(key, prefix) {
-				dst.Signals[key] = value
-			}
-		}
-		dst.poolObservedAt[prefix] = claudeRoutingWindowBaseAt(src, prefix)
-		delete(dst.poolObservedAt, prefix+"Exhaustion-Receipt")
-		if exhaustionAt.After(dst.poolObservedAt[prefix]) {
-			dst.poolObservedAt[prefix+"Exhaustion-Receipt"] = exhaustionAt
-		}
-		if incoming.observedAt.After(dst.ObservedAt) {
-			dst.ObservedAt = incoming.observedAt
-		}
-		dst.observationModel, dst.observationRouteModel = src.observationModel, src.observationRouteModel
+		dst.replaceRoutingWindow(src, prefix, exhaustionAt, func(key string) bool { return strings.HasPrefix(key, prefix) })
 		changed = true
 	}
 	return dst, changed

@@ -20,6 +20,7 @@ func routingWindowEvidenceAt(w RoutingQuotaWindow, fallback time.Time) time.Time
 // Reconcile only unambiguous corresponding windows. Independent periods and
 // multiple buckets of the same period retain their own exhaustion evidence.
 func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *RoutingQuotaSnapshot {
+	a, b = materializeRoutingDenials(a, models...), materializeRoutingDenials(b, models...)
 	if a == nil {
 		return b
 	}
@@ -63,39 +64,57 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 			out.Windows = append(out.Windows, loser)
 		}
 	}
-	for _, source := range []*RoutingQuotaSnapshot{a, b} {
-		if source.Denied && len(routingBlockingWindows(source, models...)) == 0 {
-			at := source.deniedAt
-			if at.IsZero() {
-				at = source.ObservedAt
-			}
-			// A refusal without an identified window is independent of the other
-			// source's windows and expires on its own observation deadline.
-			out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", observedAt: at, deniedAt: at})
+	return out
+}
+
+// Convert blanket refusals to independent blockers before any source is merged
+// or pruned. Each blocker keeps the original usage/reset and denial receipts.
+func materializeRoutingDenials(s *RoutingQuotaSnapshot, models ...string) *RoutingQuotaSnapshot {
+	if s == nil || !s.Denied {
+		return s
+	}
+	out := *s
+	out.Windows = nil
+	out.Denied, out.denialBasis = false, nil
+	at := s.deniedAt
+	if at.IsZero() {
+		at = s.ObservedAt
+	}
+	for _, w := range s.Windows {
+		if w.ResetAt.IsZero() || w.ResetAt.After(at) {
+			out.Windows = append(out.Windows, w)
 		}
 	}
-	return out
+	basis := *s
+	basis.Windows = routingDenialBasisWindows(s, models...)
+	if s.denialBasis != nil && s.denialBasis.ObservedAt.Equal(at) {
+		basis.Windows = s.denialBasis.Windows
+	}
+	blockers := routingBlockingWindows(&basis, models...)
+	if len(blockers) == 0 {
+		out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", observedAt: at, deniedAt: at})
+	}
+	if s.denialBasis == nil {
+		for i, w := range out.Windows {
+			for _, blocked := range blockers {
+				if w.Name == blocked.Name && w.PeriodSeconds == blocked.PeriodSeconds && w.ResetAt.Equal(blocked.ResetAt) && w.RemainingFraction == blocked.RemainingFraction {
+					out.Windows[i].deniedAt = at
+					break
+				}
+			}
+		}
+		return &out
+	}
+	for _, w := range blockers {
+		out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", ResetAt: w.ResetAt, observedAt: routingWindowUsageAt(w, s.ObservedAt), deniedAt: at, Models: w.Models})
+	}
+	return &out
 }
 
 func sourceRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
 	windows := append([]RoutingQuotaWindow(nil), applicableRoutingWindows(s, models...)...)
-	blockers := routingBlockingWindows(s, models...)
 	for i := range windows {
-		if windows[i].observedAt.IsZero() {
-			windows[i].observedAt = s.ObservedAt
-		}
-		if !s.Denied {
-			continue
-		}
-		for _, blocked := range blockers {
-			if blocked.Name == windows[i].Name && blocked.PeriodSeconds == windows[i].PeriodSeconds && blocked.ResetAt.Equal(windows[i].ResetAt) && blocked.RemainingFraction == windows[i].RemainingFraction {
-				windows[i].deniedAt = s.deniedAt
-				if windows[i].deniedAt.IsZero() {
-					windows[i].deniedAt = s.ObservedAt
-				}
-				break
-			}
-		}
+		windows[i].observedAt = routingWindowUsageAt(windows[i], s.ObservedAt)
 	}
 	return windows
 }

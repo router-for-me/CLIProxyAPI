@@ -27,11 +27,11 @@ func (q *QuotaState) retainRoutingScope(provider string, headers http.Header, at
 		q.routingScopes = make(map[string]QuotaState)
 	}
 	q.routingScopes[key] = next
-	trimRoutingScopes(q.routingScopes)
+	trimRoutingObservations(q.routingScopes)
 	return true
 }
 
-func trimRoutingScopes(scopes map[string]QuotaState) {
+func trimRoutingObservations(scopes map[string]QuotaState) {
 	for len(scopes) > 64 {
 		oldest := ""
 		for key, scope := range scopes {
@@ -44,24 +44,29 @@ func trimRoutingScopes(scopes map[string]QuotaState) {
 }
 
 func mergeRoutingScopes(target, source QuotaState) QuotaState {
-	var scopes map[string]QuotaState
-	for _, state := range []QuotaState{target, source} {
-		for key, scope := range state.routingScopes {
-			if !target.routingResetAt.IsZero() && !scope.ObservedAt.After(target.routingResetAt) {
-				continue
-			}
-			merged, changed := mergeClaudeRoutingObservation(scopes[key], scope, target.routingResetAt)
+	target.routingScopes = mergeRoutingObservations(target.routingScopes, source.routingScopes, func(_ string, current, incoming QuotaState) (QuotaState, bool) {
+		return mergeClaudeRoutingObservation(current, incoming, target.routingResetAt)
+	})
+	return target
+}
+
+// Both retained stores merge into a new bounded map; source observations remain
+// immutable. Adapters own window rules and reset barriers, not map bookkeeping.
+func mergeRoutingObservations(target, source map[string]QuotaState, merge func(string, QuotaState, QuotaState) (QuotaState, bool)) map[string]QuotaState {
+	var out map[string]QuotaState
+	for _, observations := range []map[string]QuotaState{target, source} {
+		for key, incoming := range observations {
+			merged, changed := merge(key, out[key], incoming)
 			if changed {
-				if scopes == nil {
-					scopes = make(map[string]QuotaState)
+				if out == nil {
+					out = make(map[string]QuotaState)
 				}
-				scopes[key] = merged
+				out[key] = merged
 			}
 		}
 	}
-	trimRoutingScopes(scopes)
-	target.routingScopes = scopes
-	return target
+	trimRoutingObservations(out)
+	return out
 }
 
 func sameRoutingScopes(a, b QuotaState) bool {

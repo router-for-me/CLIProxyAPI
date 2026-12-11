@@ -71,3 +71,116 @@ func TestRoutingQuotaSourcesShareResetPreservation(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutingQuotaResetMetadataCannotReviveResetUsage(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+			expired := poolTestHeaders("X-Codex-", 100, now.Add(-5*time.Minute))
+			metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(now.Add(time.Hour).Unix())}}
+			merge := func(dst, src QuotaState) QuotaState {
+				q, _ := mergeCodexPoolObservation(dst, src, "X-Codex-", time.Time{})
+				return q
+			}
+			if provider == "claude" {
+				expired = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(now.Add(-5 * time.Minute).Unix())}}
+				metadata = http.Header{"Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(now.Add(time.Hour).Unix())}}
+				merge = func(dst, src QuotaState) QuotaState {
+					q, _ := mergeClaudeRoutingObservation(dst, src, time.Time{})
+					return q
+				}
+			}
+			old, next := QuotaState{}, QuotaState{}
+			old.ObserveResponseHeadersForProvider(provider, expired, now.Add(-10*time.Minute))
+			next.ObserveResponseHeadersForProvider(provider, metadata, now)
+			q := merge(merge(QuotaState{}, old), next)
+			if routingQuotaExhausted(&Auth{Provider: provider, Status: StatusActive, Quota: q}, now, "model") {
+				t.Fatal("reset-only metadata revived exhaustion from the previous window")
+			}
+		})
+	}
+}
+
+func TestRoutingQuotaInheritedResetSurvivesSourceExpiry(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, nativeDeadline := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/native-deadline=%v", provider, nativeDeadline), func(t *testing.T) {
+				now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+				reset := now.Add(10 * time.Minute)
+				healthy, exhausted := 0.5, 0.0
+				pluginAt, nativeAt := now.Add(-40*time.Minute), now.Add(-time.Minute)
+				plugin := RoutingQuotaWindow{PeriodSeconds: 18000, ResetAt: reset, RemainingFraction: &healthy}
+				headers := http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}}
+				if provider == "claude" {
+					headers = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}}
+				}
+				if nativeDeadline {
+					pluginAt, nativeAt = nativeAt, pluginAt
+					plugin.ResetAt, plugin.RemainingFraction = time.Time{}, &exhausted
+					headers = poolTestHeaders("X-Codex-", 50, reset)
+					headers.Set("X-Codex-Primary-Window-Minutes", "300")
+					if provider == "claude" {
+						headers = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.5"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(reset.Unix())}}
+					}
+				}
+				a := &Auth{Provider: provider, Status: StatusActive}
+				a.Quota.Routing = &RoutingQuotaSnapshot{ObservedAt: pluginAt, Windows: []RoutingQuotaWindow{plugin}}
+				a.Quota.ObserveResponseHeadersForProvider(provider, headers, nativeAt)
+				retry := routingQuotaRetryAt(context.Background(), a, now, "model")
+				if !retry.Equal(reset) {
+					t.Fatalf("retry=%v want=%v", retry, reset)
+				}
+				if !routingQuotaExhausted(a, now.Add(6*time.Minute), "model") {
+					t.Fatal("exhaustion lost with the older source")
+				}
+				if routingQuotaExhausted(a, retry, "model") {
+					t.Fatal("advertised retry still blocked after metadata source expired")
+				}
+			})
+		}
+	}
+}
+
+func TestRoutingQuotaHistoricalWindowCannotResolveNewDenial(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	zero := 0.0
+	a := &Auth{Provider: "plugin", Status: StatusActive, Quota: QuotaState{Routing: &RoutingQuotaSnapshot{ObservedAt: now, Denied: true, Windows: []RoutingQuotaWindow{{PeriodSeconds: 18000, ResetAt: now.Add(-time.Minute), RemainingFraction: &zero}}}}}
+	if !routingQuotaExhausted(a, now, "model") {
+		t.Fatal("historical reset incorrectly resolved a new denial")
+	}
+	if got := routingQuotaRetryAt(context.Background(), a, now, "model"); !got.Equal(now.Add(routingQuotaMaxAge)) {
+		t.Fatalf("retry=%v", got)
+	}
+	a.Quota.Routing.verifiedModels = map[string]time.Time{"other": now.Add(time.Second)}
+	if !routingQuotaExhausted(a, now.Add(2*time.Second), "model") {
+		t.Fatal("verification of another model resolved a windowless denial")
+	}
+	if routingQuotaExhausted(a, now.Add(2*time.Second), "other") {
+		t.Fatal("verification did not resolve the proved model's denial")
+	}
+}
+
+func TestRoutingQuotaFutureSourceCannotOverrideCurrentEvidence(t *testing.T) {
+	for _, futureNative := range []bool{false, true} {
+		t.Run(fmt.Sprint(futureNative), func(t *testing.T) {
+			now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+			zero, healthy := 0.0, 0.5
+			nativeAt, pluginAt := now, now.Add(time.Minute)
+			plugin := RoutingQuotaWindow{PeriodSeconds: 18000, RemainingFraction: &healthy}
+			headers := poolTestHeaders("X-Codex-", 100, now.Add(time.Hour))
+			headers.Set("X-Codex-Primary-Window-Minutes", "300")
+			if futureNative {
+				nativeAt, pluginAt = pluginAt, nativeAt
+				headers = poolTestHeaders("X-Codex-", 50, now.Add(time.Hour))
+				headers.Set("X-Codex-Primary-Window-Minutes", "300")
+				plugin.RemainingFraction = &zero
+			}
+			a := &Auth{Provider: "codex", Status: StatusActive}
+			a.Quota.Routing = &RoutingQuotaSnapshot{ObservedAt: pluginAt, Windows: []RoutingQuotaWindow{plugin}}
+			a.Quota.ObserveResponseHeadersForProvider("codex", headers, nativeAt)
+			if !routingQuotaExhausted(a, now, "model") {
+				t.Fatal("future recovery superseded current exhaustion")
+			}
+		})
+	}
+}

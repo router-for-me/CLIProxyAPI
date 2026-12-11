@@ -40,7 +40,7 @@ func TestRoutingQuotaDerivedResetKeepsSourceReceipt(t *testing.T) {
 				t.Fatal("quota missing")
 			}
 			selectedPrefix := codexRoutingQuotaPrefix(selected, model)
-			if at := codexQuotaComponentAt(selected.Quota, selectedPrefix+"Primary-"); !at.Equal(received) {
+			if at := routingQuotaComponentAt(selected.Quota, selectedPrefix+"Primary-"); !at.Equal(received) {
 				t.Fatalf("primary receipt=%v want %v", at, received)
 			}
 			if got := routingQuotaRetryAt(context.Background(), current, now, model); !got.Equal(received.Add(30 * time.Minute)) {

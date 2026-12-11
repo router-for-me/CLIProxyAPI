@@ -68,7 +68,7 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	if strings.EqualFold(auth.Provider, "codex") {
 		for field := range q.Signals {
 			component := codexQuotaComponentPrefix(field)
-			if component != "" && codexQuotaPoolPrefix(field) == prefix && !codexQuotaWindowAt(q, component).After(at) {
+			if component != "" && codexQuotaPoolPrefix(field) == prefix && !routingQuotaWindowAt(q, component).After(at) {
 				delete(q.Signals, field)
 				delete(q.poolObservedAt, component+"Exhaustion-Receipt")
 			}
@@ -84,7 +84,7 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	} else {
 		for _, window := range claudeRoutingWindows {
 			component := "Anthropic-Ratelimit-Unified-" + window.name + "-"
-			if !claudeRoutingWindowAt(q, component).After(at) {
+			if !routingQuotaWindowAt(q, component).After(at) {
 				delete(q.poolObservedAt, component+"Exhaustion-Receipt")
 				for field := range q.Signals {
 					if strings.HasPrefix(field, component) {

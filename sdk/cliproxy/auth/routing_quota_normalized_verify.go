@@ -19,29 +19,27 @@ func normalizedWindowVerifiedAt(s *RoutingQuotaSnapshot, w RoutingQuotaWindow) t
 // Verification masks only evidence for the proved model/pool. The stored frame
 // receipt remains the vendor receipt, so another scope's newer probe is accepted.
 func verifiedNormalizedRoutingSnapshot(s *RoutingQuotaSnapshot, now time.Time, models ...string) *RoutingQuotaSnapshot {
-	fresh := freshRoutingSnapshotWindows(s, now, models...)
-	if fresh == nil || len(s.verifiedModels) == 0 {
-		return fresh
+	return routingSnapshotWindows(normalizedRoutingSnapshotAfterVerify(s, models...), now, routingQuotaMaxAge, models...)
+}
+
+func normalizedRoutingSnapshotAfterVerify(s *RoutingQuotaSnapshot, models ...string) *RoutingQuotaSnapshot {
+	if s == nil || len(s.verifiedModels) == 0 {
+		return s
 	}
-	out := *fresh
+	prepared := materializeRoutingDenials(s, models...)
+	out := *prepared
 	out.Windows = nil
-	blockers := routingBlockingWindows(fresh, models...)
-	if out.Denied && len(blockers) > 0 {
-		out.Denied = false
-	}
-	for _, w := range sourceRoutingWindows(fresh, models...) {
-		if !routingWindowEvidenceAt(w, fresh.ObservedAt).After(normalizedWindowVerifiedAt(s, w)) {
-			continue
+	windowless := s.Denied && len(routingDenialBasisWindows(s, models...)) == 0
+	for _, w := range sourceRoutingWindows(prepared, models...) {
+		verified := normalizedWindowVerifiedAt(s, w)
+		if windowless && w.Name == "denial" {
+			verified = time.Time{}
+			if len(models) > 0 {
+				verified = s.verifiedModels[canonicalModelLookupKey(models[0])]
+			}
 		}
-		out.Windows = append(out.Windows, w)
-	}
-	if out.Denied && len(models) > 0 {
-		at := out.deniedAt
-		if at.IsZero() {
-			at = out.ObservedAt
-		}
-		if !at.After(s.verifiedModels[canonicalModelLookupKey(models[0])]) {
-			out.Denied = false
+		if routingWindowEvidenceAt(w, s.ObservedAt).After(verified) {
+			out.Windows = append(out.Windows, w)
 		}
 	}
 	return &out

@@ -200,7 +200,7 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 		snapshot = codexRoutingSnapshot(auth, pool)
 	case "claude":
 		for _, window := range claudeRoutingWindows {
-			if observation, present, _ := claudeRoutingWindow(auth.Quota, window.name, window.seconds); present {
+			if observation, present := claudeRoutingWindow(auth.Quota, window.name, window.seconds); present {
 				snapshot.Windows = append(snapshot.Windows, observation)
 			}
 		}
@@ -230,96 +230,40 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 	return snapshot
 }
 
-func freshRoutingSnapshot(s *RoutingQuotaSnapshot, now time.Time) bool {
-	return s != nil && !s.ObservedAt.IsZero() && !s.ObservedAt.After(now) && now.Sub(s.ObservedAt) < routingQuotaMaxAge
-}
-
-// Native partial updates carry independent window/status freshness. Normalized
-// plugin snapshots continue to use their common ObservedAt timestamp.
-func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models ...string) *RoutingQuotaSnapshot {
+// Merge evidence before applying its age limit: a reset that was valid when
+// newer usage arrived remains attached to that usage after its source expires.
+// A zero maxAge keeps history for merging, while rejecting future receipts.
+func routingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, maxAge time.Duration, models ...string) *RoutingQuotaSnapshot {
+	s = materializeRoutingDenials(s, models...)
 	if s == nil {
 		return nil
 	}
+	fresh := func(at time.Time) bool {
+		return !at.IsZero() && !at.After(now) && (maxAge == 0 || now.Sub(at) < maxAge)
+	}
 	// Empty snapshots are intentional tombstones (for example after a reset).
-	if len(s.Windows) == 0 && !s.Denied {
-		if freshRoutingSnapshot(s, now) {
+	if len(s.Windows) == 0 {
+		if fresh(s.ObservedAt) {
 			return s
 		}
 		return nil
 	}
 	out := *s
-	out.Windows = nil
-	out.ObservedAt = time.Time{}
-	deniedAt := s.deniedAt
-	if deniedAt.IsZero() {
-		deniedAt = s.ObservedAt
-	}
-	fresh := func(at time.Time) bool { return !at.IsZero() && !at.After(now) && now.Sub(at) < routingQuotaMaxAge }
+	out.Windows, out.ObservedAt = nil, time.Time{}
 	for _, w := range s.Windows {
-		// A reset preceding a new denial cannot explain or resolve that denial.
-		// Omit historical windows from both its basis and downstream blockers.
-		if s.Denied && !w.ResetAt.IsZero() && !w.ResetAt.After(deniedAt) {
+		at := routingWindowUsageAt(w, s.ObservedAt)
+		if !fresh(at) {
 			continue
 		}
-		at := w.observedAt
-		if at.IsZero() {
-			at = s.ObservedAt
+		if !w.deniedAt.IsZero() && !fresh(w.deniedAt) {
+			w.deniedAt = time.Time{}
 		}
-		if fresh(at) {
-			if !w.deniedAt.IsZero() && !fresh(w.deniedAt) {
-				w.deniedAt = time.Time{}
-			}
-			out.Windows = append(out.Windows, w)
-			if at.After(out.ObservedAt) {
-				out.ObservedAt = at
-			}
-		}
-	}
-	if s.Denied {
-		at := deniedAt
-		out.Denied = fresh(at)
-		// Resolve the denial against its original blocking windows before pruning.
-		// Expiry must not turn a healthy surviving sibling into a blanket blocker.
-		basis := *s
-		basis.Windows = routingDenialBasisWindows(s, models...)
-		if s.denialBasis != nil && s.denialBasis.ObservedAt.Equal(at) {
-			basis.Windows = s.denialBasis.Windows
-		}
-		if blockers := routingBlockingWindows(&basis, models...); out.Denied && len(blockers) > 0 {
-			out.Denied = false
-			for _, w := range blockers {
-				observed := w.observedAt
-				if observed.IsZero() {
-					observed = s.ObservedAt
-				}
-				if fresh(observed) && (w.ResetAt.IsZero() || w.ResetAt.After(now)) {
-					if s.denialBasis != nil {
-						// Carry native denial independently of current usage.
-						out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", ResetAt: w.ResetAt, observedAt: observed, deniedAt: at, Models: w.Models})
-						if at.After(out.ObservedAt) {
-							out.ObservedAt = at
-						}
-					} else {
-						out.Denied = true
-					}
-				}
-			}
-		}
-		if out.Denied && s.denialBasis != nil {
-			// A denial without a known original window keeps its own TTL even
-			// if a later independent exhausted window has a shorter deadline.
-			out.Windows = append(out.Windows, RoutingQuotaWindow{Name: "denial", observedAt: at, deniedAt: at})
-			out.Denied = false
-			if at.After(out.ObservedAt) {
-				out.ObservedAt = at
-			}
-		}
-		if out.Denied && at.After(out.ObservedAt) {
+		out.Windows = append(out.Windows, w)
+		if at.After(out.ObservedAt) {
 			out.ObservedAt = at
 		}
 	}
-	out.denialBasis = nil
-	if len(out.Windows) == 0 && !out.Denied {
+	if len(out.Windows) == 0 {
 		return nil
 	}
 	return &out
@@ -329,14 +273,9 @@ func routingSnapshotForAuth(auth *Auth, now time.Time, model ...string) *Routing
 	if auth == nil {
 		return nil
 	}
-	var snapshot *RoutingQuotaSnapshot
-	if normalized := verifiedNormalizedRoutingSnapshot(auth.Quota.Routing, now, model...); normalized != nil {
-		snapshot = normalized
-	}
-	if passive := freshRoutingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now, model...); freshRoutingSnapshot(passive, now) {
-		snapshot = reconcileRoutingSources(snapshot, passive, model...)
-	}
-	return snapshot
+	normalized := routingSnapshotWindows(normalizedRoutingSnapshotAfterVerify(auth.Quota.Routing, model...), now, 0, model...)
+	passive := routingSnapshotWindows(passiveRoutingQuota(routingQuotaAuthForModel(auth, model...), model...), now, 0, model...)
+	return routingSnapshotWindows(reconcileRoutingSources(normalized, passive, model...), now, routingQuotaMaxAge, model...)
 }
 
 func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
@@ -460,7 +399,7 @@ func routingEvidenceWithinWindow(at, reset, competing time.Time) bool {
 func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 	snapshot := &RoutingQuotaSnapshot{ObservedAt: auth.Quota.ObservedAt}
 	snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
-	snapshot.deniedAt = codexQuotaComponentAt(auth.Quota, pool)
+	snapshot.deniedAt = routingQuotaComponentAt(auth.Quota, pool)
 	snapshot.denialBasis = auth.Quota.codexDenialBasis
 	if auth.Quota.poolObservedAt[pool+"Denial-Recovered"].After(snapshot.deniedAt) {
 		snapshot.Denied = false
@@ -481,7 +420,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), nativeWindow: true})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true})
 	}
 	return snapshot
 }
