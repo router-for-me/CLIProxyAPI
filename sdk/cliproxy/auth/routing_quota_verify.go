@@ -20,8 +20,8 @@ func routingQuotaVerifyStartedAt(ctx context.Context, fallback time.Time) time.T
 
 // A result dispatched before newer exhausted evidence cannot confirm recovery
 // from that evidence, just as it cannot release a newer recorded cooldown.
-func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.Time) bool {
-	snapshot := routingSnapshotForAuth(auth, now, model)
+func newerRoutingQuotaBlocksVerify(ctx context.Context, auth *Auth, model string, started, now time.Time) bool {
+	snapshot := routingSnapshotForRequest(ctx, auth, now, model)
 	if !routingSnapshotExhausted(snapshot, now, model) {
 		return false
 	}
@@ -49,8 +49,8 @@ func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.T
 // Inference success proves availability, not remaining credits. Retire only old
 // evidence for the verified model/pool, preserving vendor receipt times and the
 // independent windows carried by a pre-verification in-flight probe.
-func supersedeVerifiedRoutingQuota(auth *Auth, model string, started, now time.Time) bool {
-	if newerRoutingQuotaBlocksVerify(auth, model, started, now) {
+func supersedeVerifiedRoutingQuota(ctx context.Context, auth *Auth, model string, started, now time.Time) bool {
+	if newerRoutingQuotaBlocksVerify(ctx, auth, model, started, now) {
 		return false
 	}
 	changed := markNativeQuotaVerified(auth, model, started)

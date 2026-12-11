@@ -63,11 +63,11 @@ func TestRoutingQuotaFreshExhaustionSurvivesOldResetReceipt(t *testing.T) {
 					if !routingQuotaExhausted(current, now.Add(2*time.Minute), "model") {
 						t.Fatal("older healthy completion erased fresh exhaustion")
 					}
-					if !newerRoutingQuotaBlocksVerify(current, "model", now.Add(-time.Minute), now.Add(time.Second)) {
+					if !newerRoutingQuotaBlocksVerify(context.Background(), current, "model", now.Add(-time.Minute), now.Add(time.Second)) {
 						t.Fatal("fresh exhaustion did not veto older verification")
 					}
 					verified := current.Clone()
-					if !supersedeVerifiedRoutingQuota(verified, "model", now.Add(time.Second), now.Add(2*time.Second)) || routingQuotaExhausted(verified, now.Add(2*time.Second), "model") {
+					if !supersedeVerifiedRoutingQuota(context.Background(), verified, "model", now.Add(time.Second), now.Add(2*time.Second)) || routingQuotaExhausted(verified, now.Add(2*time.Second), "model") {
 						t.Fatal("newer verification did not retire fresh exhaustion")
 					}
 					healthy.Del("X-Codex-Primary-Reset-At")

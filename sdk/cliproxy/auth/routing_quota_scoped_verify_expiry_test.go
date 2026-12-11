@@ -26,7 +26,7 @@ func TestRoutingQuotaNormalizedVerifyAcceptsIndependentInflightProbe(t *testing.
 	}
 	m.applyRoutingQuotaSnapshot(a, frame(&healthy), storedAt)
 	m.mu.Lock()
-	if !supersedeVerifiedRoutingQuota(m.auths[a.ID], "model-a", verifiedAt, verifiedAt) {
+	if !supersedeVerifiedRoutingQuota(context.Background(), m.auths[a.ID], "model-a", verifiedAt, verifiedAt) {
 		m.mu.Unlock()
 		t.Fatal("verify did not apply")
 	}

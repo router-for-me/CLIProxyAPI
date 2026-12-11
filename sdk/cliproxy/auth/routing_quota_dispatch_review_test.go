@@ -101,10 +101,10 @@ func TestRoutingQuotaVerifyIgnoresNewerAlreadyResetWindow(t *testing.T) {
 		{Name: "weekly", PeriodSeconds: 604800, RemainingFraction: &zero, ResetAt: now.Add(time.Hour), observedAt: started.Add(-time.Minute)},
 		{Name: "primary", PeriodSeconds: 18000, RemainingFraction: &zero, ResetAt: now.Add(-time.Second), observedAt: started.Add(time.Second)},
 	}}}}
-	if newerRoutingQuotaBlocksVerify(a, "model", started, now) {
+	if newerRoutingQuotaBlocksVerify(context.Background(), a, "model", started, now) {
 		t.Fatal("already-reset primary vetoed verification of old weekly exhaustion")
 	}
-	if !supersedeVerifiedRoutingQuota(a, "model", started, now) {
+	if !supersedeVerifiedRoutingQuota(context.Background(), a, "model", started, now) {
 		t.Fatal("verification did not retire old exhaustion")
 	}
 	if routingQuotaExhausted(a, now, "model") {

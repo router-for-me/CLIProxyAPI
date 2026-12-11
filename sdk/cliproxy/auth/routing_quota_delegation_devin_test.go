@@ -98,7 +98,7 @@ func TestRoutingQuotaDevinVerificationPreservesSiblingExpiry(t *testing.T) {
 		{PeriodSeconds: 18000, ResetAt: now.Add(time.Hour), RemainingFraction: &zero, Models: []string{"model-a"}},
 		{PeriodSeconds: 604800, ResetAt: now.Add(24 * time.Hour), RemainingFraction: &zero, Models: []string{"model-b"}},
 	}}}}
-	if !supersedeVerifiedRoutingQuota(a, "model-a", now, now) {
+	if !supersedeVerifiedRoutingQuota(context.Background(), a, "model-a", now, now) {
 		t.Fatal("verify did not retire model A")
 	}
 	ctx := context.WithValue(context.Background(), routingQuotaDevinModelCoolingKey{}, true)

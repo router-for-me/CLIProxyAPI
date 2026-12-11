@@ -2319,13 +2319,15 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 
 		routingQuotaVerification := result.OperatorVerify && !m.HomeEnabled()
+		var verificationQuotaContext context.Context
 		verifiedQuotaModel := ""
 		verificationStarted := now
 		retainRoutingQuota := false
 		if routingQuotaVerification {
+			verificationQuotaContext = m.withRoutingQuotaResolver(ctx)
 			verifiedQuotaModel = m.routingQuotaModelForResult(ctx, auth, modelKey, result)
 			verificationStarted = routingQuotaVerifyStartedAt(ctx, now)
-			retainRoutingQuota = usesEarliestReset(m.selector) && newerRoutingQuotaBlocksVerify(auth, verifiedQuotaModel, verificationStarted, now)
+			retainRoutingQuota = usesEarliestReset(m.selector) && newerRoutingQuotaBlocksVerify(verificationQuotaContext, auth, verifiedQuotaModel, verificationStarted, now)
 		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
 		if result.Success {
@@ -3113,7 +3115,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		if appliedVerification && routingQuotaVerification {
-			supersededRoutingQuota = supersedeVerifiedRoutingQuota(auth, verifiedQuotaModel, verificationStarted, now)
+			supersededRoutingQuota = supersedeVerifiedRoutingQuota(verificationQuotaContext, auth, verifiedQuotaModel, verificationStarted, now)
 		}
 
 		_ = m.persistLocked(ctx, auth)
