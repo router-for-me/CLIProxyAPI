@@ -3,10 +3,11 @@ package auth
 import (
 	"context"
 	"fmt"
-	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"net/http"
 	"testing"
 	"time"
+
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
 func TestRoutingQuotaLateResetCorrectionRestoresUsage(t *testing.T) {
@@ -81,5 +82,43 @@ func TestRoutingQuotaFreshResetOutlivesUsage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRoutingQuotaStaleResetMetadataCannotReleaseFreshExhaustion(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reverse=%v", provider, reverse), func(t *testing.T) {
+				base := time.Now().Truncate(time.Second).Add(-46 * time.Minute)
+				reset := base.Add(time.Hour)
+				metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(reset.Unix())}, "X-Codex-Primary-Window-Minutes": {"300"}}
+				usage := http.Header{"X-Codex-Primary-Used-Percent": {"100"}}
+				if provider == "claude" {
+					metadata = http.Header{"Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(reset.Unix())}}
+					usage = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}}
+				}
+				m := NewManager(nil, &EarliestResetSelector{}, nil)
+				a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+				if err != nil {
+					t.Fatal(err)
+				}
+				frames := []struct {
+					h  http.Header
+					at time.Time
+				}{{metadata, base}, {usage, base.Add(46 * time.Minute)}}
+				if reverse {
+					frames[0], frames[1] = frames[1], frames[0]
+				}
+				for _, frame := range frames {
+					ctx := internallogging.WithResponseHeadersHolder(context.Background())
+					internallogging.SetResponseHeadersAt(ctx, frame.h, frame.at)
+					m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+				}
+				current, _ := m.GetByID(a.ID)
+				if !routingQuotaExhausted(current, reset, "model") {
+					t.Fatal("expired metadata released fresh exhaustion")
+				}
+			})
+		}
 	}
 }

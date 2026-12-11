@@ -86,7 +86,7 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 			if old := previous.reset; old != nil {
 				frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
 				oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
-				if oldReset.After(at) {
+				if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || previous.usage == nil || !old.ResetProofAt.Equal(previous.usage.ObservedAt)) {
 					frame.ResetProofAt = old.ResetProofAt
 					if frame.ResetProofAt.IsZero() {
 						frame.ResetProofAt = old.ObservedAt
