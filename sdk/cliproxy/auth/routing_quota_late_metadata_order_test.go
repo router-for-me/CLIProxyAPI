@@ -107,42 +107,77 @@ func TestRoutingQuotaVerificationRetainsNewerMetadata(t *testing.T) {
 
 func TestRoutingQuotaLateFullContraction(t *testing.T) {
 	for _, provider := range []string{"codex", "claude"} {
-		for _, late := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/late=%v", provider, late), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					base := time.Now().Truncate(time.Second).Add(-2 * time.Minute)
-					usedKey, resetKey := "X-Codex-Primary-Used-Percent", "X-Codex-Primary-Reset-At"
-					healthy, exhausted := "20", "100"
-					if provider == "claude" {
-						usedKey, resetKey = "Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset"
-						healthy, exhausted = "0.2", "1"
-					}
-					m := NewManager(nil, &EarliestResetSelector{}, nil)
-					a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
-					if err != nil {
-						t.Fatal(err)
-					}
-					record := func(h http.Header, seconds int) {
-						ctx := internallogging.WithResponseHeadersHolder(context.Background())
-						internallogging.SetResponseHeadersAt(ctx, h, base.Add(time.Duration(seconds)*time.Second))
-						m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
-					}
-					record(http.Header{usedKey: {healthy}, resetKey: {fmt.Sprint(base.Add(time.Hour).Unix())}}, 0)
-					full := http.Header{usedKey: {exhausted}, resetKey: {fmt.Sprint(base.Add(time.Minute).Unix())}}
-					confirmation := http.Header{resetKey: {fmt.Sprint(base.Add(time.Hour).Unix())}}
-					if late {
-						record(confirmation, 70)
-						record(full, 40)
-					} else {
-						record(full, 40)
-						record(confirmation, 70)
-					}
-					current, _ := m.GetByID(a.ID)
-					if routingQuotaExhausted(current, base.Add(70*time.Second), "model") {
-						t.Fatal("late full contraction retained exhausted usage beyond its boundary")
-					}
+		for _, confirmationAt := range []int{50, 60, 70} {
+			for _, late := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/confirmation=%d/late=%v", provider, confirmationAt, late), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						base := time.Now().Truncate(time.Second).Add(-2 * time.Minute)
+						usedKey, resetKey := "X-Codex-Primary-Used-Percent", "X-Codex-Primary-Reset-At"
+						healthy, exhausted := "20", "100"
+						if provider == "claude" {
+							usedKey, resetKey = "Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset"
+							healthy, exhausted = "0.2", "1"
+						}
+						m := NewManager(nil, &EarliestResetSelector{}, nil)
+						a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+						if err != nil {
+							t.Fatal(err)
+						}
+						record := func(h http.Header, seconds int) {
+							ctx := internallogging.WithResponseHeadersHolder(context.Background())
+							internallogging.SetResponseHeadersAt(ctx, h, base.Add(time.Duration(seconds)*time.Second))
+							m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+						}
+						record(http.Header{usedKey: {healthy}, resetKey: {fmt.Sprint(base.Add(time.Hour).Unix())}}, 0)
+						full := http.Header{usedKey: {exhausted}, resetKey: {fmt.Sprint(base.Add(time.Minute).Unix())}}
+						confirmation := http.Header{resetKey: {fmt.Sprint(base.Add(time.Hour).Unix())}}
+						if late {
+							record(confirmation, confirmationAt)
+							record(full, 40)
+						} else {
+							record(full, 40)
+							record(confirmation, confirmationAt)
+						}
+						current, _ := m.GetByID(a.ID)
+						if got, want := routingQuotaExhausted(current, base.Add(70*time.Second), "model"), confirmationAt < 60; got != want {
+							t.Fatalf("exhaustion=%v, want %v", got, want)
+						}
+					})
 				})
-			})
+			}
 		}
 	}
+}
+
+func TestRoutingQuotaCompactedCorrectionCrossesLiveFullFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Now().Truncate(time.Second)
+		m := NewManager(nil, &EarliestResetSelector{}, nil)
+		a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := func(h http.Header, at time.Time) {
+			ctx := internallogging.WithResponseHeadersHolder(context.Background())
+			internallogging.SetResponseHeadersAt(ctx, h, at)
+			m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "model", Success: true})
+		}
+		old := poolTestHeaders("X-Codex-", 20, base.Add(30*time.Second))
+		record(old, base)
+		ctx := internallogging.WithResponseHeadersHolder(context.Background())
+		internallogging.SetResponseHeadersAt(ctx, old, base)
+		time.Sleep(15 * time.Second)
+		extension := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(120 * time.Second).Unix())}}
+		internallogging.MergeResponseHeaders(ctx, extension)
+		time.Sleep(5 * time.Second)
+		record(poolTestHeaders("X-Codex-", 100, base.Add(60*time.Second)), time.Now())
+		time.Sleep(20 * time.Second)
+		internallogging.MergeResponseHeaders(ctx, extension)
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "model", Success: true})
+		record(http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(30 * time.Second).Unix())}}, base.Add(10*time.Second))
+		current, _ := m.GetByID(a.ID)
+		if !routingQuotaExhausted(current, base.Add(60*time.Second), "model") {
+			t.Fatal("compacted correction lost the intervening full-frame proof")
+		}
+	})
 }
