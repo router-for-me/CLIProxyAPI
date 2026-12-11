@@ -220,6 +220,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
 			_, exists := dst.poolObservedAt[component]
 			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), routingQuotaMetadataReceipt(src, component, "Reset"), routingQuotaMetadataReceipt(dst, component, "Reset"), exists)
+			changed = retainRoutingWindowBoundary(&dst, &src, component, choice) || changed
 			if !choice.resetAt.IsZero() {
 				target := &dst
 				if choice.replace {
@@ -420,7 +421,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 }
 
 func codexWindowEvidence(q QuotaState, component string) RoutingQuotaWindow {
-	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset")}
+	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset"), windowStartedAt: q.poolObservedAt[component+"Window-Boundary"]}
 	if used, known := codexRoutingUsedPercent(q, component); known {
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 100)/100)
 	}

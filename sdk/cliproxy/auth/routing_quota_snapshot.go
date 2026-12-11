@@ -33,6 +33,7 @@ type RoutingQuotaWindow struct {
 	observedAt        time.Time
 	deniedAt          time.Time
 	resetObservedAt   time.Time
+	windowStartedAt   time.Time
 	nativeWindow      bool
 	healthyStatus     bool
 }
@@ -421,7 +422,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset")})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"]})
 	}
 	return snapshot
 }
