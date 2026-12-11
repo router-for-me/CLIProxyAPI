@@ -202,7 +202,8 @@ routing:
   # earliest-reset prefers the soonest known quota reset within the highest priority tier.
   # Weekly windows take precedence; otherwise the nearest reported reset is used.
   # Native quota observations and all registered quota plugins (including ZCode) are supported.
-  # Available quota probes run every 15 minutes; equal/unknown reset times use round-robin.
+  # Available quota probes run every 15 minutes. Known resets rank ahead of unknown resets.
+  # Equal known resets, or a pool with no known resets, use round-robin; passive-only accounts are not explored.
   # Observations expire after 45 minutes without a successful probe or passive response.
   # Existing session affinity still applies. No external timer or priority rewriting is needed.
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
