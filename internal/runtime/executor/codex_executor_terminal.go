@@ -522,19 +522,21 @@ func codexErrorCodeOf(errorBody []byte) string {
 	return ""
 }
 
-// isCodexTransientCapacityError covers every Codex capacity rejection that
-// is transient and model-scoped: the legacy model-at-capacity wording and
-// the per-turn admission rejection. An explicit error code other than the
-// capacity codes keeps its existing handling, so a generic
+// isCodexTransientCapacityError covers Codex capacity and request-rate
+// rejections that are transient and model-scoped. An explicit error code other
+// than the known transient codes keeps its existing handling, so a generic
 // rate_limit_exceeded rejection is never downgraded by message text.
 func isCodexTransientCapacityError(errorBody []byte) bool {
 	if code := codexErrorCodeOf(errorBody); code != "" &&
 		!strings.EqualFold(code, "turn_rate_limit_exceeded") &&
 		!strings.EqualFold(code, "model_at_capacity") &&
-		!strings.EqualFold(code, "model_is_at_capacity") {
+		!strings.EqualFold(code, "model_is_at_capacity") &&
+		!strings.EqualFold(code, "route_rate_limit_exceeded") {
 		return false
 	}
-	return isCodexModelCapacityError(errorBody) || isCodexTurnRateLimitError(errorBody)
+	return isCodexModelCapacityError(errorBody) ||
+		isCodexTurnRateLimitError(errorBody) ||
+		strings.EqualFold(codexErrorCodeOf(errorBody), "route_rate_limit_exceeded")
 }
 
 func isCodexModelCapacityError(errorBody []byte) bool {
