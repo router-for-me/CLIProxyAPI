@@ -408,7 +408,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "codex":
 		h.RequestCodexToken(c)
 	case "antigravity":
-		h.RequestAntigravityToken(c)
+		h.requestAntigravityToken(c, true)
 	case "kimi":
 		h.RequestKimiToken(c)
 	case "kimi-ai":
@@ -417,8 +417,12 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestXAIToken(c)
 	case "devin":
 		h.RequestDevinToken(c)
+	case "copilot":
+		h.requestCopilotToken(c)
 	case "meta":
 		h.RequestMetaToken(c)
+	case "google-ultra":
+		h.RequestGoogleUltraToken(c)
 	default:
 		if !h.ServePluginAuthURL(c) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "provider_not_found"})

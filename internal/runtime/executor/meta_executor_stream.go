@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -21,8 +22,8 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "meta"); errExpand != nil {
-		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+		return nil, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeMetaCompactionStream(ctx, auth, req, opts)
@@ -55,7 +56,7 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 	applyMetaAPIHeaders(httpReq, enriched, token, true, opts.Headers, prepared.effectiveModel)
 	e.recordMetaRequest(ctx, enriched, url, httpReq.Header.Clone(), prepared.body)
 
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, enriched, 0)
+	httpClient := helps.NewMetaHTTPClient(ctx, e.cfg, enriched, token, helps.MetaTransportLaneResponses, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
@@ -64,6 +65,9 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		if httpResp.StatusCode == http.StatusUnauthorized || httpResp.StatusCode == http.StatusForbidden {
+			helps.CloseMetaAuthIdleTransports(enriched, token)
+		}
 		data, errRead := io.ReadAll(httpResp.Body)
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("meta executor: close response body error: %v", errClose)
@@ -89,11 +93,21 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		scanner.Buffer(nil, 52_428_800)
 		claudeInputTokens := helps.NewClaudeInputTokenState(prepared.from, prepared.to, prepared.responseFormat, prepared.originalPayload)
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		var terminalDelivered bool
+		defer func() {
+			if errCtx := ctx.Err(); errCtx != nil && !terminalDelivered {
+				if !streamUsage.PublishFailure(ctx, reporter, errCtx) {
+					reporter.PublishFailure(ctx, errCtx)
+				}
+				return
+			}
+			streamUsage.Publish(ctx, reporter)
+		}()
 		var param any
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
-		var terminalDelivered bool
+		var outputTracker helps.ResponsesStreamOutputTracker
+		var sawEventHeader bool
 		emitTranslatedLine := func(translatedLine []byte) bool {
 			lines, errBridge := prepared.applyPatch.Stream(translatedLine)
 			if errBridge != nil {
@@ -133,6 +147,7 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			trimmedLine := bytes.TrimSpace(line)
 			if bytes.HasPrefix(trimmedLine, metaEventTag) {
+				sawEventHeader = true
 				eventName := bytes.TrimSpace(trimmedLine[len(metaEventTag):])
 				if bytes.Equal(eventName, []byte(metaSubscriptionUsageEventType)) {
 					if pendingEventLine != nil {
@@ -209,14 +224,44 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				}
 				return
 			}
+			var synthEvents [][]byte
 			switch eventType {
 			case "response.output_item.done":
 				xaiCollectOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
-			case "response.completed", "response.incomplete":
+				outputTracker.Observe(eventType, eventData)
+			case "response.completed", "response.incomplete", "response.done":
 				if detail, ok := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); ok {
 					streamUsage.Observe(detail, true)
 				}
 				eventData = patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
+				synthEvents, eventData = outputTracker.SynthesizeMissingOutputEvents(eventData)
+				if eventType == "response.done" && prepared.responseFormat != sdktranslator.FormatOpenAIResponse {
+					var normalizedType string
+					normalizedType, eventData = normalizeMetaTerminalEventForTranslation(eventData, eventType)
+					if pendingEventLine != nil {
+						trimmedPending := bytes.TrimSpace(pendingEventLine)
+						if bytes.HasPrefix(trimmedPending, metaEventTag) && bytes.Equal(bytes.TrimSpace(trimmedPending[len(metaEventTag):]), []byte("response.done")) {
+							pendingEventLine = []byte("event: " + normalizedType)
+						}
+					}
+				}
+			default:
+				outputTracker.Observe(eventType, eventData)
+			}
+			for _, synthEvent := range synthEvents {
+				if sawEventHeader || pendingEventLine != nil {
+					if synthType := ojson.GetBytesNoCopy(synthEvent, "type").String(); synthType != "" {
+						if !emitTranslatedLine([]byte("event: " + synthType)) {
+							return
+						}
+					}
+				}
+				if !emitTranslatedLine(append([]byte("data: "), synthEvent...)) {
+					return
+				}
+				if !emitTranslatedLine([]byte{}) {
+					return
+				}
 			}
 			if pendingEventLine != nil {
 				if !emitTranslatedLine(pendingEventLine) {
@@ -227,7 +272,7 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			if !emitTranslatedLine(append([]byte("data: "), eventData...)) {
 				return
 			}
-			if eventType == "response.completed" || eventType == "response.incomplete" {
+			if isMetaTerminalResponseEvent(eventType) {
 				terminalDelivered = true
 			}
 		}
@@ -264,11 +309,26 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				return
 			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.PublishFailure(ctx, errScan)
+			if !streamUsage.PublishFailure(ctx, reporter, errScan) {
+				reporter.PublishFailure(ctx, errScan)
+			}
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():
 			}
+			return
+		}
+		if ctx.Err() != nil || terminalDelivered {
+			return
+		}
+		truncErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before terminal event", streamTruncated: true}
+		helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
+		if !streamUsage.PublishFailure(ctx, reporter, truncErr) {
+			reporter.PublishFailure(ctx, truncErr)
+		}
+		select {
+		case out <- cliproxyexecutor.StreamChunk{Err: truncErr}:
+		case <-ctx.Done():
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil

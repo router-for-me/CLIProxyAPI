@@ -5,11 +5,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -585,7 +588,12 @@ func TestFetchOAuthProfile(t *testing.T) {
 					StatusCode: http.StatusOK,
 					Body: io.NopCloser(strings.NewReader(`{
 						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"user@example.com"},
-						"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Example Org"}
+						"organization":{
+							"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+							"name":"Example Org",
+							"organization_type":"claude_pro",
+							"rate_limit_tier":"default_claude_pro"
+						}
 					}`)),
 					Header:  make(http.Header),
 					Request: req,
@@ -604,6 +612,9 @@ func TestFetchOAuthProfile(t *testing.T) {
 	if profile.Organization.UUID != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" || profile.Organization.Name != "Example Org" {
 		t.Fatalf("organization = %#v, want upstream profile organization", profile.Organization)
 	}
+	if profile.Organization.OrganizationType != "claude_pro" || profile.Organization.RateLimitTier != "default_claude_pro" {
+		t.Fatalf("organization plan = %q/%q, want claude_pro/default_claude_pro", profile.Organization.OrganizationType, profile.Organization.RateLimitTier)
+	}
 }
 
 func TestUpdateTokenStoragePreservesAccountWhenRefreshOmitsIt(t *testing.T) {
@@ -612,6 +623,8 @@ func TestUpdateTokenStoragePreservesAccountWhenRefreshOmitsIt(t *testing.T) {
 		AccountUUID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 		OrganizationUUID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 		OrganizationName: "Example Org",
+		OrganizationType: "claude_pro",
+		RateLimitTier:    "default_claude_pro",
 	}
 	(&ClaudeAuth{}).UpdateTokenStorage(storage, &ClaudeTokenData{
 		AccessToken:  "new-access",
@@ -627,5 +640,396 @@ func TestUpdateTokenStoragePreservesAccountWhenRefreshOmitsIt(t *testing.T) {
 	}
 	if storage.OrganizationUUID != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" || storage.OrganizationName != "Example Org" {
 		t.Fatalf("organization = %q/%q, want preserved", storage.OrganizationUUID, storage.OrganizationName)
+	}
+	if storage.OrganizationType != "claude_pro" || storage.RateLimitTier != "default_claude_pro" {
+		t.Fatalf("plan metadata = %q/%q, want preserved", storage.OrganizationType, storage.RateLimitTier)
+	}
+
+	(&ClaudeAuth{}).UpdateTokenStorage(storage, &ClaudeTokenData{
+		AccessToken:      "upgraded-access",
+		RefreshToken:     "upgraded-refresh",
+		OrganizationType: " claude_max ",
+		RateLimitTier:    " default_claude_max_20x ",
+		Expire:           "2099-01-02T00:00:00Z",
+	})
+	if storage.OrganizationType != "claude_max" || storage.RateLimitTier != "default_claude_max_20x" {
+		t.Fatalf("upgraded plan metadata = %q/%q, want claude_max/default_claude_max_20x", storage.OrganizationType, storage.RateLimitTier)
+	}
+}
+
+func TestExchangeCodeForTokensPersistsPlanMetadataToFile(t *testing.T) {
+	auth := &ClaudeAuth{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case TokenURL:
+					return jsonResponse(req, `{
+						"access_token":"access",
+						"refresh_token":"refresh",
+						"token_type":"Bearer",
+						"expires_in":3600,
+						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"max@example.com"},
+						"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Max Org"}
+					}`), nil
+				case ProfileURL:
+					return jsonResponse(req, `{
+						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"max@example.com"},
+						"organization":{
+							"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+							"name":"Max Org",
+							"organization_type":"claude_max",
+							"rate_limit_tier":"default_claude_max_20x"
+						}
+					}`), nil
+				case RolesURL:
+					return jsonResponse(req, `{"roles":[]}`), nil
+				default:
+					t.Fatalf("unexpected OAuth request URL %s", req.URL)
+					return nil, nil
+				}
+			}),
+		},
+	}
+
+	bundle, errExchange := auth.ExchangeCodeForTokens(context.Background(), "code", "state", &PKCECodes{CodeVerifier: "verifier"})
+	if errExchange != nil {
+		t.Fatalf("ExchangeCodeForTokens() error = %v", errExchange)
+	}
+	storage := auth.CreateTokenStorage(bundle)
+	outPath := t.TempDir() + "/claude-max.json"
+	if errSave := storage.SaveTokenToFile(outPath); errSave != nil {
+		t.Fatalf("SaveTokenToFile() error = %v", errSave)
+	}
+	raw, errRead := os.ReadFile(outPath)
+	if errRead != nil {
+		t.Fatalf("ReadFile() error = %v", errRead)
+	}
+	var persisted map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &persisted); errUnmarshal != nil {
+		t.Fatalf("Unmarshal() error = %v", errUnmarshal)
+	}
+	if got := persisted["organization_type"]; got != "claude_max" {
+		t.Fatalf("persisted organization_type = %#v, want claude_max", got)
+	}
+	if got := persisted["rate_limit_tier"]; got != "default_claude_max_20x" {
+		t.Fatalf("persisted rate_limit_tier = %#v, want default_claude_max_20x", got)
+	}
+
+	// Verify optional plan fields are omitted from the saved JSON when absent upstream.
+	plainStorage := &ClaudeTokenStorage{
+		AccessToken:      "access",
+		RefreshToken:     "refresh",
+		Email:            "plain@example.com",
+		AccountUUID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		OrganizationUUID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		OrganizationName: "Plain Org",
+		Expire:           "2099-01-01T00:00:00Z",
+	}
+	plainPath := t.TempDir() + "/claude-plain.json"
+	if errSave := plainStorage.SaveTokenToFile(plainPath); errSave != nil {
+		t.Fatalf("SaveTokenToFile(plain) error = %v", errSave)
+	}
+	plainRaw, errReadPlain := os.ReadFile(plainPath)
+	if errReadPlain != nil {
+		t.Fatalf("ReadFile(plain) error = %v", errReadPlain)
+	}
+	var plainPersisted map[string]any
+	if errUnmarshal := json.Unmarshal(plainRaw, &plainPersisted); errUnmarshal != nil {
+		t.Fatalf("Unmarshal(plain) error = %v", errUnmarshal)
+	}
+	if _, exists := plainPersisted["organization_type"]; exists {
+		t.Fatalf("plain storage unexpectedly persisted organization_type: %#v", plainPersisted["organization_type"])
+	}
+	if _, exists := plainPersisted["rate_limit_tier"]; exists {
+		t.Fatalf("plain storage unexpectedly persisted rate_limit_tier: %#v", plainPersisted["rate_limit_tier"])
+	}
+}
+
+func TestRefreshTokensPopulatesPlanMetadataFromProfile(t *testing.T) {
+	resetClaudeRefreshState()
+	t.Cleanup(resetClaudeRefreshState)
+
+	auth := &ClaudeAuth{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case RefreshTokenURL:
+					return jsonResponse(req, `{
+						"access_token":"refreshed-access",
+						"refresh_token":"refreshed-refresh",
+						"token_type":"Bearer",
+						"expires_in":3600
+					}`), nil
+				case ProfileURL:
+					return jsonResponse(req, `{
+						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"pro@example.com"},
+						"organization":{
+							"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+							"name":"Pro Org",
+							"organization_type":" claude_pro ",
+							"rate_limit_tier":" default_claude_pro "
+						}
+					}`), nil
+				default:
+					t.Fatalf("unexpected OAuth request URL %s", req.URL)
+					return nil, nil
+				}
+			}),
+		},
+	}
+
+	td, errRefresh := auth.RefreshTokens(context.Background(), "refresh-token-plan-test")
+	if errRefresh != nil {
+		t.Fatalf("RefreshTokens() error = %v", errRefresh)
+	}
+	if !td.ProfileResolved {
+		t.Fatal("ProfileResolved = false, want true when profile lookup succeeded")
+	}
+	if td.OrganizationType != "claude_pro" || td.RateLimitTier != "default_claude_pro" {
+		t.Fatalf("refreshed plan metadata = %q/%q, want claude_pro/default_claude_pro", td.OrganizationType, td.RateLimitTier)
+	}
+}
+
+func TestRefreshTokensFallsBackToTokenResponsePlanWhenProfileFails(t *testing.T) {
+	resetClaudeRefreshState()
+	t.Cleanup(resetClaudeRefreshState)
+
+	auth := &ClaudeAuth{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case RefreshTokenURL:
+					return jsonResponse(req, `{
+						"access_token":"refreshed-access",
+						"refresh_token":"refreshed-refresh",
+						"token_type":"Bearer",
+						"expires_in":3600,
+						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"max@example.com"},
+						"organization":{
+							"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+							"name":"Max Org",
+							"organization_type":" claude_max ",
+							"rate_limit_tier":" default_claude_max_5x "
+						}
+					}`), nil
+				case ProfileURL:
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Body:       io.NopCloser(strings.NewReader(`{"error":"upstream unavailable"}`)),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				default:
+					t.Fatalf("unexpected OAuth request URL %s", req.URL)
+					return nil, nil
+				}
+			}),
+		},
+	}
+
+	td, errRefresh := auth.RefreshTokens(context.Background(), "refresh-token-fallback-plan-test")
+	if errRefresh != nil {
+		t.Fatalf("RefreshTokens() error = %v", errRefresh)
+	}
+	if td.ProfileResolved {
+		t.Fatal("ProfileResolved = true, want false when profile lookup failed")
+	}
+	if td.OrganizationType != "claude_max" || td.RateLimitTier != "default_claude_max_5x" {
+		t.Fatalf("fallback plan metadata = %q/%q, want claude_max/default_claude_max_5x", td.OrganizationType, td.RateLimitTier)
+	}
+	if td.Email != "max@example.com" || td.AccountUUID != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" || td.OrganizationUUID != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+		t.Fatalf("fallback token response identity was not preserved: %#v", td)
+	}
+}
+
+func TestUpdateTokenStorageClearsOmittedPlanWhenProfileResolved(t *testing.T) {
+	storage := &ClaudeTokenStorage{
+		Email:            "user@example.com",
+		AccountUUID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		OrganizationUUID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		OrganizationName: "Example Org",
+		OrganizationType: "claude_max",
+		RateLimitTier:    "default_claude_max_20x",
+	}
+
+	// Authoritative profile response returns claude_pro without rate_limit_tier:
+	// stale rate_limit_tier must be cleared instead of mixed with the new plan.
+	(&ClaudeAuth{}).UpdateTokenStorage(storage, &ClaudeTokenData{
+		AccessToken:      "downgraded-access",
+		RefreshToken:     "downgraded-refresh",
+		OrganizationType: "claude_pro",
+		RateLimitTier:    "",
+		ProfileResolved:  true,
+		Expire:           "2099-01-03T00:00:00Z",
+	})
+	if storage.OrganizationType != "claude_pro" {
+		t.Fatalf("OrganizationType = %q, want claude_pro", storage.OrganizationType)
+	}
+	if storage.RateLimitTier != "" {
+		t.Fatalf("RateLimitTier = %q, want cleared empty string", storage.RateLimitTier)
+	}
+}
+
+func TestRefreshAndExchangeProfileReplacesBothPlanFieldsAuthoritatively(t *testing.T) {
+	resetClaudeRefreshState()
+	t.Cleanup(resetClaudeRefreshState)
+
+	auth := &ClaudeAuth{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case TokenURL:
+					return jsonResponse(req, `{
+						"access_token":"access",
+						"refresh_token":"refresh",
+						"token_type":"Bearer",
+						"expires_in":3600,
+						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"pro@example.com"},
+						"organization":{
+							"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+							"name":"Org",
+							"organization_type":"claude_max",
+							"rate_limit_tier":"default_claude_max_20x"
+						}
+					}`), nil
+				case ProfileURL:
+					return jsonResponse(req, `{
+						"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"pro@example.com"},
+						"organization":{
+							"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+							"name":"Org",
+							"organization_type":"claude_pro"
+						}
+					}`), nil
+				case RolesURL:
+					return jsonResponse(req, `{"roles":[]}`), nil
+				default:
+					t.Fatalf("unexpected OAuth request URL %s", req.URL)
+					return nil, nil
+				}
+			}),
+		},
+	}
+
+	// Token response claims Max 20x, but authoritative profile reports Pro with no rate_limit_tier.
+	td, errRefresh := auth.RefreshTokens(context.Background(), "refresh-authoritative-replace")
+	if errRefresh != nil {
+		t.Fatalf("RefreshTokens() error = %v", errRefresh)
+	}
+	if !td.ProfileResolved {
+		t.Fatal("RefreshTokens() ProfileResolved = false, want true")
+	}
+	if td.OrganizationType != "claude_pro" || td.RateLimitTier != "" {
+		t.Fatalf("RefreshTokens() plan = %q/%q, want claude_pro/empty", td.OrganizationType, td.RateLimitTier)
+	}
+
+	bundle, errExchange := auth.ExchangeCodeForTokens(context.Background(), "code", "state", &PKCECodes{CodeVerifier: "verifier"})
+	if errExchange != nil {
+		t.Fatalf("ExchangeCodeForTokens() error = %v", errExchange)
+	}
+	if !bundle.TokenData.ProfileResolved {
+		t.Fatal("ExchangeCodeForTokens() ProfileResolved = false, want true")
+	}
+	if bundle.TokenData.OrganizationType != "claude_pro" || bundle.TokenData.RateLimitTier != "" {
+		t.Fatalf("ExchangeCodeForTokens() plan = %q/%q, want claude_pro/empty", bundle.TokenData.OrganizationType, bundle.TokenData.RateLimitTier)
+	}
+}
+
+func TestRefreshTokens_AccountOnHoldExposesStatusAndCode(t *testing.T) {
+	resetClaudeRefreshState()
+	defer resetClaudeRefreshState()
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "account_on_hold_with_restricted_uri",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error": "invalid_grant", "error_description": "account_on_hold", "error_uri": "https://claude.ai/restricted?ref=TS-12345"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "account_on_hold",
+		},
+		{
+			name:       "restricted_uri_without_account_on_hold_description",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error": "invalid_grant", "error_description": "restricted", "error_uri": "https://claude.ai/restricted"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "account_on_hold",
+		},
+		{
+			name:       "generic_invalid_grant_not_account_on_hold",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error": "invalid_grant", "error_description": "Bad Request"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "",
+		},
+		{
+			name:       "unstructured_plaintext_negation_not_account_on_hold",
+			statusCode: http.StatusBadRequest,
+			body:       "invalid_grant: token expired; not account_on_hold",
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "",
+		},
+		{
+			name:       "server_500_not_account_on_hold",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"error": "invalid_grant", "error_description": "account_on_hold"}`,
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "",
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			auth := &ClaudeAuth{
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						attempts.Add(1)
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					}),
+				},
+			}
+
+			maxRetries := 3
+			if tc.statusCode >= http.StatusInternalServerError {
+				maxRetries = 1
+			}
+			_, errRefresh := auth.RefreshTokensWithRetry(context.Background(), "rt-on-hold-"+string(rune('a'+i)), maxRetries)
+			if errRefresh == nil {
+				t.Fatal("RefreshTokensWithRetry() error = nil, want non-nil")
+			}
+			if tc.statusCode == http.StatusBadRequest && attempts.Load() != 1 {
+				t.Fatalf("HTTP 400 refresh attempts = %d, want 1", attempts.Load())
+			}
+
+			var sc interface{ StatusCode() int }
+			if !errors.As(errRefresh, &sc) || sc.StatusCode() != tc.wantStatus {
+				t.Fatalf("StatusCode() = %v (present=%v), want %d", func() int {
+					if sc == nil {
+						return 0
+					}
+					return sc.StatusCode()
+				}(), sc != nil, tc.wantStatus)
+			}
+
+			var ec interface{ ErrorCode() string }
+			gotCode := ""
+			if errors.As(errRefresh, &ec) && ec != nil {
+				gotCode = ec.ErrorCode()
+			}
+			if gotCode != tc.wantCode {
+				t.Fatalf("ErrorCode() = %q, want %q", gotCode, tc.wantCode)
+			}
+		})
 	}
 }

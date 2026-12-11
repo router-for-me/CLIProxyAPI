@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -34,10 +35,12 @@ type ClaudeExecutor struct {
 	requestLogProvider      string
 	upstreamModelNormalizer func(string) string
 	oauthProfileFetcher     claudeOAuthProfileFetcher
+	oauthTokenRefresher     claudeOAuthTokenRefresher
 	// oauthToolAliases is shared by every ForAPIKey copy of this executor;
 	// constructors allocate it so copies made per request reuse one store.
 	oauthToolAliases *claudeOAuthToolAliasStore
 	threadBetas      *helps.ClaudeThreadBetaStore
+	advisorOwners    *helps.ClaudeAdvisorOwnerStore
 }
 
 type claudeOAuthCancellationError struct {
@@ -121,7 +124,7 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 	if doc == nil {
 		return report, false
 	}
-	messages := doc.Get("messages")
+	messages, hasDuplicateMessages := sigcompat.ExtractObjectFieldCheckingDuplicate(doc.Get("@this"), "messages")
 	if !messages.IsArray() {
 		return report, false
 	}
@@ -130,18 +133,18 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 	var droppedMessages []int
 
 	for i, message := range messageResults {
-		content := message.Get("content")
+		content, hasDuplicateContent := sigcompat.ExtractObjectFieldCheckingDuplicate(message, "content")
 		if !content.IsArray() {
 			continue
 		}
+		hasDuplicateAncestors := hasDuplicateMessages || hasDuplicateContent
 		contentResults := content.Array()
 		var droppedParts []int
 
 		for j, part := range contentResults {
-			partPath := fmt.Sprintf("messages.%d.content.%d", i, j)
 			partType := part.Get("type").String()
 			if partType == "tool_use" {
-				if stripClaudeToolUseProvenanceFieldsDoc(doc, partPath) {
+				if sigcompat.StripClaudeToolUseProvenanceFieldsDoc(doc, part, i, j, hasDuplicateAncestors) {
 					modified = true
 					report.DroppedSignatures++
 				}
@@ -153,6 +156,7 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 			rawSignature := part.Get("signature").String()
 			if sigcompat.IsCodexCommentarySignatureMarker(rawSignature) {
 				if text := part.Get("thinking").String(); text != "" {
+					partPath := fmt.Sprintf("messages.%d.content.%d", i, j)
 					_ = doc.Set(partPath+".type", "text")
 					_ = doc.Delete(partPath + ".thinking")
 					_ = doc.Delete(partPath + ".signature")
@@ -178,15 +182,18 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 			case sigcompat.SignatureActionPreserve:
 				report.Preserved++
 				if decision.NormalizedSignature != "" && decision.NormalizedSignature != rawSignature {
+					partPath := fmt.Sprintf("messages.%d.content.%d", i, j)
 					_ = doc.Set(partPath+".signature", decision.NormalizedSignature)
 					modified = true
 				}
 			case sigcompat.SignatureActionReplaceWithGeminiBypass:
 				report.ReplacedSignatures++
+				partPath := fmt.Sprintf("messages.%d.content.%d", i, j)
 				_ = doc.Set(partPath+".signature", decision.ReplacementSignature)
 				modified = true
 			case sigcompat.SignatureActionDropSignature:
 				report.DroppedSignatures++
+				partPath := fmt.Sprintf("messages.%d.content.%d", i, j)
 				_ = doc.Delete(partPath + ".signature")
 				modified = true
 			default:
@@ -211,28 +218,6 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 		_ = doc.Delete(fmt.Sprintf("messages.%d", droppedMessages[k]))
 	}
 	return report, modified
-}
-
-func stripClaudeToolUseProvenanceFieldsDoc(doc *ojson.Doc, partPath string) bool {
-	changed := false
-	for _, relPath := range []string{"signature", "thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "model"} {
-		sigPath := partPath + "." + relPath
-		if !doc.Get(sigPath).Exists() {
-			continue
-		}
-		if doc.Delete(sigPath) == nil {
-			changed = true
-		}
-	}
-	for _, objPath := range []string{partPath + ".extra_content.google", partPath + ".extra_content"} {
-		res := doc.Get(objPath)
-		if res.Exists() && res.IsObject() && len(res.Map()) == 0 {
-			if doc.Delete(objPath) == nil {
-				changed = true
-			}
-		}
-	}
-	return changed
 }
 
 // sanitizeClaudeWebSearchDomains removes empty allowed_domains/blocked_domains
@@ -382,8 +367,16 @@ func stripTranslatedDefaultMaxTokens(from sdktranslator.Format, originalPayload,
 			return originalTranslated
 		}
 	case sdktranslator.FormatGemini:
-		if hasExplicitMaxTokens("generationConfig.maxOutputTokens") {
-			return originalTranslated
+		genConfig := ojson.GetBytesNoCopy(originalPayload, "generationConfig")
+		if !genConfig.Exists() || !genConfig.IsObject() {
+			genConfig = ojson.GetBytesNoCopy(originalPayload, "generation_config")
+		}
+		if genConfig.Exists() && genConfig.IsObject() {
+			for _, key := range []string{"maxOutputTokens", "max_output_tokens"} {
+				if v := genConfig.Get(key); v.Exists() && v.Type == ojson.Number && v.Int() > 0 {
+					return originalTranslated
+				}
+			}
 		}
 	default:
 		return originalTranslated
@@ -396,7 +389,51 @@ func stripTranslatedDefaultMaxTokens(from sdktranslator.Format, originalPayload,
 }
 
 func NewClaudeExecutor(cfg *config.Config) *ClaudeExecutor {
-	return &ClaudeExecutor{cfg: cfg, oauthToolAliases: &claudeOAuthToolAliasStore{}, threadBetas: &helps.ClaudeThreadBetaStore{}}
+	return &ClaudeExecutor{
+		cfg:              cfg,
+		oauthToolAliases: &claudeOAuthToolAliasStore{},
+		threadBetas:      &helps.ClaudeThreadBetaStore{},
+		advisorOwners:    helps.NewClaudeAdvisorOwnerStore(),
+	}
+}
+
+func (e *ClaudeExecutor) claudeAdvisorOwnerStore() *helps.ClaudeAdvisorOwnerStore {
+	claudeOAuthToolAliasStoreInitMu.Lock()
+	defer claudeOAuthToolAliasStoreInitMu.Unlock()
+	if e.advisorOwners == nil {
+		e.advisorOwners = helps.NewClaudeAdvisorOwnerStore()
+	}
+	return e.advisorOwners
+}
+
+func claudeAdvisorCredentialOwner(auth *cliproxyauth.Auth, apiKey string) string {
+	if identity := claudeDiagnosticsCredentialIdentity(auth); identity != "" {
+		return identity
+	}
+	if key := strings.TrimSpace(apiKey); key != "" {
+		return "key:" + kvstore.HashKeyPart(key)
+	}
+	return ""
+}
+
+func (e *ClaudeExecutor) stripForeignClaudeAdvisorBlocksDoc(ctx context.Context, auth *cliproxyauth.Auth, apiKey string, doc *ojson.Doc) *helps.ClaudeAdvisorRequestState {
+	if e == nil || doc == nil {
+		return nil
+	}
+	owner := claudeAdvisorCredentialOwner(auth, apiKey)
+	if owner == "" {
+		return nil
+	}
+	scope := e.upstreamRequestLogProvider()
+	state, stripped := e.claudeAdvisorOwnerStore().StripForeignAdvisorBlocksDoc(ctx, doc, scope, owner)
+	if stripped > 0 {
+		helps.LogWithRequestID(ctx).WithFields(log.Fields{
+			"component":       "advisor_sanitizer",
+			"executor":        scope,
+			"stripped_blocks": stripped,
+		}).Debug("claude executor: stripped foreign advisor blocks before upstream")
+	}
+	return state
 }
 
 func (e *ClaudeExecutor) prepareClaudeThreadBetas(ctx context.Context, request *http.Request, auth *cliproxyauth.Auth, body []byte, extraBetas []string, payloadBetasConfigured bool, incomingHeaders http.Header, uncloak bool, metadataSets ...map[string]any) (*helps.ClaudeThreadBetaRequest, error) {

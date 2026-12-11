@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -189,5 +190,253 @@ func TestMergeStreamUsageDetailKeepsInconsistentClaudeDeltaInconsistent(t *testi
 	merged := MergeStreamUsageDetail(initial, delta)
 	if !merged.TokenBreakdown.Valid() || merged.TokenBreakdown.Quality != usage.TokenAccountingQualityInconsistent {
 		t.Fatalf("token breakdown = %+v, want valid inconsistent breakdown", merged.TokenBreakdown)
+	}
+}
+
+func TestObservePluginExecutorStreamTTFTCoalescedChunks(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		protocol          string
+		provider          string
+		payload           string
+		wantTTFT          bool
+		wantFirstPacket   bool
+		wantResponseModel string
+	}{
+		{
+			name:     "responses coalesced event created and text delta",
+			protocol: "openai-response",
+			provider: "codex",
+			payload: "event: response.created\n" +
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n" +
+				"event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+			wantTTFT:          true,
+			wantFirstPacket:   true,
+			wantResponseModel: "gpt-5",
+		},
+		{
+			name:     "codex coalesced comment and text delta",
+			protocol: "codex",
+			provider: "codex",
+			payload: ": keep-alive\n\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses coalesced data-only created and text delta",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses single event with event header",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses multiline sse data event",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "event: response.output_text.delta\n" +
+				"data: {\n" +
+				"data:   \"type\": \"response.output_text.delta\",\n" +
+				"data:   \"delta\": \"hello\"\n" +
+				"data: }\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses coalesced delta and completed preserves response model",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n" +
+				"event: response.completed\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.2\"}}\n\n",
+			wantTTFT:          true,
+			wantFirstPacket:   true,
+			wantResponseModel: "gpt-5.2",
+		},
+		{
+			name:     "responses coalesced init events only keeps ttft unset",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "event: response.created\n" +
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n" +
+				"event: response.in_progress\n" +
+				"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+			wantTTFT:        false,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "claude coalesced message_start and content_block_delta",
+			protocol: "claude",
+			provider: "claude",
+			payload: "event: message_start\n" +
+				"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-6\"}}\n\n" +
+				"event: content_block_delta\n" +
+				"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+			wantTTFT:          true,
+			wantFirstPacket:   true,
+			wantResponseModel: "claude-sonnet-4-6",
+		},
+		{
+			name:     "claude coalesced handshake and ping only keeps ttft unset",
+			protocol: "claude",
+			provider: "claude",
+			payload: "event: message_start\n" +
+				"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n" +
+				"event: ping\n" +
+				"data: {\"type\":\"ping\"}\n\n",
+			wantTTFT:        false,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "gemini coalesced usage metadata and text candidate",
+			protocol: "gemini",
+			provider: "gemini",
+			payload: "data: {\"usageMetadata\":{\"promptTokenCount\":5}}\n\n" +
+				"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "antigravity coalesced comment and text candidate",
+			protocol: "antigravity",
+			provider: "antigravity",
+			payload: ": keep-alive\n\n" +
+				"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "chat coalesced role chunk and content delta",
+			protocol: "openai",
+			provider: "openai",
+			payload: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "chat coalesced role-only chunks keeps ttft unset",
+			protocol: "openai",
+			provider: "openai",
+			payload: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{}}]}\n\n",
+			wantTTFT:        false,
+			wantFirstPacket: true,
+		},
+		{
+			name:            "responses single pretty-printed json payload",
+			protocol:        "openai-response",
+			provider:        "openai",
+			payload:         "{\n  \"type\": \"response.output_text.delta\",\n  \"delta\": \"hello\"\n}",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses coalesced json-like sse comment and text delta",
+			protocol: "openai-response",
+			provider: "codex",
+			payload: ": {\"heartbeat\":true}\n\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses multiline sse data with interleaved event metadata",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "data: {\n" +
+				"event: response.output_text.delta\n" +
+				"data:   \"type\": \"response.output_text.delta\",\n" +
+				"data:   \"delta\": \"hello\"\n" +
+				"data: }\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "chat coalesced role chunk and done terminal marker",
+			protocol: "openai",
+			provider: "openai",
+			payload: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses cr-only coalesced comment and text delta",
+			protocol: "openai-response",
+			provider: "codex",
+			payload: ": ping\r\r" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\r\r",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses crlf coalesced created and text delta",
+			protocol: "openai-response",
+			provider: "codex",
+			payload: "event: response.created\r\n" +
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\r\n\r\n" +
+				"event: response.output_text.delta\r\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\r\n\r\n",
+			wantTTFT:          true,
+			wantFirstPacket:   true,
+			wantResponseModel: "gpt-5",
+		},
+		{
+			name:     "responses multiline sse data with interleaved extension field",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\n" +
+				"x-trace: 1\n" +
+				"data: \"delta\":\"hi\"}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "responses multiline sse data with interleaved colonless field",
+			protocol: "openai-response",
+			provider: "openai",
+			payload: "data: {\"type\":\"response.output_text.delta\",\n" +
+				"id\n" +
+				"data: \"delta\":\"hi\"}\n\n",
+			wantTTFT:        true,
+			wantFirstPacket: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			reporter := NewUsageReporter(context.Background(), tt.provider, "test-model", nil)
+			reporter.StartResponseTTFT()
+			ObservePluginExecutorStreamTTFT(tt.protocol, reporter, []byte(tt.payload))
+			if got := reporter.IsFirstPacketSet(); got != tt.wantFirstPacket {
+				t.Errorf("IsFirstPacketSet() = %v, want %v", got, tt.wantFirstPacket)
+			}
+			if got := reporter.IsTTFTSet(); got != tt.wantTTFT {
+				t.Errorf("IsTTFTSet() = %v, want %v", got, tt.wantTTFT)
+			}
+			if tt.wantResponseModel != "" {
+				if got := reporter.ResponseModel(); got != tt.wantResponseModel {
+					t.Errorf("ResponseModel() = %q, want %q", got, tt.wantResponseModel)
+				}
+			}
+		})
 	}
 }

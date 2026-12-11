@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
@@ -43,6 +44,16 @@ type antigravityOAuthService interface {
 	ExchangeCodeForTokens(ctx context.Context, code, redirectURI string) (*antigravity.TokenResponse, error)
 	FetchUserInfo(ctx context.Context, accessToken string) (string, error)
 	FetchProjectID(ctx context.Context, accessToken string) (string, error)
+}
+
+type antigravityLoginOAuthService interface {
+	FetchLoginIdentity(context.Context, string) (email, subject string, err error)
+	FetchLoginProject(context.Context, string) (antigravity.LoginProject, error)
+}
+
+type antigravityPKCEOAuthService interface {
+	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
+	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
 }
 
 type claudeOAuthService interface {
@@ -228,6 +239,12 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 		if tokenStorage.OrganizationName != "" {
 			metadata["organization_name"] = tokenStorage.OrganizationName
+		}
+		if tokenStorage.OrganizationType != "" {
+			metadata["organization_type"] = tokenStorage.OrganizationType
+		}
+		if tokenStorage.RateLimitTier != "" {
+			metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
 		}
 		if len(tokenStorage.DeviceIDs) > 0 {
 			metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
@@ -478,7 +495,7 @@ func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreau
 	}
 	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
 	gotOrgID := authIdentityOrganizationID(record)
-	candidateFileName := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	candidateFileName := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 
 	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
 		return false
@@ -574,7 +591,11 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	if !alwaysTrackOutcome && !isTargeted {
 		if errSave != nil {
 			log.Errorf("%s: %v", failSaveMessage, errSave)
-			FailOAuthSessionCommit(state, failSaveMessage)
+			sessionErr := failSaveMessage
+			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
+				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
+			}
+			FailOAuthSessionCommit(state, sessionErr)
 			return "", false
 		}
 		CompleteOAuthSession(state)
@@ -728,6 +749,10 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 }
 
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	h.requestAntigravityToken(c, false)
+}
+
+func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -744,8 +769,31 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		return
 	}
 
+	var (
+		pkceSvc      antigravityPKCEOAuthService
+		supportsPKCE bool
+		pkceCodes    *antigravity.PKCECodes
+	)
+	if v8Login {
+		pkceSvc, supportsPKCE = authSvc.(antigravityPKCEOAuthService)
+		if supportsPKCE {
+			var errPKCE error
+			pkceCodes, errPKCE = antigravity.GeneratePKCECodes()
+			if errPKCE != nil {
+				log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+				return
+			}
+		}
+	}
+
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
-	authURL := authSvc.BuildAuthURL(state, redirectURI)
+	var authURL string
+	if supportsPKCE {
+		authURL = pkceSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	} else {
+		authURL = authSvc.BuildAuthURL(state, redirectURI)
+	}
 
 	RegisterOAuthSessionWithProxy(state, "antigravity", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
@@ -756,12 +804,18 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/antigravity/callback")
 		if errTarget != nil {
+			if v8Login {
+				CancelOAuthSession(state)
+			}
 			log.WithError(errTarget).Error("failed to compute antigravity callback target")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
 		var errStart error
 		if forwarder, errStart = startCallbackForwarder(antigravity.CallbackPort, "antigravity", targetURL); errStart != nil {
+			if v8Login {
+				CancelOAuthSession(state)
+			}
 			log.WithError(errStart).Error("failed to start antigravity callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -774,6 +828,13 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 
 		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-antigravity-%s.oauth", state))
+		if v8Login {
+			defer func() {
+				if errRemove := os.Remove(waitFile); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+					log.Warn("Failed to clean up Antigravity OAuth callback file")
+				}
+			}()
+		}
 		deadline := time.Now().Add(5 * time.Minute)
 		var authCode string
 		for {
@@ -790,7 +851,9 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 				_ = json.Unmarshal(data, &payload)
 				_ = os.Remove(waitFile)
 				if errStr := strings.TrimSpace(payload["error"]); errStr != "" {
-					log.Errorf("Authentication failed: %s", errStr)
+					if !v8Login {
+						log.Errorf("Authentication failed: %s", errStr)
+					}
 					SetOAuthSessionError(state, "Authentication failed")
 					return
 				}
@@ -810,17 +873,40 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
-		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		credentialCtx := ctx
+		if v8Login {
+			var cancel context.CancelFunc
+			credentialCtx, cancel = context.WithTimeout(ctx, antigravity.OAuthLoginTimeout)
+			defer cancel()
+		}
+		var tokenResp *antigravity.TokenResponse
+		var errToken error
+		if supportsPKCE {
+			tokenResp, errToken = pkceSvc.ExchangeCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
+		} else {
+			tokenResp, errToken = authSvc.ExchangeCodeForTokens(credentialCtx, authCode, redirectURI)
+		}
 		if errToken != nil {
-			log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
+			if !v8Login {
+				log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
+			}
 			SetOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
 
+		if tokenResp == nil {
+			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
 		accessToken := strings.TrimSpace(tokenResp.AccessToken)
 		if accessToken == "" {
 			log.Error("antigravity: token exchange returned empty access token")
 			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
+
+		if v8Login {
+			h.completeAntigravityV8Login(ctx, credentialCtx, authSvc, tokenResp, state, sessionProxyURL)
 			return
 		}
 
@@ -837,21 +923,19 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			return
 		}
 
-		projectID := ""
-		if accessToken != "" {
-			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-			if errProject != nil {
-				if sessionProxyURL != "" {
-					log.Errorf("antigravity: failed to fetch project ID: %s", redactSessionProxyInString(errProject.Error(), sessionProxyURL))
-					SetOAuthSessionError(state, "Failed to fetch project ID")
-					return
-				}
-				log.Warnf("antigravity: failed to fetch project ID: %v", errProject)
-			} else {
-				projectID = fetchedProjectID
-				log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
-			}
+		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
+		if errProject != nil {
+			log.Errorf("antigravity: failed to fetch project ID: %s", redactSessionProxyInString(errProject.Error(), sessionProxyURL))
+			SetOAuthSessionError(state, "Failed to fetch project ID")
+			return
 		}
+		projectID := strings.TrimSpace(fetchedProjectID)
+		if projectID == "" {
+			log.Error("antigravity: project ID discovery returned empty project")
+			SetOAuthSessionError(state, "Failed to fetch project ID")
+			return
+		}
+		log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 
 		now := time.Now()
 		metadata := map[string]any{
@@ -895,6 +979,34 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	}()
 
 	c.JSON(200, respPayload)
+}
+
+func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context, authSvc antigravityOAuthService, token *antigravity.TokenResponse, state, sessionProxyURL string) {
+	service, ok := authSvc.(antigravityLoginOAuthService)
+	if !ok {
+		SetOAuthSessionError(state, "Antigravity login verification unavailable")
+		return
+	}
+	accessToken := strings.TrimSpace(token.AccessToken)
+	email, subject, errIdentity := service.FetchLoginIdentity(credentialCtx, accessToken)
+	if errIdentity != nil {
+		SetOAuthSessionError(state, "Failed to verify Google account identity")
+		return
+	}
+	project, errProject := service.FetchLoginProject(credentialCtx, accessToken)
+	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
+		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
+		return
+	}
+	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
+	if record == nil || credentialCtx.Err() != nil {
+		SetOAuthSessionError(state, "Incomplete or expired login credential")
+		return
+	}
+	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+		fmt.Println("Antigravity authentication successful")
+	}
 }
 
 func (h *Handler) RequestXAIToken(c *gin.Context) {
@@ -1377,6 +1489,10 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 					return
 				}
 				records := pluginLoginPollAuthsWithProvider(host, provider, resp)
+				authDir := h.currentHandlerAuthDir()
+				for _, record := range records {
+					coreauth.NormalizePluginPersistFileName(authDir, record)
+				}
 				if len(records) == 0 {
 					FailOAuthSessionCommit(state, "Authentication failed")
 					c.JSON(http.StatusOK, gin.H{"status": "error", "error": "Authentication failed"})
@@ -1787,7 +1903,7 @@ func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
 			return p
 		}
 	}
-	name := firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID))
+	name := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 	if name == "" {
 		return ""
 	}
@@ -1874,9 +1990,129 @@ func jsonPayloadsEqualOrBytesEqual(left, right []byte) bool {
 
 var errPluginRollbackSuperseded = errors.New("plugin login rollback superseded")
 
+const maxPluginRollbackSymlinkDepth = 40
+
+func splitRawPathParentAndBase(rawPath string) (parent, base string, ok bool) {
+	if rawPath == "" || os.IsPathSeparator(rawPath[len(rawPath)-1]) {
+		return "", "", false
+	}
+	volLen := len(filepath.VolumeName(rawPath))
+	sepIdx := -1
+	for i := len(rawPath) - 1; i >= volLen; i-- {
+		if os.IsPathSeparator(rawPath[i]) {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < volLen {
+		base = rawPath[volLen:]
+		if base == "" || base == "." || base == ".." {
+			return "", "", false
+		}
+		if volLen > 0 {
+			return rawPath[:volLen] + ".", base, true
+		}
+		return ".", base, true
+	}
+	base = rawPath[sepIdx+1:]
+	if base == "" || base == "." || base == ".." {
+		return "", "", false
+	}
+	return rawPath[:sepIdx+1], base, true
+}
+
+func resolveParentThenJoinBase(baseDir, rawPath string) (string, error) {
+	rawParent, base, ok := splitRawPathParentAndBase(rawPath)
+	if !ok {
+		return "", fmt.Errorf("invalid rollback target path %q", rawPath)
+	}
+	candidateParent := rawParent
+	if !filepath.IsAbs(rawPath) && len(filepath.VolumeName(rawPath)) == 0 && !os.IsPathSeparator(rawPath[0]) {
+		if baseDir == "" {
+			baseDir = "."
+		}
+		if rawParent == "." {
+			candidateParent = baseDir
+		} else if os.IsPathSeparator(baseDir[len(baseDir)-1]) {
+			candidateParent = baseDir + rawParent
+		} else {
+			candidateParent = baseDir + string(os.PathSeparator) + rawParent
+		}
+	}
+	resolvedParent, errParent := filepath.EvalSymlinks(candidateParent)
+	if errParent != nil {
+		return "", errParent
+	}
+	parentInfo, errStat := os.Stat(resolvedParent)
+	if errStat != nil {
+		return "", errStat
+	}
+	if !parentInfo.IsDir() {
+		return "", fmt.Errorf("parent path %q is not a directory", resolvedParent)
+	}
+	return filepath.Join(resolvedParent, base), nil
+}
+
+func resolvePluginRollbackTargetPath(diskPath string) (string, error) {
+	info, errLstat := os.Lstat(diskPath)
+	if errLstat != nil {
+		if os.IsNotExist(errLstat) {
+			if resolved, errParent := resolveParentThenJoinBase("", diskPath); errParent == nil {
+				return resolved, nil
+			}
+			return diskPath, nil
+		}
+		return "", errLstat
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if resolved, errParent := resolveParentThenJoinBase("", diskPath); errParent == nil {
+			return resolved, nil
+		}
+		return diskPath, nil
+	}
+	resolved, errEval := filepath.EvalSymlinks(diskPath)
+	if errEval == nil {
+		return resolved, nil
+	}
+	if !os.IsNotExist(errEval) {
+		return "", errEval
+	}
+
+	current, errInit := resolveParentThenJoinBase("", diskPath)
+	if errInit != nil {
+		return "", errInit
+	}
+	for depth := 0; depth < maxPluginRollbackSymlinkDepth; depth++ {
+		stepInfo, errStep := os.Lstat(current)
+		if errStep != nil {
+			if os.IsNotExist(errStep) {
+				return current, nil
+			}
+			return "", errStep
+		}
+		if stepInfo.Mode()&os.ModeSymlink == 0 {
+			return current, nil
+		}
+		linkTarget, errReadlink := os.Readlink(current)
+		if errReadlink != nil {
+			return "", errReadlink
+		}
+		nextPath, errNext := resolveParentThenJoinBase(filepath.Dir(current), linkTarget)
+		if errNext != nil {
+			return "", errNext
+		}
+		current = nextPath
+	}
+	return "", fmt.Errorf("too many symbolic links resolving %s", diskPath)
+}
+
 func (h *Handler) restoreOverwrittenPluginRecord(ctx context.Context, rb savedPluginRecordRollback, diskPath string) {
+	diskPath = strings.TrimSpace(diskPath)
 	if diskPath != "" && len(rb.prevDiskBytes) > 0 {
-		if errWrite := os.WriteFile(diskPath, rb.prevDiskBytes, 0o600); errWrite != nil {
+		targetPath, errResolve := resolvePluginRollbackTargetPath(diskPath)
+		if errResolve != nil {
+			log.WithError(errResolve).WithField("path", diskPath).Warn("failed to restore overwritten plugin auth token")
+		} else if errWrite := misc.WriteFileAtomic(targetPath, rb.prevDiskBytes, 0o600); errWrite != nil {
 			log.WithError(errWrite).WithField("path", diskPath).Warn("failed to restore overwritten plugin auth token")
 		}
 	}
@@ -2095,6 +2331,142 @@ func (h *Handler) rollbackSavedPluginLoginRecords(ctx context.Context, rollbacks
 			h.removeAuthsForPath(ctx, savedPath, savedPath)
 		}
 	}
+}
+
+// RequestGoogleUltraToken initiates the Google AI Ultra OAuth flow with PKCE and RFC 9449 DPoP.
+func (h *Handler) RequestGoogleUltraToken(c *gin.Context) {
+	ctx := context.Background()
+	ctx = PopulateAuthContext(ctx, c)
+
+	fmt.Println("Initializing Google AI Ultra authentication...")
+
+	sessionProxyURL := oauthSessionProxyURLFromContext(c)
+	cfg := h.oauthConfigWithProxy(sessionProxyURL)
+	if _, errCfg := googleultra.ResolveClientSettings(cfg); errCfg != nil {
+		log.Warnf("Google AI Ultra OAuth login rejected: %v", errCfg)
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errCfg.Error()})
+		return
+	}
+	authSvc := googleultra.NewGoogleUltraAuth(cfg, nil)
+
+	state, errState := misc.GenerateRandomState()
+	if errState != nil {
+		log.Errorf("Failed to generate state parameter: %v", errState)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
+		return
+	}
+	nonce, errNonce := googleultra.GenerateNonce()
+	if errNonce != nil {
+		log.Errorf("Failed to generate OAuth nonce: %v", errNonce)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate OAuth nonce"})
+		return
+	}
+	pkceCodes, errPKCE := googleultra.GeneratePKCECodes()
+	if errPKCE != nil {
+		log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+		return
+	}
+
+	redirectURI := fmt.Sprintf("http://127.0.0.1:%d%s", googleultra.CallbackPort, googleultra.CallbackPath)
+	reconsent := googleultra.ShouldForceReconsent(cfg.AuthDir)
+	authURL := authSvc.BuildAuthURL(state, nonce, redirectURI, pkceCodes.CodeChallenge, reconsent)
+
+	RegisterOAuthSessionWithProxy(state, "google-ultra", sessionProxyURL)
+	respPayload := gin.H{"status": "ok", "url": authURL, "state": state, "expires_in": int(googleultra.SignInTimeout.Seconds())}
+	bindOAuthSessionTarget(c, state, respPayload)
+
+	isWebUI := isWebUIRequest(c)
+	var forwarder *callbackForwarder
+	if isWebUI {
+		targetURL, errTarget := h.managementCallbackURL("/google-ultra/callback")
+		if errTarget != nil {
+			CancelOAuthSession(state)
+			log.WithError(errTarget).Error("failed to compute google-ultra callback target")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
+			return
+		}
+		var errStart error
+		if forwarder, errStart = startCallbackForwarder(googleultra.CallbackPort, "google-ultra", targetURL); errStart != nil {
+			CancelOAuthSession(state)
+			log.WithError(errStart).Error("failed to start google-ultra callback forwarder")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
+			return
+		}
+	}
+
+	go func() {
+		if isWebUI {
+			defer stopCallbackForwarderInstance(googleultra.CallbackPort, forwarder)
+		}
+
+		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-google-ultra-%s.oauth", state))
+		defer func() {
+			if errRemove := os.Remove(waitFile); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+				log.Warn("Failed to clean up Google AI Ultra OAuth callback file")
+			}
+		}()
+
+		deadline := time.Now().Add(googleultra.SignInTimeout)
+		var authCode string
+		for {
+			if !IsOAuthSessionPending(state, "google-ultra") {
+				return
+			}
+			if time.Now().After(deadline) {
+				log.Error("google-ultra oauth flow timed out")
+				SetOAuthSessionError(state, "OAuth flow timed out")
+				return
+			}
+			if data, errReadFile := os.ReadFile(waitFile); errReadFile == nil {
+				var payload map[string]string
+				_ = json.Unmarshal(data, &payload)
+				_ = os.Remove(waitFile)
+				if errStr := strings.TrimSpace(payload["error"]); errStr != "" {
+					SetOAuthSessionError(state, "Authentication failed")
+					return
+				}
+				if payloadState := strings.TrimSpace(payload["state"]); payloadState != "" && payloadState != state {
+					log.Errorf("google-ultra authentication failed: state mismatch")
+					SetOAuthSessionError(state, "Authentication failed: state mismatch")
+					return
+				}
+				authCode = strings.TrimSpace(payload["code"])
+				if authCode == "" {
+					log.Error("google-ultra authentication failed: code not found")
+					SetOAuthSessionError(state, "Authentication failed: code not found")
+					return
+				}
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+
+		credentialCtx, cancel := context.WithTimeout(ctx, googleultra.TokenTimeout)
+		defer cancel()
+
+		tokenResp, dpopJWK, identity, errExchange := authSvc.ExchangeCode(credentialCtx, authCode, pkceCodes.CodeVerifier, redirectURI, nonce)
+		if errExchange != nil {
+			if errors.Is(errExchange, googleultra.ErrScopeMissing) || errors.Is(errExchange, googleultra.ErrMissingRefreshToken) {
+				googleultra.MarkReconsentRequired(cfg.AuthDir)
+			}
+			log.Errorf("google-ultra token exchange failed: %s", redactSessionProxyInString(errExchange.Error(), sessionProxyURL))
+			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
+		googleultra.ClearReconsentRequired(cfg.AuthDir)
+
+		record := sdkAuth.BuildGoogleUltraLoginAuth(tokenResp, dpopJWK, identity)
+		if record == nil || credentialCtx.Err() != nil {
+			SetOAuthSessionError(state, "Incomplete or expired login credential")
+			return
+		}
+		if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "google-ultra", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+			fmt.Println("Google AI Ultra authentication successful")
+		}
+	}()
+
+	c.JSON(http.StatusOK, respPayload)
 }
 
 // PopulateAuthContext extracts request info and adds it to the context

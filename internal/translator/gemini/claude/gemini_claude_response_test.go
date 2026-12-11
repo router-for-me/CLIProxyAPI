@@ -3,11 +3,13 @@ package claude
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -206,8 +208,8 @@ func TestConvertGeminiResponseToClaude_VertexStreamingPartialArgs(t *testing.T) 
 		cArgs := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Paris"},"partialArgs":[]}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},"modelVersion":"gemini-2.5-pro","responseId":"resp-claude-args"}`)
 		outs2 := ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", nil, nil, cArgs, &p2)
 		text2 := string(bytes.Join(outs2, nil))
-		if !strings.Contains(text2, `{\"city\":\"Paris\"}`) {
-			t.Fatalf("expected Paris args to be preserved when partialArgs is empty array, got: %s", text2)
+		if got := geminiClaudeInputJSONDeltas(t, text2); got != `{"city":"Paris"}` {
+			t.Fatalf("expected Paris args to be preserved when partialArgs is empty array, got %q (stream: %s)", got, text2)
 		}
 	})
 
@@ -740,6 +742,71 @@ func TestConvertGeminiResponseToClaude_MalformedFunctionCallWithToolUsePreserves
 	}
 	if !strings.Contains(streamText, `"stop_reason":"tool_use"`) {
 		t.Fatalf("expected stop_reason tool_use in stream output:\n%s", streamText)
+	}
+}
+
+func TestConvertGeminiResponseToClaudeStream_IgnoresEmptyFinishReasonWithUsage(t *testing.T) {
+	requestJSON := []byte(`{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}`)
+	ctx := context.Background()
+
+	for _, finishReason := range []string{"null", `""`} {
+		t.Run(finishReason, func(t *testing.T) {
+			var param any
+			firstChunk := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":` + finishReason + `}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}`)
+			terminalChunk := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":" world"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`)
+
+			firstOutput := bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, firstChunk, &param), nil)
+			if strings.Contains(string(firstOutput), `"type":"message_delta"`) || strings.Contains(string(firstOutput), `"type":"content_block_stop"`) {
+				t.Fatalf("intermediate finishReason %s emitted terminal events:\n%s", finishReason, firstOutput)
+			}
+
+			fullOutput := append(firstOutput, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, terminalChunk, &param), nil)...)
+			fullOutput = append(fullOutput, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, []byte("[DONE]"), &param), nil)...)
+
+			var textBlockStarts, blockStops, messageDeltas int
+			var messageDelta ojson.Result
+			var text strings.Builder
+			for _, line := range strings.Split(string(fullOutput), "\n") {
+				if !strings.HasPrefix(line, "data: ") {
+					continue
+				}
+				payload := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+				switch ojson.Get(payload, "type").String() {
+				case "content_block_start":
+					if ojson.Get(payload, "content_block.type").String() == "text" {
+						textBlockStarts++
+					}
+				case "content_block_stop":
+					blockStops++
+				case "content_block_delta":
+					if ojson.Get(payload, "delta.type").String() == "text_delta" {
+						text.WriteString(ojson.Get(payload, "delta.text").String())
+					}
+				case "message_delta":
+					messageDeltas++
+					messageDelta = ojson.Parse(payload)
+				}
+			}
+
+			if textBlockStarts != 1 {
+				t.Fatalf("text content_block_start count = %d, want 1; output:\n%s", textBlockStarts, fullOutput)
+			}
+			if blockStops != 1 {
+				t.Fatalf("content_block_stop count = %d, want 1; output:\n%s", blockStops, fullOutput)
+			}
+			if messageDeltas != 1 {
+				t.Fatalf("message_delta count = %d, want 1; output:\n%s", messageDeltas, fullOutput)
+			}
+			if got := text.String(); got != "hello world" {
+				t.Fatalf("text = %q, want %q; output:\n%s", got, "hello world", fullOutput)
+			}
+			if got := messageDelta.Get("delta.stop_reason").String(); got != "max_tokens" {
+				t.Fatalf("stop_reason = %q, want max_tokens; output:\n%s", got, fullOutput)
+			}
+			if got := messageDelta.Get("usage.output_tokens").Int(); got != 5 {
+				t.Fatalf("output_tokens = %d, want 5; output:\n%s", got, fullOutput)
+			}
+		})
 	}
 }
 
@@ -1612,6 +1679,420 @@ func TestConvertGeminiResponseToClaudeStream_CoalescesConsecutiveUnsignedTextChu
 		}
 		if content[3].Get("type").String() != "text" || content[3].Get("text").String() != "after-1 after-2" {
 			t.Fatalf("block 3 = %s, want coalesced 'after-1 after-2'", content[3].Raw)
+		}
+	})
+}
+
+func geminiClaudeInputJSONDeltaPieces(streamText string) []string {
+	var pieces []string
+	for _, line := range strings.Split(streamText, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if ojson.Get(payload, "delta.type").String() == "input_json_delta" {
+			pieces = append(pieces, ojson.Get(payload, "delta.partial_json").String())
+		}
+	}
+	return pieces
+}
+
+func TestConvertGeminiResponseToClaude_ContinuationMergesObjectArgs(t *testing.T) {
+	origRequest := []byte(`{"model":"gemini-3-flash","tools":[{"name":"search","input_schema":{"type":"object","additionalProperties":true}}]}`)
+
+	testCases := []struct {
+		name   string
+		chunks [][]byte
+		check  func(t *testing.T, combined string, pieces []string, streamText string)
+	}{
+		{
+			name: "merges_two_continuation_objects_into_single_json_object",
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"k1":1}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-merge-2"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"k2":2}}}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"modelVersion":"gemini-3-flash","responseId":"resp-merge-2"}`),
+				[]byte("[DONE]"),
+			},
+			check: func(t *testing.T, combined string, _ []string, streamText string) {
+				t.Helper()
+				if !ojson.Valid(combined) {
+					t.Fatalf("expected valid merged JSON, got %q (stream: %s)", combined, streamText)
+				}
+				parsed := ojson.Parse(combined)
+				if !parsed.IsObject() || parsed.Get("k1").Int() != 1 || parsed.Get("k2").Int() != 2 {
+					t.Fatalf("expected {k1:1, k2:2}, got %q (stream: %s)", combined, streamText)
+				}
+			},
+		},
+		{
+			name: "merges_three_continuation_objects_before_next_block",
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"a":"x"}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-merge-3"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"b":2}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-merge-3"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"c":true}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-merge-3"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"text":"done"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"modelVersion":"gemini-3-flash","responseId":"resp-merge-3"}`),
+				[]byte("[DONE]"),
+			},
+			check: func(t *testing.T, combined string, _ []string, streamText string) {
+				t.Helper()
+				if !ojson.Valid(combined) {
+					t.Fatalf("expected valid merged JSON, got %q (stream: %s)", combined, streamText)
+				}
+				parsed := ojson.Parse(combined)
+				if !parsed.IsObject() || parsed.Get("a").String() != "x" || parsed.Get("b").Int() != 2 || !parsed.Get("c").Bool() {
+					t.Fatalf("expected {a:x, b:2, c:true}, got %q (stream: %s)", combined, streamText)
+				}
+			},
+		},
+		{
+			name: "whitespace_empty_object_then_real_args",
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{ }}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-ws-1"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"k":"v"}}}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3-flash","responseId":"resp-ws-1"}`),
+				[]byte("[DONE]"),
+			},
+			check: func(t *testing.T, combined string, _ []string, streamText string) {
+				t.Helper()
+				if !ojson.Valid(combined) || ojson.Parse(combined).Get("k").String() != "v" {
+					t.Fatalf("expected valid JSON object with k=v, got %q (stream: %s)", combined, streamText)
+				}
+			},
+		},
+		{
+			name: "single_chunk_whitespace_empty_object",
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{ }}}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3-flash","responseId":"resp-ws-2"}`),
+				[]byte("[DONE]"),
+			},
+			check: func(t *testing.T, combined string, _ []string, streamText string) {
+				t.Helper()
+				if combined != "{}" {
+					t.Fatalf("expected {}, got %q (stream: %s)", combined, streamText)
+				}
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var param any
+			var streamBytes []byte
+			for _, chunk := range tc.chunks {
+				streamBytes = append(streamBytes, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-flash", origRequest, origRequest, chunk, &param), nil)...)
+			}
+			streamText := string(streamBytes)
+			pieces := geminiClaudeInputJSONDeltaPieces(streamText)
+			for i, piece := range pieces {
+				if piece == "" {
+					t.Fatalf("unexpected empty input_json_delta at index %d (pieces=%q, stream: %s)", i, pieces, streamText)
+				}
+			}
+			tc.check(t, strings.Join(pieces, ""), pieces, streamText)
+		})
+	}
+}
+
+func TestConvertGeminiResponseToClaude_NoSpuriousEmptyInputJSONDelta(t *testing.T) {
+	testCases := []struct {
+		name        string
+		origRequest []byte
+		chunks      [][]byte
+		wantJSON    string
+	}{
+		{
+			name:        "real_args_then_empty_continuation",
+			origRequest: []byte(`{"model":"gemini-3-flash","tools":[{"name":"echo","input_schema":{"type":"object","properties":{}}}]}`),
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"echo","args":{"user":"v"}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-1"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{}}}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-1"}`),
+				[]byte("[DONE]"),
+			},
+			wantJSON: `{"user":"v"}`,
+		},
+		{
+			name:        "real_args_then_placeholder_continuation",
+			origRequest: []byte(`{"model":"gemini-3-flash","tools":[{"name":"echo","input_schema":{"type":"object","properties":{}}}]}`),
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"echo","args":{"user":"v"}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-2"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"reason":"done"}}}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-2"}`),
+				[]byte("[DONE]"),
+			},
+			wantJSON: `{"user":"v"}`,
+		},
+		{
+			name:        "parameterless_closed_schema_with_continuation",
+			origRequest: []byte(`{"model":"gemini-3-flash","tools":[{"name":"EnterPlanMode","input_schema":{"type":"object","properties":{},"additionalProperties":false}}]}`),
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"EnterPlanMode","args":{"reason":"start"}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-3"}`),
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"reason":"more"}}}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-3"}`),
+				[]byte("[DONE]"),
+			},
+			wantJSON: "{}",
+		},
+		{
+			name:        "parameterless_missing_schema_single_chunk",
+			origRequest: []byte(`{"model":"gemini-3-flash","tools":[{"name":"Ping"}]}`),
+			chunks: [][]byte{
+				[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Ping","args":{}}}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3-flash","responseId":"resp-empty-4"}`),
+				[]byte("[DONE]"),
+			},
+			wantJSON: "{}",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var param any
+			var streamBytes []byte
+			for _, chunk := range tc.chunks {
+				streamBytes = append(streamBytes, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-flash", tc.origRequest, tc.origRequest, chunk, &param), nil)...)
+			}
+			streamText := string(streamBytes)
+			pieces := geminiClaudeInputJSONDeltaPieces(streamText)
+			if len(pieces) == 0 {
+				t.Fatalf("expected at least one input_json_delta, got none (stream: %s)", streamText)
+			}
+			for i, piece := range pieces {
+				if piece == "" {
+					t.Fatalf("unexpected spurious empty input_json_delta at index %d (pieces=%q, stream: %s)", i, pieces, streamText)
+				}
+			}
+			if got := strings.Join(pieces, ""); got != tc.wantJSON {
+				t.Fatalf("concatenated partial_json = %q, want %q (pieces=%q, stream: %s)", got, tc.wantJSON, pieces, streamText)
+			}
+		})
+	}
+}
+
+func TestConvertGeminiResponseToClaude_ContinuationMiddleThoughtSignatureKeepsOpenToolBlock(t *testing.T) {
+	origRequest := []byte(`{"model":"gemini-3-flash","tools":[{"name":"search","input_schema":{"type":"object","additionalProperties":true}}]}`)
+	chunks := [][]byte{
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"a":1}}}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-mid-sig"}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"b":2}},"thoughtSignature":"sig-mid-cont"}],"role":"model"}}],"modelVersion":"gemini-3-flash","responseId":"resp-mid-sig"}`),
+		[]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"c":3}}}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"modelVersion":"gemini-3-flash","responseId":"resp-mid-sig"}`),
+		[]byte("[DONE]"),
+	}
+
+	ctx := context.Background()
+	var param any
+	var streamBytes []byte
+	for _, chunk := range chunks {
+		streamBytes = append(streamBytes, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-flash", origRequest, origRequest, chunk, &param), nil)...)
+	}
+	streamText := string(streamBytes)
+
+	toolUseStarts := 0
+	var toolIndex int64 = -1
+	var toolName string
+	var toolInputPieces []string
+	var carrierSig string
+	for _, line := range strings.Split(streamText, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		switch ojson.Get(payload, "type").String() {
+		case "content_block_start":
+			if ojson.Get(payload, "content_block.type").String() == "tool_use" {
+				toolUseStarts++
+				toolIndex = ojson.Get(payload, "index").Int()
+				toolName = ojson.Get(payload, "content_block.name").String()
+			}
+		case "content_block_delta":
+			switch ojson.Get(payload, "delta.type").String() {
+			case "input_json_delta":
+				piece := ojson.Get(payload, "delta.partial_json").String()
+				if piece == "" {
+					t.Fatalf("unexpected empty input_json_delta (stream: %s)", streamText)
+				}
+				if gotIdx := ojson.Get(payload, "index").Int(); gotIdx != toolIndex {
+					t.Fatalf("input_json_delta index = %d, want %d (stream: %s)", gotIdx, toolIndex, streamText)
+				}
+				toolInputPieces = append(toolInputPieces, piece)
+			case "signature_delta":
+				carrierSig = ojson.Get(payload, "delta.signature").String()
+			}
+		}
+	}
+
+	if toolUseStarts != 1 {
+		t.Fatalf("expected exactly 1 tool_use block, got %d (stream: %s)", toolUseStarts, streamText)
+	}
+	if toolName != "search" {
+		t.Fatalf("tool_use name = %q, want %q (stream: %s)", toolName, "search", streamText)
+	}
+	combined := strings.Join(toolInputPieces, "")
+	if !ojson.Valid(combined) {
+		t.Fatalf("expected valid merged JSON, got %q (stream: %s)", combined, streamText)
+	}
+	parsed := ojson.Parse(combined)
+	if !parsed.IsObject() || parsed.Get("a").Int() != 1 || parsed.Get("b").Int() != 2 || parsed.Get("c").Int() != 3 {
+		t.Fatalf("expected {a:1, b:2, c:3}, got %q (stream: %s)", combined, streamText)
+	}
+	wantSig := translatorcommon.EncodeGeminiClaudeCarrierSignature("sig-mid-cont", translatorcommon.GeminiClaudeCarrierPrevious, translatorcommon.GeminiClaudeCarrierFunction)
+	if carrierSig != wantSig {
+		t.Fatalf("carrier signature = %q, want %q (stream: %s)", carrierSig, wantSig, streamText)
+	}
+}
+
+func extractGeminiClaudeStreamToolUseIDs(streamBytes []byte) []string {
+	var ids []string
+	for _, line := range strings.Split(string(streamBytes), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if ojson.Get(payload, "type").String() == "content_block_start" &&
+			ojson.Get(payload, "content_block.type").String() == "tool_use" {
+			ids = append(ids, ojson.Get(payload, "content_block.id").String())
+		}
+	}
+	return ids
+}
+
+func TestConvertGeminiResponseToClaude_PreservesUpstreamFunctionCallID(t *testing.T) {
+	ctx := context.Background()
+	requestJSON := []byte(`{"model":"gemini-3-pro","messages":[{"role":"user","content":"read files"}]}`)
+
+	t.Run("standard stream, vertex stream, and non-stream preserve upstream IDs and roundtrip", func(t *testing.T) {
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_upstream_abc123", "name": "read", "args": {"path": "README.md"}}},
+						{"functionCall": {"id": "  call_upstream_def456  ", "name": "read", "args": {"path": "AGENTS.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"modelVersion": "gemini-3-pro",
+			"responseId": "resp_claude_ids"
+		}`)
+		wantIDs := []string{"call_upstream_abc123", "call_upstream_def456"}
+
+		// Non-stream
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 2 {
+			t.Fatalf("non-stream block count = %d, want 2; raw=%s", len(blocks), nonStream)
+		}
+		for i, wantID := range wantIDs {
+			if got := blocks[i].Get("id").String(); got != wantID {
+				t.Fatalf("non-stream content[%d].id = %q, want %q; raw=%s", i, got, wantID, nonStream)
+			}
+		}
+
+		// Standard stream
+		var stdParam any
+		stdStream := bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, &stdParam), nil)
+		stdStream = append(stdStream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, []byte("[DONE]"), &stdParam), nil)...)
+		stdIDs := extractGeminiClaudeStreamToolUseIDs(stdStream)
+		if len(stdIDs) != 2 || stdIDs[0] != wantIDs[0] || stdIDs[1] != wantIDs[1] {
+			t.Fatalf("standard stream tool_use IDs = %v, want %v", stdIDs, wantIDs)
+		}
+
+		// Vertex partialArgs stream
+		vertexChunks := [][]byte{
+			[]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_vertex_1","name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"README","willContinue":true}],"willContinue":true}}]}}]}`),
+			[]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_vertex_1","partialArgs":[{"jsonPath":"$.path","stringValue":".md"}],"willContinue":false}}]}}]}`),
+			[]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_vertex_2","name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"AGENTS.md"}],"willContinue":false}}]},"finishReason":"STOP"}]}`),
+			[]byte("[DONE]"),
+		}
+		var vtxParam any
+		var vtxStream []byte
+		for _, ch := range vertexChunks {
+			vtxStream = append(vtxStream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, ch, &vtxParam), nil)...)
+		}
+		vtxIDs := extractGeminiClaudeStreamToolUseIDs(vtxStream)
+		if len(vtxIDs) != 2 || vtxIDs[0] != "call_vertex_1" || vtxIDs[1] != "call_vertex_2" {
+			t.Fatalf("vertex stream tool_use IDs = %v, want [call_vertex_1 call_vertex_2]", vtxIDs)
+		}
+
+		// Round-trip turn 2 back to Gemini
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","messages":[{"role":"user","content":"read files"},{"role":"assistant","content":[]},{"role":"user","content":[]}]}`)
+		_ = turn2Doc.SetRaw("messages.1.content", ojson.GetBytesNoCopy(nonStream, "content").Raw)
+		_ = turn2Doc.SetRaw("messages.2.content.-1", `{"type":"tool_result","tool_use_id":"call_upstream_def456","content":"agents"}`)
+		_ = turn2Doc.SetRaw("messages.2.content.-1", `{"type":"tool_result","tool_use_id":"call_upstream_abc123","content":"readme"}`)
+		geminiTurn2, errTurn2 := ConvertClaudeRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertClaudeRequestToGemini error: %v", errTurn2)
+		}
+		for i, wantID := range wantIDs {
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.1.parts.%d.functionCall.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionCall[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.2.parts.%d.functionResponse.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionResponse[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+		}
+	})
+
+	t.Run("sanitizes invalid characters without stealing valid IDs and isolates reserved namespace", func(t *testing.T) {
+		reservedID := util.GeminiClaudeToolUseID("native-call-1", "read", `{"path":"d.go"}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call:a", "name": "read", "args": {"path": "1.go"}}},
+						{"functionCall": {"id": "call_a", "name": "read", "args": {"path": "2.go"}}},
+						{"functionCall": {"id": "call/a", "name": "read", "args": {"path": "3.go"}}},
+						{"functionCall": {"id": "` + reservedID + `", "name": "read", "args": {"path": "4.go"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"responseId": "resp_claude_sanitize"
+		}`)
+
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 4 {
+			t.Fatalf("non-stream block count = %d, want 4; raw=%s", len(blocks), nonStream)
+		}
+		nsColon, nsValid, nsSlash, nsReserved := blocks[0].Get("id").String(), blocks[1].Get("id").String(), blocks[2].Get("id").String(), blocks[3].Get("id").String()
+		if nsValid != "call_a" {
+			t.Fatalf("valid Claude ID was overwritten: got %q, want call_a", nsValid)
+		}
+		if !strings.HasPrefix(nsColon, "call_a-") || !strings.HasPrefix(nsSlash, "call_a-") || nsColon == nsSlash || nsColon == nsValid || nsSlash == nsValid {
+			t.Fatalf("non-stream disambiguated IDs collided: colon=%q valid=%q slash=%q", nsColon, nsValid, nsSlash)
+		}
+		if util.SanitizeClaudeToolID(nsColon) != nsColon || util.SanitizeClaudeToolID(nsSlash) != nsSlash {
+			t.Fatalf("non-stream disambiguated IDs are not valid Claude IDs: %q, %q", nsColon, nsSlash)
+		}
+		if nsReserved == "" || nsReserved == reservedID || util.IsGeminiClaudeToolUseID(nsReserved) {
+			t.Fatalf("reserved namespace leaked in non-stream ID = %q", nsReserved)
+		}
+
+		var param any
+		stream := bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, rawResponse, &param), nil)
+		stream = append(stream, bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-3-pro", requestJSON, requestJSON, []byte("[DONE]"), &param), nil)...)
+		sIDs := extractGeminiClaudeStreamToolUseIDs(stream)
+		if len(sIDs) != 4 {
+			t.Fatalf("stream tool_use IDs = %v, want 4 IDs", sIDs)
+		}
+		if sIDs[1] != "call_a" || !strings.HasPrefix(sIDs[0], "call_a-") || !strings.HasPrefix(sIDs[2], "call_a-") || sIDs[0] == sIDs[2] || util.IsGeminiClaudeToolUseID(sIDs[3]) {
+			t.Fatalf("stream sanitized/disambiguated IDs = %v", sIDs)
+		}
+	})
+
+	t.Run("fallback IDs preserve hyphenated tool name recovery without stealing later valid IDs", func(t *testing.T) {
+		rawFallback := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"my-tool","args":{"x":1}}},{"functionCall":{"args":{"y":2}}},{"functionCall":{"id":"explicit_valid_id","name":"my-tool","args":{"z":3}}}]},"finishReason":"STOP"}],"responseId":"resp_claude_fallback"}`)
+		nonStream := ConvertGeminiResponseToClaudeNonStream(ctx, "gemini-3-pro", requestJSON, requestJSON, rawFallback, nil)
+		blocks := ojson.GetBytesNoCopy(nonStream, "content").Array()
+		if len(blocks) != 3 {
+			t.Fatalf("fallback block count = %d, want 3; raw=%s", len(blocks), nonStream)
+		}
+		if gotName := toolNameFromClaudeToolUseID(blocks[0].Get("id").String()); gotName != "my-tool" {
+			t.Fatalf("toolNameFromClaudeToolUseID(%q) = %q, want my-tool", blocks[0].Get("id").String(), gotName)
+		}
+		if !strings.HasPrefix(blocks[1].Get("id").String(), "tool-") {
+			t.Fatalf("empty-name fallback ID = %q, want prefix tool-", blocks[1].Get("id").String())
+		}
+		if got := blocks[2].Get("id").String(); got != "explicit_valid_id" {
+			t.Fatalf("explicit valid ID = %q, want explicit_valid_id", got)
 		}
 	})
 }

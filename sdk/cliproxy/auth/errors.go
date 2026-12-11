@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 // ErrorCodeRequestScoped identifies failures tied to the current request rather
@@ -53,6 +55,48 @@ const transientRateLimitErrorCode = ErrorCodeTransientRateLimit
 const ErrorCodeCredentialQuota = "credential_quota"
 
 const credentialQuotaErrorCode = ErrorCodeCredentialQuota
+
+// ErrorCodeHomeExecutorPluginUnavailable identifies a local Home executor selection failure.
+const ErrorCodeHomeExecutorPluginUnavailable = "home_executor_plugin_unavailable"
+
+// ErrorCodeAntigravityTOSPoolPaused identifies the local protective 503 error
+// emitted while the Antigravity credential pool is paused after a TOS_VIOLATION.
+const ErrorCodeAntigravityTOSPoolPaused = "antigravity_tos_pool_paused"
+
+// ErrorCodeImageGenerationDisabled marks a local pre-send 404 refusal when a
+// credential disables /v1/images/* generation so the pool can fail over to
+// another eligible credential without cooling down the refusing credential.
+const ErrorCodeImageGenerationDisabled = "image_generation_disabled"
+
+// ErrorCodeAntigravityAICodeScopeMissing marks a local pre-send 403 refusal
+// when a credential explicitly lacks the auth/aicode scope
+// (aicode_scope_granted=false) so the pool can fail over to another eligible
+// credential without falling back to v1internal on the same credential.
+const ErrorCodeAntigravityAICodeScopeMissing = "antigravity_aicode_scope_missing"
+
+// ErrorCodeAlternateTokenUnauthorized identifies a 401 produced by a
+// downscoped/alternate bearer token (such as an Antigravity v1alpha aicode
+// token) rather than the primary OAuth access_token. MarkResult must not
+// condemn Auth.RejectedAccessToken, trigger primary-OAuth refresh, or apply
+// account-level credential cooldown for it.
+const ErrorCodeAlternateTokenUnauthorized = "alternate_token_unauthorized"
+
+// ErrorCodeUnclassifiedUnauthorized identifies a 401 whose error body could not
+// be safely inspected or confirmed as a refreshable auth-token failure (such as
+// a truncated >4096B body or malformed JSON). Manager must neither trigger
+// OAuth refresh nor cool down / disable the credential for it.
+const ErrorCodeUnclassifiedUnauthorized = "unclassified_unauthorized"
+
+// ErrorCodeTerminalUnauthorized marks a non-refreshable account-level 401
+// denial (e.g. Antigravity API_KEY_INVALID, BILLING_DISABLED) that must still
+// fail over and cool the credential without condemning its OAuth access token
+// or triggering synchronous, verification, or background OAuth refreshes.
+const ErrorCodeTerminalUnauthorized = "terminal_unauthorized"
+
+func isHomeExecutorPluginUnavailableError(err error) bool {
+	authErr, ok := errors.AsType[*Error](err)
+	return ok && authErr != nil && authErr.Code == ErrorCodeHomeExecutorPluginUnavailable
+}
 
 // Error describes an authentication related failure in a provider agnostic format.
 type Error struct {
@@ -460,6 +504,211 @@ func (e *poolCooldownTerminalError) Headers() http.Header {
 	return nil
 }
 
+// poolRetryAfterError wraps a terminal upstream 502/503 failure whose
+// client-visible Retry-After has been reconciled against the credential pool.
+// When deadline is non-zero, SafeResponseHeaders advertises the pool's earliest
+// recovery time instead of the last failed credential's Retry-After.
+// When deadline is zero, HasTrustedRetryDeadline stays true while
+// SafeResponseHeaders returns nil so a single failed credential's Retry-After
+// is suppressed while healthy sibling credentials can serve retries immediately.
+// Unlike poolCooldownTerminalError, it never marks IsModelCooldown().
+type poolRetryAfterError struct {
+	cause    error
+	deadline time.Time
+}
+
+func (e *poolRetryAfterError) Error() string {
+	if e == nil || e.cause == nil {
+		return ""
+	}
+	return e.cause.Error()
+}
+
+func (e *poolRetryAfterError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func (e *poolRetryAfterError) As(target any) bool {
+	if e == nil {
+		return false
+	}
+	if t, ok := target.(**Error); ok {
+		var base *Error
+		if errors.As(e.cause, &base) && base != nil {
+			*t = base
+			return true
+		}
+	}
+	return false
+}
+
+func (e *poolRetryAfterError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return statusCodeFromError(e.cause)
+}
+
+func (e *poolRetryAfterError) RetryAfter() *time.Duration {
+	if e == nil || e.deadline.IsZero() {
+		return nil
+	}
+	remaining := time.Until(e.deadline)
+	if remaining <= 0 {
+		return nil
+	}
+	return &remaining
+}
+
+func (e *poolRetryAfterError) SafeResponseHeaders() http.Header {
+	if e == nil || e.deadline.IsZero() {
+		return nil
+	}
+	return safeRetryAfterHeader(time.Until(e.deadline))
+}
+
+func (e *poolRetryAfterError) Headers() http.Header {
+	if e == nil || e.cause == nil {
+		return nil
+	}
+	for cur := e.cause; cur != nil; cur = errors.Unwrap(cur) {
+		if carrier, ok := cur.(interface{ Headers() http.Header }); ok && carrier != nil {
+			if hdr := carrier.Headers(); len(hdr) > 0 {
+				return hdr
+			}
+		}
+	}
+	return nil
+}
+
+func parseRetryAfterHeaderValue(key, raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	canonical := http.CanonicalHeaderKey(strings.TrimSpace(key))
+	if canonical == "Retry-After-Ms" {
+		if ms, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+		if msFloat, errParse := strconv.ParseFloat(raw, 64); errParse == nil && msFloat > 0 {
+			return time.Duration(msFloat * float64(time.Millisecond))
+		}
+		return 0
+	}
+	if canonical != "Retry-After" {
+		return 0
+	}
+	if secs, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if secsFloat, errParse := strconv.ParseFloat(raw, 64); errParse == nil && secsFloat > 0 {
+		return time.Duration(secsFloat * float64(time.Second))
+	}
+	if when, errParse := http.ParseTime(raw); errParse == nil && when.After(now) {
+		return when.Sub(now)
+	}
+	return 0
+}
+
+func extractEmbeddedRetryAfterDuration(body string, now time.Time) (time.Duration, bool) {
+	body = strings.TrimSpace(body)
+	if body == "" || !ojson.Valid(body) {
+		return 0, false
+	}
+	var found bool
+	var parsed time.Duration
+	for _, path := range []string{"headers", "error.headers", "response.error.headers"} {
+		headersNode := ojson.Get(body, path)
+		if !headersNode.Exists() || !headersNode.IsObject() {
+			continue
+		}
+		headersNode.ForEach(func(key, value ojson.Result) bool {
+			canonical := http.CanonicalHeaderKey(strings.TrimSpace(key.String()))
+			if canonical != "Retry-After" && canonical != "Retry-After-Ms" {
+				return true
+			}
+			var val string
+			switch value.Type {
+			case ojson.String:
+				val = strings.TrimSpace(value.String())
+			case ojson.Number:
+				val = strings.TrimSpace(value.Raw)
+			default:
+				return true
+			}
+			if val == "" {
+				return true
+			}
+			found = true
+			if d := parseRetryAfterHeaderValue(canonical, val, now); d > 0 && (parsed == 0 || d < parsed) {
+				parsed = d
+			}
+			return true
+		})
+	}
+	return parsed, found
+}
+
+func errorHasRetryAfterSignal(err error) bool {
+	if err == nil {
+		return false
+	}
+	if HasTrustedRetryDeadline(err) {
+		return true
+	}
+	if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
+		return true
+	}
+	var headerCarrier interface{ Headers() http.Header }
+	if errors.As(err, &headerCarrier) && headerCarrier != nil {
+		if hdr := headerCarrier.Headers(); hdr != nil {
+			if strings.TrimSpace(hdr.Get("Retry-After")) != "" || strings.TrimSpace(hdr.Get("Retry-After-Ms")) != "" {
+				return true
+			}
+		}
+	}
+	body := strings.TrimSpace(err.Error())
+	var responseBody interface{ ResponseBody() []byte }
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	_, found := extractEmbeddedRetryAfterDuration(body, time.Now())
+	return found
+}
+
+func errorRetryAfterHintDuration(err error, now time.Time) time.Duration {
+	if err == nil {
+		return 0
+	}
+	if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
+		return *retryAfter
+	}
+	var headerCarrier interface{ Headers() http.Header }
+	if errors.As(err, &headerCarrier) && headerCarrier != nil {
+		if hdr := headerCarrier.Headers(); hdr != nil {
+			if d := parseRetryAfterHeaderValue("Retry-After", hdr.Get("Retry-After"), now); d > 0 {
+				return d
+			}
+			if d := parseRetryAfterHeaderValue("Retry-After-Ms", hdr.Get("Retry-After-Ms"), now); d > 0 {
+				return d
+			}
+		}
+	}
+	body := strings.TrimSpace(err.Error())
+	var responseBody interface{ ResponseBody() []byte }
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	if d, _ := extractEmbeddedRetryAfterDuration(body, now); d > 0 {
+		return d
+	}
+	return 0
+}
+
 // trustedRetryAfterError annotates a terminal upstream rejection whose
 // locally recorded cooldown deadline governs the client-visible Retry-After.
 // The wrapped error keeps its own status, body, identity and retry hint; the
@@ -496,8 +745,11 @@ func withTrustedRetryAfter(err error, retryAfter *time.Duration) error {
 	if err == nil || retryAfter == nil || *retryAfter <= 0 {
 		return err
 	}
-	if _, ok := err.(*upstreamExecutionAttemptError); ok {
-		return markUpstreamExecutionAttempt(withTrustedRetryAfter(unwrapUpstreamExecutionAttempt(err), retryAfter))
+	if marked, ok := err.(*upstreamExecutionAttemptError); ok && marked != nil {
+		return markUpstreamExecutionAttemptWithProviderAndID(withTrustedRetryAfter(unwrapUpstreamExecutionAttempt(err), retryAfter), upstreamAttemptProviderFromError(err), marked.attemptID)
+	}
+	if marked, ok := err.(*attemptProviderError); ok && marked != nil && marked.cause != nil {
+		return markAttemptProvider(withTrustedRetryAfter(marked.cause, retryAfter), marked.provider)
 	}
 	if bootstrap, ok := err.(*streamBootstrapError); ok && bootstrap != nil {
 		wrapped := withTrustedRetryAfter(bootstrap.cause, retryAfter)
@@ -613,6 +865,10 @@ func HasTrustedRetryDeadline(err error) bool {
 	if errors.As(err, &poolCooldown) && poolCooldown != nil && !poolCooldown.deadline.IsZero() {
 		return true
 	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		return true
+	}
 	var trusted *trustedRetryAfterError
 	return errors.As(err, &trusted) && trusted != nil && !trusted.deadline.IsZero()
 }
@@ -627,6 +883,15 @@ func trustedRetryAfterFromError(err error) *time.Duration {
 	var poolCooldown *poolCooldownTerminalError
 	if errors.As(err, &poolCooldown) && poolCooldown != nil {
 		if remaining := poolCooldown.RetryAfter(); remaining != nil && *remaining > 0 {
+			return remaining
+		}
+	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		if poolRetry.deadline.IsZero() {
+			return nil
+		}
+		if remaining := poolRetry.RetryAfter(); remaining != nil && *remaining > 0 {
 			return remaining
 		}
 	}

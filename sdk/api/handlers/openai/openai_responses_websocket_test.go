@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -715,6 +717,7 @@ type websocketDirectCaptureExecutor struct {
 	streamItems               bool
 	failStatus                int
 	authIDs                   []string
+	callerScopes              []string
 	models                    []string
 	payloads                  [][]byte
 	requiredUpstreamWebsocket []bool
@@ -814,13 +817,16 @@ func (e *websocketDirectCaptureExecutor) Execute(context.Context, *coreauth.Auth
 	return coreexecutor.Response{}, errors.New("not implemented")
 }
 
-func (e *websocketDirectCaptureExecutor) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+func (e *websocketDirectCaptureExecutor) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	authID := ""
 	if auth != nil {
 		authID = auth.ID
 	}
 	e.mu.Lock()
 	e.authIDs = append(e.authIDs, authID)
+	if opts.WebsocketCallerScope != nil {
+		e.callerScopes = append(e.callerScopes, *opts.WebsocketCallerScope)
+	}
 	e.models = append(e.models, req.Model)
 	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
 	e.requiredUpstreamWebsocket = append(e.requiredUpstreamWebsocket, coreexecutor.RequiredUpstreamWebsocket(ctx))
@@ -2785,6 +2791,12 @@ func TestResponsesUpstreamErrorBodyDrivesExposure(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "bio policy at 502",
+			status: http.StatusBadGateway,
+			body:   `{"error":{"code":"bio_policy","message":"This content was flagged for possible biological risk.","param":null,"type":"invalid_request"},"sequence_number":7}`,
+			want:   true,
+		},
+		{
 			name:   "context length exceeded at 500",
 			status: http.StatusInternalServerError,
 			body:   `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}`,
@@ -4322,6 +4334,7 @@ func TestResponsesWebsocketSwitchesPinnedAuthAcrossProviders(t *testing.T) {
 }
 
 func TestResponsesWebsocketPinnedAuthMatchesModel(t *testing.T) {
+	handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil)))
 	modelA := "xai-pinned-auth-model-a"
 	modelB := "xai-pinned-auth-model-b"
 	auth := &coreauth.Auth{ID: "xai-pinned-auth", Provider: "xai", Status: coreauth.StatusActive}
@@ -4333,16 +4346,16 @@ func TestResponsesWebsocketPinnedAuthMatchesModel(t *testing.T) {
 		registry.GetGlobalRegistry().UnregisterClient(otherAuthID)
 	})
 
-	if !responsesWebsocketPinnedAuthMatchesModel(auth, modelA, modelA, false) {
+	if !handler.responsesWebsocketPinnedAuthMatchesModel(auth, modelA, modelA, false) {
 		t.Fatal("expected registered auth to match its supported model")
 	}
-	if responsesWebsocketPinnedAuthMatchesModel(auth, modelB, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(auth, modelB, modelA, false) {
 		t.Fatal("registered auth matched an unsupported model from the same provider")
 	}
 
 	disabledAuth := auth.Clone()
 	disabledAuth.Disabled = true
-	if responsesWebsocketPinnedAuthMatchesModel(disabledAuth, modelA, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(disabledAuth, modelA, modelA, false) {
 		t.Fatal("disabled auth matched a model")
 	}
 
@@ -4350,18 +4363,18 @@ func TestResponsesWebsocketPinnedAuthMatchesModel(t *testing.T) {
 	cooldownAuth.ModelStates = map[string]*coreauth.ModelState{
 		modelA: {Unavailable: true, NextRetryAfter: time.Now().Add(time.Minute)},
 	}
-	if responsesWebsocketPinnedAuthMatchesModel(cooldownAuth, modelA, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(cooldownAuth, modelA, modelA, false) {
 		t.Fatal("auth in model cooldown matched a model")
 	}
 
 	unregisteredAuth := &coreauth.Auth{ID: "unregistered-auth", Provider: "xai", Status: coreauth.StatusActive}
-	if responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelA, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelA, modelA, false) {
 		t.Fatal("unregistered ordinary auth matched a model")
 	}
-	if !responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelA, modelA, true) {
+	if !handler.responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelA, modelA, true) {
 		t.Fatal("expected Home runtime auth to match its pinned model")
 	}
-	if responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelB, modelA, true) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelB, modelA, true) {
 		t.Fatal("Home runtime auth matched a different model")
 	}
 }
@@ -7766,6 +7779,20 @@ func TestResponsesWebsocketWriterCloseInterruptsBlockedPing(t *testing.T) {
 				return errClose
 			},
 		},
+		{
+			name: "closeWithPayloadAndCloseFrame",
+			close: func(w *responsesWebsocketWriter) error {
+				_, errClose := w.closeWithPayloadAndCloseFrame([]byte(`{"type":"error","status":502}`), websocket.CloseTryAgainLater, "overloaded")
+				return errClose
+			},
+		},
+		{
+			name: "closeWithCloseFrame",
+			close: func(w *responsesWebsocketWriter) error {
+				_, errClose := w.closeWithCloseFrame(websocket.CloseTryAgainLater, "overloaded")
+				return errClose
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -8158,13 +8185,20 @@ func TestResponsesWebsocketReauthorizesEachTurnAndKeepsSocketOpen(t *testing.T) 
 		t.Fatalf("executor payloads after model-denied turn = %d, want 1", got)
 	}
 
-	// Subsequent turn on the same open socket with allowed model succeeds.
+	// The next allowed turn must use the principal from its own authentication.
+	provider.rotated.Store(true)
 	msg4 := sendTurn(`{"type":"response.create","model":"test-model","input":[{"type":"message","role":"user","content":"allowed again"}]}`)
 	if got := ojson.GetBytesNoCopy(msg4, "type").String(); got != "response.completed" {
 		t.Fatalf("turn 4 type = %q, want response.completed (%s)", got, msg4)
 	}
 	if got := len(executor.Payloads()); got != 2 {
 		t.Fatalf("executor payloads after allowed turn = %d, want 2", got)
+	}
+	executor.mu.Lock()
+	scopes := slices.Clone(executor.callerScopes)
+	executor.mu.Unlock()
+	if !slices.Equal(scopes, []string{session.CallerScope("key-1"), session.CallerScope("key-2")}) {
+		t.Fatalf("executor caller scopes did not follow per-turn authentication: %q", scopes)
 	}
 
 	// Verify per-turn request shape seen by Authenticate (index 1 is turn 1, after handshake at index 0).
@@ -8247,6 +8281,18 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 			{
 				name:       "model_cooldown",
 				errorFrame: `{"type":"error","status":429,"error":{"code":"model_cooldown","message":"cooling down"}}`,
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_status_400",
+				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_no_status",
+				errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_response_failed",
+				errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -8352,6 +8398,24 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 				wantField:  "error.code",
 				wantValue:  "model_cooldown",
 			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_status_400",
+				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
+				wantField:  "error.code",
+				wantValue:  "subscription_sharing_usage_limit_exceeded",
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_no_status",
+				errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
+				wantField:  "error.code",
+				wantValue:  "subscription_sharing_usage_limit_exceeded",
+			},
+			{
+				name:       "subscription_sharing_usage_limit_exceeded_response_failed",
+				errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
+				wantField:  "error.code",
+				wantValue:  "subscription_sharing_usage_limit_exceeded",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var suppressCalls atomic.Int32
@@ -8424,8 +8488,17 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 				if errRead2 != nil {
 					t.Fatalf("read terminal error frame: %v", errRead2)
 				}
+				if got := ojson.GetBytesNoCopy(frame2, "type").String(); got != wsEventTypeError {
+					t.Fatalf("frame2 type = %q, want %q: %s", got, wsEventTypeError, frame2)
+				}
+				if ojson.GetBytesNoCopy(frame2, "response").Exists() {
+					t.Fatalf("frame2 should promote response.error instead of keeping response wrapper: %s", frame2)
+				}
 				if got := ojson.GetBytesNoCopy(frame2, tc.wantField).String(); got != tc.wantValue {
 					t.Fatalf("frame2 %s = %q, want %q: %s", tc.wantField, got, tc.wantValue, frame2)
+				}
+				if got := ojson.GetBytesNoCopy(frame2, "status").Int(); got != http.StatusTooManyRequests {
+					t.Fatalf("frame2 status = %d, want 429: %s", got, frame2)
 				}
 
 				if _, extraFrame, errRead3 := conn.ReadMessage(); errRead3 == nil {

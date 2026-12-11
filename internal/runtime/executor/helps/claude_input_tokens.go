@@ -36,6 +36,9 @@ func NewClaudeInputTokenState(sourceFormat, upstreamFormat, responseFormat sdktr
 	enabled := sourceFormat == sdktranslator.FormatClaude &&
 		upstreamFormat != sdktranslator.FormatClaude &&
 		responseFormat == sdktranslator.FormatClaude
+	if !enabled {
+		originalRequest = nil
+	}
 	return &ClaudeInputTokenState{
 		upstreamFormat:  upstreamFormat,
 		responseFormat:  responseFormat,
@@ -63,6 +66,11 @@ func TranslateStreamWithClaudeInputTokens(
 		rawJSON,
 		param,
 	)
+	return state.FinalizeTranslatedUsage(ctx, responseFormat, chunks, param)
+}
+
+// FinalizeTranslatedUsage adds protocol usage details to native or provider-local translations.
+func (state *ClaudeInputTokenState) FinalizeTranslatedUsage(ctx context.Context, responseFormat sdktranslator.Format, chunks [][]byte, param *any) [][]byte {
 	if param != nil && ApplyPatchTranslationError(*param) != nil {
 		return chunks
 	}
@@ -312,6 +320,7 @@ func (state *ClaudeInputTokenState) apply(ctx context.Context, chunks [][]byte) 
 			continue
 		}
 		state.handled = true
+		state.originalRequest = nil
 		chunks[i] = updated
 		break
 	}

@@ -148,44 +148,72 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 		return "", "", ""
 	}
 	root := util.ParseGJSONBytesNoCopy(payload)
-	userID := strings.TrimSpace(root.Get("metadata.user_id").String())
-	if userID == "" {
-		req := root.Get("request")
-		if req.Exists() && !root.Get("contents").Exists() {
-			userID = strings.TrimSpace(req.Get("metadata.user_id").String())
-		}
+	if !root.IsObject() {
+		return "", "", ""
 	}
+	var (
+		metaObj, reqObj, contentsVal ojson.Result
+		gotMeta, gotReq, gotContents bool
+	)
+	root.ForEach(func(k, v ojson.Result) bool {
+		switch k.Str {
+		case "metadata":
+			if !gotMeta {
+				metaObj = v
+				gotMeta = true
+			}
+		case "request":
+			if !gotReq {
+				reqObj = v
+				gotReq = true
+			}
+		case "contents":
+			if !gotContents {
+				contentsVal = v
+				gotContents = true
+			}
+		}
+		return !(gotMeta && gotReq && gotContents)
+	})
+	userID := strings.TrimSpace(getFirstWinsObjectField(metaObj, "user_id").String())
+	if userID == "" && gotReq && !contentsVal.Exists() {
+		userID = strings.TrimSpace(getFirstWinsJSONPath(reqObj, "metadata", "user_id").String())
+	}
+	return parseClaudeMetadataIdentities(userID, metaObj)
+}
+
+func parseClaudeMetadataIdentities(userID string, metaObj ojson.Result) (sessionID, parentSessionID, agentID string) {
 	if userID == "" {
 		return "", "", ""
 	}
 	if strings.HasPrefix(userID, "{") {
 		parsed := ojson.Parse(userID)
-		sessionID = NormalizeExplicitID(parsed.Get("session_id").String())
-		parentSessionID = NormalizeExplicitID(parsed.Get("parent_session_id").String())
+		sessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "session_id").String())
+		parentSessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "parent_session_id").String())
 		if parentSessionID == "" {
-			parentSessionID = NormalizeExplicitID(parsed.Get("parent_agent_id").String())
+			parentSessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "parent_agent_id").String())
 		}
 		if parentSessionID == "" {
-			parentSessionID = NormalizeExplicitID(parsed.Get("parent_id").String())
+			parentSessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "parent_id").String())
 		}
-		agentID = NormalizeExplicitID(parsed.Get("agent_id").String())
+		agentID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "agent_id").String())
 		if agentID == "" {
-			agentID = NormalizeExplicitID(parsed.Get("subagent_id").String())
+			agentID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "subagent_id").String())
 		}
 		return sessionID, parentSessionID, agentID
 	}
 	if matches := legacyClaudeSessionPattern.FindStringSubmatch(userID); len(matches) >= 2 {
 		sid := NormalizeExplicitID(matches[1])
-		pAgent := NormalizeExplicitID(root.Get("metadata.parent_agent_id").String())
+		pAgent := NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_agent_id").String())
 		if pAgent == "" {
-			pAgent = NormalizeExplicitID(root.Get("metadata.parent_session_id").String())
+			pAgent = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_session_id").String())
 		}
 		if pAgent == "" {
-			pAgent = NormalizeExplicitID(root.Get("metadata.parent_id").String())
+			pAgent = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_id").String())
 		}
-		ag := NormalizeExplicitID(root.Get("metadata.agent_id").String())
+		ag := NormalizeExplicitID(getFirstWinsObjectField(metaObj, "agent_id").String())
 		if ag == "" {
-			ag = NormalizeExplicitID(root.Get("metadata.subagent_id").String())
+			ag = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "subagent_id").String())
 		}
 		return sid, pAgent, ag
 	}
@@ -446,6 +474,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		"extra_body.task_id",
 		"extra_body.parent_id",
 		"extra_body.parent_task_id",
+		"labels.cascade_id",
 	} {
 		if NormalizeExplicitID(root.Get(path).String()) != "" {
 			return true
@@ -599,7 +628,7 @@ func geminiRoot(body map[string]any) ([]string, []canonicalPart) {
 	contents, _ := body["contents"].([]any)
 	for _, rawContent := range contents {
 		content, okContent := rawContent.(map[string]any)
-		if !okContent || normalizedString(content["role"]) != "user" {
+		if !okContent || !isGeminiUserRole(content) {
 			continue
 		}
 		parts := canonicalParts(contentValue(content))
@@ -608,6 +637,19 @@ func geminiRoot(body map[string]any) ([]string, []canonicalPart) {
 		}
 	}
 	return instructions, nil
+}
+
+func isGeminiUserRole(content map[string]any) bool {
+	rawRole, exists := content["role"]
+	if !exists || rawRole == nil {
+		return true
+	}
+	role, ok := rawRole.(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(role))
+	return trimmed == "" || trimmed == "user"
 }
 
 func interactionsRoot(body map[string]any) ([]string, []canonicalPart) {
@@ -721,15 +763,15 @@ func appendCanonicalParts(parts *[]canonicalPart, value any) {
 			appendCanonicalParts(parts, text)
 			return
 		}
-		if nested, ok := typed["content"]; ok {
+		if nested, ok := typed["content"]; ok && nested != nil {
 			appendCanonicalParts(parts, nested)
 			return
 		}
-		if nested, ok := typed["parts"]; ok {
+		if nested, ok := typed["parts"]; ok && nested != nil {
 			appendCanonicalParts(parts, nested)
 			return
 		}
-		if imageURL, ok := typed["image_url"]; ok {
+		if imageURL, ok := typed["image_url"]; ok && imageURL != nil {
 			appendMediaPart(parts, "image", imageURL, "")
 			return
 		}
@@ -741,8 +783,11 @@ func appendCanonicalParts(parts *[]canonicalPart, value any) {
 			appendMediaPart(parts, "file", fileData, "")
 			return
 		}
-		if source, ok := typed["source"]; ok {
+		if source, ok := typed["source"]; ok && source != nil {
 			appendMediaPart(parts, normalizedString(typed["type"]), source, normalizedString(typed["media_type"]))
+			return
+		}
+		if hasAnyField(typed, "content", "parts", "image_url", "inlineData", "inline_data", "fileData", "file_data", "source") {
 			return
 		}
 		normalized := normalizeJSONValue(typed)
@@ -787,14 +832,23 @@ func contentValue(value any) any {
 	if !ok {
 		return value
 	}
-	if content, exists := object["content"]; exists {
+	if content, exists := object["content"]; exists && content != nil {
 		return content
 	}
-	if parts, exists := object["parts"]; exists {
+	if parts, exists := object["parts"]; exists && parts != nil {
 		return parts
 	}
-	if text, exists := object["text"]; exists {
+	if text, exists := object["text"]; exists && text != nil {
 		return text
+	}
+	if _, hasContent := object["content"]; hasContent {
+		return nil
+	}
+	if _, hasParts := object["parts"]; hasParts {
+		return nil
+	}
+	if _, hasText := object["text"]; hasText {
+		return nil
 	}
 	return object
 }
@@ -894,9 +948,18 @@ func metadataString(metadata map[string]any, key string) string {
 	return strings.TrimSpace(fmt.Sprint(value))
 }
 
+func hasAnyField(object map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if _, ok := object[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func firstField(object map[string]any, keys ...string) (any, bool) {
 	for _, key := range keys {
-		if value, ok := object[key]; ok {
+		if value, ok := object[key]; ok && value != nil {
 			return value, true
 		}
 	}

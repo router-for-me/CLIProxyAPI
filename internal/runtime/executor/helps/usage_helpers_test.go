@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -26,6 +27,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestParseOpenAIUsageChatCompletions(t *testing.T) {
@@ -2195,4 +2197,480 @@ func TestImageDetailsCloneStringsFromReusableBuffer(t *testing.T) {
 	if !ok || d.ImageDetails == nil || d.ImageDetails.Size != "1024x1536" || d.ImageDetails.Quality != "high" || d.ImageDetails.Background != "transparent" || d.ImageDetails.OutputFormat != "png" {
 		t.Fatalf("ObserveOpenAIStream ImageDetails corrupted after buffer overwrite: %+v", d.ImageDetails)
 	}
+}
+
+type customUsageExecutorType struct{}
+
+func (*customUsageExecutorType) Identifier() string        { return "custom-prov" }
+func (*customUsageExecutorType) UsageExecutorType() string { return "plugin:custom-prov" }
+
+func TestUsageReporterApplyPluginExecutorAttribution(t *testing.T) {
+	ctx := usage.WithAPIKey(context.Background(), "sk-client-fallback")
+	reporter := NewUsageReporter(ctx, "my-plugin", "gpt-5.4", nil)
+	reporter.ApplyPluginExecutorAttribution("my-plugin", nil)
+
+	before := reporter.buildRecord(usage.Detail{TotalTokens: 1}, false)
+	if before.ExecutorType != "plugin:my-plugin" {
+		t.Fatalf("before.ExecutorType = %q, want %q", before.ExecutorType, "plugin:my-plugin")
+	}
+	if before.Source != "sk-client-fallback" {
+		t.Fatalf("before.Source = %q, want client fallback", before.Source)
+	}
+
+	reporter.ApplyPluginExecutorAttribution("my-plugin", &pluginapi.UsageAttribution{
+		AuthIndex: " idx-1 ",
+		AuthType:  " oauth ",
+		Source:    " acct@example.com ",
+	})
+	// Subsequent calls must not overwrite already-populated auth attribution fields.
+	reporter.ApplyPluginExecutorAttribution("my-plugin", &pluginapi.UsageAttribution{
+		AuthIndex: "idx-2",
+		AuthType:  "api_key",
+	})
+
+	after := reporter.buildRecord(usage.Detail{TotalTokens: 2}, false)
+	if after.Provider != "my-plugin" ||
+		after.ExecutorType != "plugin:my-plugin" ||
+		after.AuthIndex != "idx-1" ||
+		after.AuthType != "oauth" ||
+		after.Source != "acct@example.com" {
+		t.Fatalf("after record = %+v", after)
+	}
+
+	execReporter := NewExecutorUsageReporter(context.Background(), &customUsageExecutorType{}, "gpt-5.4", nil)
+	execRec := execReporter.buildRecord(usage.Detail{TotalTokens: 1}, false)
+	if execRec.ExecutorType != "plugin:custom-prov" {
+		t.Fatalf("execRec.ExecutorType = %q, want %q", execRec.ExecutorType, "plugin:custom-prov")
+	}
+	if PluginExecutorType("") != "" || PluginExecutorType("  ") != "" || PluginExecutorType(" my-plugin ") != "plugin:my-plugin" {
+		t.Fatalf("unexpected PluginExecutorType values")
+	}
+}
+
+func TestUsageReporterIsHierarchyParentExcludesMessageHashAliases(t *testing.T) {
+	if isHierarchyParent("msg:1111111111111111", "msg:2222222222222222") {
+		t.Fatal("isHierarchyParent(msg:*, msg:*) = true, want false")
+	}
+	if !isHierarchyParent("claude:child-1", "claude:parent-1") {
+		t.Fatal("isHierarchyParent(claude:*, claude:*) = false, want true")
+	}
+
+	reporter := NewUsageReporter(context.Background(), "antigravity", "gemini-3.7-flash-high", nil)
+	reporter.SetSessionHierarchy("msg:1111111111111111", "msg:2222222222222222")
+	if reporter.parentSessionID != "" {
+		t.Fatalf("reporter.parentSessionID = %q, want empty for message-hash alias", reporter.parentSessionID)
+	}
+}
+
+func TestStripUsageMetadataContinuationNonTerminalGuard(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continuation_renames_usage_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := `{"candidates":[{"content":{"role":"model","parts":[{"text":"part"}]},"finishReason":"CONTINUATION","continuationToken":"tok-1"}],"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":7,"totalTokenCount":49}}`
+			prefix := ""
+			if wrapped {
+				raw = `{"response":` + raw + `}`
+				prefix = "response."
+			}
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if !changed {
+				t.Fatalf("StripUsageMetadataFromJSON(CONTINUATION) changed = false, want true; out=%s", out)
+			}
+			if ojson.GetBytes(out, prefix+"usageMetadata").Exists() {
+				t.Fatalf("StripUsageMetadataFromJSON(CONTINUATION) leaked usageMetadata: %s", out)
+			}
+			if got := ojson.GetBytes(out, prefix+"cpaUsageMetadata.promptTokenCount").Int(); got != 42 {
+				t.Fatalf("cpaUsageMetadata.promptTokenCount = %d, want 42; out=%s", got, out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("stop_preserves_usage_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":12,"totalTokenCount":54}}`
+			prefix := ""
+			if wrapped {
+				raw = `{"response":` + raw + `}`
+				prefix = "response."
+			}
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if changed {
+				t.Fatalf("StripUsageMetadataFromJSON(STOP) changed = true, want false; out=%s", out)
+			}
+			if !ojson.GetBytes(out, prefix+"usageMetadata").Exists() {
+				t.Fatalf("StripUsageMetadataFromJSON(STOP) stripped terminal usageMetadata: %s", out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("isStopChunkWithoutUsage_rejects_continuation_wrapped=%v", wrapped), func(t *testing.T) {
+			contRaw := `{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"tok-2"}]}`
+			stopRaw := `{"candidates":[{"finishReason":"STOP"}]}`
+			if wrapped {
+				contRaw = `{"response":` + contRaw + `}`
+				stopRaw = `{"response":` + stopRaw + `}`
+			}
+			if isStopChunkWithoutUsage([]byte(contRaw)) {
+				t.Fatalf("isStopChunkWithoutUsage(CONTINUATION) = true, want false")
+			}
+			if !isStopChunkWithoutUsage([]byte(stopRaw)) {
+				t.Fatalf("isStopChunkWithoutUsage(STOP) = false, want true")
+			}
+		})
+	}
+}
+
+func TestUpdateAccessTokenFingerprintPreservesAndResolvesConfigRules(t *testing.T) {
+	cfg := &config.Config{
+		OAuthRequestScopedErrors: map[string][]config.RequestScopedErrorRule{
+			"antigravity": {
+				{
+					Status: http.StatusBadRequest,
+					Match:  []string{"global_rule_marker"},
+					Action: cliproxyauth.RequestScopedActionStop,
+				},
+			},
+		},
+	}
+	ctxWithCfg := cliproxyauth.WithRequestScopedErrorConfig(context.Background(), cfg)
+	perAuthRules := []config.RequestScopedErrorRule{
+		{
+			Status: http.StatusBadRequest,
+			Match:  []string{"per_auth_only_marker"},
+			Action: cliproxyauth.RequestScopedActionStopAndCooldown,
+		},
+	}
+	errGlobal := &cliproxyauth.Error{HTTPStatus: http.StatusBadRequest, Message: "global_rule_marker"}
+	errPerAuth := &cliproxyauth.Error{HTTPStatus: http.StatusBadRequest, Message: "per_auth_only_marker"}
+
+	t.Run("falls back to config rules when refreshed auth removes per-auth metadata rules", func(t *testing.T) {
+		initialAuth := &cliproxyauth.Auth{
+			ID:         "ag-auth-1",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"auth_kind": "oauth"},
+			Metadata:   map[string]any{"request_scoped_errors": perAuthRules},
+		}
+		reporter := NewUsageReporter(ctxWithCfg, "antigravity", "gemini-3.7-flash", initialAuth)
+		if got := reporter.failFromErrors(ctxWithCfg, errPerAuth); got.Code != usage.FailureForceCooldownCode {
+			t.Fatalf("initial per-auth rule fail.Code = %q, want %q", got.Code, usage.FailureForceCooldownCode)
+		}
+
+		refreshedAuth := &cliproxyauth.Auth{
+			ID:         "ag-auth-1",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"auth_kind": "oauth"},
+			Metadata:   map[string]any{"access_token": "refreshed-token"},
+		}
+		reporter.UpdateAccessTokenFingerprint(refreshedAuth)
+
+		if got := reporter.failFromErrors(ctxWithCfg, errGlobal); got.Code != usage.FailureRequestScopedCode {
+			t.Fatalf("after refresh, global config rule fail.Code = %q, want %q", got.Code, usage.FailureRequestScopedCode)
+		}
+		if got := reporter.failFromErrors(ctxWithCfg, errPerAuth); got.Code != "" {
+			t.Fatalf("after refresh, stale per-auth rule still matched: fail.Code = %q, want empty", got.Code)
+		}
+	})
+
+	t.Run("resolves config rules when initial auth was nil", func(t *testing.T) {
+		reporter := NewUsageReporter(ctxWithCfg, "antigravity", "gemini-3.7-flash", nil)
+		refreshedAuth := &cliproxyauth.Auth{
+			ID:         "ag-auth-2",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"auth_kind": "oauth"},
+			Metadata:   map[string]any{"access_token": "fresh-token"},
+		}
+		reporter.UpdateAccessTokenFingerprint(refreshedAuth)
+
+		if got := reporter.failFromErrors(ctxWithCfg, errGlobal); got.Code != usage.FailureRequestScopedCode {
+			t.Fatalf("after nil->auth update, global config rule fail.Code = %q, want %q", got.Code, usage.FailureRequestScopedCode)
+		}
+	})
+
+	t.Run("clears stale per-auth rules when refreshed auth has none and no config rules exist", func(t *testing.T) {
+		initialAuth := &cliproxyauth.Auth{
+			ID:         "ag-auth-3",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"auth_kind": "oauth"},
+			Metadata:   map[string]any{"request_scoped_errors": perAuthRules},
+		}
+		reporter := NewUsageReporter(context.Background(), "antigravity", "gemini-3.7-flash", initialAuth)
+		reporter.UpdateAccessTokenFingerprint(&cliproxyauth.Auth{
+			ID:         "ag-auth-3",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"auth_kind": "oauth"},
+			Metadata:   map[string]any{"access_token": "refreshed-token"},
+		})
+
+		if got := reporter.failFromErrors(context.Background(), errPerAuth); got.Code != "" {
+			t.Fatalf("stale per-auth rule fail.Code = %q, want empty", got.Code)
+		}
+	})
+}
+
+func TestStripUsageMetadataFromJSONSnakeCaseAndNull(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		prefix := ""
+		wrap := func(s string) string { return s }
+		if wrapped {
+			prefix = "response."
+			wrap = func(s string) string { return "{\"response\":" + s + "}" }
+		}
+
+		t.Run(fmt.Sprintf("renames_non_terminal_usage_metadata_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := wrap(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"save","args":{"usage_metadata":{"keep":1}}}}]}}],"usage_metadata":{"prompt_token_count":17,"candidates_token_count":3}}`)
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if !changed || !ojson.ValidBytes(out) {
+				t.Fatalf("StripUsageMetadataFromJSON changed=%v valid=%v out=%s", changed, ojson.ValidBytes(out), out)
+			}
+			if ojson.GetBytes(out, prefix+"usage_metadata").Exists() {
+				t.Fatalf("usage_metadata was not stripped: %s", out)
+			}
+			if got := ojson.GetBytes(out, prefix+"cpaUsageMetadata.prompt_token_count").Int(); got != 17 {
+				t.Fatalf("cpaUsageMetadata.prompt_token_count = %d, want 17; out=%s", got, out)
+			}
+			if got := ojson.GetBytes(out, prefix+"candidates.0.content.parts.0.functionCall.args.usage_metadata.keep").Int(); got != 1 {
+				t.Fatalf("tool argument usage_metadata was corrupted: %s", out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("preserves_terminal_usage_metadata_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := wrap(`{"candidates":[{"content":{"parts":[{"text":"done"}]},"finish_reason":"STOP"}],"usage_metadata":{"prompt_token_count":17,"candidates_token_count":5}}`)
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if changed {
+				t.Fatalf("terminal usage_metadata was unexpectedly stripped: %s", out)
+			}
+			if got := ojson.GetBytes(out, prefix+"usage_metadata.prompt_token_count").Int(); got != 17 {
+				t.Fatalf("terminal usage_metadata lost: %s", out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("ignores_null_usage_wrapped=%v", wrapped), func(t *testing.T) {
+			for _, field := range []string{"usageMetadata", "usage_metadata"} {
+				raw := wrap(fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],%q:null}`, field))
+				out, changed := StripUsageMetadataFromJSON([]byte(raw))
+				if changed {
+					t.Fatalf("StripUsageMetadataFromJSON(%s: null) changed=true, want false; out=%s", field, out)
+				}
+				if ojson.GetBytes(out, prefix+"cpaUsageMetadata").Exists() {
+					t.Fatalf("StripUsageMetadataFromJSON(%s: null) wrote cpaUsageMetadata: %s", field, out)
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("handles_null_camel_with_object_snake_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := wrap(`{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":null,"usage_metadata":{"prompt_token_count":23}}`)
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if !changed || !ojson.ValidBytes(out) {
+				t.Fatalf("changed=%v valid=%v out=%s", changed, ojson.ValidBytes(out), out)
+			}
+			if ojson.GetBytes(out, prefix+"usageMetadata").Exists() || ojson.GetBytes(out, prefix+"usage_metadata").Exists() {
+				t.Fatalf("usage keys remained after strip: %s", out)
+			}
+			if got := ojson.GetBytes(out, prefix+"cpaUsageMetadata.prompt_token_count").Int(); got != 23 {
+				t.Fatalf("cpaUsageMetadata.prompt_token_count = %d, want 23; out=%s", got, out)
+			}
+		})
+
+		t.Run(fmt.Sprintf("handles_both_camel_and_snake_objects_wrapped=%v", wrapped), func(t *testing.T) {
+			raw := wrap(`{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usage_metadata":{"prompt_token_count":11},"usageMetadata":{"promptTokenCount":29}}`)
+			out, changed := StripUsageMetadataFromJSON([]byte(raw))
+			if !changed || !ojson.ValidBytes(out) {
+				t.Fatalf("changed=%v valid=%v out=%s", changed, ojson.ValidBytes(out), out)
+			}
+			if ojson.GetBytes(out, prefix+"usageMetadata").Exists() || ojson.GetBytes(out, prefix+"usage_metadata").Exists() {
+				t.Fatalf("usage keys remained after strip: %s", out)
+			}
+			if got := ojson.GetBytes(out, prefix+"cpaUsageMetadata.promptTokenCount").Int(); got != 29 {
+				t.Fatalf("cpaUsageMetadata.promptTokenCount = %d, want 29; out=%s", got, out)
+			}
+		})
+	}
+}
+
+func TestHasUsageMetadataAndStopChunkWithoutUsage(t *testing.T) {
+	hasCases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "top_camel_object", raw: `{"usageMetadata":{"promptTokenCount":1}}`, want: true},
+		{name: "top_snake_object", raw: `{"usage_metadata":{"prompt_token_count":1}}`, want: true},
+		{name: "resp_camel_object", raw: `{"response":{"usageMetadata":{"promptTokenCount":1}}}`, want: true},
+		{name: "resp_snake_object", raw: `{"response":{"usage_metadata":{"prompt_token_count":1}}}`, want: true},
+		{name: "top_camel_null", raw: `{"usageMetadata":null}`, want: false},
+		{name: "top_snake_null", raw: `{"usage_metadata":null}`, want: false},
+		{name: "resp_camel_null", raw: `{"response":{"usageMetadata":null}}`, want: false},
+		{name: "resp_snake_null", raw: `{"response":{"usage_metadata":null}}`, want: false},
+		{name: "non_object_array", raw: `{"usageMetadata":[]}`, want: false},
+	}
+	for _, tc := range hasCases {
+		t.Run("hasUsageMetadata/"+tc.name, func(t *testing.T) {
+			if got := hasUsageMetadata([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("hasUsageMetadata(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	stopCases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "stop_with_null_camel_usage", raw: `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":null}`, want: true},
+		{name: "stop_with_null_snake_usage", raw: `{"response":{"candidates":[{"finish_reason":"STOP"}],"usage_metadata":null}}`, want: true},
+		{name: "stop_with_literal_marker_in_text", raw: `{"response":{"candidates":[{"content":{"parts":[{"text":"field \"usageMetadata\" omitted"}]},"finishReason":"STOP"}]}}`, want: true},
+		{name: "stop_with_snake_usage_object", raw: `{"response":{"candidates":[{"finish_reason":"STOP"}],"usage_metadata":{"prompt_token_count":10}}}`, want: false},
+	}
+	for _, tc := range stopCases {
+		t.Run("isStopChunkWithoutUsage/"+tc.name, func(t *testing.T) {
+			if got := isStopChunkWithoutUsage([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("isStopChunkWithoutUsage(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilterSSEUsageMetadataSnakeCaseTraceIDAndNull(t *testing.T) {
+	t.Run("split_terminal_snake_case_trace_id_and_usage_metadata", func(t *testing.T) {
+		traceID := "issue8821-snake-trace"
+		defer consumeStopWithoutUsage(traceID)
+
+		stopLine := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"done"}]},"finish_reason":"STOP"}],"usage_metadata":null},"trace_id":"` + traceID + `"}`)
+		usageLine := []byte(`data: {"response":{"candidates":[],"usage_metadata":{"prompt_token_count":11,"candidates_token_count":22}},"trace_id":"` + traceID + `"}`)
+
+		_ = FilterSSEUsageMetadata(stopLine)
+		if _, ok := stopChunkWithoutUsage.Load(traceID); !ok {
+			t.Fatalf("stop chunk with snake_case trace_id was not recorded in stopChunkWithoutUsage")
+		}
+		gotUsage := JSONPayload(FilterSSEUsageMetadata(usageLine))
+		if !ojson.GetBytes(gotUsage, "response.usage_metadata").IsObject() {
+			t.Fatalf("split terminal usage_metadata was stripped instead of preserved: %s", gotUsage)
+		}
+		if ojson.GetBytes(gotUsage, "response.cpaUsageMetadata").Exists() {
+			t.Fatalf("split terminal usage_metadata unexpectedly renamed to cpaUsageMetadata: %s", gotUsage)
+		}
+		if _, ok := stopChunkWithoutUsage.Load(traceID); ok {
+			t.Fatalf("split terminal usage_metadata did not consume remembered trace_id")
+		}
+	})
+
+	t.Run("split_terminal_snake_case_trace_id_preserves_camel_usage", func(t *testing.T) {
+		traceID := "issue8821-snake-trace-camel-usage"
+		defer consumeStopWithoutUsage(traceID)
+
+		stopLine := []byte(`data: {"response":{"candidates":[{"finish_reason":"STOP"}]},"trace_id":"` + traceID + `"}`)
+		usageLine := []byte(`data: {"response":{"candidates":[],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":22}},"trace_id":"` + traceID + `"}`)
+
+		_ = FilterSSEUsageMetadata(stopLine)
+		gotUsage := JSONPayload(FilterSSEUsageMetadata(usageLine))
+		if !ojson.GetBytes(gotUsage, "response.usageMetadata").IsObject() {
+			t.Fatalf("split terminal usageMetadata with snake_case trace_id was stripped: %s", gotUsage)
+		}
+		if ojson.GetBytes(gotUsage, "response.cpaUsageMetadata").Exists() {
+			t.Fatalf("split terminal usageMetadata unexpectedly renamed: %s", gotUsage)
+		}
+	})
+
+	t.Run("non_terminal_sse_usage_metadata_is_stripped", func(t *testing.T) {
+		line := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usage_metadata":{"prompt_token_count":7}},"trace_id":"issue8821-nonterm"}`)
+		got := JSONPayload(FilterSSEUsageMetadata(line))
+		if ojson.GetBytes(got, "response.usage_metadata").Exists() {
+			t.Fatalf("non-terminal usage_metadata leaked through FilterSSEUsageMetadata: %s", got)
+		}
+		if count := ojson.GetBytes(got, "response.cpaUsageMetadata.prompt_token_count").Int(); count != 7 {
+			t.Fatalf("cpaUsageMetadata.prompt_token_count = %d, want 7; got=%s", count, got)
+		}
+	})
+
+	t.Run("null_usage_chunk_does_not_consume_remembered_trace_id", func(t *testing.T) {
+		traceID := "issue8821-null-between-stop-and-usage"
+		defer consumeStopWithoutUsage(traceID)
+
+		stopLine := []byte(`data: {"response":{"candidates":[{"finishReason":"STOP"}]},"traceId":"` + traceID + `"}`)
+		nullLine := []byte(`data: {"response":{"candidates":[],"usageMetadata":null},"traceId":"` + traceID + `"}`)
+		usageLine := []byte(`data: {"response":{"candidates":[],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":5}},"traceId":"` + traceID + `"}`)
+
+		_ = FilterSSEUsageMetadata(stopLine)
+		_ = FilterSSEUsageMetadata(nullLine)
+		gotUsage := JSONPayload(FilterSSEUsageMetadata(usageLine))
+		if !ojson.GetBytes(gotUsage, "response.usageMetadata").IsObject() {
+			t.Fatalf("real trailing usageMetadata was stripped after null chunk: %s", gotUsage)
+		}
+		if ojson.GetBytes(gotUsage, "response.cpaUsageMetadata").Exists() {
+			t.Fatalf("real trailing usageMetadata unexpectedly renamed: %s", gotUsage)
+		}
+	})
+}
+
+func TestFilterSSEUsageMetadataStaleTimerDoesNotDeleteNewerTraceEntry(t *testing.T) {
+	t.Run("consume_then_reuse_same_trace_id", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			traceID := "issue8821-timer-reuse"
+			defer consumeStopWithoutUsage(traceID)
+
+			stopLine := []byte(`data: {"response":{"candidates":[{"finishReason":"STOP"}]},"traceId":"` + traceID + `"}`)
+			usageLine := []byte(`data: {"response":{"candidates":[],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}},"traceId":"` + traceID + `"}`)
+
+			// First request records traceID at t=0 (expires at t=10m) and consumes it at t=1m.
+			_ = FilterSSEUsageMetadata(stopLine)
+			time.Sleep(1 * time.Minute)
+			_ = FilterSSEUsageMetadata(usageLine)
+
+			// Second request reuses traceID at t=6m (should remain valid until t=16m).
+			time.Sleep(5 * time.Minute)
+			_ = FilterSSEUsageMetadata(stopLine)
+
+			// Advance past t=10m (original timer deadline) to t=11m.
+			time.Sleep(5 * time.Minute)
+			synctest.Wait()
+
+			// Trailing usage at t=11m must still be preserved because the second entry expires at t=16m.
+			gotUsage := JSONPayload(FilterSSEUsageMetadata(usageLine))
+			if !ojson.GetBytes(gotUsage, "response.usageMetadata").IsObject() {
+				t.Fatalf("stale timer deleted newer traceID entry; usageMetadata was stripped: %s", gotUsage)
+			}
+			if ojson.GetBytes(gotUsage, "response.cpaUsageMetadata").Exists() {
+				t.Fatalf("stale timer caused usageMetadata rename to cpaUsageMetadata: %s", gotUsage)
+			}
+		})
+	})
+
+	t.Run("overwrite_same_trace_id_cancels_previous_timer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			traceID := "issue8821-timer-overwrite"
+			defer consumeStopWithoutUsage(traceID)
+
+			stopLine := []byte(`data: {"response":{"candidates":[{"finishReason":"STOP"}]},"traceId":"` + traceID + `"}`)
+			usageLine := []byte(`data: {"response":{"candidates":[],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}},"traceId":"` + traceID + `"}`)
+
+			// First entry at t=0, overwritten at t=6m (new expiry t=16m).
+			_ = FilterSSEUsageMetadata(stopLine)
+			time.Sleep(6 * time.Minute)
+			_ = FilterSSEUsageMetadata(stopLine)
+
+			// Advance to t=11m (after first timer deadline, before second entry deadline).
+			time.Sleep(5 * time.Minute)
+			synctest.Wait()
+
+			gotUsage := JSONPayload(FilterSSEUsageMetadata(usageLine))
+			if !ojson.GetBytes(gotUsage, "response.usageMetadata").IsObject() {
+				t.Fatalf("replaced timer deleted overwritten traceID entry; usageMetadata was stripped: %s", gotUsage)
+			}
+		})
+	})
+
+	t.Run("entry_expires_after_ttl", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			traceID := "issue8821-timer-expire"
+			defer consumeStopWithoutUsage(traceID)
+
+			stopLine := []byte(`data: {"response":{"candidates":[{"finishReason":"STOP"}]},"traceId":"` + traceID + `"}`)
+			_ = FilterSSEUsageMetadata(stopLine)
+			if _, ok := stopChunkWithoutUsage.Load(traceID); !ok {
+				t.Fatalf("expected traceID to be stored before TTL expiry")
+			}
+
+			time.Sleep(stopWithoutUsageTTL + time.Second)
+			synctest.Wait()
+			if _, ok := stopChunkWithoutUsage.Load(traceID); ok {
+				t.Fatalf("expected traceID entry to be evicted after TTL")
+			}
+		})
+	})
 }

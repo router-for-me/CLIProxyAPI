@@ -554,3 +554,209 @@ func TestAntigravityReasoningReplayHomeReadNormalizesAndRejectsMixedInvalidChain
 		t.Fatalf("invalid Home read refreshed TTL: count=%d", client.expireCount)
 	}
 }
+
+func TestAntigravityReasoningReplayDeleteWithSnapshotAllowsSubsequentCASReplace(t *testing.T) {
+	modes := []struct {
+		name     string
+		homeMode bool
+	}{
+		{name: "local", homeMode: false},
+		{name: "home", homeMode: true},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			ClearAntigravityReasoningReplayCache()
+			t.Cleanup(ClearAntigravityReasoningReplayCache)
+			if mode.homeMode {
+				client := newFakeAntigravityReasoningReplayKVClient()
+				useFakeAntigravityReasoningReplayKVClient(t, client, true)
+			}
+
+			const model = "gemini-3.6-flash-high"
+			session := "delete-with-snapshot-" + mode.name
+			badItem := antigravityReplayTestItem("bad-cached-signature-123456")
+			freshItem := antigravityReplayTestItem("fresh-after-delete-signature-123456")
+			staleItem := antigravityReplayTestItem("stale-pre-delete-signature-123456")
+
+			if !CacheAntigravityReasoningReplayItems(model, session, [][]byte{badItem}) {
+				t.Fatal("initial cache write failed")
+			}
+			_, preDeleteSnapshot, found, errGet := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+			if errGet != nil || !found {
+				t.Fatalf("snapshot read = found %v, err %v", found, errGet)
+			}
+
+			tombstoneSnapshot, deleted, errDelete := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(context.Background(), model, session, preDeleteSnapshot)
+			if errDelete != nil || !deleted || !tombstoneSnapshot.loaded || !tombstoneSnapshot.found {
+				t.Fatalf("DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot() = (snapshot=%+v, deleted=%v, err=%v), want loaded tombstone", tombstoneSnapshot, deleted, errDelete)
+			}
+
+			// Pre-delete snapshot must no longer pass CAS against the tombstone.
+			if swapped, errSwap := ReplaceAntigravityReasoningReplayItemsIfUnchanged(context.Background(), model, session, preDeleteSnapshot, [][]byte{staleItem}); errSwap != nil || swapped {
+				t.Fatalf("pre-delete snapshot replace = (%v, %v), want (false, nil)", swapped, errSwap)
+			}
+
+			// Returned tombstone snapshot must permit the next CAS replace.
+			if swapped, errSwap := ReplaceAntigravityReasoningReplayItemsIfUnchanged(context.Background(), model, session, tombstoneSnapshot, [][]byte{freshItem}); errSwap != nil || !swapped {
+				t.Fatalf("tombstone snapshot replace = (%v, %v), want (true, nil)", swapped, errSwap)
+			}
+			items, ok := GetAntigravityReasoningReplayItems(model, session)
+			if !ok || len(items) != 1 || !bytes.Contains(items[0], []byte("fresh-after-delete-signature-123456")) {
+				t.Fatalf("stored items = %q, found=%v", items, ok)
+			}
+
+			// A stale pre-delete snapshot must also remain blocked after the fresh commit.
+			if swapped, errSwap := ReplaceAntigravityReasoningReplayItemsIfUnchanged(context.Background(), model, session, preDeleteSnapshot, [][]byte{staleItem}); errSwap != nil || swapped {
+				t.Fatalf("pre-delete snapshot replace after commit = (%v, %v), want (false, nil)", swapped, errSwap)
+			}
+		})
+	}
+}
+
+func TestAntigravityReasoningReplayDeleteWithSnapshotPreservesConcurrentWrites(t *testing.T) {
+	modes := []struct {
+		name     string
+		homeMode bool
+	}{
+		{name: "local", homeMode: false},
+		{name: "home", homeMode: true},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			ClearAntigravityReasoningReplayCache()
+			t.Cleanup(ClearAntigravityReasoningReplayCache)
+			if mode.homeMode {
+				client := newFakeAntigravityReasoningReplayKVClient()
+				useFakeAntigravityReasoningReplayKVClient(t, client, true)
+			}
+
+			const model = "gemini-3.6-flash-high"
+			session := "delete-with-snapshot-race-" + mode.name
+			badItem := antigravityReplayTestItem("race-bad-signature-123456")
+			concurrentItem := antigravityReplayTestItem("race-concurrent-signature-123456")
+			laterItem := antigravityReplayTestItem("race-later-signature-123456")
+
+			// Case 1: concurrent write before conditional delete causes CAS miss.
+			if !CacheAntigravityReasoningReplayItems(model, session, [][]byte{badItem}) {
+				t.Fatal("initial cache write failed")
+			}
+			_, staleSnapshot, found, errGet := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+			if errGet != nil || !found {
+				t.Fatalf("initial snapshot read = found %v, err %v", found, errGet)
+			}
+			if !CacheAntigravityReasoningReplayItems(model, session, [][]byte{concurrentItem}) {
+				t.Fatal("concurrent write failed")
+			}
+			missedSnapshot, deleted, errDelete := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(context.Background(), model, session, staleSnapshot)
+			if errDelete != nil || deleted || missedSnapshot.loaded {
+				t.Fatalf("stale conditional delete = (snapshot=%+v, deleted=%v, err=%v), want (empty, false, nil)", missedSnapshot, deleted, errDelete)
+			}
+
+			// Case 2: concurrent write after conditional delete blocks the returned tombstone snapshot.
+			_, currentSnapshot, foundCurrent, errCurrent := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+			if errCurrent != nil || !foundCurrent {
+				t.Fatalf("current snapshot read = found %v, err %v", foundCurrent, errCurrent)
+			}
+			tombstoneSnapshot, deletedCurrent, errDeleteCurrent := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(context.Background(), model, session, currentSnapshot)
+			if errDeleteCurrent != nil || !deletedCurrent {
+				t.Fatalf("current conditional delete = (deleted=%v, err=%v), want (true, nil)", deletedCurrent, errDeleteCurrent)
+			}
+			if !CacheAntigravityReasoningReplayItems(model, session, [][]byte{concurrentItem}) {
+				t.Fatal("post-delete concurrent write failed")
+			}
+			if swapped, errSwap := ReplaceAntigravityReasoningReplayItemsIfUnchanged(context.Background(), model, session, tombstoneSnapshot, [][]byte{laterItem}); errSwap != nil || swapped {
+				t.Fatalf("superseded tombstone snapshot replace = (%v, %v), want (false, nil)", swapped, errSwap)
+			}
+			items, ok := GetAntigravityReasoningReplayItems(model, session)
+			if !ok || len(items) != 1 || !bytes.Contains(items[0], []byte("race-concurrent-signature-123456")) {
+				t.Fatalf("concurrent item was clobbered: %q, found=%v", items, ok)
+			}
+		})
+	}
+}
+
+func TestAntigravityReasoningReplayRejectsMixedInvalidChainAllOrNothing(t *testing.T) {
+	ClearAntigravityReasoningReplayCache()
+	t.Cleanup(ClearAntigravityReasoningReplayCache)
+
+	const model, session = "gemini-3.6-flash-high", "mixed-invalid-chain"
+	validItem := antigravityReplayTestItem("valid-chain-signature-123456")
+	invalidItem := []byte(`{"type":"unknown"}`)
+
+	if CacheAntigravityReasoningReplayItems(model, session, [][]byte{validItem, invalidItem}) {
+		t.Fatal("CacheAntigravityReasoningReplayItems() = true on mixed invalid chain, want false")
+	}
+	if items, ok := GetAntigravityReasoningReplayItems(model, session); ok || len(items) != 0 {
+		t.Fatalf("mixed invalid chain persisted partial items: found=%v items=%q", ok, items)
+	}
+
+	_, snapshot, found, errGet := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+	if errGet != nil || found {
+		t.Fatalf("initial snapshot = found %v err %v, want false nil", found, errGet)
+	}
+	if swapped, errReplace := ReplaceAntigravityReasoningReplayItemsIfUnchanged(context.Background(), model, session, snapshot, [][]byte{validItem, invalidItem}); errReplace == nil || swapped {
+		t.Fatalf("ReplaceAntigravityReasoningReplayItemsIfUnchanged() = (%v, %v), want (false, non-nil error)", swapped, errReplace)
+	}
+}
+
+func TestAntigravityReasoningReplayRejectsContextEngineeringBypassSentinel(t *testing.T) {
+	ClearAntigravityReasoningReplayCache()
+	t.Cleanup(ClearAntigravityReasoningReplayCache)
+
+	const model = "gemini-3.6-flash-high"
+	for _, sig := range []string{
+		"context_engineering_is_the_way_to_go",
+		"google#context_engineering_is_the_way_to_go",
+	} {
+		item := antigravityReplayTestItem(sig)
+		if CacheAntigravityReasoningReplayItems(model, "bypass-"+sig, [][]byte{item}) {
+			t.Fatalf("CacheAntigravityReasoningReplayItems() accepted bypass sentinel %q", sig)
+		}
+	}
+
+	fcItem := []byte(`{"type":"function_call_part","name":"run","args":{"a":1},"thoughtSignature":"context_engineering_is_the_way_to_go"}`)
+	if !CacheAntigravityReasoningReplayItems(model, "bypass-fc", [][]byte{fcItem}) {
+		t.Fatal("expected valid function_call_part without native signature to cache")
+	}
+	items, ok := GetAntigravityReasoningReplayItems(model, "bypass-fc")
+	if !ok || len(items) != 1 {
+		t.Fatalf("GetAntigravityReasoningReplayItems() = (%q, %v), want 1 item", items, ok)
+	}
+	if ojson.GetBytes(items[0], "thoughtSignature").Exists() {
+		t.Fatalf("function_call_part persisted bypass sentinel as thoughtSignature: %s", items[0])
+	}
+}
+
+func TestAntigravityReasoningReplayDeletedTombstoneDoesNotRefreshTimestamp(t *testing.T) {
+	ClearAntigravityReasoningReplayCache()
+	t.Cleanup(ClearAntigravityReasoningReplayCache)
+
+	const model, session = "gemini-3.6-flash-high", "tombstone-no-refresh"
+	if errDel := DeleteAntigravityReasoningReplayItemRequired(context.Background(), model, session); errDel != nil {
+		t.Fatalf("DeleteAntigravityReasoningReplayItemRequired() error = %v", errDel)
+	}
+
+	key := antigravityReasoningReplayCacheKey(model, session)
+	originalTS := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	antigravityReasoningReplayMu.Lock()
+	entry := antigravityReasoningReplayEntries[key]
+	entry.Timestamp = originalTS
+	antigravityReasoningReplayEntries[key] = entry
+	antigravityReasoningReplayMu.Unlock()
+
+	_, peekSnap, peekFound, errPeek := PeekAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+	if errPeek != nil || peekFound || !peekSnap.found {
+		t.Fatalf("Peek on tombstone = (found=%v, snapFound=%v, err=%v), want (false, true, nil)", peekFound, peekSnap.found, errPeek)
+	}
+	_, getSnap, getFound, errGet := GetAntigravityReasoningReplayItemsWithSnapshotRequired(context.Background(), model, session)
+	if errGet != nil || getFound || !getSnap.found {
+		t.Fatalf("Get on tombstone = (found=%v, snapFound=%v, err=%v), want (false, true, nil)", getFound, getSnap.found, errGet)
+	}
+
+	antigravityReasoningReplayMu.Lock()
+	afterTS := antigravityReasoningReplayEntries[key].Timestamp
+	antigravityReasoningReplayMu.Unlock()
+	if !afterTS.Equal(originalTS) {
+		t.Fatalf("tombstone timestamp refreshed from %v to %v", originalTS, afterTS)
+	}
+}
