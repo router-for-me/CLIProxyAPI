@@ -939,3 +939,19 @@ func WithCause(err *Error, cause error) error {
 		cause: cause,
 	}
 }
+
+// PoolRecoveryDelay reports how long until any credential can serve the
+// request again when it failed because the whole credential pool is cooling
+// down. Per-attempt retry hints, such as a transient rate limit on one
+// credential, are not pool exhaustion and return false.
+func PoolRecoveryDelay(err error) (time.Duration, bool) {
+	var cooldown *modelCooldownError
+	if errors.As(err, &cooldown) && cooldown != nil && cooldown.resetIn > 0 {
+		return cooldown.resetIn, true
+	}
+	var unavailable *authUnavailableError
+	if errors.As(err, &unavailable) && unavailable != nil && unavailable.retryAfter > 0 {
+		return unavailable.retryAfter, true
+	}
+	return 0, false
+}
