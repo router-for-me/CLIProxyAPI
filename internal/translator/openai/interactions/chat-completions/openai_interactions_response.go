@@ -27,6 +27,9 @@ type interactionsToOpenAIChatStreamState struct {
 	TextByStepIndex     map[int]*strings.Builder
 	ToolCallIndexByStep map[int]int
 	NextToolCallIndex   int
+	ThoughtSignature    string
+	SignedThoughtIndex  int
+	SignedToolSteps     map[int]bool
 }
 
 func ConvertInteractionsResponseToOpenAI(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
@@ -67,13 +70,18 @@ func ConvertInteractionsResponseToOpenAINonStream(ctx context.Context, modelName
 	var reasoningBuilder strings.Builder
 	sawToolCall := false
 	var toolCalls [][]byte
+	var precedingThought string
 	steps.ForEach(func(_, step ojson.Result) bool {
+		signature := geminiInteractionsSignature(step.Get("signature"))
+		previous := precedingThought
+		precedingThought = ""
 		switch step.Get("type").String() {
 		case "model_output":
 			for _, text := range interactionsContentTextsForOpenAIChat(step.Get("content")) {
 				textBuilder.WriteString(text)
 			}
 		case "thought":
+			precedingThought = signature
 			thoughtTexts := interactionsContentTextsForOpenAIChat(step.Get("summary"))
 			if len(thoughtTexts) == 0 {
 				thoughtTexts = interactionsContentTextsForOpenAIChat(step.Get("content"))
@@ -89,7 +97,7 @@ func ConvertInteractionsResponseToOpenAINonStream(ctx context.Context, modelName
 		case "function_call":
 			sawToolCall = true
 			forAntigravity := isAntigravityModel(firstNonEmpty(interaction.Get("model").String(), modelName))
-			toolCalls = append(toolCalls, openAIChatToolCallFromInteractions(step, ojson.Result{}, forAntigravity))
+			toolCalls = append(toolCalls, openAIChatToolCallFromInteractions(step, firstNonEmpty(signature, previous), forAntigravity))
 		}
 		return true
 	})
@@ -144,6 +152,8 @@ func convertInteractionsEventToOpenAIChat(modelName string, rawJSON []byte, st *
 		return interactionsStepStartToOpenAIChat(modelName, root, st)
 	case "step.delta":
 		return interactionsStepDeltaToOpenAIChat(modelName, root, st)
+	case "step.stop":
+		return interactionsChatSignatureDelta(root, root.Get("step"), st)
 	case "interaction.completed", "finish":
 		interaction := root.Get("interaction")
 		if envID := firstNonEmpty(interaction.Get("environment_id").String(), root.Get("environment_id").String(), interaction.Get("environment.id").String(), root.Get("environment.id").String()); envID != "" {
@@ -165,7 +175,15 @@ func interactionsStepStartToOpenAIChat(modelName string, root ojson.Result, st *
 	step := root.Get("step")
 	stepType := step.Get("type").String()
 	st.StepTypes[index] = strings.Clone(stepType)
+	sig := geminiInteractionsSignature(step.Get("signature"))
+	if stepType == "function_call" && sig == "" && index == st.SignedThoughtIndex+1 {
+		sig = st.ThoughtSignature
+	}
+	st.ThoughtSignature = ""
 	switch stepType {
+	case "thought":
+		st.ThoughtSignature, st.SignedThoughtIndex = strings.Clone(sig), index
+		return out
 	case "function_call":
 		st.SawToolCall = true
 		toolCallIndex := st.NextToolCallIndex
@@ -187,7 +205,7 @@ func interactionsStepStartToOpenAIChat(modelName string, root ojson.Result, st *
 		if args := step.Get("arguments"); args.Exists() && strings.TrimSpace(args.Raw) != "{}" {
 			st.ToolArguments[index].WriteString(jsonStringValue(args, "{}"))
 		}
-		return append(out, openAIChatToolCallStartChunk(st, index))
+		return append(out, openAIChatToolCallStartChunk(st, index, sig))
 	default:
 		return out
 	}
@@ -199,6 +217,8 @@ func interactionsStepDeltaToOpenAIChat(modelName string, root ojson.Result, st *
 	delta := root.Get("delta")
 	out := ensureOpenAIChatStarted(nil, st)
 	switch delta.Get("type").String() {
+	case "thought_signature":
+		return append(out, interactionsChatSignatureDelta(root, delta, st)...)
 	case "thought_summary":
 		text := firstNonEmpty(delta.Get("content.text").String(), delta.Get("text").String())
 		if text == "" {
@@ -223,6 +243,32 @@ func interactionsStepDeltaToOpenAIChat(modelName string, root ojson.Result, st *
 		st.TextByStepIndex[index].WriteString(text)
 		return append(out, openAIChatDeltaChunk(st, "content", text))
 	}
+}
+
+// A signature may arrive separately from the arguments. Use the upstream step index,
+// not the most recently emitted tool, since parallel calls can interleave.
+func interactionsChatSignatureDelta(root, part ojson.Result, st *interactionsToOpenAIChatStreamState) [][]byte {
+	sig := geminiInteractionsSignature(part.Get("signature"))
+	if sig == "" || !root.Get("index").Exists() {
+		return nil
+	}
+	index := int(root.Get("index").Int())
+	if toolIndex, ok := st.ToolCallIndexByStep[index]; ok {
+		if st.SignedToolSteps[index] {
+			return nil
+		}
+		tool := ojson.NewDocString(`{}`)
+		_ = tool.Set("index", toolIndex)
+		_ = tool.Set(chatToolSignaturePath, sig)
+		st.SignedToolSteps[index] = true
+		chunk := openAIChatBaseChunkDoc(st)
+		_ = chunk.SetRawBytes("choices.0.delta.tool_calls.-1", tool.Bytes())
+		return [][]byte{chunk.Bytes()}
+	}
+	if st.StepTypes[index] == "thought" || (st.StepTypes[index] == "" && (part.Get("type").String() == "thought_signature" || part.Get("type").String() == "thought")) {
+		st.ThoughtSignature, st.SignedThoughtIndex = strings.Clone(sig), index
+	}
+	return nil
 }
 
 func ensureOpenAIChatStarted(out [][]byte, st *interactionsToOpenAIChatStreamState) [][]byte {
@@ -302,7 +348,7 @@ func openAIChatDeltaChunk(st *interactionsToOpenAIChatStreamState, field, value 
 	return chunkDoc.Bytes()
 }
 
-func openAIChatToolCallStartChunk(st *interactionsToOpenAIChatStreamState, index int) []byte {
+func openAIChatToolCallStartChunk(st *interactionsToOpenAIChatStreamState, index int, sig string) []byte {
 	chunkDoc := openAIChatBaseChunkDoc(st)
 	toolCallIndex := index
 	if st != nil && st.ToolCallIndexByStep != nil {
@@ -314,6 +360,10 @@ func openAIChatToolCallStartChunk(st *interactionsToOpenAIChatStreamState, index
 	_ = toolCallDoc.Set("index", toolCallIndex)
 	_ = toolCallDoc.Set("id", firstNonEmpty(st.ToolIDs[index], fmt.Sprintf("call_%d", toolCallIndex)))
 	_ = toolCallDoc.Set("function.name", st.ToolNames[index])
+	if sig != "" {
+		_ = toolCallDoc.Set(chatToolSignaturePath, sig)
+		st.SignedToolSteps[index] = true
+	}
 	_ = chunkDoc.SetRawBytes("choices.0.delta.tool_calls.-1", toolCallDoc.Bytes())
 	return chunkDoc.Bytes()
 }
@@ -333,7 +383,7 @@ func openAIChatToolCallArgumentsChunk(st *interactionsToOpenAIChatStreamState, i
 	return chunkDoc.Bytes()
 }
 
-func openAIChatToolCallFromInteractions(step, fallbackArgs ojson.Result, forAntigravity bool) []byte {
+func openAIChatToolCallFromInteractions(step ojson.Result, sig string, forAntigravity bool) []byte {
 	toolCallDoc := ojson.NewDocString(`{"id":"","type":"function","function":{"name":"","arguments":"{}"}}`)
 	callID := firstNonEmpty(step.Get("call_id").String(), step.Get("id").String(), "call_0")
 	_ = toolCallDoc.Set("id", callID)
@@ -342,11 +392,10 @@ func openAIChatToolCallFromInteractions(step, fallbackArgs ojson.Result, forAnti
 		name = translatorcommon.AntigravityUpstreamToolNameToClient(name)
 	}
 	_ = toolCallDoc.Set("function.name", name)
-	args := step.Get("arguments")
-	if !args.Exists() {
-		args = fallbackArgs
+	if sig != "" {
+		_ = toolCallDoc.Set(chatToolSignaturePath, sig)
 	}
-	_ = toolCallDoc.Set("function.arguments", jsonStringValue(args, "{}"))
+	_ = toolCallDoc.Set("function.arguments", jsonStringValue(step.Get("arguments"), "{}"))
 	return toolCallDoc.Bytes()
 }
 
@@ -440,6 +489,9 @@ func (st *interactionsToOpenAIChatStreamState) ensureMaps() {
 	}
 	if st.TextByStepIndex == nil {
 		st.TextByStepIndex = make(map[int]*strings.Builder)
+	}
+	if st.SignedToolSteps == nil {
+		st.SignedToolSteps = make(map[int]bool)
 	}
 	if st.ToolCallIndexByStep == nil {
 		st.ToolCallIndexByStep = make(map[int]int)

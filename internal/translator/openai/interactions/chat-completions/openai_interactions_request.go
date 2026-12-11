@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -39,6 +40,20 @@ func convertOpenAIRequestToInteractions(modelName string, inputRawJSON []byte, s
 	return outDoc.Bytes(), errMessages
 }
 
+const chatToolSignaturePath = "extra_content.google.thought_signature"
+
+// Google Interactions uses the field-2 Gemini envelope, not Vertex/Devin or bypass signatures.
+func geminiInteractionsSignature(value ojson.Result) string {
+	if value.Type == ojson.String {
+		sig := value.String()
+		info, err := signature.InspectGeminiThoughtSignature(sig, signature.GeminiThoughtSignatureValidationOptions{RequireKnownEnvelope: true})
+		if err == nil && info != nil && info.Envelope == signature.GeminiThoughtSignatureEnvelopeProtobufField2 {
+			return sig
+		}
+	}
+	return ""
+}
+
 func openAIRequestStreamValue(root ojson.Result, stream bool) (bool, bool) {
 	if value := root.Get("stream"); value.Exists() {
 		return value.Bool(), true
@@ -53,6 +68,7 @@ func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 	if !messages.Exists() || !messages.IsArray() {
 		return nil
 	}
+	gemini := !forAntigravity && signature.SignatureProviderFromModelName(outDoc.Get("model").String()) == signature.SignatureProviderGemini
 	var drops translatorcommon.UserTurnDrops
 	inputItems := translatorcommon.NewRawArrayItems(messages.Get("#").Int())
 	var systemBuilder strings.Builder
@@ -68,7 +84,7 @@ func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 				systemBuilder.WriteString(text)
 			}
 		default:
-			appendOpenAIMessageToInteractions(&inputItems, message, forAntigravity, toolNamesByID, &drops)
+			appendOpenAIMessageToInteractions(&inputItems, message, forAntigravity, gemini, toolNamesByID, &drops)
 		}
 		return true
 	})
@@ -79,7 +95,7 @@ func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 	return drops.Err()
 }
 
-func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, forAntigravity bool, toolNamesByID map[string]string, drops *translatorcommon.UserTurnDrops) {
+func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, forAntigravity, gemini bool, toolNamesByID map[string]string, drops *translatorcommon.UserTurnDrops) {
 	role := strings.ToLower(strings.TrimSpace(message.Get("role").String()))
 	switch role {
 	case "assistant":
@@ -99,6 +115,13 @@ func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, fo
 					}
 				}
 				if step, ok := openAIToolCallToInteractionsStep(toolCall, forAntigravity); ok {
+					if gemini {
+						if sig := geminiInteractionsSignature(toolCall.Get(chatToolSignaturePath)); sig != "" {
+							thought := ojson.NewDocString(`{"type":"thought"}`)
+							_ = thought.Set("signature", sig)
+							*items = append(*items, thought.Bytes())
+						}
+					}
 					*items = append(*items, step)
 				}
 				return true
