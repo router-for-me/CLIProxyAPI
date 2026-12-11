@@ -277,7 +277,8 @@ func closeAntigravityAuthIdleTransports(auth *cliproxyauth.Auth) {
 // in through the request context, and neither for a direct pool.
 // Resolved pool settings (shortMode, idleConnTimeout, maxIdleConnsPerHost,
 // maxIdleConnsPerHostExplicit) are included in the key to prevent stale transport
-// reuse across configuration hot-reloads under load.
+// reuse across configuration hot-reloads under load, and so is the ALPN profile of
+// the configured platform (alpn), so a user-agent-platform reload gets new pools.
 type antigravityTransportKey struct {
 	credential                  string
 	proxy                       string
@@ -286,6 +287,7 @@ type antigravityTransportKey struct {
 	idleConnTimeout             time.Duration
 	maxIdleConnsPerHost         int
 	maxIdleConnsPerHostExplicit bool
+	alpn                        string
 }
 
 func defaultAntigravityBaseTransport() *http.Transport {
@@ -398,6 +400,7 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
+		alpn:                        strings.Join(misc.AntigravityALPNProtocols(), ","),
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
 		return cloneTransportWithHTTP11(base, cfgs...), nil
@@ -433,6 +436,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
+		alpn:                        strings.Join(misc.AntigravityALPNProtocols(), ","),
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
 		base, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)

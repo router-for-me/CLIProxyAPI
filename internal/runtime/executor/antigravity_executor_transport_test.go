@@ -1338,3 +1338,36 @@ func TestNewAntigravityHTTPClient_IsolatesNestedTokenCredentials(t *testing.T) {
 		t.Fatal("proxied newAntigravityHTTPClient did not reuse transport for identical nested credential")
 	}
 }
+
+func TestAntigravityTransportsFollowPlatformReload(t *testing.T) {
+	ResetAntigravityTransports()
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(func() {
+		misc.SetAntigravityDefaultPlatform("")
+		ResetAntigravityTransports()
+	})
+
+	auth := antigravityAuthWithIDAndProxy("platform-reload", "")
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	direct := antigravityHTTP11Transport(auth, base)
+	proxied := antigravityProxiedHTTP11Transport(auth, "http://127.0.0.1:9")
+	if direct == nil || proxied == nil {
+		t.Fatal("expected direct and proxied transports")
+	}
+	if direct.TLSClientConfig.NextProtos != nil || proxied.TLSClientConfig.NextProtos != nil {
+		t.Fatalf("default profile ALPN = %v / %v, want none", direct.TLSClientConfig.NextProtos, proxied.TLSClientConfig.NextProtos)
+	}
+
+	misc.SetAntigravityDefaultPlatform("linux/amd64")
+	for name, got := range map[string]*http.Transport{
+		"direct":  antigravityHTTP11Transport(auth, base),
+		"proxied": antigravityProxiedHTTP11Transport(auth, "http://127.0.0.1:9"),
+	} {
+		if got == direct || got == proxied {
+			t.Fatalf("%s transport reused across a platform change", name)
+		}
+		if protos := got.TLSClientConfig.NextProtos; len(protos) != 1 || protos[0] != "http/1.1" {
+			t.Fatalf("%s transport ALPN after reload = %v, want [http/1.1]", name, protos)
+		}
+	}
+}

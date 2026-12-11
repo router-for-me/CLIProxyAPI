@@ -586,9 +586,6 @@ func run() (exitStatus int) {
 	} else if configPath != "" {
 		configFilePath = configPath
 		cfg, err = config.LoadConfigOptional(configPath, isCloudDeploy)
-		if cfg != nil {
-			misc.SetAntigravityDefaultPlatform(cfg.Antigravity.UserAgentPlatform)
-		}
 	} else {
 		wd, err = os.Getwd()
 		if err != nil {
@@ -597,9 +594,6 @@ func run() (exitStatus int) {
 		}
 		configFilePath = filepath.Join(wd, "config.yaml")
 		cfg, err = config.LoadConfigOptional(configFilePath, isCloudDeploy)
-		if cfg != nil {
-			misc.SetAntigravityDefaultPlatform(cfg.Antigravity.UserAgentPlatform)
-		}
 	}
 	if err != nil {
 		log.Errorf("failed to load config: %v", err)
@@ -622,6 +616,8 @@ func run() (exitStatus int) {
 	redisqueue.SetRetentionSeconds(cfg.RedisUsageQueueRetentionSeconds)
 	coreauth.SetQuotaCooldownDisabled(cfg.DisableCooling)
 	coreauth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
+	// Every config backend, before command dispatch: logins run without the service's runtime config apply.
+	applyAntigravityStartupConfig(cfg)
 
 	if err = logging.ConfigureLogOutput(cfg); err != nil {
 		log.Errorf("failed to configure log output: %v", err)
@@ -989,4 +985,13 @@ func parseObjectStoreAllowUnconditional(raw string) (bool, error) {
 		return false, nil
 	}
 	return strconv.ParseBool(trimmed)
+}
+
+// applyAntigravityStartupConfig sets the process-wide Antigravity platform profile
+// (User-Agent platform, update feed and ALPN) from the loaded configuration.
+func applyAntigravityStartupConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	misc.SetAntigravityDefaultPlatform(cfg.Antigravity.UserAgentPlatform)
 }
