@@ -37,13 +37,24 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 		boundary, boundaryReceipt = time.Time{}, time.Time{}
 	}
 	choice := chooseRoutingWindowEvidence(incoming, previous, incomingBase, previousBase, exists)
+	// Metadata can be newer than either usage, or arrive before usage exists.
+	winner, metadata := previous, incoming
+	winnerBase, metadataBase := previousBase, incomingBase
+	if choice.replace {
+		winner, metadata = incoming, previous
+		winnerBase, metadataBase = incomingBase, previousBase
+	}
+	usageAt := winner.observedAt
+	if choice.exhaustionAt.After(usageAt) {
+		usageAt = choice.exhaustionAt
+	}
+	if metadata.ResetAt.After(usageAt) && routingEvidenceWithinAge(metadataBase, usageAt) && (winner.ResetAt.IsZero() || metadataBase.After(winnerBase)) {
+		choice.resetAt, choice.resetObservedAt = metadata.ResetAt, metadataBase
+		choice.resetProofAt = routingResetCorrectionProof(winner, metadata)
+	}
 	// Late confirmations can add an earlier correction proof without moving
 	// the latest metadata receipt backwards or replacing the usage.
 	if incoming.ResetAt.Equal(previous.ResetAt) && !incoming.ResetAt.IsZero() {
-		winner := previous
-		if choice.replace {
-			winner = incoming
-		}
 		proof := routingWindowResetProof(incoming)
 		if routingWindowResetProof(previous).Before(proof) {
 			proof = routingWindowResetProof(previous)
@@ -83,13 +94,10 @@ func chooseRoutingWindowEvidence(incoming, previous RoutingQuotaWindow, incoming
 	}
 	exhausted := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil && *w.RemainingFraction == 0 }
 	known := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil || w.healthyStatus }
-	if !known(incoming) && known(previous) && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinAge(incomingBase, previous.observedAt) &&
-		(previous.ResetAt.IsZero() || incomingBase.After(previousBase)) {
-		return routingWindowChoice{resetAt: incoming.ResetAt, resetObservedAt: incomingBase, resetProofAt: routingResetCorrectionProof(previous, incoming)}
+	if known(incoming) != known(previous) {
+		return routingWindowChoice{replace: known(incoming)}
 	}
-	if known(incoming) && !known(previous) && (incoming.ResetAt.IsZero() || previousBase.After(incomingBase)) && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinAge(previousBase, incoming.observedAt) {
-		return routingWindowChoice{replace: true, resetAt: previous.ResetAt, resetObservedAt: previousBase, resetProofAt: routingResetCorrectionProof(incoming, previous)}
-	}
+
 	if exhausted(incoming) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinAge(previousBase, incoming.observedAt) {
 		if incoming.observedAt.After(previous.observedAt) {
 			return routingWindowChoice{exhaustionAt: incoming.observedAt}
@@ -99,19 +107,7 @@ func chooseRoutingWindowEvidence(incoming, previous RoutingQuotaWindow, incoming
 	if exhausted(previous) && previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinAge(incomingBase, previous.observedAt) {
 		return routingWindowChoice{replace: true, exhaustionAt: previous.observedAt}
 	}
-	// Healthy usage also inherits applicable metadata, in either merge order.
-	if known(incoming) && !exhausted(incoming) && incoming.ResetAt.IsZero() && !incoming.observedAt.Before(previous.observedAt) && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinAge(previousBase, incoming.observedAt) {
-		return routingWindowChoice{replace: true, resetAt: previous.ResetAt, resetObservedAt: previousBase, resetProofAt: routingResetCorrectionProof(incoming, previous)}
-	}
-	if known(previous) && !exhausted(previous) && previous.ResetAt.IsZero() && previous.observedAt.After(incoming.observedAt) && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinAge(incomingBase, previous.observedAt) {
-		return routingWindowChoice{resetAt: incoming.ResetAt, resetObservedAt: incomingBase, resetProofAt: routingResetCorrectionProof(previous, incoming)}
-	}
-	if !known(incoming) && known(previous) {
-		return routingWindowChoice{}
-	}
-	if known(incoming) && !known(previous) {
-		return routingWindowChoice{replace: true}
-	}
+
 	freshIncoming := known(incoming) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
 	freshPrevious := known(previous) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt)
 	if !freshIncoming && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshIncoming && !freshPrevious) {
