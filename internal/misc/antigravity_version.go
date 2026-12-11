@@ -23,7 +23,7 @@ const (
 	// manifest has not been fetched yet or cannot be reached. Cloud Code rejects
 	// newer models for clients below 2.23.0, so this floor must stay at or above
 	// that version.
-	antigravityFallbackVersion = "2.37.0"
+	antigravityFallbackVersion = "2.39.0"
 	antigravityHubPlatform     = "os_type=darwin; arch=arm64"
 	antigravityVersionCacheTTL = 6 * time.Hour
 	antigravityFetchTimeout    = 10 * time.Second
@@ -51,6 +51,8 @@ var antigravityHubChangelists = map[string]string{
 	"2.35.2": "1029311855",
 	"2.36.0": "1031268331",
 	"2.37.0": "1033035865",
+	"2.38.0": "1035709027",
+	"2.39.0": "1038497264",
 }
 
 type antigravityHubUpdaterManifest struct {
@@ -176,9 +178,9 @@ func refreshAntigravityVersion(ctx context.Context) {
 	notifyAntigravityVersionRefreshed()
 }
 
-// clampAntigravityVersionFloor enforces antigravityFallbackVersion (2.37.0) as
+// clampAntigravityVersionFloor enforces antigravityFallbackVersion (2.39.0) as
 // the minimum Hub version floor so stale remote manifests or older cached
-// versions never downgrade below 2.37.0 / CL 1033035865 while newer releases
+// versions never downgrade below 2.39.0 / CL 1038497264 while newer releases
 // continue to upgrade normally.
 func clampAntigravityVersionFloor(version string) string {
 	parsed, ok := parseAntigravitySemVersion(version)

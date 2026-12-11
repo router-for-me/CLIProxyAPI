@@ -581,3 +581,156 @@ func TestConvertCodexResponseToGemini_RestoresShortenedNameFromSnakeCaseDeclarat
 		t.Fatalf("functionCall.name = %q, want %q; out=%s", got, tool2, out)
 	}
 }
+
+func TestConvertCodexResponseToGemini_UsageMetadataCachedAndReasoningTokens(t *testing.T) {
+	ctx := context.Background()
+
+	assertUsage := func(t *testing.T, payload []byte, wantPrompt, wantCandidates, wantTotal, wantCached, wantThoughts int64) {
+		t.Helper()
+		if got := ojson.GetBytesNoCopy(payload, "usageMetadata.promptTokenCount").Int(); got != wantPrompt {
+			t.Fatalf("promptTokenCount = %d, want %d; payload=%s", got, wantPrompt, payload)
+		}
+		if got := ojson.GetBytesNoCopy(payload, "usageMetadata.candidatesTokenCount").Int(); got != wantCandidates {
+			t.Fatalf("candidatesTokenCount = %d, want %d; payload=%s", got, wantCandidates, payload)
+		}
+		if got := ojson.GetBytesNoCopy(payload, "usageMetadata.totalTokenCount").Int(); got != wantTotal {
+			t.Fatalf("totalTokenCount = %d, want %d; payload=%s", got, wantTotal, payload)
+		}
+		cachedRes := ojson.GetBytesNoCopy(payload, "usageMetadata.cachedContentTokenCount")
+		if wantCached > 0 {
+			if !cachedRes.Exists() || cachedRes.Int() != wantCached {
+				t.Fatalf("cachedContentTokenCount = %s (exists=%v), want %d; payload=%s", cachedRes.Raw, cachedRes.Exists(), wantCached, payload)
+			}
+		} else if cachedRes.Exists() {
+			t.Fatalf("expected cachedContentTokenCount omitted, got %s; payload=%s", cachedRes.Raw, payload)
+		}
+		thoughtsRes := ojson.GetBytesNoCopy(payload, "usageMetadata.thoughtsTokenCount")
+		if wantThoughts > 0 {
+			if !thoughtsRes.Exists() || thoughtsRes.Int() != wantThoughts {
+				t.Fatalf("thoughtsTokenCount = %s (exists=%v), want %d; payload=%s", thoughtsRes.Raw, thoughtsRes.Exists(), wantThoughts, payload)
+			}
+		} else if thoughtsRes.Exists() {
+			t.Fatalf("expected thoughtsTokenCount omitted, got %s; payload=%s", thoughtsRes.Raw, payload)
+		}
+	}
+
+	tests := []struct {
+		name           string
+		eventType      string
+		usageJSON      string
+		wantPrompt     int64
+		wantCandidates int64
+		wantTotal      int64
+		wantCached     int64
+		wantThoughts   int64
+	}{
+		{
+			name:           "cached_read_and_reasoning_tokens",
+			eventType:      "response.completed",
+			usageJSON:      `{"input_tokens":34539,"input_tokens_details":{"cached_tokens":34304,"cache_write_tokens":235},"output_tokens":401,"output_tokens_details":{"reasoning_tokens":120},"total_tokens":34940}`,
+			wantPrompt:     34539,
+			wantCandidates: 281,
+			wantTotal:      34940,
+			wantCached:     34304,
+			wantThoughts:   120,
+		},
+		{
+			name:           "cached_read_with_zero_reasoning_and_cache_write_ignored",
+			eventType:      "response.completed",
+			usageJSON:      `{"input_tokens":15000,"input_tokens_details":{"cached_tokens":12000,"cache_write_tokens":3000},"output_tokens":250,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":15250}`,
+			wantPrompt:     15000,
+			wantCandidates: 250,
+			wantTotal:      15250,
+			wantCached:     12000,
+			wantThoughts:   0,
+		},
+		{
+			name:           "cache_write_only_does_not_populate_cached_content",
+			eventType:      "response.completed",
+			usageJSON:      `{"input_tokens":12000,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":12000},"output_tokens":100,"total_tokens":12100}`,
+			wantPrompt:     12000,
+			wantCandidates: 100,
+			wantTotal:      12100,
+			wantCached:     0,
+			wantThoughts:   0,
+		},
+		{
+			name:           "incomplete_all_output_tokens_are_reasoning",
+			eventType:      "response.incomplete",
+			usageJSON:      `{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4096},"output_tokens":1024,"output_tokens_details":{"reasoning_tokens":1024}}`,
+			wantPrompt:     5000,
+			wantCandidates: 0,
+			wantTotal:      6024,
+			wantCached:     4096,
+			wantThoughts:   1024,
+		},
+		{
+			name:           "reasoning_exceeds_output_floors_candidates_at_zero",
+			eventType:      "response.completed",
+			usageJSON:      `{"input_tokens":100,"output_tokens":10,"output_tokens_details":{"reasoning_tokens":25}}`,
+			wantPrompt:     100,
+			wantCandidates: 0,
+			wantTotal:      125,
+			wantCached:     0,
+			wantThoughts:   25,
+		},
+		{
+			name:           "explicit_total_tokens_takes_precedence_over_sum",
+			eventType:      "response.completed",
+			usageJSON:      `{"input_tokens":100,"output_tokens":40,"output_tokens_details":{"reasoning_tokens":10},"total_tokens":155}`,
+			wantPrompt:     100,
+			wantCandidates: 30,
+			wantTotal:      155,
+			wantCached:     0,
+			wantThoughts:   10,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := []byte(`{"type":"` + tc.eventType + `","response":{"id":"resp_usage","created_at":1700000000,"incomplete_details":{"reason":"max_output_tokens"},"usage":` + tc.usageJSON + `,"output":[]}}`)
+
+			var param any
+			streamOut := ConvertCodexResponseToGemini(ctx, "gpt-6.2-astra", nil, nil, append([]byte("data: "), payload...), &param)
+			if len(streamOut) != 1 {
+				t.Fatalf("expected 1 stream chunk, got %d", len(streamOut))
+			}
+			assertUsage(t, streamOut[0], tc.wantPrompt, tc.wantCandidates, tc.wantTotal, tc.wantCached, tc.wantThoughts)
+
+			nonStreamOut := ConvertCodexResponseToGeminiNonStream(ctx, "gpt-6.2-astra", nil, nil, payload, nil)
+			if len(nonStreamOut) == 0 {
+				t.Fatalf("expected non-empty non-stream response")
+			}
+			assertUsage(t, nonStreamOut, tc.wantPrompt, tc.wantCandidates, tc.wantTotal, tc.wantCached, tc.wantThoughts)
+		})
+	}
+
+	t.Run("null_or_missing_usage_omits_token_counts", func(t *testing.T) {
+		for _, payload := range [][]byte{
+			[]byte(`{"type":"response.completed","response":{"id":"resp_null","usage":null,"output":[]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_missing","output":[]}}`),
+		} {
+			var param any
+			streamOut := ConvertCodexResponseToGemini(ctx, "gpt-6.2-astra", nil, nil, append([]byte("data: "), payload...), &param)
+			if len(streamOut) != 1 {
+				t.Fatalf("expected 1 stream chunk, got %d", len(streamOut))
+			}
+			for _, out := range [][]byte{
+				streamOut[0],
+				ConvertCodexResponseToGeminiNonStream(ctx, "gpt-6.2-astra", nil, nil, payload, nil),
+			} {
+				for _, field := range []string{
+					"usageMetadata.promptTokenCount",
+					"usageMetadata.candidatesTokenCount",
+					"usageMetadata.totalTokenCount",
+					"usageMetadata.cachedContentTokenCount",
+					"usageMetadata.thoughtsTokenCount",
+				} {
+					if ojson.GetBytesNoCopy(out, field).Exists() {
+						t.Fatalf("expected %s omitted when usage is null/missing; payload=%s", field, out)
+					}
+				}
+			}
+		}
+	})
+}

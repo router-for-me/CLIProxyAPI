@@ -161,7 +161,7 @@ func ConvertInteractionsResponseToOpenAIResponsesNonStream(ctx context.Context, 
 	_ = requestRawJSON
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
 	outDoc := ojson.NewDocString(`{"id":"","object":"response","status":"completed","model":"","output":[]}`)
-	_ = outDoc.Set("id", firstNonEmpty(root.Get("id").String(), root.Get("interaction.id").String()))
+	_ = outDoc.Set("id", interactionsResponsesID(root, nil))
 	_ = outDoc.Set("model", responseModel(modelName, root))
 	steps := root.Get("steps")
 	if !steps.Exists() {
@@ -190,7 +190,11 @@ func ConvertInteractionsResponseToOpenAIResponsesNonStream(ctx context.Context, 
 		toolInputError = fmt.Errorf("upstream apply_patch interaction failed")
 	}
 	var outputs [][]byte
+	fallbackItemPrefix := uuid.NewString()
+	stepIndex := 0
 	steps.ForEach(func(_, step ojson.Result) bool {
+		currentStepIndex := stepIndex
+		stepIndex++
 		if toolInputError != nil {
 			return false
 		}
@@ -216,7 +220,7 @@ func ConvertInteractionsResponseToOpenAIResponsesNonStream(ctx context.Context, 
 				outputs = append(outputs, reasoningDoc.Bytes())
 			}
 		}
-		if item, ok := interactionsStepToResponsesOutput(step, forAntigravity, toolIdentityMap); ok {
+		if item, ok := interactionsStepToResponsesOutput(step, currentStepIndex, fallbackItemPrefix, forAntigravity, toolIdentityMap); ok {
 			outputs = append(outputs, item)
 		}
 		return true
@@ -358,7 +362,7 @@ func convertInteractionsEventToResponses(modelName string, originalRequestRawJSO
 	return nil
 }
 
-func interactionsStepToResponsesOutput(step ojson.Result, forAntigravity bool, toolIdentityMap map[string]util.ResponsesToolIdentity) ([]byte, bool) {
+func interactionsStepToResponsesOutput(step ojson.Result, stepIndex int, fallbackItemPrefix string, forAntigravity bool, toolIdentityMap map[string]util.ResponsesToolIdentity) ([]byte, bool) {
 	switch step.Get("type").String() {
 	case "model_output":
 		itemDoc := ojson.NewDocString(`{"type":"message","role":"assistant","content":[]}`)
@@ -400,20 +404,50 @@ func interactionsStepToResponsesOutput(step ojson.Result, forAntigravity bool, t
 		}
 		return itemDoc.Bytes(), true
 	case "function_call":
-		item := interactionsFunctionCallToResponsesWithIdentity(step, forAntigravity, toolIdentityMap)
-		item, _ = ojson.SetBytes(item, "status", "completed")
-		return item, true
+		itemDoc := interactionsFunctionCallToResponsesDocWithIdentity(step, forAntigravity, toolIdentityMap)
+		prefix := fallbackItemPrefix
+		if prefix == "" {
+			prefix = uuid.NewString()
+		}
+		itemID := firstNonEmpty(step.Get("id").String(), step.Get("call_id").String(), fmt.Sprintf("fc_%s_%d", prefix, stepIndex))
+		callID := firstNonEmpty(itemDoc.Get("call_id").String(), itemID)
+		_ = itemDoc.Set("id", itemID)
+		_ = itemDoc.Set("call_id", callID)
+		_ = itemDoc.Set("status", "completed")
+		return itemDoc.Bytes(), true
 	}
 	return nil, false
+}
+
+func interactionsResponsesID(root ojson.Result, st *interactionsToResponsesStreamState) string {
+	upstreamID := firstNonEmpty(root.Get("interaction.id").String(), root.Get("id").String())
+	if st != nil && st.ID != "" {
+		if upstreamID != "" && upstreamID != st.ID && isSyntheticResponsesID(st.ID) && !isSyntheticResponsesID(upstreamID) {
+			recordSyntheticResponsesUpstreamID(st.ID, upstreamID)
+		}
+		return st.ID
+	}
+	if upstreamID != "" {
+		if st != nil {
+			st.ID = strings.Clone(upstreamID)
+		}
+		return upstreamID
+	}
+	synthetic := syntheticResponsesIDPrefix + uuid.NewString()
+	if st != nil {
+		if st.ItemIDPrefix != "" {
+			synthetic = syntheticResponsesIDPrefix + st.ItemIDPrefix
+		}
+		st.ID = synthetic
+		return st.ID
+	}
+	return synthetic
 }
 
 func responsesCreatedEvent(modelName string, originalRequestRawJSON, requestRawJSON []byte, root ojson.Result, st *interactionsToResponsesStreamState) []byte {
 	payloadDoc := ojson.NewDocString(`{"type":"response.created","response":{"id":"","object":"response","status":"in_progress","model":"","output":[]}}`)
 	_ = payloadDoc.Set("sequence_number", nextResponsesSeq(st))
-	id := firstNonEmpty(root.Get("interaction.id").String(), root.Get("id").String())
-	if st != nil && id != "" {
-		st.ID = strings.Clone(id)
-	}
+	id := interactionsResponsesID(root, st)
 	_ = payloadDoc.Set("response.id", id)
 	_ = payloadDoc.Set("response.model", modelName)
 	if envID := firstNonEmpty(root.Get("interaction.environment_id").String(), root.Get("environment_id").String(), root.Get("environment.id").String(), root.Get("interaction.environment.id").String()); envID != "" {
@@ -811,7 +845,7 @@ func responsesCompletedEvent(modelName string, root ojson.Result, st *interactio
 		_ = payloadDoc.Set("response.incomplete_details.reason", incompleteReason)
 	}
 	_ = payloadDoc.Set("sequence_number", nextResponsesSeq(st))
-	_ = payloadDoc.Set("response.id", firstNonEmpty(interaction.Get("id").String(), root.Get("id").String()))
+	_ = payloadDoc.Set("response.id", interactionsResponsesID(root, st))
 	_ = payloadDoc.Set("response.model", firstNonEmpty(interaction.Get("model").String(), modelName))
 	envID := firstNonEmpty(interaction.Get("environment_id").String(), root.Get("environment_id").String(), interaction.Get("environment.id").String(), root.Get("environment.id").String())
 	if envID == "" && st != nil {
@@ -830,11 +864,7 @@ func responsesFailedEvent(modelName string, root ojson.Result, st *interactionsT
 	payloadDoc := ojson.NewDocString(`{"type":"response.failed","response":{"id":"","object":"response","status":"failed","model":"","output":[],"error":{"message":"","code":"","type":"server_error"}}}`)
 	_ = payloadDoc.Set("sequence_number", nextResponsesSeq(st))
 	interaction := root.Get("interaction")
-	id := firstNonEmpty(interaction.Get("id").String(), root.Get("id").String())
-	if id == "" && st != nil {
-		id = st.ID
-	}
-	_ = payloadDoc.Set("response.id", id)
+	_ = payloadDoc.Set("response.id", interactionsResponsesID(root, st))
 	_ = payloadDoc.Set("response.model", firstNonEmpty(interaction.Get("model").String(), modelName))
 	errNode := root.Get("error")
 	if !errNode.Exists() && interaction.Exists() {

@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -644,6 +645,263 @@ func TestExtractGoogleUltraFinalInteractionFromSSE_PreservesThoughtSignature(t *
 	}
 	if gotSig := ojson.GetBytesNoCopy(gotAfterText, "steps.1.signature").String(); gotSig != geminiSig1 {
 		t.Fatalf("afterText steps.1.signature mismatch. Payload: %s", string(gotAfterText))
+	}
+
+	// Verify streamed thought signatures are merged into a non-empty interaction.completed.steps snapshot
+	// when the terminal snapshot omits the signature (both on an unsigned thought step and when thought is omitted).
+	ssePartialSnapshot := []byte(
+		`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"need dir"}}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + geminiSig1 + `"}}` + "\n\n" +
+			`data: {"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"list_dir","arguments":{"path":"/tmp"}}}` + "\n\n" +
+			`data: {"event_type":"interaction.completed","interaction":{"id":"int_partial","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","summary":[{"type":"text","text":"need dir"}]},{"type":"function_call","id":"call_1","name":"list_dir","arguments":{"path":"/tmp"}}]}}` + "\n\n",
+	)
+	gotPartial, errPartial := extractGoogleUltraFinalInteractionFromSSE(ssePartialSnapshot)
+	if errPartial != nil {
+		t.Fatalf("extractGoogleUltraFinalInteractionFromSSE(partialSnapshot) failed: %v", errPartial)
+	}
+	if gotSig := ojson.GetBytesNoCopy(gotPartial, "steps.0.signature").String(); gotSig != geminiSig1 {
+		t.Fatalf("partialSnapshot steps.0.signature = %q, want streamed signature merged into completed.steps. Payload: %s", gotSig, string(gotPartial))
+	}
+
+	sseOmittedThought := []byte(
+		`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + geminiSig2 + `"}}` + "\n\n" +
+			`data: {"event_type":"step.start","index":1,"step":{"id":"call_2","type":"function_call","name":"list_dir","arguments":{"path":"/var"}}}` + "\n\n" +
+			`data: {"event_type":"interaction.completed","interaction":{"id":"int_omitted_thought","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"function_call","id":"call_2","name":"list_dir","arguments":{"path":"/var"}}]}}` + "\n\n",
+	)
+	gotOmitted, errOmitted := extractGoogleUltraFinalInteractionFromSSE(sseOmittedThought)
+	if errOmitted != nil {
+		t.Fatalf("extractGoogleUltraFinalInteractionFromSSE(omittedThought) failed: %v", errOmitted)
+	}
+	if gotType := ojson.GetBytesNoCopy(gotOmitted, "steps.0.type").String(); gotType != "thought" {
+		t.Fatalf("omittedThought steps.0.type = %q, want thought inserted before call_2. Payload: %s", gotType, string(gotOmitted))
+	}
+	if gotSig := ojson.GetBytesNoCopy(gotOmitted, "steps.0.signature").String(); gotSig != geminiSig2 {
+		t.Fatalf("omittedThought steps.0.signature mismatch. Payload: %s", string(gotOmitted))
+	}
+	if gotID := ojson.GetBytesNoCopy(gotOmitted, "steps.1.id").String(); gotID != "call_2" {
+		t.Fatalf("omittedThought steps.1.id = %q, want call_2. Payload: %s", gotID, string(gotOmitted))
+	}
+
+	// Verify multi-call partial snapshot [callA, thoughtB(unsigned), callB] matches thoughtB to sigB
+	// by following call_id and inserts omitted thoughtA(sigA) before callA (never assigning sigA to thoughtB).
+	sseMultiPartial := []byte(
+		`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"plan A"}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + geminiSig1 + `"}}` + "\n\n" +
+			`data: {"event_type":"step.start","index":1,"step":{"id":"call_A","type":"function_call","name":"a","arguments":{}}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":2,"delta":{"type":"thought_summary","text":"plan B"}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":2,"delta":{"type":"thought_signature","signature":"` + geminiSig2 + `"}}` + "\n\n" +
+			`data: {"event_type":"step.start","index":3,"step":{"id":"call_B","type":"function_call","name":"b","arguments":{}}}` + "\n\n" +
+			`data: {"event_type":"interaction.completed","interaction":{"id":"int_multi_partial","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"function_call","id":"call_A","name":"a","arguments":{}},{"type":"thought","summary":[{"type":"text","text":"plan B"}]},{"type":"function_call","id":"call_B","name":"b","arguments":{}}]}}` + "\n\n",
+	)
+	gotMulti, errMulti := extractGoogleUltraFinalInteractionFromSSE(sseMultiPartial)
+	if errMulti != nil {
+		t.Fatalf("extractGoogleUltraFinalInteractionFromSSE(multiPartial) failed: %v", errMulti)
+	}
+	if ojson.GetBytesNoCopy(gotMulti, "steps.#").Int() != 4 ||
+		ojson.GetBytesNoCopy(gotMulti, "steps.0.signature").String() != geminiSig1 ||
+		ojson.GetBytesNoCopy(gotMulti, "steps.1.id").String() != "call_A" ||
+		ojson.GetBytesNoCopy(gotMulti, "steps.2.signature").String() != geminiSig2 ||
+		ojson.GetBytesNoCopy(gotMulti, "steps.3.id").String() != "call_B" {
+		t.Fatalf("multiPartial merged steps mismatch (want [thought(sig1), call_A, thought(sig2), call_B]). Payload: %s", string(gotMulti))
+	}
+
+	// Verify missing middle call_A in snapshot [thought("plan A"), call_B] still matches thought("plan A")
+	// to sig1 by summary text and inserts thought("plan B", sig2) before call_B.
+	sseMissingMiddleCall := []byte(
+		`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"plan A"}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + geminiSig1 + `"}}` + "\n\n" +
+			`data: {"event_type":"step.start","index":1,"step":{"id":"call_A","type":"function_call","name":"a","arguments":{}}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":2,"delta":{"type":"thought_summary","text":"plan B"}}` + "\n\n" +
+			`data: {"event_type":"step.delta","index":2,"delta":{"type":"thought_signature","signature":"` + geminiSig2 + `"}}` + "\n\n" +
+			`data: {"event_type":"step.start","index":3,"step":{"id":"call_B","type":"function_call","name":"b","arguments":{}}}` + "\n\n" +
+			`data: {"event_type":"interaction.completed","interaction":{"id":"int_missing_mid","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","summary":[{"type":"text","text":"plan A"}]},{"type":"function_call","id":"call_B","name":"b","arguments":{}}]}}` + "\n\n",
+	)
+	gotMissingMid, errMissingMid := extractGoogleUltraFinalInteractionFromSSE(sseMissingMiddleCall)
+	if errMissingMid != nil {
+		t.Fatalf("extractGoogleUltraFinalInteractionFromSSE(missingMid) failed: %v", errMissingMid)
+	}
+	if ojson.GetBytesNoCopy(gotMissingMid, "steps.#").Int() != 3 ||
+		ojson.GetBytesNoCopy(gotMissingMid, "steps.0.summary.0.text").String() != "plan A" ||
+		ojson.GetBytesNoCopy(gotMissingMid, "steps.0.signature").String() != geminiSig1 ||
+		ojson.GetBytesNoCopy(gotMissingMid, "steps.1.signature").String() != geminiSig2 ||
+		ojson.GetBytesNoCopy(gotMissingMid, "steps.2.id").String() != "call_B" {
+		t.Fatalf("missingMid merged steps mismatch (want [thought(plan A, sig1), thought(plan B, sig2), call_B]). Payload: %s", string(gotMissingMid))
+	}
+}
+
+func TestGoogleUltraExecutor_ChatCompletionsAndClaudeToolThoughtRoundTrip(t *testing.T) {
+	geminiSig := signaturetest.GeminiTinkEnvelope(41)
+	var capturedBodies [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		capturedBodies = append(capturedBodies, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if len(capturedBodies)%2 == 1 {
+			_, _ = w.Write([]byte(`data: {"event_type":"interaction.created","interaction":{"id":"","model":"gemini-4-neon"}}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"need dir listing"}}}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + geminiSig + `"}}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"list_dir","arguments":{"path":"/tmp"}}}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"event_type":"step.stop","index":1}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"event_type":"interaction.completed","interaction":{"id":"","status":"requires_action","model":"gemini-4-neon"}}` + "\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Done."}}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"event_type":"step.stop","index":0}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"event_type":"interaction.completed","interaction":{"id":"","status":"completed","model":"gemini-4-neon"}}` + "\n\n"))
+	}))
+	defer srv.Close()
+
+	exec := NewGoogleUltraExecutor(testGoogleUltraExecutorConfig())
+	auth := &cliproxyauth.Auth{
+		ID:         "gu-chat-claude-rt",
+		Provider:   constant.GoogleUltra,
+		Attributes: map[string]string{"base_url": srv.URL},
+		Metadata:   map[string]any{"access_token": "tok-rt"},
+	}
+
+	// 1. OpenAI Chat Completions non-stream multi-turn round-trip through GoogleUltraExecutor.
+	chatTurn1 := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"list /tmp"}],"tools":[{"type":"function","function":{"name":"list_dir","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}`)
+	chatResp1, errChat1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: chatTurn1,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAI,
+		OriginalRequest: chatTurn1,
+	})
+	if errChat1 != nil {
+		t.Fatalf("Chat Turn 1 Execute error = %v", errChat1)
+	}
+	chatMsg := ojson.GetBytesNoCopy(chatResp1.Payload, "choices.0.message")
+	if got := chatMsg.Get("tool_calls.0.extra_content.google.thought_signature").String(); got != geminiSig {
+		t.Fatalf("Chat Turn 1 tool_calls.0 thought_signature = %q, want %q. Payload: %s", got, geminiSig, string(chatResp1.Payload))
+	}
+	chatTurn2 := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"list /tmp"},` + chatMsg.Raw + `,{"role":"tool","tool_call_id":"call_1","content":"file1.txt"}],"tools":[{"type":"function","function":{"name":"list_dir","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}`)
+	if _, errChat2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: chatTurn2,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAI,
+		OriginalRequest: chatTurn2,
+	}); errChat2 != nil {
+		t.Fatalf("Chat Turn 2 Execute error = %v", errChat2)
+	}
+	if len(capturedBodies) < 2 {
+		t.Fatalf("expected 2 upstream requests for Chat round-trip, got %d", len(capturedBodies))
+	}
+	chatUp2 := capturedBodies[1]
+	if got := ojson.GetBytesNoCopy(chatUp2, "input.1.type").String(); got != "thought" {
+		t.Fatalf("Chat Turn 2 upstream input.1.type = %q, want thought. Body: %s", got, string(chatUp2))
+	}
+	if got := ojson.GetBytesNoCopy(chatUp2, "input.1.signature").String(); got != geminiSig {
+		t.Fatalf("Chat Turn 2 upstream input.1.signature mismatch. Body: %s", string(chatUp2))
+	}
+	if got := ojson.GetBytesNoCopy(chatUp2, "input.2.type").String(); got != "function_call" {
+		t.Fatalf("Chat Turn 2 upstream input.2.type = %q, want function_call. Body: %s", got, string(chatUp2))
+	}
+
+	// 2. Claude /v1/messages non-stream multi-turn round-trip through GoogleUltraExecutor.
+	claudeTurn1 := []byte(`{"model":"gemini-4-neon","max_tokens":1024,"messages":[{"role":"user","content":"list /tmp"}],"tools":[{"name":"list_dir","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]}`)
+	claudeResp1, errClaude1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: claudeTurn1,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatClaude,
+		OriginalRequest: claudeTurn1,
+	})
+	if errClaude1 != nil {
+		t.Fatalf("Claude Turn 1 Execute error = %v", errClaude1)
+	}
+	if got := ojson.GetBytesNoCopy(claudeResp1.Payload, "content.0.type").String(); got != "thinking" {
+		t.Fatalf("Claude Turn 1 content.0.type = %q, want thinking. Payload: %s", got, string(claudeResp1.Payload))
+	}
+	if got := ojson.GetBytesNoCopy(claudeResp1.Payload, "content.0.thinking").String(); got != "need dir listing" {
+		t.Fatalf("Claude Turn 1 content.0.thinking = %q, want need dir listing. Payload: %s", got, string(claudeResp1.Payload))
+	}
+	if got := ojson.GetBytesNoCopy(claudeResp1.Payload, "content.0.signature").String(); got != geminiSig {
+		t.Fatalf("Claude Turn 1 content.0.signature mismatch. Payload: %s", string(claudeResp1.Payload))
+	}
+	claudeTurn2 := []byte(`{"model":"gemini-4-neon","max_tokens":1024,"messages":[{"role":"user","content":"list /tmp"},{"role":"assistant","content":` + ojson.GetBytesNoCopy(claudeResp1.Payload, "content").Raw + `},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"file1.txt"}]}],"tools":[{"name":"list_dir","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]}`)
+	if _, errClaude2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: claudeTurn2,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatClaude,
+		OriginalRequest: claudeTurn2,
+	}); errClaude2 != nil {
+		t.Fatalf("Claude Turn 2 Execute error = %v", errClaude2)
+	}
+	if len(capturedBodies) < 4 {
+		t.Fatalf("expected 4 upstream requests total, got %d", len(capturedBodies))
+	}
+	claudeUp2 := capturedBodies[3]
+	if got := ojson.GetBytesNoCopy(claudeUp2, "input.1.type").String(); got != "thought" {
+		t.Fatalf("Claude Turn 2 upstream input.1.type = %q, want thought. Body: %s", got, string(claudeUp2))
+	}
+	if got := ojson.GetBytesNoCopy(claudeUp2, "input.1.signature").String(); got != geminiSig {
+		t.Fatalf("Claude Turn 2 upstream input.1.signature mismatch. Body: %s", string(claudeUp2))
+	}
+	if got := ojson.GetBytesNoCopy(claudeUp2, "input.1.summary.0.text").String(); got != "need dir listing" {
+		t.Fatalf("Claude Turn 2 upstream input.1.summary.0.text = %q, want need dir listing. Body: %s", got, string(claudeUp2))
+	}
+	if ojson.GetBytesNoCopy(claudeUp2, "input.1.content").Exists() {
+		t.Fatalf("Claude Turn 2 upstream thought must not contain content field. Body: %s", string(claudeUp2))
+	}
+	if got := ojson.GetBytesNoCopy(claudeUp2, "input.2.type").String(); got != "function_call" {
+		t.Fatalf("Claude Turn 2 upstream input.2.type = %q, want function_call. Body: %s", got, string(claudeUp2))
+	}
+
+	// 3. Responses /v1/responses non-stream round-trip: synthetic local response ID + empty assistant output_text
+	// must not forward previous_interaction_id, must not emit empty model_output, and must allow local thought replay.
+	respHeaders := http.Header{"Session_id": []string{"conv_ultra_replay_test"}}
+	respMeta := map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller_ultra_test"}
+	respTurn1 := []byte(`{"model":"gemini-4-neon","input":"list /tmp","tools":[{"type":"function","name":"list_dir","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}`)
+	respOut1, errResp1 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: respTurn1,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: respTurn1,
+		Headers:         respHeaders,
+		Metadata:        respMeta,
+	})
+	if errResp1 != nil {
+		t.Fatalf("Responses Turn 1 Execute error = %v", errResp1)
+	}
+	synthRespID := ojson.GetBytesNoCopy(respOut1.Payload, "id").String()
+	if !strings.HasPrefix(synthRespID, "resp_local_") {
+		t.Fatalf("Responses Turn 1 id = %q, want resp_local_*. Payload: %s", synthRespID, string(respOut1.Payload))
+	}
+	// Echo synthetic previous_response_id, empty assistant output_text message, and function_call WITHOUT reasoning
+	// so GoogleUltraThoughtReplay must still restore the cached signature locally.
+	respTurn2 := []byte(`{"model":"gemini-4-neon","previous_response_id":"` + synthRespID + `","input":["list /tmp",{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]},{"type":"function_call","call_id":"call_1","name":"list_dir","arguments":"{\"path\":\"/tmp\"}"},{"type":"function_call_output","call_id":"call_1","output":"file1.txt"}],"tools":[{"type":"function","name":"list_dir","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}`)
+	if _, errResp2 := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: respTurn2,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: respTurn2,
+		Headers:         respHeaders,
+		Metadata:        respMeta,
+	}); errResp2 != nil {
+		t.Fatalf("Responses Turn 2 Execute error = %v", errResp2)
+	}
+	if len(capturedBodies) < 6 {
+		t.Fatalf("expected 6 upstream requests total, got %d", len(capturedBodies))
+	}
+	respUp2 := capturedBodies[5]
+	if ojson.GetBytesNoCopy(respUp2, "previous_interaction_id").Exists() {
+		t.Fatalf("Responses Turn 2 must not forward synthetic previous_response_id. Body: %s", string(respUp2))
+	}
+	if got := ojson.GetBytesNoCopy(respUp2, "input.1.type").String(); got != "thought" {
+		t.Fatalf("Responses Turn 2 input.1.type = %q, want restored thought (empty assistant message dropped). Body: %s", got, string(respUp2))
+	}
+	if got := ojson.GetBytesNoCopy(respUp2, "input.1.signature").String(); got != geminiSig {
+		t.Fatalf("Responses Turn 2 restored signature mismatch. Body: %s", string(respUp2))
+	}
+	if got := ojson.GetBytesNoCopy(respUp2, "input.2.type").String(); got != "function_call" {
+		t.Fatalf("Responses Turn 2 input.2.type = %q, want function_call. Body: %s", got, string(respUp2))
 	}
 }
 

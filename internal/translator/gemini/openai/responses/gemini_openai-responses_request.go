@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,9 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -50,6 +53,29 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		}
 		toolBlocks = append(toolBlocks, googleSearchBlock)
 		hasGoogleSearch = true
+	}
+
+	// Extract Responses image_generation tool config only when the target model
+	// supports Gemini image output and tool_choice permits image_generation.
+	var imageGenTool ojson.Result
+	var imageGenMaskPart []byte
+	if ModelSupportsImageGeneration(modelName) && AllowsResponsesImageGenerationToolChoice(root) {
+		if toolsArr := root.Get("tools"); toolsArr.Exists() && toolsArr.IsArray() {
+			toolsArr.ForEach(func(_, tool ojson.Result) bool {
+				if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
+					imageGenTool = tool
+					return false
+				}
+				return true
+			})
+		}
+		if imageGenTool.Exists() {
+			var errMask error
+			imageGenMaskPart, errMask = openAIResponsesImageMaskPart(imageGenTool)
+			if errMask != nil {
+				return nil, errMask
+			}
+		}
 	}
 
 	toolChoice := root.Get("tool_choice")
@@ -503,12 +529,23 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		}
 		contentItems = coalesceAdjacentOpenAIResponsesModelContents(contentItems)
 		contentItems = translatorcommon.MergeAdjacentGeminiUserContents(contentItems)
+		maskBound := false
+		if len(imageGenMaskPart) > 0 {
+			contentItems, maskBound = appendMaskPartToGeminiUserContents(contentItems, imageGenMaskPart)
+			if !maskBound {
+				return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+			}
+		}
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", contentItems)
 	} else if input.Exists() && input.Type == ojson.String {
-		// Simple string input conversion to user message.
-		part := []byte(`{"text":""}`)
-		part, _ = ojson.SetBytes(part, "text", input.String())
-		translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", [][]byte{geminiContent("user", [][]byte{part})})
+		if len(imageGenMaskPart) > 0 {
+			return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+		}
+		partDoc := ojson.NewDocString(`{"text":""}`)
+		_ = partDoc.Set("text", input.String())
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", [][]byte{geminiContent("user", [][]byte{partDoc.Bytes()})})
+	} else if len(imageGenMaskPart) > 0 {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
 	}
 	if len(systemParts) > 0 {
 		_ = outDoc.SetRawBytes("systemInstruction", geminiSystemInstruction(systemParts))
@@ -545,6 +582,27 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 
 	applyOpenAIResponsesTextFormatToGeminiDoc(outDoc, root)
 
+	// Map OpenAI modalities and image generation configuration onto Gemini generationConfig.
+	common.ApplyOpenAIModalitiesToGeminiDoc(outDoc, "generationConfig.responseModalities", root.Get("modalities"))
+	if imageGenTool.Exists() {
+		common.ApplyOpenAIImageGenerationToolToGeminiDoc(outDoc, "generationConfig.imageConfig", imageGenTool, modelName)
+		if n := imageGenTool.Get("n"); n.Exists() && n.Type == ojson.Number && n.Int() > 1 {
+			_ = outDoc.Set("generationConfig.candidateCount", n.Int())
+		}
+		if !outDoc.Get("generationConfig.responseModalities").Exists() {
+			if strings.EqualFold(strings.TrimSpace(toolChoice.Get("type").String()), "image_generation") {
+				_ = outDoc.Set("generationConfig.responseModalities", []string{"IMAGE"})
+			} else {
+				_ = outDoc.Set("generationConfig.responseModalities", []string{"TEXT", "IMAGE"})
+			}
+		}
+	}
+	if imgCfg := root.Get("image_config"); imgCfg.Exists() && imgCfg.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := root.Get("imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "generationConfig.imageConfig", imgCfgCamel, modelName)
+	}
+
 	// Apply thinking configuration: convert OpenAI Responses API reasoning.effort to Gemini thinkingConfig.
 	// Inline translation-only mapping; capability checks happen later in ApplyThinking.
 	re := root.Get("reasoning.effort")
@@ -566,6 +624,238 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		result = sigcompat.SanitizeGeminiRequestThoughtSignatures(result, "contents")
 	}
 	return stripTrailingOpenAIResponsesModelPrefill(result), drops.Err()
+}
+
+// ModelSupportsImageGeneration reports whether modelID supports native Gemini
+// generateContent image output according to the registry/static catalog.
+func ModelSupportsImageGeneration(modelID string) bool {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false
+	}
+	base := thinking.ParseSuffix(trimmed).ModelName
+	plain := base
+	if idx := strings.LastIndex(plain, "/"); idx >= 0 {
+		plain = plain[idx+1:]
+	}
+	plain = strings.TrimPrefix(strings.TrimSpace(plain), "models/")
+	candidates := []string{trimmed, base, plain}
+	for _, cand := range candidates {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		info := registry.LookupModelInfo(cand)
+		if info == nil {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "imagen-") {
+			return false
+		}
+		hasImageOut := false
+		for _, mod := range info.SupportedOutputModalities {
+			if strings.EqualFold(strings.TrimSpace(mod), "image") {
+				hasImageOut = true
+				break
+			}
+		}
+		if !hasImageOut {
+			return false
+		}
+		if len(info.SupportedGenerationMethods) > 0 {
+			supportsGC := false
+			for _, m := range info.SupportedGenerationMethods {
+				if strings.EqualFold(strings.TrimSpace(m), "generateContent") {
+					supportsGC = true
+					break
+				}
+			}
+			if !supportsGC {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// AllowsResponsesImageGenerationToolChoice reports whether tool_choice permits
+// executing an image_generation tool declared in tools[].
+func AllowsResponsesImageGenerationToolChoice(root ojson.Result) bool {
+	toolChoice := root.Get("tool_choice")
+	if !toolChoice.Exists() || toolChoice.Type == ojson.Null {
+		return true
+	}
+	if toolChoice.Type == ojson.String {
+		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
+		case "", "auto", "required":
+			return true
+		default:
+			return false
+		}
+	}
+	if toolChoice.IsObject() {
+		switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
+		case "", "auto", "required", "image_generation":
+			return true
+		case "allowed_tools":
+			tools := toolChoice.Get("tools")
+			if tools.IsArray() {
+				for _, t := range tools.Array() {
+					if strings.EqualFold(strings.TrimSpace(t.Get("type").String()), "image_generation") {
+						return true
+					}
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func extractExplicitMaskURL(maskObj ojson.Result) (string, bool) {
+	if maskObj.Type == ojson.String {
+		urlStr := strings.TrimSpace(maskObj.String())
+		return urlStr, urlStr != ""
+	}
+	if !maskObj.IsObject() {
+		return "", false
+	}
+	imgURL := maskObj.Get("image_url")
+	if !imgURL.Exists() {
+		return "", false
+	}
+	if imgURL.Type == ojson.String {
+		urlStr := strings.TrimSpace(imgURL.String())
+		return urlStr, urlStr != ""
+	}
+	if imgURL.IsObject() {
+		nested := imgURL.Get("url")
+		if nested.Exists() && nested.Type == ojson.String {
+			urlStr := strings.TrimSpace(nested.String())
+			return urlStr, urlStr != ""
+		}
+	}
+	return "", false
+}
+
+func isValidBase64MaskData(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if _, errDec := base64.StdEncoding.DecodeString(s); errDec == nil {
+		return true
+	}
+	if _, errDec := base64.RawStdEncoding.DecodeString(s); errDec == nil {
+		return true
+	}
+	return false
+}
+
+func openAIResponsesImageMaskPart(tool ojson.Result) ([]byte, error) {
+	maskObj := tool.Get("input_image_mask")
+	if !maskObj.Exists() || maskObj.Type == ojson.Null {
+		return nil, nil
+	}
+	if maskObj.IsObject() && maskObj.Get("file_id").Exists() {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask.file_id"}
+	}
+	maskURL, okURL := extractExplicitMaskURL(maskObj)
+	if !okURL {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	}
+	if isRemoteURL(maskURL) {
+		parsed, errParse := url.Parse(maskURL)
+		if errParse != nil || parsed.Host == "" {
+			return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+		}
+	} else if isDataURL(maskURL) {
+		_, data := parseOpenAIResponsesDataURL(maskURL)
+		if !isValidBase64MaskData(data) {
+			return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+		}
+	} else if !isValidBase64MaskData(maskURL) {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	}
+	blockDoc := ojson.NewDocString(`{"type":"input_image","image_url":""}`)
+	_ = blockDoc.Set("image_url", maskURL)
+	if maskObj.IsObject() {
+		if mt := maskObj.Get("mime_type"); mt.Exists() && mt.Type == ojson.String && strings.TrimSpace(mt.String()) != "" {
+			_ = blockDoc.Set("mime_type", strings.TrimSpace(mt.String()))
+		}
+	}
+	partBytes, ok := openAIResponsesPartFromBlock(util.ParseGJSONBytesNoCopy(blockDoc.Bytes()))
+	if !ok || len(partBytes) == 0 {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	}
+	partDoc := ojson.NewDoc(partBytes)
+	_ = partDoc.Set("imageMetadata.referenceType", "MASK")
+	return partDoc.Bytes(), nil
+}
+
+func isGeminiImageMediaPart(part ojson.Result) bool {
+	for _, path := range []string{"inline_data", "inlineData", "file_data", "fileData"} {
+		media := part.Get(path)
+		if !media.Exists() || !media.IsObject() {
+			continue
+		}
+		mt := strings.ToLower(strings.TrimSpace(firstNonEmpty(media.Get("mime_type").String(), media.Get("mimeType").String())))
+		if mt == "" || strings.HasPrefix(mt, "image/") {
+			return true
+		}
+	}
+	return false
+}
+
+func appendMaskPartToGeminiUserContents(contentItems [][]byte, maskPart []byte) ([][]byte, bool) {
+	lastUserIdx := -1
+	baseContentIdx := -1
+	basePartIdx := -1
+	var basePartRaw []byte
+	for i := len(contentItems) - 1; i >= 0; i-- {
+		item := util.ParseGJSONBytesNoCopy(contentItems[i])
+		if !strings.EqualFold(strings.TrimSpace(item.Get("role").String()), "user") {
+			continue
+		}
+		if lastUserIdx < 0 {
+			lastUserIdx = i
+		}
+		parts := item.Get("parts").Array()
+		// Select the first input image in the most recent user turn containing images.
+		for idx, p := range parts {
+			if isGeminiImageMediaPart(p) && !p.Get("imageMetadata.referenceType").Exists() {
+				baseContentIdx = i
+				basePartIdx = idx
+				basePartRaw = []byte(p.Raw)
+				break
+			}
+		}
+		if baseContentIdx >= 0 {
+			break
+		}
+	}
+	if baseContentIdx < 0 || lastUserIdx < 0 {
+		return contentItems, false
+	}
+	if baseContentIdx == lastUserIdx {
+		baseDoc := ojson.NewDoc(contentItems[baseContentIdx])
+		_ = baseDoc.Set(fmt.Sprintf("parts.%d.imageMetadata.referenceType", basePartIdx), "BASE_IMAGE")
+		_ = baseDoc.SetRawBytes("parts.-1", maskPart)
+		contentItems[baseContentIdx] = baseDoc.Bytes()
+		return contentItems, true
+	}
+	// Keep historical turn untouched and copy the selected base image into the
+	// active edit turn alongside the binary mask so BASE_IMAGE and MASK stay paired.
+	clonedBaseDoc := ojson.NewDoc(basePartRaw)
+	_ = clonedBaseDoc.Set("imageMetadata.referenceType", "BASE_IMAGE")
+	lastDoc := ojson.NewDoc(contentItems[lastUserIdx])
+	_ = lastDoc.SetRawBytes("parts.-1", clonedBaseDoc.Bytes())
+	_ = lastDoc.SetRawBytes("parts.-1", maskPart)
+	contentItems[lastUserIdx] = lastDoc.Bytes()
+	return contentItems, true
 }
 
 func geminiContent(role string, parts [][]byte) []byte {
