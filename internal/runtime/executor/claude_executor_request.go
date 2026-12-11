@@ -2248,14 +2248,18 @@ func resolveClaudeMCPAliasOptions(ctx context.Context, metadataSets ...map[strin
 	// Alias identity belongs to the downstream caller, not to the selected
 	// upstream credential. This keeps names stable across OAuth refresh and auth
 	// failover while giving one caller a shared virtual MCP server component.
-	secret := callerScopeFromMetadataSets(metadataSets...)
-	if secret == "" {
-		secret = session.CallerScope(helps.APIKeyFromContext(ctx))
-	}
+	secret := resolveClaudeCallerScope(ctx, metadataSets...)
 	if secret == "" {
 		secret = "cpa-claude-mcp-default-caller"
 	}
 	return claudeMCPAliasOptions{secret: secret}
+}
+
+func resolveClaudeCallerScope(ctx context.Context, metadataSets ...map[string]any) string {
+	if scope := callerScopeFromMetadataSets(metadataSets...); scope != "" {
+		return scope
+	}
+	return session.CallerScope(helps.APIKeyFromContext(ctx))
 }
 
 func callerScopeFromMetadataSets(metadataSets ...map[string]any) string {

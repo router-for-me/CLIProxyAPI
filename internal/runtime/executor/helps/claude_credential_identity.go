@@ -95,6 +95,23 @@ func stripUnconfirmedClaudeSessionSignals(headers http.Header, originalPayload, 
 	return headers, withoutClaudeMetadataUserID(originalPayload), withoutClaudeMetadataUserID(translatedPayload)
 }
 
+// ClaudeSessionDatePinID returns the session ID the cloaked currentDate pin is
+// keyed on. An unconfirmed caller's date-pin session ID from
+// ClaudeDatePinSessionIDForRequest is derived from message text, so it can
+// change on every request or be shared by conversations with the same opening. When such a caller sends a valid X-Claude-Code-Session-Id, the pin
+// follows that ID instead, namespaced by the downstream caller scope so callers
+// sending the same ID never share a date.
+func ClaudeSessionDatePinID(ctx context.Context, headers http.Header, sessionID string, confirmedClaudeCode bool) string {
+	if confirmedClaudeCode {
+		return sessionID
+	}
+	parsed, errParse := uuid.Parse(strings.TrimSpace(claudeCodeHeader(ctx, headers, ClaudeCodeSessionHeader)))
+	if errParse != nil {
+		return sessionID
+	}
+	return ClaudeCallerScopeFromContext(ctx) + "\x00" + parsed.String()
+}
+
 type claudeExecutionMetadataKey struct{}
 
 // WithClaudeExecutionMetadata attaches whether the request had an explicit execution session metadata to ctx.
