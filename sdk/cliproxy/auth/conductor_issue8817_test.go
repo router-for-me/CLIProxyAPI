@@ -1612,6 +1612,13 @@ func TestIssue8817_IsAuthBlockedByQuotaOrAuthHonorsAuthLevelBlocksWithOtherModel
 				})
 				records := sourceManager.cooldownStateRecordsSnapshot()
 				for i := range records {
+					// Older records dated the shadow by its last mutation.
+					if shadow := records[i].IndependentState; shadow != nil {
+						shadow.UpdatedAt = laterTime(shadow.UpdatedAt, shadow.AccountEventAt)
+						shadow.AccountEventAt = time.Time{}
+						shadow.NonQuota = nil
+					}
+					records[i].NonQuota = nil
 					records[i].NonAuthNonQuotaCooldownUntil = time.Time{}
 					records[i].NonAuthNonCapacityCooldownUntil = time.Time{}
 					records[i].IndependentNonAuthNonQuotaCooldownUntil = time.Time{}

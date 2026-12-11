@@ -885,7 +885,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	}
 	legacyIndep401WindowEnd := legacyOuter401WindowEnd
 	if record.IndependentState != nil && !record.IndependentState.UpdatedAt.IsZero() {
-		legacyIndep401WindowEnd = record.IndependentState.UpdatedAt.Add(refreshClearableAuthCooldownWindow)
+		legacyIndep401WindowEnd = laterTime(record.IndependentState.UpdatedAt, record.IndependentState.AccountEventAt).Add(refreshClearableAuthCooldownWindow)
 	}
 	if indepNonAuthNonQuotaUntil.IsZero() && record.IndependentNonQuotaCooldownUntil.After(now) && record.IndependentNonQuotaCooldownUntil.After(legacyIndep401WindowEnd) {
 		indepNonAuthNonQuotaUntil = record.IndependentNonQuotaCooldownUntil
@@ -1043,8 +1043,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	// A host may already have restored the public fields of this exact record.
 	// The reporting model can be labelled "quota" even though its outer layer
 	// belongs to the account. Only the stored shadow is independent in that case.
-	sameOuter := projected && isWrappedRecord && state.UpdatedAt.Equal(record.UpdatedAt) &&
-		state.NextRetryAfter.Equal(record.NextRetryAfter) && cooldownQuotaEqual(state.Quota, record.Quota) &&
+	sameOuter := projected && isWrappedRecord && state.NextRetryAfter.Equal(record.NextRetryAfter) && cooldownQuotaEqual(state.Quota, record.Quota) &&
 		cooldownErrorEqual(state.LastError, record.LastError)
 	if liveShadow == nil && !sameOuter && !state.credentialQuotaPropagated && state.Quota.Reason != "credential_quota" &&
 		isModelStateActiveCooldown(state, now) && !isDevinQuotaExhaustionMessage(devinStateErrorText(state)) {
@@ -1060,6 +1059,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		Quota:                           quota,
 		LastError:                       recordModelLastErr,
 		UpdatedAt:                       updatedAt,
+		NonQuota:                        record.NonQuota.clone(),
 		forceCooldownUntil:              recordModelForceUntil,
 		quotaForceCooldownUntil:         recordQuotaForceUntil,
 		nonQuotaCooldownUntil:           recordNonQuotaUntil,
@@ -1087,6 +1087,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 				Quota:                           quota,
 				LastError:                       cloneError(recordModelLastErr),
 				UpdatedAt:                       updatedAt,
+				NonQuota:                        record.NonQuota.clone(),
 				forceCooldownUntil:              recordModelForceUntil,
 				quotaForceCooldownUntil:         recordQuotaForceUntil,
 				nonQuotaCooldownUntil:           recordNonQuotaUntil,
@@ -1311,6 +1312,9 @@ func seedModelForceCooldownDeadline(state *ModelState) {
 	isWrapped := state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota"
 	if !isWrapped && isForceCooldownError(state.LastError) && !state.NextRetryAfter.IsZero() {
 		state.forceCooldownUntil = state.NextRetryAfter
+		if isQuotaCooldownResultError(state.LastError) {
+			state.quotaForceCooldownUntil = state.NextRetryAfter
+		}
 	}
 }
 
@@ -1694,35 +1698,12 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
 	}
 
-	for modelKey, state := range auth.ModelStates {
-		if strings.TrimSpace(modelKey) == "" {
-			continue
-		}
-		models = append(models, modelKey)
-		if state != nil {
-			resetModelState(state, now)
-		}
-	}
-	if clearCooldownStateForAuth(auth, now) {
-		if len(models) == 0 {
-			models = append(models, registeredModels...)
-		}
-	} else if len(auth.ModelStates) > 0 {
-		updateAggregatedAvailability(auth, now)
-	}
-
+	reset := ResetCredentialQuota(auth, nil, now)
+	models = reset.Models
 	if len(models) == 0 {
-		models = append(models, registeredModels...)
+		models = registeredModels
 	}
 	models = dedupeStrings(models)
-
-	if !auth.Disabled && auth.Status != StatusDisabled && !hasModelError(auth, now) {
-		if !hasUnauthorizedAuthFailure(auth) {
-			auth.LastError = nil
-			auth.StatusMessage = ""
-			auth.Status = StatusActive
-		}
-	}
 	auth.Generation++
 	auth.UpdatedAt = now
 	snapshot = auth.Clone()
@@ -1851,7 +1832,7 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
 }
 
 func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
-	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated {
+	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated || !equalFailureObservation(a.NonQuota, b.NonQuota) {
 		return false
 	}
 	if a.Provider != b.Provider ||
@@ -1890,7 +1871,7 @@ func cooldownIndependentStateEqual(a, b *ModelState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.Status == b.Status &&
+	return equalFailureObservation(a.NonQuota, b.NonQuota) && a.Status == b.Status &&
 		a.StatusMessage == b.StatusMessage &&
 		a.Unavailable == b.Unavailable &&
 		a.NextRetryAfter.Equal(b.NextRetryAfter) &&
@@ -2049,7 +2030,8 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		Reason:                          cooldownReason(state.StatusMessage, state.Quota, state.LastError),
 		Quota:                           cooldownFieldsOf(state.Quota),
 		LastError:                       cloneError(state.LastError),
-		UpdatedAt:                       state.UpdatedAt,
+		UpdatedAt:                       laterTime(state.UpdatedAt, state.AccountEventAt),
+		NonQuota:                        state.NonQuota.clone(),
 		CooldownSignals:                 cooldownSignals,
 		ForceCooldownUntil:              outerForceUntil,
 		QuotaForceCooldownUntil:         modelQuotaForceUntil,
@@ -2361,6 +2343,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	var effect credentialResultEffect
 	modelState := existingModelState(auth, modelKey)
 	wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
+	var modelExecution, observed, reset time.Time
+	if modelState != nil {
+		modelExecution, observed, reset = modelState.UpdatedAt, modelState.LastObservedAt, modelState.QuotaResetAt
+	}
+	hadAccountRetry := auth.credentialRetryAfter.After(now)
+	result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
 
 	// retainModelCooldown pins a still-live model cooldown against a success
 	// from an execution dispatched before that cooldown was recorded. Such a
@@ -2436,7 +2424,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			auth.nonAuthCredentialLastError = nil
 			auth.nonAuthCredentialRebindUntil = time.Time{}
 			updateAggregatedAvailability(auth, now)
-			if !auth.Disabled && auth.Status != StatusDisabled && !hasModelError(auth, now) && !effectiveAuthForceUntil(auth).After(now) {
+			if !auth.Disabled && auth.Status != StatusDisabled && (!hasModelError(auth, now) || recoveredModelSummary(auth, now)) && !effectiveAuthForceUntil(auth).After(now) {
 				auth.LastError = nil
 				auth.StatusMessage = ""
 				auth.Status = StatusActive
@@ -2455,7 +2443,6 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
 					disableCooling = false
 				}
-				result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
 				state := ensureModelState(auth, modelKey)
 				modelState = state
 				// Normalize a naturally expired credential-quota wrap before
@@ -2780,6 +2767,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				}
 				isCapacity503Only := !isForceResult && isNonForcedAntigravityCapacity503ResultError(result.Error)
 				isNonAuthNonQuota := !isRefreshClearableCredentialError(result.Error)
+				if !result.CredentialScope && ownModelNonQuotaDeadline.After(now) {
+					state.recordNonQuotaFailure(now, isForceResult, ownModelNonQuotaDeadline)
+				}
 				if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
 					state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
 				}
@@ -3118,6 +3108,21 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		}
 	}
 
+	if modelState != nil {
+		modelState.LastObservedAt, modelState.QuotaResetAt = observed, reset
+		if result.CredentialScope {
+			modelState.UpdatedAt = modelExecution
+			modelState.AccountEventAt = now
+		} else {
+			modelState.LastObservedAt = laterTime(observed, result.ObservedAt)
+			if (result.Success || policy.QuotaFailure(result)) && (result.ObservedAt.IsZero() || result.ObservedAt.After(reset)) {
+				modelState.QuotaResetAt = time.Time{}
+			}
+		}
+	}
+	if result.CredentialScope || (result.Success && hadAccountRetry && !auth.credentialRetryAfter.After(now)) {
+		auth.CredentialObservedAt = laterTime(auth.CredentialObservedAt, result.ObservedAt)
+	}
 	effect.credentialScope = result.CredentialScope
 	return effect
 }
@@ -3368,7 +3373,10 @@ func mergeModelState(target, source *ModelState) *ModelState {
 			BackoffLevel:      target.Quota.BackoffLevel,
 			cooldownEvaluated: target.Quota.cooldownEvaluated || source.Quota.cooldownEvaluated,
 		},
-		UpdatedAt: target.UpdatedAt,
+		UpdatedAt:      target.UpdatedAt,
+		LastObservedAt: laterTime(target.LastObservedAt, source.LastObservedAt),
+		QuotaResetAt:   laterTime(target.QuotaResetAt, source.QuotaResetAt),
+		NonQuota:       newestFailure(target.NonQuota, source.NonQuota),
 	}
 	merged.Quota = mergeQuotaObservation(merged.Quota, fallback.Quota)
 	merged.Quota = mergeQuotaObservation(merged.Quota, preferred.Quota)
@@ -3473,6 +3481,8 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.cooldownRecordedSeq = 0
 	state.forceCooldownUntil = time.Time{}
 	state.quotaForceCooldownUntil = time.Time{}
+	state.AccountEventAt = time.Time{}
+	state.NonQuota = nil
 	state.nonQuotaCooldownUntil = time.Time{}
 	state.nonCapacityCooldownUntil = time.Time{}
 	state.nonAuthNonQuotaCooldownUntil = time.Time{}
@@ -3786,6 +3796,7 @@ func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState
 			}
 		}
 		otherState.credentialQuotaPropagated = true
+		otherState.AccountEventAt = now
 		otherState.Unavailable = true
 		otherState.Status = StatusError
 		otherQuotaNext := credentialNext
