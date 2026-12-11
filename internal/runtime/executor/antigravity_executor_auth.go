@@ -1614,8 +1614,9 @@ func newAntigravityOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth
 		}
 	}
 
-	// The refresh sends no Hub User-Agent; its connection offers the ALPN of the
-	// platform the credential's other requests name.
+	// Refresh and token minting send no Hub User-Agent and the quota probe sends
+	// resolveLoadCodeAssistUserAgent; none applies custom headers, so the connection
+	// offers the ALPN of resolveUserAgent's platform.
 	alpn := antigravityALPNProtocols(auth, cfg)
 	var owned *http.Transport
 	if base != nil {

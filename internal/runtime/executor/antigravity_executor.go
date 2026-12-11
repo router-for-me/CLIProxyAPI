@@ -291,16 +291,23 @@ type antigravityTransportKey struct {
 	alpn                        string
 }
 
-// antigravityALPNProtocols returns the ALPN protocols for the platform named by the
-// User-Agent this credential's requests send: a static header:User-Agent, which
-// util.ApplyCustomHeadersFromAttrs puts on them last, else resolveUserAgent.
+// antigravityALPNProtocols returns the ALPN protocols for the platform named by
+// resolveUserAgent, the User-Agent of this credential's requests that apply no
+// custom headers (OAuth refresh, token minting, the quota probe).
 func antigravityALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []string {
+	return misc.AntigravityALPNProtocolsForUserAgent(resolveUserAgent(auth, cfg))
+}
+
+// antigravityInferenceALPNProtocols returns the ALPN protocols of the inference
+// pool, whose requests apply custom headers last (util.ApplyCustomHeadersFromAttrs):
+// those of a static header:User-Agent, else antigravityALPNProtocols.
+func antigravityInferenceALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []string {
 	if auth != nil {
 		if userAgent := misc.AntigravityStaticCustomUserAgent(auth.Attributes); userAgent != "" {
 			return misc.AntigravityALPNProtocolsForUserAgent(userAgent)
 		}
 	}
-	return misc.AntigravityALPNProtocolsForUserAgent(resolveUserAgent(auth, cfg))
+	return antigravityALPNProtocols(auth, cfg)
 }
 
 func defaultAntigravityBaseTransport() *http.Transport {
@@ -406,7 +413,7 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
-	alpn := antigravityALPNProtocols(auth, cfg)
+	alpn := antigravityInferenceALPNProtocols(auth, cfg)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		base:                        base,
@@ -443,7 +450,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
-	alpn := antigravityALPNProtocols(auth, cfg)
+	alpn := antigravityInferenceALPNProtocols(auth, cfg)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		proxy:                       proxyURL,
@@ -538,7 +545,7 @@ func antigravityCredentialScope(prefix, secret string) string {
 // credential's inference connections, it returns nil, so the probe keeps its own
 // transport, whose ALPN follows what it sends.
 func NewAntigravityProbeClientForUserAgent(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, userAgent string) *http.Client {
-	if !slices.Equal(misc.AntigravityALPNProtocolsForUserAgent(userAgent), antigravityALPNProtocols(auth, cfg)) {
+	if !slices.Equal(misc.AntigravityALPNProtocolsForUserAgent(userAgent), antigravityInferenceALPNProtocols(auth, cfg)) {
 		return nil
 	}
 	return NewAntigravityProbeClient(ctx, cfg, auth)

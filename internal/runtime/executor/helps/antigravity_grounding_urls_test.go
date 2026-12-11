@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -830,5 +831,38 @@ func TestAntigravityGroundingClientALPNFollowsCredentialUserAgentOverride(t *tes
 	defer cleanup()
 	if got := client.Transport.(*http.Transport).TLSClientConfig.NextProtos; got != nil {
 		t.Fatalf("grounding ALPN with a macOS UA override = %v, want none", got)
+	}
+}
+
+// The grounding client is paired with the User-Agent its rewriteUri requests send (antigravityGroundingUserAgent,
+// with no custom headers), so its ALPN names the same platform.
+func TestAntigravityGroundingClientALPNFollowsTheUserAgentSent(t *testing.T) {
+	const linux = "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)"
+	const mac = "antigravity/2.36.0 darwin/arm64"
+	for _, platform := range []string{"", "linux/amd64"} {
+		for name, attrs := range map[string]map[string]string{
+			"no-override":                 nil,
+			"linux-user-agent":            {"user_agent": linux},
+			"mac-user-agent":              {"user_agent": mac},
+			"linux-header-mac-user-agent": {"header:User-Agent": linux, "user_agent": mac},
+		} {
+			t.Run(name+"/platform="+platform, func(t *testing.T) {
+				misc.SetAntigravityDefaultPlatform(platform)
+				t.Cleanup(func() { misc.SetAntigravityDefaultPlatform("") })
+				cfg := &config.Config{}
+				cfg.Antigravity.UserAgentPlatform = platform
+				auth := &cliproxyauth.Auth{ID: "grounding-alpn", Provider: "antigravity", Attributes: attrs}
+				client, cleanup := newAntigravityGroundingHTTP11Client(context.Background(), cfg, auth)
+				defer cleanup()
+				transport, ok := client.Transport.(*http.Transport)
+				if !ok || transport.TLSClientConfig == nil {
+					t.Fatalf("transport = %T, want *http.Transport with a TLS config", client.Transport)
+				}
+				sent := antigravityGroundingUserAgent(auth, cfg)
+				if got, want := transport.TLSClientConfig.NextProtos, misc.AntigravityALPNProtocolsForUserAgent(sent); !slices.Equal(got, want) {
+					t.Fatalf("ALPN = %v, want %v for the User-Agent sent (%q)", got, want, sent)
+				}
+			})
+		}
 	}
 }
