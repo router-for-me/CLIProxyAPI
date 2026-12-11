@@ -770,6 +770,15 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 		}
 	}
 
+	// Native actions (embeddings, Decisions) carry non-chat payloads. Chat request
+	// transformers would flatten them into chat payloads and drop their native fields, so
+	// detect them before translation and only forward them to executors that accept the
+	// Gemini format as-is.
+	nativeAction := helps.GeminiNativeAction(req)
+	if nativeAction != "" && inputFormat != sdktranslator.FormatGemini {
+		return preparedExecutorCall{}, fmt.Errorf("plugin executor %s does not support native action %q without the %s input format", a.Identifier(), nativeAction, sdktranslator.FormatGemini)
+	}
+
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	baseModel := strings.TrimSpace(req.Model)
 	if local {
@@ -787,7 +796,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	nativeReq := req
 	nativeOpts := opts
 	var updatesChanged bool
-	if inputRequested != "" && inputRequested != inputFormat {
+	if nativeAction == "" && inputRequested != "" && inputRequested != inputFormat {
 		if local {
 			doc := ojson.NewDoc(req.Payload)
 			if inner := doc.Get("request"); inputRequested == sdktranslator.FormatGemini && inner.IsObject() && !doc.Get("contents").Exists() {
@@ -817,11 +826,10 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	}
 	originalTranslated := nativeReq.Payload
 	doc := ojson.NewDoc(nativeReq.Payload)
-	// Native actions (embeddings, Decisions) carry non-chat payloads. Preparing them the way
-	// the built-in Gemini executor does keeps the upstream model form intact, so the chat
-	// model rewrite below can never replace a valid resource name such as
+	// Native payloads must not be normalized as chat requests; preparing them the way the
+	// built-in Gemini executor does keeps the upstream model form intact, so the chat model
+	// rewrite below can never replace a valid resource name such as
 	// models/gemini-embedding-001 with the bare request model.
-	nativeAction := helps.GeminiNativeAction(req)
 	switch {
 	case nativeAction != "":
 		if nativeDoc, errNative := helps.PrepareGeminiNativeActionDoc(nativeReq.Payload, baseModel, nativeAction); errNative == nil {

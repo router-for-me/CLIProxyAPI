@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,6 +218,48 @@ func TestExecutorAdapterNativeActionAllowsResourceFormUnderHomeGrant(t *testing.
 			}
 			if got := ojson.GetBytesNoCopy(gotPayload, "model").String(); got != "models/"+grantModel {
 				t.Fatalf("plugin payload model = %q, want %q", got, "models/"+grantModel)
+			}
+		})
+	}
+}
+
+// TestExecutorAdapterNativeActionRejectsChatOnlyPlugin guards native actions against chat
+// request translation: a plugin that only accepts chat formats must be rejected instead of
+// receiving a chat payload stripped of the native content/requests/input/questions fields.
+func TestExecutorAdapterNativeActionRejectsChatOnlyPlugin(t *testing.T) {
+	const provider = "plugin-provider"
+	var calls int
+
+	record := normalizeTestCapabilityRecord(capabilityRecord{id: "executor-chat-only"})
+	host := newHostWithRecords(record)
+	adapter := newExecutorAdapterForRecordForTest(host, record, &fakeExecutor{
+		identifier: provider,
+		execute: func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+			calls++
+			return pluginapi.ExecutorResponse{
+				Payload: []byte(`{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`),
+				Headers: http.Header{"Content-Type": []string{"application/json"}},
+			}, nil
+		},
+	}, []sdktranslator.Format{sdktranslator.FormatOpenAI}, []sdktranslator.Format{sdktranslator.FormatOpenAI})
+
+	for _, action := range []string{helps.GeminiEmbedContentAction, helps.GeminiBatchEmbedContentsAction, helps.GeminiDecisionsAction} {
+		t.Run(action, func(t *testing.T) {
+			req := coreexecutor.Request{
+				Model:    "gemini-embedding-001",
+				Payload:  []byte(`{"content":{"parts":[{"text":"hi"}]},"requests":[{"content":{"parts":[{"text":"hi"}]}}],"input":"hi","questions":{"q":{"type":"noul","instructions":"ok?"}}}`),
+				Metadata: map[string]any{coreexecutor.RequestActionMetadataKey: action},
+			}
+			auth := &coreauth.Auth{ID: t.Name(), Provider: provider, Attributes: map[string]string{"type": "oauth"}}
+			_, errExecute := adapter.Execute(context.Background(), auth, req, coreexecutor.Options{SourceFormat: sdktranslator.FormatGemini})
+			if errExecute == nil {
+				t.Fatal("Execute() error = nil, want the chat-only plugin to reject the native action")
+			}
+			if !strings.Contains(errExecute.Error(), "does not support native action") {
+				t.Fatalf("Execute() error = %v, want a native action format rejection", errExecute)
+			}
+			if calls != 0 {
+				t.Fatalf("plugin calls = %d, want 0", calls)
 			}
 		})
 	}
