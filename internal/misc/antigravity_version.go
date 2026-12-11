@@ -259,13 +259,32 @@ func SetAntigravityDefaultPlatform(platform string) {
 	antigravityDefaultPlatform.Store(strings.TrimSpace(platform))
 }
 
-// antigravityConfiguredPlatform returns the configured platform, with "host" resolved to this machine's.
-func antigravityConfiguredPlatform() string {
-	platform, _ := antigravityDefaultPlatform.Load().(string)
-	if platform == "host" {
-		platform = runtime.GOOS + "/" + runtime.GOARCH
+// antigravityDefaultHubPlatform is the platform the Hub User-Agent names when none is configured.
+const antigravityDefaultHubPlatform = "darwin/arm64"
+
+// AntigravityEffectivePlatform returns the Go OS/architecture pair a platform setting stands for, with empty meaning
+// the configured default (SetAntigravityDefaultPlatform); see AntigravityPlatformForSetting.
+func AntigravityEffectivePlatform(platform string) string {
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		platform, _ = antigravityDefaultPlatform.Load().(string)
 	}
-	return platform
+	return AntigravityPlatformForSetting(platform)
+}
+
+// AntigravityPlatformForSetting returns the Go OS/architecture pair a user-agent-platform setting stands for on its
+// own, without the process default: "host" is this machine's and empty the macOS arm64 the Hub User-Agent names by
+// default. Callers holding a config resolve its setting with this, so a reload elsewhere can't change their
+// User-Agent after their connection was chosen.
+func AntigravityPlatformForSetting(setting string) string {
+	setting = strings.TrimSpace(setting)
+	if setting == "host" {
+		return runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if setting == "" {
+		return antigravityDefaultHubPlatform
+	}
+	return setting
 }
 
 // AntigravityALPNProtocols returns the ALPN protocols the official Antigravity client offers on the process-wide
@@ -273,35 +292,50 @@ func antigravityConfiguredPlatform() string {
 func AntigravityALPNProtocols() []string { return AntigravityALPNProtocolsForPlatform("") }
 
 // AntigravityALPNProtocolsForPlatform returns the ALPN protocols the official Antigravity client offers on the given
-// platform (a Go OS/architecture pair or "host"; empty means the configured default): http/1.1 for the Linux x64
-// client (2.39.0), none otherwise. Callers pass the platform their User-Agent names.
+// platform (see AntigravityEffectivePlatform): http/1.1 for the Linux x64 client (2.39.0), none otherwise.
 func AntigravityALPNProtocolsForPlatform(platform string) []string {
-	platform = strings.TrimSpace(platform)
-	if platform == "" {
-		platform = antigravityConfiguredPlatform()
-	}
-	if platform == "host" {
-		platform = runtime.GOOS + "/" + runtime.GOARCH
-	}
-	if platform == "linux/amd64" {
+	if AntigravityEffectivePlatform(platform) == "linux/amd64" {
 		return []string{"http/1.1"}
 	}
 	return nil
 }
 
-// AntigravityALPNProtocolsForUserAgent returns the ALPN protocols for the platform a Hub User-Agent names
-// ("os_type=<os>; arch=<arch>"), or for the configured default when it names none.
+// AntigravityALPNProtocolsForUserAgent returns the ALPN protocols for the platform a User-Agent names, so a
+// connection offers the ALPN of the client its requests say they come from. A User-Agent that names no platform
+// gets the configured default's.
 func AntigravityALPNProtocolsForUserAgent(userAgent string) []string {
-	_, rest, okOS := strings.Cut(userAgent, "os_type=")
-	osName, rest, okSep := strings.Cut(rest, "; arch=")
-	if !okOS || !okSep {
-		return AntigravityALPNProtocolsForPlatform("")
+	platform, _ := AntigravityPlatformFromUserAgent(userAgent)
+	return AntigravityALPNProtocolsForPlatform(platform)
+}
+
+// AntigravityPlatformFromUserAgent returns the Go OS/architecture pair a User-Agent names, either in the Hub form
+// ("os_type=<os>; arch=<arch>") or as an "<os>/<arch>" word ("antigravity/2.36.0 linux/amd64"), in lower case.
+func AntigravityPlatformFromUserAgent(userAgent string) (string, bool) {
+	lower := strings.ToLower(userAgent)
+	field := func(s, key string) string {
+		_, value, ok := strings.Cut(s, key)
+		if !ok {
+			return ""
+		}
+		if end := strings.IndexAny(value, ";) "); end >= 0 {
+			value = value[:end]
+		}
+		return strings.TrimSpace(value)
 	}
-	arch := rest
-	if end := strings.IndexAny(arch, ";) "); end >= 0 {
-		arch = arch[:end]
+	if osName, arch := field(lower, "os_type="), field(lower, "arch="); osName != "" && arch != "" {
+		return osName + "/" + arch, true
 	}
-	return AntigravityALPNProtocolsForPlatform(strings.TrimSpace(osName) + "/" + strings.TrimSpace(arch))
+	for _, word := range strings.Fields(lower) {
+		osName, arch, ok := strings.Cut(word, "/")
+		if !ok || arch == "" {
+			continue
+		}
+		switch osName {
+		case "linux", "darwin", "windows":
+			return osName + "/" + arch, true
+		}
+	}
+	return "", false
 }
 
 // antigravityManifestURLForPlatform points the macOS arm64 update feed at the Linux x64 one for a Linux x64 client,
@@ -316,13 +350,7 @@ func antigravityManifestURLForPlatform(manifestURL, platform string) string {
 func AntigravityUserAgentForPlatform(platform string) string {
 	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
 	platformLabel := antigravityHubPlatform
-	if platform == "" {
-		platform = antigravityConfiguredPlatform()
-	}
-	if platform == "host" {
-		platform = runtime.GOOS + "/" + runtime.GOARCH
-	}
-	if osName, arch, ok := strings.Cut(platform, "/"); ok {
+	if osName, arch, ok := strings.Cut(AntigravityEffectivePlatform(platform), "/"); ok {
 		platformLabel = "os_type=" + osName + "; arch=" + arch
 	}
 	metadata := "aidev_client; " + platformLabel
@@ -451,7 +479,7 @@ func fetchAntigravityLatestVersion(ctx context.Context) (string, error) {
 func fetchAntigravityHubLatestManifestVersion(ctx context.Context, client *http.Client) (string, error) {
 	antigravityVersionMu.RLock()
 	manifestURL := antigravityHubLatestManifestURL
-	manifestURL = antigravityManifestURLForPlatform(manifestURL, antigravityConfiguredPlatform())
+	manifestURL = antigravityManifestURLForPlatform(manifestURL, AntigravityEffectivePlatform(""))
 	antigravityVersionMu.RUnlock()
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)

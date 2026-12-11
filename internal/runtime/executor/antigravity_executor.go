@@ -290,13 +290,26 @@ type antigravityTransportKey struct {
 	alpn                        string
 }
 
-// antigravityALPNProtocols returns the ALPN protocols for the platform the request
-// User-Agent derives from cfg (its user-agent-platform, or the configured default).
-func antigravityALPNProtocols(cfg *config.Config) []string {
-	if cfg == nil {
-		return misc.AntigravityALPNProtocols()
+// antigravityALPNProtocols returns the ALPN protocols for the platform named by the
+// User-Agent this credential's requests send (resolveUserAgent: a credential
+// override first, then cfg's user-agent-platform, then the configured default).
+func antigravityALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []string {
+	return misc.AntigravityALPNProtocolsForUserAgent(resolveUserAgent(auth, cfg))
+}
+
+// AntigravityAPICallTransport sets up rt, the transport of one call made with an Antigravity credential outside the
+// executor (the management api-call tool), like the executor's own connections: HTTP/1.1 with the ALPN of the platform
+// userAgent names, or of the credential's own User-Agent when the call sends none. Other credentials, and
+// RoundTrippers that are not an *http.Transport, keep rt as it is.
+func AntigravityAPICallTransport(rt http.RoundTripper, auth *cliproxyauth.Auth, cfg *config.Config, userAgent string) http.RoundTripper {
+	transport, ok := rt.(*http.Transport)
+	if !ok || transport == nil || auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return rt
 	}
-	return misc.AntigravityALPNProtocolsForPlatform(cfg.Antigravity.UserAgentPlatform)
+	if strings.TrimSpace(userAgent) == "" {
+		userAgent = resolveUserAgent(auth, cfg)
+	}
+	return cloneTransportWithHTTP11(transport, misc.AntigravityALPNProtocolsForUserAgent(userAgent), cfg)
 }
 
 func defaultAntigravityBaseTransport() *http.Transport {
@@ -306,7 +319,7 @@ func defaultAntigravityBaseTransport() *http.Transport {
 	return &http.Transport{}
 }
 
-func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *http.Transport {
+func cloneTransportWithHTTP11(base *http.Transport, alpn []string, cfgs ...*config.Config) *http.Transport {
 	if base == nil {
 		return nil
 	}
@@ -324,12 +337,8 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
 	}
 	// HTTP/2 is disabled above; offer the ALPN protocols of the official client
-	// for the configured platform (none, or http/1.1 for Linux x64).
-	var cfg *config.Config
-	if len(cfgs) > 0 {
-		cfg = cfgs[0]
-	}
-	clone.TLSClientConfig.NextProtos = antigravityALPNProtocols(cfg)
+	// for the request's platform (none, or http/1.1 for Linux x64).
+	clone.TLSClientConfig.NextProtos = alpn
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
 }
@@ -406,6 +415,7 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
+	alpn := antigravityALPNProtocols(auth, cfg)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		base:                        base,
@@ -413,17 +423,17 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
-		alpn:                        strings.Join(antigravityALPNProtocols(cfg), ","),
+		alpn:                        strings.Join(alpn, ","),
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
-		return cloneTransportWithHTTP11(base, cfgs...), nil
+		return cloneTransportWithHTTP11(base, alpn, cfgs...), nil
 	})
 	if errGet != nil {
 		// Defensive only: the builder above cannot fail. Never return nil here, because a
 		// nil Transport makes http.Client fall back to http.DefaultTransport, which
 		// advertises h2 over ALPN and would break the Antigravity wire fingerprint.
 		log.Debugf("antigravity executor: cache HTTP/1.1 transport failed: %v", errGet)
-		return cloneTransportWithHTTP11(base, cfgs...)
+		return cloneTransportWithHTTP11(base, alpn, cfgs...)
 	}
 	return transport
 }
@@ -442,6 +452,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
+	alpn := antigravityALPNProtocols(auth, cfg)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		proxy:                       proxyURL,
@@ -449,7 +460,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
-		alpn:                        strings.Join(antigravityALPNProtocols(cfg), ","),
+		alpn:                        strings.Join(alpn, ","),
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
 		base, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
@@ -459,7 +470,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		if base == nil {
 			return nil, fmt.Errorf("antigravity executor: proxy setting produced no transport")
 		}
-		return cloneTransportWithHTTP11(base, cfgs...), nil
+		return cloneTransportWithHTTP11(base, alpn, cfgs...), nil
 	})
 	if errGet != nil {
 		// The caller falls back to NewProxyAwareHTTPClient, which reports the failure
@@ -566,7 +577,7 @@ func newAntigravityTurnClient(ctx context.Context, cfg *config.Config, auth *cli
 
 // newAntigravityHTTPClient creates an HTTP client specifically for Antigravity,
 // enforcing HTTP/1.1 by disabling HTTP/2 to match the native Antigravity client, which
-// negotiates TLS 1.3 without advertising an ALPN protocol and therefore never uses h2.
+// never uses h2 and offers the ALPN of its platform (none, or http/1.1 on Linux x64).
 // The underlying Transport is always shared so keep-alive connections survive across
 // requests instead of forcing a fresh TCP + TLS handshake every time.
 func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {

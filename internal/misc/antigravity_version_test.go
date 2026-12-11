@@ -644,3 +644,34 @@ func TestAntigravityALPNProtocolsForPlatformAndUserAgent(t *testing.T) {
 		t.Fatalf("ForUserAgent(no platform) = %v, want the configured default", got)
 	}
 }
+
+func TestAntigravityPlatformFromUserAgentForms(t *testing.T) {
+	SetAntigravityDefaultPlatform("")
+	for ua, want := range map[string]string{
+		"antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)": "linux/amd64",
+		"Antigravity/Hub/2.39.0 (aidev_client; OS_TYPE=Linux;arch=amd64)":                 "linux/amd64",
+		"antigravity/2.36.0 linux/amd64":                                                  "linux/amd64",
+		"antigravity/1.23.2 windows/amd64":                                                "windows/amd64",
+		"antigravity/9.9.9 fresh/custom":                                                  "",
+		"Go-http-client/1.1":                                                              "",
+	} {
+		got, ok := AntigravityPlatformFromUserAgent(ua)
+		if got != want || ok != (want != "") {
+			t.Errorf("AntigravityPlatformFromUserAgent(%q) = %q, %v; want %q", ua, got, ok, want)
+		}
+	}
+	if got := AntigravityALPNProtocolsForUserAgent("antigravity/2.36.0 linux/amd64"); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ALPN for a Linux UA in the short form = %v, want [http/1.1]", got)
+	}
+}
+
+func TestAntigravityPlatformForSettingIgnoresProcessDefault(t *testing.T) {
+	SetAntigravityDefaultPlatform("linux/amd64")
+	t.Cleanup(func() { SetAntigravityDefaultPlatform("") })
+	if got := AntigravityPlatformForSetting(""); got != "darwin/arm64" {
+		t.Fatalf("AntigravityPlatformForSetting(\"\") = %q, want darwin/arm64", got)
+	}
+	if got := AntigravityEffectivePlatform(""); got != "linux/amd64" {
+		t.Fatalf("AntigravityEffectivePlatform(\"\") = %q, want the process default linux/amd64", got)
+	}
+}

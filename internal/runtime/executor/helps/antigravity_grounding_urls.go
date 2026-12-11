@@ -65,7 +65,7 @@ func antigravityGroundingUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Conf
 		}
 	}
 	if configured == "" && len(cfgs) > 0 && cfgs[0] != nil {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+		return misc.AntigravityUserAgentForPlatform(misc.AntigravityPlatformForSetting(cfgs[0].Antigravity.UserAgentPlatform))
 	}
 	return misc.AntigravityRequestUserAgent(configured)
 }
@@ -93,11 +93,7 @@ func newAntigravityGroundingHTTP11Client(ctx context.Context, cfg *config.Config
 		} else {
 			cloned.TLSClientConfig = cloned.TLSClientConfig.Clone()
 		}
-		platform := ""
-		if cfg != nil {
-			platform = cfg.Antigravity.UserAgentPlatform
-		}
-		cloned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForPlatform(platform)
+		cloned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForUserAgent(antigravityGroundingUserAgent(auth, cfg))
 		if cloned.MaxIdleConnsPerHost >= 0 && cloned.MaxIdleConnsPerHost < antigravityGroundingMaxConcurrency {
 			cloned.MaxIdleConnsPerHost = antigravityGroundingMaxConcurrency
 		}
@@ -201,10 +197,8 @@ func resolveAntigravityGroundingURL(ctx context.Context, cfg *config.Config, aut
 	if cached, ok := antigravityGroundingURLCache.Get(cacheKey); ok && cached != "" {
 		return cached
 	}
-	client := NewProxyAwareHTTPClient(ctx, cfg, auth, 0)
-	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
+	defer cleanup()
 	resolved := resolveAntigravityGroundingURLWithClient(ctx, client, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)

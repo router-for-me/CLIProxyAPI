@@ -153,6 +153,7 @@ func (e *HTTPStatusError) ResponseBody() []byte {
 // AntigravityAuth handles Antigravity OAuth authentication
 type AntigravityAuth struct {
 	platform               string
+	userAgent              string
 	httpClient             *http.Client
 	endpointMu             sync.RWMutex
 	endpointURL            string
@@ -987,17 +988,31 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
+	// Resolve the platform once, so the User-Agent and the client's ALPN name the same one for this service's life.
+	platform := misc.AntigravityEffectivePlatform(cfg.Antigravity.UserAgentPlatform)
 	if httpClient != nil {
-		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform}
+		return &AntigravityAuth{httpClient: httpClient, platform: platform}
 	}
 	return &AntigravityAuth{
-		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform,
+		httpClient: newAntigravityAuthHTTPClient(cfg, platform), platform: platform,
 	}
 }
 
-// newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 no-ALPN client for
-// OAuth login and onboarding requests, matching native Antigravity Hub 2.35.2.
-func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
+// SetUserAgent makes the service send userAgent on its requests instead of the Hub User-Agent of its platform, for
+// callers whose credential carries its own User-Agent; their HTTP client offers the ALPN that User-Agent names.
+func (o *AntigravityAuth) SetUserAgent(userAgent string) {
+	if o == nil {
+		return
+	}
+	o.userAgent = ""
+	if userAgent = strings.TrimSpace(userAgent); userAgent != "" {
+		o.userAgent = misc.AntigravityRequestUserAgent(userAgent)
+	}
+}
+
+// newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 client for OAuth login and onboarding requests, offering
+// the ALPN of the native Antigravity client on platform.
+func newAntigravityAuthHTTPClient(cfg *config.Config, platform string) *http.Client {
 	client := util.SetProxy(&cfg.SDKConfig, &http.Client{})
 	if client == nil {
 		client = &http.Client{}
@@ -1031,13 +1046,17 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	} else {
 		owned.TLSClientConfig = &tls.Config{}
 	}
-	owned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForPlatform(cfg.Antigravity.UserAgentPlatform)
+	// The ALPN of the platform this service's User-Agent names (shortUserAgent).
+	owned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForPlatform(platform)
 	owned.MaxIdleConnsPerHost = -1
 	client.Transport = owned
 	return client
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
+	if o.userAgent != "" {
+		return o.userAgent
+	}
 	return misc.AntigravityUserAgentForPlatform(o.platform)
 }
 
@@ -1580,7 +1599,8 @@ func (o *AntigravityAuth) ClaimAICodeBankedQuotaResetWithAuthMode(ctx context.Co
 		client = o.httpClient
 	}
 	if client == nil {
-		client = newAntigravityAuthHTTPClient(&config.Config{})
+		platform, _ := misc.AntigravityPlatformFromUserAgent(userAgent)
+		client = newAntigravityAuthHTTPClient(&config.Config{}, platform)
 		if tr, okTr := client.Transport.(*http.Transport); okTr && tr != nil {
 			defer tr.CloseIdleConnections()
 		}

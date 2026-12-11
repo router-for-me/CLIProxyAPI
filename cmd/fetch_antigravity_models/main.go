@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -63,6 +64,9 @@ func run(configPath, authDir, authID, mode, output string, pretty bool) error {
 	cfg, errLoad := config.LoadConfigOptional(configPath, false)
 	if errLoad != nil {
 		return fmt.Errorf("load configuration: %w", errLoad)
+	}
+	if cfg != nil {
+		misc.SetAntigravityDefaultPlatform(cfg.Antigravity.UserAgentPlatform)
 	}
 	if authDir == "" {
 		authDir = cfg.AuthDir

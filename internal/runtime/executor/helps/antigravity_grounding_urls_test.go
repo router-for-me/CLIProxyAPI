@@ -818,3 +818,17 @@ func TestAntigravityGroundingClientALPNFollowsSuppliedConfig(t *testing.T) {
 		t.Fatalf("grounding ALPN = %v, want [http/1.1]", got)
 	}
 }
+
+func TestAntigravityGroundingClientALPNFollowsCredentialUserAgentOverride(t *testing.T) {
+	misc.SetAntigravityDefaultPlatform("")
+	cfg := &config.Config{}
+	cfg.Antigravity.UserAgentPlatform = "linux/amd64"
+	auth := &cliproxyauth.Auth{ID: "grounding-ua-override", Attributes: map[string]string{
+		"user_agent": "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)",
+	}}
+	client, cleanup := newAntigravityGroundingHTTP11Client(context.Background(), cfg, auth)
+	defer cleanup()
+	if got := client.Transport.(*http.Transport).TLSClientConfig.NextProtos; got != nil {
+		t.Fatalf("grounding ALPN with a macOS UA override = %v, want none", got)
+	}
+}

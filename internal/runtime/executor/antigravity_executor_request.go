@@ -1871,22 +1871,46 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
+// resolveUserAgent returns the User-Agent an Antigravity request for auth sends, and so the one its connection's ALPN
+// follows: the credential's own (a static header:User-Agent, then user_agent), else the supplied config's platform,
+// else the process default.
 func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	if configured := antigravityConfiguredUserAgent(auth); configured != "" {
+		return misc.AntigravityRequestUserAgent(configured)
 	}
-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		return misc.AntigravityUserAgentForPlatform(misc.AntigravityPlatformForSetting(cfgs[0].Antigravity.UserAgentPlatform))
+	}
+	return misc.AntigravityRequestUserAgent("")
 }
 
 func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
 	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
 }
 
+// antigravityStaticCustomUserAgent returns a credential's static header:User-Agent, which replaces the User-Agent on
+// every request (util.ApplyCustomHeadersFromAttrs). A "$" value copies a header of the downstream request, which is
+// not known when the connection is chosen, so it is not returned.
+func antigravityStaticCustomUserAgent(attrs map[string]string) string {
+	for key, value := range attrs {
+		name, ok := strings.CutPrefix(key, "header:")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "User-Agent") {
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" && !strings.Contains(value, "$") {
+			return value
+		}
+	}
+	return ""
+}
+
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
 	raw := ""
 	if auth != nil {
 		if auth.Attributes != nil {
-			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
+			if ua := antigravityStaticCustomUserAgent(auth.Attributes); ua != "" {
+				raw = ua
+			} else if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
 				raw = ua
 			}
 		}
