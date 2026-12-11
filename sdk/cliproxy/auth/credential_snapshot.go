@@ -298,7 +298,8 @@ func restoreProjectedModel(a *Auth, record CooldownStateRecord, now time.Time, r
 	restoreCredentialCooldown(a, record, now, refreshed, disabled, true)
 	if updated := existingModelState(a, record.Model); updated != nil && state != nil {
 		updated.UpdatedAt, updated.LastObservedAt, updated.QuotaResetAt = executed, observed, reset
-		if record.CredentialQuotaPropagated {
+		if record.CredentialQuotaPropagated && record.AccountEventAt.IsZero() {
+			// Older records stored only the time of the enclosing wrap.
 			updated.AccountEventAt = record.UpdatedAt
 		}
 	}

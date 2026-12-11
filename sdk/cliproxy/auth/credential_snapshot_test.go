@@ -51,10 +51,13 @@ func TestQuotaResetPreservesMaskedNonQuotaFailure(t *testing.T) {
 		a := &Auth{ID: "account", Status: StatusActive}
 		failure := Result{Model: "free", Error: &Error{Code: ErrorCodeForceCooldown, HTTPStatus: 403, Message: "forbidden"}}
 		if challenge {
-			failure.Error.Message = "cloudflare challenge"
+			failure.Error.Message = "cf-mitigated: challenge"
 		}
 		ApplyCredentialFeedback(a, failure, at, CredentialResultPolicy{})
 		own := a.ModelStates["free"].Clone()
+		if challenge && (own.Quota.Reason != "cloudflare challenge" || own.Quota.BackoffLevel == 0) {
+			t.Fatal("expected a classified Cloudflare challenge with backoff")
+		}
 		delay := time.Hour
 		quota := Result{Model: "free", Error: &Error{Code: ErrorCodeForceCooldown, HTTPStatus: 429}, RetryAfter: &delay}
 		ApplyCredentialFeedback(a, quota, at.Add(time.Second), CredentialResultPolicy{})
@@ -85,6 +88,12 @@ func TestAccountWrapDoesNotAdvanceModelExecution(t *testing.T) {
 	ApplyCredentialFeedback(a, Result{Model: "m", Error: &Error{HTTPStatus: 429}, CredentialScope: true, ObservedAt: quotaAt}, quotaAt, CredentialResultPolicy{})
 	if !a.ModelStates["m"].UpdatedAt.Equal(at) || !a.CredentialObservedAt.Equal(quotaAt) {
 		t.Fatal("account feedback changed the model execution time")
+	}
+	records := CredentialCooldowns(a, quotaAt, false)
+	restored := &Auth{ID: a.ID, Status: StatusActive}
+	RestoreCredentialCooldowns(restored, records, quotaAt, false)
+	if state := restored.ModelStates["m"]; state == nil || !state.UpdatedAt.Equal(at) || !state.AccountEventAt.Equal(quotaAt) {
+		t.Fatalf("stored wrap lost its separate event clocks: %+v", state)
 	}
 	ReleaseCredentialQuota(a, quotaAt)
 	if !a.ModelStates["m"].UpdatedAt.Equal(at) {
@@ -126,5 +135,27 @@ func TestPeerQuotaWrapAndReleaseKeepIndependentDeadline(t *testing.T) {
 				t.Fatal("reporting model remained blocked")
 			}
 		}
+	}
+}
+
+func TestFeedbackReplayAfterResetAndSharedSuccess(t *testing.T) {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	a := &Auth{ID: "quota", Status: StatusActive}
+	r := Result{Model: "m", Error: &Error{HTTPStatus: 429}, ObservedAt: at}
+	p := CredentialResultPolicy{}
+	ApplyCredentialFeedback(a, r, at, p)
+	cleared := at.Add(2 * time.Second)
+	ResetCredentialQuota(a, []string{"m"}, cleared)
+	if effect := ApplyCredentialFeedback(a, r, at, p); effect != (CredentialFeedback{}) || a.ModelStates["m"].Quota.Exceeded {
+		t.Fatalf("replayed quota after reset: %+v", effect)
+	}
+	local := a.Clone()
+	failed := cleared.Add(time.Second)
+	ApplyCredentialFeedback(local, Result{Model: "m", Error: &Error{HTTPStatus: 403}, ObservedAt: failed}, failed, p)
+	success := failed.Add(time.Second)
+	ApplyCredentialFeedback(a, Result{Model: "m", Success: true, ObservedAt: success}, success, p)
+	MergeCredentialModelFeedback(a, local, success, false, false)
+	if blocked, _, _ := ModelAvailability(a, "m", success); blocked || !a.ModelStates["m"].UpdatedAt.Equal(success) {
+		t.Fatal("older independent failure overwrote shared success")
 	}
 }
