@@ -309,16 +309,22 @@ func AntigravityOnboardUserUserAgent(userAgent string) string {
 func AntigravityVersionFromUserAgent(userAgent string) string {
 	base := antigravityBaseUserAgent(userAgent)
 	lower := strings.ToLower(base)
-	if strings.HasPrefix(lower, "antigravity/hub/") {
-		rest := base[len("antigravity/hub/"):]
-		if idx := strings.IndexAny(rest, " 	"); idx >= 0 {
-			rest = rest[:idx]
+	// Both the Hub and the CLI short forms carry the version as the first token
+	// after the client family: "antigravity/hub/<v>" and "antigravity/cli/<v>".
+	// Handle them identically so a CLI UA is not parsed as the legacy value
+	// with its family prefix still attached.
+	for _, family := range []string{"antigravity/hub/", "antigravity/cli/"} {
+		if strings.HasPrefix(lower, family) {
+			rest := base[len(family):]
+			if idx := strings.IndexAny(rest, " 	"); idx >= 0 {
+				rest = rest[:idx]
+			}
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				return antigravityEffectiveVersion()
+			}
+			return rest
 		}
-		rest = strings.TrimSpace(rest)
-		if rest == "" {
-			return antigravityEffectiveVersion()
-		}
-		return rest
 	}
 	const legacyPrefix = "antigravity/"
 	if !strings.HasPrefix(lower, legacyPrefix) {

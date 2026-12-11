@@ -1049,8 +1049,20 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	return client
 }
 
+// isCLIClientProfile reports whether the effective client family is "cli".
+// It reads clientProfile under endpointMu so it cannot race SetClientProfile.
+func (o *AntigravityAuth) isCLIClientProfile() bool {
+	if o == nil {
+		return false
+	}
+	o.endpointMu.RLock()
+	profile := o.clientProfile
+	o.endpointMu.RUnlock()
+	return strings.EqualFold(strings.TrimSpace(profile), "cli")
+}
+
 func (o *AntigravityAuth) shortUserAgent() string {
-	if o != nil && strings.EqualFold(strings.TrimSpace(o.clientProfile), "cli") {
+	if o.isCLIClientProfile() {
 		return misc.AntigravityCLIUserAgentForPlatform(o.platform)
 	}
 	return misc.AntigravityUserAgentForPlatform(o.platform)
@@ -1348,7 +1360,7 @@ func (o *AntigravityAuth) FetchLoginProject(ctx context.Context, accessToken str
 }
 
 func (o *AntigravityAuth) fetchProject(ctx context.Context, accessToken string, login bool) (LoginProject, error) {
-	loadResp, errLoad := o.doLoadCodeAssist(ctx, accessToken, "")
+	loadResp, errLoad := o.doLoadCodeAssist(ctx, accessToken, "", login)
 	if errLoad != nil {
 		return LoginProject{}, errLoad
 	}
@@ -1390,7 +1402,7 @@ func (o *AntigravityAuth) fetchProject(ctx context.Context, accessToken string, 
 
 	// Ask the API for paid-tier metadata bound to the discovered project.
 	if project.PaidTier == "" {
-		secondResp, errSecond := o.doLoadCodeAssist(ctx, accessToken, project.ID)
+		secondResp, errSecond := o.doLoadCodeAssist(ctx, accessToken, project.ID, login)
 		if errSecond != nil {
 			if login || (ctx != nil && ctx.Err() != nil) {
 				return LoginProject{}, errSecond
@@ -1474,11 +1486,15 @@ func extractAntigravityPaidTierID(loadResp map[string]any) string {
 	return ""
 }
 
-func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, cloudaicompanionProject string) (map[string]any, error) {
+func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, cloudaicompanionProject string, login bool) (map[string]any, error) {
 	userAgent := o.shortUserAgent()
 	doc := ojson.NewDocString("{}")
 	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
-	if !strings.EqualFold(strings.TrimSpace(o.clientProfile), "cli") {
+	// Login eligibility depends on this mode: allowedTiers, which picks the
+	// onboarding tier, is only returned for FULL_ELIGIBILITY_CHECK. The CLI
+	// runtime loadCodeAssist body carries no mode, so omit it only for
+	// non-login discovery under the CLI profile.
+	if login || !o.isCLIClientProfile() {
 		_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
 	}
 	if trimmedProject := NormalizeQuotaProjectID(cloudaicompanionProject); trimmedProject != "" {

@@ -596,6 +596,7 @@ func (cfg *Config) SanitizeAntigravity() {
 		return
 	}
 	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
+	cfg.Antigravity.ClientProfile = strings.ToLower(strings.TrimSpace(cfg.Antigravity.ClientProfile))
 	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)

@@ -20,3 +20,12 @@ func TestAntigravityClientProfileValidation(t *testing.T) {
 		t.Fatal("ValidateV8Config accepted an invalid client-profile")
 	}
 }
+
+func TestSanitizeAntigravityNormalizesClientProfile(t *testing.T) {
+	cfg := &Config{}
+	cfg.Antigravity.ClientProfile = "  CLI  "
+	cfg.SanitizeAntigravity()
+	if cfg.Antigravity.ClientProfile != "cli" {
+		t.Fatalf("ClientProfile = %q, want cli", cfg.Antigravity.ClientProfile)
+	}
+}
