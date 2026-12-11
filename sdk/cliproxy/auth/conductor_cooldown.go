@@ -3083,7 +3083,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					if frame.ExhaustedAt.After(frame.ObservedAt) {
 						partial := make(http.Header)
 						for key, values := range frame.Headers {
-							if strings.HasSuffix(key, "Used-Percent") || strings.HasSuffix(key, "Limit-Name") {
+							if strings.HasSuffix(key, "Used-Percent") {
+								partial.Set(key, "100")
+							} else if strings.HasSuffix(key, "Limit-Name") {
 								partial[key] = append([]string(nil), values...)
 							}
 						}

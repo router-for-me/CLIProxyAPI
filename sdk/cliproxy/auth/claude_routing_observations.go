@@ -40,7 +40,7 @@ func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaW
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 1))
 	}
 	status := strings.ToLower(strings.TrimSpace(q.Signals[prefix+"Status"]))
-	if status == "rejected" {
+	if status == "rejected" || q.poolObservedAt[prefix+"Exhaustion-Receipt"].After(claudeRoutingWindowBaseAt(q, prefix)) {
 		zero := 0.0
 		w.RemainingFraction = &zero
 	}
@@ -62,8 +62,8 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
 		preferResetSource := false
-		if exists && incoming.RemainingFraction != nil && previous.RemainingFraction != nil && *incoming.RemainingFraction == 0 && *previous.RemainingFraction == 0 {
-			if incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(claudeRoutingWindowBaseAt(dst, prefix), previous.ResetAt, incoming.observedAt) {
+		if exists && incoming.RemainingFraction != nil && previous.RemainingFraction != nil {
+			if *incoming.RemainingFraction == 0 && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(claudeRoutingWindowBaseAt(dst, prefix), previous.ResetAt, incoming.observedAt) {
 				if incoming.observedAt.After(previous.observedAt) {
 					if dst.poolObservedAt == nil {
 						dst.poolObservedAt = make(map[string]time.Time)
@@ -76,7 +76,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 				}
 				continue
 			}
-			preferResetSource = previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(claudeRoutingWindowBaseAt(src, prefix), incoming.ResetAt, previous.observedAt)
+			preferResetSource = *previous.RemainingFraction == 0 && previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(claudeRoutingWindowBaseAt(src, prefix), incoming.ResetAt, previous.observedAt)
 			if preferResetSource && previous.observedAt.After(exhaustionAt) {
 				exhaustionAt = previous.observedAt
 			}

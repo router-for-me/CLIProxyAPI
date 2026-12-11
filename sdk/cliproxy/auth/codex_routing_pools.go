@@ -198,6 +198,15 @@ func codexQuotaWindowAt(q QuotaState, component string) time.Time {
 	return at
 }
 
+// A later exhaustion receipt supersedes usage while preserving the reset anchor.
+func codexRoutingUsedPercent(q QuotaState, component string) (float64, bool) {
+	if q.poolObservedAt[component+"Exhaustion-Receipt"].After(codexQuotaComponentAt(q, component)) {
+		return 100, true
+	}
+	used, err := strconv.ParseFloat(q.Signals[component+"Used-Percent"], 64)
+	return used, err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0
+}
+
 func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.Time) (QuotaState, bool) {
 	dst = dst.Clone()
 	changed := false
@@ -224,12 +233,12 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		// Metadata and fresh exhaustion retain independent receipts.
 		preferResetSource := false
 		if window {
-			sourceUsed, sourceErr := strconv.ParseFloat(src.Signals[component+"Used-Percent"], 64)
-			targetUsed, targetErr := strconv.ParseFloat(dst.Signals[component+"Used-Percent"], 64)
-			if sourceErr == nil && targetErr == nil && !math.IsInf(sourceUsed, 0) && !math.IsInf(targetUsed, 0) && sourceUsed >= 100 && targetUsed >= 100 {
+			sourceUsed, sourceKnown := codexRoutingUsedPercent(src, component)
+			targetUsed, targetKnown := codexRoutingUsedPercent(dst, component)
+			if sourceKnown && targetKnown {
 				sourceReset := codexWindowReset(&Auth{Quota: src}, component)
 				targetReset := codexWindowReset(&Auth{Quota: dst}, component)
-				if sourceReset.IsZero() && targetReset.After(sourceEvidenceAt) && routingEvidenceWithinWindow(previousAt, targetReset, sourceEvidenceAt) {
+				if sourceUsed >= 100 && sourceReset.IsZero() && targetReset.After(sourceEvidenceAt) && routingEvidenceWithinWindow(previousAt, targetReset, sourceEvidenceAt) {
 					if sourceEvidenceAt.After(previousEvidenceAt) {
 						if dst.poolObservedAt == nil {
 							dst.poolObservedAt = make(map[string]time.Time)
@@ -242,7 +251,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 					}
 					continue
 				}
-				preferResetSource = targetReset.IsZero() && sourceReset.After(previousEvidenceAt) && routingEvidenceWithinWindow(at, sourceReset, previousEvidenceAt)
+				preferResetSource = targetUsed >= 100 && targetReset.IsZero() && sourceReset.After(previousEvidenceAt) && routingEvidenceWithinWindow(at, sourceReset, previousEvidenceAt)
 				if preferResetSource && previousEvidenceAt.After(exhaustionAt) {
 					exhaustionAt = previousEvidenceAt
 				}
@@ -438,8 +447,8 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 		}
 		reported = true
 		minutes, err := strconv.ParseInt(minutesRaw, 10, 64)
-		used, errUsed := strconv.ParseFloat(usedRaw, 64)
-		if err != nil || minutes <= 0 || errUsed != nil || !(used >= 0 && used <= 100) {
+		used, knownUsed := codexRoutingUsedPercent(*q, component)
+		if err != nil || minutes <= 0 || !knownUsed || !(used >= 0 && used <= 100) {
 			return false
 		}
 		if at := q.poolObservedAt[component+"Confirmed-Success"]; used < 100 && at.After(statusAt) && at.After(clearedAt) {
@@ -455,8 +464,8 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 
 func completeCodexRoutingWindow(quota QuotaState, component string) bool {
 	minutes, errMinutes := strconv.ParseInt(quota.Signals[component+"Window-Minutes"], 10, 64)
-	used, errUsed := strconv.ParseFloat(quota.Signals[component+"Used-Percent"], 64)
+	used, knownUsed := codexRoutingUsedPercent(quota, component)
 	// Explicit exhaustion remains useful when the upstream omits duration.
-	return errUsed == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 &&
+	return knownUsed &&
 		(used >= 100 || errMinutes == nil && minutes > 0 && minutes <= 365*24*60)
 }

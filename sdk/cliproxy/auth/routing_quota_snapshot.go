@@ -206,9 +206,9 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 			if errMinutes == nil && minutes > 0 && minutes <= 365*24*60 {
 				period = minutes * 60
 			}
-			used, err := strconv.ParseFloat(quotaSignal(auth, prefix+"Used-Percent"), 64)
+			used, knownUsed := codexRoutingUsedPercent(auth.Quota, prefix)
 			var remaining *float64
-			if err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 {
+			if knownUsed {
 				remaining = validRoutingFraction(1 - math.Min(used, 100)/100)
 			}
 			if period == 0 && (remaining == nil || *remaining != 0) {

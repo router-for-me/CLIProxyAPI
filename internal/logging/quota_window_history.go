@@ -58,7 +58,7 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 				previousReset = previous.ObservedAt.Add(time.Duration(seconds) * time.Second)
 			}
 			incomingHasReset := frame.Get(prefix+"Reset-At") != "" || frame.Get(prefix+"Reset-After-Seconds") != ""
-			if err == nil && used >= 100 && previousUsed >= 100 && previousReset.After(at) && !incomingHasReset {
+			if err == nil && used >= 100 && previousUsed >= 0 && !math.IsNaN(previousUsed) && !math.IsInf(previousUsed, 0) && previousReset.After(at) && !incomingHasReset {
 				// Keep the reset anchor while retaining independent proof of
 				// fresh exhaustion from this incomplete frame.
 				if at.After(previous.ExhaustedAt) {
