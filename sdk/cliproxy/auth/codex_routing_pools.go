@@ -170,10 +170,9 @@ func codexRoutingUsedPercent(q QuotaState, component string) (float64, bool) {
 	return used, err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0
 }
 
-// Duration and reset metadata keep their own receipts across partial responses.
-// Enrichment never advances usage freshness or re-anchors a relative reset.
-func codexWindowUsageMetadata(newer, older QuotaState, component string) (QuotaState, bool) {
-	used, known := codexRoutingUsedPercent(newer, component)
+// Duration metadata keeps its own receipt across partial responses.
+// Reset inheritance is handled by the shared window-evidence merge.
+func codexWindowDurationMetadata(newer, older QuotaState, component string) (QuotaState, bool) {
 	at, previousAt := routingQuotaWindowAt(newer, component), routingQuotaWindowAt(older, component)
 	if at.IsZero() || previousAt.IsZero() {
 		return newer, false
@@ -183,19 +182,13 @@ func codexWindowUsageMetadata(newer, older QuotaState, component string) (QuotaS
 	durationAt := routingQuotaMetadataReceipt(older, component, "Duration")
 	copyMinutes := err == nil && minutes > 0 && minutes <= 365*24*60 && routingEvidenceWithinAge(durationAt, at) && routingEvidenceWithinAge(at, durationAt) &&
 		(ownErr != nil || ownMinutes <= 0 || ownMinutes > 365*24*60 || durationAt.After(routingQuotaMetadataReceipt(newer, component, "Duration")))
-	reset := codexWindowReset(&Auth{Quota: older}, component)
-	copyReset := known && used < 100 && !at.Before(previousAt) && codexWindowReset(&Auth{Quota: newer}, component).IsZero() && !reset.IsZero() && routingEvidenceWithinWindow(routingQuotaMetadataReceipt(older, component, "Reset"), reset, at)
-	if !copyMinutes && !copyReset {
+	if !copyMinutes {
 		return newer, false
 	}
 	newer = newer.Clone()
 	if copyMinutes {
 		newer.Signals[component+"Window-Minutes"] = strconv.FormatInt(minutes, 10)
 		newer.recordRoutingMetadataReceipt(component, "Duration", durationAt)
-	}
-	if copyReset {
-		newer.Signals[component+"Reset-At"] = strconv.FormatInt(reset.Unix(), 10)
-		newer.recordRoutingMetadataReceipt(component, "Reset", routingQuotaMetadataReceipt(older, component, "Reset"))
 	}
 	return newer, true
 }
@@ -220,9 +213,9 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			continue
 		}
 		if component != prefix {
-			src, _ = codexWindowUsageMetadata(src, dst, component)
+			src, _ = codexWindowDurationMetadata(src, dst, component)
 			var enriched bool
-			dst, enriched = codexWindowUsageMetadata(dst, src, component)
+			dst, enriched = codexWindowDurationMetadata(dst, src, component)
 			changed = changed || enriched
 			exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
 			_, exists := dst.poolObservedAt[component]

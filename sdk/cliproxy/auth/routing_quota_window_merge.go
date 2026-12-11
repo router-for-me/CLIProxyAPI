@@ -33,6 +33,13 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	if exhausted(previous) && previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incomingBase, incoming.ResetAt, previous.observedAt) {
 		return routingWindowChoice{replace: true, exhaustionAt: previous.observedAt}
 	}
+	// Healthy usage also inherits applicable metadata, in either merge order.
+	if known(incoming) && !exhausted(incoming) && incoming.ResetAt.IsZero() && !incoming.observedAt.Before(previous.observedAt) && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
+		return routingWindowChoice{replace: true, resetAt: previous.ResetAt, resetObservedAt: previousBase}
+	}
+	if known(previous) && !exhausted(previous) && previous.ResetAt.IsZero() && previous.observedAt.After(incoming.observedAt) && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incomingBase, incoming.ResetAt, previous.observedAt) {
+		return routingWindowChoice{resetAt: incoming.ResetAt, resetObservedAt: incomingBase}
+	}
 	freshIncoming := known(incoming) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
 	freshPrevious := known(previous) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt)
 	if !freshIncoming && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshIncoming && !freshPrevious) {

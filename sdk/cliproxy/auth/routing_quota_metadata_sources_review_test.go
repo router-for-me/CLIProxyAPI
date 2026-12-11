@@ -184,3 +184,24 @@ func TestRoutingQuotaFutureSourceCannotOverrideCurrentEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestRoutingQuotaHealthySourcesRetainKnownReset(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(10 * time.Minute)
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			oldUsage, newUsage := 0.5, 0.7
+			old := RoutingQuotaWindow{PeriodSeconds: 18000, ResetAt: reset, RemainingFraction: &oldUsage, observedAt: now.Add(-40 * time.Minute)}
+			latest := RoutingQuotaWindow{PeriodSeconds: 18000, RemainingFraction: &newUsage, observedAt: now.Add(-time.Minute)}
+			a := &RoutingQuotaSnapshot{ObservedAt: old.observedAt, Windows: []RoutingQuotaWindow{old}}
+			b := &RoutingQuotaSnapshot{ObservedAt: latest.observedAt, Windows: []RoutingQuotaWindow{latest}}
+			if reverse {
+				a, b = b, a
+			}
+			got := reconcileRoutingSources(a, b)
+			if len(got.Windows) != 1 || !got.Windows[0].ResetAt.Equal(reset) || *got.Windows[0].RemainingFraction != newUsage || !got.Windows[0].observedAt.Equal(latest.observedAt) {
+				t.Fatalf("healthy source lost independent reset metadata: %+v", got)
+			}
+		})
+	}
+}
