@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	interactionsresponses "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/interactions/responses"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -373,8 +374,25 @@ func googleUltraReplayUniqueKeys(item ojson.Result, depth int) bool {
 // Restore inserts only missing signed reasoning before an exact, ordered group
 // of tool calls answered in the same transcript segment. Explicit reasoning
 // always wins, even when the supplied signature is empty or unsupported.
+func hasContinuablePreviousID(payload []byte) bool {
+	for _, key := range []string{"previous_response_id", "previous_interaction_id"} {
+		val := ojson.GetBytesNoCopy(payload, key)
+		if !val.Exists() {
+			continue
+		}
+		id := strings.TrimSpace(val.String())
+		if id == "" {
+			return true
+		}
+		if _, ok := interactionsresponses.ResolvePreviousResponseID(id); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *GoogleUltraThoughtReplay) Restore(payload []byte) []byte {
-	if r == nil || r.scope == "" || len(payload) == 0 || ojson.GetBytesNoCopy(payload, "previous_response_id").Exists() || ojson.GetBytesNoCopy(payload, "previous_interaction_id").Exists() {
+	if r == nil || r.scope == "" || len(payload) == 0 || hasContinuablePreviousID(payload) {
 		return payload
 	}
 	items := ojson.GetBytesNoCopy(payload, "input").Array()
