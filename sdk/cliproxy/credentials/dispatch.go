@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -102,6 +103,61 @@ func AppendVertexOAuthRules(attrs map[string]string, aliases []VertexExecutionRu
 	return writeVertexRules(attrs, append(rules, global...))
 }
 
+// Restrict legacy schemaless fields to the execution configuration understood
+// by CPA. Nested credential objects must never become downstream options.
+func executionOptionFields(provider string, safe map[string]any, pool **auth.ProxyConnectionPoolOverride) error {
+	data, err := json.Marshal(safe)
+	if err != nil {
+		return err
+	}
+	var fields struct {
+		Models json.RawMessage                   `json:"models"`
+		Cloak  *config.CloakConfig               `json:"cloak"`
+		Rules  []config.RequestScopedErrorRule   `json:"request-scoped-errors"`
+		Pool   *config.ProxyConnectionPoolConfig `json:"connection-pool"`
+	}
+	if err = json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if len(fields.Models) > 0 {
+		var models any
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "codex", "xai", "meta":
+			models = new([]internalconfig.CodexModel)
+		case "claude":
+			models = new([]internalconfig.ClaudeModel)
+		case "gemini", "gemini-interactions", "interactions":
+			models = new([]internalconfig.GeminiModel)
+		case "vertex":
+			models = new([]config.VertexCompatModel)
+		default:
+			models = new([]config.OpenAICompatibilityModel)
+		}
+		if err = json.Unmarshal(fields.Models, models); err != nil {
+			return err
+		}
+		safe["models"] = models
+	}
+	if fields.Cloak != nil {
+		fields.Cloak.SystemPromptPrefixFile = ""
+		safe["cloak"] = fields.Cloak
+	}
+	if fields.Rules != nil {
+		safe["request-scoped-errors"] = fields.Rules
+	}
+	if _, set := safe["connection-pool"]; set {
+		*pool = ConnectionPoolOverride(fields.Pool)
+		safe["connection-pool"] = fields.Pool
+	}
+	// Consumers of credential_options also support in-process, pre-serialization reads.
+	normalized, err := json.Marshal(safe)
+	if err != nil {
+		return err
+	}
+	clear(safe)
+	return json.Unmarshal(normalized, &safe)
+}
+
 // DispatchOptions validates stored execution fields, including an explicit empty or null pool.
 func DispatchOptions(provider string, raw any, attrs map[string]string, meta map[string]any, pool **auth.ProxyConnectionPoolOverride) error {
 	if raw == nil {
@@ -120,16 +176,10 @@ func DispatchOptions(provider string, raw any, attrs map[string]string, meta map
 	// Legacy databases may contain fields that were not projected by the synthesizer.
 	safe := MergeExecutionOptions(nil, stored)
 	if v, exists := stored["connection-pool"]; exists {
-		data, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		var override *config.ProxyConnectionPoolConfig
-		if err = json.Unmarshal(data, &override); err != nil {
-			return err
-		}
-		*pool = ConnectionPoolOverride(override)
 		safe["connection-pool"] = v
+	}
+	if err := executionOptionFields(provider, safe, pool); err != nil {
+		return err
 	}
 	if err := ApplyStoredOptions(provider, safe, attrs, meta); err != nil {
 		return err
