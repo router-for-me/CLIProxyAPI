@@ -33,6 +33,7 @@ type RoutingQuotaWindow struct {
 	observedAt        time.Time
 	deniedAt          time.Time
 	exhaustionOnly    bool
+	healthyStatus     bool
 }
 
 // RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
@@ -476,10 +477,11 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if knownUsed {
 			remaining = validRoutingFraction(1 - math.Min(used, 100)/100)
 		}
-		if period == 0 && remaining == nil {
+		reset := codexWindowReset(auth, prefix)
+		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0 && remaining != nil && *remaining == 0})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0})
 	}
 	return snapshot
 }

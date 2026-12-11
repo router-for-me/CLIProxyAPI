@@ -488,6 +488,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if auth == nil || auth.ID == "" {
 		return nil, false, false, false, nil
 	}
+	incomingQuota := auth.Quota.Clone()
 	NormalizeCredentialMetadata(auth.Metadata)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, false, false, false, fmt.Errorf("update auth: %w", errWeight)
@@ -848,7 +849,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 	}
 	if quotaOwnerChanged {
-		invalidateResetQuotaObservation(&auth.Quota, now)
+		resetRoutingQuotaOwner(&auth.Quota, incomingQuota, existing.Quota, now)
 		for _, state := range auth.ModelStates {
 			if state != nil {
 				invalidateResetQuotaObservation(&state.Quota, now)
