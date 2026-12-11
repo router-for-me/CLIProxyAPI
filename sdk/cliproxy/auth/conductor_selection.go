@@ -3561,6 +3561,13 @@ type poolAvailabilitySnapshot struct {
 	hasQuotaCooldown  bool
 	totalCandidates   int
 	otherCandidates   int
+	// coolingCandidates counts candidates in a quota cooldown.
+	coolingCandidates int
+	// claudeCooldown and claudeSignals describe a Claude usage limit when every
+	// candidate is cooling down. They are read while m.mu is held, because
+	// the cooldown state they read is updated under the same lock.
+	claudeCooldown bool
+	claudeSignals  map[string]string
 }
 
 func (m *Manager) inspectPoolAvailabilityForModelAt(
@@ -3594,6 +3601,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	hasExcluded := len(excluded) > 0
 
 	var snap poolAvailabilitySnapshot
+	var candidates []*Auth
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
 			continue
@@ -3626,6 +3634,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 			continue
 		}
 		snap.totalCandidates++
+		candidates = append(candidates, candidate)
 		isOther := false
 		if hasExcluded {
 			_, isExcluded := excluded[candidate.ID]
@@ -3649,6 +3658,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		if reason == blockReasonCooldown {
 			snap.hasQuotaCooldown = true
+			snap.coolingCandidates++
 		}
 		// Count every timed auto-recovery toward the pool's earliest reset,
 		// including transient non-cooldown blocks (e.g. a short capacity 429
@@ -3660,6 +3670,11 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 			}
 		}
 	}
+	if !snap.hasUnblocked && snap.totalCandidates > 0 && snap.coolingCandidates == snap.totalCandidates {
+		snap.claudeCooldown, snap.claudeSignals = claudeCooldownMetadataForAuths(ctx, candidates, func(candidate *Auth) string {
+			return m.selectionModelForAuth(candidate, model)
+		}, now, opts.Headers)
+	}
 	return snap
 }
 
@@ -3669,14 +3684,31 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 //   - hasUnblocked: true when at least one eligible candidate is still available
 //   - ok: true when no candidate is available and at least one is in a timed cooldown
 func (m *Manager) earliestPoolCooldownForModelAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) (earliest time.Time, hasUnblocked bool, ok bool) {
+	pool := m.poolCooldownForModelAt(ctx, providers, model, opts, now)
+	return pool.earliest, pool.hasUnblocked, pool.ok
+}
+
+// poolCooldown describes a request's candidate pool when none of them can serve it.
+type poolCooldown struct {
+	earliest     time.Time
+	hasUnblocked bool
+	ok           bool
+	// claudeCooldown reports that every candidate is in a Claude unified
+	// rate-limit cooldown; claudeSignals are the signals of the one that
+	// recovers first, as the cooldown 429s that follow report them.
+	claudeCooldown bool
+	claudeSignals  map[string]string
+}
+
+func (m *Manager) poolCooldownForModelAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) poolCooldown {
 	snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, nil, false)
 	if snap.hasUnblocked {
-		return time.Time{}, true, false
+		return poolCooldown{hasUnblocked: true}
 	}
 	if snap.totalCandidates > 0 && snap.hasQuotaCooldown && !snap.earliest.IsZero() {
-		return snap.earliest, false, true
+		return poolCooldown{earliest: snap.earliest, ok: true, claudeCooldown: snap.claudeCooldown, claudeSignals: snap.claudeSignals}
 	}
-	return time.Time{}, false, false
+	return poolCooldown{}
 }
 
 func observeSelectionCooldownDeadline(dst *time.Time, err error, now time.Time) {
@@ -3719,18 +3751,17 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 		if errors.As(lastErr, &existing) && existing != nil {
 			return lastErr
 		}
-		deadline, hasUnblocked, ok := m.earliestPoolCooldownForModelAt(ctx, providers, model, opts, now)
-		if hasUnblocked {
+		pool := m.poolCooldownForModelAt(ctx, providers, model, opts, now)
+		if pool.hasUnblocked {
 			return lastErr
 		}
-		if !ok && !selectionCooldownDeadline.IsZero() && selectionCooldownDeadline.After(now) {
-			deadline = selectionCooldownDeadline
-			ok = true
+		if pool.ok {
+			return &poolCooldownTerminalError{cause: lastErr, deadline: pool.earliest, claudeCooldown: pool.claudeCooldown, claudeSignals: pool.claudeSignals}
 		}
-		if !ok {
-			return lastErr
+		if !selectionCooldownDeadline.IsZero() && selectionCooldownDeadline.After(now) {
+			return &poolCooldownTerminalError{cause: lastErr, deadline: selectionCooldownDeadline}
 		}
-		return &poolCooldownTerminalError{cause: lastErr, deadline: deadline}
+		return lastErr
 	case http.StatusBadGateway, http.StatusServiceUnavailable:
 		if isAuthUnavailableError(lastErr) {
 			return lastErr
