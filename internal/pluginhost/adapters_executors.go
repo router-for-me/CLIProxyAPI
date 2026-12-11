@@ -770,13 +770,13 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 		}
 	}
 
-	// Native actions (embeddings, Decisions) carry non-chat payloads. Chat request
-	// transformers would flatten them into chat payloads and drop their native fields, so
-	// detect them before translation and only forward them to executors that accept the
-	// Gemini format as-is.
+	// Native actions (embeddings, Decisions) carry non-chat payloads. Chat request and
+	// response transformers would flatten them into chat payloads and drop their native
+	// fields (embedding data, decision answers), so detect them before translation and only
+	// forward them to executors that accept and return the Gemini format as-is.
 	nativeAction := helps.GeminiNativeAction(req)
-	if nativeAction != "" && inputFormat != sdktranslator.FormatGemini {
-		return preparedExecutorCall{}, fmt.Errorf("plugin executor %s does not support native action %q without the %s input format", a.Identifier(), nativeAction, sdktranslator.FormatGemini)
+	if nativeAction != "" && (inputFormat != sdktranslator.FormatGemini || outputFormat != sdktranslator.FormatGemini) {
+		return preparedExecutorCall{}, fmt.Errorf("plugin executor %s does not support native action %q without the %s input and output formats", a.Identifier(), nativeAction, sdktranslator.FormatGemini)
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)

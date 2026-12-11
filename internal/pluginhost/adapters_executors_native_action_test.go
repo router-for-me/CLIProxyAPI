@@ -264,3 +264,47 @@ func TestExecutorAdapterNativeActionRejectsChatOnlyPlugin(t *testing.T) {
 		})
 	}
 }
+
+// TestExecutorAdapterNativeActionRejectsChatOnlyOutputPlugin guards native responses
+// against chat response translation: a plugin that accepts Gemini input but declares only
+// chat output formats must be rejected before execution, because converting a chat response
+// back to Gemini would return HTTP 200 with a chat-shaped body and discard the native
+// embedding data or decision answers.
+func TestExecutorAdapterNativeActionRejectsChatOnlyOutputPlugin(t *testing.T) {
+	const provider = "plugin-provider"
+	var calls int
+
+	record := normalizeTestCapabilityRecord(capabilityRecord{id: "executor-gemini-in-chat-out"})
+	host := newHostWithRecords(record)
+	adapter := newExecutorAdapterForRecordForTest(host, record, &fakeExecutor{
+		identifier: provider,
+		execute: func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+			calls++
+			return pluginapi.ExecutorResponse{
+				Payload: []byte(`{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`),
+				Headers: http.Header{"Content-Type": []string{"application/json"}},
+			}, nil
+		},
+	}, []sdktranslator.Format{sdktranslator.FormatGemini}, []sdktranslator.Format{sdktranslator.FormatOpenAI})
+
+	for _, action := range []string{helps.GeminiEmbedContentAction, helps.GeminiDecisionsAction} {
+		t.Run(action, func(t *testing.T) {
+			req := coreexecutor.Request{
+				Model:    "gemini-embedding-001",
+				Payload:  []byte(`{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"hi"}]}}`),
+				Metadata: map[string]any{coreexecutor.RequestActionMetadataKey: action},
+			}
+			auth := &coreauth.Auth{ID: t.Name(), Provider: provider, Attributes: map[string]string{"type": "oauth"}}
+			_, errExecute := adapter.Execute(context.Background(), auth, req, coreexecutor.Options{SourceFormat: sdktranslator.FormatGemini})
+			if errExecute == nil {
+				t.Fatal("Execute() error = nil, want the chat-only-output plugin to reject the native action")
+			}
+			if !strings.Contains(errExecute.Error(), "does not support native action") {
+				t.Fatalf("Execute() error = %v, want a native action format rejection", errExecute)
+			}
+			if calls != 0 {
+				t.Fatalf("plugin calls = %d, want 0", calls)
+			}
+		})
+	}
+}
