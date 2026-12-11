@@ -23,6 +23,7 @@ func TestRoutingQuotaUsageOnlyErrorPreservesCompleteReset(t *testing.T) {
 	internallogging.SetResponseHeadersAt(ctx, poolTestHeaders("X-Codex-", 100, reset), old)
 	internallogging.MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
 	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "gpt-5.3-codex", Success: true})
+	now = time.Now()
 	current, _ := m.GetByID(a.ID)
 	if got := routingQuotaRetryAt(context.Background(), current, now, "gpt-5.3-codex"); !got.Equal(reset) {
 		t.Fatalf("retry=%v want=%v", got, reset)

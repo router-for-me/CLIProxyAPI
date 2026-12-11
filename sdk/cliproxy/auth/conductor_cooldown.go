@@ -3080,6 +3080,15 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					}
 					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
 					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
+					if frame.ExhaustedAt.After(frame.ObservedAt) {
+						partial := make(http.Header)
+						for key, values := range frame.Headers {
+							if strings.HasSuffix(key, "Used-Percent") || strings.HasSuffix(key, "Limit-Name") {
+								partial[key] = append([]string(nil), values...)
+							}
+						}
+						auth.Quota.retainCodexRoutingPools(partial, nil, frame.ExhaustedAt, scope, route, result.Success)
+					}
 				}
 				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
 			} else if strings.EqualFold(result.Provider, "claude") {

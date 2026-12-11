@@ -9,11 +9,12 @@ import (
 	"time"
 )
 
-// QuotaWindowObservation preserves complete usage or explicit exhaustion from a frame.
-// A later partial error frame must not erase the first usage observation.
+// QuotaWindowObservation preserves window metadata and a separate receipt for
+// later exhaustion-only frames. Relative resets remain anchored to ObservedAt.
 type QuotaWindowObservation struct {
-	Headers    http.Header
-	ObservedAt time.Time
+	Headers     http.Header
+	ObservedAt  time.Time
+	ExhaustedAt time.Time
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
@@ -57,9 +58,13 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 				previousReset = previous.ObservedAt.Add(time.Duration(seconds) * time.Second)
 			}
 			incomingHasReset := frame.Get(prefix+"Reset-At") != "" || frame.Get(prefix+"Reset-After-Seconds") != ""
-			if err == nil && previousUsed >= 100 && previousReset.After(at) && !incomingHasReset {
-				// Repeated exhaustion without atomic reset metadata must not
-				// erase a complete exhausted window or refresh its receipt.
+			if err == nil && used >= 100 && previousUsed >= 100 && previousReset.After(at) && !incomingHasReset {
+				// Keep the reset anchor while retaining independent proof of
+				// fresh exhaustion from this incomplete frame.
+				if at.After(previous.ExhaustedAt) {
+					previous.ExhaustedAt = at
+				}
+				h.quotaWindows[prefix] = previous
 				continue
 			}
 		}
@@ -67,8 +72,8 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 	}
 }
 
-// GetQuotaWindowObservations returns copies of the latest complete Codex windows
-// in this upstream attempt, independently of the final raw response headers.
+// GetQuotaWindowObservations returns copies of the latest Codex windows and
+// exhaustion receipts, independently of the final raw response headers.
 func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	if ctx == nil {
 		return nil
@@ -81,7 +86,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	defer holder.mu.RUnlock()
 	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows))
 	for _, frame := range holder.quotaWindows {
-		out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt})
+		out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt, ExhaustedAt: frame.ExhaustedAt})
 	}
 	return out
 }

@@ -12,11 +12,19 @@ var claudeRoutingWindows = []struct {
 	seconds int64
 }{{"5h", 18000}, {"7d", 604800}}
 
-func claudeRoutingWindowAt(q QuotaState, prefix string) time.Time {
+func claudeRoutingWindowBaseAt(q QuotaState, prefix string) time.Time {
 	if at, ok := q.poolObservedAt[prefix]; ok {
 		return at
 	}
 	return q.ObservedAt
+}
+
+func claudeRoutingWindowAt(q QuotaState, prefix string) time.Time {
+	at := claudeRoutingWindowBaseAt(q, prefix)
+	if fresh := q.poolObservedAt[prefix+"Exhaustion-Receipt"]; fresh.After(at) {
+		return fresh
+	}
+	return at
 }
 
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool, bool) {
@@ -50,19 +58,33 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			continue
 		}
 		previous, exists, previousEvidence := claudeRoutingWindow(dst, window.name, window.seconds)
+		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
+		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
 		preferResetSource := false
 		if exists && incoming.RemainingFraction != nil && previous.RemainingFraction != nil && *incoming.RemainingFraction == 0 && *previous.RemainingFraction == 0 {
-			if incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt) {
+			if incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(claudeRoutingWindowBaseAt(dst, prefix), previous.ResetAt, incoming.observedAt) {
+				if incoming.observedAt.After(previous.observedAt) {
+					if dst.poolObservedAt == nil {
+						dst.poolObservedAt = make(map[string]time.Time)
+					}
+					dst.poolObservedAt[prefix+"Exhaustion-Receipt"] = incoming.observedAt
+					if incoming.observedAt.After(dst.ObservedAt) {
+						dst.ObservedAt = incoming.observedAt
+					}
+					changed = true
+				}
 				continue
 			}
-			preferResetSource = previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
+			preferResetSource = previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(claudeRoutingWindowBaseAt(src, prefix), incoming.ResetAt, previous.observedAt)
+			if preferResetSource && previous.observedAt.After(exhaustionAt) {
+				exhaustionAt = previous.observedAt
+			}
 		}
 		freshEvidence := evidence && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
 		freshPrevious := previousEvidence && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt)
 		if exists && !preferResetSource && (!freshEvidence && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshEvidence && !freshPrevious)) {
 			continue
 		}
-		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		if dst.Signals == nil {
 			dst.Signals = make(map[string]string)
 		}
@@ -79,7 +101,11 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 				dst.Signals[key] = value
 			}
 		}
-		dst.poolObservedAt[prefix] = incoming.observedAt
+		dst.poolObservedAt[prefix] = claudeRoutingWindowBaseAt(src, prefix)
+		delete(dst.poolObservedAt, prefix+"Exhaustion-Receipt")
+		if exhaustionAt.After(dst.poolObservedAt[prefix]) {
+			dst.poolObservedAt[prefix+"Exhaustion-Receipt"] = exhaustionAt
+		}
 		if incoming.observedAt.After(dst.ObservedAt) {
 			dst.ObservedAt = incoming.observedAt
 		}

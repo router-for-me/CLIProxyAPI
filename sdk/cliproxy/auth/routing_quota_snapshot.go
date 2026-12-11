@@ -214,7 +214,7 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 			if period == 0 && (remaining == nil || *remaining != 0) {
 				continue
 			}
-			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaComponentAt(auth.Quota, prefix), exhaustionOnly: period == 0})
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0})
 		}
 	case "claude":
 		for _, window := range claudeRoutingWindows {

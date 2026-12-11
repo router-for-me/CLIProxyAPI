@@ -48,7 +48,7 @@ func TestQuotaWindowHistoryRepeatedExhaustionKeepsResetAndReceipt(t *testing.T) 
 			SetResponseHeadersAt(ctx, headers, at)
 			MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
 			frames := GetQuotaWindowObservations(ctx)
-			if len(frames) != 1 || !frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get(resetKey) != resetValue {
+			if len(frames) != 1 || !frames[0].ObservedAt.Equal(at) || !frames[0].ExhaustedAt.After(at) || frames[0].Headers.Get(resetKey) != resetValue {
 				t.Fatal("usage-only exhaustion erased complete reset or refreshed receipt")
 			}
 			MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Window-Minutes": {"300"}, resetKey: {resetValue}})
@@ -78,5 +78,16 @@ func TestQuotaWindowHistoryHonorsExplicitResetWithoutDuration(t *testing.T) {
 	frames := GetQuotaWindowObservations(ctx)
 	if len(frames) != 1 || frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "7200" {
 		t.Fatal("explicit new reset was ignored because duration was absent")
+	}
+}
+
+func TestQuotaWindowHistoryRecoveryWithoutResetIsNotExhaustion(t *testing.T) {
+	ctx := WithResponseHeadersHolder(context.Background())
+	at := time.Now().Add(-time.Minute)
+	SetResponseHeadersAt(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"3600"}}, at)
+	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Window-Minutes": {"300"}})
+	frames := GetQuotaWindowObservations(ctx)
+	if len(frames) != 1 || frames[0].Headers.Get("X-Codex-Primary-Used-Percent") != "20" || !frames[0].ExhaustedAt.IsZero() {
+		t.Fatal("healthy usage-only frame retained old exhaustion")
 	}
 }

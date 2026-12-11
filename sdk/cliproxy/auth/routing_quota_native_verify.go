@@ -67,7 +67,7 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	if strings.EqualFold(auth.Provider, "codex") {
 		for field := range q.Signals {
 			component := codexQuotaComponentPrefix(field)
-			if component != "" && codexQuotaPoolPrefix(field) == prefix && !codexQuotaComponentAt(q, component).After(at) {
+			if component != "" && codexQuotaPoolPrefix(field) == prefix && !codexQuotaWindowAt(q, component).After(at) {
 				delete(q.Signals, field)
 			}
 		}

@@ -188,6 +188,16 @@ func codexQuotaComponentAt(q QuotaState, component string) time.Time {
 	return q.ObservedAt
 }
 
+// Exhaustion can be reconfirmed without repeating reset metadata. Keep its
+// freshness independent so relative resets remain anchored to their old receipt.
+func codexQuotaWindowAt(q QuotaState, component string) time.Time {
+	at := codexQuotaComponentAt(q, component)
+	if fresh := q.poolObservedAt[component+"Exhaustion-Receipt"]; fresh.After(at) {
+		return fresh
+	}
+	return at
+}
+
 func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.Time) (QuotaState, bool) {
 	dst = dst.Clone()
 	changed := false
@@ -208,30 +218,45 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		}
 		window := component != prefix
 		previousAt := codexQuotaComponentAt(dst, component)
-		// Repeated exhaustion without a replacement reset retains the active
-		// complete window and receipt, regardless of which copy is merged first.
+		sourceEvidenceAt := codexQuotaWindowAt(src, component)
+		previousEvidenceAt := codexQuotaWindowAt(dst, component)
+		exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
+		// Metadata and fresh exhaustion retain independent receipts.
 		preferResetSource := false
 		if window {
 			sourceUsed, sourceErr := strconv.ParseFloat(src.Signals[component+"Used-Percent"], 64)
 			targetUsed, targetErr := strconv.ParseFloat(dst.Signals[component+"Used-Percent"], 64)
-			if sourceErr == nil && targetErr == nil && sourceUsed >= 100 && targetUsed >= 100 {
+			if sourceErr == nil && targetErr == nil && !math.IsInf(sourceUsed, 0) && !math.IsInf(targetUsed, 0) && sourceUsed >= 100 && targetUsed >= 100 {
 				sourceReset := codexWindowReset(&Auth{Quota: src}, component)
 				targetReset := codexWindowReset(&Auth{Quota: dst}, component)
-				if sourceReset.IsZero() && targetReset.After(at) && routingEvidenceWithinWindow(previousAt, targetReset, at) {
+				if sourceReset.IsZero() && targetReset.After(sourceEvidenceAt) && routingEvidenceWithinWindow(previousAt, targetReset, sourceEvidenceAt) {
+					if sourceEvidenceAt.After(previousEvidenceAt) {
+						if dst.poolObservedAt == nil {
+							dst.poolObservedAt = make(map[string]time.Time)
+						}
+						dst.poolObservedAt[component+"Exhaustion-Receipt"] = sourceEvidenceAt
+						if sourceEvidenceAt.After(dst.ObservedAt) {
+							dst.ObservedAt = sourceEvidenceAt
+						}
+						changed = true
+					}
 					continue
 				}
-				preferResetSource = targetReset.IsZero() && sourceReset.After(previousAt) && routingEvidenceWithinWindow(at, sourceReset, previousAt)
+				preferResetSource = targetReset.IsZero() && sourceReset.After(previousEvidenceAt) && routingEvidenceWithinWindow(at, sourceReset, previousEvidenceAt)
+				if preferResetSource && previousEvidenceAt.After(exhaustionAt) {
+					exhaustionAt = previousEvidenceAt
+				}
 			}
 		}
-		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinWindow(at, codexWindowReset(&Auth{Quota: src}, component), previousAt)
-		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinWindow(previousAt, codexWindowReset(&Auth{Quota: dst}, component), at)
+		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinWindow(sourceEvidenceAt, codexWindowReset(&Auth{Quota: src}, component), previousEvidenceAt)
+		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinWindow(previousEvidenceAt, codexWindowReset(&Auth{Quota: dst}, component), sourceEvidenceAt)
 		// An incomplete window is useful when usage is wholly unknown, but it
 		// cannot replace fresh known usage. Apply this preference in either merge order:
 		// root/model snapshots may be visited before retained pool observations.
 		if window && !completeSource && completeTarget {
 			continue
 		}
-		if previous, ok := dst.poolObservedAt[component]; ok && at.Before(previous) && !(completeSource && !completeTarget) && !preferResetSource {
+		if _, ok := dst.poolObservedAt[component]; ok && sourceEvidenceAt.Before(previousEvidenceAt) && !(completeSource && !completeTarget) && !preferResetSource {
 			continue
 		}
 		if dst.Signals == nil {
@@ -265,13 +290,23 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			}
 		}
 		dst.poolObservedAt[component] = at
+		if window {
+			delete(dst.poolObservedAt, component+"Exhaustion-Receipt")
+			if exhaustionAt.After(at) {
+				dst.poolObservedAt[component+"Exhaustion-Receipt"] = exhaustionAt
+			}
+		}
 		successKey := component + "Confirmed-Success"
 		delete(dst.poolObservedAt, successKey)
 		if successAt := src.poolObservedAt[successKey]; successAt.Equal(at) {
 			dst.poolObservedAt[successKey] = successAt
 		}
-		if at.After(dst.ObservedAt) {
-			dst.ObservedAt = at
+		latest := sourceEvidenceAt
+		if exhaustionAt.After(latest) {
+			latest = exhaustionAt
+		}
+		if latest.After(dst.ObservedAt) {
+			dst.ObservedAt = latest
 		}
 		dst.observationModel, dst.observationRouteModel = src.observationModel, src.observationRouteModel
 		changed = true
