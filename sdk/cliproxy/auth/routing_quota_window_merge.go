@@ -255,10 +255,13 @@ func routingWindowResetProof(w RoutingQuotaWindow) time.Time {
 
 // A correction before the existing deadline keeps the same usage window alive.
 func routingResetCorrectionProof(usage, metadata RoutingQuotaWindow) time.Time {
-	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(routingWindowResetProof(metadata)) && !routingWindowResetProof(usage).Before(usage.observedAt) {
-		return routingWindowResetProof(usage)
+	usageProof, metadataProof := routingWindowResetProof(usage), routingWindowResetProof(metadata)
+	// An older confirmation cannot certify continuity across a later full
+	// frame's contraction. Keep its original proof instead of rebasing it.
+	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(metadataProof) && !usageProof.Before(usage.observedAt) && !metadataProof.Before(usageProof) {
+		return usageProof
 	}
-	return routingWindowResetProof(metadata)
+	return metadataProof
 }
 
 func routingWindowResetReceipt(w RoutingQuotaWindow) time.Time {
