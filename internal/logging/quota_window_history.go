@@ -57,7 +57,7 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 				previousReset = previous.ObservedAt.Add(time.Duration(seconds) * time.Second)
 			}
 			incomingHasReset := frame.Get(prefix+"Reset-At") != "" || frame.Get(prefix+"Reset-After-Seconds") != ""
-			if err == nil && previousUsed >= 100 && previousReset.After(at) && (errMinutes != nil || minutes <= 0 || !incomingHasReset) {
+			if err == nil && previousUsed >= 100 && previousReset.After(at) && !incomingHasReset {
 				// Repeated exhaustion without atomic reset metadata must not
 				// erase a complete exhausted window or refresh its receipt.
 				continue

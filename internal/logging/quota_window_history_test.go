@@ -69,3 +69,14 @@ func TestQuotaWindowHistoryDoesNotReuseAlreadyPassedReset(t *testing.T) {
 		t.Fatal("new exhaustion inherited an already-passed reset")
 	}
 }
+
+func TestQuotaWindowHistoryHonorsExplicitResetWithoutDuration(t *testing.T) {
+	ctx := WithResponseHeadersHolder(context.Background())
+	at := time.Now().Add(-time.Minute)
+	SetResponseHeadersAt(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"3600"}}, at)
+	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Reset-After-Seconds": {"7200"}})
+	frames := GetQuotaWindowObservations(ctx)
+	if len(frames) != 1 || frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "7200" {
+		t.Fatal("explicit new reset was ignored because duration was absent")
+	}
+}
