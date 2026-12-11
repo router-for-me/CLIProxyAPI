@@ -38,7 +38,7 @@ func pricingRefreshResult(book aggregate.PriceBook, provenance PricingProvenance
 }
 
 func pricingSnapshot(book aggregate.PriceBook, provenance PricingProvenance) PricingSnapshot {
-	snapshot := PricingSnapshot{KiroUSDPerCredit: book.KiroUSDPerCredit, Rules: clonePricingRules(book.Rules), Provenance: provenance}
+	snapshot := PricingSnapshot{KiroUSDPerCredit: book.KiroUSDPerCredit, Rules: clonePricingRules(book.Rules), ModelAliases: append([]aggregate.ModelAlias(nil), book.ModelAliases...), Provenance: provenance}
 	for _, rule := range book.Rules {
 		if rule.Catalog {
 			snapshot.Catalog = append(snapshot.Catalog, clonePricingRules([]aggregate.PricingRule{rule})[0])

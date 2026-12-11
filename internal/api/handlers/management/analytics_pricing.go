@@ -31,6 +31,9 @@ type analyticsPricingSnapshot struct {
 	Missing          []model.PricingMissing `json:"missing"`
 	SyncState        string                 `json:"sync_state"`
 	UpdatedAt        *time.Time             `json:"updated_at"`
+	// ModelAliases is always present in responses. In a PUT, omitting it keeps
+	// the stored aliases; an empty list removes them.
+	ModelAliases *[]aggregate.ModelAlias `json:"model_aliases,omitempty"`
 }
 
 type analyticsPricingRule struct {
@@ -141,6 +144,13 @@ func (h *Handler) PutAnalyticsPricing(c *gin.Context) {
 		return
 	}
 	book := aggregate.PriceBook{KiroUSDPerCredit: request.KiroUSDPerCredit, Rules: make([]aggregate.PricingRule, 0, len(request.Rules))}
+	if request.ModelAliases != nil {
+		if err := aggregate.ValidateModelAliases(*request.ModelAliases); err != nil {
+			writeAnalyticsInvalid(c, err)
+			return
+		}
+		book.ModelAliases = *request.ModelAliases
+	}
 	seenRuleIDs := make(map[string]struct{}, len(request.Rules))
 	seenMatches := make(map[string]struct{}, len(request.Rules))
 	for _, rule := range request.Rules {
@@ -181,6 +191,14 @@ func (h *Handler) PutAnalyticsPricing(c *gin.Context) {
 		writeAnalyticsError(c, cpauk.ErrUnavailable)
 		return
 	}
+	if request.ModelAliases == nil {
+		current, errCurrent := provider.PriceBook(c.Request.Context())
+		if errCurrent != nil {
+			writeAnalyticsError(c, classifyAnalyticsReadError(errCurrent))
+			return
+		}
+		book.ModelAliases = current.ModelAliases
+	}
 	result, err := provider.UpdatePriceBook(c.Request.Context(), book)
 	if err != nil {
 		writeAnalyticsError(c, classifyAnalyticsReadError(err))
@@ -198,7 +216,9 @@ func (h *Handler) PutAnalyticsPricing(c *gin.Context) {
 
 func pricingSnapshot(book aggregate.PriceBook, syncState string) analyticsPricingSnapshot {
 	rate := book.EffectiveKiroRate()
+	aliases := append([]aggregate.ModelAlias{}, book.ModelAliases...)
 	snapshot := analyticsPricingSnapshot{
+		ModelAliases:     &aliases,
 		KiroUSDPerCredit: &rate,
 		CurrencyUnit:     "nano_usd", Rounding: "half_away_from_zero_once_per_event",
 		Rules: make([]analyticsPricingRule, 0, len(book.Rules)), Missing: []model.PricingMissing{}, SyncState: syncState,
@@ -231,7 +251,7 @@ func pricingSnapshotFromDurable(durable backend.PricingSnapshot, now time.Time) 
 	} else if now.Before(durable.Provenance.CatalogExpiresAt) {
 		state = "ready"
 	}
-	response := pricingSnapshot(aggregate.PriceBook{Rules: durable.Rules, KiroUSDPerCredit: durable.KiroUSDPerCredit}, state)
+	response := pricingSnapshot(durable.Book(), state)
 	if !durable.Provenance.SyncedAt.IsZero() {
 		updatedAt := durable.Provenance.SyncedAt.UTC()
 		response.UpdatedAt = &updatedAt
@@ -294,6 +314,13 @@ func effectivePricingRules(rules []aggregate.PricingRule) []analyticsPricingRule
 	return result
 }
 
+// The all-history range is fixed, not "until now", so its resume checkpoint
+// key stays the same across requests. Nanosecond timestamps end in 2262.
+var (
+	allHistoryStart = time.Unix(0, 0).UTC()
+	allHistoryEnd   = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
 // PostAnalyticsReprice starts the resumable pricing maintenance operation.
 // Range bounds are normalized here so a resumed job has stable selection
 // semantics even if the named range would resolve differently later.
@@ -305,9 +332,23 @@ func (h *Handler) PostAnalyticsReprice(c *gin.Context) {
 		TimeZone string              `json:"time_zone,omitempty"`
 		DryRun   bool                `json:"dry_run"`
 		Resume   bool                `json:"resume"`
+		// AllHistory reprocesses every stored event and retained rollup,
+		// beyond the analytics query range limit, ignoring range/start/end.
+		AllHistory bool `json:"all_history"`
 	}
 	if err := decodeAnalyticsJSON(c, &request, model.MaxQueryBodyBytes); err != nil {
 		writeAnalyticsInvalid(c, err)
+		return
+	}
+	if request.AllHistory {
+		timeZone := request.TimeZone
+		if timeZone == "" {
+			timeZone = "UTC"
+		}
+		h.startAnalyticsJob(c, "reprice", map[string]any{
+			"range":   model.Range{Start: allHistoryStart, End: allHistoryEnd, TimeZone: timeZone},
+			"dry_run": request.DryRun, "resume": request.Resume,
+		})
 		return
 	}
 	query := model.Query{SchemaVersion: model.QuerySchemaVersionV2, Operation: model.OperationSummary,

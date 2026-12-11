@@ -120,6 +120,19 @@ func StoreOperations(database Store) map[string]Operation {
 					if errSummary := addRepriceChangeSummary(summary, diff.Changes()); errSummary != nil {
 						return nil, errSummary
 					}
+					// Retained rollups have no raw events to reprice, but their
+					// models can still merge under the current aliases.
+					if merger, okMerger := database.(rollupModelMerger); okMerger {
+						progress(97, checkpoint)
+						merge, errMerge := merger.MergeRollupModels(ctx, selected, dryRun)
+						if errMerge != nil {
+							return nil, errMerge
+						}
+						summary["rollup_changes"] = merge.Changes[:min(len(merge.Changes), maxRepriceChangeRows)]
+						summary["rollup_change_groups"] = len(merge.Changes)
+						summary["rollup_buckets"] = merge.Buckets
+						summary["rollups_merged"] = merge.Merged
+					}
 					return summary, nil
 				}
 				resume = false
@@ -395,6 +408,11 @@ func intOption(options map[string]any, name string, fallback, minimum, maximum i
 		return 0, fmt.Errorf("maintenance option %s must be between %d and %d", name, minimum, maximum)
 	}
 	return result, nil
+}
+
+// rollupModelMerger is implemented by stores that keep retained rollups.
+type rollupModelMerger interface {
+	MergeRollupModels(context.Context, model.Range, bool) (backenddto.RollupModelMergeResult, error)
 }
 
 // maxRepriceChangeRows bounds the before/after rows kept in a job result; the

@@ -111,3 +111,41 @@ func TestAnalyticsCreditExportValues(t *testing.T) {
 		t.Fatalf("json: %s %v", data, err)
 	}
 }
+
+func TestAnalyticsPricingModelAliasesContract(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service := &analyticsPricingTestService{analyticsHandlerService: &analyticsHandlerService{reader: &analyticsHandlerReader{}, state: model.StateReady}}
+	handler := &Handler{analytics: service}
+	ctx, response := v2Request(http.MethodGet, "/v8/management/analytics/pricing", "")
+	handler.GetAnalyticsPricing(ctx)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"model_aliases":[]`) {
+		t.Fatalf("default aliases: %d %s", response.Code, response.Body.String())
+	}
+	put := func(body string) *httptest.ResponseRecorder {
+		ctx, recorder := v2Request(http.MethodPut, "/v8/management/analytics/pricing", body)
+		handler.PutAnalyticsPricing(ctx)
+		return recorder
+	}
+	if response = put(`{"rules":[],"model_aliases":[{"pattern":"flash*","target":"flash"}]}`); response.Code != http.StatusOK ||
+		len(service.book.ModelAliases) != 1 || !strings.Contains(response.Body.String(), `"model_aliases":[{"pattern":"flash*","target":"flash"}]`) {
+		t.Fatalf("set aliases: %d %s", response.Code, response.Body.String())
+	}
+	// Rule-only writes (the Pricing rule editor) must not erase aliases.
+	if response = put(`{"rules":[]}`); response.Code != http.StatusOK || len(service.book.ModelAliases) != 1 {
+		t.Fatalf("omitted aliases must be kept: %d %+v", response.Code, service.book.ModelAliases)
+	}
+	if response = put(`{"rules":[],"model_aliases":[{"pattern":"a","target":"b"},{"pattern":"b","target":"c"}]}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("chained aliases must be rejected: %d %s", response.Code, response.Body.String())
+	}
+	if response = put(`{"rules":[],"model_aliases":[]}`); response.Code != http.StatusOK || len(service.book.ModelAliases) != 0 {
+		t.Fatalf("an empty list must clear aliases: %d %+v", response.Code, service.book.ModelAliases)
+	}
+}
+
+func TestAnalyticsModelOriginalExport(t *testing.T) {
+	original := "flash-eco"
+	values := analyticsEventExportValues(model.Event{Model: "flash", ModelOriginal: &original})
+	if !slices.Contains(analyticsEventExportColumns, "model_original") || values["model_original"] != &original {
+		t.Fatalf("export values: %+v", values)
+	}
+}

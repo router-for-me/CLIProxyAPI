@@ -1735,41 +1735,23 @@ tests pass, and the complete `internal/runtime/executor` package test suite pass
 
 **Last updated:** 2026-10-15
 
-### DL041 — Short Codex overload back-off
+### DL041 — Short Codex overload cooldown
 
-Codex `server_is_overloaded` is per-request load shedding: in production about 43%
-of attempts on the same credential and model within two seconds of an overload
-succeeded, while the upstream retry hint was 301–375 seconds. CPA therefore
-ignores that hint and cools the credential/model for 2 seconds, doubling on each
-consecutive overload up to 30 seconds. A success resets the step. The step lives
-on the in-memory model state and starts over after a restart. A configured
-`transient-error-cooldown-seconds` does not override it; `disable-cooling` and a
-negative value still disable it. Other transient errors keep their hint and the
-configurable cooldown.
+Codex `server_is_overloaded` responses use a 15-second credential/model cooldown
+when no upstream retry hint is provided. Other transient upstream errors retain
+the existing configurable cooldown, and an explicit retry hint still takes
+precedence. This lets a credential re-enter rotation quickly during a temporary
+OpenAI capacity spike without changing the broader transient-error policy.
 
-Because every overload cooldown now fits inside `max-retry-interval`, requests
-that arrive while all credentials are overloaded wait and retry instead of
-failing immediately with `auth_unavailable`. DL081 Codex stream recovery no longer
-falls back to the overload hint either.
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go` and
+`sdk/cliproxy/auth/conductor_overrides_test.go`.
 
-**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`
-(`overloadBackoff`, `ModelState.applyOverloadBackoff`),
-`sdk/cliproxy/auth/conductor_codex_stream_retry.go`,
-`sdk/cliproxy/auth/conductor_overrides_test.go`,
-`internal/runtime/executor/codex_overload_retry_after_issue7600_test.go` and
-`test/codex_outage_retry_test.go`.
+**Recorded validation:** focused transient and Codex overload cooldown tests pass;
+the overload regression observes a 10-20 second deadline around the 15-second
+default while the existing generic transient test continues to observe about 60
+seconds.
 
-**Recorded validation:** On 2026-12-11, `TestManager_MarkResult_CodexOverloadBackoff`
-observes 2, 4, 8, 16, 30 and 30 seconds for a 326-second hint, then 2 seconds after
-a success; it observed 5m26s before the change.
-`TestCodexOutageRetriesSoonDespiteLongOverloadHint` retries within the back-off
-while the SSE connection stays alive. A local server with two Codex API keys
-against a fake upstream that returned an in-stream overload with
-`retry-after: 300` until it recovered after about 22 seconds: before the change,
-a second request got a 503 `auth_unavailable` in 3 ms and the first waited
-302 seconds; after it, both returned 200 within 27–29 seconds.
-
-**Last updated:** 2026-12-11
+**Last updated:** 2026-10-15
 
 ### DL042 — Local-time compact analytics reads
 
@@ -3566,8 +3548,8 @@ CPA keeps a replayable local Codex turn open across overload, transient capacity
 credential selector and starts new sweeps outside the ordinary retry round and maximum wait
 settings. Sweeps are cancellable, use a jittered delay of at least one second, and honor
 eligible credential cooldowns and upstream retry hints. A direct HTTP or WebSocket 429 with
-`server_is_overloaded` records a transient model cooldown that follows the DL041 overload
-back-off and ignores the upstream hint.
+`server_is_overloaded` records a transient model cooldown. Without a hint or override, the
+default overload cooldown is 15 seconds.
 
 HTTP streams send SSE comments while recovering, and downstream WebSockets send pings.
 Managed SSE turns buffer the upstream handshake up to the existing bootstrap limits. Native
@@ -3634,13 +3616,8 @@ with OpenCode Go model metadata that omits input modalities.
 
 Codex can report temporary capacity through `server_is_overloaded`,
 `model_at_capacity`, or `turn_rate_limit_exceeded`. CPA normally normalizes
-these transient failures to retryable HTTP 429, including terminal SSE and
-WebSocket paths. `model_at_capacity` and `turn_rate_limit_exceeded` are
-presented as `rate_limit_error`/`rate_limit_exceeded`. `server_is_overloaded`
-keeps `service_unavailable_error`/`server_is_overloaded` so clients do not
-report provider overload as rate-limit or quota exhaustion; Codex clients
-retry that code natively. Credential cooldown, retry hints and internal
-failover treat all three the same. When the
+these transient failures to HTTP 429 with `rate_limit_error` and
+`rate_limit_exceeded`, including terminal SSE and WebSocket paths. When the
 upstream error explicitly carries 502, only `server_is_overloaded` keeps 502;
 `model_at_capacity` and `turn_rate_limit_exceeded` still become retryable 429
 for both error frames and WebSocket handshake failures. Account and billing
@@ -3658,10 +3635,7 @@ covers the two normalized capacity codes and the retained overload status for
 frames and handshakes. Existing HTTP and WebSocket capacity tests cover the
 normalized error contract and retry hints. A real Codex CLI 0.174.0 request
 through a local CPA instance retried the normalized response and completed on the
-second upstream attempt. `TestCodexCapacityErrorsNormalizeToRetryableRateLimit`
-asserts the retained overload type and code. Codex CLI 0.177.1 retried a raw
-`server_is_overloaded` SSE error frame and HTTP 503 and completed on the second
-attempt.
+second upstream attempt.
 
 **Last updated:** 2026-12-11
 
@@ -3672,20 +3646,15 @@ credential even though only Max and Pro Max subscriptions can use them. CPA
 filters Fable models out of non-Max Claude OAuth registrations before they enter
 the per-credential routing registry. Max, Pro Max, and API-key Claude
 credentials retain Fable routes, while ordinary Claude models remain available.
-The plan comes from a manual `plan_type` override when present, otherwise from
-the `organization_type` (`claude_max`) and `rate_limit_tier`
-(`default_claude_max_5x`, `default_claude_max_20x`) fields that Claude OAuth
-login records; Claude OAuth files have no `plan_type` of their own.
 
 **Implementation evidence:** `sdk/cliproxy/service_models.go` and
 `sdk/cliproxy/service_excluded_models_test.go`.
 
 **Recorded validation:** Registration tests verify that Pro OAuth credentials
 lose Fable routes, Max and Pro Max retain them, and API-key credentials retain
-their catalog behavior. OAuth cases with only `organization_type` and
-`rate_limit_tier` verify that Max 5x keeps Fable and Pro does not.
+their catalog behavior.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-08
 
 ### DL084 — Preserve Antigravity stream quota retry hints
 
@@ -3769,96 +3738,55 @@ Model listings derive a human-readable display name when the model has no config
 
 **Last updated:** 2026-12-10
 
-### DL091 — Report cooldowns past dead credentials
+### DL091 — Analytics model aliases and history reprocessing
 
-When no credential can serve a request, CPA returns the cooldown error (HTTP 429,
-`model_cooldown`, the reset in the message and `Retry-After`, and the Claude
-`Anthropic-Ratelimit-Unified-*` headers) only when every candidate is cooling down.
-Upstream returned a generic 503 `auth_unavailable` with no reset time as soon as one
-other candidate was blocked for another reason. The fork sets dead credentials
-aside first: disabled credentials and credentials whose latest failure for the model
-was 401 or 403. If every remaining credential is cooling down, the cooldown error
-is returned with the earliest reset among them. The pool cooldown annotation also
-skips dead credentials, so a 401 retry timer no longer replaces the real reset.
-This covers the scheduler fast path, the mixed-provider path and the legacy
-candidate loop.
+Analytics model aliases let CPAUK record model variants under one model ID, for example
+`deepseek-v4.1-flash-eco` as `deepseek-v4.1-flash`, because they are the same model at the same
+price. They are separate from routing aliases (`oauth-model-alias`, provider `models[].alias`):
+they never change routing, only how usage is grouped and priced. Aliases live with the price book
+(`aggregate.PriceBook.ModelAliases`), persist in the ClickHouse pricing snapshot, and are managed
+through `model_aliases` on `GET`/`PUT /v8/management/analytics/pricing`; omitting the field from a
+`PUT` keeps the stored set, so rule-only writes cannot erase aliases. A pattern is an exact model
+ID or a `*` glob (no other wildcard syntax; `/` is ordinary). Exact patterns beat globs and
+provider-scoped aliases beat global ones; list order breaks ties. Validation caps the set at 500,
+rejects duplicates and pattern targets, and requires every target to resolve to itself under
+every named provider, so one resolution is final.
 
-In production, a Claude pool with quota-cooled credentials plus one unauthorized
-credential returned the 503 without a reset, so Claude Code showed "This request
-would exceed your account's rate limit" with no reset time.
+Intake resolves the alias before pricing: the event's `model` holds the target and
+`model_original` keeps the observed ID, so pricing, grouping, leaderboards, filters, and missing
+prices all see one model. The reprice maintenance job becomes a reprocess. It re-aliases each raw
+event from its observed model, then prices it, so adding, changing, or removing an alias and
+reprocessing always converges; removing an alias restores raw events. After the raw pass, the
+ClickHouse store merges retained rollups whose buckets start in range: every affected bucket is
+restaged whole into one new generation with remapped models (re-summed totals, deduplicated request
+identities) and all heads are published in one block, so readers switch atomically and a failed
+stage leaves the old snapshot. Rollups keep no observed model, so this merge is permanent; summed
+`proxy_requests` per merged row can overcount a request that retried across two merged variants,
+while exact request counts still come from deduplicated request identities. Dry runs report
+`before_model` in the change groups and `rollup_changes`/`rollup_buckets` without writing.
+`all_history: true` reprocesses every event and rollup over one fixed range, so resumes find their
+checkpoint. The resume digest includes aliases only when some exist, keeping older checkpoints valid.
+The legacy SQLite store (an import source only) neither stores nor applies aliases.
 
-**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`
-(`isDeadSelectionCandidate`), `sdk/cliproxy/auth/conductor_selection.go`,
-`sdk/cliproxy/auth/scheduler.go` and
-`sdk/cliproxy/auth/conductor_dead_candidate_cooldown_test.go`.
+**Implementation evidence:** `internal/cpauk/aggregate/{model_alias.go,pricing.go}`,
+`internal/cpauk/model/event.go`, `internal/cpauk/backend/{types.go,reprice_diff.go}`,
+`internal/cpauk/chstore/{model_alias_rollups.go,reprice.go,write.go,pricing.go,pricing_discovery.go,store.go,backup.go,legacy_control.go}`,
+`internal/cpauk/maintenance/operations.go`,
+`internal/api/handlers/management/{analytics_pricing.go,analytics_events.go}`,
+`docs/analytics-operations.md`, `internal/agentdocs/management.md`; tests:
+`internal/cpauk/aggregate/model_alias_test.go`, `internal/cpauk/backend/reprice_diff_test.go`,
+`internal/cpauk/chstore/model_alias_test.go`, `internal/cpauk/maintenance/reprice_test.go`,
+`internal/api/handlers/management/{analytics_pricing_catalog_test.go,analytics_v2_test.go}`.
 
-**Recorded validation:** On 2026-12-11,
-`TestExecuteReportsCooldownWhenOtherCandidatesAreDead` returned the 503
-`auth_unavailable` with `Retry-After: 1800` for the unauthorized cases before the
-change. After it, the scheduler and legacy paths return the cooldown error with the
-2-hour `Retry-After` and `Anthropic-Ratelimit-Unified-Reset`.
+**Recorded validation:** `TestModelAliasIntakeReprocessAndRollupMerge` runs against ClickHouse: a
+retained `flash-eco` bucket and raw `flash-eco` event merge into `flash` (the model dimension across
+retained and raw history returns one row with all four attempts), a dry run changes nothing, a
+second merge finds nothing, and removing the alias restores the raw event while the rollup stays
+merged. Replacing the remap with the stored model fails the test. Unit tests cover glob matching
+(including `/`), precedence, idempotent re-aliasing and reversal, chain and limit validation, model
+transitions in the change report, the PUT keep/clear contract, and the stable all-history range.
 
 **Last updated:** 2026-12-11
-
-### DL092 — Management ban accounting and late telemetry capture safety
-
-Management authentication counts only wrong non-empty credentials as failed logins. Missing
-management keys still return `401`, but they do not consume the five-attempt budget or extend an
-existing ban, so unauthenticated discovery, Redis protocol probes, and revoked internal clients
-cannot lock out an address by omission. Wrong non-empty keys retain the existing five-attempt,
-30-minute IP ban, including the cached-secret short-circuit while banned. Management auth failures
-are logged with the resolved client IP, user agent, HTTP method and path when available, the public
-failure reason, and the active ban expiry. Logs never include the supplied management key or request
-query string. Client-IP resolution continues to use the global `server.trusted-proxies` setting, so
-operators behind a reverse proxy can log and ban the original client instead of the proxy.
-
-`TelemetryCapture` becomes read-only after `Finish`. Late response metadata, chunks, timelines,
-errors, secrets, or attempts from asynchronous stream and WebSocket callbacks are ignored instead of
-indexing the cleared spool slots that previously caused a panic or mutating an already published
-attempt. Repeated `Finish` calls return the original attempt slice without reopening the capture.
-
-**Implementation evidence:** `internal/api/handlers/management/handler.go` and
-`internal/api/handlers/management/handler_test.go` cover missing-key accounting, wrong-key bans,
-structured denial logs, resolved proxy IPs, and key-free log fields. `internal/logging/telemetry_capture.go`
-and `internal/logging/telemetry_regression_test.go` cover all late mutators after `Finish`.
-`docs/management-api-v8.md` and `config.example.yaml` document trusted-proxy resolution,
-management ban use, and restart behavior.
-
-**Recorded validation:** On 2026-12-12, the late-capture regression panicked before the guard with
-`index out of range [0] with length 0` in `TelemetryCapture.Chunk` and passes after it. The missing-key
-regression reached a 403 ban on its sixth attempt before the accounting fix and now allows a valid key
-after ten missing credentials. Focused management handler and logging tests pass, including forwarded
-client IP and user-agent assertions for both invalid-key and active-ban logs.
-
-**Last updated:** 2026-12-12
-
-### DL093 — GPT-6.3 Astra publishes its full context window
-
-The fork's static catalog includes GPT-6.3 Astra in both the Copilot CAPI models and the Codex Team, Plus,
-and Pro catalogs. The model publishes its full 1,050,000-token context window, 922,000-token input limit,
-and 128,000-token output limit. Existing Copilot compatibility routing treats it as a Responses model with
-medium/default effort, and the Copilot Fusion picker orders it with the current Astra family.
-
-The embedded Codex client catalog provides a dedicated GPT-6.3 Astra template for Codex clients 0.177.0
-and later. Both `context_window` and `max_context_window` are 1,050,000, so Codex resolves compaction and
-the client UI against the full window instead of the smaller context value used by upstream's fetched
-catalog. The model retains Responses Lite, websocket preference, parallel tool calls, search-tool support,
-the priority service tier, and the modern reasoning levels. The Codex model fetcher defaults to client
-0.177.1 so a future catalog refresh requests the metadata that includes this model.
-
-**Implementation evidence:** `internal/registry/models/models.json`,
-`internal/registry/models/codex_client_models.json`, `internal/auth/copilot/{compat.json,fusion.go}`,
-and `cmd/fetch_codex_models/main.go`. Regression coverage is in
-`internal/registry/{model_definitions_test.go,codex_client_models_test.go}`,
-`internal/auth/copilot/catalog_test.go`, and `internal/client/codex/models/models_test.go`.
-
-**Recorded validation:** On 2026-12-12, the focused registry, Copilot, Codex client-model, and model-fetcher
-packages pass. The registry tests assert the 1,050,000-token context in every Codex plan tier and Copilot,
-the embedded catalog test rejects a missing, duplicate, or undersized GPT-6.3 template, and the client
-model test verifies that a 0.177.3 Codex response advertises 1,050,000 for both context fields. The required
-`go build -o test-output ./cmd/server && unlink test-output` compile check passes.
-
-**Last updated:** 2026-12-12
 
 ## Sync Checklist
 

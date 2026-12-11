@@ -18,7 +18,6 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -381,7 +380,7 @@ func (s *Store) restore(ctx context.Context, databasePath, manifestPath string) 
 			if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
 				return fmt.Errorf("invalid pricing snapshot: %w", err)
 			}
-			book = aggregate.PriceBook{Rules: snapshot.Rules, KiroUSDPerCredit: snapshot.KiroUSDPerCredit}
+			book = snapshot.Book()
 		}
 	}
 	var maxVersion uint64

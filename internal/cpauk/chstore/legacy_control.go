@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
@@ -40,6 +41,7 @@ func (s *Store) c4bImportControl(ctx context.Context, legacy *store.SQLiteStore,
 		}
 		s.config.PriceBook.Rules = clonePricingRules(snapshot.Rules)
 		s.config.PriceBook.KiroUSDPerCredit = snapshot.KiroUSDPerCredit
+		s.config.PriceBook.ModelAliases = slices.Clone(snapshot.ModelAliases)
 	}
 
 	counts["pricing_rules"] = int64(len(snapshot.Rules))

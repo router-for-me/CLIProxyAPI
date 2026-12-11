@@ -185,6 +185,9 @@ func (s *Store) insertEventsMode(ctx context.Context, events []model.Event, batc
 		if preserve {
 			priced = aggregate.PriceResult{KnownCost: event.KnownCost, UnpricedTokens: event.UnpricedTokens, RuleID: event.PriceRuleID, Source: event.PriceSource, PriceUSDPerCredit: event.PriceUSDPerCredit, Breakdown: event.PricingBreakdown}
 		} else {
+			// Analytics model aliases apply before pricing, so a variant is
+			// grouped and priced as its alias target.
+			event = s.config.PriceBook.ApplyModelAlias(event)
 			var recorded bool
 			if batchID != "" {
 				priced, recorded = aggregate.RecordedPrice(event)

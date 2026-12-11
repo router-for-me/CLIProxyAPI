@@ -101,8 +101,8 @@ Keep full key IDs and credential IDs in POST bodies, never URL parameters. For c
 | `GET /v8/management/analytics/attempts/:attempt_id/headers` | Read masked retained HTTP headers without loading request bodies | Full-access management key; same required range and filters as attempt detail plus `hop=client_to_cpa\|cpa_to_client\|cpa_to_provider\|provider_to_cpa`. Returns `blocks` with method, URL, timestamp, repeated header values, and upstream dispatch index. Upstream blocks cover all HTTP dispatches for the proxy request. WebSocket and missing telemetry return an empty list. Response is `no-store`. |
 | `GET /v8/management/analytics/pricing` | Read effective pricing, overrides and missing prices | No params |
 | `GET /v8/management/analytics/pricing/catalog-providers` | List pricing catalog providers | No params |
-| `PUT /v8/management/analytics/pricing` | Replace manual pricing overrides | JSON `rules` or `overrides`; optional `currency_unit`, `rounding`, `kiro_usd_per_credit` |
-| `POST /v8/management/analytics/pricing/reprice` | Start repricing surviving raw events | JSON `range` or `start`, `end`, `time_zone`; `dry_run`, `resume` |
+| `PUT /v8/management/analytics/pricing` | Replace manual pricing overrides and analytics model aliases | JSON `rules` or `overrides`; optional `currency_unit`, `rounding`, `kiro_usd_per_credit`, `model_aliases` (`pattern`, `target`, optional `provider`; omit to keep) |
+| `POST /v8/management/analytics/pricing/reprice` | Reprocess stored history: re-alias and reprice raw events, merge retained rollup models | JSON `range` or `start`, `end`, `time_zone`, or `all_history: true`; `dry_run`, `resume` |
 | `GET /v8/management/analytics/providers` | Read provider credential availability and activity | Optional analytics GET range and filters |
 | `GET /v8/management/analytics/quotas` | Read observed credential quota state | Optional analytics GET range and filters |
 | `GET /v8/management/analytics/quota-history` | Read quota samples and credential identity mapping | Query `provider`, RFC3339 `start`, `end`, at most 90 days |

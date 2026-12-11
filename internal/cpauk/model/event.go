@@ -55,20 +55,23 @@ func (t TokenUsage) UnclassifiedTokens() int64 {
 }
 
 type Event struct {
-	SchemaVersion         int              `json:"schema_version"`
-	AttemptID             string           `json:"attempt_id"`
-	ProxyRequestID        string           `json:"proxy_request_id"`
-	RequestIDQuality      RequestIDQuality `json:"request_id_quality"`
-	KeyID                 string           `json:"key_id"`
-	RequestedAt           time.Time        `json:"requested_at"`
-	Provider              string           `json:"provider"`
-	ExecutorType          string           `json:"executor_type"`
-	Model                 string           `json:"model"`
-	RequestedAlias        *string          `json:"requested_alias"`
-	EndpointClass         string           `json:"endpoint_class"`
-	AuthType              *string          `json:"auth_type"`
-	CredentialID          *string          `json:"credential_id"`
-	CredentialIDAlgorithm *string          `json:"credential_id_algorithm"`
+	SchemaVersion    int              `json:"schema_version"`
+	AttemptID        string           `json:"attempt_id"`
+	ProxyRequestID   string           `json:"proxy_request_id"`
+	RequestIDQuality RequestIDQuality `json:"request_id_quality"`
+	KeyID            string           `json:"key_id"`
+	RequestedAt      time.Time        `json:"requested_at"`
+	Provider         string           `json:"provider"`
+	ExecutorType     string           `json:"executor_type"`
+	Model            string           `json:"model"`
+	RequestedAlias   *string          `json:"requested_alias"`
+	// ModelOriginal is the observed model when an analytics model alias
+	// recorded the event under Model instead. Nil means Model was observed.
+	ModelOriginal         *string `json:"model_original,omitempty"`
+	EndpointClass         string  `json:"endpoint_class"`
+	AuthType              *string `json:"auth_type"`
+	CredentialID          *string `json:"credential_id"`
+	CredentialIDAlgorithm *string `json:"credential_id_algorithm"`
 	// SessionDigest groups conversations independently of the bounded display ID.
 	// Historic events recorded before these fields remain nil.
 	SessionDigest *string `json:"session_digest"`
@@ -208,7 +211,7 @@ func (e Event) Validate() error {
 		}
 	}
 	for name, value := range map[string]*string{
-		"session_id": e.SessionID, "requested_alias": e.RequestedAlias, "auth_type": e.AuthType,
+		"session_id": e.SessionID, "requested_alias": e.RequestedAlias, "model_original": e.ModelOriginal, "auth_type": e.AuthType,
 		"error_class": e.ErrorClass, "service_tier_requested": e.ServiceTierRequested,
 		"service_tier_used": e.ServiceTierUsed,
 	} {

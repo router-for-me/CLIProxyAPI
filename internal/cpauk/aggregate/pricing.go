@@ -42,6 +42,9 @@ type ServiceTierPrice struct {
 type PriceBook struct {
 	Rules            []PricingRule
 	KiroUSDPerCredit *model.NanoUSD
+	// ModelAliases group model variants under one analytics model ID before
+	// pricing. See ModelAlias.
+	ModelAliases []ModelAlias
 }
 
 func (p PriceBook) EffectiveKiroRate() model.NanoUSD {

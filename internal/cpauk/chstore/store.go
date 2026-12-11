@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
@@ -128,7 +127,7 @@ func Open(ctx context.Context, handle *clickhouse.Handle, config Config) (*Store
 		if err := json.Unmarshal(raw, &snapshot); err != nil {
 			return nil, fmt.Errorf("decode analytics pricing snapshot: %w", err)
 		}
-		s.config.PriceBook = aggregate.PriceBook{Rules: snapshot.Rules, KiroUSDPerCredit: snapshot.KiroUSDPerCredit}
+		s.config.PriceBook = snapshot.Book()
 	}
 	for _, key := range []string{"retention_raw_cutoff_ns", "retention_raw_checkpoint_ns"} {
 		value, found, err := s.metadata(ctx, key)

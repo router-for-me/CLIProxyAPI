@@ -114,18 +114,22 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		last := events[len(events)-1]
 		result.Checkpoint = formatRepriceCheckpoint(digest, last.RequestedAt.UnixNano(), last.AttemptID)
 	}
+	// Reprocessing resolves the model alias from each event's original model,
+	// then prices the result, exactly as intake would today.
 	var diff backend.RepriceDiff
 	for i := range events {
-		priced, err := s.config.PriceBook.Price(events[i])
+		aliased := s.config.PriceBook.ApplyModelAlias(events[i])
+		priced, err := s.config.PriceBook.Price(aliased)
 		if err != nil {
 			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", i, err)
 		}
-		if errDiff := diff.Observe(events[i], priced); errDiff != nil {
+		if errDiff := diff.Observe(events[i], aliased, priced); errDiff != nil {
 			return RepriceResult{}, errDiff
 		}
 		if options.DryRun {
 			continue
 		}
+		events[i] = aliased
 		events[i].KnownCost = priced.KnownCost
 		events[i].UnpricedTokens = priced.UnpricedTokens
 		events[i].PriceRuleID = priced.RuleID
@@ -166,10 +170,13 @@ func pricingCatalogDigest(book aggregate.PriceBook) (string, error) {
 	slices.SortFunc(rules, func(left, right aggregate.PricingRule) int {
 		return strings.Compare(left.ID, right.ID)
 	})
+	// Aliases join the digest only when present, so checkpoints written before
+	// model aliases existed keep resuming.
 	canonical, err := json.Marshal(struct {
-		Rules []aggregate.PricingRule
-		Rate  model.NanoUSD
-	}{rules, book.EffectiveKiroRate()})
+		Rules   []aggregate.PricingRule
+		Rate    model.NanoUSD
+		Aliases []aggregate.ModelAlias `json:",omitempty"`
+	}{rules, book.EffectiveKiroRate(), book.ModelAliases})
 	if err != nil {
 		return "", fmt.Errorf("encode reprice catalog: %w", err)
 	}

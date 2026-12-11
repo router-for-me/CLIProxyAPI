@@ -165,7 +165,17 @@ POST /v0/management/analytics/pricing/reprice
 
 The response is an accepted maintenance job. Poll its job URL and inspect
 `matched`, `updated`, `checkpoint`, `completed`, `effective_start`,
-`retained_cutoff`, and `history_complete` in the terminal result.
+`retained_cutoff`, and `history_complete` in the terminal result. The result
+also reports what changed (or, for a dry run, would change): `changed_events`,
+`before_cost_usd`, `after_cost_usd`, `change_groups`, and `changes`, the 100
+largest provider/model/rule-transition groups. A group whose model a model alias
+changes carries `before_model`. `rollup_changes`, `rollup_change_groups`,
+`rollup_buckets`, and `rollups_merged` describe the retained-rollup model merge
+described below.
+
+Send `"all_history": true` instead of a range to reprocess every stored event
+and retained rollup. It uses one fixed range, so `resume: true` finds the same
+checkpoint.
 Repeat without `dry_run` to commit. Repricing runs in bounded transactions and
 records its last committed checkpoint in the analytics database. If a job is
 canceled or interrupted, submit the same resolved range with `resume: true`;
@@ -184,6 +194,28 @@ event token distributions, so CPA cannot reproduce alias matching or
 once-per-event rounding exactly from a rollup. Restoring a pre-retention backup
 and repricing before retention runs is the only exact way to change that older
 history.
+
+## Model aliases
+
+Analytics model aliases record model variants under one model ID, for example
+`deepseek-v4.1-flash-eco` as `deepseek-v4.1-flash`. They are unrelated to
+routing aliases and only change how CPAUK groups and prices usage. Manage them
+with `model_aliases` on `GET`/`PUT /v8/management/analytics/pricing`: each entry
+has a `pattern`, a `target`, and an optional `provider`. A pattern is an exact
+model ID or a glob in which each `*` matches any run of characters. Exact
+patterns win over globs, and provider-scoped aliases win over global ones; the
+first alias in list order wins within a tier. A target must be a model ID that
+no alias changes further. Omitting `model_aliases` from a `PUT` keeps the stored
+set; an empty list removes it.
+
+New events are recorded under the alias target and priced as it, with the
+observed ID kept in the event's `model_original`. To apply aliases to stored
+history, run the reprice job (preferably with `all_history`). Raw events are
+re-aliased from their observed model and repriced, so removing an alias and
+reprocessing restores them. Retained rollups store no observed model: their
+rows are merged into the target permanently, and removing the alias later does
+not split them again. Each affected bucket is restaged as a new generation and
+all heads are published together, so readers never see a partial merge.
 
 ## Pricing catalog discovery
 

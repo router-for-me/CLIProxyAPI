@@ -388,6 +388,31 @@ func TestPostAnalyticsRepriceStartsResumableJobWithResolvedOptions(t *testing.T)
 	}
 }
 
+func TestPostAnalyticsRepriceAllHistoryUsesStableUnboundedRange(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	reader := &analyticsV2ReaderFake{analyticsHandlerReader: &analyticsHandlerReader{}}
+	ranges := make([]model.Range, 0, 2)
+	for range 2 {
+		maintenance := &analyticsV2MaintenanceFake{}
+		handler := v2HandlerWithReader(reader, maintenance)
+		ctx, recorder := v2Request(http.MethodPost, "/v8/management/analytics/pricing/reprice", `{"all_history":true,"dry_run":true}`)
+		handler.PostAnalyticsReprice(ctx)
+		if recorder.Code != http.StatusAccepted {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		got, ok := maintenance.request.Options["range"].(model.Range)
+		if !ok || maintenance.request.Options["dry_run"] != true {
+			t.Fatalf("all-history request=%+v", maintenance.request)
+		}
+		ranges = append(ranges, got)
+	}
+	// Longer than the 400-day query limit, and identical across requests so a
+	// resumed job finds its checkpoint.
+	if ranges[0] != ranges[1] || ranges[0].End.Sub(ranges[0].Start) < 400*24*time.Hour || !ranges[0].Start.Equal(time.Unix(0, 0)) {
+		t.Fatalf("all-history ranges = %+v", ranges)
+	}
+}
+
 type analyticsV2ProviderQuotaService struct {
 	*analyticsV2ServiceFake
 	snapshots []store.ProviderQuotaSnapshot

@@ -118,7 +118,7 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 			if errPrice != nil {
 				return RepriceResult{}, fmt.Errorf("dry-run reprice event %d: %w", index, errPrice)
 			}
-			if errDiff := diff.Observe(event, priced); errDiff != nil {
+			if errDiff := diff.Observe(event, event, priced); errDiff != nil {
 				return RepriceResult{}, errDiff
 			}
 		}
@@ -148,7 +148,7 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 			_ = tx.Rollback()
 			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", index, errPrice)
 		}
-		if errDiff := diff.Observe(event, priced); errDiff != nil {
+		if errDiff := diff.Observe(event, event, priced); errDiff != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, errDiff
 		}

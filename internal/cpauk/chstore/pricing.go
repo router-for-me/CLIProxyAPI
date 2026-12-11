@@ -35,7 +35,8 @@ func (s *Store) loadPricing(ctx context.Context) (PricingSnapshot, map[string]js
 	return snapshot, values, nil
 }
 func (s *Store) publishPricing(ctx context.Context, snapshot PricingSnapshot, values map[string]json.RawMessage) error {
-	book := aggregate.PriceBook{Rules: clonePricingRules(snapshot.Rules), KiroUSDPerCredit: snapshot.KiroUSDPerCredit}
+	book := snapshot.Book()
+	book.Rules = clonePricingRules(book.Rules)
 	snapshot = pricingSnapshot(book, snapshot.Provenance)
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
@@ -59,7 +60,7 @@ func (s *Store) PricingSnapshot(ctx context.Context) (PricingSnapshot, error) {
 }
 func (s *Store) PricingRules(ctx context.Context) (aggregate.PriceBook, PricingProvenance, error) {
 	snapshot, err := s.PricingSnapshot(ctx)
-	return aggregate.PriceBook{Rules: snapshot.Rules, KiroUSDPerCredit: snapshot.KiroUSDPerCredit}, snapshot.Provenance, err
+	return snapshot.Book(), snapshot.Provenance, err
 }
 func (s *Store) PriceBook(ctx context.Context) (aggregate.PriceBook, error) {
 	book, _, err := s.PricingRules(ctx)
@@ -77,6 +78,9 @@ func (s *Store) UpdatePriceBook(ctx context.Context, book aggregate.PriceBook) (
 		return aggregate.PriceBook{}, fmt.Errorf("negative credit rate")
 	}
 	if err := validatePricingRules(manual); err != nil {
+		return aggregate.PriceBook{}, err
+	}
+	if err := aggregate.ValidateModelAliases(book.ModelAliases); err != nil {
 		return aggregate.PriceBook{}, err
 	}
 	encoded, err := json.Marshal(manual)
@@ -102,6 +106,8 @@ func (s *Store) UpdatePriceBook(ctx context.Context, book aggregate.PriceBook) (
 	if book.KiroUSDPerCredit != nil {
 		snapshot.KiroUSDPerCredit = book.KiroUSDPerCredit
 	}
+	// Aliases are replaced as a whole; callers pass the current set to keep it.
+	snapshot.ModelAliases = append([]aggregate.ModelAlias(nil), book.ModelAliases...)
 	snapshot.Provenance = p
 	if err := s.publishPricing(ctx, snapshot, values); err != nil {
 		return aggregate.PriceBook{}, err
@@ -217,6 +223,7 @@ func clonePricingRules(rules []aggregate.PricingRule) []aggregate.PricingRule {
 
 func clonePriceBook(book aggregate.PriceBook) aggregate.PriceBook {
 	book.Rules = clonePricingRules(book.Rules)
+	book.ModelAliases = append([]aggregate.ModelAlias(nil), book.ModelAliases...)
 	if book.KiroUSDPerCredit != nil {
 		rate := *book.KiroUSDPerCredit
 		book.KiroUSDPerCredit = &rate

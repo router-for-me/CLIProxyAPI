@@ -23,10 +23,17 @@ type PricingProvenance struct {
 type PricingSnapshot struct {
 	KiroUSDPerCredit *model.NanoUSD
 	Rules            []aggregate.PricingRule
+	ModelAliases     []aggregate.ModelAlias
 	Overrides        []aggregate.PricingRule
 	Catalog          []aggregate.PricingRule
 	Provenance       PricingProvenance
 }
+
+// Book is the price book this snapshot publishes, including model aliases.
+func (s PricingSnapshot) Book() aggregate.PriceBook {
+	return aggregate.PriceBook{Rules: s.Rules, KiroUSDPerCredit: s.KiroUSDPerCredit, ModelAliases: s.ModelAliases}
+}
+
 type PricingRefreshResult struct {
 	Snapshot  PricingSnapshot
 	State     string

@@ -73,6 +73,11 @@ func TestStoreOperationsRepriceSupportsDryRunAndResume(t *testing.T) {
 	if committed["updated"] != int64(2) || committed["completed"] != true {
 		t.Fatalf("resumed result = %+v", committed)
 	}
+	// The ClickHouse store also merges retained rollups; with no aliases and
+	// no rollups in range there is nothing to merge, but the report is present.
+	if committed["rollups_merged"] != false || committed["rollup_buckets"] != int64(0) || committed["changed_events"] != int64(2) {
+		t.Fatalf("reprocess report = %+v", committed)
+	}
 	if committed["history_complete"] != true || committed["retained_cutoff"] != (*time.Time)(nil) {
 		t.Fatalf("raw-only reprice coverage = %+v", committed)
 	}

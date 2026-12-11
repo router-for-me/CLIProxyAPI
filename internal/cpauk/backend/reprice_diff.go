@@ -10,13 +10,15 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
-// RepriceChange summarizes events whose stored price differs from the current
-// price book, grouped by provider, model, and rule transition. Costs are sums
-// over the group's events; unpriced events contribute zero cost and their
-// tokens to the unpriced totals.
+// RepriceChange summarizes events whose stored model or price differs from the
+// current price book, grouped by provider, model transition, and rule
+// transition. Model is the model after reprocessing; BeforeModel is set only
+// when a model alias changes it. Costs are sums over the group's events;
+// unpriced events contribute zero cost and their tokens to the unpriced totals.
 type RepriceChange struct {
 	Provider             string        `json:"provider"`
 	Model                string        `json:"model"`
+	BeforeModel          string        `json:"before_model,omitempty"`
 	BeforeRuleID         string        `json:"before_rule_id,omitempty"`
 	AfterRuleID          string        `json:"after_rule_id,omitempty"`
 	Events               int64         `json:"events"`
@@ -27,7 +29,7 @@ type RepriceChange struct {
 }
 
 type repriceChangeKey struct {
-	provider, model, beforeRuleID, afterRuleID string
+	provider, model, beforeModel, beforeRuleID, afterRuleID string
 }
 
 // RepriceDiff accumulates RepriceChange groups. Stores observe each event in a
@@ -36,15 +38,17 @@ type RepriceDiff struct {
 	groups map[repriceChangeKey]*RepriceChange
 }
 
-// Observe records event when priced would change its stored cost, rule, or
-// unpriced tokens. Unchanged events are ignored.
-func (d *RepriceDiff) Observe(event model.Event, priced aggregate.PriceResult) error {
-	if event.PriceRuleID == priced.RuleID && event.UnpricedTokens == priced.UnpricedTokens &&
+// Observe records a stored event whose reprocessed form (after, priced) would
+// change its model, cost, rule, or unpriced tokens. Unchanged events are
+// ignored. Stores that do not alias models pass the same event twice.
+func (d *RepriceDiff) Observe(event, after model.Event, priced aggregate.PriceResult) error {
+	if event.Model == after.Model && equalString(event.ModelOriginal, after.ModelOriginal) &&
+		event.PriceRuleID == priced.RuleID && event.UnpricedTokens == priced.UnpricedTokens &&
 		equalNanoUSD(event.KnownCost, priced.KnownCost) {
 		return nil
 	}
 	change := RepriceChange{
-		Provider: event.Provider, Model: event.Model,
+		Provider: event.Provider, Model: after.Model,
 		BeforeRuleID: event.PriceRuleID, AfterRuleID: priced.RuleID, Events: 1,
 		BeforeUnpricedTokens: event.UnpricedTokens, AfterUnpricedTokens: priced.UnpricedTokens,
 	}
@@ -53,6 +57,9 @@ func (d *RepriceDiff) Observe(event model.Event, priced aggregate.PriceResult) e
 	}
 	if priced.KnownCost != nil {
 		change.AfterCost = *priced.KnownCost
+	}
+	if event.Model != after.Model {
+		change.BeforeModel = event.Model
 	}
 	return d.Add(change)
 }
@@ -63,7 +70,7 @@ func (d *RepriceDiff) Add(change RepriceChange) error {
 	if d.groups == nil {
 		d.groups = make(map[repriceChangeKey]*RepriceChange)
 	}
-	key := repriceChangeKey{change.Provider, change.Model, change.BeforeRuleID, change.AfterRuleID}
+	key := repriceChangeKey{change.Provider, change.Model, change.BeforeModel, change.BeforeRuleID, change.AfterRuleID}
 	current, ok := d.groups[key]
 	if !ok {
 		copied := change
@@ -117,10 +124,17 @@ func (d *RepriceDiff) Changes() []RepriceChange {
 		if order := cmp.Compare(right.Events, left.Events); order != 0 {
 			return order
 		}
-		return cmp.Compare(left.Provider+"\x00"+left.Model+"\x00"+left.BeforeRuleID+"\x00"+left.AfterRuleID,
-			right.Provider+"\x00"+right.Model+"\x00"+right.BeforeRuleID+"\x00"+right.AfterRuleID)
+		return cmp.Compare(left.Provider+"\x00"+left.Model+"\x00"+left.BeforeModel+"\x00"+left.BeforeRuleID+"\x00"+left.AfterRuleID,
+			right.Provider+"\x00"+right.Model+"\x00"+right.BeforeModel+"\x00"+right.BeforeRuleID+"\x00"+right.AfterRuleID)
 	})
 	return changes
+}
+
+func equalString(left, right *string) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
 }
 
 func equalNanoUSD(left, right *model.NanoUSD) bool {
@@ -149,4 +163,22 @@ func absNanoUSD(value model.NanoUSD) model.NanoUSD {
 		return -value
 	}
 	return value
+}
+
+// RollupModelChange reports retained rollup rows whose model a model alias
+// merges into Target. Attempts counts the upstream attempts those rows hold.
+type RollupModelChange struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Target   string `json:"target"`
+	Buckets  int64  `json:"buckets"`
+	Attempts int64  `json:"attempts"`
+}
+
+// RollupModelMergeResult describes a retained-history model merge. Merged is
+// false for dry runs and when nothing matched.
+type RollupModelMergeResult struct {
+	Changes []RollupModelChange
+	Buckets int64
+	Merged  bool
 }
