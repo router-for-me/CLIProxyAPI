@@ -205,3 +205,40 @@ func TestRoutingQuotaHealthySourcesRetainKnownReset(t *testing.T) {
 		})
 	}
 }
+
+func TestRoutingQuotaElapsedResetMetadataReleasesOldExhaustion(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, reverse := range []bool{false, true} {
+			for _, resetAge := range []time.Duration{30 * time.Second, 2 * time.Minute} {
+				t.Run(fmt.Sprintf("%s/reverse=%v/reset-age=%v", provider, reverse, resetAge), func(t *testing.T) {
+					now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+					usage := http.Header{"X-Codex-Primary-Used-Percent": {"100"}}
+					metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(now.Add(-resetAge).Unix())}}
+					if provider == "claude" {
+						usage = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}}
+						metadata = http.Header{"Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(now.Add(-resetAge).Unix())}}
+					}
+					old, next := QuotaState{}, QuotaState{}
+					old.ObserveResponseHeadersForProvider(provider, usage, now.Add(-time.Minute))
+					next.ObserveResponseHeadersForProvider(provider, metadata, now)
+					merge := func(dst, src QuotaState) QuotaState {
+						if provider == "codex" {
+							q, _ := mergeCodexPoolObservation(dst, src, "X-Codex-", time.Time{})
+							return q
+						}
+						q, _ := mergeClaudeRoutingObservation(dst, src, time.Time{})
+						return q
+					}
+					old, next = merge(QuotaState{}, old), merge(QuotaState{}, next)
+					if reverse {
+						old, next = next, old
+					}
+					a := &Auth{Provider: provider, Status: StatusActive, Quota: merge(old, next)}
+					if blocked := routingQuotaExhausted(a, now, "model"); blocked != (resetAge > time.Minute) {
+						t.Fatalf("blocked=%v reset-age=%v", blocked, resetAge)
+					}
+				})
+			}
+		}
+	}
+}
