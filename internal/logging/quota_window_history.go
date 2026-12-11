@@ -80,7 +80,7 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 			previous.duration = frame
 		}
 		if hasReset && newer(previous.reset) {
-			if !hasUsage && previous.resetCorrection == nil {
+			if !hasUsage && previous.resetCorrection == nil && !quotaFrameResetAt(previous.reset, prefix).Equal(quotaFrameResetAt(frame, prefix)) {
 				previous.resetCorrection = frame
 			}
 			previous.reset = frame
@@ -91,6 +91,19 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		h.quotaWindows[prefix] = previous
 	}
 	h.recordQuotaStatuses(headers, at)
+}
+
+func quotaFrameResetAt(frame *QuotaWindowObservation, prefix string) time.Time {
+	if frame == nil {
+		return time.Time{}
+	}
+	if seconds, err := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-At"), 10, 64); err == nil && seconds > 0 {
+		return time.Unix(seconds, 0)
+	}
+	if seconds, err := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 31*24*60*60 {
+		return frame.ObservedAt.Add(time.Duration(seconds) * time.Second)
+	}
+	return time.Time{}
 }
 
 // Status frames preserve the refusal receipt even after later full windows

@@ -48,8 +48,14 @@ func TestRoutingQuotaHistoryPreservesPreResetCorrection(t *testing.T) {
 					original := poolTestHeaders("X-Codex-", 100, base.Add(30*time.Second))
 					internallogging.SetResponseHeadersAt(ctx, original, base)
 					m.applyRoutingQuota(a, original, base)
+					time.Sleep(10 * time.Second)
+					unchanged := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(30 * time.Second).Unix())}}
+					internallogging.MergeResponseHeaders(ctx, unchanged)
+					m.applyRoutingQuota(a, unchanged, time.Now())
 					for i := 0; i < 100; i++ {
-						if i < 2 {
+						if i == 0 {
+							time.Sleep(10 * time.Second)
+						} else if i == 1 {
 							time.Sleep(20 * time.Second)
 						} else {
 							time.Sleep(time.Second)
