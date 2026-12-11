@@ -309,16 +309,22 @@ func AntigravityOnboardUserUserAgent(userAgent string) string {
 func AntigravityVersionFromUserAgent(userAgent string) string {
 	base := antigravityBaseUserAgent(userAgent)
 	lower := strings.ToLower(base)
-	if strings.HasPrefix(lower, "antigravity/hub/") {
-		rest := base[len("antigravity/hub/"):]
-		if idx := strings.IndexAny(rest, " 	"); idx >= 0 {
-			rest = rest[:idx]
+	// Both the Hub and the CLI short forms carry the version as the first token
+	// after the client family: "antigravity/hub/<v>" and "antigravity/cli/<v>".
+	// Handle them identically so a CLI UA is not parsed as the legacy value
+	// with its family prefix still attached.
+	for _, family := range []string{"antigravity/hub/", "antigravity/cli/"} {
+		if strings.HasPrefix(lower, family) {
+			rest := base[len(family):]
+			if idx := strings.IndexAny(rest, " 	"); idx >= 0 {
+				rest = rest[:idx]
+			}
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				return antigravityEffectiveVersion()
+			}
+			return rest
 		}
-		rest = strings.TrimSpace(rest)
-		if rest == "" {
-			return antigravityEffectiveVersion()
-		}
-		return rest
 	}
 	const legacyPrefix = "antigravity/"
 	if !strings.HasPrefix(lower, legacyPrefix) {
@@ -536,4 +542,29 @@ func SetAntigravityVersionTriggerForTest(ch <-chan struct{}) func() {
 		antigravityVersionTrigger = old
 		antigravityVersionMu.Unlock()
 	}
+}
+
+const (
+	// AntigravityCLIVersion is the AGY CLI identity this compatibility profile
+	// emulates when oauth.providers.antigravity.client-profile is "cli".
+	AntigravityCLIVersion    = "1.5.28"
+	AntigravityCLIChangelist = "1040625269"
+)
+
+// AntigravityCLIUserAgent returns the User-Agent used by the AGY CLI on
+// generate, stream, token-count and model requests.
+func AntigravityCLIUserAgent() string { return AntigravityCLIUserAgentForPlatform("") }
+
+// AntigravityCLIUserAgentForPlatform is AntigravityCLIUserAgent with an
+// explicit host or Go OS/architecture pair.
+func AntigravityCLIUserAgentForPlatform(platform string) string {
+	platformLabel := "os_type=" + runtime.GOOS + "; arch=" + runtime.GOARCH
+	if platform == "host" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if osName, arch, ok := strings.Cut(platform, "/"); ok {
+		platformLabel = "os_type=" + osName + "; arch=" + arch
+	}
+	return fmt.Sprintf("antigravity/cli/%s (aidev_client; %s; cl=%s; auth_method=consumer)",
+		AntigravityCLIVersion, platformLabel, AntigravityCLIChangelist)
 }
