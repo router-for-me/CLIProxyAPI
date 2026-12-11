@@ -30,7 +30,7 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 			continue
 		}
 		nextAt := routingWindowMetadataAt(next)
-		if !old.ResetAt.IsZero() && !old.ResetAt.After(nextAt) && (next.ResetAt.IsZero() || next.ResetAt.After(old.ResetAt)) && old.ResetAt.After(boundary) {
+		if !old.ResetAt.IsZero() && !old.ResetAt.After(nextAt) && (next.ResetAt.IsZero() || next.ResetAt.After(old.ResetAt)) && (old.ResetAt.After(boundary) || old.ResetAt.Equal(boundary) && routingWindowResetReceipt(old).After(boundaryReceipt)) {
 			boundary, boundaryReceipt = old.ResetAt, routingWindowResetReceipt(old)
 		}
 	}
