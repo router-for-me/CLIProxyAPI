@@ -1142,7 +1142,7 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if usesEarliestReset(selector) {
 		ctx = m.withRoutingQuotaResolver(ctx)
-		auths = routingQuotaAvailabilityAuths(ctx, auths, now, routeModel)
+		auths = routingQuotaAvailabilityAuths(ctx, auths, now, routeModel, clientHeaders...)
 	}
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
@@ -1882,6 +1882,7 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
 }
 
 func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context, providers []string, model string, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int, status int, attempted map[string]struct{}, clientHeaders ...http.Header) (time.Duration, bool) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, clientHeaders...))
 	if m == nil || len(providers) == 0 {
 		return 0, false
 	}
@@ -2669,6 +2670,7 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
 }
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
@@ -3175,6 +3177,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 }
 
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		return m.pickNextViaHome(ctx, model, opts, tried)
@@ -3599,6 +3602,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	excluded map[string]struct{},
 	ignorePinned bool,
 ) poolAvailabilitySnapshot {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if m == nil {
 		return poolAvailabilitySnapshot{}
 	}

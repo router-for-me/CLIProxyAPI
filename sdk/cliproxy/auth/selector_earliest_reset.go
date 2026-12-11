@@ -32,6 +32,7 @@ func usesEarliestReset(selector Selector) bool {
 }
 
 func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	if isAntigravityPromptCacheKeepalive(provider, auths, opts) {
 		return nil, unboundKeepaliveError()
 	}
@@ -324,7 +325,8 @@ func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model stri
 	return next
 }
 
-func routingQuotaAvailabilityAuths(ctx context.Context, auths []*Auth, now time.Time, route string) []*Auth {
+func routingQuotaAvailabilityAuths(ctx context.Context, auths []*Auth, now time.Time, route string, clientHeaders ...http.Header) []*Auth {
+	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, clientHeaders...))
 	out := make([]*Auth, 0, len(auths))
 	for _, a := range auths {
 		model := routingSelectionModel(ctx, a, route)
