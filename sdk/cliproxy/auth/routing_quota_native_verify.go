@@ -8,6 +8,19 @@ import (
 
 func nativeQuotaVerifyKey(auth *Auth, q QuotaState, model string, root bool) (string, string, bool) {
 	switch strings.ToLower(auth.Provider) {
+	case "devin":
+		if !(sameCanonicalModelKey(q.observationModel, model) || root && q.observationModel == "") {
+			return "", "", false
+		}
+		present := false
+		for key := range q.Signals {
+			present = present || strings.HasPrefix(key, "daily_quota_") || strings.HasPrefix(key, "weekly_quota_")
+		}
+		if !present {
+			return "", "", false
+		}
+		// A successful model does not prove that every Devin model shares its pool.
+		return "devin\x00" + canonicalModelLookupKey(model), "", true
 	case "claude":
 		if !(sameCanonicalModelKey(q.observationModel, model) || root && q.observationModel == "") || !hasRoutingWindowObservation("claude", q) {
 			return "", "", false
@@ -58,6 +71,14 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 				delete(q.Signals, field)
 			}
 		}
+	} else if strings.EqualFold(auth.Provider, "devin") {
+		if !q.ObservedAt.After(at) {
+			for field := range q.Signals {
+				if strings.HasPrefix(field, "daily_quota_") || strings.HasPrefix(field, "weekly_quota_") {
+					delete(q.Signals, field)
+				}
+			}
+		}
 	} else {
 		for _, window := range claudeRoutingWindows {
 			component := "Anthropic-Ratelimit-Unified-" + window.name + "-"
@@ -77,7 +98,7 @@ func markNativeQuotaVerified(auth *Auth, model string, started time.Time) bool {
 	changed := false
 	// The first native response may still be in flight. Record the proved
 	// model without guessing an unpublished native pool's shared scope.
-	if strings.EqualFold(auth.Provider, "codex") || strings.EqualFold(auth.Provider, "claude") {
+	if strings.EqualFold(auth.Provider, "codex") || strings.EqualFold(auth.Provider, "claude") || strings.EqualFold(auth.Provider, "devin") {
 		key := "model\x00" + canonicalModelLookupKey(model)
 		if started.After(auth.Quota.routingVerifiedAt[key]) {
 			if auth.Quota.routingVerifiedAt == nil {

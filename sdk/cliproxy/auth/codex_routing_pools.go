@@ -208,6 +208,21 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		}
 		window := component != prefix
 		previousAt := codexQuotaComponentAt(dst, component)
+		// Repeated exhaustion without a replacement reset retains the active
+		// complete window and receipt, regardless of which copy is merged first.
+		preferResetSource := false
+		if window {
+			sourceUsed, sourceErr := strconv.ParseFloat(src.Signals[component+"Used-Percent"], 64)
+			targetUsed, targetErr := strconv.ParseFloat(dst.Signals[component+"Used-Percent"], 64)
+			if sourceErr == nil && targetErr == nil && sourceUsed >= 100 && targetUsed >= 100 {
+				sourceReset := codexWindowReset(&Auth{Quota: src}, component)
+				targetReset := codexWindowReset(&Auth{Quota: dst}, component)
+				if sourceReset.IsZero() && targetReset.After(at) && routingEvidenceWithinWindow(previousAt, targetReset, at) {
+					continue
+				}
+				preferResetSource = targetReset.IsZero() && sourceReset.After(previousAt) && routingEvidenceWithinWindow(at, sourceReset, previousAt)
+			}
+		}
 		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinWindow(at, codexWindowReset(&Auth{Quota: src}, component), previousAt)
 		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinWindow(previousAt, codexWindowReset(&Auth{Quota: dst}, component), at)
 		// An incomplete window is useful when usage is wholly unknown, but it
@@ -216,7 +231,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		if window && !completeSource && completeTarget {
 			continue
 		}
-		if previous, ok := dst.poolObservedAt[component]; ok && at.Before(previous) && !(completeSource && !completeTarget) {
+		if previous, ok := dst.poolObservedAt[component]; ok && at.Before(previous) && !(completeSource && !completeTarget) && !preferResetSource {
 			continue
 		}
 		if dst.Signals == nil {

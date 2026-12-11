@@ -218,6 +218,11 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	claude := strings.EqualFold(auth.Provider, "claude")
 	if model == "" && !claude {
 		if auth.Quota.observationModel == "" {
+			if strings.EqualFold(auth.Provider, "devin") {
+				copyAuth := *auth
+				copyAuth.Quota = nativeRoutingQuotaAfterVerify(auth, auth.Quota, model, true)
+				return &copyAuth
+			}
 			return auth
 		}
 		return nil
@@ -230,6 +235,7 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 	}
 	var selected *Auth
 	consider := func(quota QuotaState, root bool) {
+		quota = nativeRoutingQuotaAfterVerify(auth, quota, model, root)
 		applicable := sameCanonicalModelKey(quota.observationModel, model) || root && quota.observationModel == ""
 		if applicable && (selected == nil || quota.ObservedAt.After(selected.Quota.ObservedAt)) {
 			candidate := *auth

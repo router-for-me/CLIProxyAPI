@@ -50,9 +50,16 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			continue
 		}
 		previous, exists, previousEvidence := claudeRoutingWindow(dst, window.name, window.seconds)
+		preferResetSource := false
+		if exists && incoming.RemainingFraction != nil && previous.RemainingFraction != nil && *incoming.RemainingFraction == 0 && *previous.RemainingFraction == 0 {
+			if incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt) {
+				continue
+			}
+			preferResetSource = previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
+		}
 		freshEvidence := evidence && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
 		freshPrevious := previousEvidence && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt)
-		if exists && (!freshEvidence && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshEvidence && !freshPrevious)) {
+		if exists && !preferResetSource && (!freshEvidence && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshEvidence && !freshPrevious)) {
 			continue
 		}
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
