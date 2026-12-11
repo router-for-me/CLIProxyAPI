@@ -27,6 +27,8 @@ interface Props {
 
 const M = { left: 62, right: 14, top: 34, bottom: 34 };
 const PLOT_H = 224;
+/** Room one "Tue 9" day label needs. */
+const DAY_LABEL_W = 48;
 
 function clip(points: Point[], from: number, to: number): Point[] {
   if (points.length === 0) return [];
@@ -66,6 +68,8 @@ export function PoolChart({ series, from, to, now, yMax, formatY, jumps = [], em
   const firstMidnight = new Date(from);
   firstMidnight.setHours(0, 0, 0, 0);
   for (let t = firstMidnight.getTime(); t < to; t += DAY_MS) days.push(t);
+  // Label every Nth day so labels never overlap on narrow plots.
+  const labelEvery = Math.max(1, Math.ceil(DAY_LABEL_W / ((plotW * DAY_MS) / (to - from))));
 
   const nowVisible = now >= from && now <= to;
   const primary = series[0];
@@ -117,10 +121,10 @@ export function PoolChart({ series, from, to, now, yMax, formatY, jumps = [], em
             </text>
           </g>
         ))}
-        {days.map((t) => (
+        {days.map((t, i) => (
           <g key={t}>
             {t > from && <line x1={x(t)} x2={x(t)} y1={M.top} y2={M.top + PLOT_H} className={s.gridV} />}
-            {t + DAY_MS / 2 > from && t + DAY_MS / 2 < to && (
+            {i % labelEvery === 0 && t + DAY_MS / 2 > from && t + DAY_MS / 2 < to && (
               <text x={x(t + DAY_MS / 2)} y={M.top + PLOT_H + 22} textAnchor="middle" className={s.axis}>
                 {fmtDayTick(t + DAY_MS / 2)}
               </text>

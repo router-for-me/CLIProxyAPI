@@ -425,3 +425,9 @@
     display: none;
   }
 }
+@media (max-width: 720px) {
+  /* The System page shows the server; on a phone the line only crowds the title. */
+  .meta {
+    display: none;
+  }
+}
