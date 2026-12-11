@@ -170,28 +170,32 @@ func codexRoutingUsedPercent(q QuotaState, component string) (float64, bool) {
 	return used, err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0
 }
 
-// Known usage is authoritative even when duration is omitted. Retain recent
-// metadata for the same window, converting relative resets before re-anchoring.
+// Duration and reset metadata keep their own receipts across partial responses.
+// Enrichment never advances usage freshness or re-anchors a relative reset.
 func codexWindowUsageMetadata(newer, older QuotaState, component string) (QuotaState, bool) {
 	used, known := codexRoutingUsedPercent(newer, component)
 	at, previousAt := routingQuotaWindowAt(newer, component), routingQuotaWindowAt(older, component)
-	if !known || at.Before(previousAt) {
+	if at.IsZero() || previousAt.IsZero() {
 		return newer, false
 	}
 	minutes, err := strconv.ParseInt(older.Signals[component+"Window-Minutes"], 10, 64)
-	copyMinutes := routingEvidenceWithinAge(previousAt, at) && strings.TrimSpace(newer.Signals[component+"Window-Minutes"]) == "" && err == nil && minutes > 0 && minutes <= 365*24*60
+	ownMinutes, ownErr := strconv.ParseInt(newer.Signals[component+"Window-Minutes"], 10, 64)
+	durationAt := routingQuotaMetadataReceipt(older, component, "Duration")
+	copyMinutes := err == nil && minutes > 0 && minutes <= 365*24*60 && routingEvidenceWithinAge(durationAt, at) && routingEvidenceWithinAge(at, durationAt) &&
+		(ownErr != nil || ownMinutes <= 0 || ownMinutes > 365*24*60 || durationAt.After(routingQuotaMetadataReceipt(newer, component, "Duration")))
 	reset := codexWindowReset(&Auth{Quota: older}, component)
-	copyReset := used < 100 && codexWindowReset(&Auth{Quota: newer}, component).IsZero() && !reset.IsZero() && routingEvidenceWithinWindow(routingQuotaResetReceipt(older, component), reset, at)
+	copyReset := known && used < 100 && !at.Before(previousAt) && codexWindowReset(&Auth{Quota: newer}, component).IsZero() && !reset.IsZero() && routingEvidenceWithinWindow(routingQuotaMetadataReceipt(older, component, "Reset"), reset, at)
 	if !copyMinutes && !copyReset {
 		return newer, false
 	}
 	newer = newer.Clone()
 	if copyMinutes {
 		newer.Signals[component+"Window-Minutes"] = strconv.FormatInt(minutes, 10)
+		newer.recordRoutingMetadataReceipt(component, "Duration", durationAt)
 	}
 	if copyReset {
 		newer.Signals[component+"Reset-At"] = strconv.FormatInt(reset.Unix(), 10)
-		newer.recordRoutingResetReceipt(component, routingQuotaResetReceipt(older, component))
+		newer.recordRoutingMetadataReceipt(component, "Reset", routingQuotaMetadataReceipt(older, component, "Reset"))
 	}
 	return newer, true
 }
@@ -222,7 +226,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			changed = changed || enriched
 			exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
 			_, exists := dst.poolObservedAt[component]
-			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), routingQuotaResetReceipt(src, component), routingQuotaResetReceipt(dst, component), exists)
+			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), routingQuotaMetadataReceipt(src, component, "Reset"), routingQuotaMetadataReceipt(dst, component, "Reset"), exists)
 			if !choice.resetAt.IsZero() {
 				target := &dst
 				if choice.replace {
@@ -230,7 +234,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 					target = &src
 				}
 				target.Signals[component+"Reset-At"] = strconv.FormatInt(choice.resetAt.Unix(), 10)
-				target.recordRoutingResetReceipt(component, choice.resetObservedAt)
+				target.recordRoutingMetadataReceipt(component, "Reset", choice.resetObservedAt)
 				changed = true
 			}
 			if !choice.replace {
@@ -423,7 +427,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 }
 
 func codexWindowEvidence(q QuotaState, component string) RoutingQuotaWindow {
-	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaResetReceipt(q, component)}
+	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset")}
 	if used, known := codexRoutingUsedPercent(q, component); known {
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 100)/100)
 	}

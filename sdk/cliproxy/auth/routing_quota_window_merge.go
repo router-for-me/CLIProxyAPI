@@ -114,7 +114,9 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 	}
 	at := routingQuotaComponentAt(src, component)
 	q.poolObservedAt[component] = at
-	q.poolObservedAt[component+"Reset-Receipt"] = routingQuotaResetReceipt(src, component)
+	for _, name := range []string{"Reset", "Duration"} {
+		q.poolObservedAt[component+name+"-Receipt"] = routingQuotaMetadataReceipt(src, component, name)
+	}
 	delete(q.poolObservedAt, component+"Exhaustion-Receipt")
 	if exhaustionAt.After(at) {
 		q.poolObservedAt[component+"Exhaustion-Receipt"] = exhaustionAt
@@ -134,10 +136,10 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 	q.observationModel, q.observationRouteModel = src.observationModel, src.observationRouteModel
 }
 
-// Reset metadata can arrive without usage. Its own receipt controls metadata
+// Window metadata can arrive without usage. Its own receipt controls metadata
 // freshness, while the component receipt continues to control usage freshness.
-func routingQuotaResetReceipt(q QuotaState, component string) time.Time {
-	if at, ok := q.poolObservedAt[component+"Reset-Receipt"]; ok {
+func routingQuotaMetadataReceipt(q QuotaState, component, name string) time.Time {
+	if at, ok := q.poolObservedAt[component+name+"-Receipt"]; ok {
 		return at
 	}
 	return routingQuotaComponentAt(q, component)
@@ -150,9 +152,9 @@ func routingWindowResetReceipt(w RoutingQuotaWindow) time.Time {
 	return w.observedAt
 }
 
-func (q *QuotaState) recordRoutingResetReceipt(component string, at time.Time) {
+func (q *QuotaState) recordRoutingMetadataReceipt(component, name string, at time.Time) {
 	if q.poolObservedAt == nil {
 		q.poolObservedAt = make(map[string]time.Time)
 	}
-	q.poolObservedAt[component+"Reset-Receipt"] = at
+	q.poolObservedAt[component+name+"-Receipt"] = at
 }
