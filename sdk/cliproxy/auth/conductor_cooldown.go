@@ -2243,9 +2243,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		oldQuotaOwner := routingQuotaFromOldOwner(ctx, result, auth)
+		if oldQuotaOwner || isStaleExecutionResult(result, auth) {
 			staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < auth.RegistrationEpoch
-			if !staleEpoch && rejectsToken && result.AccessToken != "" {
+			if !staleEpoch && !oldQuotaOwner && rejectsToken && result.AccessToken != "" {
 				if recordRejectedTokenOnAuth(auth, result.AccessToken) {
 					auth.Generation++
 					auth.UpdatedAt = now
@@ -2317,6 +2318,42 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		retainCredentialQuota := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
 			auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
 			auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
+
+		var observeQuota func(*QuotaState)
+		if !result.SkipQuotaObservation {
+			codex := strings.EqualFold(result.Provider, "codex")
+			scope, route := "", ""
+			cfg := m.runtimeConfigSnapshot()
+			if cfg != nil && (codex && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
+				scope = canonicalModelKey(m.routingQuotaModelForResult(ctx, auth, modelKey, result))
+				route = canonicalModelKey(result.RouteModel)
+			}
+			if codex {
+				for _, frame := range internallogging.GetQuotaWindowObservations(ctx) {
+					receipts := make(map[string]time.Time, len(frame.Headers))
+					for key := range frame.Headers {
+						receipts[key] = frame.ObservedAt
+					}
+					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
+					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
+				}
+				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
+			} else if strings.EqualFold(result.Provider, "claude") {
+				auth.Quota.retainRoutingScope(result.Provider, responseHeaders, quotaObservedAt, scope, route)
+			}
+			observeQuota = func(quota *QuotaState) {
+				if quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
+					quota.observationModel, quota.observationRouteModel = scope, route
+					if codex {
+						quota.recordCodexPoolReceipts(headerReceipt)
+						if result.Success {
+							quota.recordCodexSuccessfulWindows()
+						}
+					}
+				}
+			}
+			observeQuota(&auth.Quota)
+		}
 
 		routingQuotaVerification := result.OperatorVerify && !m.HomeEnabled()
 		var verificationQuotaContext context.Context
@@ -3066,44 +3103,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.Generation++
 		auth.UpdatedAt = now
 
-		if !result.SkipQuotaObservation {
-			codex := strings.EqualFold(result.Provider, "codex")
-			scope, route := "", ""
-			cfg := m.runtimeConfigSnapshot()
-			if cfg != nil && (codex && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
-				scope = canonicalModelKey(m.routingQuotaModelForResult(ctx, auth, modelKey, result))
-				route = canonicalModelKey(result.RouteModel)
-			}
-			if codex {
-				for _, frame := range internallogging.GetQuotaWindowObservations(ctx) {
-					receipts := make(map[string]time.Time, len(frame.Headers))
-					for key := range frame.Headers {
-						receipts[key] = frame.ObservedAt
-					}
-					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
-					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
-
-				}
-				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
-			} else if strings.EqualFold(result.Provider, "claude") {
-				auth.Quota.retainRoutingScope(result.Provider, responseHeaders, quotaObservedAt, scope, route)
-			}
-			observe := func(quota *QuotaState) {
-				if quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
-					quota.observationModel, quota.observationRouteModel = scope, route
-					if codex {
-						quota.recordCodexPoolReceipts(headerReceipt)
-						if result.Success {
-							quota.recordCodexSuccessfulWindows()
-						}
-					}
-				}
-			}
-			observe(&auth.Quota)
-			if modelState != nil {
-				observe(&modelState.Quota)
-			}
+		if observeQuota != nil && modelState != nil {
+			observeQuota(&modelState.Quota)
 		}
+
 		if appliedVerification && routingQuotaVerification {
 			supersededRoutingQuota = supersedeVerifiedRoutingQuota(verificationQuotaContext, auth, verifiedQuotaModel, verificationStarted, now)
 		}

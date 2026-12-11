@@ -623,6 +623,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else {
 		auth.CredentialVersion = existingVersion
 	}
+	auth.quotaOwnerVersion = existing.quotaOwnerVersion
+	if quotaOwnerChanged {
+		auth.quotaOwnerVersion = auth.CredentialVersion
+	}
 	cooldownStateChanged := false
 	now := time.Now()
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
