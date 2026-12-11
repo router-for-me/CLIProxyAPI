@@ -1870,14 +1870,46 @@ func resolveHost(base string) string {
 }
 
 func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
+		return misc.AntigravityRequestUserAgent(configured)
 	}
-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	platform := ""
+	if cfg != nil {
+		platform = cfg.Antigravity.UserAgentPlatform
+	}
+	if isAntigravityCLIClientProfile(cfg) {
+		return misc.AntigravityCLIUserAgentForPlatform(platform)
+	}
+	if cfg != nil && platform != "" {
+		return misc.AntigravityUserAgentForPlatform(platform)
+	}
+	return misc.AntigravityRequestUserAgent("")
+}
+
+func isAntigravityCLIClientProfile(cfg *config.Config) bool {
+	return cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), "cli")
 }
 
 func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
+	if configured := strings.TrimSpace(antigravityConfiguredUserAgent(auth)); configured != "" {
+		return misc.AntigravityLoadCodeAssistUserAgent(configured)
+	}
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	platform := ""
+	if cfg != nil {
+		platform = cfg.Antigravity.UserAgentPlatform
+	}
+	if isAntigravityCLIClientProfile(cfg) {
+		return misc.AntigravityCLIUserAgentForPlatform(platform)
+	}
+	return misc.AntigravityLoadCodeAssistUserAgent(misc.AntigravityUserAgentForPlatform(platform))
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {

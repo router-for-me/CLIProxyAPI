@@ -2553,10 +2553,13 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	}
 
 	userAgent := resolveLoadCodeAssistUserAgent(auth, e.cfg)
-	loadReqDoc := ojson.NewDocString("{}")
-	_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
-	_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)
-	loadReqBody := loadReqDoc.Bytes()
+	loadReqBody := []byte(`{"metadata": {"ideType": "ANTIGRAVITY"}}`)
+	if !isAntigravityCLIClientProfile(e.cfg) {
+		loadReqDoc := ojson.NewDocString("{}")
+		_ = loadReqDoc.Set("metadata.ideType", "ANTIGRAVITY")
+		_ = loadReqDoc.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)
+		loadReqBody = loadReqDoc.Bytes()
+	}
 	baseURL := antigravityLoadCodeAssistBaseURL(auth)
 	endpointURL := strings.TrimSuffix(baseURL, "/") + "/v1internal:loadCodeAssist"
 	httpReq, errReq := http.NewRequestWithContext(loadCtx, http.MethodPost, endpointURL, bytes.NewReader(loadReqBody))

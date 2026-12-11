@@ -323,7 +323,10 @@ type AntigravityConfig struct {
 	GzipRequestMinBytes         *int   `yaml:"gzip-request-min-bytes,omitempty" json:"gzip-request-min-bytes,omitempty"`
 	PreserveStreamUsageMetadata bool   `yaml:"preserve-stream-usage-metadata,omitempty" json:"preserve-stream-usage-metadata,omitempty"`
 	UserAgentPlatform           string `yaml:"user-agent-platform,omitempty" json:"user-agent-platform,omitempty"`
-	StrictHubEnvelope           bool   `yaml:"strict-hub-envelope,omitempty" json:"strict-hub-envelope,omitempty"`
+	// ClientProfile selects the upstream Antigravity client family:
+	// "hub" (default, Antigravity app) or "cli" (Antigravity CLI / agy).
+	ClientProfile     string `yaml:"client-profile,omitempty" json:"client-profile,omitempty"`
+	StrictHubEnvelope bool   `yaml:"strict-hub-envelope,omitempty" json:"strict-hub-envelope,omitempty"`
 
 	// SensitiveWords is a list of words to obfuscate with invisible combining grapheme joiners in system instructions.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`

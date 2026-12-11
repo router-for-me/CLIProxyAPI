@@ -1377,6 +1377,7 @@ oauth:
       # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
       # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames
       # user-agent-platform: darwin/arm64       # host or an explicit Go OS/architecture pair
+      # client-profile: hub                    # hub (default) or cli (Antigravity CLI / agy identity)
       # strict-hub-envelope: false              # generate session-scoped Hub request IDs
       # Set connection-pool.reuse-within-turn to true to reuse one connection across legs without cross-turn pooling.
       # Set connection-pool.share-with-probes to true to share an enabled credential pool with discovery.

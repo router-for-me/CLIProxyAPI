@@ -535,3 +535,28 @@ func SetAntigravityVersionTriggerForTest(ch <-chan struct{}) func() {
 		antigravityVersionMu.Unlock()
 	}
 }
+
+const (
+	// AntigravityCLIVersion is the AGY CLI identity this compatibility profile
+	// emulates when oauth.providers.antigravity.client-profile is "cli".
+	AntigravityCLIVersion    = "1.5.28"
+	AntigravityCLIChangelist = "1040625269"
+)
+
+// AntigravityCLIUserAgent returns the User-Agent used by the AGY CLI on
+// generate, stream, token-count and model requests.
+func AntigravityCLIUserAgent() string { return AntigravityCLIUserAgentForPlatform("") }
+
+// AntigravityCLIUserAgentForPlatform is AntigravityCLIUserAgent with an
+// explicit host or Go OS/architecture pair.
+func AntigravityCLIUserAgentForPlatform(platform string) string {
+	platformLabel := "os_type=" + runtime.GOOS + "; arch=" + runtime.GOARCH
+	if platform == "host" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if osName, arch, ok := strings.Cut(platform, "/"); ok {
+		platformLabel = "os_type=" + osName + "; arch=" + arch
+	}
+	return fmt.Sprintf("antigravity/cli/%s (aidev_client; %s; cl=%s; auth_method=consumer)",
+		AntigravityCLIVersion, platformLabel, AntigravityCLIChangelist)
+}

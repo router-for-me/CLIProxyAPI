@@ -867,8 +867,18 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth, cfgs ...*config.Confi
 	if configured != "" {
 		return misc.AntigravityRequestUserAgent(configured)
 	}
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	if cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), "cli") {
+		if cfg.Antigravity.UserAgentPlatform != "" {
+			return misc.AntigravityCLIUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
+		}
+		return misc.AntigravityCLIUserAgent()
+	}
+	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
+		return misc.AntigravityUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
 	}
 	return antigravityModelUserAgent()
 }
