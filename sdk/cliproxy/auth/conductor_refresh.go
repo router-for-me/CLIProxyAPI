@@ -172,56 +172,19 @@ func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
 }
 
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) || m.antigravityRefreshPolicy(a).mode == "lazy" {
+	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
-	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
-		return false
+	check := m.antigravityRefreshPolicy(a).CredentialCheck(a, now, refreshCheckInterval, true, standaloneRefreshCapabilities(a))
+	if check.EvaluateRuntime {
+		return a.Runtime.(RefreshEvaluator).ShouldRefresh(now, a)
 	}
-	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
-		return false
-	}
-	if authHasUnchangedRejectedRefreshToken(a) {
-		if a.HasValidAccessToken(now) {
-			return false
-		}
-		return !a.Disabled && a.Status != StatusDisabled
-	}
-	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		return evaluator.ShouldRefresh(now, a)
-	}
-	if next, due := DevinQuotaRevalidateAt(a, now); due {
-		return !next.After(now)
-	}
+	return !check.Next.IsZero() && !check.Next.After(now)
+}
 
-	if _, hasSIWC, needSIWC := CodexSIWCNeedsRefresh(a, now); hasSIWC {
-		if needSIWC {
-			return true
-		}
-		if _, hasOuter, needOuter := CodexOuterNeedsRefresh(a, now); hasOuter {
-			return needOuter
-		}
-		return false
-	}
-
-	lastRefresh := a.LastRefreshedAt
-	if lastRefresh.IsZero() {
-		if ts, ok := authLastRefreshTimestamp(a); ok {
-			lastRefresh = ts
-		}
-	}
-
-	expiry, _ := a.ExpirationTime()
-	if preferred := authPreferredInterval(a); preferred > 0 {
-		return TokenRefreshDue(now, lastRefresh, expiry, preferred, nil)
-	}
-
-	provider := strings.ToLower(a.Provider)
-	lead := ProviderRefreshLead(provider, a.Runtime)
-	if d, errParse := time.ParseDuration(m.antigravityRefreshPolicy(a).lead); errParse == nil && d > 0 {
-		lead = &d
-	}
-	return TokenRefreshDue(now, lastRefresh, expiry, 0, lead)
+// Workers check the mode again after queueing and after obtaining a refresh lease.
+func (m *Manager) skipLazyBackgroundRefresh(a *Auth) bool {
+	return a != nil && !m.antigravityRefreshPolicy(a).Background(a.Provider) && !refreshRetryBlocked(a)
 }
 
 func authPreferredInterval(a *Auth) time.Duration {
@@ -377,7 +340,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -465,7 +428,7 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
 		return nil, false
 	}
-	if m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
+	if m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
 		return nil, false
 	}
 	job.running = true
@@ -2083,7 +2046,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			return nil, errors.New("credential refresh deferred")
 		}
 	}
-	if isBackgroundRefreshContext(ctx) && !forceRefresh && m.antigravityRefreshPolicy(auth).mode == "lazy" {
+	if isBackgroundRefreshContext(ctx) && !forceRefresh && m.skipLazyBackgroundRefresh(auth) {
 		return nil, errors.New("antigravity background refresh disabled in lazy mode")
 	}
 	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {

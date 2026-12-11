@@ -2531,7 +2531,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	}
 	expiry, expiryKnown := auth.ExpirationTime()
 	needsTokenRefresh := token == ""
-	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(e.cfg))) {
+	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(cliproxyauth.RefreshPolicyForConfig(e.cfg).AntigravityRequestWindow())) {
 		needsTokenRefresh = true
 	}
 	if needsTokenRefresh {
