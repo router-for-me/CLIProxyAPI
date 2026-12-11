@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/regexp"
+	log "github.com/sirupsen/logrus"
 )
 
 // CooldownStateRecord is a persisted runtime cooldown snapshot for one auth/model pair.
@@ -177,7 +178,11 @@ func (s *FileCooldownStateStore) Load(ctx context.Context) ([]CooldownStateRecor
 		}
 		fileRecords, errRead := readCooldownStateFile(ctx, path)
 		if errRead != nil {
-			return errRead
+			if errCtx := ctx.Err(); errCtx != nil {
+				return errCtx
+			}
+			log.Warnf("skipping unreadable cooldown state file: %v", errRead)
+			return nil
 		}
 		records = append(records, fileRecords...)
 		return nil
