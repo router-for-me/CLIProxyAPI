@@ -129,7 +129,7 @@ func recognizedHomeConcurrencySuffix(value string) bool {
 		return true
 	}
 	switch strings.ToLower(value) {
-	case "none", "auto", "minimal", "low", "medium", "high", "xhigh", "max":
+	case "none", "auto", "minimal", "low", "medium", "high", "xhigh", "max", "persistent":
 		return true
 	}
 	if value == "" || len(value) > 10 {

@@ -531,14 +531,16 @@ func TestRetryAfterFromWrappedHomeBusyError(t *testing.T) {
 
 func TestCanonicalHomeConcurrencyModelKeyMatchesHomeLimiter(t *testing.T) {
 	cases := map[string]string{
-		" gpt(high) ":       "gpt",
-		"gpt(8192)":         "gpt",
-		"gpt(-1)":           "gpt",
-		" GPT(AUTO) ":       "gpt",
-		"model(custom)":     "model(custom)",
-		"model(+1)":         "model(+1)",
-		"model(2147483648)": "model(2147483648)",
-		"(high)":            "(high)",
+		" gpt(high) ":                 "gpt",
+		"gpt-6.2-astra(persistent)":   "gpt-6.2-astra",
+		" GPT-6.3-ASTRA(PERSISTENT) ": "gpt-6.3-astra",
+		"gpt(8192)":                   "gpt",
+		"gpt(-1)":                     "gpt",
+		" GPT(AUTO) ":                 "gpt",
+		"model(custom)":               "model(custom)",
+		"model(+1)":                   "model(+1)",
+		"model(2147483648)":           "model(2147483648)",
+		"(high)":                      "(high)",
 	}
 	for input, want := range cases {
 		if got := canonicalHomeConcurrencyModelKey(input); got != want {
@@ -551,11 +553,33 @@ func TestCanonicalHomeConcurrencyModelKeyMatchesHomeLimiter(t *testing.T) {
 }
 
 func TestAccountedHomeConcurrencyTupleRequiresCanonicalLimiterModel(t *testing.T) {
-	for _, model := range []string{"GPT", "gpt(high)", "model(custom) "} {
+	for _, model := range []string{"GPT", "gpt(high)", "gpt-6.2-astra(persistent)", "model(custom) "} {
 		errValidate := validateAccountedHomeConcurrencyTuple(homeConcurrencyTuple{Accounted: true, CredentialID: "cred-1", Model: model})
 		if !errors.Is(errValidate, ErrMalformedHomeConcurrencyTuple) {
 			t.Fatalf("model=%q validation error = %v, want malformed tuple", model, errValidate)
 		}
+	}
+}
+
+func TestPickHomeDispatchSelectionAcceptsPersistentSuffix(t *testing.T) {
+	dispatcher := &fixtureHomeDispatcher{
+		payload: []byte(`{"concurrency":{"accounted":true,"credential_id":"cred-1","model":"gpt-6.2-astra"},"auth_index":"cred-1","auth":{"id":"cred-1","provider":"codex"}}`),
+	}
+	manager := newHomeSelectionTestManager(t, dispatcher)
+	manager.executors["codex"] = schedulerTestExecutor{provider: "codex"}
+
+	selection, errPick := manager.pickHomeDispatchSelection(context.Background(), "gpt-6.2-astra(persistent)", cliproxyexecutor.Options{})
+	if errPick != nil || selection == nil {
+		t.Fatalf("pickHomeDispatchSelection(persistent) = (%#v, %v), want valid selection", selection, errPick)
+	}
+	defer selection.End("test")
+	if dispatcher.closedForAmbiguity {
+		t.Fatal("persistent suffix dispatch unexpectedly fenced Home")
+	}
+
+	base, suffix := splitRecognizedHomeReasoningSuffix("gpt-6.2-astra(persistent)")
+	if base != "gpt-6.2-astra" || suffix != "(persistent)" {
+		t.Fatalf("splitRecognizedHomeReasoningSuffix() = (%q, %q), want (%q, %q)", base, suffix, "gpt-6.2-astra", "(persistent)")
 	}
 }
 

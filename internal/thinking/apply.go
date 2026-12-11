@@ -583,6 +583,8 @@ func mapConfiguredHighIntent(level ThinkingLevel, modelInfo *registry.ModelInfo)
 		candidates = []ThinkingLevel{LevelXHigh, LevelMax, LevelHigh}
 	case LevelMax:
 		candidates = []ThinkingLevel{LevelMax, LevelXHigh, LevelHigh}
+	case LevelPersistent:
+		candidates = []ThinkingLevel{LevelPersistent, LevelMax, LevelXHigh, LevelHigh}
 	default:
 		return level
 	}

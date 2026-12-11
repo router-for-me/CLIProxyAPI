@@ -48,6 +48,17 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 }
 
 func resolveCodexEffort(config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) (string, bool) {
+	effort, ok := resolveRawCodexEffort(config, modelInfo)
+	if !ok {
+		return "", false
+	}
+	if clamped, changed := thinking.NormalizeCodexUpstreamEffort(effort); changed {
+		return clamped, true
+	}
+	return effort, true
+}
+
+func resolveRawCodexEffort(config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) (string, bool) {
 	if thinking.IsUserDefinedModel(modelInfo) {
 		switch config.Mode {
 		case thinking.ModeLevel:

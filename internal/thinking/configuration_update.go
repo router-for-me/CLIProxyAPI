@@ -79,7 +79,7 @@ func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo 
 	modified := false
 	for _, path := range paths {
 		effort := doc.Get(path)
-		if effort.Type != ojson.String || strings.TrimSpace(effort.String()) == "" || HasLevel(modelInfo.Thinking.Levels, effort.String()) {
+		if effort.Type != ojson.String || strings.TrimSpace(effort.String()) == "" || (HasLevel(modelInfo.Thinking.Levels, effort.String()) && !(isResponsesFormat(toFormat) && isCodexClientOnlyEffort(effort.String()))) {
 			continue
 		}
 		config := ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(strings.ToLower(strings.TrimSpace(effort.String())))}

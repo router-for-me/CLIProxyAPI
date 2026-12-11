@@ -38,6 +38,7 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
+	normalizeCodexUpstreamReasoningEffortDoc(doc)
 
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	_ = doc.Delete("previous_response_id")

@@ -104,6 +104,34 @@ func normalizeCodexOutputBudgetDoc(doc *ojson.Doc) {
 	_ = doc.Set("max_output_tokens", codexMinOutputTokens)
 }
 
+// normalizeCodexUpstreamReasoningEffortDoc clamps client-only catalog reasoning
+// modes ("persistent", "ultra") to "max", the highest reasoning.effort accepted
+// by OpenAI's Codex upstream Responses endpoint. It runs before user payload
+// rules so configured overrides and filters remain final.
+func normalizeCodexUpstreamReasoningEffortDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	clampEffortPath := func(path string) {
+		res := doc.Get(path)
+		if res.Type != ojson.String {
+			return
+		}
+		if clamped, changed := thinking.NormalizeCodexUpstreamEffort(res.String()); changed {
+			_ = doc.Set(path, clamped)
+		}
+	}
+	clampEffortPath("reasoning.effort")
+	if input := doc.Get("input"); input.IsArray() {
+		input.ForEach(func(index, item ojson.Result) bool {
+			if item.Get("type").String() == "configuration_update" {
+				clampEffortPath("input." + strconv.FormatInt(index.Int(), 10) + ".reasoning.effort")
+			}
+			return true
+		})
+	}
+}
+
 // PrepareRequest injects Codex credentials into the outgoing HTTP request.
 func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {

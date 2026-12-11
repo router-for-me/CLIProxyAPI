@@ -9,14 +9,15 @@ import (
 // levelToBudgetMap defines the standard Level → Budget mapping.
 // All keys are lowercase; lookups should use strings.ToLower.
 var levelToBudgetMap = map[string]int{
-	"none":    0,
-	"auto":    -1,
-	"minimal": 512,
-	"low":     1024,
-	"medium":  8192,
-	"high":    24576,
-	"xhigh":   32768,
-	"max":     128000,
+	"none":       0,
+	"auto":       -1,
+	"minimal":    512,
+	"low":        1024,
+	"medium":     8192,
+	"high":       24576,
+	"xhigh":      32768,
+	"max":        128000,
+	"persistent": 128000,
 }
 
 // ConvertLevelToBudget converts a thinking level to a budget value.
@@ -31,8 +32,9 @@ var levelToBudgetMap = map[string]int{
 //   - low     → 1024
 //   - medium  → 8192
 //   - high    → 24576
-//   - xhigh   → 32768
-//   - max     → 128000
+//   - xhigh      → 32768
+//   - max        → 128000
+//   - persistent → 128000
 //
 // Returns:
 //   - budget: The converted budget value
@@ -124,7 +126,7 @@ func MapToClaudeEffort(level string, supportsMax bool) (string, bool) {
 		return "low", true
 	case "low", "medium", "high":
 		return level, true
-	case "xhigh", "max":
+	case "xhigh", "max", "persistent", "ultra":
 		if supportsMax {
 			return "max", true
 		}

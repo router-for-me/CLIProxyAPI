@@ -89,6 +89,9 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 		if !userDefined || normalizedLevel == LevelNone || normalizedLevel == LevelAuto {
 			config.Level = normalizedLevel
 		}
+		if (isResponsesFormat(toFormat) || allowClampUnsupported) && isCodexClientOnlyEffort(string(normalizedLevel)) {
+			config.Level = LevelMax
+		}
 	}
 
 	switch capability {
@@ -263,7 +266,24 @@ func convertAutoToMidRange(config ThinkingConfig, support *registry.ThinkingSupp
 }
 
 // standardLevelOrder defines the canonical ordering of thinking levels from lowest to highest.
-var standardLevelOrder = []ThinkingLevel{LevelMinimal, LevelLow, LevelMedium, LevelHigh, LevelXHigh, LevelMax}
+var standardLevelOrder = []ThinkingLevel{LevelMinimal, LevelLow, LevelMedium, LevelHigh, LevelXHigh, LevelMax, LevelPersistent}
+
+// NormalizeCodexUpstreamEffort clamps client-only Codex catalog reasoning modes
+// ("persistent", "ultra") to "max", the highest reasoning.effort accepted by
+// OpenAI's Codex upstream Responses endpoint.
+func NormalizeCodexUpstreamEffort(level string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "persistent", "ultra":
+		return string(LevelMax), true
+	default:
+		return level, false
+	}
+}
+
+func isCodexClientOnlyEffort(level string) bool {
+	_, clamped := NormalizeCodexUpstreamEffort(level)
+	return clamped
+}
 
 // lowestSupportedLevel returns the lowest canonical effort level in supported,
 // ignoring mode markers such as "none" and "auto".
