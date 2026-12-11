@@ -1730,7 +1730,7 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
+	projectID, paidTierID, errFetch := antigravity.NewAntigravityPlatformAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch

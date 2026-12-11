@@ -50,7 +50,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		callbackPort = opts.CallbackPort
 	}
 
-	authSvc := antigravity.NewAntigravityAuth(cfg, nil)
+	authSvc := antigravity.NewAntigravityPlatformAuth(cfg, nil)
 
 	state, err := misc.GenerateRandomState()
 	if err != nil {
@@ -233,7 +233,7 @@ func FetchAntigravityProjectID(ctx context.Context, accessToken string, httpClie
 // FetchAntigravityProjectIDWithTier exposes project and paidTier discovery for external callers.
 func FetchAntigravityProjectIDWithTier(ctx context.Context, accessToken string, httpClient *http.Client) (string, string, error) {
 	cfg := &config.Config{}
-	authSvc := antigravity.NewAntigravityAuth(cfg, httpClient)
+	authSvc := antigravity.NewAntigravityPlatformAuth(cfg, httpClient)
 	return authSvc.FetchProjectIDWithTier(ctx, accessToken)
 }
 
@@ -304,7 +304,7 @@ func BuildAntigravityAuthURL(state, redirectURI string) string {
 // BuildAntigravityAuthURLWithPKCE generates the OAuth authorization URL for Antigravity
 // with optional PKCE S256 parameters when codeChallenge is non-empty.
 func BuildAntigravityAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
-	authSvc := antigravity.NewAntigravityAuth(nil, nil)
+	authSvc := antigravity.NewAntigravityPlatformAuth(nil, nil)
 	return authSvc.BuildAuthURLWithPKCE(state, redirectURI, codeChallenge)
 }
 
@@ -319,7 +319,7 @@ func ExchangeAntigravityCodeWithPKCE(ctx context.Context, code, redirectURI, cod
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	authSvc := antigravity.NewAntigravityAuth(nil, httpClient)
+	authSvc := antigravity.NewAntigravityPlatformAuth(nil, httpClient)
 	tokenResp, errExchange := authSvc.ExchangeCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
 	if errExchange != nil {
 		return nil, errExchange
@@ -338,7 +338,7 @@ func ExchangeAntigravityCodeWithPKCE(ctx context.Context, code, redirectURI, cod
 
 // FetchAntigravityUserInfo retrieves the user email address using the given access token.
 func FetchAntigravityUserInfo(ctx context.Context, accessToken string, httpClient *http.Client) (string, error) {
-	authSvc := antigravity.NewAntigravityAuth(nil, httpClient)
+	authSvc := antigravity.NewAntigravityPlatformAuth(nil, httpClient)
 	return authSvc.FetchUserInfo(ctx, accessToken)
 }
 
@@ -406,7 +406,7 @@ func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, co
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier)
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityPlatformAuth(nil, httpClient), code, redirectURI, codeVerifier)
 }
 
 func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {
