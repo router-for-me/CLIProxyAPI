@@ -207,6 +207,31 @@ func codexRoutingUsedPercent(q QuotaState, component string) (float64, bool) {
 	return used, err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0
 }
 
+// Known usage is authoritative even when duration is omitted. Retain recent
+// metadata for the same window, converting relative resets before re-anchoring.
+func codexWindowUsageMetadata(newer, older QuotaState, component string) (QuotaState, bool) {
+	used, known := codexRoutingUsedPercent(newer, component)
+	at, previousAt := codexQuotaWindowAt(newer, component), codexQuotaWindowAt(older, component)
+	if !known || at.Before(previousAt) || !routingEvidenceWithinWindow(previousAt, time.Time{}, at) {
+		return newer, false
+	}
+	minutes, err := strconv.ParseInt(older.Signals[component+"Window-Minutes"], 10, 64)
+	copyMinutes := strings.TrimSpace(newer.Signals[component+"Window-Minutes"]) == "" && err == nil && minutes > 0 && minutes <= 365*24*60
+	reset := codexWindowReset(&Auth{Quota: older}, component)
+	copyReset := used < 100 && codexWindowReset(&Auth{Quota: newer}, component).IsZero() && !reset.IsZero()
+	if !copyMinutes && !copyReset {
+		return newer, false
+	}
+	newer = newer.Clone()
+	if copyMinutes {
+		newer.Signals[component+"Window-Minutes"] = strconv.FormatInt(minutes, 10)
+	}
+	if copyReset {
+		newer.Signals[component+"Reset-At"] = strconv.FormatInt(reset.Unix(), 10)
+	}
+	return newer, true
+}
+
 func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.Time) (QuotaState, bool) {
 	dst = dst.Clone()
 	changed := false
@@ -226,6 +251,12 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			continue
 		}
 		window := component != prefix
+		if window {
+			src, _ = codexWindowUsageMetadata(src, dst, component)
+			var enriched bool
+			dst, enriched = codexWindowUsageMetadata(dst, src, component)
+			changed = changed || enriched
+		}
 		previousAt := codexQuotaComponentAt(dst, component)
 		sourceEvidenceAt := codexQuotaWindowAt(src, component)
 		previousEvidenceAt := codexQuotaWindowAt(dst, component)
@@ -257,8 +288,8 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 				}
 			}
 		}
-		completeSource := window && completeCodexRoutingWindow(src, component) && routingEvidenceWithinWindow(sourceEvidenceAt, codexWindowReset(&Auth{Quota: src}, component), previousEvidenceAt)
-		completeTarget := window && completeCodexRoutingWindow(dst, component) && routingEvidenceWithinWindow(previousEvidenceAt, codexWindowReset(&Auth{Quota: dst}, component), sourceEvidenceAt)
+		completeSource := window && codexRoutingWindowHasUsage(src, component) && routingEvidenceWithinWindow(sourceEvidenceAt, codexWindowReset(&Auth{Quota: src}, component), previousEvidenceAt)
+		completeTarget := window && codexRoutingWindowHasUsage(dst, component) && routingEvidenceWithinWindow(previousEvidenceAt, codexWindowReset(&Auth{Quota: dst}, component), sourceEvidenceAt)
 		// An incomplete window is useful when usage is wholly unknown, but it
 		// cannot replace fresh known usage. Apply this preference in either merge order:
 		// root/model snapshots may be visited before retained pool observations.
@@ -415,14 +446,13 @@ func (q *QuotaState) recordCodexSuccessfulWindows() {
 	if q.poolObservedAt == nil {
 		q.poolObservedAt = make(map[string]time.Time)
 	}
-	for key, value := range q.Signals {
+	for key := range q.Signals {
 		if !strings.HasSuffix(key, "Used-Percent") {
 			continue
 		}
 		component := codexQuotaComponentPrefix(key)
-		minutes, err := strconv.ParseInt(q.Signals[component+"Window-Minutes"], 10, 64)
-		used, errUsed := strconv.ParseFloat(value, 64)
-		if component != "" && err == nil && minutes > 0 && errUsed == nil && used >= 0 && used < 100 {
+		used, knownUsed := codexRoutingUsedPercent(*q, component)
+		if component != "" && knownUsed && used < 100 {
 			q.poolObservedAt[component+"Confirmed-Success"] = codexQuotaComponentAt(*q, component)
 		}
 	}
@@ -446,9 +476,8 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 			continue
 		}
 		reported = true
-		minutes, err := strconv.ParseInt(minutesRaw, 10, 64)
 		used, knownUsed := codexRoutingUsedPercent(*q, component)
-		if err != nil || minutes <= 0 || !knownUsed || !(used >= 0 && used <= 100) {
+		if !knownUsed || used > 100 {
 			return false
 		}
 		if at := q.poolObservedAt[component+"Confirmed-Success"]; used < 100 && at.After(statusAt) && at.After(clearedAt) {
@@ -462,10 +491,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 	return false
 }
 
-func completeCodexRoutingWindow(quota QuotaState, component string) bool {
-	minutes, errMinutes := strconv.ParseInt(quota.Signals[component+"Window-Minutes"], 10, 64)
-	used, knownUsed := codexRoutingUsedPercent(quota, component)
-	// Explicit exhaustion remains useful when the upstream omits duration.
-	return knownUsed &&
-		(used >= 100 || errMinutes == nil && minutes > 0 && minutes <= 365*24*60)
+func codexRoutingWindowHasUsage(quota QuotaState, component string) bool {
+	_, knownUsed := codexRoutingUsedPercent(quota, component)
+	return knownUsed
 }

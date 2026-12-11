@@ -11,7 +11,7 @@ import (
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
-func TestRoutingQuotaPartialErrorCannotRefreshRetainedWindow(t *testing.T) {
+func TestRoutingQuotaPartialMetadataCannotRefreshRetainedWindow(t *testing.T) {
 	for _, prefix := range []string{"X-Codex-", "X-Codex-Bengalfox-", "X-Codex-Additional-Gpt-5.3-Codex-Spark-"} {
 		for _, window := range []string{"Primary", "Secondary"} {
 			for _, field := range []string{"Reset-At", "Used-Percent", "Window-Minutes"} {
@@ -47,8 +47,8 @@ func TestRoutingQuotaPartialErrorCannotRefreshRetainedWindow(t *testing.T) {
 					internallogging.MergeResponseHeaders(turn, partial)
 					m.MarkResult(turn, Result{AuthID: a.ID, Provider: "codex", Model: model, Error: &Error{HTTPStatus: 500, Message: "partial quota error"}})
 					current, _ := m.GetByID(a.ID)
-					if !routingQuotaExhausted(current, now.Add(time.Minute), model) {
-						t.Fatal("partial error revived older healthy window")
+					if got := routingQuotaExhausted(current, now.Add(time.Minute), model); got != (field != "Used-Percent") {
+						t.Fatal("metadata-only updates must preserve exhaustion; fresh usage may recover")
 					}
 					// A complete later window still establishes recovery.
 					internallogging.MergeResponseHeaders(turn, headers(20))

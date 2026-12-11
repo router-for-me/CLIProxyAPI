@@ -3082,7 +3082,18 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					}
 					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
 					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
-					if frame.ExhaustedAt.After(frame.ObservedAt) {
+					if frame.UpdatedAt.After(frame.ObservedAt) {
+						receipts := make(map[string]time.Time, len(frame.UpdateHeaders))
+						for key := range frame.UpdateHeaders {
+							receipts[key] = frame.UpdatedAt
+						}
+						update := routingAbsoluteResetHeaders(frame.UpdateHeaders, receipts)
+						auth.Quota.retainCodexRoutingPools(update, receipts, frame.UpdatedAt, scope, route, result.Success)
+					}
+					if frame.UsageAt.After(frame.ObservedAt) {
+						auth.Quota.retainCodexRoutingPools(frame.UsageHeaders, nil, frame.UsageAt, scope, route, result.Success)
+					}
+					if frame.UsageAt.IsZero() && frame.ExhaustedAt.After(frame.ObservedAt) {
 						partial := make(http.Header)
 						for key, values := range frame.Headers {
 							if strings.HasSuffix(key, "Used-Percent") {

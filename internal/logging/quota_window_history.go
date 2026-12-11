@@ -10,11 +10,15 @@ import (
 )
 
 // QuotaWindowObservation preserves window metadata and a separate receipt for
-// later exhaustion-only frames. Relative resets remain anchored to ObservedAt.
+// later reset and usage updates. Relative resets keep their original receipts.
 type QuotaWindowObservation struct {
-	Headers     http.Header
-	ObservedAt  time.Time
-	ExhaustedAt time.Time
+	Headers       http.Header
+	ObservedAt    time.Time
+	ExhaustedAt   time.Time
+	UpdateHeaders http.Header
+	UpdatedAt     time.Time
+	UsageHeaders  http.Header
+	UsageAt       time.Time
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
@@ -27,10 +31,12 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		if len(prefix) > 256 || !(strings.HasSuffix(prefix, "Primary-") || strings.HasSuffix(prefix, "Secondary-")) {
 			continue
 		}
-		minutes, errMinutes := strconv.ParseInt(headers.Get(prefix+"Window-Minutes"), 10, 64)
-		used, errUsed := strconv.ParseFloat(headers.Get(key), 64)
-		if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 ||
-			(used < 100 && (errMinutes != nil || minutes <= 0 || minutes > 365*24*60)) {
+		rawUsed := strings.TrimSpace(headers.Get(key))
+		if len(rawUsed) > 512 {
+			continue
+		}
+		used, errUsed := strconv.ParseFloat(rawUsed, 64)
+		if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
 			continue
 		}
 		if h.quotaWindows == nil {
@@ -58,11 +64,35 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 				previousReset = previous.ObservedAt.Add(time.Duration(seconds) * time.Second)
 			}
 			incomingHasReset := frame.Get(prefix+"Reset-At") != "" || frame.Get(prefix+"Reset-After-Seconds") != ""
+			if frame.Get(prefix+"Window-Minutes") == "" && !at.Before(previous.ObservedAt) &&
+				(used < 100 || incomingHasReset || previousReset.After(at) || !previous.UpdatedAt.IsZero()) {
+				if minutes, err := strconv.ParseInt(previous.Headers.Get(prefix+"Window-Minutes"), 10, 64); err == nil && minutes > 0 && minutes <= 365*24*60 {
+					// Publish the original metadata and the fresh sparse update
+					// separately, so reset barriers can discard the older frame.
+					if incomingHasReset {
+						previous.UpdateHeaders, previous.UpdatedAt = frame, at
+					}
+					previous.UsageHeaders = make(http.Header)
+					previous.UsageHeaders.Set(prefix+"Used-Percent", frame.Get(key))
+					if name := frame.Get(pool + "Limit-Name"); name != "" {
+						previous.UsageHeaders.Set(pool+"Limit-Name", name)
+					}
+					previous.UsageAt = at
+					previous.ExhaustedAt = time.Time{}
+					if used >= 100 {
+						previous.ExhaustedAt = at
+					}
+					h.quotaWindows[prefix] = previous
+					continue
+				}
+			}
+
 			if err == nil && used >= 100 && previousUsed >= 0 && !math.IsNaN(previousUsed) && !math.IsInf(previousUsed, 0) && previousReset.After(at) && !incomingHasReset {
 				// Keep the reset anchor while retaining independent proof of
 				// fresh exhaustion from this incomplete frame.
 				if at.After(previous.ExhaustedAt) {
 					previous.ExhaustedAt = at
+					previous.UpdateHeaders, previous.UpdatedAt = nil, time.Time{}
 				}
 				h.quotaWindows[prefix] = previous
 				continue
@@ -86,7 +116,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	defer holder.mu.RUnlock()
 	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows))
 	for _, frame := range holder.quotaWindows {
-		out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt, ExhaustedAt: frame.ExhaustedAt})
+		out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt, ExhaustedAt: frame.ExhaustedAt, UpdateHeaders: cloneHTTPHeader(frame.UpdateHeaders), UpdatedAt: frame.UpdatedAt, UsageHeaders: cloneHTTPHeader(frame.UsageHeaders), UsageAt: frame.UsageAt})
 	}
 	return out
 }

@@ -211,10 +211,10 @@ func passiveRoutingQuota(auth *Auth, models ...string) *RoutingQuotaSnapshot {
 			if knownUsed {
 				remaining = validRoutingFraction(1 - math.Min(used, 100)/100)
 			}
-			if period == 0 && (remaining == nil || *remaining != 0) {
+			if period == 0 && remaining == nil {
 				continue
 			}
-			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0})
+			snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: codexWindowReset(auth, prefix), RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0 && remaining != nil && *remaining == 0})
 		}
 	case "claude":
 		for _, window := range claudeRoutingWindows {
@@ -299,18 +299,7 @@ func freshRoutingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, models 
 		// Resolve the denial against its original blocking windows before pruning.
 		// Expiry must not turn a healthy surviving sibling into a blanket blocker.
 		basis := *s
-		basis.Windows = nil
-		for _, w := range s.Windows {
-			observed := w.observedAt
-			if observed.IsZero() {
-				observed = s.ObservedAt
-			}
-			// A new denial cannot be attributed to windows already expired or reset
-			// when it arrived; retain the normal blanket-denial fallback instead.
-			if !observed.IsZero() && !observed.After(at) && at.Sub(observed) < routingQuotaMaxAge && (w.ResetAt.IsZero() || w.ResetAt.After(at)) {
-				basis.Windows = append(basis.Windows, w)
-			}
-		}
+		basis.Windows = routingDenialBasisWindows(s, models...)
 		if blockers := routingBlockingWindows(&basis, models...); out.Denied && len(blockers) > 0 {
 			out.Denied = false
 			for _, w := range blockers {

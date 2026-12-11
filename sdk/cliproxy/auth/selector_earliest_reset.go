@@ -393,23 +393,42 @@ func (m *Manager) IsAuthAvailableForModel(auth *Auth, model string, now time.Tim
 }
 
 // Availability and retry hints must use exactly the same blocking windows.
+// A blanket denial refers only to windows already observed when it arrived.
+// Later independent windows must not extend its advertised recovery deadline.
+func routingDenialBasisWindows(snapshot *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
+	at := snapshot.deniedAt
+	if at.IsZero() {
+		at = snapshot.ObservedAt
+	}
+	var basis []RoutingQuotaWindow
+	for _, w := range snapshot.Windows {
+		observed := routingWindowUsageAt(w, snapshot.ObservedAt)
+		if !observed.IsZero() && !observed.After(at) && at.Sub(observed) < routingQuotaMaxAge &&
+			(w.ResetAt.IsZero() || w.ResetAt.After(at)) {
+			basis = append(basis, w)
+		}
+	}
+	return applicableRoutingWindows(&RoutingQuotaSnapshot{Windows: basis}, models...)
+}
+
 func routingBlockingWindows(snapshot *RoutingQuotaSnapshot, models ...string) []RoutingQuotaWindow {
 	if snapshot == nil {
 		return nil
 	}
 	windows := applicableRoutingWindows(snapshot, models...)
 	blocked := make([]RoutingQuotaWindow, 0, len(windows))
-	unknown := false
 	for _, w := range windows {
-		if w.RemainingFraction == nil {
-			unknown = true
-		}
 		if !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0 {
 			blocked = append(blocked, w)
 		}
 	}
 	if len(blocked) > 0 || !snapshot.Denied {
 		return blocked
+	}
+	windows = routingDenialBasisWindows(snapshot, models...)
+	unknown := false
+	for _, w := range windows {
+		unknown = unknown || w.RemainingFraction == nil
 	}
 	for _, w := range windows {
 		if !unknown || w.RemainingFraction == nil {
