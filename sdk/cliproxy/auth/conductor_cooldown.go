@@ -2329,15 +2329,19 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				route = canonicalModelKey(result.RouteModel)
 			}
 			if codex {
+				// Reconcile one turn before publishing it: a newer live observation
+				// must not erase the anchor needed by a later frame from this turn.
+				turn := QuotaState{routingResetAt: auth.Quota.routingResetAt}
 				for _, frame := range internallogging.GetQuotaWindowObservations(ctx) {
 					receipts := make(map[string]time.Time, len(frame.Headers))
 					for key := range frame.Headers {
 						receipts[key] = frame.ObservedAt
 					}
 					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
-					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
+					turn.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
 				}
-				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
+				turn.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
+				auth.Quota = mergeRoutingPools(auth.Quota, turn)
 			} else if strings.EqualFold(result.Provider, "claude") {
 				auth.Quota.retainRoutingScope(result.Provider, responseHeaders, quotaObservedAt, scope, route)
 			}

@@ -21,7 +21,7 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 		(previous.ResetAt.IsZero() || incomingBase.After(previousBase)) {
 		return routingWindowChoice{resetAt: incoming.ResetAt, resetObservedAt: incomingBase}
 	}
-	if known(incoming) && !known(previous) && routingEvidenceWithinAge(incoming.observedAt, previous.observedAt) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
+	if known(incoming) && !known(previous) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt) && (incoming.ResetAt.IsZero() || previousBase.After(incomingBase)) && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
 		return routingWindowChoice{replace: true, resetAt: previous.ResetAt, resetObservedAt: previousBase}
 	}
 	if exhausted(incoming) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
