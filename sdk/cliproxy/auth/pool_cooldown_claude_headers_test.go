@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,4 +201,35 @@ func TestPoolCooldownForModelDescribesClaudeLimitOnlyWhenEveryCandidateCools(t *
 			t.Fatalf("pool = %+v, want no Claude usage limit for a mixed-provider pool", pool)
 		}
 	})
+}
+
+func TestPoolCooldownForModelReadsClaudeSignalsUnderLock(t *testing.T) {
+	const model = "pool-headers-concurrent"
+	manager := newPoolHeadersManager(t, model,
+		&Auth{ID: "pool-headers-concurrent-a", Provider: "claude", Status: StatusActive},
+		&Auth{ID: "pool-headers-concurrent-b", Provider: "claude", Status: StatusActive},
+	)
+	markClaudeUsageLimit(t, manager, "pool-headers-concurrent-a", "claude", model, true)
+	markClaudeUsageLimit(t, manager, "pool-headers-concurrent-b", "claude", model, true)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			markClaudeUsageLimit(t, manager, "pool-headers-concurrent-a", "claude", model, true)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			manager.poolCooldownForModelAt(context.Background(), []string{"claude"}, model, cliproxyexecutor.Options{}, time.Now())
+		}
+	}()
+	wg.Wait()
+
+	pool := manager.poolCooldownForModelAt(context.Background(), []string{"claude"}, model, cliproxyexecutor.Options{}, time.Now())
+	if !pool.ok || !pool.claudeCooldown || len(pool.claudeSignals) == 0 {
+		t.Fatalf("pool = %+v, want a Claude usage-limit pool with signals", pool)
+	}
 }
