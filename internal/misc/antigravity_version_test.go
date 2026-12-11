@@ -665,13 +665,17 @@ func TestAntigravityPlatformFromUserAgentForms(t *testing.T) {
 	}
 }
 
-func TestAntigravityPlatformForSettingIgnoresProcessDefault(t *testing.T) {
-	SetAntigravityDefaultPlatform("linux/amd64")
+func TestAntigravityEffectivePlatform(t *testing.T) {
+	SetAntigravityDefaultPlatform("")
 	t.Cleanup(func() { SetAntigravityDefaultPlatform("") })
-	if got := AntigravityPlatformForSetting(""); got != "darwin/arm64" {
-		t.Fatalf("AntigravityPlatformForSetting(\"\") = %q, want darwin/arm64", got)
+	if got := AntigravityEffectivePlatform(""); got != "darwin/arm64" {
+		t.Fatalf("AntigravityEffectivePlatform(\"\") with nothing configured = %q, want darwin/arm64", got)
 	}
+	SetAntigravityDefaultPlatform("linux/amd64")
 	if got := AntigravityEffectivePlatform(""); got != "linux/amd64" {
-		t.Fatalf("AntigravityEffectivePlatform(\"\") = %q, want the process default linux/amd64", got)
+		t.Fatalf("AntigravityEffectivePlatform(\"\") = %q, want the configured linux/amd64", got)
+	}
+	if got := AntigravityEffectivePlatform("windows/amd64"); got != "windows/amd64" {
+		t.Fatalf("AntigravityEffectivePlatform(windows/amd64) = %q, want it unchanged", got)
 	}
 }

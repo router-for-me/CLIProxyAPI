@@ -1871,17 +1871,11 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
-// resolveUserAgent returns the User-Agent an Antigravity request for auth sends, and so the one its connection's ALPN
-// follows: the credential's own (a static header:User-Agent, then user_agent), else the supplied config's platform,
-// else the process default.
 func resolveUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
-	if configured := antigravityConfiguredUserAgent(auth); configured != "" {
-		return misc.AntigravityRequestUserAgent(configured)
+	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" && antigravityConfiguredUserAgent(auth) == "" {
+		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
 	}
-	if len(cfgs) > 0 && cfgs[0] != nil {
-		return misc.AntigravityUserAgentForPlatform(misc.AntigravityPlatformForSetting(cfgs[0].Antigravity.UserAgentPlatform))
-	}
-	return misc.AntigravityRequestUserAgent("")
+	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
 }
 
 func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Config) string {
@@ -1892,9 +1886,7 @@ func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
 	raw := ""
 	if auth != nil {
 		if auth.Attributes != nil {
-			if ua := misc.AntigravityStaticCustomUserAgent(auth.Attributes); ua != "" {
-				raw = ua
-			} else if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
+			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
 				raw = ua
 			}
 		}

@@ -65,7 +65,7 @@ func antigravityGroundingUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Conf
 		}
 	}
 	if configured == "" && len(cfgs) > 0 && cfgs[0] != nil {
-		return misc.AntigravityUserAgentForPlatform(misc.AntigravityPlatformForSetting(cfgs[0].Antigravity.UserAgentPlatform))
+		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
 	}
 	return misc.AntigravityRequestUserAgent(configured)
 }

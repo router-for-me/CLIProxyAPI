@@ -854,10 +854,7 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth, cfgs ...*config.Confi
 	configured := ""
 	if auth != nil {
 		if auth.Attributes != nil {
-			// Same order as the executor, whose pooled transport shared probes borrow.
-			if ua := misc.AntigravityStaticCustomUserAgent(auth.Attributes); ua != "" {
-				configured = ua
-			} else if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
+			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
 				configured = ua
 			}
 		}
@@ -2345,7 +2342,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
 
 	probeReq := sdkauth.AICodeProbeRequest{
-		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth),
+		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth, userAgent),
 		BaseURL:      baseURL,
 		ProxyURL:     proxyURL,
 		AccessToken:  aicodeToken,
@@ -2538,14 +2535,16 @@ func effectiveAntigravityV1InternalBaseURLs(auth *coreauth.Auth) []string {
 	return filterNonAICodeProbeBaseURLs(antigravityModelBaseURLs(auth), aicodeTargetBaseURL)
 }
 
-func (s *Service) antigravitySharedProbeClient(ctx context.Context, cfg *config.Config, auth *coreauth.Auth) *http.Client {
+// antigravitySharedProbeClient lends a probe that sends userAgent the credential's pooled inference transport, when
+// that transport offers the ALPN of the platform userAgent names.
+func (s *Service) antigravitySharedProbeClient(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, userAgent string) *http.Client {
 	if cfg == nil || !cfg.Antigravity.ConnectionPool.ShareWithProbes {
 		return nil
 	}
 	if s != nil && s.coreManager != nil {
 		ctx = s.coreManager.WithAuthTransport(ctx, auth)
 	}
-	return executor.NewAntigravityProbeClient(ctx, cfg, auth)
+	return executor.NewAntigravityProbeClientForUserAgent(ctx, cfg, auth, userAgent)
 }
 
 func effectiveAntigravityV1InternalEndpoint(auth *coreauth.Auth) string {
@@ -2577,7 +2576,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			return
 		}
 		v1internalHints, v1internalStatus = sdkauth.FetchAntigravityAvailableModels(ctx, sdkauth.AntigravityModelProbeRequest{
-			HTTPClient: s.antigravitySharedProbeClient(ctx, cfg, auth),
+			HTTPClient: s.antigravitySharedProbeClient(ctx, cfg, auth, userAgent),
 			BaseURLs:   v1internalURLs, ProxyURL: proxyURL, AccessToken: accessToken, ProjectID: project, UserAgent: userAgent,
 		})
 	}

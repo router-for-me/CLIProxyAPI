@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -291,9 +292,14 @@ type antigravityTransportKey struct {
 }
 
 // antigravityALPNProtocols returns the ALPN protocols for the platform named by the
-// User-Agent this credential's requests send (resolveUserAgent: a credential
-// override first, then cfg's user-agent-platform, then the configured default).
+// User-Agent this credential's requests send: a static header:User-Agent, which
+// util.ApplyCustomHeadersFromAttrs puts on them last, else resolveUserAgent.
 func antigravityALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []string {
+	if auth != nil {
+		if userAgent := misc.AntigravityStaticCustomUserAgent(auth.Attributes); userAgent != "" {
+			return misc.AntigravityALPNProtocolsForUserAgent(userAgent)
+		}
+	}
 	return misc.AntigravityALPNProtocolsForUserAgent(resolveUserAgent(auth, cfg))
 }
 
@@ -525,6 +531,17 @@ func antigravityTransportCredentialScope(auth *cliproxyauth.Auth) string {
 func antigravityCredentialScope(prefix, secret string) string {
 	digest := sha256.Sum256([]byte(secret))
 	return prefix + hex.EncodeToString(digest[:8])
+}
+
+// NewAntigravityProbeClientForUserAgent is NewAntigravityProbeClient for a probe that
+// sends userAgent. When that User-Agent names a platform with another ALPN than the
+// credential's inference connections, it returns nil, so the probe keeps its own
+// transport, whose ALPN follows what it sends.
+func NewAntigravityProbeClientForUserAgent(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, userAgent string) *http.Client {
+	if !slices.Equal(misc.AntigravityALPNProtocolsForUserAgent(userAgent), antigravityALPNProtocols(auth, cfg)) {
+		return nil
+	}
+	return NewAntigravityProbeClient(ctx, cfg, auth)
 }
 
 // NewAntigravityProbeClient returns a borrowed, credential-scoped discovery client.

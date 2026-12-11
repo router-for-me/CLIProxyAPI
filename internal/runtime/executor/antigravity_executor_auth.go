@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -1654,6 +1655,15 @@ func newAntigravityProjectDiscoveryHTTPClient(ctx context.Context, cfg *config.C
 	}
 	owned := transport.Clone()
 	owned.MaxIdleConnsPerHost = -1
+	// Discovery sends the Hub User-Agent of the configured platform (antigravity.NewAntigravityAuth), not the
+	// credential's own, so its connection offers that platform's ALPN.
+	if owned.TLSClientConfig != nil {
+		platform := ""
+		if cfg != nil {
+			platform = cfg.Antigravity.UserAgentPlatform
+		}
+		owned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForPlatform(misc.AntigravityEffectivePlatform(platform))
+	}
 	clone := *client
 	clone.Transport = owned
 	cleanup = owned.CloseIdleConnections
@@ -1719,10 +1729,7 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	// Send the credential's User-Agent, the one the discovery client's ALPN follows.
-	discovery := antigravity.NewAntigravityAuth(e.cfg, tracedClient)
-	discovery.SetUserAgent(resolveUserAgent(auth, e.cfg))
-	projectID, paidTierID, errFetch := discovery.FetchProjectIDWithTier(acquisitionCtx, token)
+	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch

@@ -1449,17 +1449,19 @@ func TestAntigravityOAuthClientALPNFollowsSuppliedConfig(t *testing.T) {
 	}
 }
 
-// A static header:User-Agent replaces the User-Agent on every request, so the pooled connection's ALPN follows it.
+// A static header:User-Agent replaces the User-Agent on every executor request. The User-Agent the executor resolves
+// stays as on dev; only the pooled connection's ALPN follows the header that goes out.
 func TestAntigravityTransportALPNFollowsStaticCustomUserAgentHeader(t *testing.T) {
 	ResetAntigravityTransports()
 	misc.SetAntigravityDefaultPlatform("")
 	t.Cleanup(ResetAntigravityTransports)
 
 	const linux = "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)"
+	const mac = "antigravity/2.36.0 darwin/arm64"
 	auth := antigravityAuthWithIDAndProxy("custom-header-ua", "")
-	auth.Attributes = map[string]string{"header:user-agent": linux, "user_agent": "antigravity/2.36.0 darwin/arm64"}
-	if got := resolveUserAgent(auth, &config.Config{}); got != linux {
-		t.Fatalf("resolveUserAgent() = %q, want the header:User-Agent value", got)
+	auth.Attributes = map[string]string{"header:user-agent": linux, "user_agent": mac}
+	if got := resolveUserAgent(auth, &config.Config{}); got != mac {
+		t.Fatalf("resolveUserAgent() = %q, want the user_agent attribute as on dev", got)
 	}
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	if protos := antigravityHTTP11Transport(auth, base, &config.Config{}).TLSClientConfig.NextProtos; len(protos) != 1 || protos[0] != "http/1.1" {
@@ -1467,32 +1469,62 @@ func TestAntigravityTransportALPNFollowsStaticCustomUserAgentHeader(t *testing.T
 	}
 
 	// A "$" value copies a downstream header per request; the credential's own user_agent decides instead.
-	auth.Attributes["header:user-agent"] = "$User-Agent"
-	if got := resolveUserAgent(auth, &config.Config{}); got != "antigravity/2.36.0 darwin/arm64" {
-		t.Fatalf("resolveUserAgent() with a dynamic header = %q, want the user_agent attribute", got)
+	dynamic := antigravityAuthWithIDAndProxy("custom-header-ua-dynamic", "")
+	dynamic.Attributes = map[string]string{"header:user-agent": "$User-Agent", "user_agent": mac}
+	if protos := antigravityHTTP11Transport(dynamic, base, &config.Config{}).TLSClientConfig.NextProtos; protos != nil {
+		t.Fatalf("ALPN with a dynamic header:User-Agent = %v, want none for the macOS user_agent", protos)
 	}
 }
 
-// With a config in hand, an empty user-agent-platform is the default platform, not the process default, so a
-// reload elsewhere can't change a turn's User-Agent after its connection was chosen.
-func TestResolveUserAgentWithConfigIgnoresProcessDefault(t *testing.T) {
+// Discovery sends the Hub User-Agent of the configured platform, not the credential's own, so its connection offers
+// that platform's ALPN even when the credential's inference connections offer another.
+func TestAntigravityProjectDiscoveryALPNFollowsTheUserAgentItSends(t *testing.T) {
 	ResetAntigravityTransports()
-	misc.SetAntigravityDefaultPlatform("linux/amd64")
-	t.Cleanup(func() {
-		misc.SetAntigravityDefaultPlatform("")
-		ResetAntigravityTransports()
-	})
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(ResetAntigravityTransports)
 
-	auth := antigravityAuthWithIDAndProxy("config-ignores-default", "")
+	auth := antigravityAuthWithIDAndProxy("discovery-alpn", "")
+	auth.Attributes = map[string]string{"user_agent": "antigravity/2.36.0 linux/amd64"}
+	client, cleanup := newAntigravityProjectDiscoveryHTTPClient(context.Background(), &config.Config{}, auth)
+	defer cleanup()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil {
+		t.Fatalf("transport = %T, want *http.Transport with a TLS config", client.Transport)
+	}
+	if protos := transport.TLSClientConfig.NextProtos; protos != nil {
+		t.Fatalf("discovery ALPN = %v, want none for the default macOS User-Agent it sends", protos)
+	}
+
 	cfg := &config.Config{}
-	if ua := resolveUserAgent(auth, cfg); !strings.Contains(ua, "os_type=darwin; arch=arm64") {
-		t.Fatalf("resolveUserAgent(empty config platform) = %q, want the default macOS UA", ua)
+	cfg.Antigravity.UserAgentPlatform = "linux/amd64"
+	linuxClient, linuxCleanup := newAntigravityProjectDiscoveryHTTPClient(context.Background(), cfg, antigravityAuthWithIDAndProxy("discovery-alpn-linux", ""))
+	defer linuxCleanup()
+	if protos := linuxClient.Transport.(*http.Transport).TLSClientConfig.NextProtos; len(protos) != 1 || protos[0] != "http/1.1" {
+		t.Fatalf("discovery ALPN with a Linux config = %v, want [http/1.1]", protos)
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	if protos := antigravityHTTP11Transport(auth, base, cfg).TLSClientConfig.NextProtos; protos != nil {
-		t.Fatalf("ALPN = %v, want none for the macOS UA", protos)
+}
+
+// A probe borrows the inference transport only when its own User-Agent names a platform with the same ALPN.
+func TestAntigravityProbeClientSharedOnlyWithTheSameALPN(t *testing.T) {
+	ResetAntigravityTransports()
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(ResetAntigravityTransports)
+
+	pooling := true
+	cfg := &config.Config{}
+	cfg.Antigravity.ConnectionPool.Enabled = &pooling
+	cfg.Antigravity.ConnectionPool.ShareWithProbes = true
+	auth := antigravityAuthWithIDAndProxy("probe-share-alpn", "")
+	auth.Attributes = map[string]string{"header:User-Agent": "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64)"}
+
+	if client := NewAntigravityProbeClientForUserAgent(context.Background(), cfg, auth, misc.AntigravityUserAgentForPlatform("darwin/arm64")); client != nil {
+		t.Fatal("a macOS probe must not borrow a Linux inference transport")
 	}
-	if ua := resolveUserAgent(auth); !strings.Contains(ua, "os_type=linux; arch=amd64") {
-		t.Fatalf("resolveUserAgent(no config) = %q, want the process default's Linux UA", ua)
+	client := NewAntigravityProbeClientForUserAgent(context.Background(), cfg, auth, misc.AntigravityUserAgentForPlatform("linux/amd64"))
+	if client == nil {
+		t.Fatal("a Linux probe should borrow the Linux inference transport")
+	}
+	if protos := client.Transport.(*http.Transport).TLSClientConfig.NextProtos; len(protos) != 1 || protos[0] != "http/1.1" {
+		t.Fatalf("borrowed ALPN = %v, want [http/1.1]", protos)
 	}
 }

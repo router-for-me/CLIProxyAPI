@@ -271,3 +271,20 @@ func TestSelectAntigravityModelLocalKVMismatchedSnapshotFallsBackToPersistedCata
 		}
 	})
 }
+
+// The route a saved catalog is checked against ignores a static header:User-Agent, as on dev, so it matches the
+// route fingerprint the probes save (the credential's user_agent).
+func TestAntigravityPersistedCatalogRouteIgnoresStaticCustomUserAgent(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	const mac = "antigravity/2.36.0 darwin/arm64"
+	plain := &Auth{ID: "catalog-route-plain", Provider: "antigravity", Attributes: map[string]string{"user_agent": mac}}
+	withHeader := &Auth{ID: "catalog-route-header", Provider: "antigravity", Attributes: map[string]string{
+		"user_agent": mac, "header:User-Agent": "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64)",
+	}}
+	want := AntigravityCatalogRouteFingerprint("", mac)
+	for name, auth := range map[string]*Auth{"plain": plain, "header": withHeader} {
+		if route, _ := antigravityPersistedCatalogRoute(auth, &config.Config{}); route != want {
+			t.Fatalf("%s persisted route = %q, want %q", name, route, want)
+		}
+	}
+}

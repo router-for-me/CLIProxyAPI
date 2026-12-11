@@ -153,7 +153,6 @@ func (e *HTTPStatusError) ResponseBody() []byte {
 // AntigravityAuth handles Antigravity OAuth authentication
 type AntigravityAuth struct {
 	platform               string
-	userAgent              string
 	httpClient             *http.Client
 	endpointMu             sync.RWMutex
 	endpointURL            string
@@ -998,18 +997,6 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 	}
 }
 
-// SetUserAgent makes the service send userAgent on its requests instead of the Hub User-Agent of its platform, for
-// callers whose credential carries its own User-Agent; their HTTP client offers the ALPN that User-Agent names.
-func (o *AntigravityAuth) SetUserAgent(userAgent string) {
-	if o == nil {
-		return
-	}
-	o.userAgent = ""
-	if userAgent = strings.TrimSpace(userAgent); userAgent != "" {
-		o.userAgent = misc.AntigravityRequestUserAgent(userAgent)
-	}
-}
-
 // newAntigravityAuthHTTPClient returns an isolated HTTP/1.1 client for OAuth login and onboarding requests, offering
 // the ALPN of the native Antigravity client on platform.
 func newAntigravityAuthHTTPClient(cfg *config.Config, platform string) *http.Client {
@@ -1054,9 +1041,6 @@ func newAntigravityAuthHTTPClient(cfg *config.Config, platform string) *http.Cli
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
-	if o.userAgent != "" {
-		return o.userAgent
-	}
 	return misc.AntigravityUserAgentForPlatform(o.platform)
 }
 

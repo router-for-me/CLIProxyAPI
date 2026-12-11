@@ -262,29 +262,21 @@ func SetAntigravityDefaultPlatform(platform string) {
 // antigravityDefaultHubPlatform is the platform the Hub User-Agent names when none is configured.
 const antigravityDefaultHubPlatform = "darwin/arm64"
 
-// AntigravityEffectivePlatform returns the Go OS/architecture pair a platform setting stands for, with empty meaning
-// the configured default (SetAntigravityDefaultPlatform); see AntigravityPlatformForSetting.
+// AntigravityEffectivePlatform returns the Go OS/architecture pair a platform setting stands for: "host" is this
+// machine's, empty is the configured default (SetAntigravityDefaultPlatform), and with none configured it is the
+// macOS arm64 the Hub User-Agent names by default.
 func AntigravityEffectivePlatform(platform string) string {
 	platform = strings.TrimSpace(platform)
 	if platform == "" {
 		platform, _ = antigravityDefaultPlatform.Load().(string)
 	}
-	return AntigravityPlatformForSetting(platform)
-}
-
-// AntigravityPlatformForSetting returns the Go OS/architecture pair a user-agent-platform setting stands for on its
-// own, without the process default: "host" is this machine's and empty the macOS arm64 the Hub User-Agent names by
-// default. Callers holding a config resolve its setting with this, so a reload elsewhere can't change their
-// User-Agent after their connection was chosen.
-func AntigravityPlatformForSetting(setting string) string {
-	setting = strings.TrimSpace(setting)
-	if setting == "host" {
-		return runtime.GOOS + "/" + runtime.GOARCH
+	if platform == "host" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
 	}
-	if setting == "" {
-		return antigravityDefaultHubPlatform
+	if platform == "" {
+		platform = antigravityDefaultHubPlatform
 	}
-	return setting
+	return platform
 }
 
 // AntigravityALPNProtocols returns the ALPN protocols the official Antigravity client offers on the process-wide

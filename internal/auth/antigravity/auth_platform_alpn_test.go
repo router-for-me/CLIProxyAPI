@@ -48,21 +48,3 @@ func TestNewAntigravityAuthKeepsOnePlatformForUserAgentAndALPN(t *testing.T) {
 		t.Fatalf("ALPN = %v, want [http/1.1]", got)
 	}
 }
-
-func TestAntigravityAuthSetUserAgentReplacesThePlatformUserAgent(t *testing.T) {
-	misc.SetAntigravityDefaultPlatform("")
-	svc := NewAntigravityAuth(&config.Config{}, &http.Client{})
-	const linux = "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)"
-
-	svc.SetUserAgent(linux)
-	if got := svc.shortUserAgent(); got != linux {
-		t.Fatalf("shortUserAgent() = %q, want %q", got, linux)
-	}
-	if got := svc.onboardUserAgent(); got != linux {
-		t.Fatalf("onboardUserAgent() = %q, want %q", got, linux)
-	}
-	svc.SetUserAgent("")
-	if got := svc.shortUserAgent(); !strings.Contains(got, "os_type=darwin; arch=arm64") {
-		t.Fatalf("shortUserAgent() after clearing = %q, want the platform's own", got)
-	}
-}
