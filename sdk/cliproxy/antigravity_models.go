@@ -2143,7 +2143,7 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 	} else {
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
-	transport.TLSClientConfig.NextProtos = nil
+	transport.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
 	client.Transport = transport
 	return client, transport.CloseIdleConnections, nil
 }

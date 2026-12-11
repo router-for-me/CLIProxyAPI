@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
@@ -311,9 +312,9 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	} else {
 		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
 	}
-	// Native Antigravity sends no ALPN extension. With HTTP/2 disabled above,
-	// an empty NextProtos keeps the wire shape aligned while using HTTP/1.1.
-	clone.TLSClientConfig.NextProtos = nil
+	// HTTP/2 is disabled above; offer the ALPN protocols of the official client
+	// for the configured platform (none, or http/1.1 for Linux x64).
+	clone.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
 }

@@ -1031,7 +1031,7 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 	} else {
 		owned.TLSClientConfig = &tls.Config{}
 	}
-	owned.TLSClientConfig.NextProtos = nil
+	owned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
 	owned.MaxIdleConnsPerHost = -1
 	client.Transport = owned
 	return client

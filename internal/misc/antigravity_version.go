@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -249,9 +250,48 @@ func antigravityEffectiveVersion() string {
 // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
 func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") }
 
+// The configured antigravity user-agent-platform, used where a caller passes no platform, so every Antigravity
+// request names the same platform.
+var antigravityDefaultPlatform atomic.Value
+
+// SetAntigravityDefaultPlatform sets the platform used when a caller passes none (config user-agent-platform).
+func SetAntigravityDefaultPlatform(platform string) {
+	antigravityDefaultPlatform.Store(strings.TrimSpace(platform))
+}
+
+// antigravityConfiguredPlatform returns the configured platform, with "host" resolved to this machine's.
+func antigravityConfiguredPlatform() string {
+	platform, _ := antigravityDefaultPlatform.Load().(string)
+	if platform == "host" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	return platform
+}
+
+// AntigravityALPNProtocols returns the ALPN protocols the official Antigravity client offers on the configured
+// platform: http/1.1 for the Linux x64 client (2.39.0), none otherwise.
+func AntigravityALPNProtocols() []string {
+	if antigravityConfiguredPlatform() == "linux/amd64" {
+		return []string{"http/1.1"}
+	}
+	return nil
+}
+
+// antigravityManifestURLForPlatform points the macOS arm64 update feed at the Linux x64 one for a Linux x64 client,
+// so the version check reads the feed of the platform the User-Agent names.
+func antigravityManifestURLForPlatform(manifestURL, platform string) string {
+	if platform != "linux/amd64" {
+		return manifestURL
+	}
+	return strings.Replace(manifestURL, "/latest-arm64-mac.yml", "/latest-x64-linux.yml", 1)
+}
+
 func AntigravityUserAgentForPlatform(platform string) string {
 	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
 	platformLabel := antigravityHubPlatform
+	if platform == "" {
+		platform = antigravityConfiguredPlatform()
+	}
 	if platform == "host" {
 		platform = runtime.GOOS + "/" + runtime.GOARCH
 	}
@@ -384,6 +424,7 @@ func fetchAntigravityLatestVersion(ctx context.Context) (string, error) {
 func fetchAntigravityHubLatestManifestVersion(ctx context.Context, client *http.Client) (string, error) {
 	antigravityVersionMu.RLock()
 	manifestURL := antigravityHubLatestManifestURL
+	manifestURL = antigravityManifestURLForPlatform(manifestURL, antigravityConfiguredPlatform())
 	antigravityVersionMu.RUnlock()
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)

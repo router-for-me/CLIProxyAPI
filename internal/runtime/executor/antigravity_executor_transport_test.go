@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -706,6 +707,59 @@ func TestAntigravityTransportMatchesNativeTLSProfile(t *testing.T) {
 	}
 	if negotiatedProtocol != "" {
 		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProtocol)
+	}
+}
+
+func TestAntigravityTransportMatchesNativeLinuxTLSProfile(t *testing.T) {
+	misc.SetAntigravityDefaultPlatform("linux/amd64")
+	t.Cleanup(func() { misc.SetAntigravityDefaultPlatform("") })
+
+	var clientHelloProtos []string
+	var requestProto string
+	var tlsVersion uint16
+	var negotiatedProtocol string
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestProto = r.Proto
+		if r.TLS != nil {
+			tlsVersion = r.TLS.Version
+			negotiatedProtocol = r.TLS.NegotiatedProtocol
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		MaxVersion: tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			clientHelloProtos = append([]string(nil), hello.SupportedProtos...)
+			return nil, nil
+		},
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	transport := antigravityHTTP11Transport(antigravityAuthWithIDAndProxy("native-linux-tls-profile", ""), base)
+	resp, errDo := (&http.Client{Transport: transport}).Get(server.URL)
+	if errDo != nil {
+		t.Fatalf("GET() error = %v", errDo)
+	}
+	if errClose := resp.Body.Close(); errClose != nil {
+		t.Fatalf("close response body: %v", errClose)
+	}
+
+	if len(clientHelloProtos) != 1 || clientHelloProtos[0] != "http/1.1" {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", clientHelloProtos)
+	}
+	if requestProto != "HTTP/1.1" {
+		t.Fatalf("request protocol = %q, want HTTP/1.1", requestProto)
+	}
+	if tlsVersion != tls.VersionTLS13 {
+		t.Fatalf("TLS version = %#x, want TLS 1.3", tlsVersion)
+	}
+	if negotiatedProtocol != "" && negotiatedProtocol != "http/1.1" {
+		t.Fatalf("negotiated ALPN = %q, want http/1.1 or none", negotiatedProtocol)
 	}
 }
 

@@ -544,3 +544,81 @@ func setAntigravityVersionProxyURLForTest(proxyURL string) func() {
 		antigravityVersionMu.Unlock()
 	}
 }
+
+func setAntigravityDefaultPlatformForTest(t *testing.T, platform string) {
+	t.Helper()
+	previous, _ := antigravityDefaultPlatform.Load().(string)
+	SetAntigravityDefaultPlatform(platform)
+	t.Cleanup(func() { SetAntigravityDefaultPlatform(previous) })
+}
+
+func TestAntigravityUserAgentUsesConfiguredPlatformWhenCallerPassesNone(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+
+	for _, ua := range []string{AntigravityUserAgent(), AntigravityUserAgentForPlatform("")} {
+		if !strings.Contains(ua, "os_type=linux; arch=amd64") {
+			t.Fatalf("user agent = %q, want the configured linux/amd64 platform", ua)
+		}
+	}
+	if ua := AntigravityUserAgentForPlatform("windows/amd64"); !strings.Contains(ua, "os_type=windows; arch=amd64") {
+		t.Fatalf("explicit platform user agent = %q, want windows/amd64", ua)
+	}
+}
+
+func TestAntigravityUserAgentDefaultsToHubPlatformWithoutConfiguration(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "")
+
+	if ua := AntigravityUserAgent(); !strings.Contains(ua, antigravityHubPlatform) {
+		t.Fatalf("user agent = %q, want %q", ua, antigravityHubPlatform)
+	}
+}
+
+func TestFetchAntigravityLatestVersionReadsLinuxFeedForLinuxPlatform(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest/latest-x64-linux.yml":
+			_, _ = w.Write([]byte("version: 2.39.0\npath: Antigravity-x64-linux.tar.gz\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	restore := overrideAntigravityVersionURLsForTest(t, server.URL+"/manifest/latest-arm64-mac.yml")
+	defer restore()
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+
+	version, errFetch := fetchAntigravityLatestVersion(context.Background())
+	if errFetch != nil {
+		t.Fatalf("fetchAntigravityLatestVersion() error = %v", errFetch)
+	}
+	if version != "2.39.0" {
+		t.Fatalf("fetchAntigravityLatestVersion() = %q, want %q", version, "2.39.0")
+	}
+}
+
+func TestAntigravityManifestURLForPlatform(t *testing.T) {
+	const mac = "https://example.test/manifest/latest-arm64-mac.yml"
+	cases := map[string]string{
+		"":              mac,
+		"darwin/arm64":  mac,
+		"windows/amd64": mac,
+		"linux/amd64":   "https://example.test/manifest/latest-x64-linux.yml",
+	}
+	for platform, want := range cases {
+		if got := antigravityManifestURLForPlatform(mac, platform); got != want {
+			t.Errorf("antigravityManifestURLForPlatform(%q) = %q, want %q", platform, got, want)
+		}
+	}
+}
+
+func TestAntigravityALPNProtocolsFollowConfiguredPlatform(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+	if got := AntigravityALPNProtocols(); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("AntigravityALPNProtocols() on linux/amd64 = %v, want [http/1.1]", got)
+	}
+	setAntigravityDefaultPlatformForTest(t, "darwin/arm64")
+	if got := AntigravityALPNProtocols(); got != nil {
+		t.Fatalf("AntigravityALPNProtocols() on darwin/arm64 = %v, want none", got)
+	}
+}

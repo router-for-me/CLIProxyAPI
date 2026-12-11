@@ -19,6 +19,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -436,9 +437,9 @@ func configureAntigravityHTTP11Transport(transport *http.Transport) *http.Transp
 	} else {
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
-	// Native Antigravity sends no ALPN extension. With HTTP/2 disabled above,
-	// an empty NextProtos keeps the wire shape aligned while using HTTP/1.1.
-	transport.TLSClientConfig.NextProtos = nil
+	// HTTP/2 is disabled above; offer the ALPN protocols of the official client
+	// for the configured platform (none, or http/1.1 for Linux x64).
+	transport.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
 	return transport
 }
 

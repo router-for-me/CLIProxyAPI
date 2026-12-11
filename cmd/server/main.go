@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -585,6 +586,9 @@ func run() (exitStatus int) {
 	} else if configPath != "" {
 		configFilePath = configPath
 		cfg, err = config.LoadConfigOptional(configPath, isCloudDeploy)
+		if cfg != nil {
+			misc.SetAntigravityDefaultPlatform(cfg.Antigravity.UserAgentPlatform)
+		}
 	} else {
 		wd, err = os.Getwd()
 		if err != nil {
@@ -593,6 +597,9 @@ func run() (exitStatus int) {
 		}
 		configFilePath = filepath.Join(wd, "config.yaml")
 		cfg, err = config.LoadConfigOptional(configFilePath, isCloudDeploy)
+		if cfg != nil {
+			misc.SetAntigravityDefaultPlatform(cfg.Antigravity.UserAgentPlatform)
+		}
 	}
 	if err != nil {
 		log.Errorf("failed to load config: %v", err)
