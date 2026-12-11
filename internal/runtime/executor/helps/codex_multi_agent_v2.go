@@ -58,6 +58,7 @@ func TranslateRequestWithCodexMultiAgentV2(ctx context.Context, headers http.Hea
 // TranslateRequestWithCodexMultiAgentV2ForExecutor applies Codex client
 // compatibility while respecting the actual target executor identity.
 func TranslateRequestWithCodexMultiAgentV2ForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream bool) []byte {
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
 	if IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
 		payload = NormalizeCodexToolIntegerTypes(payload, headers)
 	}
@@ -67,6 +68,7 @@ func TranslateRequestWithCodexMultiAgentV2ForExecutor(ctx context.Context, heade
 // TranslateRequestEnvelopeWithCodexMultiAgentV2 normalizes official Codex
 // multi-agent input while preserving the complete request envelope.
 func TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx context.Context, headers http.Header, cfg *config.Config, from, to sdktranslator.Format, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
+	req.Body = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, req.Body)
 	return multiagentv2.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, headers, cfg, from, to, req)
 }
 
@@ -167,6 +169,7 @@ func TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx 
 }
 
 func translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat, skipCodexIntNorm bool) ([]byte, bool, error) {
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
 	if !isCompat || (to == sdktranslator.FormatCodex && from != sdktranslator.FormatClaude) {
 		translated := sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: payload}
 		if !skipCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
@@ -198,6 +201,7 @@ func TranslateRequestReturningError(ctx context.Context, headers http.Header, cf
 }
 
 func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat bool) ([]byte, error) {
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
 	needsIntNorm := IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model)
 	if !isCompat {
 		if needsIntNorm {

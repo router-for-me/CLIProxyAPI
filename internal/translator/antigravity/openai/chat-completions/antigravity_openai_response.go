@@ -25,6 +25,7 @@ import (
 type convertCliResponseToOpenAIChatParams struct {
 	UnixTimestamp        int64
 	FunctionIndex        int
+	ImageIndex           int
 	SawResponse          bool   // Tracks whether any upstream response chunk was seen
 	SawToolCall          bool   // Tracks if any tool call was seen in the entire stream
 	SawFinishReason      bool   // Tracks whether finish_reason has been emitted
@@ -404,7 +405,8 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 				if imageCount == 0 {
 					_ = templateDoc.SetRaw("choices.0.delta.images", `[]`)
 				}
-				imageIndex := imageCount
+				imageIndex := params.ImageIndex
+				params.ImageIndex++
 				imageCount++
 				imageDoc := ojson.NewDoc([]byte(`{"type":"image_url","image_url":{"url":""}}`))
 				_ = imageDoc.Set("index", imageIndex)
