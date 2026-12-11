@@ -41,8 +41,22 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 				continue
 			}
 			w.observedAt = observed
-			if existing, ok := candidates[w.Name]; !ok || observed.After(existing.observedAt) {
+			existing, ok := candidates[w.Name]
+			if !ok || observed.After(existing.observedAt) {
 				candidates[w.Name] = w
+				continue
+			}
+			// Only supplement the original observation. Later usage is not evidence
+			// about the windows that caused this denial.
+			if observed.Equal(existing.observedAt) {
+				if existing.ResetAt.IsZero() && !w.ResetAt.IsZero() {
+					existing.ResetAt = w.ResetAt
+					existing.resetObservedAt = w.resetObservedAt
+				}
+				if existing.PeriodSeconds == 0 {
+					existing.PeriodSeconds = w.PeriodSeconds
+				}
+				candidates[w.Name] = existing
 			}
 		}
 	}

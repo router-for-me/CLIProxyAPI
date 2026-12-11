@@ -16,10 +16,11 @@ type QuotaWindowObservation struct {
 	ObservedAt time.Time
 }
 
-// Keep at most three original frames per window: latest usage, duration and
-// reset. Replaying them in receipt order delegates merging to the quota owner.
+// Keep latest usage, duration and reset frames, plus their pre-denial basis.
+// Replaying original receipts delegates merging and recovery to the quota owner.
 type quotaWindowHistory struct {
 	usage, duration, reset *QuotaWindowObservation
+	denial                 *quotaWindowHistory
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
@@ -80,6 +81,65 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		}
 		h.quotaWindows[prefix] = previous
 	}
+	h.recordQuotaStatuses(headers, at)
+}
+
+// Status frames preserve the refusal receipt even after later full windows
+// replace all latest-frame slots. Each pool retains only its newest status.
+func (h *responseHeadersHolder) recordQuotaStatuses(headers http.Header, at time.Time) {
+	for key := range headers {
+		key = http.CanonicalHeaderKey(key)
+		if !strings.HasPrefix(key, "X-Codex-") {
+			continue
+		}
+		pool := ""
+		for _, suffix := range []string{"Allowed", "Limit-Reached"} {
+			if strings.HasSuffix(key, suffix) {
+				pool = strings.TrimSuffix(key, suffix)
+				break
+			}
+		}
+		if pool == "" || len(pool) > 256 {
+			continue
+		}
+		if previous := h.quotaStatuses[pool]; previous != nil && at.Before(previous.ObservedAt) {
+			continue
+		}
+		if h.quotaStatuses[pool] == nil && len(h.quotaStatuses) >= 64 {
+			continue
+		}
+		frame := &QuotaWindowObservation{Headers: make(http.Header), ObservedAt: at}
+		denied := false
+		for _, suffix := range []string{"Allowed", "Limit-Reached"} {
+			value := strings.TrimSpace(headers.Get(pool + suffix))
+			if !strings.EqualFold(value, "true") && !strings.EqualFold(value, "false") {
+				continue
+			}
+			frame.Headers.Set(pool+suffix, value)
+			denied = denied || suffix == "Allowed" && strings.EqualFold(value, "false") || suffix == "Limit-Reached" && strings.EqualFold(value, "true")
+		}
+		if len(frame.Headers) == 0 {
+			continue
+		}
+		if name := h.headers.Get(pool + "Limit-Name"); name != "" && len(name) <= 512 {
+			frame.Headers.Set(pool+"Limit-Name", name)
+		}
+		if h.quotaStatuses == nil {
+			h.quotaStatuses = make(map[string]*QuotaWindowObservation)
+		}
+		h.quotaStatuses[pool] = frame
+		for prefix, window := range h.quotaWindows {
+			if strings.TrimSuffix(strings.TrimSuffix(prefix, "Primary-"), "Secondary-") != pool {
+				continue
+			}
+			window.denial = nil
+			if denied {
+				basis := window
+				window.denial = &basis
+			}
+			h.quotaWindows[prefix] = window
+		}
+	}
 }
 
 // GetQuotaWindowObservations returns independent original frames in receipt order.
@@ -93,15 +153,25 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	}
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
-	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*3)
+	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*6+len(holder.quotaStatuses))
 	seen := make(map[*QuotaWindowObservation]bool)
+	appendFrame := func(frame *QuotaWindowObservation) {
+		if frame != nil && !seen[frame] {
+			seen[frame] = true
+			out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt})
+		}
+	}
 	for _, window := range holder.quotaWindows {
-		for _, frame := range []*QuotaWindowObservation{window.duration, window.reset, window.usage} {
-			if frame != nil && !seen[frame] {
-				seen[frame] = true
-				out = append(out, QuotaWindowObservation{Headers: cloneHTTPHeader(frame.Headers), ObservedAt: frame.ObservedAt})
+		for _, history := range []*quotaWindowHistory{&window, window.denial} {
+			if history != nil {
+				for _, frame := range []*QuotaWindowObservation{history.usage, history.duration, history.reset} {
+					appendFrame(frame)
+				}
 			}
 		}
+	}
+	for _, frame := range holder.quotaStatuses {
+		appendFrame(frame)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ObservedAt.Before(out[j].ObservedAt) })
 	return out

@@ -126,3 +126,37 @@ func TestQuotaWindowHistoryIsBoundedAndPreservesOriginalFrames(t *testing.T) {
 		t.Fatal("history exposes mutable frames")
 	}
 }
+
+func TestQuotaWindowHistoryDenialBasisRemainsBounded(t *testing.T) {
+	ctx := WithResponseHeadersHolder(context.Background())
+	holder := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	frames := []http.Header{
+		{"X-Codex-Primary-Used-Percent": {"20"}},
+		{"X-Codex-Primary-Window-Minutes": {"300"}},
+		{"X-Codex-Primary-Reset-After-Seconds": {"30"}},
+		{"X-Codex-Allowed": {"false"}},
+	}
+	for cycle := 0; cycle < 100; cycle++ {
+		for i, h := range frames {
+			holder.recordQuotaWindows(h, base.Add(time.Duration(cycle*4+i)*time.Second))
+		}
+		if got := len(GetQuotaWindowObservations(ctx)); got > 7 {
+			t.Fatalf("history grew to %d frames", got)
+		}
+	}
+	original := GetQuotaWindowObservations(ctx)
+	holder.recordQuotaWindows(http.Header{"X-Codex-Primary-Used-Percent": {"30"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"3600"}}, base.Add(400*time.Second))
+	retained := GetQuotaWindowObservations(ctx)
+	if len(retained) != len(original)+1 {
+		t.Fatal("full update discarded the original denial basis")
+	}
+	holder.recordQuotaWindows(http.Header{"X-Codex-Allowed": {"true"}}, base.Add(401*time.Second))
+	if len(GetQuotaWindowObservations(ctx)) != 2 {
+		t.Fatal("new status retained old denial history")
+	}
+	SetResponseHeaders(ctx, http.Header{"Retry-After": {"30"}})
+	if len(GetQuotaWindowObservations(ctx)) != 0 {
+		t.Fatal("replacement response retained status history")
+	}
+}

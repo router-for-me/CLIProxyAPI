@@ -407,7 +407,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 	for _, name := range []string{"Primary-", "Secondary-"} {
 		component := prefix + name
 		minutesRaw, usedRaw := q.Signals[component+"Window-Minutes"], q.Signals[component+"Used-Percent"]
-		if minutesRaw == "" && usedRaw == "" {
+		if minutesRaw == "" && usedRaw == "" && codexWindowReset(&Auth{Quota: *q}, component).IsZero() {
 			continue
 		}
 		reported = true
