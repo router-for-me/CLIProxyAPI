@@ -50,7 +50,7 @@ func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.T
 // evidence for the verified model/pool, preserving vendor receipt times and the
 // independent windows carried by a pre-verification in-flight probe.
 func supersedeVerifiedRoutingQuota(auth *Auth, model string, started, now time.Time) bool {
-	if !routingSnapshotExhausted(routingSnapshotForAuth(auth, now, model), now, model) || newerRoutingQuotaBlocksVerify(auth, model, started, now) {
+	if newerRoutingQuotaBlocksVerify(auth, model, started, now) {
 		return false
 	}
 	changed := markNativeQuotaVerified(auth, model, started)

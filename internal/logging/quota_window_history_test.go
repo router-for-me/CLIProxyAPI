@@ -33,3 +33,39 @@ func TestQuotaWindowHistorySurvivesPartialFramesAndIsolatesAttempts(t *testing.T
 		t.Fatal("replacement response retained prior history")
 	}
 }
+
+func TestQuotaWindowHistoryRepeatedExhaustionKeepsResetAndReceipt(t *testing.T) {
+	for _, relative := range []bool{false, true} {
+		t.Run(map[bool]string{false: "absolute", true: "relative"}[relative], func(t *testing.T) {
+			ctx := WithResponseHeadersHolder(context.Background())
+			at := time.Now().Add(-time.Minute)
+			headers := http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}}
+			resetKey, resetValue := "X-Codex-Primary-Reset-At", "1893456000"
+			if relative {
+				resetKey, resetValue = "X-Codex-Primary-Reset-After-Seconds", "3600"
+			}
+			headers.Set(resetKey, resetValue)
+			SetResponseHeadersAt(ctx, headers, at)
+			MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
+			frames := GetQuotaWindowObservations(ctx)
+			if len(frames) != 1 || !frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get(resetKey) != resetValue {
+				t.Fatal("usage-only exhaustion erased complete reset or refreshed receipt")
+			}
+			MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Window-Minutes": {"300"}, resetKey: {resetValue}})
+			if GetQuotaWindowObservations(ctx)[0].Headers.Get("X-Codex-Primary-Used-Percent") != "20" {
+				t.Fatal("complete recovery ignored")
+			}
+		})
+	}
+}
+
+func TestQuotaWindowHistoryDoesNotReuseAlreadyPassedReset(t *testing.T) {
+	ctx := WithResponseHeadersHolder(context.Background())
+	at := time.Now().Add(-time.Minute)
+	SetResponseHeadersAt(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"30"}}, at)
+	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
+	frames := GetQuotaWindowObservations(ctx)
+	if len(frames) != 1 || frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "" {
+		t.Fatal("new exhaustion inherited an already-passed reset")
+	}
+}

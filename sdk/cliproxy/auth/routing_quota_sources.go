@@ -2,11 +2,15 @@ package auth
 
 import "time"
 
-func routingWindowEvidenceAt(w RoutingQuotaWindow, fallback time.Time) time.Time {
-	at := w.observedAt
-	if at.IsZero() {
-		at = fallback
+func routingWindowUsageAt(w RoutingQuotaWindow, fallback time.Time) time.Time {
+	if w.observedAt.IsZero() {
+		return fallback
 	}
+	return w.observedAt
+}
+
+func routingWindowEvidenceAt(w RoutingQuotaWindow, fallback time.Time) time.Time {
+	at := routingWindowUsageAt(w, fallback)
 	if w.deniedAt.After(at) {
 		at = w.deniedAt
 	}
@@ -54,7 +58,7 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 			// A partial denial has its own freshness deadline. Retain the known
 			// usage and its original reset/receipt rather than replacing it or
 			// refreshing its age with the partial observation.
-			if !w.deniedAt.IsZero() && !w.deniedAt.Before(routingWindowEvidenceAt(previous, a.ObservedAt)) {
+			if !w.deniedAt.IsZero() && !w.deniedAt.Before(routingWindowUsageAt(previous, a.ObservedAt)) {
 				out.Windows = append(out.Windows, w)
 			}
 			continue
@@ -62,13 +66,23 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 		if w.RemainingFraction != nil && previous.RemainingFraction == nil {
 			// The same completeness rule applies regardless of source order.
 			out.Windows[match] = w
-			if !previous.deniedAt.IsZero() && !previous.deniedAt.Before(routingWindowEvidenceAt(w, b.ObservedAt)) {
+			if !previous.deniedAt.IsZero() && !previous.deniedAt.Before(routingWindowUsageAt(w, b.ObservedAt)) {
 				out.Windows = append(out.Windows, previous)
 			}
 			continue
 		}
-		if !routingWindowEvidenceAt(w, b.ObservedAt).Before(routingWindowEvidenceAt(previous, a.ObservedAt)) {
-			out.Windows[match] = w
+		winner, loser := previous, w
+		winnerAt := routingWindowUsageAt(previous, a.ObservedAt)
+		if !routingWindowUsageAt(w, b.ObservedAt).Before(winnerAt) {
+			winner, loser = w, previous
+			winnerAt = routingWindowUsageAt(w, b.ObservedAt)
+		}
+		out.Windows[match] = winner
+		if !loser.deniedAt.IsZero() && !loser.deniedAt.Before(winnerAt) {
+			// Denial receipt does not make old usage newer. Preserve a newer
+			// denial independently, with its original observation/reset TTL.
+			loser.RemainingFraction = nil
+			out.Windows = append(out.Windows, loser)
 		}
 	}
 	for _, source := range []*RoutingQuotaSnapshot{a, b} {

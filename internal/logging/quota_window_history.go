@@ -48,6 +48,21 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		if value := h.headers.Get(pool + "Limit-Name"); value != "" && len(value) <= 512 {
 			frame.Set(pool+"Limit-Name", value)
 		}
+		if previous, exists := h.quotaWindows[prefix]; exists {
+			previousUsed, err := strconv.ParseFloat(previous.Headers.Get(prefix+"Used-Percent"), 64)
+			previousReset := time.Time{}
+			if seconds, errReset := strconv.ParseInt(previous.Headers.Get(prefix+"Reset-At"), 10, 64); errReset == nil && seconds > 0 {
+				previousReset = time.Unix(seconds, 0)
+			} else if seconds, errReset := strconv.ParseInt(previous.Headers.Get(prefix+"Reset-After-Seconds"), 10, 64); errReset == nil && seconds >= 0 && seconds <= 365*24*60*60 {
+				previousReset = previous.ObservedAt.Add(time.Duration(seconds) * time.Second)
+			}
+			incomingHasReset := frame.Get(prefix+"Reset-At") != "" || frame.Get(prefix+"Reset-After-Seconds") != ""
+			if err == nil && previousUsed >= 100 && previousReset.After(at) && (errMinutes != nil || minutes <= 0 || !incomingHasReset) {
+				// Repeated exhaustion without atomic reset metadata must not
+				// erase a complete exhausted window or refresh its receipt.
+				continue
+			}
+		}
 		h.quotaWindows[prefix] = QuotaWindowObservation{Headers: frame, ObservedAt: at}
 	}
 }
