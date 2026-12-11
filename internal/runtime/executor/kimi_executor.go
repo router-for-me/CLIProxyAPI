@@ -15,12 +15,12 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -1528,71 +1528,8 @@ func (e *KimiExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 	if auth == nil {
 		return nil, fmt.Errorf("kimi executor: auth is nil")
 	}
-	// Expect refresh_token in metadata for OAuth-based accounts
-	var refreshToken string
-	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["refresh_token"].(string); ok && strings.TrimSpace(v) != "" {
-			refreshToken = v
-		}
-	}
-	if strings.TrimSpace(refreshToken) == "" {
-		// Nothing to refresh
-		return auth, nil
-	}
-
-	domain := kimiauth.ResolveKimiDomainFromAuth(auth)
-	client := kimiauth.NewDeviceFlowClientWithDomainDeviceIDAndProxyURL(e.cfg, domain, resolveKimiDeviceID(auth), auth.ProxyURL)
-	if httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 30*time.Second); httpClient != nil {
-		client.SetHTTPClient(httpClient)
-	}
-	td, err := client.RefreshToken(ctx, refreshToken)
-	if err != nil {
-		return nil, err
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["access_token"] = td.AccessToken
-	if td.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = td.RefreshToken
-	}
-	if td.ExpiresAt > 0 {
-		exp := time.Unix(td.ExpiresAt, 0).UTC().Format(time.RFC3339)
-		auth.Metadata["expired"] = exp
-	}
-	if currentType, ok := auth.Metadata["type"].(string); !ok || currentType == "" {
-		if kimiauth.IsKimiAIDomain(domain) {
-			auth.Metadata["type"] = "kimi-ai"
-		} else {
-			auth.Metadata["type"] = "kimi"
-		}
-	}
-	if _, ok := auth.Metadata["domain"]; !ok {
-		auth.Metadata["domain"] = domain
-	}
-	if _, ok := auth.Metadata["base_url"]; !ok {
-		auth.Metadata["base_url"] = helps.ResolveKimiBaseURL(auth)
-	}
-	if storage, ok := auth.Storage.(*kimiauth.KimiTokenStorage); ok && storage != nil {
-		newStorage := *storage
-		newStorage.AccessToken = td.AccessToken
-		if td.RefreshToken != "" {
-			newStorage.RefreshToken = td.RefreshToken
-		}
-		if td.ExpiresAt > 0 {
-			newStorage.Expired = time.Unix(td.ExpiresAt, 0).UTC().Format(time.RFC3339)
-		}
-		if newStorage.Domain == "" {
-			newStorage.Domain = domain
-		}
-		if newStorage.BaseURL == "" {
-			newStorage.BaseURL = helps.ResolveKimiBaseURL(auth)
-		}
-		auth.Storage = &newStorage
-	}
-	now := time.Now().Format(time.RFC3339)
-	auth.Metadata["last_refresh"] = now
-	return auth, nil
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 30*time.Second)
+	return sdkauth.RefreshKimi(ctx, e.cfg, auth, client)
 }
 
 // applyKimiHeaders sets required headers for Kimi API requests.
@@ -1614,49 +1551,10 @@ func applyKimiHeaders(r *http.Request, token string, stream bool) {
 	r.Header.Set("Accept", "application/json")
 }
 
-func resolveKimiDeviceIDFromAuth(auth *cliproxyauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-
-	deviceIDRaw, ok := auth.Metadata["device_id"]
-	if !ok {
-		return ""
-	}
-
-	deviceID, ok := deviceIDRaw.(string)
-	if !ok {
-		return ""
-	}
-
-	return strings.TrimSpace(deviceID)
-}
-
-func resolveKimiDeviceIDFromStorage(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-
-	storage, ok := auth.Storage.(*kimiauth.KimiTokenStorage)
-	if !ok || storage == nil {
-		return ""
-	}
-
-	return strings.TrimSpace(storage.DeviceID)
-}
-
-func resolveKimiDeviceID(auth *cliproxyauth.Auth) string {
-	deviceID := resolveKimiDeviceIDFromAuth(auth)
-	if deviceID != "" {
-		return deviceID
-	}
-	return resolveKimiDeviceIDFromStorage(auth)
-}
-
 func applyKimiHeadersWithAuth(r *http.Request, token string, stream bool, auth *cliproxyauth.Auth) {
 	applyKimiHeaders(r, token, stream)
 
-	if deviceID := resolveKimiDeviceID(auth); deviceID != "" {
+	if deviceID := sdkauth.KimiDeviceID(auth); deviceID != "" {
 		r.Header.Set("X-Msh-Device-Id", deviceID)
 	}
 }

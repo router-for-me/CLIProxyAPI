@@ -191,3 +191,56 @@ func refreshRetryBlocked(a *Auth) bool {
 	return a != nil && !a.Disabled && a.Status != StatusDisabled && a.Unavailable && a.RefreshError != nil &&
 		!a.NextRefreshAfter.IsZero() && !a.RequiresSignIn && !isTerminalRefreshError(a, a.RefreshError)
 }
+
+// IsTerminalCredentialRefresh reports whether the credential needs fresh authorization.
+func IsTerminalCredentialRefresh(a *Auth, err error) bool { return isTerminalRefreshError(a, err) }
+
+// CodexGrantAvailability identifies the partitions a host can acquire. A managed
+// execution node can request an acquisition without possessing the grant itself.
+type CodexGrantAvailability struct {
+	Outer, SIWC                 bool
+	RejectedOuter, RejectedSIWC bool
+}
+
+// CodexGrantRefreshOptions describes the host and changes observed since its first read.
+type CodexGrantRefreshOptions struct {
+	ManagedByHome, Force, Explicit bool
+	RotatedOuter, RotatedSIWC      bool
+}
+
+// CodexGrantRefreshPlan rechecks both partitions after reading authoritative storage.
+// Explicit refreshes honor the SIWC server's earliest renewal time.
+func CodexGrantRefreshPlan(a *Auth, now time.Time, opts CodexGrantRefreshOptions) CodexGrantAvailability {
+	if a == nil {
+		return CodexGrantAvailability{}
+	}
+	_, hasOuter, outer := CodexOuterNeedsRefresh(a, now)
+	if opts.ManagedByHome && !hasOuter {
+		hasOuter = true
+		if exp, ok := a.OuterExpirationTime(); ok && !exp.IsZero() {
+			outer = !exp.After(now.Add(CodexOuterRefreshLead))
+		}
+	}
+	_, hasSIWC, siwc := codexSIWCNeedsRefresh(a, now, opts.ManagedByHome)
+	if opts.Force || (opts.Explicit && !opts.RotatedOuter) {
+		outer = hasOuter
+	}
+	if opts.Force || (opts.Explicit && !opts.RotatedSIWC) {
+		siwc = hasSIWC
+	}
+	if earliest, ok := a.SIWCEarliestRefreshTime(); ok && now.Before(earliest) {
+		siwc = false
+	}
+	plan := CodexGrantAvailability{Outer: outer, SIWC: siwc}
+	if outer && !opts.RotatedOuter && a.RejectedRefreshToken != "" && authRefreshToken(a) == strings.TrimSpace(a.RejectedRefreshToken) {
+		plan.RejectedOuter = true
+		plan.Outer = false
+	}
+	nested, _ := a.Metadata["siwc"].(map[string]any)
+	token, _ := nested["refresh_token"].(string)
+	if siwc && !opts.RotatedSIWC && a.RejectedSIWCRefreshToken != "" && strings.TrimSpace(token) == strings.TrimSpace(a.RejectedSIWCRefreshToken) {
+		plan.RejectedSIWC = true
+		plan.SIWC = false
+	}
+	return plan
+}

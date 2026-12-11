@@ -120,6 +120,36 @@ func refreshGrantKey(clientID, token string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(clientID+"\x00"+token)))
 }
 
+// LegacyOuterGrantClaim returns only metadata fences tied to this exact grant.
+func LegacyOuterGrantClaim(metadata map[string]any) string {
+	token, _ := metadata["refresh_token"].(string)
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	outcomes, _ := metadata["codex_refresh_outcomes"].(map[string]any)
+	outer, _ := outcomes["outer"].(map[string]any)
+	key, _ := outer["grant_sha256"].(string)
+	stage, _ := outer["stage"].(string)
+	if stage != "" && key == refreshGrantKey(ClientID, token) {
+		return key
+	}
+	return ""
+}
+
+// PreserveLegacyClaim reserves an ambiguous historic grant while preserving any completed receipt.
+func (o *CodexAuth) PreserveLegacyClaim(ctx context.Context, metadata map[string]any) error {
+	key := LegacyOuterGrantClaim(metadata)
+	if key == "" {
+		return nil
+	}
+	_, err := o.journal(ctx).RefreshClaim(ctx, key)
+	if err != nil {
+		return &RefreshOutcomeUnknownError{Stage: "legacy-claim", Cause: err}
+	}
+	return nil
+}
+
 func (o *CodexAuth) journal(ctx context.Context) RefreshJournal {
 	if journal, ok := ctx.Value(refreshJournalContextKey{}).(RefreshJournal); ok && journal != nil {
 		return journal
