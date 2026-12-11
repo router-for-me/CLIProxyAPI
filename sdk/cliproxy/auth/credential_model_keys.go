@@ -98,10 +98,10 @@ func newerCredentialModelState(old, current *ModelState) bool {
 	}
 	// Reset is a watermark only for quota-derived failures. A model 403 can
 	// predate a reset and still carry its original independent deadline.
-	if current.QuotaResetAt.After(a) && quotaOnlyModel(old) {
+	if !current.QuotaResetAt.IsZero() && !a.After(current.QuotaResetAt) && quotaOnlyModel(old) {
 		return false
 	}
-	if old.QuotaResetAt.After(b) && quotaOnlyModel(current) {
+	if !old.QuotaResetAt.IsZero() && !b.After(old.QuotaResetAt) && quotaOnlyModel(current) {
 		return true
 	}
 	return a.After(b)

@@ -42,3 +42,16 @@ func TestMixedNodeModelFeedbackUsesSharedExecutionAndResetClocks(t *testing.T) {
 		})
 	}
 }
+
+func TestResetAtLegacyExecutionTimeClearsOnlyQuota(t *testing.T) {
+	reset := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	canonical := &ModelState{Status: StatusActive, UpdatedAt: reset, QuotaResetAt: reset}
+	states := map[string]*ModelState{"devin/m": canonical, "m": {UpdatedAt: reset, Unavailable: true, Quota: QuotaState{Exceeded: true}}}
+	if keys := ResolveCredentialModelKeys("devin", "devin/m", "", states, identityModelState); keys.Current != "devin/m" {
+		t.Fatal("quota at the reset watermark was reopened")
+	}
+	states["m"] = &ModelState{LastError: &Error{HTTPStatus: 403}, UpdatedAt: reset.Add(-time.Second), NextRetryAfter: reset.Add(time.Hour), Unavailable: true}
+	if keys := ResolveCredentialModelKeys("devin", "devin/m", "", states, identityModelState); keys.Current != "m" {
+		t.Fatal("a reset-only row cleared an independent failure")
+	}
+}
