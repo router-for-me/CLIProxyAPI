@@ -185,7 +185,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
-	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || antigravityRefreshSettings(previousCfg) != antigravityRefreshSettings(cfg) {
+	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || RefreshPolicyForConfig(previousCfg) != RefreshPolicyForConfig(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
@@ -3773,13 +3773,7 @@ func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState
 		// stale marker cannot suppress snapshotting a fresh block.
 		if (otherState.credentialQuotaPropagated || otherState.Quota.Reason == "credential_quota") &&
 			!prevAuthCredActive {
-			if shadow := otherState.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
-				preservedSeq := shadow.cooldownRecordedSeq
-				*otherState = *shadow.cloneShallow()
-				otherState.cooldownRecordedSeq = preservedSeq
-			} else {
-				resetModelState(otherState, now)
-			}
+			releaseModelWrap(otherState, now)
 		}
 		// On first wrap, preserve the sibling's independent layer
 		// beneath the propagated credential quota (issue #6690):
@@ -3842,13 +3836,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 			continue
 		}
 		if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
-			if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
-				preservedSeq := shadow.cooldownRecordedSeq
-				*state = *shadow.cloneShallow()
-				state.cooldownRecordedSeq = preservedSeq
-			} else {
-				resetModelState(state, now)
-			}
+			releaseModelWrap(state, now)
 		}
 	}
 	clearTOSViolationMetadata(auth)
@@ -5014,21 +5002,12 @@ func isTOSViolationResultError(err *Error) bool {
 		strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation")
 }
 
-type antigravityRefreshPolicy struct{ mode, lead string }
-
-func antigravityRefreshSettings(cfg *internalconfig.Config) antigravityRefreshPolicy {
-	if cfg == nil {
-		return antigravityRefreshPolicy{}
-	}
-	return antigravityRefreshPolicy{cfg.Antigravity.RefreshMode, cfg.Antigravity.RefreshLead}
-}
-
-func (m *Manager) antigravityRefreshPolicy(auth *Auth) antigravityRefreshPolicy {
+func (m *Manager) antigravityRefreshPolicy(auth *Auth) RefreshPolicy {
 	if m == nil || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
-		return antigravityRefreshPolicy{}
+		return RefreshPolicy{}
 	}
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	return antigravityRefreshSettings(cfg)
+	return RefreshPolicyForConfig(cfg)
 }
 
 func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {

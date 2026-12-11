@@ -36,6 +36,26 @@ func (p RefreshPolicy) Lead(provider string, fallback *time.Duration) *time.Dura
 	return fallback
 }
 
+// AntigravityRequestTokenSafetyWindow is the minimum remaining token lifetime
+// used at dispatch when no provider-specific lead was configured.
+const AntigravityRequestTokenSafetyWindow = 5 * time.Minute
+
+func (p RefreshPolicy) AntigravityRequestWindow() time.Duration {
+	if p.lead > 0 {
+		return p.lead
+	}
+	return AntigravityRequestTokenSafetyWindow
+}
+
+// AntigravityRequestTokenReady applies the executor's token lifetime check.
+func (p RefreshPolicy) AntigravityRequestTokenReady(a *Auth, now time.Time) bool {
+	if a == nil || AntigravityAccessToken(a) == "" {
+		return false
+	}
+	expiry, ok := a.ExpirationTime()
+	return ok && expiry.After(now.Add(p.AntigravityRequestWindow()))
+}
+
 // NextTokenRefresh returns the next check based on the observed token lifetime.
 func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead *time.Duration) (time.Time, bool) {
 	var next time.Time
@@ -75,4 +95,99 @@ func TokenRefreshDue(now, last, expiry time.Time, preferred time.Duration, lead 
 // IsAntigravityTOSPayload recognizes a structured suspension in a provider response.
 func IsAntigravityTOSPayload(status int, body string) bool {
 	return isStructuredAntigravityTOSPayload(status, body)
+}
+
+// RefreshCapabilities describes acquisition paths supplied by the host.
+// A partial scheduling projection may omit tokens that exist in the full row.
+type RefreshCapabilities struct {
+	RuntimeEvaluator    bool
+	AcquireMissingToken bool
+	CheckUnknownExpiry  bool
+	QuotaRevalidation   bool
+	RetryBlocked        bool
+}
+
+// CredentialRefreshCheck separates the next timer from a runtime evaluator,
+// which must only run when the caller actually checks whether work is due.
+type CredentialRefreshCheck struct {
+	Next            time.Time
+	EvaluateRuntime bool
+}
+
+// CredentialCheck resolves the next refresh from the credential, config and
+// runtime override. An empty Next removes the credential from the refresh loop.
+func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Duration, background bool, caps RefreshCapabilities) CredentialRefreshCheck {
+	if a == nil || (background && !p.Background(a.Provider) && !caps.RetryBlocked) ||
+		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
+		return CredentialRefreshCheck{}
+	}
+	if !caps.RuntimeEvaluator && caps.QuotaRevalidation {
+		if at, ok := DevinQuotaRevalidateAt(a, now); ok {
+			return CredentialRefreshCheck{Next: laterTime(now, laterTime(at, a.NextRefreshAfter))}
+		}
+	}
+	if a.NextRefreshAfter.After(now) {
+		return CredentialRefreshCheck{Next: a.NextRefreshAfter}
+	}
+	if authHasUnchangedRejectedRefreshToken(a) {
+		if a.HasValidAccessToken(now) {
+			if exp, ok := a.AccessTokenExpirationTime(); ok && exp.After(now) {
+				return CredentialRefreshCheck{Next: exp}
+			}
+			return CredentialRefreshCheck{}
+		}
+		if a.Disabled || a.Status == StatusDisabled {
+			return CredentialRefreshCheck{}
+		}
+		return CredentialRefreshCheck{Next: now}
+	}
+	if a.AuthKind() == AuthKindAPIKey {
+		return CredentialRefreshCheck{}
+	}
+	if interval <= 0 {
+		interval = refreshCheckInterval
+	}
+	if caps.RuntimeEvaluator {
+		return CredentialRefreshCheck{Next: now.Add(interval), EvaluateRuntime: true}
+	}
+	if caps.RetryBlocked {
+		return CredentialRefreshCheck{Next: now}
+	}
+	if siwc, ok, _ := CodexSIWCNeedsRefresh(a, now); ok {
+		if outer, has, _ := CodexOuterNeedsRefresh(a, now); has && outer.Before(siwc) {
+			siwc = outer
+		}
+		return CredentialRefreshCheck{Next: laterTime(siwc, now)}
+	}
+	if caps.AcquireMissingToken {
+		return CredentialRefreshCheck{Next: now}
+	}
+	last := a.LastRefreshedAt
+	if last.IsZero() {
+		last, _ = authLastRefreshTimestamp(a)
+	}
+	expiry, _ := a.ExpirationTime()
+	preferred := authPreferredInterval(a)
+	var lead *time.Duration
+	if preferred <= 0 {
+		lead = p.Lead(a.Provider, ProviderRefreshLead(a.Provider, a.Runtime))
+		if caps.CheckUnknownExpiry && expiry.IsZero() && lead != nil {
+			return CredentialRefreshCheck{Next: now.Add(interval)}
+		}
+	}
+	next, _ := NextTokenRefresh(now, last, expiry, preferred, lead)
+	return CredentialRefreshCheck{Next: next}
+}
+
+func standaloneRefreshCapabilities(a *Auth) RefreshCapabilities {
+	if a == nil {
+		return RefreshCapabilities{}
+	}
+	_, custom := a.Runtime.(RefreshEvaluator)
+	return RefreshCapabilities{RuntimeEvaluator: custom, QuotaRevalidation: true, RetryBlocked: refreshRetryBlocked(a)}
+}
+
+func refreshRetryBlocked(a *Auth) bool {
+	return a != nil && !a.Disabled && a.Status != StatusDisabled && a.Unavailable && a.RefreshError != nil &&
+		!a.NextRefreshAfter.IsZero() && !a.RequiresSignIn && !isTerminalRefreshError(a, a.RefreshError)
 }

@@ -199,7 +199,7 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
 		return false
 	}
-	if e.credentialPolicy != "" && !credentialPolicyAllows(e.credentialPolicy, auth) {
+	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
 		return false
 	}
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
@@ -2897,8 +2897,8 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if m != nil && m.HomeEnabled() {
 		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
 	}
-	policy = normalizeCredentialPolicy(policy)
-	if policy == "" {
+	policy, valid := NormalizeCredentialPolicy(policy)
+	if !valid || policy == "" {
 		return nil, &Error{Code: "invalid_credential_policy", Message: "credential policy is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 	if ctx == nil {
@@ -2909,7 +2909,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}
-	if selected == nil || !credentialPolicyAllows(policy, selected) {
+	if selected == nil || !CredentialPolicyAllows(policy, selected) {
 		return nil, &Error{Code: "auth_not_found", Message: "selector returned no eligible auth"}
 	}
 	if m.HomeEnabled() {
@@ -2920,8 +2920,8 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 
 // SelectHomeAuthWithCredentialPolicy selects a policy-constrained Home dispatch while retaining its execution scope.
 func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provider, model, policy string, opts cliproxyexecutor.Options) (*HomeDispatchSelection, error) {
-	policy = normalizeCredentialPolicy(policy)
-	if policy == "" {
+	policy, valid := NormalizeCredentialPolicy(policy)
+	if !valid || policy == "" {
 		return nil, &Error{Code: "invalid_credential_policy", Message: "credential policy is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 	if m == nil || !m.HomeEnabled() {
@@ -2941,7 +2941,7 @@ func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provid
 			return nil, errSelection
 		}
 		providerMatches := strings.TrimSpace(provider) == "" || strings.EqualFold(strings.TrimSpace(selection.Provider), strings.TrimSpace(provider))
-		policyMatches := credentialPolicyAllows(policy, selection.Auth)
+		policyMatches := CredentialPolicyAllows(policy, selection.Auth)
 		if providerMatches && policyMatches {
 			return selection, nil
 		}
