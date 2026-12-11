@@ -3,9 +3,10 @@ package auth
 import "time"
 
 type routingWindowChoice struct {
-	replace      bool
-	exhaustionAt time.Time
-	resetAt      time.Time
+	replace         bool
+	exhaustionAt    time.Time
+	resetAt         time.Time
+	resetObservedAt time.Time
 }
 
 // Usage and reset-only metadata keep separate receipts. Unknown usage cannot
@@ -18,10 +19,10 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	known := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil || w.healthyStatus }
 	if !known(incoming) && known(previous) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt) && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incomingBase, incoming.ResetAt, previous.observedAt) &&
 		(previous.ResetAt.IsZero() || incomingBase.After(previousBase)) {
-		return routingWindowChoice{resetAt: incoming.ResetAt}
+		return routingWindowChoice{resetAt: incoming.ResetAt, resetObservedAt: incomingBase}
 	}
 	if known(incoming) && !known(previous) && routingEvidenceWithinAge(incoming.observedAt, previous.observedAt) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
-		return routingWindowChoice{replace: true, resetAt: previous.ResetAt}
+		return routingWindowChoice{replace: true, resetAt: previous.ResetAt, resetObservedAt: previousBase}
 	}
 	if exhausted(incoming) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
 		if incoming.observedAt.After(previous.observedAt) {
@@ -57,13 +58,14 @@ func (q *QuotaState) retainRoutingExhaustion(component string, at time.Time) boo
 // Normalized sources use the same choice as native adapters, including reset
 // inheritance and the independent receipt of a newer exhaustion observation.
 func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, loser RoutingQuotaWindow) {
-	choice := chooseRoutingWindow(incoming, previous, incoming.observedAt, previous.observedAt, true)
+	choice := chooseRoutingWindow(incoming, previous, routingWindowResetReceipt(incoming), routingWindowResetReceipt(previous), true)
 	winner, loser = previous, incoming
 	if choice.replace {
 		winner, loser = incoming, previous
 	}
 	if !choice.resetAt.IsZero() {
 		winner.ResetAt = choice.resetAt
+		winner.resetObservedAt = choice.resetObservedAt
 	}
 	if choice.exhaustionAt.After(winner.observedAt) {
 		zero := 0.0
@@ -112,6 +114,7 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 	}
 	at := routingQuotaComponentAt(src, component)
 	q.poolObservedAt[component] = at
+	q.poolObservedAt[component+"Reset-Receipt"] = routingQuotaResetReceipt(src, component)
 	delete(q.poolObservedAt, component+"Exhaustion-Receipt")
 	if exhaustionAt.After(at) {
 		q.poolObservedAt[component+"Exhaustion-Receipt"] = exhaustionAt
@@ -129,4 +132,27 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 		q.ObservedAt = latest
 	}
 	q.observationModel, q.observationRouteModel = src.observationModel, src.observationRouteModel
+}
+
+// Reset metadata can arrive without usage. Its own receipt controls metadata
+// freshness, while the component receipt continues to control usage freshness.
+func routingQuotaResetReceipt(q QuotaState, component string) time.Time {
+	if at, ok := q.poolObservedAt[component+"Reset-Receipt"]; ok {
+		return at
+	}
+	return routingQuotaComponentAt(q, component)
+}
+
+func routingWindowResetReceipt(w RoutingQuotaWindow) time.Time {
+	if !w.resetObservedAt.IsZero() {
+		return w.resetObservedAt
+	}
+	return w.observedAt
+}
+
+func (q *QuotaState) recordRoutingResetReceipt(component string, at time.Time) {
+	if q.poolObservedAt == nil {
+		q.poolObservedAt = make(map[string]time.Time)
+	}
+	q.poolObservedAt[component+"Reset-Receipt"] = at
 }

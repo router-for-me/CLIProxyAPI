@@ -23,18 +23,32 @@ type quotaWindowHistory struct {
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
+	prefixes := make(map[string]bool)
 	for key := range headers {
 		key = http.CanonicalHeaderKey(key)
-		if !strings.HasPrefix(key, "X-Codex-") || !strings.HasSuffix(key, "Used-Percent") {
+		if !strings.HasPrefix(key, "X-Codex-") {
 			continue
 		}
-		prefix := strings.TrimSuffix(key, "Used-Percent")
-		if len(prefix) > 256 || !(strings.HasSuffix(prefix, "Primary-") || strings.HasSuffix(prefix, "Secondary-")) {
-			continue
+		for _, suffix := range []string{"Used-Percent", "Window-Minutes", "Reset-At", "Reset-After-Seconds"} {
+			if !strings.HasSuffix(key, suffix) {
+				continue
+			}
+			prefix := strings.TrimSuffix(key, suffix)
+			if len(prefix) <= 256 && (strings.HasSuffix(prefix, "Primary-") || strings.HasSuffix(prefix, "Secondary-")) {
+				prefixes[prefix] = true
+			}
 		}
-		raw := strings.TrimSpace(headers.Get(key))
+	}
+	for prefix := range prefixes {
+		raw := strings.TrimSpace(headers.Get(prefix + "Used-Percent"))
 		used, err := strconv.ParseFloat(raw, 64)
-		if len(raw) > 512 || err != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
+		hasUsage := len(raw) <= 512 && err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0
+		absolute, errAbsolute := strconv.ParseInt(headers.Get(prefix+"Reset-At"), 10, 64)
+		relative, errRelative := strconv.ParseInt(headers.Get(prefix+"Reset-After-Seconds"), 10, 64)
+		hasReset := errAbsolute == nil && absolute > 0 || errRelative == nil && relative >= 0 && relative <= 31*24*60*60
+		minutes, errMinutes := strconv.ParseInt(headers.Get(prefix+"Window-Minutes"), 10, 64)
+		hasDuration := errMinutes == nil && minutes > 0 && minutes <= 365*24*60
+		if !hasUsage && !hasReset && !hasDuration {
 			continue
 		}
 		if h.quotaWindows == nil {
@@ -55,15 +69,13 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 			frame.Headers.Set(pool+"Limit-Name", value)
 		}
 		newer := func(old *QuotaWindowObservation) bool { return old == nil || !at.Before(old.ObservedAt) }
-		if newer(previous.usage) {
+		if hasUsage && newer(previous.usage) {
 			previous.usage = frame
 		}
-		if frame.Headers.Get(prefix+"Window-Minutes") != "" && newer(previous.duration) {
+		if hasDuration && newer(previous.duration) {
 			previous.duration = frame
 		}
-		absolute, errAbsolute := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-At"), 10, 64)
-		relative, errRelative := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-After-Seconds"), 10, 64)
-		if (errAbsolute == nil && absolute > 0 || errRelative == nil && relative >= 0 && relative <= 31*24*60*60) && newer(previous.reset) {
+		if hasReset && newer(previous.reset) {
 			previous.reset = frame
 		}
 		h.quotaWindows[prefix] = previous

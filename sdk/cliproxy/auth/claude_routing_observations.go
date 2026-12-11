@@ -16,7 +16,7 @@ var claudeRoutingWindows = []struct {
 
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
-	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix)}
+	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaResetReceipt(q, prefix)}
 	if reset, ok := util.ParseQuotaResetTimestamp(q.Signals[prefix+"Reset"]); ok {
 		w.ResetAt = reset
 	}
@@ -40,11 +40,12 @@ func claudeHealthyWindowReset(newer, older QuotaState, name string, period int64
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
 	if (incoming.RemainingFraction == nil && !incoming.healthyStatus) || (incoming.RemainingFraction != nil && *incoming.RemainingFraction == 0) || strings.TrimSpace(newer.Signals[prefix+"Reset"]) != "" ||
 		incoming.observedAt.Before(previous.observedAt) || !previous.ResetAt.After(incoming.observedAt) ||
-		!routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt) {
+		!routingEvidenceWithinWindow(routingQuotaResetReceipt(older, prefix), previous.ResetAt, incoming.observedAt) {
 		return newer, false
 	}
 	newer = newer.Clone()
 	newer.Signals[prefix+"Reset"] = previous.ResetAt.Format(time.RFC3339Nano)
+	newer.recordRoutingResetReceipt(prefix, routingQuotaResetReceipt(older, prefix))
 	return newer, true
 }
 
@@ -66,7 +67,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		previous, exists := claudeRoutingWindow(dst, window.name, window.seconds)
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
-		choice := chooseRoutingWindow(incoming, previous, routingQuotaComponentAt(src, prefix), routingQuotaComponentAt(dst, prefix), exists)
+		choice := chooseRoutingWindow(incoming, previous, routingQuotaResetReceipt(src, prefix), routingQuotaResetReceipt(dst, prefix), exists)
 		if !choice.resetAt.IsZero() {
 			target := &dst
 			if choice.replace {
@@ -74,6 +75,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 				target = &src
 			}
 			target.Signals[prefix+"Reset"] = choice.resetAt.Format(time.RFC3339Nano)
+			target.recordRoutingResetReceipt(prefix, choice.resetObservedAt)
 			changed = true
 		}
 		if !choice.replace {

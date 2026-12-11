@@ -122,8 +122,10 @@ func TestRoutingQuotaCodexExhaustionWithoutDuration(t *testing.T) {
 					if !routingQuotaExhausted(current, now, model) {
 						t.Fatal("missing duration discarded explicit exhaustion")
 					}
+					// A later reset-only frame replaces the earlier deadline, but
+					// cannot extend exhaustion beyond the original usage lifetime.
 					want := old.Add(routingQuotaMaxAge)
-					if hasReset {
+					if hasReset && !partial {
 						want = reset
 					}
 					if got := routingQuotaRetryAt(context.Background(), current, now, model); !got.Equal(want) {

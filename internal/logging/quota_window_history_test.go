@@ -14,8 +14,8 @@ func TestQuotaWindowHistorySurvivesPartialFramesAndIsolatesAttempts(t *testing.T
 	SetResponseHeadersAt(ctx, full, at)
 	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Reset-After-Seconds": {"7200"}})
 	frames := GetQuotaWindowObservations(ctx)
-	if len(frames) != 1 || !frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "3600" {
-		t.Fatal("partial frame changed complete history")
+	if len(frames) != 2 || !frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "3600" || frames[1].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "7200" || frames[1].Headers.Get("X-Codex-Primary-Used-Percent") != "" {
+		t.Fatal("reset-only frame lost its original receipt or synthesized usage")
 	}
 	frames[0].Headers.Set("X-Codex-Primary-Used-Percent", "20")
 	if GetQuotaWindowObservations(ctx)[0].Headers.Get("X-Codex-Primary-Used-Percent") != "100" {
