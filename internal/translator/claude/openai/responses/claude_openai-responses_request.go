@@ -209,6 +209,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	names := buildClaudeToolNames(root, toolSearch)
 	allDescriptors := responsesToolDescriptors(root, toolSearch)
 	winners := responsesToolWinners(root, toolSearch)
+	declWinners := winners
 	// Native tool search declares discovered tools as deferred and replays
 	// search results as tool_reference blocks, which keeps the cached prefix.
 	nativeToolSearch := responsesClientToolSearchWins(allDescriptors)
@@ -604,7 +605,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			if namespaceName := strings.TrimSpace(item.Get("namespace").String()); namespaceName != "" {
 				// Rebuild the qualified name emitted by the previous Responses turn.
 				name = qualifyResponsesNamespaceToolName(namespaceName, name)
-			} else if d, ok := uniqueNamespaceChildWinner(winners, name); ok {
+			} else if d, ok := uniqueNamespaceChildWinner(declWinners, name); ok {
 				// Repair historical tool calls missing namespace (e.g. bare "exec"
 				// when "functions__exec" is the sole declared namespace child) so
 				// Claude sees the declared qualified name.

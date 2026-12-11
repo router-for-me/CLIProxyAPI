@@ -75,6 +75,28 @@ func TestConvertOpenAIResponsesRequestToClaude_DoesNotAliasAmbiguousOrDirectBare
 			t.Fatalf("ambiguous replayed tool_use.name = %q, want exec", got)
 		}
 	})
+	t.Run("direct_wins_even_when_allowed_tools_restricts_current_turn_to_namespace", func(t *testing.T) {
+		raw := []byte(`{
+			"model":"claude-test",
+			"tools":[{"type":"function","name":"exec","parameters":{"type":"object","properties":{}}}],
+			"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"namespace","name":"functions"}]},
+			"input":[
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}
+				]},
+				{"type":"function_call","call_id":"call_dir_allowed","name":"exec","arguments":"{}"},
+				{"type":"function_call_output","call_id":"call_dir_allowed","output":"ok"}
+			]
+		}`)
+		body, errConvert := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
+		if errConvert != nil {
+			t.Fatal(errConvert)
+		}
+		root := util.ParseGJSONBytesNoCopy(body)
+		if got := root.Get("messages.0.content.0.name").String(); got != "exec" {
+			t.Fatalf("replayed tool_use.name under allowed_tools = %q, want exec", got)
+		}
+	})
 }
 
 func TestConvertClaudeResponseToOpenAIResponses_RestoresBareNamespaceCustomToolCall(t *testing.T) {
