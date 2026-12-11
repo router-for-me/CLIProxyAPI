@@ -12,9 +12,9 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
@@ -330,15 +330,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	}
 	// For codex auth files, extract plan_type from metadata or JWT id_token.
 	if provider == "codex" {
-		if ptRaw, ok := metadata["plan_type"].(string); ok && strings.TrimSpace(ptRaw) != "" {
-			a.Attributes["plan_type"] = strings.TrimSpace(ptRaw)
-		} else if idTokenRaw, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-			if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-				a.Attributes["plan_type"] = claims.GetPlanType()
-			} else {
-				a.Attributes["plan_type"] = codex.DefaultPlanType
-			}
-		}
+		sdkauth.ApplyCodexPlan(metadata, a.Attributes)
 	}
 	a.BindFileSnapshot(fullPath, data)
 	return []*coreauth.Auth{a}, false, nil
