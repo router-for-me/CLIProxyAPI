@@ -216,7 +216,7 @@ func routingQuotaAuthForModel(auth *Auth, models ...string) *Auth {
 		model = canonicalModelKey(models[0])
 	}
 	claude := strings.EqualFold(auth.Provider, "claude")
-	if model == "" && !claude {
+	if model == "" && !claude && !codex {
 		if auth.Quota.observationModel == "" {
 			if strings.EqualFold(auth.Provider, "devin") {
 				copyAuth := *auth

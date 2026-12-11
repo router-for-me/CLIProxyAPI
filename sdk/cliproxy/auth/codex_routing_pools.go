@@ -336,6 +336,9 @@ func codexRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
 	sources := make([]observation, 0, len(auth.ModelStates)+len(auth.Quota.routingPools)+1)
 	side := false
 	collect := func(q QuotaState) {
+		if model == "" && q.observationModel != "" {
+			return
+		}
 		candidate := *auth
 		candidate.Quota = q
 		prefix := codexRoutingQuotaPrefix(&candidate, model)

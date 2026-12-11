@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -430,22 +431,7 @@ func hasHeaderCaseInsensitive(h http.Header, target string) bool {
 }
 
 func parseUnixOrTimestamp(raw string) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}, false
-	}
-	if sec, err := strconv.ParseFloat(raw, 64); err == nil && sec > 0 {
-		secInt := int64(sec)
-		nsec := int64((sec - float64(secInt)) * 1e9)
-		return time.Unix(secInt, nsec), true
-	}
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t, true
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		return t, true
-	}
-	return time.Time{}, false
+	return util.ParseQuotaResetTimestamp(raw)
 }
 
 func parseRetryAfterHeader(raw string, now time.Time) (time.Time, bool) {

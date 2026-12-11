@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 var claudeRoutingWindows = []struct {
@@ -30,9 +32,8 @@ func claudeRoutingWindowAt(q QuotaState, prefix string) time.Time {
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
 	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: claudeRoutingWindowAt(q, prefix)}
-	seconds, err := strconv.ParseInt(q.Signals[prefix+"Reset"], 10, 64)
-	if err == nil && seconds > 0 {
-		w.ResetAt = time.Unix(seconds, 0)
+	if reset, ok := util.ParseQuotaResetTimestamp(q.Signals[prefix+"Reset"]); ok {
+		w.ResetAt = reset
 	}
 	used, err := strconv.ParseFloat(q.Signals[prefix+"Utilization"], 64)
 	if err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 {
