@@ -394,7 +394,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
+	httpReq.Header.Set("User-Agent", antigravityTurnUserAgent(ctx, auth, e.cfg))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}

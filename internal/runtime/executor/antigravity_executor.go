@@ -302,12 +302,42 @@ func antigravityALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []str
 // pool, whose requests apply custom headers last (util.ApplyCustomHeadersFromAttrs):
 // those of a static header:User-Agent, else antigravityALPNProtocols.
 func antigravityInferenceALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []string {
+	return antigravityInferenceALPNProtocolsForContext(context.Background(), auth, cfg)
+}
+
+// antigravityInferenceALPNProtocolsForContext is antigravityInferenceALPNProtocols
+// for a turn: without a static header:User-Agent it follows the turn's User-Agent
+// snapshot (antigravityTurnUserAgent).
+func antigravityInferenceALPNProtocolsForContext(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []string {
 	if auth != nil {
 		if userAgent := misc.AntigravityStaticCustomUserAgent(auth.Attributes); userAgent != "" {
 			return misc.AntigravityALPNProtocolsForUserAgent(userAgent)
 		}
 	}
-	return antigravityALPNProtocols(auth, cfg)
+	return misc.AntigravityALPNProtocolsForUserAgent(antigravityTurnUserAgent(ctx, auth, cfg))
+}
+
+type antigravityTurnUserAgentKey struct{}
+
+// withAntigravityTurnUserAgent snapshots the User-Agent when a turn starts, so every
+// leg of it (first request, continuation, fallback) and its client's ALPN name the
+// same platform even if the configuration is reloaded during the turn.
+func withAntigravityTurnUserAgent(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, antigravityTurnUserAgentKey{}, resolveUserAgent(auth, cfg))
+}
+
+// antigravityTurnUserAgent returns the turn's User-Agent snapshot, or resolveUserAgent
+// outside a turn.
+func antigravityTurnUserAgent(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) string {
+	if ctx != nil {
+		if userAgent, ok := ctx.Value(antigravityTurnUserAgentKey{}).(string); ok && userAgent != "" {
+			return userAgent
+		}
+	}
+	return resolveUserAgent(auth, cfg)
 }
 
 func defaultAntigravityBaseTransport() *http.Transport {
@@ -405,6 +435,10 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
 // uses the same credential and the same base transport. The base is either the
 // process default or a transport provided through the request context.
 func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, cfgs ...*config.Config) *http.Transport {
+	return antigravityHTTP11TransportForContext(context.Background(), auth, base, cfgs...)
+}
+
+func antigravityHTTP11TransportForContext(ctx context.Context, auth *cliproxyauth.Auth, base *http.Transport, cfgs ...*config.Config) *http.Transport {
 	if base == nil {
 		return nil
 	}
@@ -413,7 +447,7 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
-	alpn := antigravityInferenceALPNProtocols(auth, cfg)
+	alpn := antigravityInferenceALPNProtocolsForContext(ctx, auth, cfg)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		base:                        base,
@@ -441,6 +475,10 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 // transport. Keying on the normalized proxy string rather than on a prebuilt
 // transport keeps one pool per credential and proxy instead of one per request.
 func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string, cfgs ...*config.Config) *http.Transport {
+	return antigravityProxiedHTTP11TransportForContext(context.Background(), auth, proxyURL, cfgs...)
+}
+
+func antigravityProxiedHTTP11TransportForContext(ctx context.Context, auth *cliproxyauth.Auth, proxyURL string, cfgs ...*config.Config) *http.Transport {
 	proxyURL = strings.TrimSpace(proxyURL)
 	if proxyURL == "" {
 		return nil
@@ -450,7 +488,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		cfg = cfgs[0]
 	}
 	settings := resolveAntigravityPoolSettings(cfg)
-	alpn := antigravityInferenceALPNProtocols(auth, cfg)
+	alpn := antigravityInferenceALPNProtocolsForContext(ctx, auth, cfg)
 	key := antigravityTransportKey{
 		credential:                  antigravityTransportScope(auth),
 		proxy:                       proxyURL,
@@ -595,7 +633,7 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 	// credential-scoped proxy transport only here so other providers keep their
 	// existing lifecycle and different OAuth identities remain isolated.
 	if proxyURL := antigravityProxyURL(ctx, cfg, auth); proxyURL != "" {
-		if transport := antigravityProxiedHTTP11Transport(auth, proxyURL, cfg); transport != nil {
+		if transport := antigravityProxiedHTTP11TransportForContext(ctx, auth, proxyURL, cfg); transport != nil {
 			return &http.Client{Transport: transport, Timeout: timeout}
 		}
 		// Fall through so NewProxyAwareHTTPClient reports the failure and applies the
@@ -605,7 +643,7 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 	client := helps.NewProxyAwareHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, timeout)
 	// Direct requests share an HTTP/1.1 pool only within the selected credential.
 	if client.Transport == nil {
-		client.Transport = antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg)
+		client.Transport = antigravityHTTP11TransportForContext(ctx, auth, antigravityBaseTransport, cfg)
 		return client
 	}
 
@@ -623,7 +661,7 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 		// Antigravity fingerprint, so substitute the process base transport.
 		transport = antigravityBaseTransport
 	}
-	client.Transport = antigravityHTTP11Transport(auth, transport, cfg)
+	client.Transport = antigravityHTTP11TransportForContext(ctx, auth, transport, cfg)
 	return client
 }
 

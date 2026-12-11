@@ -156,3 +156,46 @@ func TestAntigravityProjectDiscoveryClientALPNFollowsTheUserAgentSent(t *testing
 		})
 	}
 }
+
+// A reload of user-agent-platform during a turn changes neither the User-Agent of the turn's later legs nor its
+// client's ALPN: both come from the snapshot taken when the turn started.
+func TestAntigravityTurnKeepsOnePlatformAcrossAReload(t *testing.T) {
+	ResetAntigravityTransports()
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(func() {
+		misc.SetAntigravityDefaultPlatform("")
+		ResetAntigravityTransports()
+	})
+	cfg := &config.Config{}
+	auth := antigravityAuthWithIDAndProxy("turn-snapshot", "")
+	exec := NewAntigravityExecutor(cfg)
+
+	ctx := withAntigravityTurnUserAgent(context.Background(), auth, cfg)
+	client, release := newAntigravityTurnClient(ctx, cfg, auth)
+	defer release()
+
+	// The configuration is reloaded to Linux before the continuation leg is built.
+	misc.SetAntigravityDefaultPlatform("linux/amd64")
+	contReq, errReq := exec.buildAntigravityUpstreamHTTPRequest(ctx, auth, "https://cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent", true, "", "token", []byte("{}"), antigravityRequestOptions{}, "", nil)
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	sent := contReq.Header.Get("User-Agent")
+	if platform, _ := misc.AntigravityPlatformFromUserAgent(sent); platform != "darwin/arm64" {
+		t.Fatalf("continuation User-Agent = %q, want the macOS one the turn started with", sent)
+	}
+	assertClientALPNFollowsUserAgent(t, client, sent)
+
+	// A new turn after the reload takes the new platform for both.
+	nextCtx := withAntigravityTurnUserAgent(context.Background(), auth, cfg)
+	nextClient, nextRelease := newAntigravityTurnClient(nextCtx, cfg, auth)
+	defer nextRelease()
+	nextReq, errNext := exec.buildAntigravityUpstreamHTTPRequest(nextCtx, auth, "https://cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent", true, "", "token", []byte("{}"), antigravityRequestOptions{}, "", nil)
+	if errNext != nil {
+		t.Fatal(errNext)
+	}
+	if platform, _ := misc.AntigravityPlatformFromUserAgent(nextReq.Header.Get("User-Agent")); platform != "linux/amd64" {
+		t.Fatalf("next turn User-Agent = %q, want the reloaded Linux one", nextReq.Header.Get("User-Agent"))
+	}
+	assertClientALPNFollowsUserAgent(t, nextClient, nextReq.Header.Get("User-Agent"))
+}
