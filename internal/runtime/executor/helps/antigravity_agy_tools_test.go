@@ -159,3 +159,46 @@ func TestAntigravityAGYToolCatalogRendersNestedTypes(t *testing.T) {
 		}
 	}
 }
+
+// A forced tool choice may be spelled in camelCase, snake_case or a mix. Under
+// the AGY profile the declared function becomes call_mcp_tool, so the allowlist
+// must be remapped to it and exactly one camelCase control block must remain;
+// a stale snake_case name would point the upstream request at a function that
+// is no longer declared, and a dropped block would remove the restriction.
+func TestAntigravityAGYToolProfileMapsForcedToolChoiceAcrossSpellings(t *testing.T) {
+	for _, tc := range []struct{ name, config string }{
+		{name: "camel", config: `"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read"]}}`},
+		{name: "snake", config: `"tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["read"]}}`},
+		{name: "camel_outer_snake_inner", config: `"toolConfig":{"function_calling_config":{"mode":"ANY","allowed_function_names":["read"]}}`},
+		{name: "snake_outer_camel_inner", config: `"tool_config":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read"]}}`},
+		{name: "snake_names", config: `"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowed_function_names":["read"]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[
+				{"name":"read","description":"Read a file.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}},
+				{"name":"write","description":"Write a file.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}}
+			]}],` + tc.config + `}}`)
+			profile, _ := ApplyAntigravityAGYToolProfileDoc(doc, AntigravityAGYToolProfileOptions{ServerName: "tools", CatalogMode: "compact"})
+			if got := doc.Get("request.tools.0.functionDeclarations.0.name").String(); got != "call_mcp_tool" {
+				t.Fatalf("declaration = %q, want call_mcp_tool", got)
+			}
+			if got := doc.Get("request.toolConfig.functionCallingConfig.allowedFunctionNames").Raw; got != `["call_mcp_tool"]` {
+				t.Fatalf("allowlist = %s, want [call_mcp_tool]", got)
+			}
+			if got := doc.Get("request.toolConfig.functionCallingConfig.mode").String(); got != "ANY" {
+				t.Fatalf("mode = %q, want ANY kept", got)
+			}
+			for _, stale := range []string{
+				"request.tool_config",
+				"request.toolConfig.function_calling_config",
+			} {
+				if doc.Get(stale).Exists() {
+					t.Fatalf("stale snake_case control block left behind at %s: %s", stale, doc.String())
+				}
+			}
+			if !strings.Contains(profile.ToolRestriction, "ToolName=read") {
+				t.Fatalf("restriction is missing the allowed downstream tool: %q", profile.ToolRestriction)
+			}
+		})
+	}
+}

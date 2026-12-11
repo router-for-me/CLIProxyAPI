@@ -70,6 +70,22 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	}
 	ensureAntigravityGeminiLeadingUserContentDoc(selection.ID, doc)
 
+	// Count what generation sends. The AGY content profile renders the system
+	// prompt, wraps user contents and replaces the tool declarations, so a
+	// count of the unrewritten request would be wrong by the size of that
+	// envelope. The tool profile is read first, while the caller's
+	// declarations are still on the document.
+	var (
+		agyOpts    helps.AntigravityAGYToolProfileOptions
+		agyProfile *helps.AntigravityAGYToolProfile
+	)
+	if antigravityAgentDoc(doc) {
+		agyOpts, agyProfile = e.antigravityAGYProfileFromDoc(doc, selection.ID)
+	}
+	if agyProfile != nil {
+		e.applyAntigravityAGYContentProfileDoc(ctx, doc, agyOpts, agyProfile)
+	}
+
 	if selection.MaxOutputTokens > 0 {
 		_ = doc.Set("request.model", formatAntigravityCountTokensModel(selection.ID))
 		_, isClaudeModel := antigravitySchemaSanitizationFlags(selection.ID)

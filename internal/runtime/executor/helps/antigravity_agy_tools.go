@@ -148,25 +148,96 @@ func ApplyAntigravityAGYBuiltinToolsDoc(doc *ojson.Doc, includeAll bool) bool {
 	return doc.SetRawBytes("request.tools", []byte(array.Get("tools").Raw)) == nil
 }
 
+// antigravityAGYAllowedFunctionNames returns the forced-tool allowlist and the
+// camelCase path of the function-calling config that carries it. A request
+// may spell the tool containers in camelCase or snake_case, or mix the two,
+// so every alias pair is accepted and the block is moved to the canonical
+// camelCase path, which leaves one control block for the rest of the builder.
 func antigravityAGYAllowedFunctionNames(doc *ojson.Doc) ([]string, string) {
-	for _, base := range []string{"request.toolConfig", "toolConfig"} {
-		path := base + ".functionCallingConfig.allowedFunctionNames"
-		allowed := doc.Get(path)
-		if !allowed.IsArray() {
-			continue
-		}
-		names := make([]string, 0, len(allowed.Array()))
-		allowed.ForEach(func(_, name ojson.Result) bool {
-			if value := strings.TrimSpace(name.String()); value != "" {
-				names = append(names, value)
+	for _, container := range []string{"request", ""} {
+		for _, toolConfig := range []string{"toolConfig", "tool_config"} {
+			for _, callingConfig := range []string{"functionCallingConfig", "function_calling_config"} {
+				for _, namesKey := range []string{"allowedFunctionNames", "allowed_function_names"} {
+					base := antigravityAGYJoinPath(container, toolConfig, callingConfig)
+					allowed := doc.Get(base + "." + namesKey)
+					if !allowed.IsArray() {
+						continue
+					}
+					names := make([]string, 0, len(allowed.Array()))
+					allowed.ForEach(func(_, name ojson.Result) bool {
+						if value := strings.TrimSpace(name.String()); value != "" {
+							names = append(names, value)
+						}
+						return true
+					})
+					if len(names) == 0 {
+						continue
+					}
+					antigravityAGYCanonicalizeToolConfig(doc, container)
+					return names, antigravityAGYJoinPath(container, "toolConfig", "functionCallingConfig")
+				}
 			}
-			return true
-		})
-		if len(names) > 0 {
-			return names, base + ".functionCallingConfig"
 		}
 	}
 	return nil, ""
+}
+
+func antigravityAGYJoinPath(parts ...string) string {
+	joined := ""
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		if joined != "" {
+			joined += "."
+		}
+		joined += part
+	}
+	return joined
+}
+
+// antigravityAGYCanonicalizeToolConfig rewrites snake_case tool controls into
+// the camelCase block and removes the snake_case spelling, so exactly one
+// control block remains for the rest of the builder and for the upstream
+// request. Keys inside the function-calling config keep their own spelling
+// except the names key. When both spellings exist the camelCase block wins:
+// it is kept as is, and keys it does not carry are merged in from the
+// snake_case block.
+func antigravityAGYCanonicalizeToolConfig(doc *ojson.Doc, container string) {
+	prefix := container
+	if prefix != "" {
+		prefix += "."
+	}
+	camelCalling := prefix + "toolConfig.functionCallingConfig"
+	for _, snake := range []string{
+		prefix + "toolConfig.function_calling_config",
+		prefix + "tool_config.functionCallingConfig",
+		prefix + "tool_config.function_calling_config",
+	} {
+		block := doc.Get(snake)
+		if !block.IsObject() {
+			continue
+		}
+		camelExists := doc.Get(camelCalling).IsObject()
+		block.ForEach(func(key, value ojson.Result) bool {
+			name := key.String()
+			if name == "allowed_function_names" {
+				name = "allowedFunctionNames"
+			}
+			path := camelCalling + "." + name
+			if camelExists && doc.Get(path).Exists() {
+				return true
+			}
+			_ = doc.SetRawBytes(path, []byte(value.Raw))
+			return true
+		})
+		_ = doc.Delete(snake)
+	}
+	for _, snake := range []string{prefix + "tool_config"} {
+		if doc.Get(snake).Exists() && doc.Get(prefix+"toolConfig").Exists() {
+			_ = doc.Delete(snake)
+		}
+	}
 }
 
 func antigravityAGYSetAllowedFunctionNames(doc *ojson.Doc, configPath string, names []string) bool {

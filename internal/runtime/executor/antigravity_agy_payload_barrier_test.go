@@ -2,11 +2,13 @@ package executor
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -163,4 +165,146 @@ func containsAllStrings(haystack string, needles ...string) bool {
 		}
 	}
 	return true
+}
+
+// A public compaction request without tool declarations must stay free of
+// callable tools under the AGY profile. Without declarations the earlier
+// tool-execution disable is a no-op, so injecting the MCP wrapper would leave
+// declarations without mode NONE and the compaction validator would reject an
+// otherwise valid request with HTTP 400.
+func TestAntigravityAGYProfileToolFreeCompactionStaysToolFree(t *testing.T) {
+	var upstreamBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"Summary of previous conversation"}],"role":"model"}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}}`))
+	}))
+	defer server.Close()
+
+	executor := NewAntigravityExecutor(&config.Config{Antigravity: agyBarrierConfig()})
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"access_token": "test-token",
+			"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			"project_id":   "test-proj",
+		},
+		Attributes: map[string]string{"base_url": server.URL},
+	}
+	payload := []byte(`{
+		"model": "gemini-3.7-flash",
+		"input": [
+			{"type": "message", "role": "user", "content": "synthetic context"},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "synthetic previous answer"}]}
+		]
+	}`)
+	resp, err := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: "gemini-3.7-flash", Payload: payload}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Alt:            "responses/compact",
+		Stream:         false,
+	})
+	if err != nil {
+		t.Fatalf("tool-free compaction under the AGY profile failed: %v", err)
+	}
+	if got := ojson.GetBytes(resp.Payload, "output.0.type").String(); got != "compaction" {
+		t.Fatalf("output.0.type = %q, want compaction: %s", got, resp.Payload)
+	}
+	if decls := ojson.GetBytes(upstreamBody, "request.tools.0.functionDeclarations"); decls.Exists() && len(decls.Array()) > 0 {
+		t.Fatalf("a tool-free compaction request reached upstream with callable tools: %s", decls.Raw)
+	}
+	for _, stale := range []string{"request.toolConfig.functionCallingConfig.allowedFunctionNames", "request.toolConfig.functionCallingConfig.mode"} {
+		if ojson.GetBytes(upstreamBody, stale).String() == "ANY" || (strings.HasSuffix(stale, "allowedFunctionNames") && ojson.GetBytes(upstreamBody, stale).Exists()) {
+			t.Fatalf("compaction request carries an active tool control at %s: %s", stale, upstreamBody)
+		}
+	}
+}
+
+// Token counting must count what generation sends. Under the AGY content
+// profile the system prompt is rendered, user contents are wrapped and the
+// tool declarations are replaced, so the count request has to carry the same
+// content shape as the generation request. Payload rules still run last.
+// The count path roots its payload rules at "request", as the existing
+// count-tokens contract test asserts.
+func TestAntigravityAGYProfileCountTokensCountsTheGenerationEnvelope(t *testing.T) {
+	cfg := &config.Config{
+		Antigravity: agyBarrierConfig(),
+		Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "gemini-3-flash", Protocol: "antigravity"}},
+				Params: map[string]any{"generationConfig.temperature": 0.25},
+			}},
+		},
+	}
+	exec := NewAntigravityExecutor(cfg)
+	newAuth := func(id string) *cliproxyauth.Auth {
+		return &cliproxyauth.Auth{
+			ID:                id,
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "tok-" + id,
+				"refresh_token": "rt-" + id,
+				"project_id":    "proj-ct-agy",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+	}
+	capture := func(body *[]byte, path *string) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(req.Body)
+			*body, *path = raw, req.URL.Path
+			payload := `{"totalTokens":42}`
+			if !strings.HasSuffix(req.URL.Path, ":countTokens") {
+				payload = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		})
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
+	// The barrier request is the antigravity wire body; add the top-level model.
+	requestDoc := ojson.NewDocString(agyBarrierRequest)
+	_ = requestDoc.Set("model", "gemini-3-flash")
+	request := requestDoc.Bytes()
+
+	var generateBody, countBody []byte
+	var generatePath, countPath string
+	if _, errExec := exec.Execute(context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(capture(&generateBody, &generatePath))), newAuth("agy-ct-gen"), cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: request}, opts); errExec != nil {
+		t.Fatalf("Execute: %v", errExec)
+	}
+	if _, errCount := exec.CountTokens(context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(capture(&countBody, &countPath))), newAuth("agy-ct-count"), cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: request}, opts); errCount != nil {
+		t.Fatalf("CountTokens: %v", errCount)
+	}
+	if !strings.HasSuffix(countPath, ":countTokens") {
+		t.Fatalf("count path = %q, want :countTokens", countPath)
+	}
+
+	// Same rendered system prompt, same wrapped user request, same tool set.
+	for _, tc := range []struct{ name, path string }{
+		{"system prompt", "request.systemInstruction.parts.0.text"},
+		{"wrapped user request", "request.contents.0.parts.0.text"},
+		{"tool declarations", "request.tools.0.functionDeclarations"},
+	} {
+		gotCount, gotGenerate := ojson.GetBytes(countBody, tc.path).Raw, ojson.GetBytes(generateBody, tc.path).Raw
+		if gotCount == "" || gotCount != gotGenerate {
+			t.Fatalf("count and generation disagree on %s:\n count: %s\n gen:   %s", tc.name, gotCount, gotGenerate)
+		}
+	}
+	if !containsAllStrings(ojson.GetBytes(countBody, "request.systemInstruction.parts.0.text").Str, "<System Prompt>", "## MCP tool reference") {
+		t.Fatalf("the count request carries the unrendered system prompt: %s", countBody)
+	}
+	if names := ojson.GetBytes(countBody, "request.tools.0.functionDeclarations.0.name").Str; names != "call_mcp_tool" {
+		t.Fatalf("count request still declares the caller's tool %q", names)
+	}
+	// The count path keeps its own contract after the content rewrite.
+	for _, removed := range []string{"request.labels", "request.sessionId", "request.toolConfig", "project"} {
+		if ojson.GetBytes(countBody, removed).Exists() {
+			t.Fatalf("count request carries %s, which the count path removes: %s", removed, countBody)
+		}
+	}
+	// Payload rules are still the final barrier on the count path.
+	if temp := ojson.GetBytes(countBody, "request.generationConfig.temperature"); temp.Type != ojson.Number || temp.Float() != 0.25 {
+		t.Fatalf("the configured temperature did not reach the count request: %s", countBody)
+	}
 }

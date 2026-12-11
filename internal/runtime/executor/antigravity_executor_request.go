@@ -73,6 +73,48 @@ func antigravityRequestOptionsFromContext(ctx context.Context) antigravityReques
 	return v
 }
 
+// antigravityAGYProfileFromDoc collects the AGY tool profile from the request
+// before its tool declarations are rewritten. It returns a nil profile when the
+// content profile is off or the model is not a Gemini-family model.
+func (e *AntigravityExecutor) antigravityAGYProfileFromDoc(doc *ojson.Doc, modelID string) (helps.AntigravityAGYToolProfileOptions, *helps.AntigravityAGYToolProfile) {
+	if !antigravityContentProfileIsAGY(e.cfg) || !strings.Contains(strings.ToLower(modelID), "gemini") {
+		return helps.AntigravityAGYToolProfileOptions{}, nil
+	}
+	opts := helps.AntigravityAGYToolProfileOptions{
+		IncludeBuiltins: strings.EqualFold(strings.TrimSpace(e.cfg.Antigravity.AGYBuiltinTools), "client"),
+		ServerName:      e.cfg.Antigravity.AGYMCPServerName,
+		CatalogMode:     e.cfg.Antigravity.AGYToolCatalog,
+	}
+	profile := helps.AntigravityAGYToolProfileFromDoc(doc, opts)
+	return opts, &profile
+}
+
+// antigravityAgentDoc reports whether the document is an agent request, from
+// the same requestType values the builder decides on.
+func antigravityAgentDoc(doc *ojson.Doc) bool {
+	requestType := doc.Get("requestType")
+	if !requestType.Exists() {
+		return true
+	}
+	return isAntigravityAgentRequestType(requestType.String())
+}
+
+// applyAntigravityAGYContentProfileDoc rewrites history, contents, tool
+// declarations and the system prompt into the AGY custom-agent shape. It is
+// shared by generation and token counting so both send the same content. A
+// public compaction request summarizes the conversation itself and must stay
+// free of callable tools: without declarations the earlier tool-execution
+// disable is a no-op, so injecting the MCP wrapper would leave declarations
+// without mode NONE and the compaction validator would reject the request.
+func (e *AntigravityExecutor) applyAntigravityAGYContentProfileDoc(ctx context.Context, doc *ojson.Doc, opts helps.AntigravityAGYToolProfileOptions, profile *helps.AntigravityAGYToolProfile) {
+	_ = helps.ApplyAntigravityAGYHistoryDoc(doc, opts.ServerName, profile.Tools)
+	_ = helps.ApplyAntigravityAGYContentsDoc(doc)
+	if !isAntigravityPublicCompaction(ctx) {
+		_ = helps.ApplyAntigravityAGYBuiltinToolsDoc(doc, opts.IncludeBuiltins)
+	}
+	_ = helps.ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, profile.Servers, helps.AntigravityAGYToolPromptSuffix(*profile))
+}
+
 func isAntigravityAgentRequestType(reqType string) bool {
 	switch strings.TrimSpace(reqType) {
 	case "agent", "custom_agent":
@@ -799,15 +841,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
 		}
-		if isAgent && antigravityContentProfileIsAGY(e.cfg) && strings.Contains(strings.ToLower(selection.ID), "gemini") {
-			agyToolOpts = helps.AntigravityAGYToolProfileOptions{
-				IncludeBuiltins: strings.EqualFold(strings.TrimSpace(e.cfg.Antigravity.AGYBuiltinTools), "client"),
-				ServerName:      e.cfg.Antigravity.AGYMCPServerName,
-				CatalogMode:     e.cfg.Antigravity.AGYToolCatalog,
-			}
-			profile := helps.AntigravityAGYToolProfileFromDoc(doc, agyToolOpts)
-			agyToolProfile = &profile
-			agyProfileActive = true
+		if isAgent {
+			agyToolOpts, agyToolProfile = e.antigravityAGYProfileFromDoc(doc, selection.ID)
+			agyProfileActive = agyToolProfile != nil
 		}
 		if isAntigravityPublicCompaction(ctx) {
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
@@ -838,10 +874,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 
 	applyAntigravityNativeSignatureReplayIfNeededDoc(modelName, doc)
 	if agyProfileActive && agyToolProfile != nil {
-		_ = helps.ApplyAntigravityAGYHistoryDoc(doc, agyToolOpts.ServerName, agyToolProfile.Tools)
-		_ = helps.ApplyAntigravityAGYContentsDoc(doc)
-		_ = helps.ApplyAntigravityAGYBuiltinToolsDoc(doc, agyToolOpts.IncludeBuiltins)
-		_ = helps.ApplyAntigravityAGYSystemPromptDocWithSuffix(doc, agyToolProfile.Servers, helps.AntigravityAGYToolPromptSuffix(*agyToolProfile))
+		e.applyAntigravityAGYContentProfileDoc(ctx, doc, agyToolOpts, agyToolProfile)
 	}
 	if reqOpts.nativeSafetyCategories {
 		if errSafety := helps.NormalizeAntigravityNativeSafetySettingsDoc(doc); errSafety != nil {
@@ -2349,9 +2382,14 @@ func geminiToAntigravityDocForAuthWithClientProfile(doc *ojson.Doc, selection cl
 				// a header/execution-derived canonical session still wins.
 				fromBody := false
 				if incomingSessionID != "" {
-					if info, okInfo := cliproxysession.ExtractSessionInfo(nil, doc.Bytes(), nil); okInfo && info.SessionID != "" {
-						canonical := cliproxysession.BoundSessionIdentity(info.SessionID)
-						fromBody = canonical != "" && helps.AntigravitySessionIDForCanonicalSession(authID, canonical) == derivedSessionID
+					// Read the session identity from the document instead of
+					// serializing the whole request: the builder still mutates the
+					// envelope, history, contents, tools and system prompt after this.
+					// For a nested Antigravity request the generic extractor binds
+					// "session:" + the normalized request.sessionId.
+					if normalized := cliproxysession.NormalizeExplicitID(doc.Get("request.sessionId").String()); normalized != "" {
+						canonical := cliproxysession.BoundSessionIdentity("session:" + normalized)
+						fromBody = helps.AntigravitySessionIDForCanonicalSession(authID, canonical) == derivedSessionID
 					}
 				}
 				if fromBody {
