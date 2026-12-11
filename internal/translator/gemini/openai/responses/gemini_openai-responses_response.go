@@ -114,13 +114,19 @@ func geminiResponsesTerminalState(finishReason string) (eventType, status string
 // the mime type is a supported image type; non-image mime types (e.g.
 // audio, video, PDF) must not be reported as images.
 func imageOutputFormat(mimeType string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	norm := strings.ToLower(strings.TrimSpace(mimeType))
+	if semi := strings.Index(norm, ";"); semi >= 0 {
+		norm = strings.TrimSpace(norm[:semi])
+	}
+	switch norm {
 	case "image/jpeg", "image/jpg", "jpeg", "jpg":
 		return "jpeg", true
 	case "image/webp", "webp":
 		return "webp", true
 	case "image/gif", "gif":
 		return "gif", true
+	case "image/svg+xml", "svg":
+		return "svg", true
 	case "image/png", "png", "":
 		return "png", true
 	default:
@@ -160,7 +166,11 @@ type geminiToResponsesState struct {
 	CompletedMessages         map[int]geminiCompletedMessageItem
 	CompletedReasoning        map[int]geminiCompletedReasoningItem
 	CompletedImages           map[int]geminiCompletedImageItem
-	LastImageHashByPart       map[int][32]byte
+	ImageHashByCandidatePart  map[[2]int][32]byte
+	SeenCandidates            map[int]bool
+	FinishedCandidates        map[int]bool
+	CandidateFinishReasons    map[int]string
+	ExpectedCandidates        int
 	SeenReasoningSignatures   map[string]bool
 	LastSemanticKind          string
 	HiddenTextSignatures      map[string][]string
@@ -271,6 +281,73 @@ func pickRequestJSON(originalRequestRawJSON, requestRawJSON []byte) []byte {
 		return requestRawJSON
 	}
 	return nil
+}
+
+func extractGeminiCandidateCountFromPayload(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	r := util.ParseGJSONBytesNoCopy(raw)
+	for _, path := range []string{
+		"generationConfig.candidateCount",
+		"generation_config.candidate_count",
+		"request.generationConfig.candidateCount",
+		"request.generation_config.candidate_count",
+	} {
+		if v := r.Get(path); v.Exists() && v.Int() > 0 {
+			return int(v.Int())
+		}
+	}
+	return 0
+}
+
+func extractGeminiExpectedCandidates(requestRawJSON, originalRequestRawJSON, reqJSON []byte) int {
+	// Final upstream payload (including Antigravity request.* wrapper) is authoritative when present.
+	if cc := extractGeminiCandidateCountFromPayload(requestRawJSON); cc > 0 {
+		return cc
+	}
+	expected := 1
+	for _, raw := range [][]byte{reqJSON, originalRequestRawJSON} {
+		if len(raw) == 0 {
+			continue
+		}
+		if cc := extractGeminiCandidateCountFromPayload(raw); cc > expected {
+			expected = cc
+		}
+		r := unwrapRequestRoot(util.ParseGJSONBytesNoCopy(raw))
+		if toolsArr := r.Get("tools"); toolsArr.Exists() && toolsArr.IsArray() {
+			for _, tool := range toolsArr.Array() {
+				if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
+					if n := tool.Get("n"); n.Exists() && n.Int() > int64(expected) {
+						expected = int(n.Int())
+					}
+					break
+				}
+			}
+		}
+	}
+	return expected
+}
+
+func resolveGeminiCandidateFinishReason(byCandidate map[int]string, fallback string) string {
+	if fr := byCandidate[0]; fr != "" {
+		return fr
+	}
+	bestIdx := -1
+	bestReason := ""
+	for idx, fr := range byCandidate {
+		if fr == "" {
+			continue
+		}
+		if bestIdx < 0 || idx < bestIdx {
+			bestIdx = idx
+			bestReason = fr
+		}
+	}
+	if bestReason != "" {
+		return bestReason
+	}
+	return fallback
 }
 
 func unwrapRequestRoot(root ojson.Result) ojson.Result {
@@ -487,26 +564,26 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 	if *param == nil {
 		reqJSON := bytes.Clone(pickRequestJSON(originalRequestRawJSON, requestRawJSON))
 		*param = &geminiToResponsesState{
-			FuncArgsBuf:             make(map[int]*strings.Builder),
-			FuncInputBuf:            make(map[int]string),
-			FuncCustom:              make(map[int]bool),
-			FuncToolSearch:          make(map[int]bool),
-			FuncNames:               make(map[int]string),
-			FuncNamespaces:          make(map[int]string),
-			FuncCallIDs:             make(map[int]string),
-			FuncDone:                make(map[int]bool),
-			DetachedReasoning:       make(map[int]geminiDetachedReasoningItem),
-			CompletedMessages:       make(map[int]geminiCompletedMessageItem),
-			CompletedReasoning:      make(map[int]geminiCompletedReasoningItem),
-			CompletedImages:         make(map[int]geminiCompletedImageItem),
-			LastImageHashByPart:     make(map[int][32]byte),
-			SeenReasoningSignatures: make(map[string]bool),
-			SanitizedNameMap:        util.SanitizedToolNameMap(originalRequestRawJSON),
-			ToolIdentityMap:         util.ResponsesToolReverseIdentityMap(reqJSON),
-			RequestJSON:             reqJSON,
-			RequestResolved:         true,
-			ToolMapsResolved:        true,
-			EmittedAnnotationCount:  make(map[int]int),
+			FuncArgsBuf:              make(map[int]*strings.Builder),
+			FuncInputBuf:             make(map[int]string),
+			FuncCustom:               make(map[int]bool),
+			FuncToolSearch:           make(map[int]bool),
+			FuncNames:                make(map[int]string),
+			FuncNamespaces:           make(map[int]string),
+			FuncCallIDs:              make(map[int]string),
+			FuncDone:                 make(map[int]bool),
+			DetachedReasoning:        make(map[int]geminiDetachedReasoningItem),
+			CompletedMessages:        make(map[int]geminiCompletedMessageItem),
+			CompletedReasoning:       make(map[int]geminiCompletedReasoningItem),
+			CompletedImages:          make(map[int]geminiCompletedImageItem),
+			ImageHashByCandidatePart: make(map[[2]int][32]byte),
+			SeenReasoningSignatures:  make(map[string]bool),
+			SanitizedNameMap:         util.SanitizedToolNameMap(originalRequestRawJSON),
+			ToolIdentityMap:          util.ResponsesToolReverseIdentityMap(reqJSON),
+			RequestJSON:              reqJSON,
+			RequestResolved:          true,
+			ToolMapsResolved:         true,
+			EmittedAnnotationCount:   make(map[int]int),
 		}
 	}
 	st := (*param).(*geminiToResponsesState)
@@ -551,8 +628,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 	if st.CompletedImages == nil {
 		st.CompletedImages = make(map[int]geminiCompletedImageItem)
 	}
-	if st.LastImageHashByPart == nil {
-		st.LastImageHashByPart = make(map[int][32]byte)
+	if st.ImageHashByCandidatePart == nil {
+		st.ImageHashByCandidatePart = make(map[[2]int][32]byte)
 	}
 	if st.SeenReasoningSignatures == nil {
 		st.SeenReasoningSignatures = make(map[string]bool)
@@ -1060,8 +1137,52 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 		emitLateCitations()
 	}
 
-	// Handle parts (text/thought/functionCall/inlineData)
-	if parts := root.Get("candidates.0.content.parts"); parts.Exists() && parts.IsArray() {
+	// Track expected and observed candidates across frames for multi-candidate image streams.
+	if st.ExpectedCandidates == 0 {
+		st.ExpectedCandidates = extractGeminiExpectedCandidates(requestRawJSON, originalRequestRawJSON, reqJSON)
+	}
+
+	var primaryParts ojson.Result
+	var extraCandidates []struct {
+		candIdx int
+		cand    ojson.Result
+	}
+	if candidates := root.Get("candidates"); candidates.Exists() && candidates.IsArray() {
+		candArr := candidates.Array()
+		for pos, cand := range candArr {
+			candIdx := pos
+			if idxField := cand.Get("index"); idxField.Exists() && idxField.Type == ojson.Number {
+				candIdx = int(idxField.Int())
+			}
+			if st.SeenCandidates == nil {
+				st.SeenCandidates = make(map[int]bool)
+			}
+			st.SeenCandidates[candIdx] = true
+			if fr := cand.Get("finishReason").String(); fr != "" {
+				if st.FinishedCandidates == nil {
+					st.FinishedCandidates = make(map[int]bool)
+				}
+				st.FinishedCandidates[candIdx] = true
+				if st.CandidateFinishReasons == nil {
+					st.CandidateFinishReasons = make(map[int]string)
+				}
+				if _, exists := st.CandidateFinishReasons[candIdx]; !exists {
+					st.CandidateFinishReasons[candIdx] = strings.Clone(fr)
+				}
+			}
+			if candIdx == 0 {
+				primaryParts = cand.Get("content.parts")
+			} else {
+				extraCandidates = append(extraCandidates, struct {
+					candIdx int
+					cand    ojson.Result
+				}{candIdx: candIdx, cand: cand})
+			}
+		}
+	}
+
+	// Handle primary candidate (index 0) parts (text/thought/functionCall/inlineData)
+	if parts := primaryParts; parts.Exists() && parts.IsArray() {
 		parts.ForEach(func(partIdxInChunk, part ojson.Result) bool {
 			explicitPartIndex := -1
 			if p := part.Get("partIndex"); p.Exists() {
@@ -1368,14 +1489,19 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				if !isImage {
 					return true
 				}
+				imgPartIdx := int(partIdxInChunk.Int())
+				if explicitPartIndex >= 0 {
+					imgPartIdx = explicitPartIndex
+				}
+				hashKey := [2]int{0, imgPartIdx}
 				hash := sha256.Sum256([]byte(data))
-				if last, ok := st.LastImageHashByPart[currentPartIndex]; ok && last == hash {
+				if last, ok := st.ImageHashByCandidatePart[hashKey]; ok && last == hash {
 					return true
 				}
-				if st.LastImageHashByPart == nil {
-					st.LastImageHashByPart = make(map[int][32]byte)
+				if st.ImageHashByCandidatePart == nil {
+					st.ImageHashByCandidatePart = make(map[[2]int][32]byte)
 				}
-				st.LastImageHashByPart[currentPartIndex] = hash
+				st.ImageHashByCandidatePart[hashKey] = hash
 				finalizeReasoning()
 				finalizeWebSearch()
 				if len(st.WebSearchBufferedDeltas) > 0 {
@@ -1806,20 +1932,104 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 		})
 	}
 
+	// When candidateCount > 1 (e.g. n > 1 image generations), surface non-thought
+	// image parts from non-zero candidates keyed by stable candidate.index.
+	for _, extra := range extraCandidates {
+		candParts := extra.cand.Get("content.parts")
+		if !candParts.Exists() || !candParts.IsArray() {
+			continue
+		}
+		candParts.ForEach(func(partIdxInCand, part ojson.Result) bool {
+			if part.Get("thought").Bool() {
+				return true
+			}
+			inline := part.Get("inlineData")
+			if !inline.Exists() {
+				inline = part.Get("inline_data")
+			}
+			if !inline.Exists() {
+				return true
+			}
+			data := inline.Get("data").String()
+			if data == "" {
+				return true
+			}
+			mimeType := inline.Get("mimeType").String()
+			if mimeType == "" {
+				mimeType = inline.Get("mime_type").String()
+			}
+			if mimeType == "" {
+				mimeType = "image/png"
+			}
+			outFormat, isImage := imageOutputFormat(mimeType)
+			if !isImage {
+				return true
+			}
+			pIdx := int(partIdxInCand.Int())
+			if explicit := part.Get("partIndex"); explicit.Exists() {
+				pIdx = int(explicit.Int())
+			} else if explicit := part.Get("index"); explicit.Exists() {
+				pIdx = int(explicit.Int())
+			}
+			hashKey := [2]int{extra.candIdx, pIdx}
+			hash := sha256.Sum256([]byte(data))
+			if last, ok := st.ImageHashByCandidatePart[hashKey]; ok && last == hash {
+				return true
+			}
+			if st.ImageHashByCandidatePart == nil {
+				st.ImageHashByCandidatePart = make(map[[2]int][32]byte)
+			}
+			st.ImageHashByCandidatePart[hashKey] = hash
+			finalizeReasoning()
+			finalizeWebSearch()
+			if len(st.WebSearchBufferedDeltas) > 0 {
+				flushWebSearchBufferedText()
+			}
+			finalizeMessage()
+			idx := st.NextIndex
+			st.NextIndex++
+			itemID := fmt.Sprintf("ig_%s_%d", st.ResponseID, idx)
+			addedDoc := ojson.NewDocString(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"","type":"image_generation_call","status":"in_progress","output_format":"png","result":""}}`)
+			_ = addedDoc.Set("sequence_number", nextSeq())
+			_ = addedDoc.Set("output_index", idx)
+			_ = addedDoc.Set("item.id", itemID)
+			_ = addedDoc.Set("item.output_format", outFormat)
+			out = append(out, emitEvent("response.output_item.added", addedDoc.Bytes()))
+			doneDoc := ojson.NewDocString(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{"id":"","type":"image_generation_call","status":"completed","output_format":"png","result":""}}`)
+			_ = doneDoc.Set("sequence_number", nextSeq())
+			_ = doneDoc.Set("output_index", idx)
+			_ = doneDoc.Set("item.id", itemID)
+			_ = doneDoc.Set("item.output_format", outFormat)
+			_ = doneDoc.Set("item.result", data)
+			out = append(out, emitEvent("response.output_item.done", doneDoc.Bytes()))
+			if st.CompletedImages == nil {
+				st.CompletedImages = make(map[int]geminiCompletedImageItem)
+			}
+			st.CompletedImages[idx] = geminiCompletedImageItem{ID: itemID, OutputFormat: outFormat, Result: strings.Clone(data)}
+			return true
+		})
+	}
+
 	if st.Completed {
 		return out
 	}
 
-	// Preserve the first source finish, including across a usage-only tail or [DONE].
-	if fr := root.Get("candidates.0.finishReason").String(); fr != "" && st.FinishReason == "" {
-		st.FinishReason = strings.Clone(fr)
-	}
-	if st.FinishReason != "" && st.ActiveStreamingFunc == nil && !st.HasFailedStreamingFunc {
+	// Resolve finish reason deterministically (prefer primary candidate 0 to match non-stream).
+	finishReason := resolveGeminiCandidateFinishReason(st.CandidateFinishReasons, st.FinishReason)
+	if finishReason != "" && st.ActiveStreamingFunc == nil && !st.HasFailedStreamingFunc {
 		if errIdentity := geminiPendingIdentityError(st); errIdentity != nil {
 			st.SetToolInputError(errIdentity)
 			st.Completed = true
 			return append(out, emitEvent("response.failed", translatorcommon.ApplyPatchFailure(st.ResponseID, nextSeq())))
 		}
+		requiredCandidates := st.ExpectedCandidates
+		if len(st.SeenCandidates) > requiredCandidates {
+			requiredCandidates = len(st.SeenCandidates)
+		}
+		if !done && requiredCandidates > 1 && len(st.FinishedCandidates) < requiredCandidates {
+			return out
+		}
+		st.FinishReason = finishReason
 		if !done && !hasUsage {
 			return out
 		}
@@ -2458,6 +2668,53 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 			}
 			return true
 		})
+	}
+
+	// When candidateCount > 1 (e.g. n > 1 image generations), surface non-thought image parts
+	// from additional candidates as image_generation_call output items.
+	if candidates := root.Get("candidates"); candidates.Exists() && candidates.IsArray() {
+		candArr := candidates.Array()
+		for ci := 1; ci < len(candArr); ci++ {
+			candParts := candArr[ci].Get("content.parts")
+			if !candParts.Exists() || !candParts.IsArray() {
+				continue
+			}
+			candParts.ForEach(func(_, p ojson.Result) bool {
+				if p.Get("thought").Bool() {
+					return true
+				}
+				inline := p.Get("inlineData")
+				if !inline.Exists() {
+					inline = p.Get("inline_data")
+				}
+				if !inline.Exists() {
+					return true
+				}
+				data := inline.Get("data").String()
+				if data == "" {
+					return true
+				}
+				mimeType := inline.Get("mimeType").String()
+				if mimeType == "" {
+					mimeType = inline.Get("mime_type").String()
+				}
+				if mimeType == "" {
+					mimeType = "image/png"
+				}
+				outFormat, isImage := imageOutputFormat(mimeType)
+				if !isImage {
+					return true
+				}
+				itemDoc := ojson.NewDocString(`{"id":"","type":"image_generation_call","status":"completed","output_format":"png","result":""}`)
+				_ = itemDoc.Set("id", fmt.Sprintf("ig_%s_%d", strings.TrimPrefix(id, "resp_"), len(imageOutputs)))
+				_ = itemDoc.Set("output_format", outFormat)
+				_ = itemDoc.Set("result", data)
+				imageIndex := len(imageOutputs)
+				imageOutputs = append(imageOutputs, nonStreamImageOutput{item: itemDoc.Bytes()})
+				outputOrder = append(outputOrder, nonStreamOutputOrder{kind: "image", index: imageIndex})
+				return true
+			})
+		}
 	}
 
 	if toolInputError == nil {
