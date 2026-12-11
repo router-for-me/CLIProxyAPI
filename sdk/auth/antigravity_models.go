@@ -586,6 +586,13 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		}
 		thinkingGroups, familyCatalogObserved = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, disabledModels)
 		pickerModelIDs = parseAntigravityPicker(top, modelMap)
+		// A partial or paginated response is not evidence of the whole family
+		// catalog any more than it is of the whole picker. Without this a valid
+		// groupedModels object in an incomplete response would let the family
+		// status read complete with an empty or truncated family list.
+		if familyCatalogObserved && !antigravityCatalogResponseComplete(top) {
+			familyCatalogObserved = false
+		}
 		if familyCatalogObserved || pickerModelIDs != nil {
 			// Map() is deliberately permissive for routing; do not turn duplicate,
 			// non-object, or normalized-colliding descriptors into an empty-family claim.

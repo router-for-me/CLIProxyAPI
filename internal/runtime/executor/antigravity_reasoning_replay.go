@@ -1076,6 +1076,13 @@ type antigravityAGYReplayLayout struct {
 	prefix  [sha256.Size]byte
 	text    hash.Hash
 	invalid bool
+	// projected says the calls this layout reads are already the caller's
+	// downstream calls. The observe side reads upstream wrappers and projects
+	// them once; the match side reads the caller's history, which is already
+	// projected, and must not project again: a downstream tool that is itself
+	// named call_mcp_tool would be unwrapped a second time, or declared invalid
+	// when its own arguments have no capitalized ToolName.
+	projected bool
 }
 
 func (l antigravityAGYReplayLayout) clone() antigravityAGYReplayLayout {
@@ -1118,7 +1125,7 @@ func (l *antigravityAGYReplayLayout) call(fc ojson.Result) string {
 		return ""
 	}
 	name, args := fc.Get("name").String(), fc.Get("args").Raw
-	if name == "call_mcp_tool" {
+	if name == "call_mcp_tool" && !l.projected {
 		var ok bool
 		name, args, ok = helps.AntigravityAGYReplayProjection(fc)
 		if !ok {
@@ -1164,7 +1171,8 @@ func antigravityAGYReplayLayoutAnchors(index *antigravityReplayRequestIndex, con
 	if contentIndex < 0 || contentIndex >= len(index.contents) {
 		return nil
 	}
-	var layout antigravityAGYReplayLayout
+	// This index is the caller's request, so its calls are already projected.
+	layout := antigravityAGYReplayLayout{projected: true}
 	anchors := make(map[int]string)
 	for i, part := range index.contents[contentIndex].parts {
 		if fc, ok := antigravityPartFunctionCall(part); ok {

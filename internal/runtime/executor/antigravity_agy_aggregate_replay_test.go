@@ -528,3 +528,58 @@ func TestAGYAggregateReplayKeepsCallerArgumentBytesWhenSemanticallyEqual(t *test
 		})
 	}
 }
+
+// The layout anchor on the match side is computed from the caller's history,
+// which is already projected: a downstream tool that is itself named
+// call_mcp_tool must be taken as the caller's own tool and not projected a
+// second time. Projecting again declares the layout invalid when the tool's
+// own arguments have no capitalized ToolName, and otherwise folds the router
+// onto the inner tool, so an unchanged follow-up is rejected. Both argument
+// shapes are covered, each followed by a second call in the same turn whose
+// anchor must not be disturbed.
+func TestAGYAggregateReplayMatchesDownstreamToolNamedCallMCPTool(t *testing.T) {
+	for _, tc := range []struct{ name, routerArgs string }{
+		{name: "router arguments ToolName and Arguments", routerArgs: `{"ToolName":"read","Arguments":{"path":"notes.txt"}}`},
+		{name: "router arguments without capitalized ToolName", routerArgs: `{"tool":"read","input":{"path":"notes.txt"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			internalcache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+			const id = "native-router"
+			sig := strings.Repeat("m", 128)
+			routerArgs := tc.routerArgs
+			stable := util.GeminiClaudeToolUseID(id, "call_mcp_tool", routerArgs)
+			const callPath = "request.contents.1.parts.0.functionCall"
+			const resultPath = "request.contents.2.parts.0.functionResponse"
+			doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[{"name":"call_mcp_tool"},{"name":"note"}]}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"functionCall":{"name":"call_mcp_tool","args":` + routerArgs + `}},{"functionCall":{"id":"later","name":"note","args":{"priority":1}}}]},{"role":"user","parts":[{"functionResponse":{"name":"call_mcp_tool","response":{"result":"ok"}}},{"functionResponse":{"id":"later","name":"note","response":{"result":"ok"}}}]}]}}`)
+			_ = doc.Set(callPath+".id", stable)
+			_ = doc.Set(resultPath+".id", stable)
+			upstream := `{"name":"call_mcp_tool","id":"native-router","args":{"ServerName":"tools","ToolName":"call_mcp_tool","Arguments":` + routerArgs + `}}`
+			raw := ojson.NewDoc(buildAntigravityFunctionCallPartItem(1, 0, 0, ojson.Parse(upstream), sig))
+			_ = raw.Set("type", antigravityAGYAggregateCall)
+			index := newAntigravityReplayRequestIndex(doc.Bytes())
+			_ = raw.Set("contextHash", index.contextFingerprint(1))
+			_ = raw.Set("agyLayoutAnchor", antigravityAGYRecordedLayoutAnchor(ojson.Parse(upstream)))
+			ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "router-owner"), antigravityAGYAggregateReplayKey{}, "tools")
+			internalcache.RecordAntigravityCredentialSignatureContext(ctx, "router-owner", sig)
+
+			kept, _ := applyAntigravityAGYAggregateReplay(ctx, doc, [][]byte{raw.Bytes()})
+			if len(kept) != 1 {
+				t.Fatalf("an unchanged follow-up through a downstream tool named call_mcp_tool was rejected: %s", doc.String())
+			}
+			if got := doc.Get(callPath + ".id").String(); got != id {
+				t.Fatalf("native call id = %q, want %q", got, id)
+			}
+			if got := doc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != sig {
+				t.Fatalf("the cached signature was not restored")
+			}
+			// The later call in the same turn is untouched.
+			if got := doc.Get("request.contents.1.parts.1.functionCall.id").String(); got != "later" {
+				t.Fatalf("the later call in the turn was disturbed: id = %q", got)
+			}
+			if doc.Get("request.contents.1.parts.1.thoughtSignature").Exists() {
+				t.Fatalf("the later call received a signature it does not own: %s", doc.String())
+			}
+		})
+	}
+}

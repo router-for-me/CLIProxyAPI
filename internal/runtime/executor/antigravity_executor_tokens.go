@@ -79,6 +79,12 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		agyOpts    helps.AntigravityAGYToolProfileOptions
 		agyProfile *helps.AntigravityAGYToolProfile
 	)
+	// Sanitize the caller's declarations before the AGY profile reads them, as
+	// generation does. With the full tool catalog the profile renders parameter
+	// schemas into the system prompt, so counting has to embed the same
+	// cleaned schema generation sends; the later cleanup cannot reach schema
+	// text already embedded there.
+	sanitizeAntigravityRequestSchemasForModelIfNeededDoc(selection.ID, doc)
 	if antigravityAgentDoc(doc) {
 		agyOpts, agyProfile = e.antigravityAGYProfileFromDoc(doc, selection.ID)
 	}

@@ -58,21 +58,18 @@ func parseAntigravityPicker(top ojson.Result, models map[string]ojson.Result) ma
 	return result
 }
 
-// Reject duplicate fields, partial/paginated payloads and malformed indicators
-// instead of silently using the first field or an incomplete negative set.
-func pickerField(obj ojson.Result, name, alternate string) (ojson.Result, bool) {
-	var found ojson.Result
+// antigravityCatalogResponseComplete reports whether a catalog object is a
+// complete whole and not a page or a partial result. Every observation drawn
+// from a catalog response is held to this one standard: the picker, and the
+// family catalog that otherwise reads as observed from a valid groupedModels
+// object inside an incomplete response.
+func antigravityCatalogResponseComplete(obj ojson.Result) bool {
 	if !obj.IsObject() {
-		return found, false
+		return false
 	}
 	valid := true
 	obj.ForEach(func(k, v ojson.Result) bool {
 		switch {
-		case k.Str == name || (alternate != "" && k.Str == alternate):
-			if found.Exists() {
-				valid = false
-			}
-			found = v
 		case k.Str == "partial" || k.Str == "incomplete" || k.Str == "isPartial" || k.Str == "is_partial" || k.Str == "truncated" || k.Str == "isTruncated" || k.Str == "hasMore" || k.Str == "has_more":
 			valid = v.Type == ojson.False
 		case k.Str == "complete" || k.Str == "isComplete" || k.Str == "is_complete":
@@ -82,5 +79,29 @@ func pickerField(obj ojson.Result, name, alternate string) (ojson.Result, bool) 
 		}
 		return valid
 	})
-	return found, valid && found.Exists()
+	return valid
+}
+
+// pickerField finds one field and rejects duplicate fields, partial or
+// paginated payloads and malformed indicators instead of silently using the
+// first field or an incomplete negative set.
+func pickerField(obj ojson.Result, name, alternate string) (ojson.Result, bool) {
+	var found ojson.Result
+	if !obj.IsObject() {
+		return found, false
+	}
+	count := 0
+	obj.ForEach(func(k, v ojson.Result) bool {
+		if k.Str == name || (alternate != "" && k.Str == alternate) {
+			if count == 0 {
+				found = v
+			}
+			count++
+		}
+		return true
+	})
+	if count != 1 {
+		return found, false
+	}
+	return found, antigravityCatalogResponseComplete(obj)
 }

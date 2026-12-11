@@ -429,3 +429,77 @@ func zzAGYStreamRequest(toolName string) []byte {
 	}
 	return doc.Bytes()
 }
+
+// With the full tool catalog the profile renders parameter schemas into the
+// system prompt. Counting has to embed the same cleaned schema generation
+// sends, so the caller's declarations are sanitized before the profile reads
+// them on both paths. Otherwise counting embeds the original $defs/$ref
+// schema while generation embeds the inlined one, and a large catalog gives a
+// materially wrong context-budget count.
+func TestAntigravityAGYProfileCountTokensRendersTheSanitizedCatalog(t *testing.T) {
+	const requestWithRefs = `{"request":{
+		"systemInstruction":{"role":"user","parts":[{"text":"You are a reader."}]},
+		"contents":[{"role":"user","parts":[{"text":"read the notes"}]}],
+		"tools":[{"functionDeclarations":[{"name":"read","description":"Read a file.","parameters":{
+			"type":"OBJECT",
+			"properties":{"target":{"$ref":"#/$defs/Target"}},
+			"required":["target"],
+			"$defs":{"Target":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}}
+		}}]}]
+	}}`
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{
+		ClientProfile:    "cli",
+		ContentProfile:   "agy",
+		AGYBuiltinTools:  "client",
+		AGYToolCatalog:   "full",
+		AGYMCPServerName: "tools",
+	}}
+	exec := NewAntigravityExecutor(cfg)
+	newAuth := func(id string) *cliproxyauth.Auth {
+		return &cliproxyauth.Auth{
+			ID:                id,
+			Provider:          "antigravity",
+			RegistrationEpoch: 1,
+			Metadata: map[string]any{
+				"access_token":  "tok-" + id,
+				"refresh_token": "rt-" + id,
+				"project_id":    "proj-ct-ref",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+	}
+	capture := func(body *[]byte) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(req.Body)
+			*body = raw
+			payload := `{"totalTokens":42}`
+			if !strings.HasSuffix(req.URL.Path, ":countTokens") {
+				payload = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		})
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
+	request := []byte(requestWithRefs)
+
+	var generateBody, countBody []byte
+	if _, errExec := exec.Execute(context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(capture(&generateBody))), newAuth("agy-ref-gen"), cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: request}, opts); errExec != nil {
+		t.Fatalf("Execute: %v", errExec)
+	}
+	if _, errCount := exec.CountTokens(context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(capture(&countBody))), newAuth("agy-ref-count"), cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: request}, opts); errCount != nil {
+		t.Fatalf("CountTokens: %v", errCount)
+	}
+
+	countPrompt := ojson.GetBytes(countBody, "request.systemInstruction.parts.0.text").Str
+	generatePrompt := ojson.GetBytes(generateBody, "request.systemInstruction.parts.0.text").Str
+	if countPrompt == "" || countPrompt != generatePrompt {
+		t.Fatalf("count and generation disagree on the rendered system prompt:\n count: %.400q\n gen:   %.400q", countPrompt, generatePrompt)
+	}
+	if !strings.Contains(countPrompt, "## MCP tool reference") {
+		t.Fatalf("the full catalog was not rendered into the count prompt: %.300q", countPrompt)
+	}
+	// The sanitized schema is inlined; the original reference form is not sent.
+	if strings.Contains(countPrompt, "$defs") {
+		t.Fatalf("the count prompt embeds the unsanitized schema: %.600q", countPrompt)
+	}
+}
