@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
+import { readDevinQuotaResponse } from '../src/core/services/api/devinQuota';
 import {
   HOUR_MS,
   appendSample,
   buildPool,
+  buildQuotaLanes,
   burnRate,
   projectAccount,
   type Account,
@@ -17,6 +19,47 @@ const account = (over: Partial<Account> = {}): Account => ({
   resetAtMs: now + 10 * HOUR_MS,
   periodHours: 168,
   ...over,
+});
+
+describe('Devin quota windows', () => {
+  const dailyReset = '1797062400';
+  const weeklyReset = '1797148800';
+  const devinLane = (weeklyRemaining?: number) => {
+    const data = readDevinQuotaResponse({
+      userStatus: {
+        planStatus: {
+          dailyQuotaRemainingPercent: 100,
+          dailyQuotaResetAtUnix: dailyReset,
+          weeklyQuotaRemainingPercent: weeklyRemaining,
+          weeklyQuotaResetAtUnix: weeklyReset,
+        },
+      },
+    }, now);
+    const quota = { ...data, status: 'success' };
+    return buildQuotaLanes({
+      name: 'devin',
+      displayName: 'Devin',
+      provider: 'devin',
+      quota,
+      maxPeriodHours: 24 * 14,
+    })[0];
+  };
+
+  test('uses the reported daily quota when weekly only reports a reset', () => {
+    expect(devinLane()).toMatchObject({
+      remaining: 100,
+      anchorMs: Number(dailyReset) * 1000,
+      periodHours: 24,
+    });
+  });
+
+  test('keeps the weekly window when Devin reports it as exhausted', () => {
+    expect(devinLane(0)).toMatchObject({
+      remaining: 0,
+      anchorMs: Number(weeklyReset) * 1000,
+      periodHours: 168,
+    });
+  });
 });
 
 describe('burnRate', () => {

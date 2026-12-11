@@ -224,6 +224,8 @@ function ProviderPool(props: PoolProps) {
   );
   const loading = entries.some((e) => e.status === 'loading' || e.status === 'idle');
   const failed = entries.filter((e) => e.status === 'error');
+  const hasDailyDevinQuota = type === 'devin' && pool.accounts.some(({ account }) => account.periodHours === 24);
+  const hasWeeklyDevinQuota = hasDailyDevinQuota && pool.accounts.some(({ account }) => account.periodHours === 168);
 
   const accountColor = (index: number) =>
     `color-mix(in srgb, ${meta.color} ${Math.round(ACCOUNT_SHADES[index % ACCOUNT_SHADES.length] * 100)}%, var(--muted))`;
@@ -290,6 +292,9 @@ function ProviderPool(props: PoolProps) {
           <div className={s.hero}>
             <span className={cx(s.heroValue, 'tnum')}>{pool.measured ? `${Math.round(pool.current)}%` : '—'}</span>
             <span className={s.heroOf}>of {Math.round(pool.capacity)}%</span>
+            {hasDailyDevinQuota && (
+              <span className={s.heroNote}>{hasWeeklyDevinQuota ? 'Daily and weekly quotas' : 'Daily quota'}</span>
+            )}
             {pool.measured < accounts.length && (
               <span className={s.heroNote}>{accounts.length - pool.measured} not reported</span>
             )}
@@ -404,7 +409,7 @@ function AccountTable({
   now: number;
   onRefresh: (key: string) => void;
 }) {
-  const entryFor = (id: string) => entries.find((e) => id === e.key || id.startsWith(`["${e.key}"`));
+  const entryFor = (id: string) => entries.find((e) => id === e.key || id.startsWith(`[${JSON.stringify(e.key)},`));
   return (
     <table className={s.table}>
       <thead>

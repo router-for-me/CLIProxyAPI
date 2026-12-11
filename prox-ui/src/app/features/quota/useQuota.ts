@@ -4,7 +4,7 @@ import i18n from '@/i18n';
 import { apiClient } from '@/services/api';
 import type { AuthFileItem } from '@/types';
 import { classifyQuotaFiles } from '@/features/quota/logic';
-import { buildTimelineLanes, type TimelineLane } from '@/features/quota/quotaTimelineModel';
+import type { TimelineLane } from '@/features/quota/quotaTimelineModel';
 import type { QuotaProviderType } from '@/features/quota/providers/types';
 import { ANTIGRAVITY_CONFIG } from '@/features/quota/providers/antigravity/data';
 import { CLAUDE_CONFIG } from '@/features/quota/providers/claude/data';
@@ -21,7 +21,7 @@ import { useCredentials } from '~/lib/credentials';
 import { maskEmail } from '~/lib/format';
 import { connectionRevision, errorMessage } from '~/lib/resource';
 import { buildKiroLane, isKiroFile, parseKiroLimits } from './kiro';
-import { DAY_MS, appendSample, type Account, type History } from './model';
+import { DAY_MS, appendSample, buildQuotaLanes, type Account, type History } from './model';
 
 /** Vendored quota providers plus the ones this panel reads itself. */
 export type QuotaType = QuotaProviderType | 'kiro';
@@ -115,7 +115,7 @@ async function fetchLanes(key: string, file: AuthFileItem, type: QuotaType, now:
   }
   const fetcher = FETCHERS[type];
   const state = fetcher.buildSuccessState(await fetcher.fetchQuota(file, i18n.t.bind(i18n)));
-  return buildTimelineLanes({
+  return buildQuotaLanes({
     name: key,
     displayName,
     provider: type,

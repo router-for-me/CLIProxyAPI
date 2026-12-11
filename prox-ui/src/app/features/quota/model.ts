@@ -7,6 +7,24 @@
  * rate (scaled by the "future usage" factor) and refills to 100% at each reset.
  */
 
+import { buildTimelineLane, buildTimelineLanes, type TimelineLaneInput } from '@/features/quota/quotaTimelineModel';
+import type { DevinQuotaState } from '@/types';
+
+export function buildQuotaLanes(input: TimelineLaneInput) {
+  if (input.provider !== 'devin' || input.quota?.status !== 'success') {
+    return buildTimelineLanes(input);
+  }
+
+  const quota = input.quota as DevinQuotaState;
+  const windows = quota.windows.filter((window) => window.remainingPercent !== null);
+  const measuredQuota = windows.some((window) => window.resetAtMs !== null) ? { ...quota, windows } : quota;
+  const lane = buildTimelineLane({ ...input, quota: measuredQuota });
+  if (lane.periodHours === 24) {
+    return [{ ...lane, name: JSON.stringify([lane.name, 'daily']) }];
+  }
+  return [lane];
+}
+
 export const HOUR_MS = 3_600_000;
 export const DAY_MS = 24 * HOUR_MS;
 
