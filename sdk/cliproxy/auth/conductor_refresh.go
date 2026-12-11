@@ -1250,12 +1250,7 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 		// Reinstate that exact block (if still live) instead of erasing it;
 		// pure propagation targets (no shadow) fully release. Deadline or
 		// status heuristics cannot recover this provenance reliably.
-		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
-			*state = *shadow.cloneShallow()
-			state.UpdatedAt = now
-			continue
-		}
-		resetModelState(state, now)
+		releaseModelWrap(state, now)
 	}
 	independentForce := effectiveAuthForceUntil(existing)
 	auth.credQuotaForceUntil = time.Time{}

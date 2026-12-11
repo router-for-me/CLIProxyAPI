@@ -124,6 +124,8 @@ type Result struct {
 	CredentialVersion uint64
 	// RegistrationEpoch captures the registration epoch under which the request was executed.
 	RegistrationEpoch uint64
+	// ObservedAt is the original feedback time if supplied by a remote executor.
+	ObservedAt time.Time
 	// ExecutionSeq is the manager-local monotonic sequence assigned when the
 	// execution was dispatched upstream. It orders in-flight executions so a
 	// success dispatched before a cooldown was recorded cannot clear that
