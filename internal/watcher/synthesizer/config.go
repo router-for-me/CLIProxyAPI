@@ -26,22 +26,7 @@ func NewConfigSynthesizer() *ConfigSynthesizer {
 // the SDK representation carried on the auth record. Values are copied so the auth
 // snapshot never aliases a live config field.
 func authProxyConnectionPool(pool *config.ProxyConnectionPoolConfig) *coreauth.ProxyConnectionPoolOverride {
-	if pool == nil {
-		return nil
-	}
-	out := &coreauth.ProxyConnectionPoolOverride{IdleConnTimeout: pool.IdleConnTimeout}
-	if pool.Enabled != nil {
-		enabled := *pool.Enabled
-		out.Enabled = &enabled
-	}
-	if pool.MaxIdleConnsPerHost != nil {
-		maxIdle := *pool.MaxIdleConnsPerHost
-		out.MaxIdleConnsPerHost = &maxIdle
-	}
-	// A block without fields is still the opt-in: it asks for the pool defaults. It
-	// must therefore stay non-nil, or an operator writing `connection-pool: {}` (or
-	// inheriting an empty group block) would silently get no pooling at all.
-	return out
+	return credentials.ConnectionPoolOverride(pool)
 }
 
 // openAICompatConnectionPool resolves the pool override for one OpenAI-compatible

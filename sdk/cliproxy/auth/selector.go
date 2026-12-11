@@ -1253,6 +1253,9 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
+	if UsesPublishedCredentialModels(auth.Provider) {
+		model = ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState).Current
+	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true, blockReasonDisabled, time.Time{}
 	}
@@ -1569,20 +1572,51 @@ func isAuthBlockedByQuotaOrAuthForModel(auth *Auth, model string, now time.Time)
 }
 
 func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) bool {
-	if auth == nil {
-		return true
+	return SessionBindingForRequest(ctx, auth, model, now, SessionCredentialAvailability{}, clientHeaders...) == SessionAllowRebind
+}
+
+type SessionBindingDecision uint8
+
+const (
+	SessionKeepBinding SessionBindingDecision = iota
+	SessionTemporarilyAvoid
+	SessionAllowRebind
+)
+
+// SessionCredentialAvailability carries acquisition state from a projected credential.
+type SessionCredentialAvailability struct {
+	RefreshBlocked bool
+	ExpiresAt      time.Time
+}
+
+// SessionBindingForRequest separates temporary unavailability from a reason to reassign a binding.
+func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now time.Time, host SessionCredentialAvailability, clientHeaders ...http.Header) SessionBindingDecision {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
+		return SessionAllowRebind
 	}
-	if auth.Disabled || auth.Status == StatusDisabled {
-		return true
+	if host.RefreshBlocked && shouldRebindSessionAffinityOnError(auth.LastError) {
+		return SessionAllowRebind
 	}
-	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
-		return true
+	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) || hasUnauthorizedAuthFailure(auth) {
+		return SessionAllowRebind
 	}
-	if hasUnauthorizedAuthFailure(auth) {
-		return true
+	if expiry, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !expiry.After(now) && !expiry.IsZero() {
+		return SessionAllowRebind
 	}
-	if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
-		return true
+	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, model, now, clientHeaders...)
+	globalBlock := auth.Unavailable && (auth.NextRetryAfter.IsZero() || auth.NextRetryAfter.After(now)) && !isAggregatedModelStatesUnavailable(auth, now)
+	if !blocked && !host.RefreshBlocked && !globalBlock {
+		return SessionKeepBinding
+	}
+	if sessionHasRebindState(ctx, auth, model, now, clientHeaders...) {
+		return SessionAllowRebind
+	}
+	return SessionTemporarilyAvoid
+}
+
+func sessionHasRebindState(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) bool {
+	if UsesPublishedCredentialModels(auth.Provider) {
+		model = ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState).Current
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
 		return true

@@ -123,6 +123,14 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 	if a == nil || now.IsZero() {
 		return reset
 	}
+	if len(models) > 0 {
+		var resolved []string
+		for _, model := range models {
+			keys := ResolveCredentialModelKeys(a.Provider, model, "", a.ModelStates, identityModelState)
+			resolved = append(resolved, keys.ResetKeys()...)
+		}
+		models = resolved
+	}
 	all := len(models) == 0
 	wrapped := a.Quota.Reason == "credential_quota"
 	if wrapped && (all || !a.Quota.NextRecoverAt.After(now)) {
@@ -196,7 +204,14 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 		return false
 	}
 	changed := false
+	published := UsesPublishedCredentialModels(shared.Provider)
+	prefix := strings.ToLower(strings.TrimSpace(shared.Provider)) + "/"
 	for key, outer := range local.ModelStates {
+		// A legacy peer can still sync a bare execution after this node has
+		// already stored the qualified success or reset watermark.
+		if published && !strings.HasPrefix(strings.ToLower(key), prefix) {
+			key = publishedFeedbackStateKey(prefix, canonicalModelKey(key), shared.ModelStates)
+		}
 		if outer == nil {
 			continue
 		}

@@ -81,6 +81,16 @@ func ApplyVertexOptions(compat config.VertexCompatKey, attrs map[string]string) 
 	if compat.Interactions != nil && *compat.Interactions {
 		attrs["interactions"] = "true"
 	}
+	if compat.Models != nil {
+		var rules []VertexExecutionRule
+		for _, m := range compat.Models {
+			if m.OpenAPI != nil {
+				rules = append(rules, VertexExecutionRule{Name: m.Name, Alias: m.Alias, OpenAPI: m.OpenAPI})
+			}
+		}
+		// VertexExecutionRule consists solely of JSON scalar fields.
+		_ = writeVertexRules(attrs, rules)
+	}
 }
 
 // A host-local prefix file may only be resolved from that host's trusted config.
@@ -195,6 +205,9 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 		var key config.VertexCompatKey
 		if err = json.Unmarshal(data, &key); err == nil {
 			ApplyVertexOptions(key, attrs)
+			if models, present := options["models"]; present && models == nil {
+				delete(attrs, "vertex_model_openapi")
+			}
 		}
 	}
 	return err

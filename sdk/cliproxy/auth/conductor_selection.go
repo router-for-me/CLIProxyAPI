@@ -639,6 +639,12 @@ func (m *Manager) resolveMarkResultModelKeyLocked(auth *Auth, modelKey, routeMod
 	}
 	lookupKey := modelStateLookupKey(auth, canonicalModel)
 	supportedModels := registry.GetGlobalRegistry().GetModelsForClient(auth.ID)
+	if m.usesPublishedModelRoutes(auth) {
+		key := PublishedFeedbackModel(auth.Provider, canonicalModel, auth.ModelStates, supportedModels, func(info *registry.ModelInfo) (string, string) { return info.SourceModelID, info.MetadataModelID })
+		if !sameCanonicalModelKey(key, canonicalModel) {
+			return key
+		}
+	}
 	authoritativeTargets, routeToTarget := m.buildAliasMigrationMapsLocked(auth, supportedModels, false)
 	if authTarget := authoritativeTargets[lookupKey]; authTarget != "" {
 		return authTarget
