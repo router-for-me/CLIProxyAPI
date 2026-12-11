@@ -1708,8 +1708,15 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
 	}
 
-	reset := ResetCredentialQuota(auth, nil, now)
-	models = reset.Models
+	ResetCredentialQuota(auth, nil, now)
+	// The management callback lists the models reconciled by the account reset,
+	// including siblings that only carried the propagated account quota.
+	for key := range auth.ModelStates {
+		if strings.TrimSpace(key) != "" {
+			models = append(models, key)
+		}
+	}
+	sort.Strings(models)
 	if len(models) == 0 {
 		models = registeredModels
 	}
