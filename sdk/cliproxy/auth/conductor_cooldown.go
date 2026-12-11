@@ -2929,10 +2929,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							authOwnRetry = activeAuthForce
 						}
 						auth.NextRetryAfter = authOwnRetry
-						auth.Quota = QuotaState{
-							ObservedAt: savedModelAggQuota.ObservedAt,
-							Signals:    maps.Clone(savedModelAggQuota.Signals),
-						}
+						// Isolate only cooldown fields; quota observations, scope
+						// caches and verification/reset watermarks remain live.
+						applyCooldownFields(&auth.Quota, QuotaState{})
 					}
 					prevAuthQuotaActive := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
 					prevAuthRecoverAt := auth.Quota.NextRecoverAt
@@ -3010,7 +3009,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							}
 						}
 						if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTOSViolationResultError(result.Error) {
-							savedModelAggQuota.Signals = mergeQuotaObservation(auth.Quota, savedModelAggQuota).Signals
+							auth.Quota = mergeQuotaObservation(auth.Quota, savedModelAggQuota)
 							applyCooldownFields(&auth.Quota, savedModelAggQuota)
 							updateAggregatedAvailability(auth, now)
 						}
