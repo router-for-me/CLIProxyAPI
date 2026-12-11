@@ -262,13 +262,22 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 		exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
 		if window {
 			_, exists := dst.poolObservedAt[component]
-			replace, retainedExhaustion := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), at, codexQuotaComponentAt(dst, component), exists)
-			if !replace {
-				changed = dst.retainRoutingExhaustion(component, retainedExhaustion) || changed
+			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), at, codexQuotaComponentAt(dst, component), exists)
+			if !choice.resetAt.IsZero() {
+				target := &dst
+				if choice.replace {
+					src = src.Clone()
+					target = &src
+				}
+				target.Signals[component+"Reset-At"] = strconv.FormatInt(choice.resetAt.Unix(), 10)
+				changed = true
+			}
+			if !choice.replace {
+				changed = dst.retainRoutingExhaustion(component, choice.exhaustionAt) || changed
 				continue
 			}
-			if retainedExhaustion.After(exhaustionAt) {
-				exhaustionAt = retainedExhaustion
+			if choice.exhaustionAt.After(exhaustionAt) {
+				exhaustionAt = choice.exhaustionAt
 			}
 		} else if _, exists := dst.poolObservedAt[component]; exists && sourceEvidenceAt.Before(codexQuotaWindowAt(dst, component)) {
 			continue

@@ -2,30 +2,41 @@ package auth
 
 import "time"
 
-// A fresh usage observation and its reset metadata can arrive separately.
-// Choose one atomic window while retaining later proof of exhaustion, without
-// changing the receipt that anchors relative resets.
-func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, previousBase time.Time, exists bool) (replace bool, exhaustionAt time.Time) {
+type routingWindowChoice struct {
+	replace      bool
+	exhaustionAt time.Time
+	resetAt      time.Time
+}
+
+// Usage and reset-only metadata keep separate receipts. Unknown usage cannot
+// recover an exhausted window or advance its freshness, in either merge order.
+func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, previousBase time.Time, exists bool) routingWindowChoice {
 	if !exists {
-		return true, time.Time{}
+		return routingWindowChoice{replace: true}
 	}
 	exhausted := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil && *w.RemainingFraction == 0 }
+	known := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil || w.healthyStatus }
 	if exhausted(incoming) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinWindow(previousBase, previous.ResetAt, incoming.observedAt) {
-		if incoming.observedAt.After(previous.observedAt) {
-			return false, incoming.observedAt
+		if !known(previous) {
+			return routingWindowChoice{replace: true, resetAt: previous.ResetAt}
 		}
-		return false, time.Time{}
+		if incoming.observedAt.After(previous.observedAt) {
+			return routingWindowChoice{exhaustionAt: incoming.observedAt}
+		}
+		return routingWindowChoice{}
 	}
 	if exhausted(previous) && previous.ResetAt.IsZero() && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinWindow(incomingBase, incoming.ResetAt, previous.observedAt) {
-		return true, previous.observedAt
+		if !known(incoming) {
+			return routingWindowChoice{resetAt: incoming.ResetAt}
+		}
+		return routingWindowChoice{replace: true, exhaustionAt: previous.observedAt}
 	}
-	known := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil || w.healthyStatus }
 	freshIncoming := known(incoming) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt)
 	freshPrevious := known(previous) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt)
 	if !freshIncoming && freshPrevious || incoming.observedAt.Before(previous.observedAt) && !(freshIncoming && !freshPrevious) {
-		return false, time.Time{}
+		return routingWindowChoice{}
 	}
-	return true, time.Time{}
+	return routingWindowChoice{replace: true}
 }
 
 func (q *QuotaState) retainRoutingExhaustion(component string, at time.Time) bool {

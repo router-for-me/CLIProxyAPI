@@ -82,13 +82,22 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		previous, exists, _ := claudeRoutingWindow(dst, window.name, window.seconds)
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
-		replace, retainedExhaustion := chooseRoutingWindow(incoming, previous, claudeRoutingWindowBaseAt(src, prefix), claudeRoutingWindowBaseAt(dst, prefix), exists)
-		if !replace {
-			changed = dst.retainRoutingExhaustion(prefix, retainedExhaustion) || changed
+		choice := chooseRoutingWindow(incoming, previous, claudeRoutingWindowBaseAt(src, prefix), claudeRoutingWindowBaseAt(dst, prefix), exists)
+		if !choice.resetAt.IsZero() {
+			target := &dst
+			if choice.replace {
+				src = src.Clone()
+				target = &src
+			}
+			target.Signals[prefix+"Reset"] = choice.resetAt.Format(time.RFC3339Nano)
+			changed = true
+		}
+		if !choice.replace {
+			changed = dst.retainRoutingExhaustion(prefix, choice.exhaustionAt) || changed
 			continue
 		}
-		if retainedExhaustion.After(exhaustionAt) {
-			exhaustionAt = retainedExhaustion
+		if choice.exhaustionAt.After(exhaustionAt) {
+			exhaustionAt = choice.exhaustionAt
 		}
 		if dst.Signals == nil {
 			dst.Signals = make(map[string]string)
