@@ -195,7 +195,7 @@ func codexWindowDurationMetadata(newer, older QuotaState, component string) (Quo
 	minutes, err := strconv.ParseInt(older.Signals[component+"Window-Minutes"], 10, 64)
 	ownMinutes, ownErr := strconv.ParseInt(newer.Signals[component+"Window-Minutes"], 10, 64)
 	durationAt := routingQuotaMetadataReceipt(older, component, "Duration")
-	copyMinutes := err == nil && minutes > 0 && minutes <= 365*24*60 && routingEvidenceWithinAge(durationAt, at) && routingEvidenceWithinAge(at, durationAt) &&
+	copyMinutes := err == nil && minutes > 0 && minutes <= 365*24*60 && routingEvidenceWithinAge(durationAt, at) &&
 		(ownErr != nil || ownMinutes <= 0 || ownMinutes > 365*24*60 || durationAt.After(routingQuotaMetadataReceipt(newer, component, "Duration")))
 	if !copyMinutes {
 		return newer, false

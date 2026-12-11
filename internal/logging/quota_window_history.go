@@ -82,31 +82,50 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 			previous.duration = frame
 		}
 		if hasReset && newer(previous.reset) {
-			frame.ResetProofAt = at
-			if old := previous.reset; old != nil {
-				frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
-				oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
-				if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || previous.usage == nil || old.ResetProofAt.After(previous.usage.ObservedAt)) {
-					frame.ResetProofAt = old.ResetProofAt
-					if frame.ResetProofAt.IsZero() {
-						frame.ResetProofAt = old.ObservedAt
-					}
-				}
-				if !oldReset.IsZero() && !oldReset.After(at) && nextReset.After(oldReset) && oldReset.After(frame.WindowStartedAt) {
-					frame.WindowStartedAt, frame.BoundaryObservedAt = oldReset, old.ObservedAt
-				}
-				if frame.ResetProofAt.Before(frame.WindowStartedAt) && at.After(frame.BoundaryObservedAt) {
-					frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
-				}
-			}
+			foldQuotaResetFrame(frame, previous.reset, previous.usage, prefix, hasUsage)
 			previous.reset = frame
 			if previous.usage == frame {
 				previous.usageReset = frame
 			}
 		}
+		if previous.denial != nil && !hasUsage && (hasReset || hasDuration) {
+			basis := *previous.denial
+			if hasDuration && newer(basis.duration) {
+				basis.duration = frame
+			}
+			if hasReset && newer(basis.reset) {
+				correction := *frame
+				foldQuotaResetFrame(&correction, basis.reset, basis.usage, prefix, false)
+				basis.reset = &correction
+			}
+			previous.denial = &basis
+		}
 		h.quotaWindows[prefix] = previous
 	}
 	h.recordQuotaStatuses(headers, at)
+}
+
+// Denial metadata follows the same reset timeline without replacing its usage.
+func foldQuotaResetFrame(frame, old, usage *QuotaWindowObservation, prefix string, hasUsage bool) {
+	at := frame.ObservedAt
+	frame.ResetProofAt = at
+	frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
+	if old != nil {
+		frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
+		oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
+		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || old.ResetProofAt.After(usage.ObservedAt)) {
+			frame.ResetProofAt = old.ResetProofAt
+			if frame.ResetProofAt.IsZero() {
+				frame.ResetProofAt = old.ObservedAt
+			}
+		}
+		if !oldReset.IsZero() && !oldReset.After(at) && nextReset.After(oldReset) && oldReset.After(frame.WindowStartedAt) {
+			frame.WindowStartedAt, frame.BoundaryObservedAt = oldReset, old.ObservedAt
+		}
+		if frame.ResetProofAt.Before(frame.WindowStartedAt) && at.After(frame.BoundaryObservedAt) {
+			frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
+		}
+	}
 }
 
 func quotaFrameResetAt(frame *QuotaWindowObservation, prefix string) time.Time {
