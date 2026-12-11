@@ -611,8 +611,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	quotaOwnerChanged := routingQuotaOwnerChanged(existing, auth, mode)
 	credChanged := CredentialsChanged(existing, auth) || quotaOwnerChanged
-	if !credChanged {
-		// Metadata updates must preserve native observations and independent scopes,
+	if !quotaOwnerChanged {
+		// Same-owner updates and token renewals preserve quota observations,
 		// while keeping incoming cooldown fields and equal-time incoming snapshots.
 		incomingQuota := auth.Quota
 		auth.Quota = mergeQuotaObservation(auth.Quota, existing.Quota)
