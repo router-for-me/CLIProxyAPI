@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
 // FetchRoutingQuota queries ChatGPT usage using the original OAuth partition,
@@ -47,7 +48,11 @@ func (e *CodexExecutor) FetchRoutingQuota(ctx context.Context, auth *cliproxyaut
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Debug("codex routing quota: failed to close response body")
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("codex routing quota: HTTP %d", resp.StatusCode)
 	}

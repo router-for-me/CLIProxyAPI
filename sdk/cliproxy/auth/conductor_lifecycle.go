@@ -608,7 +608,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existingVersion == 0 {
 		existingVersion = 1
 	}
-	credChanged := CredentialsChanged(existing, auth)
+	quotaOwnerChanged := routingQuotaOwnerChanged(existing, auth, mode)
+	credChanged := CredentialsChanged(existing, auth) || quotaOwnerChanged
 	if !credChanged {
 		// Metadata updates must preserve native observations and independent scopes,
 		// while keeping incoming cooldown fields and equal-time incoming snapshots.
@@ -843,6 +844,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		if (existing.Disabled || existing.Status == StatusDisabled) && !auth.Disabled && auth.Status != StatusDisabled {
 			if reconcileReenabledAuthState(auth, existing, now) {
 				cooldownStateChanged = true
+			}
+		}
+	}
+	if quotaOwnerChanged {
+		invalidateResetQuotaObservation(&auth.Quota, now)
+		for _, state := range auth.ModelStates {
+			if state != nil {
+				invalidateResetQuotaObservation(&state.Quota, now)
 			}
 		}
 	}

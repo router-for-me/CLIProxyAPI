@@ -177,16 +177,25 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 			}
 			if probeCtx.Err() == nil {
 				if usedNormalized {
-					m.applyRoutingQuotaSnapshot(candidate, snapshot, started)
+					m.applyRoutingQuotaSnapshot(candidate, snapshot, started, probeCtx)
 				} else {
-					m.applyRoutingQuota(candidate, headers, started)
+					m.applyRoutingQuota(candidate, headers, started, probeCtx)
 				}
 			}
 		})
 	}
 }
 
-func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt time.Time) {
+func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt time.Time, contexts ...context.Context) {
+	ctx := context.Background()
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
+	release, err := m.lockAuthMutationContext(ctx, base.ID)
+	if err != nil {
+		return
+	}
+	defer release()
 	var snapshot *Auth
 	m.mu.Lock()
 	current := m.auths[base.ID]
@@ -210,12 +219,13 @@ func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt 
 		}
 	}
 	m.mu.Unlock()
+	release()
 	if snapshot != nil && m.scheduler != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}
 }
 
-func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnapshot, observedAt time.Time) {
+func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnapshot, observedAt time.Time, contexts ...context.Context) {
 	if quota == nil {
 		return
 	}
@@ -231,6 +241,15 @@ func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnaps
 		}
 	}
 	quota.ObservedAt = observedAt
+	ctx := context.Background()
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
+	release, err := m.lockAuthMutationContext(ctx, base.ID)
+	if err != nil {
+		return
+	}
+	defer release()
 	var snapshot *Auth
 	m.mu.Lock()
 	current := m.auths[base.ID]
@@ -241,6 +260,7 @@ func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnaps
 		snapshot = current.Clone()
 	}
 	m.mu.Unlock()
+	release()
 	if snapshot != nil && m.scheduler != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}
