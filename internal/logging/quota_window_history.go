@@ -16,12 +16,12 @@ type QuotaWindowObservation struct {
 	ObservedAt time.Time
 }
 
-// Keep latest usage, duration, reset and the reset preceding retained usage,
+// Keep latest usage, duration, reset, and the resets before and after retained usage,
 // plus their pre-denial basis.
 // Replaying original receipts delegates merging and recovery to the quota owner.
 type quotaWindowHistory struct {
-	usage, duration, reset, usageReset *QuotaWindowObservation
-	denial                             *quotaWindowHistory
+	usage, duration, reset, usageReset, resetCorrection *QuotaWindowObservation
+	denial                                              *quotaWindowHistory
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
@@ -73,17 +73,17 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		newer := func(old *QuotaWindowObservation) bool { return old == nil || !at.Before(old.ObservedAt) }
 		if hasUsage && newer(previous.usage) {
 			previous.usageReset = previous.reset
+			previous.resetCorrection = nil
 			previous.usage = frame
 		}
 		if hasDuration && newer(previous.duration) {
 			previous.duration = frame
 		}
 		if hasReset && newer(previous.reset) {
-			// Repeated metadata confirms the same deadline; retain its first
-			// receipt so compaction cannot move a correction past an old reset.
-			if hasUsage || !quotaFrameResetAt(previous.reset, prefix).Equal(quotaFrameResetAt(frame, prefix)) {
-				previous.reset = frame
+			if !hasUsage && previous.resetCorrection == nil {
+				previous.resetCorrection = frame
 			}
+			previous.reset = frame
 			if previous.usage == frame {
 				previous.usageReset = frame
 			}
@@ -91,19 +91,6 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		h.quotaWindows[prefix] = previous
 	}
 	h.recordQuotaStatuses(headers, at)
-}
-
-func quotaFrameResetAt(frame *QuotaWindowObservation, prefix string) time.Time {
-	if frame == nil {
-		return time.Time{}
-	}
-	if seconds, err := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-At"), 10, 64); err == nil && seconds > 0 {
-		return time.Unix(seconds, 0)
-	}
-	if seconds, err := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 31*24*60*60 {
-		return frame.ObservedAt.Add(time.Duration(seconds) * time.Second)
-	}
-	return time.Time{}
 }
 
 // Status frames preserve the refusal receipt even after later full windows
@@ -175,7 +162,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	}
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
-	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*8+len(holder.quotaStatuses))
+	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*10+len(holder.quotaStatuses))
 	seen := make(map[*QuotaWindowObservation]bool)
 	appendFrame := func(frame *QuotaWindowObservation) {
 		if frame != nil && !seen[frame] {
@@ -186,7 +173,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	for _, window := range holder.quotaWindows {
 		for _, history := range []*quotaWindowHistory{&window, window.denial} {
 			if history != nil {
-				for _, frame := range []*QuotaWindowObservation{history.usageReset, history.usage, history.duration, history.reset} {
+				for _, frame := range []*QuotaWindowObservation{history.usageReset, history.usage, history.duration, history.resetCorrection, history.reset} {
 					appendFrame(frame)
 				}
 			}

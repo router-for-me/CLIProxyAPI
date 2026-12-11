@@ -57,9 +57,13 @@ func TestRoutingQuotaHistoryPreservesPreResetCorrection(t *testing.T) {
 						if i == 0 && !corrected {
 							continue
 						}
-						metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(time.Hour).Unix())}}
+						deadline := base.Add(time.Hour)
+						if i > 0 {
+							deadline = base.Add(2 * time.Hour)
+						}
+						metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(deadline.Unix())}}
 						if relative {
-							metadata = http.Header{"X-Codex-Primary-Reset-After-Seconds": {fmt.Sprint(int64(base.Add(time.Hour).Sub(time.Now()).Seconds()))}}
+							metadata = http.Header{"X-Codex-Primary-Reset-After-Seconds": {fmt.Sprint(int64(deadline.Sub(time.Now()).Seconds()))}}
 						}
 						internallogging.MergeResponseHeaders(ctx, metadata)
 						m.applyRoutingQuota(a, metadata, time.Now())
@@ -76,7 +80,7 @@ func TestRoutingQuotaHistoryPreservesPreResetCorrection(t *testing.T) {
 					if got := routingQuotaExhausted(compacted, time.Now(), "model"); got != want || got != corrected {
 						t.Fatalf("compacted=%v full=%v corrected=%v", got, want, corrected)
 					}
-					if n := len(internallogging.GetQuotaWindowObservations(ctx)); n > 4 {
+					if n := len(internallogging.GetQuotaWindowObservations(ctx)); n > 5 {
 						t.Fatalf("history grew to %d frames", n)
 					}
 				})
@@ -111,6 +115,46 @@ func TestRoutingQuotaDenialBasisAcceptsActiveDeadlineCorrection(t *testing.T) {
 			}
 			if !routingQuotaExhausted(current, now.Add(time.Minute), "model") {
 				t.Fatal("stale denial deadline released active refusal")
+			}
+		})
+	}
+}
+
+func TestRoutingQuotaUnchangedResetConfirmationRefreshesMetadata(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			base := time.Now().Truncate(time.Second).Add(-46 * time.Minute)
+			reset := base.Add(time.Hour)
+			old := poolTestHeaders("X-Codex-", 20, reset)
+			metadata := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(reset.Unix())}}
+			exhausted := http.Header{"X-Codex-Primary-Used-Percent": {"100"}}
+			if provider == "claude" {
+				old = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.2"}, "Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(reset.Unix())}}
+				metadata = http.Header{"Anthropic-Ratelimit-Unified-5h-Reset": {fmt.Sprint(reset.Unix())}}
+				exhausted = http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}}
+			}
+			m := NewManager(nil, &EarliestResetSelector{}, nil)
+			a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, frame := range []struct {
+				headers http.Header
+				at      time.Time
+			}{{old, base}, {metadata, base.Add(44 * time.Minute)}, {exhausted, base.Add(46 * time.Minute)}} {
+				ctx := internallogging.WithResponseHeadersHolder(context.Background())
+				internallogging.SetResponseHeadersAt(ctx, frame.headers, frame.at)
+				m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+			}
+			current, _ := m.GetByID(a.ID)
+			if !routingQuotaExhausted(current, base.Add(46*time.Minute), "model") {
+				t.Fatal("fresh exhaustion lost")
+			}
+			if got := routingQuotaRetryAt(context.Background(), current, base.Add(46*time.Minute), "model"); !got.Equal(reset) {
+				t.Fatalf("retry=%v want=%v", got, reset)
+			}
+			if routingQuotaExhausted(current, reset, "model") {
+				t.Fatal("unchanged reset confirmation did not release exhaustion")
 			}
 		})
 	}
