@@ -275,7 +275,7 @@ func routingQuotaRetryAt(ctx context.Context, a *Auth, now time.Time, model stri
 	windows := routingBlockingWindows(snapshot, model)
 	explicit := false
 	for _, w := range windows {
-		explicit = explicit || w.RemainingFraction != nil && *w.RemainingFraction == 0
+		explicit = explicit || w.RemainingFraction != nil && *w.RemainingFraction == 0 && !w.observedAt.Before(w.windowStartedAt)
 	}
 	for _, w := range windows {
 		if !w.ResetAt.IsZero() && !w.ResetAt.After(now) {
@@ -413,7 +413,7 @@ func routingBlockingWindows(snapshot *RoutingQuotaSnapshot, models ...string) []
 		return nil
 	}
 	explicit := func(w RoutingQuotaWindow) bool {
-		return !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0
+		return !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0 && !w.observedAt.Before(w.windowStartedAt)
 	}
 	windows := applicableRoutingWindows(snapshot, models...)
 	blocked := make([]RoutingQuotaWindow, 0, len(windows))

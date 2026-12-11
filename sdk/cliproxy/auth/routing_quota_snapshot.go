@@ -36,6 +36,7 @@ type RoutingQuotaWindow struct {
 	resetProofAt       time.Time
 	durationObservedAt time.Time
 	windowStartedAt    time.Time
+	boundaryObservedAt time.Time
 	nativeWindow       bool
 	healthyStatus      bool
 }
@@ -256,8 +257,14 @@ func routingSnapshotWindows(s *RoutingQuotaSnapshot, now time.Time, maxAge time.
 	out.Windows, out.ObservedAt = nil, time.Time{}
 	for _, w := range s.Windows {
 		at := routingWindowUsageAt(w, s.ObservedAt)
-		if !fresh(at) {
-			continue
+		if !fresh(at) || maxAge > 0 && at.Before(w.windowStartedAt) {
+			metadataAt := routingWindowResetReceipt(w)
+			if w.ResetAt.IsZero() || !fresh(metadataAt) {
+				continue
+			}
+			w.RemainingFraction, w.healthyStatus = nil, false
+			w.observedAt = metadataAt
+			at = metadataAt
 		}
 		if !w.deniedAt.IsZero() && !fresh(w.deniedAt) {
 			w.deniedAt = time.Time{}
@@ -424,7 +431,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset-Proof"), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"]})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset-Proof"), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary-Receipt"]})
 	}
 	return snapshot
 }

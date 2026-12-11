@@ -9,10 +9,15 @@ import (
 	"time"
 )
 
+type codexQuotaObservation struct {
+	successful                                        bool
+	resetProofAt, windowStartedAt, boundaryObservedAt time.Time
+}
+
 // retainCodexRoutingPools keeps independent pools across partial responses. The
 // public Signals field remains a single response snapshot. Pool observations are
 // runtime-only and carry their own receipt time and model scope.
-func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[string]time.Time, fallback time.Time, model, route string, successful ...bool) bool {
+func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[string]time.Time, fallback time.Time, model, route string, observations ...codexQuotaObservation) bool {
 	pools := make(map[string]map[string]string)
 	for key, value := range collectQuotaSignals("codex", headers) {
 		prefix := codexQuotaPoolPrefix(key)
@@ -32,7 +37,17 @@ func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[s
 		}
 		incoming := QuotaState{ObservedAt: fallback, Signals: signals, observationModel: scope, observationRouteModel: routeScope}
 		incoming.recordCodexPoolReceipts(received)
-		if len(successful) > 0 && successful[0] {
+		if len(observations) > 0 && !observations[0].resetProofAt.IsZero() {
+			for key := range signals {
+				if strings.HasSuffix(key, "Reset-At") || strings.HasSuffix(key, "Reset-After-Seconds") {
+					component := codexQuotaComponentPrefix(key)
+					incoming.recordRoutingMetadataReceipt(component, "Reset-Proof", observations[0].resetProofAt)
+					incoming.poolObservedAt[component+"Window-Boundary"] = observations[0].windowStartedAt
+					incoming.poolObservedAt[component+"Window-Boundary-Receipt"] = observations[0].boundaryObservedAt
+				}
+			}
+		}
+		if len(observations) > 0 && observations[0].successful {
 			incoming.recordCodexSuccessfulWindows()
 		}
 		key := prefix + "\x00" + scope
@@ -422,7 +437,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 }
 
 func codexWindowEvidence(q QuotaState, component string) RoutingQuotaWindow {
-	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, component, "Reset-Proof"), durationObservedAt: routingQuotaMetadataReceipt(q, component, "Duration"), windowStartedAt: q.poolObservedAt[component+"Window-Boundary"]}
+	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, component, "Reset-Proof"), durationObservedAt: routingQuotaMetadataReceipt(q, component, "Duration"), windowStartedAt: q.poolObservedAt[component+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[component+"Window-Boundary-Receipt"]}
 	if used, known := codexRoutingUsedPercent(q, component); known {
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 100)/100)
 	}

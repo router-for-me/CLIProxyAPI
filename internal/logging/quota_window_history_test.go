@@ -141,7 +141,7 @@ func TestQuotaWindowHistoryDenialBasisRemainsBounded(t *testing.T) {
 		for i, h := range frames {
 			holder.recordQuotaWindows(h, base.Add(time.Duration(cycle*4+i)*time.Second))
 		}
-		if got := len(GetQuotaWindowObservations(ctx)); got > 11 {
+		if got := len(GetQuotaWindowObservations(ctx)); got > 9 {
 			t.Fatalf("history grew to %d frames", got)
 		}
 	}

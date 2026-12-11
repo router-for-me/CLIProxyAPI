@@ -16,7 +16,7 @@ var claudeRoutingWindows = []struct {
 
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
-	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, prefix, "Reset-Proof"), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"]}
+	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, prefix, "Reset-Proof"), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[prefix+"Window-Boundary-Receipt"]}
 	if reset, ok := util.ParseQuotaResetTimestamp(q.Signals[prefix+"Reset"]); ok {
 		w.ResetAt = reset
 	}

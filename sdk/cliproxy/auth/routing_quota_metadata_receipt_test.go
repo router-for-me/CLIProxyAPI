@@ -61,7 +61,7 @@ func TestRoutingQuotaFreshResetMetadataOutlivesOldUsage(t *testing.T) {
 				observe(first, now.Add(-44*time.Minute))
 				observe(metadata, now)
 				a := &Auth{Provider: provider, Status: StatusActive, Quota: q}
-				if routingSnapshotForAuth(a, now.Add(time.Minute), "model") != nil {
+				if snapshot := routingSnapshotForAuth(a, now.Add(time.Minute), "model"); snapshot != nil && len(snapshot.Windows) > 0 && snapshot.Windows[0].RemainingFraction != nil {
 					t.Fatal("metadata refreshed old usage age")
 				}
 

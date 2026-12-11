@@ -55,7 +55,7 @@ func TestRoutingQuotaDurationMetadataRetainsUsage(t *testing.T) {
 					if choice.rank != 1 || !choice.at.Equal(reset) {
 						t.Fatalf("weekly metadata lost: %+v", choice)
 					}
-					if routingSnapshotForAuth(current, now.Add(time.Minute), "model") != nil {
+					if snapshot := routingSnapshotForAuth(current, now.Add(time.Minute), "model"); snapshot != nil && len(snapshot.Windows) > 0 && snapshot.Windows[0].RemainingFraction != nil {
 						t.Fatal("duration metadata refreshed usage age")
 					}
 					ctx := internallogging.WithResponseHeadersHolder(context.Background())
