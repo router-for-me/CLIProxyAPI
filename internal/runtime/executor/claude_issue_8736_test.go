@@ -363,8 +363,8 @@ func TestClaudeIssue8736_PreUpgradeDatePinKVKeyRemainsReadableAcrossCredentials(
 		t.Fatalf("outbound session_id collided across credentials: %q", capturedSessions[0])
 	}
 
-	// Also verify a pre-upgrade multi-turn conversation with no explicit header or
-	// derived metadata whose legacy KV pin was stored under ExtractSessionID's fullHash.
+	// Sessionless requests use continuity-scoped dates even when the legacy
+	// full message hash already has a KV pin.
 	noMetaTurn2Payload := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"pre-upgrade no-meta turn 1"},{"role":"assistant","content":"pre-upgrade assistant reply"},{"role":"user","content":"pre-upgrade no-meta turn 2"}]}`)
 	legacyFullHashIdentity := cliproxyauth.ExtractSessionID(nil, noMetaTurn2Payload, nil)
 	legacyFullHashSessionID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api\x00claude\x00agent-conversation\x00"+legacyFullHashIdentity)).String()
@@ -385,11 +385,11 @@ func TestClaudeIssue8736_PreUpgradeDatePinKVKeyRemainsReadableAcrossCredentials(
 	if len(capturedBodies) != 4 || len(capturedSessions) != 4 {
 		t.Fatalf("captured %d bodies / %d sessions, want 4", len(capturedBodies), len(capturedSessions))
 	}
-	if gotA := extractClaudeCloakDate(t, capturedBodies[2]); gotA != "2026-07-15" {
-		t.Fatalf("authA no-meta turn2 date = %q, want pre-upgrade fullHash pinned 2026-07-15", gotA)
+	if gotA := extractClaudeCloakDate(t, capturedBodies[2]); gotA != "2026-09-15" {
+		t.Fatalf("authA no-meta turn2 date = %q, want current date 2026-09-15", gotA)
 	}
-	if gotB := extractClaudeCloakDate(t, capturedBodies[3]); gotB != "2026-07-15" {
-		t.Fatalf("authB no-meta turn2 date = %q, want pre-upgrade fullHash pinned 2026-07-15", gotB)
+	if gotB := extractClaudeCloakDate(t, capturedBodies[3]); gotB != "2026-09-15" {
+		t.Fatalf("authB no-meta turn2 date = %q, want current date 2026-09-15", gotB)
 	}
 	assertRFC4122UUIDv4(t, "no-meta turn2 authA session", capturedSessions[2])
 	assertRFC4122UUIDv4(t, "no-meta turn2 authB session", capturedSessions[3])

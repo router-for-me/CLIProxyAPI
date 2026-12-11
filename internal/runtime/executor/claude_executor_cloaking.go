@@ -578,6 +578,23 @@ func hasExplicitNativeClaudeSessionDoc(incomingHeaders http.Header, doc *ojson.D
 	return false
 }
 
+func resolveClaudeContinuitySession(ctx context.Context, auth *cliproxyauth.Auth, headers http.Header, payload func() []byte, confirmedClaudeCode bool) (string, helps.ClaudeDatePinSession) {
+	sessionID := helps.ClaudeSessionIDFromContext(ctx)
+	datePinSession, resolved := helps.ClaudeDatePinSessionFromContext(ctx)
+	if auth == nil || (sessionID != "" && resolved) {
+		return sessionID, datePinSession
+	}
+	raw := payload()
+	if sessionID == "" {
+		apiKey, _ := claudeCreds(auth)
+		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(headers, raw, nil, confirmedClaudeCode, auth, apiKey)
+	}
+	if !resolved {
+		datePinSession = helps.ClaudeDatePinSessionForRequest(headers, raw, nil, confirmedClaudeCode)
+	}
+	return sessionID, datePinSession
+}
+
 func resolveClaudeContinuityTags(
 	ctx context.Context,
 	cfg *config.Config,
@@ -589,18 +606,7 @@ func resolveClaudeContinuityTags(
 ) (prevReq, promptID string, cCtx helps.ClaudeContinuityContext, ok bool) {
 	hasExecutionMetadata := helps.ClaudeExecutionMetadataFromContext(ctx)
 	hasContinuitySession := hasExecutionMetadata || (confirmedClaudeCode && hasExplicitNativeClaudeSession(incomingHeaders, payload))
-	sessionID := helps.ClaudeSessionIDFromContext(ctx)
-	datePinSessionID := helps.ClaudeDatePinSessionIDFromContext(ctx)
-	if sessionID == "" && auth != nil {
-		apiKey, _ := claudeCreds(auth)
-		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
-		if datePinSessionID == "" {
-			datePinSessionID = helps.ClaudeDatePinSessionIDForRequest(incomingHeaders, payload, payload, confirmedClaudeCode)
-		}
-	}
-	if datePinSessionID == "" {
-		datePinSessionID = sessionID
-	}
+	sessionID, datePinSession := resolveClaudeContinuitySession(ctx, auth, incomingHeaders, func() []byte { return payload }, confirmedClaudeCode)
 	if sessionID == "" || auth == nil {
 		return "", "", helps.ClaudeContinuityContext{}, false
 	}
@@ -609,10 +615,7 @@ func resolveClaudeContinuityTags(
 	isNewTurn := helps.IsClaudeNewPromptTurn(payload)
 	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID, promptIndex, turnIndex, hasPriorCommitted := helps.BeginClaudeContinuityWithCounters(credIdentity, sessionID, isNewTurn, existingPromptID)
 
-	// The currentDate reminder is pinned to the session on its first request so
-	// a local-midnight flip between requests cannot rewrite it and invalidate
-	// the prompt-cache prefix in front of the whole conversation.
-	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, payload, continuityKey, datePinSessionID)
+	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, claudeCallerCurrentDateReminderDate(payload), continuityKey, datePinSession, confirmedClaudeCode)
 	if existingPromptID != "" {
 		promptID = existingPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
@@ -666,19 +669,7 @@ func resolveClaudeContinuityTagsDoc(
 	}
 	hasExecutionMetadata := helps.ClaudeExecutionMetadataFromContext(ctx)
 	hasContinuitySession := hasExecutionMetadata || (confirmedClaudeCode && hasExplicitNativeClaudeSessionDoc(incomingHeaders, doc))
-	sessionID := helps.ClaudeSessionIDFromContext(ctx)
-	datePinSessionID := helps.ClaudeDatePinSessionIDFromContext(ctx)
-	if sessionID == "" && auth != nil {
-		payload := doc.Bytes()
-		apiKey, _ := claudeCreds(auth)
-		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
-		if datePinSessionID == "" {
-			datePinSessionID = helps.ClaudeDatePinSessionIDForRequest(incomingHeaders, payload, payload, confirmedClaudeCode)
-		}
-	}
-	if datePinSessionID == "" {
-		datePinSessionID = sessionID
-	}
+	sessionID, datePinSession := resolveClaudeContinuitySession(ctx, auth, incomingHeaders, doc.Bytes, confirmedClaudeCode)
 	if sessionID == "" || auth == nil {
 		return "", "", helps.ClaudeContinuityContext{}, false
 	}
@@ -687,7 +678,7 @@ func resolveClaudeContinuityTagsDoc(
 	isNewTurn := isClaudeNewPromptTurnDoc(doc)
 	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID, promptIndex, turnIndex, hasPriorCommitted := helps.BeginClaudeContinuityWithCounters(credIdentity, sessionID, isNewTurn, existingPromptID)
 
-	pinnedDate := resolveClaudeSessionPinnedDateDoc(cfg, auth, doc, continuityKey, datePinSessionID)
+	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, claudeCallerCurrentDateReminderDateDoc(doc), continuityKey, datePinSession, confirmedClaudeCode)
 	if existingPromptID != "" {
 		promptID = existingPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
@@ -732,25 +723,7 @@ func claudeBillingFingerprintMessageText(payload []byte) string {
 	if idx < 0 {
 		return ""
 	}
-	content := ojson.GetBytesNoCopy(payload, fmt.Sprintf("messages.%d.content", idx))
-	if content.Type == ojson.String {
-		return content.String()
-	}
-	if content.IsArray() {
-		messageText := ""
-		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() == "text" {
-				text := part.Get("text").String()
-				if !isClaudeCodeCurrentDateReminder(text) && !isClaudeCodeContextReminder(text) {
-					messageText = text
-					return false
-				}
-			}
-			return true
-		})
-		return messageText
-	}
-	return ""
+	return claudeBillingFingerprintContentText(ojson.GetBytesNoCopy(payload, fmt.Sprintf("messages.%d.content", idx)))
 }
 
 func claudeBillingFingerprintMessageTextDoc(doc *ojson.Doc) string {
@@ -761,21 +734,35 @@ func claudeBillingFingerprintMessageTextDoc(doc *ojson.Doc) string {
 	if idx < 0 {
 		return ""
 	}
-	content := doc.Get(fmt.Sprintf("messages.%d.content", idx))
+	return claudeBillingFingerprintContentText(doc.Get(fmt.Sprintf("messages.%d.content", idx)))
+}
+
+func claudeBillingFingerprintContentText(content ojson.Result) string {
 	if content.Type == ojson.String {
-		return content.String()
+		_, userText := splitClaudeCodeCurrentDateReminder(content.String())
+		return userText
 	}
 	if content.IsArray() {
 		messageText := ""
+		afterDateReminder := false
 		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() == "text" {
-				text := part.Get("text").String()
-				if !isClaudeCodeCurrentDateReminder(text) && !isClaudeCodeContextReminder(text) {
-					messageText = text
-					return false
-				}
+			if part.Get("type").String() != "text" {
+				return true
 			}
-			return true
+			text := part.Get("text").String()
+			if reminder, userText := splitClaudeCodeCurrentDateReminder(text); reminder != "" {
+				afterDateReminder = true
+				messageText = userText
+				return userText == ""
+			}
+			if isClaudeCodeCurrentDateReminder(text) || isClaudeCodeContextReminder(text) {
+				return true
+			}
+			if afterDateReminder {
+				text = strings.TrimLeft(text, "\n")
+			}
+			messageText = text
+			return false
 		})
 		return messageText
 	}
@@ -1993,7 +1980,8 @@ func prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(doc *ojso
 		}
 		return doc.SetRawBytes(contentPath, []byte("["+strings.Join(rawBlocks, ",")+"]")) == nil
 	} else if content.Type == ojson.String {
-		rawBlocks := make([]string, 0, len(blocks)+1)
+		reminder, userText := splitClaudeCodeCurrentDateReminder(content.String())
+		rawBlocks := make([]string, 0, len(blocks)+2)
 		for _, b := range blocks {
 			reminderText := claudeCallerSystemReminder(b.Text)
 			if b.RawCC != "" && (preserveCC || (b.CacheControl != nil && b.CacheControl.TTL != "")) {
@@ -2002,7 +1990,12 @@ func prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(doc *ojso
 				rawBlocks = append(rawBlocks, buildTextBlock(reminderText, nil))
 			}
 		}
-		rawBlocks = append(rawBlocks, buildTextBlock(content.String(), nil))
+		if reminder != "" {
+			rawBlocks = append(rawBlocks, buildTextBlock(reminder, nil))
+		}
+		if userText != "" || reminder == "" {
+			rawBlocks = append(rawBlocks, buildTextBlock(userText, nil))
+		}
 		return doc.SetRawBytes(contentPath, []byte("["+strings.Join(rawBlocks, ",")+"]")) == nil
 	}
 	return false
@@ -2847,17 +2840,12 @@ func claudeCodeCurrentDateReminderDate(text string) string {
 }
 
 func claudeSessionDatePinRetention(cfg *config.Config) time.Duration {
-	if cfg == nil {
-		return 0
+	if cfg != nil {
+		if retention := cfg.Claude.SessionDatePinRetention(); retention > 0 {
+			return retention
+		}
 	}
-	return cfg.Claude.SessionDatePinRetention()
-}
-
-func claudeSessionDatePinEnabled(cfg *config.Config) bool {
-	if helps.IsClaudeSessionDatePinKVActive() {
-		return true
-	}
-	return claudeSessionDatePinRetention(cfg) > 0
+	return time.Hour
 }
 
 // claudeCallerCurrentDateReminderDate returns the date of the first valid
@@ -2899,103 +2887,39 @@ func claudeCallerCurrentDateReminderDateFromContent(content ojson.Result) string
 	return ""
 }
 
-// stripClaudeCodeCurrentDateReminder removes a leading caller currentDate
-// reminder from string content so the injection path replaces it with the
-// canonical reminder instead of duplicating it.
-func stripClaudeCodeCurrentDateReminder(text string) string {
+// splitClaudeCodeCurrentDateReminder preserves the reminder and prompt text
+// when they are converted to separate blocks.
+func splitClaudeCodeCurrentDateReminder(text string) (string, string) {
 	if claudeCodeCurrentDateReminderDate(text) == "" {
-		return text
+		return "", text
 	}
-	end := strings.Index(text, "</system-reminder>")
+	const closingTag = "</system-reminder>"
+	end := strings.Index(text, closingTag)
 	if end < 0 {
-		return text
+		return "", text
 	}
-	return strings.TrimLeft(text[end+len("</system-reminder>"):], "\n")
+	end += len(closingTag)
+	userText := strings.TrimLeft(text[end:], "\n")
+	return text[:len(text)-len(userText)], userText
 }
 
-// stripFirstUserClaudeCodeCurrentDateReminder strips a leading caller
-// currentDate reminder from a string-form first user message before the
-// cloaking pipeline converts the content into blocks, preserving user text.
-func stripFirstUserClaudeCodeCurrentDateReminder(payload []byte) []byte {
-	doc := ojson.NewDoc(payload)
-	if !stripFirstUserClaudeCodeCurrentDateReminderDoc(doc) {
-		return payload
+func resolveClaudeSessionPinnedDate(cfg *config.Config, auth *cliproxyauth.Auth, callerDate, continuityKey string, session helps.ClaudeDatePinSession, confirmedClaudeCode bool) string {
+	if confirmedClaudeCode {
+		return callerDate
 	}
-	return doc.Bytes()
-}
-
-func stripFirstUserClaudeCodeCurrentDateReminderDoc(doc *ojson.Doc) bool {
-	if doc == nil {
-		return false
+	candidate := callerDate
+	if candidate == "" {
+		candidate = claudeCodeLocalDate(claudeCodeCurrentTime(cfg, auth))
 	}
-	firstUserIdx := firstClaudeUserMessageIndexDoc(doc)
-	if firstUserIdx < 0 {
-		return false
+	var retention time.Duration
+	if session.ID != "" {
+		retention = claudeSessionDatePinRetention(cfg)
 	}
-	contentPath := fmt.Sprintf("messages.%d.content", firstUserIdx)
-	content := doc.Get(contentPath)
-	if content.Type != ojson.String {
-		return false
+	pinned := helps.PinClaudeSessionDate(continuityKey, session.ID, candidate, retention)
+	if callerDate != "" {
+		return callerDate
 	}
-	stripped := stripClaudeCodeCurrentDateReminder(content.String())
-	if stripped == content.String() {
-		return false
-	}
-	return doc.Set(contentPath, stripped) == nil
-}
-
-// resolveClaudeSessionPinnedDate resolves the session date pin. With a
-// configured retention, an existing pin always wins; a caller-supplied
-// currentDate reminder only seeds the first anchor, so a later caller date
-// cannot rewrite the established conversation prefix.
-func resolveClaudeSessionPinnedDate(
-	cfg *config.Config,
-	auth *cliproxyauth.Auth,
-	payload []byte,
-	continuityKey string,
-	sessionID string,
-) string {
-	retention := claudeSessionDatePinRetention(cfg)
-	candidate := claudeCodeLocalDate(claudeCodeCurrentTime(cfg, auth))
-	if !claudeSessionDatePinEnabled(cfg) {
-		return helps.PinClaudeSessionDate(continuityKey, sessionID, candidate, retention)
-	}
-	if existing := helps.LookupClaudeSessionDatePin(sessionID, retention); existing != "" {
-		if helps.IsClaudeSessionDatePinKVActive() {
-			return existing
-		}
-		// Re-pin the anchored date so the sliding retention refreshes
-		// without ever changing the established prefix.
-		return helps.PinClaudeSessionDate(continuityKey, sessionID, existing, retention)
-	}
-	if callerDate := claudeCallerCurrentDateReminderDate(payload); callerDate != "" {
-		candidate = callerDate
-	}
-	return helps.PinClaudeSessionDate(continuityKey, sessionID, candidate, retention)
-}
-
-func resolveClaudeSessionPinnedDateDoc(
-	cfg *config.Config,
-	auth *cliproxyauth.Auth,
-	doc *ojson.Doc,
-	continuityKey string,
-	sessionID string,
-) string {
-	retention := claudeSessionDatePinRetention(cfg)
-	candidate := claudeCodeLocalDate(claudeCodeCurrentTime(cfg, auth))
-	if !claudeSessionDatePinEnabled(cfg) {
-		return helps.PinClaudeSessionDate(continuityKey, sessionID, candidate, retention)
-	}
-	if existing := helps.LookupClaudeSessionDatePin(sessionID, retention); existing != "" {
-		if helps.IsClaudeSessionDatePinKVActive() {
-			return existing
-		}
-		return helps.PinClaudeSessionDate(continuityKey, sessionID, existing, retention)
-	}
-	if callerDate := claudeCallerCurrentDateReminderDateDoc(doc); callerDate != "" {
-		candidate = callerDate
-	}
-	return helps.PinClaudeSessionDate(continuityKey, sessionID, candidate, retention)
+	return pinned
 }
 
 // injectClaudeCodeCurrentDate stamps the currentDate reminder into the first
@@ -3029,13 +2953,19 @@ func injectClaudeCodeCurrentDateInternalDoc(doc *ojson.Doc, date string, isExpli
 	dateBlock := buildTextBlock(dateText, nil)
 
 	if content.Type == ojson.String {
+		reminder, userText := splitClaudeCodeCurrentDateReminder(content.String())
 		var userCC *claudeCacheControl = &claudeCodeCacheControl
-		if isExplicit || strings.TrimSpace(content.String()) == "" {
+		if isExplicit || strings.TrimSpace(userText) == "" {
 			userCC = nil
 		}
-		userBlock := buildTextBlock(content.String(), userCC)
-		newArray := "[" + dateBlock + "," + userBlock + "]"
-		return doc.SetRawBytes(contentPath, []byte(newArray)) == nil
+		if reminder != "" {
+			dateBlock = buildTextBlock(reminder, nil)
+		}
+		newArray := "[" + dateBlock
+		if userText != "" || reminder == "" {
+			newArray += "," + buildTextBlock(userText, userCC)
+		}
+		return doc.SetRawBytes(contentPath, []byte(newArray+"]")) == nil
 	}
 	if !content.IsArray() {
 		return false
@@ -3044,21 +2974,39 @@ func injectClaudeCodeCurrentDateInternalDoc(doc *ojson.Doc, date string, isExpli
 	blocks := content.Array()
 	rawBlocks := make([]string, 0, len(blocks)+1)
 	actualTextCached := false
+	hasCallerDate := false
+	// Sonnet 4.6 relocates caller system prompts into user content, where the breakpoint belongs on the prompt text.
+	splitCombinedReminder := strings.EqualFold(strings.TrimSpace(doc.Get("model").String()), "claude-sonnet-4-6")
 	for _, block := range blocks {
+		rawBlock := block.Raw
 		if block.Get("type").String() == "text" {
 			text := block.Get("text").String()
-			if isClaudeCodeCurrentDateReminder(text) {
-				continue
-			}
-			if !actualTextCached && !isClaudeCodeContextReminder(text) && strings.TrimSpace(text) != "" {
-				if !isExplicit {
-					rawBlocks = append(rawBlocks, withEphemeralCacheControl(block.Raw))
-					actualTextCached = true
+			if reminder, userText := splitClaudeCodeCurrentDateReminder(text); reminder != "" {
+				hasCallerDate = true
+				if !splitCombinedReminder || userText == "" {
+					rawBlocks = append(rawBlocks, rawBlock)
 					continue
 				}
+				promptBlock := ojson.NewDocString(rawBlock)
+				if err := promptBlock.Set("text", userText); err != nil {
+					return false
+				}
+				rawBlocks = append(rawBlocks, buildTextBlock(reminder, nil))
+				rawBlock = promptBlock.String()
+				text = userText
+			} else if isClaudeCodeCurrentDateReminder(text) {
+				continue
+			}
+			if !isExplicit && !actualTextCached && !isClaudeCodeContextReminder(text) && strings.TrimSpace(text) != "" {
+				rawBlock = withEphemeralCacheControl(rawBlock)
+				actualTextCached = true
 			}
 		}
-		rawBlocks = append(rawBlocks, block.Raw)
+		rawBlocks = append(rawBlocks, rawBlock)
+	}
+
+	if hasCallerDate {
+		return doc.SetRawBytes(contentPath, []byte("["+strings.Join(rawBlocks, ",")+"]")) == nil
 	}
 
 	// Anthropic requires the user message following an assistant tool_use turn
@@ -3606,11 +3554,6 @@ func applyCloakingInternalDoc(
 	// fall back to the per-request date, which is the pre-pinning behaviour.
 	if pinnedDate == "" {
 		pinnedDate = claudeCodeLocalDate(claudeCodeCurrentTime(cfg, auth))
-	}
-	if !isProbeOrHelper && claudeSessionDatePinEnabled(cfg) {
-		// Strip a string-form caller reminder before the pipeline turns the
-		// content into blocks, so user text is never dropped with it.
-		stripFirstUserClaudeCodeCurrentDateReminderDoc(doc)
 	}
 
 	effectiveEntrypoint := settings.effectiveEntrypoint()

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -221,6 +222,17 @@ func IsAntigravityPromptCacheKeepalivePayload(raw []byte) bool {
 //  11. conversation_id / chat_id
 //  12. execution_session_id metadata
 func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string]any) (SessionInfo, bool) {
+	return extractRequestSessionInfo(headers, payload, metadata, false)
+}
+
+// ExtractExplicitConversationID resolves a conversation ID independently of
+// cache keys and other affinity-only signals.
+func ExtractExplicitConversationID(headers http.Header, payload []byte, metadata map[string]any) string {
+	info, _ := extractRequestSessionInfo(headers, payload, metadata, true)
+	return info.SessionID
+}
+
+func extractRequestSessionInfo(headers http.Header, payload []byte, metadata map[string]any, explicitOnly bool) (SessionInfo, bool) {
 	var root, reqRoot sessionObject
 	var hasNestedReq bool
 	if len(payload) > 0 {
@@ -233,9 +245,9 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	}
 	cascadeID := sessionLabel(root, reqRoot, "cascade_id")
 	rootCascadeID := sessionLabel(root, reqRoot, "root_cascade_id")
-	info, ok := extractSessionInfo(headers, payload, metadata, root, reqRoot, hasNestedReq, cascadeID, rootCascadeID)
-	if !ok {
-		return info, false
+	info, ok := extractSessionInfo(headers, payload, metadata, root, reqRoot, hasNestedReq, cascadeID, rootCascadeID, explicitOnly)
+	if !ok || explicitOnly {
+		return info, ok
 	}
 	if rootCascadeID != "" {
 		info.RootSessionID = strings.Clone(BoundSessionIdentity("session:" + encodeSessionSegment(rootCascadeID)))
@@ -335,7 +347,7 @@ func sessionLabel(root, reqRoot sessionObject, name string) string {
 	return normalizedSessionCandidate(reqRoot.Get(path).String())
 }
 
-func extractSessionInfo(headers http.Header, payload []byte, metadata map[string]any, root, reqRoot sessionObject, hasNestedReq bool, cascadeID, rootCascadeID string) (SessionInfo, bool) {
+func extractSessionInfo(headers http.Header, payload []byte, metadata map[string]any, root, reqRoot sessionObject, hasNestedReq bool, cascadeID, rootCascadeID string, explicitOnly bool) (SessionInfo, bool) {
 	var info SessionInfo
 	if metadata != nil {
 		if scope, ok := metadata[cliproxyexecutor.CallerScopeMetadataKey].(string); ok {
@@ -349,7 +361,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		if userID == "" && hasNestedReq {
 			userID = strings.TrimSpace(reqRoot.Get("metadata.user_id").String())
 		}
-		claudeSessionID, claudeParentID, claudeAgentID = parseClaudeMetadataIdentities(userID, root.Get("metadata"))
+		claudeSessionID, claudeParentID, claudeAgentID = parseClaudeMetadataIdentities(userID, root.Get("metadata"), explicitOnly)
 		for _, p := range []string{
 			// Standard session / thread parent keys
 			"parent_session_id", "parentSessionId", "parentSessionID",
@@ -415,7 +427,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	}
 
 	// 1. Anthropic / Claude Code Headers
-	if sid := sessionHeaderValue(headers, "X-Claude-Code-Session-Id"); sid != "" {
+	if sid := claudeConversationSessionID(sessionHeaderValue(headers, "X-Claude-Code-Session-Id"), explicitOnly); sid != "" {
 		info.ClientType = "claude"
 		agentID := sessionHeaderValue(headers, "X-Claude-Code-Agent-Id")
 		if agentID == "" && root.Exists() {
@@ -468,7 +480,8 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 
 	// 2. Claude Code metadata.user_id in payload (outranks generic headers)
 	if len(payload) > 0 {
-		if sid, parentSID, agentID := claudeSessionID, claudeParentID, claudeAgentID; sid != "" {
+		if sid := claudeConversationSessionID(claudeSessionID, explicitOnly); sid != "" {
+			parentSID, agentID := claudeParentID, claudeAgentID
 			info.ClientType = "claude"
 			if agentID == "" {
 				agentID = sessionHeaderValue(headers, "X-Claude-Code-Agent-Id")
@@ -721,9 +734,14 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		parentTID := firstSessionHeaderValue(headers, "X-Parent-Thread-Id", "X-Parent-ID")
 		return applyHeaderSessionInfo(info, "openai-thread", "thread:", sid, parentTID, parentCandidate, "main", headers, root, reqRoot, hasNestedReq)
 	}
+	var clientRequestInfo SessionInfo
+	var hasClientRequestInfo bool
 	if sid := sessionHeaderValue(headers, "X-Client-Request-Id"); sid != "" {
 		parentSID := firstSessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-ID")
-		return applyHeaderSessionInfo(info, "generic", "clientreq:", sid, parentSID, parentCandidate, "main", headers, root, reqRoot, hasNestedReq)
+		clientRequestInfo, hasClientRequestInfo = applyHeaderSessionInfo(info, "generic", "clientreq:", sid, parentSID, parentCandidate, "main", headers, root, reqRoot, hasNestedReq)
+		if !explicitOnly {
+			return clientRequestInfo, hasClientRequestInfo
+		}
 	}
 
 	// 6. Payload inspection
@@ -734,7 +752,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			if cacheID == "" && hasNestedReq {
 				cacheID = normalizedSessionCandidate(reqRoot.Get(cachePath).String())
 			}
-			if cacheID != "" {
+			if cacheID != "" && !explicitOnly {
 				info.ClientType = "gemini"
 				info.SessionID = "geminicache:" + cacheID
 				if parentCandidate != "" && parentCandidate != cacheID {
@@ -877,7 +895,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 				pck = normalizedSessionCandidate(reqRoot.Get("promptCacheKey").String())
 			}
 		}
-		if pck != "" {
+		if pck != "" && !explicitOnly {
 			info.ClientType = "generic"
 			info.SessionID = "pck:" + pck
 			if parentCandidate != "" && parentCandidate != pck {
@@ -905,7 +923,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		if userID == "" && hasNestedReq {
 			userID = normalizedSessionCandidate(reqRoot.Get("metadata.user_id").String())
 		}
-		if userID != "" {
+		if userID != "" && !explicitOnly {
 			info.ClientType = "generic"
 			info.SessionID = "user:" + userID
 			info.AgentName = "main"
@@ -932,6 +950,10 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		}
 	}
 
+	if hasClientRequestInfo {
+		return clientRequestInfo, true
+	}
+
 	// 7. ExecutionSessionMetadataKey
 	if executionID, ok := metadata[cliproxyexecutor.ExecutionSessionMetadataKey].(string); ok {
 		if executionID = normalizedSessionCandidate(executionID); executionID != "" {
@@ -940,6 +962,10 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 			info.AgentName = "main"
 			return finalizeSessionInfo(info)
 		}
+	}
+
+	if explicitOnly {
+		return SessionInfo{}, false
 	}
 
 	// 8. LCPAffinitySessionIDMetadataKey
@@ -971,6 +997,20 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	}
 
 	return SessionInfo{}, false
+}
+
+func claudeConversationSessionID(sessionID string, explicitOnly bool) string {
+	if !explicitOnly || sessionID == "" {
+		return sessionID
+	}
+	if err := uuid.Validate(sessionID); err != nil {
+		return ""
+	}
+	parsed, err := uuid.Parse(sessionID)
+	if err != nil || parsed == uuid.Nil {
+		return ""
+	}
+	return parsed.String()
 }
 
 func isBodyForkCandidate(root, reqRoot sessionObject, hasNestedReq bool) bool {

@@ -129,13 +129,13 @@ type ClaudeConfig struct {
 	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
 	// explicitly configured by the caller or payload rules.
 	ServerSideFallback bool `yaml:"server-side-fallback" json:"server-side-fallback"`
-	// SessionDatePinDays retains the cloaked currentDate pin per session for
+	// SessionDatePinDays retains the cloaked currentDate pin per explicit session for
 	// this many days in in-memory mode (server.kv-store.disabled: true without
 	// Home), independently of continuity expiry and credential switches. A nil
-	// value (unset) defaults to 7 days; an explicit 0 keeps the
-	// continuity-scoped pin (1h lifetime). When a KV store (local bbolt or Home
-	// KV) is active, session date pins are persisted permanently and
-	// session-date-pin-days is ignored.
+	// value defaults to 7 days; an explicit 0 retains a pin for 1h. When a KV
+	// store (local bbolt or Home KV) is active, explicit conversation pins are
+	// persisted permanently and session-date-pin-days is ignored.
+	// Requests without an explicit session pin the date for in-memory continuity only.
 	SessionDatePinDays *int `yaml:"session-date-pin-days" json:"session-date-pin-days"`
 	// OAuthIncludeCreateAPIKey controls whether new Claude OAuth authorization
 	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
@@ -179,9 +179,8 @@ func (c *ClaudeConfig) OAuthIncludeCreateAPIKeyEnabled() bool {
 const DefaultClaudeSessionDatePinDays = 7
 
 // SessionDatePinRetention returns the configured session date pin retention.
-// An unset value defaults to 7 days; an explicit zero keeps the legacy
-// continuity-scoped behavior. Days are clamped so the duration cannot
-// overflow.
+// An unset value defaults to 7 days. Non-positive values select the executor's
+// short retention window. Days are clamped to avoid duration overflow.
 func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 	days := DefaultClaudeSessionDatePinDays
 	if c.SessionDatePinDays != nil {

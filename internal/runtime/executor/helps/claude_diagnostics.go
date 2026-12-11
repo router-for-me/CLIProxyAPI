@@ -103,24 +103,18 @@ func ClaudeSessionIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-// WithClaudeDatePinSessionID attaches a credential-independent conversation session ID
-// used to keep session date pins stable across credential switches.
-func WithClaudeDatePinSessionID(ctx context.Context, sessionID string) context.Context {
-	if sessionID == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, claudeDatePinSessionIDContextKey, sessionID)
+// WithClaudeDatePinSession records the date-pin session resolved from the original request.
+func WithClaudeDatePinSession(ctx context.Context, session ClaudeDatePinSession) context.Context {
+	return context.WithValue(ctx, claudeDatePinSessionIDContextKey, session)
 }
 
-// ClaudeDatePinSessionIDFromContext retrieves the date-pin session ID from ctx, if present.
-func ClaudeDatePinSessionIDFromContext(ctx context.Context) string {
+// ClaudeDatePinSessionFromContext reports whether date-pin identity has been resolved.
+func ClaudeDatePinSessionFromContext(ctx context.Context) (ClaudeDatePinSession, bool) {
 	if ctx == nil {
-		return ""
+		return ClaudeDatePinSession{}, false
 	}
-	if val, ok := ctx.Value(claudeDatePinSessionIDContextKey).(string); ok {
-		return val
-	}
-	return ""
+	session, resolved := ctx.Value(claudeDatePinSessionIDContextKey).(ClaudeDatePinSession)
+	return session, resolved
 }
 
 // WithClaudeContinuityContext attaches a mutable ClaudeContinuityContext to ctx.
@@ -246,6 +240,14 @@ func IsClaudeSessionDatePinKVActive() bool {
 	return kvMode
 }
 
+func readClaudeSessionDatePinKV(ctx context.Context, client claudeSessionDatePinKVClient, pinKey string) (string, error) {
+	raw, found, errGet := client.KVGet(ctx, claudeSessionDatePinKVKey(pinKey))
+	if errGet != nil || !found {
+		return "", errGet
+	}
+	return normalizeClaudePinnedDate(string(raw)), nil
+}
+
 // LookupClaudeSessionDatePin returns the retained pinned date for a session
 // without creating or refreshing it. When a KV store is active, pins are stored
 // permanently and retention is ignored; otherwise non-positive retention returns "".
@@ -257,12 +259,8 @@ func LookupClaudeSessionDatePin(sessionID string, retention time.Duration) strin
 	client, kvMode, errClient := currentClaudeSessionDatePinKVClient()
 	if kvMode {
 		if errClient == nil && client != nil {
-			raw, found, errGet := client.KVGet(context.Background(), claudeSessionDatePinKVKey(pinKey))
+			pinned, errGet := readClaudeSessionDatePinKV(context.Background(), client, pinKey)
 			if errGet == nil {
-				if !found {
-					return ""
-				}
-				pinned := normalizeClaudePinnedDate(string(raw))
 				if pinned != "" {
 					storePermanentClaudeSessionDatePin(pinKey, pinned)
 				}
@@ -385,12 +383,11 @@ func BeginClaudeContinuityWithCounters(credentialIdentity, sessionID string, isN
 
 // PinClaudeSessionDate returns the calendar date pinned for a session,
 // recording date on the first call and returning the pinned value on later
-// calls. When a KV store is active, the pin is persisted permanently under a
-// session-only KV key and retention is ignored. Otherwise, a non-positive
-// retention keeps the legacy continuity-scoped pin (whose lifetime follows
-// claudeDiagnosticsTTL) and a positive retention stores the pin in memory
-// under a session-only key for retention. An unknown continuity key returns
-// date unchanged, matching per-request dates.
+// calls. An empty session ID keeps the pin in the continuity entry.
+// With a session ID and an active KV store, the pin is persisted permanently
+// and retention is ignored. Without KV, non-positive retention keeps the pin
+// in the continuity entry and positive retention stores it under a session-only
+// key in memory. An unknown continuity key returns the request date unchanged.
 func PinClaudeSessionDate(key, sessionID, date string, retention time.Duration) string {
 	key = strings.TrimSpace(key)
 	sessionID = strings.TrimSpace(sessionID)

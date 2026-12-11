@@ -544,6 +544,27 @@ func TestExtractSessionInfoClaudeMetadataUserIDWithAgentHeader(t *testing.T) {
 	}
 }
 
+func TestExtractClaudeLegacySessionSuffix(t *testing.T) {
+	t.Parallel()
+
+	for _, userID := range []string{"agent_one_session_FACE", "agent_two_session_FACE"} {
+		payload := []byte(`{"metadata":{"user_id":"` + userID + `"}}`)
+		info, ok := ExtractSessionInfo(nil, payload, nil)
+		if !ok || info.SessionID != "user:"+userID {
+			t.Errorf("session for %q = %q, want opaque user identity", userID, info.SessionID)
+		}
+		if got := ExtractExplicitConversationID(nil, payload, nil); got != "" {
+			t.Errorf("explicit conversation for %q = %q, want none", userID, got)
+		}
+	}
+
+	payload := []byte(`{"metadata":{"user_id":"agent_one_session_FACEDBAD-1234-4ABC-8DEF-0123456789AB"}}`)
+	const want = "claude:facedbad-1234-4abc-8def-0123456789ab"
+	if got := ExtractExplicitConversationID(nil, payload, nil); got != want {
+		t.Errorf("explicit conversation = %q, want %q", got, want)
+	}
+}
+
 func TestExtractSessionInfoNestedSubagentIDAndUserID(t *testing.T) {
 	t.Parallel()
 
