@@ -16,11 +16,12 @@ type QuotaWindowObservation struct {
 	ObservedAt time.Time
 }
 
-// Keep latest usage, duration and reset frames, plus their pre-denial basis.
+// Keep latest usage, duration, reset and the reset preceding retained usage,
+// plus their pre-denial basis.
 // Replaying original receipts delegates merging and recovery to the quota owner.
 type quotaWindowHistory struct {
-	usage, duration, reset *QuotaWindowObservation
-	denial                 *quotaWindowHistory
+	usage, duration, reset, usageReset *QuotaWindowObservation
+	denial                             *quotaWindowHistory
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
@@ -71,6 +72,7 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		}
 		newer := func(old *QuotaWindowObservation) bool { return old == nil || !at.Before(old.ObservedAt) }
 		if hasUsage && newer(previous.usage) {
+			previous.usageReset = previous.reset
 			previous.usage = frame
 		}
 		if hasDuration && newer(previous.duration) {
@@ -78,6 +80,9 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		}
 		if hasReset && newer(previous.reset) {
 			previous.reset = frame
+			if previous.usage == frame {
+				previous.usageReset = frame
+			}
 		}
 		h.quotaWindows[prefix] = previous
 	}
@@ -153,7 +158,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	}
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
-	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*6+len(holder.quotaStatuses))
+	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*8+len(holder.quotaStatuses))
 	seen := make(map[*QuotaWindowObservation]bool)
 	appendFrame := func(frame *QuotaWindowObservation) {
 		if frame != nil && !seen[frame] {
@@ -164,7 +169,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	for _, window := range holder.quotaWindows {
 		for _, history := range []*quotaWindowHistory{&window, window.denial} {
 			if history != nil {
-				for _, frame := range []*QuotaWindowObservation{history.usage, history.duration, history.reset} {
+				for _, frame := range []*QuotaWindowObservation{history.usageReset, history.usage, history.duration, history.reset} {
 					appendFrame(frame)
 				}
 			}
