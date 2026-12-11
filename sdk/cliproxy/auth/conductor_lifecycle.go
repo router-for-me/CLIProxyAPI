@@ -648,19 +648,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			if auth.LastError == nil && existing.LastError != nil {
 				auth.LastError = cloneError(existing.LastError)
 			}
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Routing = observation.Routing
-			auth.Quota.Signals = observation.Signals
-			auth.Quota.observationModel = observation.observationModel
-			auth.Quota.observationRouteModel = observation.observationRouteModel
-			auth.Quota.poolObservedAt = observation.poolObservedAt
-			auth.Quota.codexDenialBasis = observation.codexDenialBasis
-			auth.Quota.routingPools = observation.routingPools
-			auth.Quota.routingScopes = observation.routingScopes
-			auth.Quota.routingResetAt = observation.routingResetAt
-			auth.Quota.routingVerifiedAt = observation.routingVerifiedAt
+			auth.Quota = preserveQuotaCooldown(mergeQuotaObservation(auth.Quota, existing.Quota), existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -769,19 +757,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				}
 			}
 			// Preserve cooldown fields; keep the newest observation snapshot.
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Routing = observation.Routing
-			auth.Quota.Signals = observation.Signals
-			auth.Quota.observationModel = observation.observationModel
-			auth.Quota.observationRouteModel = observation.observationRouteModel
-			auth.Quota.poolObservedAt = observation.poolObservedAt
-			auth.Quota.codexDenialBasis = observation.codexDenialBasis
-			auth.Quota.routingPools = observation.routingPools
-			auth.Quota.routingScopes = observation.routingScopes
-			auth.Quota.routingResetAt = observation.routingResetAt
-			auth.Quota.routingVerifiedAt = observation.routingVerifiedAt
+			auth.Quota = preserveQuotaCooldown(mergeQuotaObservation(auth.Quota, existing.Quota), existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil

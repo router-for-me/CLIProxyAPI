@@ -48,7 +48,7 @@ func TestQuotaWindowHistoryRepeatedExhaustionKeepsResetAndReceipt(t *testing.T) 
 			SetResponseHeadersAt(ctx, headers, at)
 			MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
 			frames := GetQuotaWindowObservations(ctx)
-			if len(frames) != 1 || !frames[0].ObservedAt.Equal(at) || !frames[0].ExhaustedAt.After(at) || frames[0].Headers.Get(resetKey) != resetValue {
+			if len(frames) != 2 || !frames[0].ObservedAt.Equal(at) || !frames[1].ObservedAt.After(at) || frames[0].Headers.Get(resetKey) != resetValue || frames[1].Headers.Get("X-Codex-Primary-Used-Percent") != "100" {
 				t.Fatal("usage-only exhaustion erased complete reset or refreshed receipt")
 			}
 			MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Window-Minutes": {"300"}, resetKey: {resetValue}})
@@ -65,7 +65,7 @@ func TestQuotaWindowHistoryDoesNotReuseAlreadyPassedReset(t *testing.T) {
 	SetResponseHeadersAt(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"30"}}, at)
 	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
 	frames := GetQuotaWindowObservations(ctx)
-	if len(frames) != 1 || frames[0].ObservedAt.Equal(at) || frames[0].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "" {
+	if len(frames) != 2 || !frames[0].ObservedAt.Equal(at) || !frames[1].ObservedAt.After(at) || frames[1].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "" {
 		t.Fatal("new exhaustion inherited an already-passed reset")
 	}
 }
@@ -76,7 +76,7 @@ func TestQuotaWindowHistoryHonorsExplicitResetWithoutDuration(t *testing.T) {
 	SetResponseHeadersAt(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"3600"}}, at)
 	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Reset-After-Seconds": {"7200"}})
 	frames := GetQuotaWindowObservations(ctx)
-	if len(frames) != 1 || !frames[0].ObservedAt.Equal(at) || !frames[0].UpdatedAt.After(at) || frames[0].UpdateHeaders.Get("X-Codex-Primary-Reset-After-Seconds") != "7200" {
+	if len(frames) != 2 || !frames[0].ObservedAt.Equal(at) || !frames[1].ObservedAt.After(at) || frames[1].Headers.Get("X-Codex-Primary-Reset-After-Seconds") != "7200" {
 		t.Fatal("explicit new reset was ignored because duration was absent")
 	}
 }
@@ -87,7 +87,42 @@ func TestQuotaWindowHistoryRecoveryWithoutResetIsNotExhaustion(t *testing.T) {
 	SetResponseHeadersAt(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}, "X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Reset-After-Seconds": {"3600"}}, at)
 	MergeResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Window-Minutes": {"300"}})
 	frames := GetQuotaWindowObservations(ctx)
-	if len(frames) != 1 || frames[0].Headers.Get("X-Codex-Primary-Used-Percent") != "20" || !frames[0].ExhaustedAt.IsZero() {
+	if len(frames) != 2 || frames[1].Headers.Get("X-Codex-Primary-Used-Percent") != "20" {
 		t.Fatal("healthy usage-only frame retained old exhaustion")
+	}
+}
+
+func TestQuotaWindowHistoryIsBoundedAndPreservesOriginalFrames(t *testing.T) {
+	ctx := WithResponseHeadersHolder(context.Background())
+	holder := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
+	base := time.Now().Truncate(time.Second)
+	for i := 0; i < 100; i++ {
+		headers := http.Header{"X-Codex-Primary-Used-Percent": {"30"}}
+		if i%3 == 0 {
+			headers.Set("X-Codex-Primary-Window-Minutes", "300")
+		}
+		if i%3 == 1 {
+			headers.Set("X-Codex-Primary-Reset-After-Seconds", "3600")
+		}
+		holder.recordQuotaWindows(headers, base.Add(time.Duration(i)*time.Second))
+	}
+	frames := GetQuotaWindowObservations(ctx)
+	if len(frames) > 3 {
+		t.Fatalf("unbounded retained history: %d", len(frames))
+	}
+	for i, frame := range frames {
+		if frame.Headers.Get("X-Codex-Primary-Used-Percent") != "30" {
+			t.Fatal("history synthesized usage")
+		}
+		if i > 0 && frame.ObservedAt.Before(frames[i-1].ObservedAt) {
+			t.Fatal("frames not ordered by original receipt")
+		}
+	}
+	if !frames[len(frames)-1].ObservedAt.Equal(base.Add(99 * time.Second)) {
+		t.Fatal("latest usage lost")
+	}
+	frames[len(frames)-1].Headers.Set("X-Codex-Primary-Used-Percent", "100")
+	if GetQuotaWindowObservations(ctx)[len(frames)-1].Headers.Get("X-Codex-Primary-Used-Percent") != "30" {
+		t.Fatal("history exposes mutable frames")
 	}
 }

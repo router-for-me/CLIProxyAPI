@@ -284,3 +284,11 @@ func quotaHeaderObservationTime(provider string, headers http.Header, received m
 	}
 	return newest
 }
+
+// Keep cooldown fields without enumerating every observation field at callers.
+func preserveQuotaCooldown(observation, cooldown QuotaState) QuotaState {
+	applyCooldownFields(&observation, cooldown)
+	observation.cooldownSignals = maps.Clone(cooldown.cooldownSignals)
+	observation.cooldownEvaluated = cooldown.cooldownEvaluated
+	return observation
+}

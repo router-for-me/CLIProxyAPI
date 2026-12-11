@@ -32,7 +32,7 @@ type RoutingQuotaWindow struct {
 	Models            []string  `json:"models,omitempty"`
 	observedAt        time.Time
 	deniedAt          time.Time
-	exhaustionOnly    bool
+	nativeWindow      bool
 	healthyStatus     bool
 }
 
@@ -368,7 +368,7 @@ func applicableRoutingWindows(s *RoutingQuotaSnapshot, models ...string) []Routi
 	if hasRecurring {
 		filtered := windows[:0]
 		for _, w := range windows {
-			if recurringRoutingWindow(w) || !w.deniedAt.IsZero() || w.exhaustionOnly {
+			if recurringRoutingWindow(w) || !w.deniedAt.IsZero() || w.nativeWindow {
 				filtered = append(filtered, w)
 			}
 		}
@@ -481,7 +481,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), exhaustionOnly: period == 0})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: codexQuotaWindowAt(auth.Quota, prefix), nativeWindow: true})
 	}
 	return snapshot
 }

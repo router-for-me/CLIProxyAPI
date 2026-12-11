@@ -34,7 +34,7 @@ type responseHeadersHolder struct {
 	mu           sync.RWMutex
 	headers      http.Header
 	observed     map[string]time.Time
-	quotaWindows map[string]QuotaWindowObservation
+	quotaWindows map[string]quotaWindowHistory
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {

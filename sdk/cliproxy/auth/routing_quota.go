@@ -187,22 +187,9 @@ func (m *Manager) refreshRoutingQuotas(ctx context.Context, poller *routingQuota
 }
 
 func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt time.Time, contexts ...context.Context) {
-	ctx := context.Background()
-	if len(contexts) > 0 && contexts[0] != nil {
-		ctx = contexts[0]
-	}
-	release, err := m.lockAuthMutationContext(ctx, base.ID)
-	if err != nil {
-		return
-	}
-	defer release()
-	var snapshot *Auth
-	m.mu.Lock()
-	current := m.auths[base.ID]
-	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion {
+	m.publishRoutingQuota(base, contexts, func(current *Auth) bool {
 		scope := ""
-		cfg := m.runtimeConfigSnapshot()
-		if strings.EqualFold(current.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling {
+		if cfg := m.runtimeConfigSnapshot(); strings.EqualFold(current.Provider, "codex") && cfg != nil && cfg.Codex.ModelLevelCooling {
 			scope = routingQuotaUnmappedPool
 		}
 		changed := false
@@ -213,16 +200,8 @@ func (m *Manager) applyRoutingQuota(base *Auth, headers http.Header, observedAt 
 			current.Quota.observationModel = scope
 			changed = true
 		}
-		if changed {
-			current.Generation++
-			snapshot = current.Clone()
-		}
-	}
-	m.mu.Unlock()
-	release()
-	if snapshot != nil && m.scheduler != nil {
-		m.scheduler.upsertAuth(snapshot)
-	}
+		return changed
+	})
 }
 
 func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnapshot, observedAt time.Time, contexts ...context.Context) {
@@ -241,6 +220,18 @@ func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnaps
 		}
 	}
 	quota.ObservedAt = observedAt
+	m.publishRoutingQuota(base, contexts, func(current *Auth) bool {
+		if old := current.Quota.Routing; old != nil && old.ObservedAt.After(observedAt) {
+			return false
+		}
+		current.Quota.Routing = mergeRoutingQuotaSnapshot(current.Quota.Routing, quota)
+		return true
+	})
+}
+
+// Both observation sources publish through the credential mutation gate. Recheck
+// the probed identity after waiting, and release the gate before scheduler work.
+func (m *Manager) publishRoutingQuota(base *Auth, contexts []context.Context, update func(*Auth) bool) {
 	ctx := context.Background()
 	if len(contexts) > 0 && contexts[0] != nil {
 		ctx = contexts[0]
@@ -252,10 +243,7 @@ func (m *Manager) applyRoutingQuotaSnapshot(base *Auth, quota *RoutingQuotaSnaps
 	defer release()
 	var snapshot *Auth
 	m.mu.Lock()
-	current := m.auths[base.ID]
-	if current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion &&
-		(current.Quota.Routing == nil || !current.Quota.Routing.ObservedAt.After(observedAt)) {
-		current.Quota.Routing = mergeRoutingQuotaSnapshot(current.Quota.Routing, quota)
+	if current := m.auths[base.ID]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion && update(current) {
 		current.Generation++
 		snapshot = current.Clone()
 	}

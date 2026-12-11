@@ -3082,28 +3082,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					}
 					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
 					auth.Quota.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, result.Success)
-					if frame.UpdatedAt.After(frame.ObservedAt) {
-						receipts := make(map[string]time.Time, len(frame.UpdateHeaders))
-						for key := range frame.UpdateHeaders {
-							receipts[key] = frame.UpdatedAt
-						}
-						update := routingAbsoluteResetHeaders(frame.UpdateHeaders, receipts)
-						auth.Quota.retainCodexRoutingPools(update, receipts, frame.UpdatedAt, scope, route, result.Success)
-					}
-					if frame.UsageAt.After(frame.ObservedAt) {
-						auth.Quota.retainCodexRoutingPools(frame.UsageHeaders, nil, frame.UsageAt, scope, route, result.Success)
-					}
-					if frame.ExhaustedAt.After(frame.ObservedAt) && frame.ExhaustedAt.After(frame.UsageAt) {
-						partial := make(http.Header)
-						for key, values := range frame.Headers {
-							if strings.HasSuffix(key, "Used-Percent") {
-								partial.Set(key, "100")
-							} else if strings.HasSuffix(key, "Limit-Name") {
-								partial[key] = append([]string(nil), values...)
-							}
-						}
-						auth.Quota.retainCodexRoutingPools(partial, nil, frame.ExhaustedAt, scope, route, result.Success)
-					}
+
 				}
 				auth.Quota.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, result.Success)
 			} else if strings.EqualFold(result.Provider, "claude") {
