@@ -338,6 +338,22 @@ func AntigravityPlatformFromUserAgent(userAgent string) (string, bool) {
 	return "", false
 }
 
+// AntigravityStaticCustomUserAgent returns a credential's static header:User-Agent attribute, which replaces the
+// User-Agent on every request it is applied to (util.ApplyCustomHeadersFromAttrs). A value with "$" is filled from
+// the downstream request, which is not known when a connection is chosen, so it is not returned.
+func AntigravityStaticCustomUserAgent(attrs map[string]string) string {
+	for key, value := range attrs {
+		name, ok := strings.CutPrefix(key, "header:")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "User-Agent") {
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" && !strings.Contains(value, "$") {
+			return value
+		}
+	}
+	return ""
+}
+
 // antigravityManifestURLForPlatform points the macOS arm64 update feed at the Linux x64 one for a Linux x64 client,
 // so the version check reads the feed of the platform the User-Agent names.
 func antigravityManifestURLForPlatform(manifestURL, platform string) string {

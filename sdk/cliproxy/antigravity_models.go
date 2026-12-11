@@ -854,7 +854,10 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth, cfgs ...*config.Confi
 	configured := ""
 	if auth != nil {
 		if auth.Attributes != nil {
-			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
+			// Same order as the executor, whose pooled transport shared probes borrow.
+			if ua := misc.AntigravityStaticCustomUserAgent(auth.Attributes); ua != "" {
+				configured = ua
+			} else if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
 				configured = ua
 			}
 		}

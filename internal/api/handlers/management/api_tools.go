@@ -213,7 +213,7 @@ func (h *Handler) APICall(c *gin.Context) {
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
 	}
-	httpClient.Transport = executor.AntigravityAPICallTransport(h.apiCallTransport(auth, requestProxyURL), auth, h.apiCallConfig(), req.Header.Get("User-Agent"))
+	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -568,7 +568,7 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 
 	httpClient := &http.Client{
 		Timeout:   defaultAPICallTimeout,
-		Transport: executor.AntigravityAPICallTransport(h.apiCallTransport(auth, requestProxyURL), auth, h.apiCallConfig(), ""),
+		Transport: h.apiCallTransport(auth, requestProxyURL),
 	}
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -866,13 +866,6 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string) 
 	}
 
 	return directAPICallTransport()
-}
-
-func (h *Handler) apiCallConfig() *config.Config {
-	if h == nil {
-		return nil
-	}
-	return h.cfg
 }
 
 func directAPICallTransport() http.RoundTripper {

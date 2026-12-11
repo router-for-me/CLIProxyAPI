@@ -197,8 +197,10 @@ func resolveAntigravityGroundingURL(ctx context.Context, cfg *config.Config, aut
 	if cached, ok := antigravityGroundingURLCache.Get(cacheKey); ok && cached != "" {
 		return cached
 	}
-	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
-	defer cleanup()
+	client := NewProxyAwareHTTPClient(ctx, cfg, auth, 0)
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	resolved := resolveAntigravityGroundingURLWithClient(ctx, client, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)

@@ -1888,27 +1888,11 @@ func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth, cfgs ...*config.Con
 	return misc.AntigravityLoadCodeAssistUserAgent(resolveUserAgent(auth, cfgs...))
 }
 
-// antigravityStaticCustomUserAgent returns a credential's static header:User-Agent, which replaces the User-Agent on
-// every request (util.ApplyCustomHeadersFromAttrs). A "$" value copies a header of the downstream request, which is
-// not known when the connection is chosen, so it is not returned.
-func antigravityStaticCustomUserAgent(attrs map[string]string) string {
-	for key, value := range attrs {
-		name, ok := strings.CutPrefix(key, "header:")
-		if !ok || !strings.EqualFold(strings.TrimSpace(name), "User-Agent") {
-			continue
-		}
-		if value = strings.TrimSpace(value); value != "" && !strings.Contains(value, "$") {
-			return value
-		}
-	}
-	return ""
-}
-
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
 	raw := ""
 	if auth != nil {
 		if auth.Attributes != nil {
-			if ua := antigravityStaticCustomUserAgent(auth.Attributes); ua != "" {
+			if ua := misc.AntigravityStaticCustomUserAgent(auth.Attributes); ua != "" {
 				raw = ua
 			} else if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
 				raw = ua

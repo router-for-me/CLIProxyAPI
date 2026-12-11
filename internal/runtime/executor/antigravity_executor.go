@@ -297,21 +297,6 @@ func antigravityALPNProtocols(auth *cliproxyauth.Auth, cfg *config.Config) []str
 	return misc.AntigravityALPNProtocolsForUserAgent(resolveUserAgent(auth, cfg))
 }
 
-// AntigravityAPICallTransport sets up rt, the transport of one call made with an Antigravity credential outside the
-// executor (the management api-call tool), like the executor's own connections: HTTP/1.1 with the ALPN of the platform
-// userAgent names, or of the credential's own User-Agent when the call sends none. Other credentials, and
-// RoundTrippers that are not an *http.Transport, keep rt as it is.
-func AntigravityAPICallTransport(rt http.RoundTripper, auth *cliproxyauth.Auth, cfg *config.Config, userAgent string) http.RoundTripper {
-	transport, ok := rt.(*http.Transport)
-	if !ok || transport == nil || auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		return rt
-	}
-	if strings.TrimSpace(userAgent) == "" {
-		userAgent = resolveUserAgent(auth, cfg)
-	}
-	return cloneTransportWithHTTP11(transport, misc.AntigravityALPNProtocolsForUserAgent(userAgent), cfg)
-}
-
 func defaultAntigravityBaseTransport() *http.Transport {
 	if transport, ok := http.DefaultTransport.(*http.Transport); ok && transport != nil {
 		return transport
