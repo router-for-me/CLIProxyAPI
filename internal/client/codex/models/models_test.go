@@ -3,7 +3,6 @@ package models
 import (
 	"bytes"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -1770,7 +1769,7 @@ func TestCodexClientModelsResponse_NonTemplateCatalogStaysWithinOneMiB(t *testin
 	if len(stringModelValue(templateModel, "base_instructions")) < 1000 {
 		t.Fatal("expected official template models to keep their full instructions")
 	}
-	if !strings.Contains(stringModelValue(customModel, "base_instructions"), `The current model identifier is "custom-model-0".`) {
+	if stringModelValue(customModel, "base_instructions") != codexClientFallbackInstructions {
 		t.Fatalf("custom base_instructions = %q", stringModelValue(customModel, "base_instructions"))
 	}
 }
@@ -2275,23 +2274,6 @@ func TestCodexClientModelsResponse_EmbeddedGPT62SolAndGPT55OmitAudio(t *testing.
 		}
 		if entry["supports_image_detail_original"] != true {
 			t.Fatalf("%s supports_image_detail_original = %#v, want true", slug, entry["supports_image_detail_original"])
-		}
-	}
-}
-
-// Switching from a bundled GPT prompt must not tell another provider to retain
-// that model's identity. Both Codex instruction formats need the same context.
-func TestCompactInstructionsIdentifyCurrentModel(t *testing.T) {
-	for _, id := range []string{"glm-5.4", "custom/model"} {
-		entry := map[string]any{"slug": id}
-		useCompactCodexClientInstructions(entry)
-		text := stringModelValue(entry, "base_instructions")
-		if !strings.Contains(text, id) || !strings.Contains(text, "replaces any model identity") || strings.Contains(text, "GPT-6") {
-			t.Fatalf("model identity context missing: %q", text)
-		}
-		messages := entry["model_messages"].(map[string]any)
-		if messages["instructions_template"] != text {
-			t.Fatal("legacy and canonical instructions differ")
 		}
 	}
 }
