@@ -153,6 +153,7 @@ func (e *HTTPStatusError) ResponseBody() []byte {
 // AntigravityAuth handles Antigravity OAuth authentication
 type AntigravityAuth struct {
 	platform               string
+	clientProfile          string
 	httpClient             *http.Client
 	endpointMu             sync.RWMutex
 	endpointURL            string
@@ -165,6 +166,17 @@ type AntigravityAuth struct {
 // SetAuthMode records the effective Antigravity auth_mode (for example
 // business_agent_platform_paygo or business_licensed_enterprise) used for
 // X-Goog-User-Project header omission checks on outbound calls.
+// SetClientProfile records the effective Antigravity client family for
+// project-discovery requests.
+func (o *AntigravityAuth) SetClientProfile(profile string) {
+	if o == nil {
+		return
+	}
+	o.endpointMu.Lock()
+	o.clientProfile = strings.TrimSpace(profile)
+	o.endpointMu.Unlock()
+}
+
 func (o *AntigravityAuth) SetAuthMode(mode string) {
 	if o == nil {
 		return
@@ -988,10 +1000,10 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 		cfg = &config.Config{}
 	}
 	if httpClient != nil {
-		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform}
+		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform, clientProfile: cfg.Antigravity.ClientProfile}
 	}
 	return &AntigravityAuth{
-		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform,
+		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform, clientProfile: cfg.Antigravity.ClientProfile,
 	}
 }
 
@@ -1038,6 +1050,9 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
+	if o != nil && strings.EqualFold(strings.TrimSpace(o.clientProfile), "cli") {
+		return misc.AntigravityCLIUserAgentForPlatform(o.platform)
+	}
 	return misc.AntigravityUserAgentForPlatform(o.platform)
 }
 
@@ -1463,7 +1478,9 @@ func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, clo
 	userAgent := o.shortUserAgent()
 	doc := ojson.NewDocString("{}")
 	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
-	_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
+	if !strings.EqualFold(strings.TrimSpace(o.clientProfile), "cli") {
+		_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
+	}
 	if trimmedProject := NormalizeQuotaProjectID(cloudaicompanionProject); trimmedProject != "" {
 		_ = doc.Set("cloudaicompanionProject", trimmedProject)
 	}
